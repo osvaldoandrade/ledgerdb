@@ -313,6 +313,9 @@ func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	installReindexingStorage(repo)
+	// An uncached handle: close its pack files before the temporary
+	// repository is removed (Windows refuses to delete open files).
+	t.Cleanup(func() { closePackDescriptors(repo) })
 	batch := newObjectBatch(repo.Storer, gitDir, DurabilityFull)
 	got, err := writeBlob(batch, []byte("packed content"))
 	if err != nil {
