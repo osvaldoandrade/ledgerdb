@@ -128,7 +128,7 @@ func detectStreamFormat(ctx context.Context, repo *git.Repository) (StreamFormat
 // or a nil tree when neither exists.
 func formatSampleTree(repo *git.Repository) (plumbing.ReferenceName, *object.Tree, error) {
 	for _, name := range []plumbing.ReferenceName{mainRefName, formatFallbackRef} {
-		ref, err := repo.Reference(name, true)
+		ref, err := referenceShared(repo, name)
 		if err != nil {
 			if errors.Is(err, plumbing.ErrReferenceNotFound) {
 				continue

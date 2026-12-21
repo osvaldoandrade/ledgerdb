@@ -118,7 +118,7 @@ func (s *Store) ScanStreams(ctx context.Context, repoPath string, opts integrity
 	}
 	defer release()
 
-	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		if errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return integrityapp.ScanResult{}, nil

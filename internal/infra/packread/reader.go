@@ -141,15 +141,27 @@ func NewReader(objectsDir string) *Reader {
 func (r *Reader) Object(h plumbing.Hash) (*Object, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	p, offset, err := r.locate(h)
-	if err != nil {
-		return nil, err
-	}
-	typ, data, err := r.resolve(p, offset)
-	if err != nil {
+	for retried := false; ; retried = true {
+		p, offset, err := r.locate(h)
+		if err != nil {
+			return nil, err
+		}
+		typ, data, err := r.resolve(p, offset)
+		if err == nil {
+			return &Object{hash: h, typ: objectType(typ), data: data}, nil
+		}
+		if !retried && errors.Is(err, os.ErrNotExist) {
+			// A repack or a compaction deleted a pack (or its delta base's
+			// pack) after the scan, while its files were not open: list the
+			// packs again, which drops it, and look again.
+			r.dirModTime = time.Time{}
+			if _, scanErr := r.rescan(); scanErr != nil {
+				return nil, scanErr
+			}
+			continue
+		}
 		return nil, fmt.Errorf("read %s from %s: %w", h, p.name, err)
 	}
-	return &Object{hash: h, typ: objectType(typ), data: data}, nil
 }
 
 // Has reports whether a pack contains h.

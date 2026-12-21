@@ -113,7 +113,7 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 	}
 	fail := func(err error) (*refTxn, error) {
 		_ = lock.Close()
-		_ = os.Remove(lockPath)
+		_ = removeShared(lockPath)
 		return nil, err
 	}
 
@@ -135,7 +135,7 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 		}
 	}
 	if err := lock.Close(); err != nil {
-		_ = os.Remove(lockPath)
+		_ = removeShared(lockPath)
 		return nil, fmt.Errorf("close ref lock: %w", err)
 	}
 	txn := &refTxn{
@@ -166,7 +166,9 @@ func (t *refTxn) commit() error {
 	// The reflog is written while the lock is held, like git does.
 	appendReflog(t.gitDir, t.update, t.current)
 
-	if err := os.Rename(t.lockPath, t.refPath); err != nil {
+	// On Windows the rename fails while another process reads the ref; it is
+	// retried, as git for Windows does.
+	if err := renameShared(t.lockPath, t.refPath); err != nil {
 		return fmt.Errorf("commit ref: %w", err)
 	}
 	t.done = true
@@ -185,14 +187,23 @@ func (t *refTxn) commit() error {
 // abort releases the lock of an uncommitted update.
 func (t *refTxn) abort() {
 	if !t.done {
-		_ = os.Remove(t.lockPath)
+		// A lock left behind blocks every writer until it goes stale.
+		_ = removeShared(t.lockPath)
 		t.done = true
 	}
 }
 
 func createRefLock(lockPath string) (*os.File, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		// On Windows a lock another writer is renaming or deleting at this
+		// moment refuses to be created with a sharing violation instead of
+		// "exists": wait for it to settle.
+		var lock *os.File
+		err := retrySharing(func() error {
+			var err error
+			lock, err = os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+			return err
+		})
 		if err == nil {
 			return lock, nil
 		}
@@ -204,7 +215,7 @@ func createRefLock(lockPath string) (*os.File, error) {
 			return nil, errRefLocked
 		}
 		// Left behind by a writer that crashed between create and rename.
-		_ = os.Remove(lockPath)
+		_ = removeShared(lockPath)
 	}
 	return nil, errRefLocked
 }
@@ -212,7 +223,7 @@ func createRefLock(lockPath string) (*os.File, error) {
 // readRefValue returns the hash a direct reference points to, or ZeroHash
 // when it does not exist. Loose refs take precedence over packed-refs.
 func readRefValue(gitDir string, name plumbing.ReferenceName) (plumbing.Hash, error) {
-	data, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(name.String())))
+	data, err := readFileShared(filepath.Join(gitDir, filepath.FromSlash(name.String())))
 	switch {
 	case err == nil:
 		value := strings.TrimSpace(string(data))
@@ -234,7 +245,12 @@ func readRefValue(gitDir string, name plumbing.ReferenceName) (plumbing.Hash, er
 }
 
 func readPackedRef(gitDir string, name plumbing.ReferenceName) (plumbing.Hash, error) {
-	f, err := os.Open(filepath.Join(gitDir, "packed-refs"))
+	var f *os.File
+	err := retrySharing(func() error {
+		var err error
+		f, err = os.Open(filepath.Join(gitDir, "packed-refs"))
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return plumbing.ZeroHash, nil

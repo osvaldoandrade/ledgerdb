@@ -64,7 +64,7 @@ func (s *Store) LoadStreamHead(ctx context.Context, repoPath, streamPath string)
 	}
 	defer release()
 
-	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		if errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return "", nil

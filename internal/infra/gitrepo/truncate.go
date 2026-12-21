@@ -54,7 +54,7 @@ func (s *Store) Truncate(ctx context.Context, repoPath string, plan dr.TruncateP
 	if err != nil {
 		return dr.TruncateExecution{}, err
 	}
-	mainRef, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	mainRef, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		return dr.TruncateExecution{}, fmt.Errorf("read main ref: %w", err)
 	}
