@@ -1,0 +1,18 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "init",
+    "--name",
+    "contract",
+    "--layout",
+    "sharded",
+    "--history-mode",
+    "append"
+  ],
+  "exit_code": 0,
+  "stdout": null,
+  "stderr": null
+}

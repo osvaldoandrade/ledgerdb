@@ -117,7 +117,7 @@ This is an important property to preserve: any future TxV3 evolution that introd
 These are open and should be resolved when the implementation epic is opened.
 
 1. **Cost of replaying multi-million-tx histories.** Even bounded by a 24h snapshot interval, a high-throughput LedgerDB instance could have hundreds of thousands of transactions per day. Is sequential `PutTx`-style replay fast enough, or does the implementation need a bulk-import path that skips per-tx CAS retries?
-2. **Integration with `ledgerdb truncate`** (#81, deferred). `truncate` removes old history beyond a retention horizon. If a PITR target falls *before* the truncation point, it must fail loudly (or fall back to cold backup). The two features must agree on a shared retention metadata field.
+2. **Integration with history retention** (#81, deferred). Today `ledgerdb truncate` only records a plan and two branches; it removes no data, so every PITR target remains reachable. If history compaction ships ([ADR: History Compaction](ADR-History-Compaction)), a PITR target that falls *before* a compaction checkpoint must fail loudly (or fall back to a cold backup), and the two features must agree on a shared retention metadata field.
 3. **CLI surface.** Proposed:
    ```
    ledgerdb pitr --to <tx_id>           # recover to exact tx

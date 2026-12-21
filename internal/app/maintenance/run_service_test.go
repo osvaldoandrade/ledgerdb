@@ -1,0 +1,307 @@
+package maintenance
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+)
+
+type runTestClock struct {
+	now time.Time
+}
+
+func (c *runTestClock) Now() time.Time {
+	c.now = c.now.Add(time.Second)
+	return c.now
+}
+
+type fakeRunUnlocker struct {
+	m *fakeRunMaintainer
+}
+
+func (u fakeRunUnlocker) Unlock() error {
+	u.m.calls = append(u.m.calls, "unlock")
+	u.m.locked = false
+	return nil
+}
+
+// fakeRunMaintainer records the order of calls and serves scripted stats.
+type fakeRunMaintainer struct {
+	calls      []string
+	locked     bool
+	lockErr    error
+	repackErr  error
+	full       bool
+	stats      []ObjectStats
+	statsCalls int
+	fsck       FsckReport
+	previous   *Record
+	written    *Record
+}
+
+func (f *fakeRunMaintainer) requireLock(name string) {
+	f.calls = append(f.calls, name)
+	if !f.locked {
+		f.calls = append(f.calls, "UNLOCKED:"+name)
+	}
+}
+
+func (f *fakeRunMaintainer) LockExclusive(context.Context, string, time.Duration) (Unlocker, error) {
+	f.calls = append(f.calls, "lock")
+	if f.lockErr != nil {
+		return nil, f.lockErr
+	}
+	f.locked = true
+	return fakeRunUnlocker{m: f}, nil
+}
+
+func (f *fakeRunMaintainer) ObjectStats(context.Context, string) (ObjectStats, error) {
+	f.requireLock("stats")
+	idx := f.statsCalls
+	f.statsCalls++
+	if idx >= len(f.stats) {
+		idx = len(f.stats) - 1
+	}
+	return f.stats[idx], nil
+}
+
+func (f *fakeRunMaintainer) PackRefs(context.Context, string) error {
+	f.requireLock(StepPackRefs)
+	return nil
+}
+
+func (f *fakeRunMaintainer) ExpireReflogs(_ context.Context, _ string, expire string) error {
+	f.requireLock(StepReflogExpire)
+	if expire != ReflogExpire {
+		return errors.New("unexpected reflog expiry " + expire)
+	}
+	return nil
+}
+
+func (f *fakeRunMaintainer) Repack(_ context.Context, _ string, full bool, unreachable string) (string, error) {
+	f.requireLock(StepRepack)
+	f.full = full
+	if unreachable != UnreachableExpire {
+		return "", errors.New("unexpected unreachable expiry " + unreachable)
+	}
+	if f.repackErr != nil {
+		return "", f.repackErr
+	}
+	if full {
+		return "full-cruft", nil
+	}
+	return "geometric", nil
+}
+
+func (f *fakeRunMaintainer) PruneLoose(_ context.Context, _ string, expire string) error {
+	f.requireLock(StepPrune)
+	if expire != UnreachableExpire {
+		return errors.New("unexpected prune expiry " + expire)
+	}
+	return nil
+}
+
+func (f *fakeRunMaintainer) CheckConnectivity(context.Context, string) (FsckReport, error) {
+	f.requireLock(StepFsck)
+	return f.fsck, nil
+}
+
+func (f *fakeRunMaintainer) ReadRecord(context.Context, string) (Record, bool, error) {
+	if f.previous == nil {
+		return Record{}, false, nil
+	}
+	return *f.previous, true, nil
+}
+
+func (f *fakeRunMaintainer) WriteRecord(_ context.Context, _ string, record Record) error {
+	f.calls = append(f.calls, "record")
+	f.written = &record
+	return nil
+}
+
+type fakeRunSidecar struct {
+	m      *fakeRunMaintainer
+	report SidecarReport
+	err    error
+	path   string
+}
+
+func (f *fakeRunSidecar) Maintain(_ context.Context, dbPath string) (SidecarReport, error) {
+	f.path = dbPath
+	if f.m != nil {
+		f.m.calls = append(f.m.calls, "sqlite")
+		if f.m.locked {
+			f.m.calls = append(f.m.calls, "LOCKED:sqlite")
+		}
+	}
+	return f.report, f.err
+}
+
+func runStepNames(steps []StepResult) []string {
+	names := make([]string, 0, len(steps))
+	for _, step := range steps {
+		names = append(names, step.Name+"="+step.Status)
+	}
+	return names
+}
+
+func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
+	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 6000}, {LooseObjects: 0, Packs: 1}}}
+	service := NewRunService(repo, nil, &runTestClock{})
+
+	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	wantCalls := []string{"lock", "stats", StepPackRefs, StepReflogExpire, StepRepack, "stats", "unlock", "record"}
+	if !reflect.DeepEqual(repo.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", repo.calls, wantCalls)
+	}
+	wantSteps := []string{"pack-refs=ok", "reflog-expire=ok", "repack=ok", "prune=skipped", "fsck=skipped"}
+	if got := runStepNames(result.Steps); !reflect.DeepEqual(got, wantSteps) {
+		t.Fatalf("steps = %v, want %v", got, wantSteps)
+	}
+	if result.Status != RunOK || result.Strategy != "geometric" || repo.full {
+		t.Fatalf("unexpected result: %+v (full=%v)", result, repo.full)
+	}
+	if result.Before.LooseObjects != 6000 || result.After.LooseObjects != 0 {
+		t.Fatalf("unexpected before/after: %+v / %+v", result.Before, result.After)
+	}
+	if repo.written == nil || repo.written.Status != RunOK || !repo.written.LastSuccessAt.Equal(result.FinishedAt) {
+		t.Fatalf("unexpected record: %+v", repo.written)
+	}
+	if result.Duration() <= 0 {
+		t.Fatalf("expected a positive duration, got %v", result.Duration())
+	}
+}
+
+func TestRunServicePrunesRemainingLooseObjectsAndRecounts(t *testing.T) {
+	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 900}, {LooseObjects: 500}, {LooseObjects: 12}}}
+	service := NewRunService(repo, nil, &runTestClock{})
+
+	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{Full: true})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !repo.full || result.Strategy != "full-cruft" {
+		t.Fatalf("full repack not requested: full=%v strategy=%q", repo.full, result.Strategy)
+	}
+	wantSteps := []string{"pack-refs=ok", "reflog-expire=ok", "repack=ok", "prune=ok", "fsck=skipped"}
+	if got := runStepNames(result.Steps); !reflect.DeepEqual(got, wantSteps) {
+		t.Fatalf("steps = %v, want %v", got, wantSteps)
+	}
+	if result.After.LooseObjects != 12 {
+		t.Fatalf("after stats must be recounted after prune, got %+v", result.After)
+	}
+}
+
+func TestRunServiceLockBusyRunsNothing(t *testing.T) {
+	busy := errors.New("repository is busy")
+	repo := &fakeRunMaintainer{lockErr: busy, stats: []ObjectStats{{}}}
+	service := NewRunService(repo, nil, &runTestClock{})
+
+	_, err := service.Run(context.Background(), t.TempDir(), RunOptions{LockTimeout: time.Millisecond})
+	if !errors.Is(err, busy) {
+		t.Fatalf("expected busy error, got %v", err)
+	}
+	if !reflect.DeepEqual(repo.calls, []string{"lock"}) || repo.written != nil {
+		t.Fatalf("nothing but the lock attempt may happen, got %v (record %+v)", repo.calls, repo.written)
+	}
+}
+
+func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
+	lastSuccess := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	repo := &fakeRunMaintainer{
+		repackErr: errors.New("disk full"),
+		stats:     []ObjectStats{{LooseObjects: 10}},
+		previous:  &Record{Status: RunOK, LastSuccessAt: lastSuccess},
+	}
+	service := NewRunService(repo, nil, &runTestClock{})
+
+	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{})
+	if err == nil || result.Status != RunFailed {
+		t.Fatalf("expected failure, got err=%v status=%q", err, result.Status)
+	}
+	if repo.locked {
+		t.Fatal("lock must be released after a failed step")
+	}
+	if got := runStepNames(result.Steps); !reflect.DeepEqual(got, []string{"pack-refs=ok", "reflog-expire=ok", "repack=failed"}) {
+		t.Fatalf("unexpected steps %v", got)
+	}
+	if repo.written == nil || repo.written.Status != RunFailed || repo.written.Error == "" {
+		t.Fatalf("failure must be recorded, got %+v", repo.written)
+	}
+	if !repo.written.LastSuccessAt.Equal(lastSuccess) {
+		t.Fatalf("last success must survive a failed run, got %v", repo.written.LastSuccessAt)
+	}
+}
+
+func TestRunServiceFsckFailureIsReported(t *testing.T) {
+	repo := &fakeRunMaintainer{
+		stats: []ObjectStats{{LooseObjects: 1}, {}},
+		fsck:  FsckReport{OK: false, Output: "missing blob 1234"},
+	}
+	service := NewRunService(repo, nil, &runTestClock{})
+
+	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{Fsck: true})
+	if !errors.Is(err, ErrFsckFailed) {
+		t.Fatalf("expected ErrFsckFailed, got %v", err)
+	}
+	if result.Fsck == nil || result.Fsck.OK || result.Fsck.Output != "missing blob 1234" {
+		t.Fatalf("unexpected fsck report %+v", result.Fsck)
+	}
+	if last := result.Steps[len(result.Steps)-1]; last.Name != StepFsck || last.Status != StepFailed {
+		t.Fatalf("fsck step must be marked failed, got %+v", last)
+	}
+	if repo.written == nil || !repo.written.FsckRan || repo.written.FsckOK {
+		t.Fatalf("fsck outcome must be recorded, got %+v", repo.written)
+	}
+}
+
+func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
+	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}, fsck: FsckReport{OK: true}}
+	sidecar := &fakeRunSidecar{m: repo, report: SidecarReport{Path: "/x/index.db", LogFrames: 3, CheckpointedFrames: 3, Optimized: true}}
+	service := NewRunService(repo, sidecar, &runTestClock{})
+
+	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{DBPath: " /x/index.db ", Fsck: true})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	wantCalls := []string{"lock", "stats", StepPackRefs, StepReflogExpire, StepRepack, "stats", StepFsck, "unlock", "sqlite", "record"}
+	if !reflect.DeepEqual(repo.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", repo.calls, wantCalls)
+	}
+	if sidecar.path != "/x/index.db" || result.Sidecar == nil || !result.Sidecar.Optimized {
+		t.Fatalf("unexpected sidecar report %+v (path %q)", result.Sidecar, sidecar.path)
+	}
+	if result.Fsck == nil || !result.Fsck.OK {
+		t.Fatalf("expected passing fsck, got %+v", result.Fsck)
+	}
+}
+
+func TestRunServiceSidecarSkippedIsNotAnError(t *testing.T) {
+	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}}
+	sidecar := &fakeRunSidecar{report: SidecarReport{Skipped: true, Reason: "database not found"}}
+	service := NewRunService(repo, sidecar, &runTestClock{})
+
+	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{DBPath: "/missing.db"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	last := result.Steps[len(result.Steps)-1]
+	if last.Name != StepSidecar || last.Status != StepSkipped || last.Detail != "database not found" {
+		t.Fatalf("unexpected sidecar step %+v", last)
+	}
+	if result.Sidecar == nil || result.Sidecar.Path != "/missing.db" {
+		t.Fatalf("sidecar report must carry the path, got %+v", result.Sidecar)
+	}
+}
+
+func TestRunServiceRequiresRepoPath(t *testing.T) {
+	service := NewRunService(&fakeRunMaintainer{}, nil, &runTestClock{})
+	if _, err := service.Run(context.Background(), "  ", RunOptions{}); err == nil {
+		t.Fatal("expected an error for an empty repo path")
+	}
+}

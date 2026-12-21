@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "version"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "commit": "string",
+    "date": "string",
+    "version": "string"
+  },
+  "stderr": null
+}

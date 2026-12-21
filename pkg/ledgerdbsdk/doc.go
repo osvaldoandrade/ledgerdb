@@ -7,9 +7,11 @@ import (
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
@@ -99,7 +101,7 @@ func (c *Client) Put(ctx context.Context, collection, docID string, payload []by
 		idGen,
 		c.layout,
 		c.historyMode,
-	)
+	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Put(ctx, c.cfg.RepoPath, collection, docID, payload)
 	})
@@ -133,7 +135,7 @@ func (c *Client) Patch(ctx context.Context, collection, docID string, ops []byte
 		idGen,
 		c.layout,
 		c.historyMode,
-	)
+	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Patch(ctx, c.cfg.RepoPath, collection, docID, ops)
 	})
@@ -190,7 +192,7 @@ func (c *Client) Revert(ctx context.Context, collection, docID string, opts Reve
 		idGen,
 		c.layout,
 		c.historyMode,
-	)
+	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Revert(ctx, c.cfg.RepoPath, collection, docID, docapp.RevertOptions{
 			TxID:   opts.TxID,
@@ -260,6 +262,11 @@ func (c *Client) Push(ctx context.Context) error {
 	return c.store.Push(ctx, c.cfg.RepoPath)
 }
 
+// withAutoSync mirrors the CLI: a fetch before the write (it only
+// fast-forwards, local commits are never discarded), then a sync that
+// replays the write on top of anything pushed meanwhile and publishes it.
+// On a sync conflict the write stays committed locally and is preserved
+// under the ref named by *SyncConflictError.
 func (c *Client) withAutoSync(ctx context.Context, fn func() (docapp.PutResult, error)) (docapp.PutResult, error) {
 	if c.cfg.AutoSync {
 		if err := c.store.Fetch(ctx, c.cfg.RepoPath); err != nil {
@@ -271,8 +278,10 @@ func (c *Client) withAutoSync(ctx context.Context, fn func() (docapp.PutResult, 
 		return docapp.PutResult{}, err
 	}
 	if c.cfg.AutoSync {
-		if err := c.store.Push(ctx, c.cfg.RepoPath); err != nil {
-			return docapp.PutResult{}, err
+		// The write was based on a fresh fetch, so a plain push usually
+		// suffices; Sync falls back to fetch+replay when origin moved.
+		if _, err := c.store.Sync(ctx, c.cfg.RepoPath, gitrepo.SyncOptions{PushFirst: true}); err != nil {
+			return docapp.PutResult{}, mapSyncErr(err)
 		}
 	}
 	return result, nil

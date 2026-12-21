@@ -51,16 +51,59 @@ function authHeaders() {
   return headers;
 }
 
-function request(url, headers, redirectsLeft) {
+const MAX_REDIRECTS = 5;
+
+// Headers that carry credentials. They are scoped to the origin they were
+// sent to, like browsers and curl do.
+const CREDENTIAL_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie']);
+
+// headersForRedirect returns the headers to send to a redirect target. GitHub
+// release downloads redirect to object storage on another host: forwarding the
+// token there would leak it (and signed storage URLs reject requests that also
+// carry an Authorization header). Once dropped, credentials stay dropped for
+// the rest of the redirect chain.
+function headersForRedirect(headers, fromUrl, toUrl) {
+  if (fromUrl.origin === toUrl.origin) {
+    return headers;
+  }
+  const scoped = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!CREDENTIAL_HEADERS.has(name.toLowerCase())) {
+      scoped[name] = value;
+    }
+  }
+  return scoped;
+}
+
+// resolveRedirect resolves a Location header (which may be relative) and
+// refuses to leave HTTPS: the checksum file travels the same way as the
+// binary, so a downgrade would let a network attacker replace both.
+function resolveRedirect(fromUrl, location) {
+  const next = new URL(location, fromUrl);
+  if (next.protocol !== 'https:') {
+    throw new Error(`refusing redirect from ${fromUrl.origin} to non-HTTPS ${next.origin}`);
+  }
+  return next;
+}
+
+function request(url, headers, redirectsLeft, transport = https) {
+  const target = new URL(url);
   return new Promise((resolve, reject) => {
-    const req = https.request(url, { headers }, (res) => {
+    const req = transport.request(target, { headers }, (res) => {
       const code = res.statusCode || 0;
       const location = res.headers.location;
 
       if (code >= 300 && code < 400 && location && redirectsLeft > 0) {
         // GitHub release downloads redirect to a signed URL.
         res.resume();
-        resolve(request(location, headers, redirectsLeft - 1));
+        let next;
+        try {
+          next = resolveRedirect(target, location);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        resolve(request(next, headersForRedirect(headers, target, next), redirectsLeft - 1, transport));
         return;
       }
 
@@ -85,7 +128,7 @@ function request(url, headers, redirectsLeft) {
 }
 
 async function downloadText(url) {
-  const res = await request(url, authHeaders(), 5);
+  const res = await request(url, authHeaders(), MAX_REDIRECTS);
   return await new Promise((resolve, reject) => {
     let out = '';
     res.setEncoding('utf8');
@@ -116,7 +159,7 @@ function parseExpectedSha256(sumText, assetName) {
 async function downloadFileWithSha256(url, outPath, expectedSha256) {
   if (!expectedSha256) throw new Error('missing expected sha256');
 
-  const res = await request(url, authHeaders(), 5);
+  const res = await request(url, authHeaders(), MAX_REDIRECTS);
 
   await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
   const tmpPath = `${outPath}.tmp`;
@@ -180,5 +223,10 @@ async function main() {
   log(`installed ${path.relative(process.cwd(), outPath)}`);
 }
 
-main().catch((e) => fail(e.message));
+// Tests require this file for its helpers; only npm runs the download.
+if (require.main === module) {
+  main().catch((e) => fail(e.message));
+}
+
+module.exports = { headersForRedirect, parseExpectedSha256, request, resolveRedirect };
 

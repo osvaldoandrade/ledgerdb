@@ -128,13 +128,20 @@ func TestReadBlob(t *testing.T) {
 	}
 	streamPath, _, txBytes := writeTx(t, ctx, store, repoDir, tx)
 
-	tree, err := loadMainTree(repoDir)
+	repo, release, err := acquireRepo(repoDir)
 	if err != nil {
+		t.Fatalf("acquireRepo returned error: %v", err)
+	}
+	tree, err := loadMainTree(repo)
+	if err != nil {
+		release()
 		t.Fatalf("loadMainTree returned error: %v", err)
 	}
 
 	txPath := path.Join(normalizeTreePath(streamPath), domain.TxDirName, txFileName(tx))
 	entry, err := tree.FindEntry(txPath)
+	// Release before calling back into the store: handles are not reentrant.
+	release()
 	if err != nil {
 		t.Fatalf("FindEntry returned error: %v", err)
 	}

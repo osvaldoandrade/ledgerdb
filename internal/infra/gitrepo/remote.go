@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 )
 
@@ -28,10 +27,11 @@ func (s *Store) SetRemote(ctx context.Context, repoPath, name, url string) error
 		}
 	}
 
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return fmt.Errorf("open git repo: %w", err)
+		return err
 	}
+	defer release()
 
 	cfg, err := repo.Config()
 	if err != nil {

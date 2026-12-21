@@ -1,78 +1,127 @@
-name: Auto Release
+# Release workflow. Releases are cut deliberately, never on every push to main:
+#
+# - push a tag vMAJOR.MINOR.PATCH (or vMAJOR.MINOR.PATCH-PRERELEASE) to release
+#   that tag;
+# - or run the workflow manually on main: it tags the next patch version and
+#   releases it in the same run (a tag pushed with GITHUB_TOKEN does not start
+#   another workflow run).
+#
+# Binaries are stamped with their version, commit and build date
+# (`ledgerdb version`). Pre-releases are marked as such on GitHub and published
+# to npm under the `next` dist-tag so they never become the default install.
+
+name: Release
 
 on:
   push:
-    branches: ["main"]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: autorelease-main
+  group: release
   cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # push the tag (manual runs) and create the GitHub release
     env:
       # GitHub Actions doesn't allow referencing `secrets.*` directly in `if:` expressions.
       # Copy into `env` and check for emptiness via `env.NPM_TOKEN`.
       NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Resolve next tag
+      - name: Resolve release tag
         id: vars
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           git fetch --tags --force
 
-          latest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tail -n 1 || true)"
-          if [ -z "$latest" ]; then
-            major=0
-            minor=0
-            patch=0
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
           else
-            IFS='.' read -r major minor patch <<< "$latest"
+            if [ "$REF" != "refs/heads/main" ]; then
+              echo "manual releases run on main only (got $REF)" >&2
+              exit 1
+            fi
+
+            # Next patch after the highest final release (pre-releases ignored).
+            latest="$(git tag -l 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V | tail -n 1 || true)"
+            if [ -z "$latest" ]; then
+              major=0
+              minor=0
+              patch=0
+            else
+              IFS='.' read -r major minor patch <<< "$latest"
+            fi
+
+            new_patch=$((patch + 1))
+            tag="v${major}.${minor}.${new_patch}"
+
+            # In case of a re-run or a race, find the next free patch number.
+            while git rev-parse -q --verify "refs/tags/$tag" >/dev/null; do
+              new_patch=$((new_patch + 1))
+              tag="v${major}.${minor}.${new_patch}"
+            done
           fi
 
-          if ! [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ && "$patch" =~ ^[0-9]+$ ]]; then
-            echo "invalid latest tag version: $latest" >&2
+          # The tag reaches shell commands, ldflags and npm below: accept only
+          # semantic versions.
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "tag $tag is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2
             exit 1
           fi
+          prerelease=false
+          if [[ "$tag" == *-* ]]; then
+            prerelease=true
+          fi
 
-          new_patch=$((patch + 1))
-          ver="${major}.${minor}.${new_patch}"
-          tag="v${ver}"
-
-          # In case of a re-run or a race, find the next free patch number.
-          while git rev-parse "$tag" >/dev/null 2>&1; do
-            new_patch=$((new_patch + 1))
-            ver="${major}.${minor}.${new_patch}"
-            tag="v${ver}"
-          done
-
-          echo "ver=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$tag"
+            echo "ver=${tag#v}"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # Build releases with the newest patch of the go.mod toolchain, from
+          # a clean module cache: this job can write to the repository.
+          check-latest: true
+          cache: false
 
       - name: Test
-        run: go test ./...
+        run: go test -count=1 ./...
 
       - name: Build binaries
         shell: bash
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
+
+          # Stamp `ledgerdb version` (internal/buildinfo). HEAD is the commit
+          # being released (GITHUB_SHA) for both triggers.
+          buildinfo=github.com/osvaldoandrade/ledgerdb/internal/buildinfo
+          commit="$(git rev-parse HEAD)"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-s -w -X ${buildinfo}.Version=${TAG} -X ${buildinfo}.Commit=${commit} -X ${buildinfo}.Date=${build_date}"
 
           CMD="ledgerdb"
           for GOOS in linux darwin windows; do
@@ -81,11 +130,24 @@ jobs:
               if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
               echo "Building $CMD $GOOS/$GOARCH"
               CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-                go build -trimpath -ldflags "-s -w" \
+                go build -trimpath -ldflags "$ldflags" \
                 -o "dist/${CMD}-${GOOS}-${GOARCH}${ext}" \
                 "./cmd/${CMD}"
             done
           done
+
+      - name: Verify version stamp
+        shell: bash
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          set -euo pipefail
+          native="./dist/ledgerdb-$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
+          got="$("$native" version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          if [ "$got" != "$TAG" ]; then
+            echo "binary reports version $got, expected $TAG" >&2
+            exit 1
+          fi
 
       - name: Checksums
         shell: bash
@@ -98,10 +160,12 @@ jobs:
           fi
 
       - name: Create and push tag
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.vars.outputs.tag }}"
           git tag "$TAG"
           git push origin "$TAG"
 
@@ -110,43 +174,51 @@ jobs:
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
           name: ${{ steps.vars.outputs.tag }}
+          prerelease: ${{ steps.vars.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: |
             dist/*
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
+          package-manager-cache: false
 
       - name: Prepare npm package version
         shell: bash
+        env:
+          VER: ${{ steps.vars.outputs.ver }}
         run: |
           set -euo pipefail
-          ver="${{ steps.vars.outputs.ver }}"
           cd npm/ledgerdb
-          npm version "$ver" --no-git-tag-version
+          npm version "$VER" --no-git-tag-version
 
       - name: Set up Node (npmjs)
         if: ${{ env.NPM_TOKEN != '' }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
 
       - name: Publish npm package (npmjs)
         if: ${{ env.NPM_TOKEN != '' }}
         env:
           NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
+          PRERELEASE: ${{ steps.vars.outputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
           cd npm/ledgerdb
-          npm publish --access public
+          dist_tag=latest
+          if [ "$PRERELEASE" = "true" ]; then
+            dist_tag=next
+          fi
+          npm publish --access public --tag "$dist_tag"
 
       - name: Skip npmjs publish (missing NPM_TOKEN)
         if: ${{ env.NPM_TOKEN == '' }}
         shell: bash
         run: |
           echo "NPM_TOKEN is not set; skipping publish to npmjs."
-

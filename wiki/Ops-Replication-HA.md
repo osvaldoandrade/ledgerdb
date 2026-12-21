@@ -84,13 +84,29 @@ collections/
   ap-southeast-1/orders/... <- only writable in ap-southeast-1
 ```
 
-Writers in different regions only touch different paths in the Git tree, so their commits never collide on the same `refs/heads/main` history. They collide on the *ref* itself, which is what Git merges resolve cheaply.
+Writers in different regions only touch different paths in the Git tree, so their commits never touch the same documents. They still collide on the *ref* `refs/heads/main`, and `ledgerdb sync` resolves that collision.
 
 ### Convergence
 
-Pairwise `git fetch` plus merge between regions produces a single converged DAG. This works today for **disjoint writes**; it does **not** safely converge *overlapping* writes to the same doc until the planned CRDT modes ship under Epic [#88](https://github.com/osvaldoandrade/ledgerdb/issues/88).
+Run `ledgerdb sync` (Go SDK: `Client.Sync`) on each writer. It does three things:
 
-**Until CRDT lands, the strong recommendation is single-writer primary (above) for any collection where two regions might touch the same doc.**
+1. Fetches `origin/main` into `refs/remotes/origin/main`. This never touches local `main`.
+2. Integrates:
+   - if local `main` is behind the remote, it fast-forwards it with compare-and-swap;
+   - if local `main` is ahead, there is nothing to integrate;
+   - if the two diverged, it replays the local-only commits on top of the remote tip.
+3. Pushes. If the remote moved meanwhile, it repeats from step 1, up to three times.
+
+The replay keeps history linear: there are no merge commits, which the history-mode indexer rejects. It reuses every transaction blob byte for byte, so transaction hashes and each document's hash chain stay valid.
+
+- **Disjoint writes**, meaning different documents, converge automatically.
+- **Overlapping writes** to the same document are reported as a conflict (exit code 4, `details.docs` in the error JSON). The local commits are preserved under `refs/ledgerdb/conflicts/<timestamp>`, and `main` does not move. Resolve explicitly, per workspace:
+  - `ledgerdb sync --on-conflict theirs` keeps the remote version of the conflicting documents and replays everything else;
+  - `--on-conflict ours` writes the local version as a new transaction on top of the remote head.
+
+Avoid `git pull`/`git merge` on a LedgerDB repository: merge commits break the history-mode indexer. Also never run `git fetch` with a refspec that force-updates `refs/heads/main`; older LedgerDB releases did this and could discard unpublished local commits.
+
+**For collections where two regions routinely write the same documents, single-writer primary (above) still gives the simplest semantics.** `sync` makes overlapping writes safe (nothing is lost), but each overlap needs a decision.
 
 ### When this is appropriate
 
@@ -175,14 +191,14 @@ Minimum metrics to scrape on every replica:
 | `ledgerdb_replication_lag_seconds` | `index watch` (see [Observability Metrics](Observability-Metrics)) | Time since last successful fetch; the primary signal for failover readiness. |
 | `git fetch` success/failure counter | systemd / cron exit codes | Detect network or auth regressions before they become lag. |
 | `refs/heads/main` commit hash (gauge / info metric) | `git rev-parse refs/heads/main` | Compare DAG tips across regions without parsing logs. |
-| `ledgerdb integrity verify --deep` exit code (daily) | Cron + alerting | Catches silent corruption regardless of lag. |
+| `ledgerdb integrity verify --deep --fail-on-issues` exit code (daily) | Cron + alerting | Catches silent corruption regardless of lag. |
 | Local disk free on the repo volume | node exporter | Git is append-only; replicas grow forever until you GC. |
 
 Alerting rules of thumb (the cookbook on [Alerts](Ops-Alerts) makes these concrete):
 
 - **Warn** when any replica's lag exceeds `2x fetch_interval`.
 - **Page** when *all* replicas' lag is growing simultaneously (primary problem, not network).
-- **Page** on any non-zero exit from `integrity verify --deep`.
+- **Page** on any non-zero exit from `integrity verify --deep --fail-on-issues` (without `--fail-on-issues` the command exits 0 and only reports issues in its output).
 
 ## Anti-patterns
 

@@ -1,0 +1,18 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "collection",
+    "apply",
+    "tasks",
+    "--schema",
+    "<schema>",
+    "--indexes",
+    "kind,status"
+  ],
+  "exit_code": 0,
+  "stdout": null,
+  "stderr": null
+}

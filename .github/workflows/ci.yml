@@ -1,0 +1,157 @@
+# Continuous integration for pull requests and pushes to main.
+#
+#   lint         golangci-lint v2 with .golangci.yml over the whole module
+#                (`golangci-lint run ./...` is clean; keep it that way).
+#   test         build, vet and race-enabled tests, then the offline shell
+#                suites against a freshly built CLI, on Linux and macOS.
+#   windows      build and vet gate. The test suite has never run on Windows, so
+#                it runs for information only (see the step) until it passes.
+#   govulncheck  known vulnerabilities reachable from our code, analysed with the
+#                toolchain from go.mod, the one release binaries are built with.
+#   installers   unit tests of the npm postinstall download scripts.
+#
+# tests/test_push_remote.sh is not run: it needs GITHUB_REMOTE_URL and push
+# credentials for a real remote.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test (race)
+        run: go test -race -count=1 ./...
+      - name: Build CLI
+        run: go build -o "$RUNNER_TEMP/bin/ledgerdb" ./cmd/ledgerdb
+      - name: Shell suites (offline)
+        shell: bash
+        env:
+          LEDGERDB_BIN: ${{ runner.temp }}/bin/ledgerdb
+          # Small loads keep each suite around ten seconds; the suites need
+          # sqlite3 and python3, which both runner images ship.
+          TASK_COUNT: '200'
+          INDEX_WAIT_MAX: '120'
+          PROGRESS_EVERY: '0'
+        run: |
+          set -euo pipefail
+          suite() {
+            local name="$1"
+            shift
+            echo "::group::$name"
+            env WORK_DIR="$RUNNER_TEMP/suites/$name" "$@"
+            echo "::endgroup::"
+          }
+          suite revert bash tests/test_revert_tx.sh
+          suite amend-sharded bash tests/test_amend.sh
+          suite append-sharded bash tests/test_append_shard_state_fast_index.sh
+          suite watch-interval bash tests/test_watch_interval.sh
+          # The wrappers above cover the sharded layout; run the harness itself flat.
+          suite append-flat env STREAM_LAYOUT=flat HISTORY_MODE=append bash tests/test-ledgerdb.sh
+
+  windows:
+    name: windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test (informational)
+        # Not a gate yet: the suite was written for POSIX hosts (for example
+        # temp directories removed while cached git handles keep pack files
+        # open) and has never run on Windows. Failures surface as annotations
+        # without failing the job; make this step blocking once it is green.
+        continue-on-error: true
+        run: go test -count=1 ./...
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+          # Scan the newest patch of the go.mod toolchain, as releases use it.
+          check-latest: true
+      - name: Install govulncheck
+        env:
+          # govulncheck may require a newer Go than go.mod to build itself.
+          GOTOOLCHAIN: auto
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: govulncheck
+        run: govulncheck ./...
+
+  installers:
+    name: installers
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Postinstall script tests
+        run: node --test npm/ledgerdb/test/postinstall.test.js packages/sdk-typescript/test/postinstall.test.js

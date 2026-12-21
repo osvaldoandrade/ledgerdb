@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -28,6 +28,10 @@ type IndexSyncResult struct {
 	DocsDeleted  int
 	Collections  int
 	LastCommit   string
+	// UniqueViolations is the number of duplicate keys currently recorded for
+	// unique index specs (ledger_index_violations). Uniqueness is not enforced
+	// at write time; the sidecar reports violations instead of failing.
+	UniqueViolations int
 }
 
 type IndexedDoc struct {
@@ -138,7 +142,7 @@ func (c *Client) QueryPaginated(ctx context.Context, query string, args []any, c
 	if err != nil {
 		return nil, "", err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	cols, err := rows.Columns()
 	if err != nil {
@@ -216,10 +220,10 @@ func (c *Client) GetIndexed(ctx context.Context, collection, docID string) (Inde
 	if err != nil {
 		return IndexedDoc{}, err
 	}
-	table := tableNameForCollection(collection)
+	table := sqliteindex.TableNameForCollection(collection)
 	stmt := fmt.Sprintf(
 		`SELECT doc_id, payload, tx_hash, tx_id, op, schema_version, updated_at, deleted FROM %s WHERE doc_id = ?`,
-		quoteIdent(table),
+		sqliteindex.QuoteIdent(table),
 	)
 	var payload []byte
 	var schemaVersion sql.NullString
@@ -275,6 +279,205 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 	if err != nil {
 		return IndexSyncResult{}, err
 	}
+	return toIndexSyncResult(result), nil
+}
+
+// watchMaxBackoff caps the retry delay after consecutive sync failures
+// (unless Index.Interval is longer, which is then used as is).
+const watchMaxBackoff = time.Minute
+
+// watchState is one running index watch.
+type watchState struct {
+	cancel context.CancelFunc
+	// done is closed after the loop has returned and closed both channels.
+	done chan struct{}
+	// results and errs hold at most one pending value each; the loop never
+	// blocks on them (see offerResult and offerError).
+	results chan IndexSyncResult
+	errs    chan error
+}
+
+func newWatchState(cancel context.CancelFunc) *watchState {
+	return &watchState{
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		results: make(chan IndexSyncResult, 1),
+		errs:    make(chan error, 1),
+	}
+}
+
+// finished reports whether the loop has exited (its context was canceled).
+func (w *watchState) finished() bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// watchLoopConfig is the subset of IndexConfig that drives the loop.
+type watchLoopConfig struct {
+	interval    time.Duration
+	jitter      time.Duration
+	maxBackoff  time.Duration
+	emit        bool
+	onlyChanges bool
+}
+
+// retryDelay returns the wait before the next sync after failures
+// consecutive failures: the poll interval, doubled per extra failure and
+// capped at maxBackoff (never shorter than the interval itself).
+func (cfg watchLoopConfig) retryDelay(failures int) time.Duration {
+	delay := cfg.interval
+	limit := max(cfg.maxBackoff, cfg.interval)
+	for i := 1; i < failures && delay < limit; i++ {
+		delay *= 2
+	}
+	return min(delay, limit)
+}
+
+// StartIndexWatch starts a polling loop that keeps SQLite in sync until ctx
+// is canceled or StopIndexWatch (or Close) is called.
+//
+// Sync failures do not stop the loop: each one is reported on WatchErrors and
+// retried with exponential backoff (starting at Index.Interval, capped at one
+// minute). The loop never waits for consumers: unread values are coalesced
+// (see WatchResults and WatchErrors), so reading the channels is optional.
+func (c *Client) StartIndexWatch(ctx context.Context) error {
+	if c.cfg.Index.Interval <= 0 {
+		return fmt.Errorf("index watch interval must be > 0")
+	}
+	if c.cfg.Index.Jitter < 0 {
+		return fmt.Errorf("index watch jitter must be >= 0")
+	}
+
+	// Hold the lock for the whole start so concurrent calls cannot both start
+	// a loop.
+	c.watchMu.Lock()
+	defer c.watchMu.Unlock()
+	if c.watch != nil {
+		if !c.watch.finished() {
+			return ErrWatchRunning
+		}
+		// The previous loop ended because its parent context was canceled.
+		c.watch.cancel()
+		c.watch = nil
+	}
+
+	service, opts, err := c.indexSyncService()
+	if err != nil {
+		return err
+	}
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	w := newWatchState(cancel)
+	cfg := watchLoopConfig{
+		interval:    c.cfg.Index.Interval,
+		jitter:      c.cfg.Index.Jitter,
+		maxBackoff:  watchMaxBackoff,
+		emit:        c.cfg.Index.EmitResults,
+		onlyChanges: c.cfg.Index.OnlyChanges,
+	}
+	repoPath := c.cfg.RepoPath
+	syncOnce := func(ctx context.Context) (indexapp.SyncResult, error) {
+		return service.Sync(ctx, repoPath, opts)
+	}
+	go runWatchLoop(watchCtx, cfg, syncOnce, w)
+
+	c.watch = w
+	return nil
+}
+
+// runWatchLoop syncs until ctx is canceled. It only ever blocks inside
+// syncOnce and while waiting for the next round, both of which honor ctx, so
+// canceling ctx always ends it promptly.
+func runWatchLoop(ctx context.Context, cfg watchLoopConfig, syncOnce func(context.Context) (indexapp.SyncResult, error), w *watchState) {
+	defer close(w.done)
+	defer close(w.errs)
+	defer close(w.results)
+
+	failures := 0
+	for {
+		result, err := syncOnce(ctx)
+		if ctx.Err() != nil {
+			// Errors caused by the cancellation itself are not failures.
+			return
+		}
+		if err != nil {
+			failures++
+			offerError(w.errs, err)
+		} else {
+			failures = 0
+			if cfg.emit && (!cfg.onlyChanges || hasIndexChanges(result)) {
+				offerResult(w.results, toIndexSyncResult(result))
+			}
+		}
+
+		wait := cfg.retryDelay(failures)
+		if cfg.jitter > 0 {
+			wait += time.Duration(rand.Int64N(int64(cfg.jitter)))
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// offerResult delivers result without blocking. When an unread result is
+// pending, the two are merged so counters keep adding up. Only the loop
+// sends on results, so after draining the pending value the send succeeds.
+func offerResult(results chan IndexSyncResult, result IndexSyncResult) {
+	for {
+		select {
+		case results <- result:
+			return
+		default:
+		}
+		select {
+		case pending := <-results:
+			result = mergeIndexSyncResults(pending, result)
+		default:
+		}
+	}
+}
+
+// offerError delivers err without blocking, replacing an unread (older) error.
+func offerError(errs chan error, err error) {
+	for {
+		select {
+		case errs <- err:
+			return
+		default:
+		}
+		select {
+		case <-errs: //nolint:errcheck // dropping the stale error to keep only the latest
+		default:
+		}
+	}
+}
+
+// mergeIndexSyncResults folds a newer summary into an unread older one.
+func mergeIndexSyncResults(older, newer IndexSyncResult) IndexSyncResult {
+	return IndexSyncResult{
+		Reset:        older.Reset || newer.Reset,
+		Fetched:      older.Fetched || newer.Fetched,
+		Commits:      older.Commits + newer.Commits,
+		TxsApplied:   older.TxsApplied + newer.TxsApplied,
+		DocsUpserted: older.DocsUpserted + newer.DocsUpserted,
+		DocsDeleted:  older.DocsDeleted + newer.DocsDeleted,
+		// Distinct collections cannot be summed across syncs.
+		Collections:      max(older.Collections, newer.Collections),
+		LastCommit:       newer.LastCommit,
+		UniqueViolations: newer.UniqueViolations,
+	}
+}
+
+func toIndexSyncResult(result indexapp.SyncResult) IndexSyncResult {
 	return IndexSyncResult{
 		Reset:        result.Reset,
 		Fetched:      result.Fetched,
@@ -284,114 +487,53 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 		DocsDeleted:  result.DocsDeleted,
 		Collections:  result.Collections,
 		LastCommit:   result.LastCommit,
-	}, nil
+
+		UniqueViolations: result.UniqueViolations,
+	}
 }
 
-// StartIndexWatch starts a polling loop to keep SQLite in sync.
-func (c *Client) StartIndexWatch(ctx context.Context) error {
-	if c.cfg.Index.Interval <= 0 {
-		return fmt.Errorf("index watch interval must be > 0")
-	}
-	if c.cfg.Index.Jitter < 0 {
-		return fmt.Errorf("index watch jitter must be >= 0")
-	}
-	c.watchMu.Lock()
-	if c.watchCancel != nil {
-		c.watchMu.Unlock()
-		return ErrWatchRunning
-	}
-	c.watchMu.Unlock()
-
-	service, opts, err := c.indexSyncService()
-	if err != nil {
-		return err
-	}
-
-	watchCtx, cancel := context.WithCancel(ctx)
-	results := make(chan IndexSyncResult, 1)
-	errs := make(chan error, 1)
-
-	go func() {
-		defer close(results)
-		defer close(errs)
-
-		rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-		for {
-			result, err := service.Sync(watchCtx, c.cfg.RepoPath, opts)
-			if err != nil {
-				if !errors.Is(err, context.Canceled) {
-					errs <- err
-				}
-				return
-			}
-
-			if c.cfg.Index.EmitResults && (!c.cfg.Index.OnlyChanges || hasIndexChanges(result)) {
-				results <- IndexSyncResult{
-					Reset:        result.Reset,
-					Fetched:      result.Fetched,
-					Commits:      result.Commits,
-					TxsApplied:   result.TxsApplied,
-					DocsUpserted: result.DocsUpserted,
-					DocsDeleted:  result.DocsDeleted,
-					Collections:  result.Collections,
-					LastCommit:   result.LastCommit,
-				}
-			}
-
-			wait := c.cfg.Index.Interval
-			if c.cfg.Index.Jitter > 0 {
-				wait += time.Duration(rng.Int63n(int64(c.cfg.Index.Jitter)))
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case <-watchCtx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
-	}()
-
-	c.watchMu.Lock()
-	c.watchCancel = cancel
-	c.watchErr = errs
-	c.watchResults = results
-	c.watchMu.Unlock()
-	return nil
-}
-
-// WatchResults returns a channel that emits index sync summaries.
+// WatchResults returns the channel of index sync summaries of the current
+// watch, or nil when none was started or after StopIndexWatch (receiving from
+// nil blocks forever). It holds at most one unread summary: when the consumer
+// falls behind, newer summaries are merged into it (counters summed, flags
+// OR-ed, LastCommit newest, Collections the largest per-sync count) instead
+// of blocking the watch. The channel is closed when the watch stops.
 func (c *Client) WatchResults() <-chan IndexSyncResult {
 	c.watchMu.Lock()
 	defer c.watchMu.Unlock()
-	return c.watchResults
+	if c.watch == nil {
+		return nil
+	}
+	return c.watch.results
 }
 
-// WatchErrors returns a channel that emits watch errors.
+// WatchErrors returns the channel of sync failures of the current watch, or
+// nil when none was started or after StopIndexWatch. Failures do not stop the
+// watch, which keeps retrying with backoff. It holds at most one unread
+// failure, the most recent one. The channel is closed when the watch stops.
 func (c *Client) WatchErrors() <-chan error {
 	c.watchMu.Lock()
 	defer c.watchMu.Unlock()
-	return c.watchErr
+	if c.watch == nil {
+		return nil
+	}
+	return c.watch.errs
 }
 
-// StopIndexWatch stops the watch loop.
+// StopIndexWatch stops the watch loop and waits for it to exit. It never
+// waits for channel consumers; an in-flight sync is interrupted through its
+// context. Sync failures are reported only on WatchErrors, so it returns nil.
 func (c *Client) StopIndexWatch() error {
 	c.watchMu.Lock()
-	cancel := c.watchCancel
-	errs := c.watchErr
-	c.watchCancel = nil
-	c.watchErr = nil
-	c.watchResults = nil
+	w := c.watch
+	c.watch = nil
 	c.watchMu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	if w == nil {
+		return nil
 	}
-	if errs != nil {
-		if err := <-errs; err != nil && !errors.Is(err, context.Canceled) {
-			return err
-		}
-	}
+	w.cancel()
+	<-w.done
 	return nil
 }
 
@@ -418,12 +560,4 @@ func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions
 
 func hasIndexChanges(result indexapp.SyncResult) bool {
 	return result.Commits > 0 || result.TxsApplied > 0 || result.DocsUpserted > 0 || result.DocsDeleted > 0
-}
-
-func tableNameForCollection(collection string) string {
-	return "collection_" + collection
-}
-
-func quoteIdent(name string) string {
-	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }

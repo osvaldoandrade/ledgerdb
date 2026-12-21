@@ -36,8 +36,42 @@ type Config struct {
 	SignKey      string
 	StreamLayout StreamLayout
 	HistoryMode  HistoryMode
-	Index        IndexConfig
+	// Durability controls how writes reach stable storage. The SDK default
+	// is DurabilityOrdered: the repository is never corrupted, but a sudden
+	// power loss may lose the last acknowledged writes. DurabilityFull makes
+	// every acknowledged write survive a power loss, at the cost of one
+	// device flush per write (5-9 ms on Apple SSDs). DurabilityRelaxed only
+	// keeps the ref update atomic (bulk imports, tests). The CLI and
+	// `ledgerdb serve` default to full.
+	Durability Durability
+	Index      IndexConfig
 }
+
+// Durability selects how writes reach stable storage.
+type Durability string
+
+// DefaultDurability is the durability of a client whose Config leaves it
+// empty.
+const DefaultDurability = DurabilityOrdered
+
+// sdkDurability applies the SDK default to an empty setting.
+func sdkDurability(d Durability) Durability {
+	if strings.TrimSpace(string(d)) == "" {
+		return DefaultDurability
+	}
+	return d
+}
+
+const (
+	// DurabilityFull orders a write's objects before its ref and flushes
+	// the device once per write before acknowledging it.
+	DurabilityFull Durability = "full"
+	// DurabilityOrdered keeps the ordering of DurabilityFull without the
+	// device flush: never corrupts, may lose the last writes on power loss.
+	DurabilityOrdered Durability = "ordered"
+	// DurabilityRelaxed keeps the ref update atomic without flushing objects.
+	DurabilityRelaxed Durability = "relaxed"
+)
 
 // IndexConfig configures the SQLite sidecar and watch behavior.
 type IndexConfig struct {

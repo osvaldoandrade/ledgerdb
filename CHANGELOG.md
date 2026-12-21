@@ -1,0 +1,259 @@
+# Changelog
+
+All notable changes to LedgerDB are recorded here. Releases are cut from tags
+(`vX.Y.Z`); every entry that touches a surface listed in
+[Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract)
+is called out under **Storage contract**.
+
+## v0.3.0 — 2026-12-21
+
+### Upgrading from v0.2.x
+
+- Consumers that fingerprint an empty sidecar, by hash or by its 20,480-byte
+  size, must update the fingerprint (see **Storage contract**).
+- Ref compare-and-swap contention and "repository is busy" now exit 4
+  (`conflict`, `retryable: true`) instead of 1.
+- Building the module or the Go SDK requires Go ≥ 1.26; release binaries are
+  unaffected.
+- Collection names must be a single portable path component (see **Storage
+  contract**).
+
+### Security
+
+- **Go 1.26 (toolchain go1.26.12) and patched dependencies** (go-git v5.19.2,
+  go-billy v5.9.2, golang.org/x/net v0.65.0, golang.org/x/crypto v0.62.0,
+  circl v1.6.5). `govulncheck` reported 68 reachable vulnerabilities on Go 1.25
+  (end of life) and the old modules — among them `net/http`, `crypto/tls` and
+  `crypto/x509` — and reports none now. Building the module or the Go SDK now
+  requires Go ≥ 1.26 (`GOTOOLCHAIN=auto` downloads it); binaries are
+  unaffected.
+- The npm and TypeScript SDK installers no longer forward credentials when a
+  download redirects to another host, refuse HTTP downgrades, and the
+  TypeScript installer verifies SHA-256 checksums.
+
+### Fixed (data safety)
+
+- **`status` reports the ledger head on repositories created by older
+  releases** (their `HEAD` points at a `refs/heads/master` that never exists).
+- **Synchronization no longer discards unpublished local commits.** `Fetch`
+  used the refspec `+refs/heads/*:refs/heads/*`, force-overwriting local
+  `main` before every auto-synced write and on every `index watch --fetch`
+  cycle: offline writes, rejected pushes and writes racing another process
+  were silently dropped (a racing writer could even be told the write
+  succeeded). Fetch now updates only `refs/remotes/origin/main` and
+  fast-forwards `main` with compare-and-swap when that is safe.
+- **Concurrent first writes are no longer lost.** The first commit on an
+  empty repository had no compare-and-swap: in a reproduction, 7 of 8
+  concurrent writers were acknowledged and their commits lost. The ref is now
+  moved with git's lockfile protocol (`main.lock`, compare, write, fsync,
+  rename), which also interoperates with git processes and cannot leave an
+  empty or torn ref after a crash. Every move is recorded in the reflog.
+- **`maintenance gc` can no longer corrupt the repository.** It defaulted to
+  `--prune=now` and ran without coordinating with writers, deleting objects of
+  in-flight writes (`git fsck`: invalid sha1 pointer). gc now runs under an
+  exclusive repository lock that writers share, and defaults to git's 2-week
+  prune expiry.
+- **Amend mode no longer loses concurrent updates.** Writes declare the stream
+  head they read (`ExpectedStreamHead`) and fail with a conflict when it moved.
+- **An empty `refs/heads/main` no longer silently starts a new history.**
+- **Index sync no longer loads the whole state into memory.** State-mode syncs
+  stream changes in bounded batches (2,000 docs / 32 MiB per SQLite
+  transaction); a one-year workload previously peaked at ~1.7 GiB RSS.
+- **A document written again after a delete is readable through the history
+  fallback** (it returned "document deleted").
+- **`truncate --before <unix seconds>` is no longer read as nanoseconds**
+  (it pointed to 1970); integers are interpreted by magnitude (s, ms, µs, ns).
+- **Backups no longer report success while corrupt.** Archives are streamed,
+  every close/sync error is checked, and the file is written to a temporary
+  path and renamed, so a failed backup never replaces a good one. Archives now
+  include `collections/` and `migrations/`, and the sidecar is copied with
+  `VACUUM INTO` (a live WAL sidecar was previously copied without its
+  committed rows). Archive format v2 lists every file with its SHA-256;
+  `restore` reads v1 and v2 and verifies every hash before writing.
+- **Missing `db.yaml` no longer switches a repository to the flat layout.**
+  The format is detected from the tree; clones write the detected `db.yaml`.
+  `ledgerdb clone` of a repository created by `ledgerdb init` works again
+  (it targeted `refs/heads/master`).
+- **Numbers keep their exact text.** JSON canonicalization no longer rewrites
+  integers above 2^53 or long decimals through float64.
+
+### Added
+
+- CI on every pull request (`.github/workflows/ci.yml`): golangci-lint v2 over
+  the whole module, race-enabled tests and offline shell suites on Linux and
+  macOS, Windows build/vet, govulncheck, installer tests. Contract tests
+  (`internal/cli/contract_test.go`) freeze the CLI JSON shapes, exit codes,
+  tree layout and sidecar schema that consumers rely on; additive changes are
+  recorded with `-update`, breaking ones fail.
+- `ledgerdb version [--json]` (version, commit, build date stamped at build
+  time by the release workflow, the Makefile and `install.sh`).
+- **`ledgerdb sync [--on-conflict fail|theirs|ours]`** and Go SDK
+  `Client.Sync`: fetch, replay local-only commits on top of the remote (tx
+  blobs reused byte for byte, chains stay valid), push, with bounded retries.
+  Same-document conflicts preserve the local commits under
+  `refs/ledgerdb/conflicts/<timestamp>` and report the documents.
+- **`collection apply --enforce-schema[=false]`**: opt-in, per-collection
+  validation of puts, patches and reverts against the collection JSON schema
+  (numbers validated without float rounding); accepted transactions record
+  `schema_version` (`sha256:<16 hex>`). Re-applying a schema without the flag
+  keeps the current policy. Go SDK: `ErrSchemaViolation`.
+- Error JSON gains `retryable` and, for sync conflicts, `details`
+  (`docs`, `conflicts_ref`, `local_head`, `remote_head`).
+- `--durability full|ordered|relaxed` (env `LEDGERDB_DURABILITY`, Go SDK
+  `Config.Durability`). All levels move the ref with git's lockfile protocol.
+  The CLI and `serve` default to `full`; the Go SDK defaults to `ordered`
+  (`ledgerdbsdk.DefaultDurability`), set `Config.Durability` to
+  `DurabilityFull` where every acknowledged write must survive a power loss.
+  `full` orders a write's pack and new ref value with one write
+  barrier before the ref moves and flushes the device once (F_FULLFSYNC on
+  macOS) before acknowledging, so an acknowledged write survives a power
+  loss. `ordered` keeps the barrier and skips the device flush: a crash never
+  corrupts the repository, the last writes before a power loss may be lost
+  (SQLite's default guarantee on macOS). `relaxed` keeps the atomic ref update
+  only (bulk imports).
+- `maintenance run --json`, the Go SDK maintenance stats and the maintenance
+  record report `pending_objects`: loose objects plus the objects outside the
+  largest pack, i.e. what maintenance would consolidate.
+- `index sync|watch --batch-docs`, `--auto-rebuild`;
+  `index watch --exit-after-errors`. Metrics
+  `ledgerdb_index_last_success_timestamp_seconds` and
+  `ledgerdb_index_unique_violations`.
+- **`ledgerdb serve --stdio`**: a resident process speaking JSON Lines
+  (`{id, args, stdin?}` → `{id, exit_code, stdout, stderr}`) that runs CLI
+  commands in-process with the repository handle and pack indexes kept warm.
+  `--index-db` keeps the SQLite sidecar at `main` after every write
+  (write-through), and idle auto-maintenance packs loose objects. On the
+  one-year scale workload a `doc get` through `serve` takes 0.3 ms (p50),
+  against about 10 ms for a one-shot CLI call.
+- **`ledgerdb maintenance run`** (`--full`, `--fsck`, `--db`): pack-refs,
+  reflog expiry, geometric repack, safe prune (2 weeks), optional fsck and
+  SQLite checkpoint/optimize, under the exclusive repository lock; records
+  `ledgerdb-maintenance.json`.
+- **`ledgerdb doctor`**: health report (main ref, manifest, loose objects,
+  packs, stale locks, `gc.auto`, remote divergence, sidecar lag, last
+  maintenance) with exit codes 0/1/2.
+- Go SDK: `Client.Maintain`, `Client.Doctor`. TypeScript SDK: resident mode
+  over `serve --stdio` by default (falls back to one process per call on older
+  binaries), plus `maintain()`, `doctor()`, `close()` and
+  `LedgerDBCommandError` with `exitCode`/`kind`.
+- `integrity verify --incremental` (only streams changed since
+  `refs/ledgerdb/verified`), `--since <commit>`, `--workers`, and
+  `--fail-on-issues` (exit 4 when issues are found; the default still exits 0).
+  `--deep` now also checks that `state/` matches the rebuilt document
+  (`state_mismatch`).
+- `ledgerdb backup verify <file>`: validates hashes, restores into a temporary
+  directory and runs a deep integrity verify.
+- `ledgerdb repair manifest [--layout] [--history-mode] [--force]`.
+- `ledgerdb --version`.
+- Scale harness (`bench/scale`, build tag `scale`) reproducing the measured
+  team workload; nightly `scale` job in `bench.yml`.
+
+### Changed
+
+- Packed objects are read by LedgerDB's own pack reader
+  (`internal/infra/packread`), which binary searches the pack indexes on disk
+  and inflates only the requested object and its delta bases. go-git decoded
+  every pack index and built a reverse map of every packed object on the first
+  packed read (or existence check) of each process, so every one-shot call,
+  reads and writes alike, paid time and memory proportional to the age of the
+  repository. Loose objects, alternates and anything the reader does not
+  handle still go through go-git. Reads look in packs before loose objects,
+  as git does.
+- Writes store the objects they create in one pack per write
+  (`objects/pack/pack-<sha1>.{pack,idx}`) instead of about 17 loose files.
+  Small packs are merged by compaction: geometric (factor 2, the policy of
+  `git repack --geometric=2`), by copying compressed entries without
+  recompressing them (each checked against its CRC32), without an exclusive
+  lock, inline in one-shot CLI calls and on a background goroutine in the Go
+  SDK and `serve`. Packs of 256 MiB and more are left to maintenance, which
+  still delta-compresses history.
+- Full durability costs 4 writeouts, one barrier and one device flush per
+  write, instead of a writeout per object and per object directory (about
+  35), one barrier and two device flushes for the ref: the ref lock is taken
+  (and its new value written out) before the objects are published, so the
+  barrier that orders the pack also orders the ref value.
+- `serve`'s idle auto-maintenance triggers on pending objects (loose objects
+  and objects outside the largest pack) instead of loose objects only;
+  `--maintenance-loose-threshold` keeps its name.
+- modernc.org/sqlite v1.64.0 (SQLite 3.54.1). Its libc no longer parses
+  `/etc/services` when a process starts: package initialization of the CLI
+  went from 11 ms to 5 ms (median of 25 runs), on every call.
+- Measured on the scale harness workload (one CLI process per call, each
+  binary writing to its own copy of the repository, macOS):
+
+  | Operation | 1 month, before → now | 1 year, before → now |
+  | --- | --- | --- |
+  | `doc get` | 43 ms / 78 MiB → 12 ms / 19 MiB | 510 ms / 521 MiB → 13 ms / 19 MiB |
+  | `doc put` (now with `full` durability) | 28–79 ms / 24–80 MiB → 25 ms / 22 MiB | 994 ms / 552 MiB → 27 ms / 22 MiB |
+  | `index sync` (full rebuild) | 2.3 s / 314 MiB → 0.8 s / 139 MiB | — |
+
+  In a long-lived Go process (steady state, one month, interleaved runs) a put
+  takes 3.5 ms with `ordered` and 12.5 ms with `full`, against 10.9 ms before
+  without any flush: `full` is the only level that flushes the device, which
+  is what surviving a power loss costs on Apple SSDs (5–9 ms per write). The
+  rebuilt sidecar is byte-for-byte the same document set.
+- Releases are cut from `vX.Y.Z` tags (or a manual run of the release
+  workflow); merging to `main` no longer publishes a release and an npm
+  package. Pre-release tags publish to npm under `next`.
+- Exit codes: ref compare-and-swap contention and "repository is busy" are now
+  `conflict` (exit 4, `retryable: true`) instead of internal (exit 1); schema
+  violations, invalid `--durability`, ambiguous repository format and
+  `--sidecar-path` without `--include-sidecar` are validation errors (exit 2).
+- Auto-sync (`doc put/patch/delete/revert`, SDK `AutoSync`) is now
+  safe fetch → write → sync. The system-git push fallback never reads stdin
+  or prompts, captures its output, and no longer writes upstream config.
+- Writes hold a shared repository lock (`ledgerdb.lock`); gc, maintenance and
+  truncate hold it exclusively. `init` and `clone` set `gc.auto=0`,
+  `receive.autogc=false` and `core.logAllRefUpdates=true`, and `init` points
+  `HEAD` at `refs/heads/main` (it pointed at a `master` that never exists).
+- A put writes each touched tree once (13 trees instead of 26 in the sharded
+  layout); every object a write creates is reachable.
+- Put and delete store the `state/` entry with the same bytes as the stream
+  transaction (one git blob instead of two). `doc get` therefore returns the
+  same `tx_hash` the write returned.
+- `index watch` keeps running across transient errors (exponential backoff up
+  to 1 minute) and exits 0 on SIGINT/SIGTERM. `ledgerdb_replication_lag_seconds`
+  now means seconds since the last successful sync.
+- `unique` index specs no longer block the sidecar: duplicates are recorded in
+  `ledger_index_violations` (uniqueness is not enforced at write time).
+- The SQLite sidecar always uses WAL with a 5 s busy timeout, so readers no
+  longer make a sync fail. A `--db` path containing `?` is rejected.
+- Repository handles are cached per process (Go SDK, `serve`, `index watch`):
+  decoded objects stay cached, and a repack or compaction done by another
+  process is detected and picked up transparently.
+- History reads are lazy: rehydration starts at the newest snapshot, so
+  `maintenance snapshot` now bounds replay cost (1000 patches + snapshot:
+  47 ms → 1 ms for the fallback read) and `doc log` pages read O(limit)
+  transactions (cursor v2; v1 cursors are still accepted).
+- `maintenance snapshot` counts transactions since the newest snapshot, so a
+  second run no longer snapshots the same stream again.
+- `truncate` says what it does: it records a plan and branches and removes no
+  data (`status: "plan recorded (no data removed)"`).
+- Go SDK index watch never blocks on unread result/error channels, retries
+  transient errors with backoff, and `StopIndexWatch`/`Close` cannot deadlock.
+
+### Storage contract
+
+- A freshly created sidecar has different bytes (WAL journal mode,
+  `ledger_index_meta`, `ledger_index_violations`). Consumers that fingerprint an
+  empty `index.db` must update the fingerprint and any size limit. The sidecar
+  left by an `index sync` that fails before opening the repository is now
+  28,672 bytes, SHA-256
+  `507da1b3a0c7f51e4a3e09d74aa35fe63065eeb1dcc8041a27de96b834b2fdd2`, with no
+  `-wal`/`-shm` files (it was 20,480 bytes, `a83e00a6…`). A consumer
+  that checks for an empty sidecar by hash or by a 20,480-byte size limit must
+  update both. The file header records the version of the SQLite library
+  that wrote it, so the hash changes with every SQLite upgrade; checking that
+  the sidecar holds no documents is more robust than a hash.
+- Writes add packs instead of loose objects. Both files are the standard
+  version 2 formats (the index is byte-for-byte what `git index-pack` writes
+  for the same pack) and every git and go-git reader handles them. Tools that
+  decide when to gc by counting loose objects must count packs too
+  (`pending_objects`).
+- `state/` entries written by put/delete now carry `parent_hash` (same bytes as
+  the stream transaction). Readers ignore it.
+- `doctor`'s `packs` check warns at 64 packs and is critical at 256 (every
+  write adds a pack; compaction keeps a few dozen).
+- Collection names must be a single portable path component: no `/`, `\`,
+  control characters, exotic Unicode spaces, or leading/trailing spaces;
+  at most 128 bytes.

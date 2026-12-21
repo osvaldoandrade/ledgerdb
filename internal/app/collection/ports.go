@@ -17,3 +17,9 @@ type SchemaValidator interface {
 type Store interface {
 	WriteSchema(ctx context.Context, repoPath, collection string, schema []byte, indexes []domain.IndexSpec) error
 }
+
+// PolicyStore persists per-collection write policies.
+type PolicyStore interface {
+	ReadCollectionPolicy(ctx context.Context, repoPath, collection string) (domain.CollectionPolicy, error)
+	WriteCollectionPolicy(ctx context.Context, repoPath, collection string, policy domain.CollectionPolicy) error
+}

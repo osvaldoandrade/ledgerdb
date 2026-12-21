@@ -6,10 +6,9 @@ import (
 	"fmt"
 	"io"
 
-	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
-	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
 )
 
 func (s *Store) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]byte, error) {
@@ -20,10 +19,11 @@ func (s *Store) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]by
 		return nil, inspectapp.ErrInvalidHash
 	}
 
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
+		return nil, err
 	}
+	defer release()
 
 	hash := plumbing.NewHash(objectHash)
 	blob, err := repo.BlobObject(hash)

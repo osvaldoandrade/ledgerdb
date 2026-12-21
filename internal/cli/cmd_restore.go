@@ -20,13 +20,22 @@ func newRestoreCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "restore",
 		Short: "Restore a repository from a sealed tar.gz backup",
+		Long: `Restore a repository from a backup archive (format v1 or v2).
+
+Every hash recorded in the archive is checked before anything is written. The
+git data, db.yaml, collections/ and migrations/ are restored into an empty or
+new --target directory and "integrity verify --deep" runs on the result unless
+--skip-verify is given; on any failure the target is cleaned up again.
+
+The SQLite sidecar is never restored, even when the archive contains one:
+rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			verifier := integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
 			service := drapp.NewRestoreService(store, verifier, platform.RealClock{})
 
 			if skipVerify {
-				fmt.Fprintln(cmd.ErrOrStderr(), "warning: --skip-verify disables post-restore integrity verification")
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --skip-verify disables post-restore integrity verification")
 			}
 
 			var result drapp.RestoreResult
@@ -62,6 +71,28 @@ type restoreOutput struct {
 	Streams          int    `json:"streams"`
 	IntegrityValid   int    `json:"integrity_valid"`
 	IntegritySkipped bool   `json:"integrity_skipped"`
+	FormatVersion    int    `json:"format_version"`
+	VerifiedFiles    int    `json:"verified_files"`
+	// RestoredFiles is always an array; it is empty when the archive held
+	// no repository files.
+	RestoredFiles []string `json:"restored_files"`
+	// SidecarRestored is always false: the index is rebuilt, never restored.
+	SidecarRestored bool     `json:"sidecar_restored"`
+	SidecarInBackup bool     `json:"sidecar_in_backup"`
+	Notes           []string `json:"notes"`
+}
+
+func restoreNotes(result drapp.RestoreResult) []string {
+	rebuild := fmt.Sprintf("ledgerdb index sync --repo %s --db <path>", result.TargetPath)
+	note := "SQLite sidecar not restored (it is rebuildable): run " + rebuild
+	if result.SidecarInBackup {
+		note = "the archive contains a SQLite sidecar, which is never restored (it is rebuildable): run " + rebuild
+	}
+	notes := []string{note}
+	if result.FormatVersion == drapp.BackupFormatV1 {
+		notes = append(notes, "format v1 archive: only the bundle is hash-protected, and v1 backups did not include collections/ or migrations/")
+	}
+	return notes
 }
 
 func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON bool) error {
@@ -73,6 +104,11 @@ func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON b
 			Streams:          result.Streams,
 			IntegrityValid:   result.IntegrityValid,
 			IntegritySkipped: result.IntegritySkipped,
+			FormatVersion:    result.FormatVersion,
+			VerifiedFiles:    result.VerifiedFiles,
+			RestoredFiles:    append([]string{}, result.RestoredFiles...),
+			SidecarInBackup:  result.SidecarInBackup,
+			Notes:            restoreNotes(result),
 		}
 		encoder := json.NewEncoder(out)
 		encoder.SetIndent("", "  ")
@@ -80,14 +116,25 @@ func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON b
 	}
 
 	ui := newRenderer(out, asJSON)
-	if err := writeKV(out, ui, "Target", result.TargetPath); err != nil {
-		return err
-	}
-	if err := writeKV(out, ui, "Bundle Hash", result.BundleHash); err != nil {
-		return err
-	}
+	integrity := fmt.Sprintf("%d/%d valid", result.IntegrityValid, result.Streams)
 	if result.IntegritySkipped {
-		return writeKV(out, ui, "Integrity", ui.warn("skipped"))
+		integrity = ui.warn("skipped")
 	}
-	return writeKV(out, ui, "Integrity", fmt.Sprintf("%d/%d valid", result.IntegrityValid, result.Streams))
+	rows := [][2]string{
+		{"Target", result.TargetPath},
+		{"Bundle Hash", result.BundleHash},
+		{"Format", fmt.Sprintf("v%d (%d files hashed)", result.FormatVersion, result.VerifiedFiles)},
+		{"Restored Files", fmt.Sprintf("%d", len(result.RestoredFiles))},
+		{"Integrity", integrity},
+		{"Sidecar", ui.warn("not restored")},
+	}
+	if err := writeBackupRows(out, ui, rows); err != nil {
+		return err
+	}
+	for _, note := range restoreNotes(result) {
+		if _, err := fmt.Fprintf(out, "%s %s\n", ui.dim("note:"), note); err != nil {
+			return err
+		}
+	}
+	return nil
 }

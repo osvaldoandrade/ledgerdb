@@ -27,20 +27,32 @@ type Metrics struct {
 
 	txApplied        *prometheus.CounterVec
 	syncErrors       *prometheus.CounterVec
-	replicationLag   prometheus.Gauge
+	replicationLag   prometheus.GaugeFunc
+	lastSuccess      prometheus.Gauge
+	uniqueViolations prometheus.Gauge
 	syncDuration     prometheus.Histogram
 	casRetriesTotal  prometheus.Counter
-	lastFetchObserve time.Time
-	mu               sync.Mutex
+
+	clock func() time.Time
+	mu    sync.Mutex
+	// caughtUpAt is when the index last caught up with the head it observed:
+	// the end of the last successful sync, or the creation of Metrics before
+	// the first one.
+	caughtUpAt time.Time
 }
 
 // NewMetrics returns a Metrics instance with its collectors registered against
 // a private Registry. Construction does not bind any sockets; call
 // (*Metrics).Server to obtain an HTTP server.
 func NewMetrics() *Metrics {
+	return newMetrics(time.Now)
+}
+
+func newMetrics(clock func() time.Time) *Metrics {
 	registry := prometheus.NewRegistry()
 	metrics := &Metrics{
 		registry: registry,
+		clock:    clock,
 		txApplied: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "ledgerdb_tx_applied_total",
@@ -55,9 +67,13 @@ func NewMetrics() *Metrics {
 			},
 			[]string{"collection", "reason"},
 		),
-		replicationLag: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "ledgerdb_replication_lag_seconds",
-			Help: "Approximate seconds since the last fetch observed new commits. Zero when the index is current.",
+		lastSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "ledgerdb_index_last_success_timestamp_seconds",
+			Help: "Unix time of the last successful index sync. Zero until the first success.",
+		}),
+		uniqueViolations: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "ledgerdb_index_unique_violations",
+			Help: "Duplicate keys recorded for unique index specs (table ledger_index_violations) after the last successful sync.",
 		}),
 		syncDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "ledgerdb_index_sync_duration_seconds",
@@ -68,12 +84,20 @@ func NewMetrics() *Metrics {
 			Name: "ledgerdb_cas_retries_observed_total",
 			Help: "Best-effort count of CAS retries observed by ledgerdb index watch.",
 		}),
-		lastFetchObserve: time.Now(),
 	}
+	metrics.caughtUpAt = clock()
+	// The lag is computed at scrape time so it keeps growing while syncs fail
+	// or hang, which is exactly when an alert on it must fire.
+	metrics.replicationLag = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "ledgerdb_replication_lag_seconds",
+		Help: "Seconds since the index last caught up with the head it observed (end of the last successful sync; process start before the first). Grows while syncs fail.",
+	}, metrics.lagSeconds)
 	registry.MustRegister(
 		metrics.txApplied,
 		metrics.syncErrors,
 		metrics.replicationLag,
+		metrics.lastSuccess,
+		metrics.uniqueViolations,
 		metrics.syncDuration,
 		metrics.casRetriesTotal,
 	)
@@ -113,18 +137,27 @@ func (m *Metrics) OnSyncDuration(seconds float64) {
 	m.syncDuration.Observe(seconds)
 }
 
-// OnReplicationFetch updates ledgerdb_replication_lag_seconds. When new commits
-// were observed the lag is reset to zero; otherwise it grows monotonically
-// since the last fetch that brought in new commits.
-func (m *Metrics) OnReplicationFetch(commitsObserved int) {
+// OnSyncSuccess records that the index caught up with the head it observed:
+// it resets ledgerdb_replication_lag_seconds and updates the last-success
+// timestamp and the unique violation gauge.
+func (m *Metrics) OnSyncSuccess(result SyncResult) {
+	now := m.clock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if commitsObserved > 0 {
-		m.lastFetchObserve = time.Now()
-		m.replicationLag.Set(0)
-		return
+	m.caughtUpAt = now
+	m.mu.Unlock()
+	m.lastSuccess.Set(float64(now.UnixNano()) / float64(time.Second))
+	m.uniqueViolations.Set(float64(result.UniqueViolations))
+}
+
+func (m *Metrics) lagSeconds() float64 {
+	m.mu.Lock()
+	caughtUpAt := m.caughtUpAt
+	m.mu.Unlock()
+	lag := m.clock().Sub(caughtUpAt).Seconds()
+	if lag < 0 {
+		return 0
 	}
-	m.replicationLag.Set(time.Since(m.lastFetchObserve).Seconds())
+	return lag
 }
 
 // ServerConfig configures how Metrics.Server binds.

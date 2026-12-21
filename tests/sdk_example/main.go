@@ -26,7 +26,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "open: %v\n", err)
 		os.Exit(1)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	if _, err := client.SyncIndex(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "index sync: %v\n", err)
@@ -44,7 +44,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "query: %v\n", err)
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	for rows.Next() {
 		var docID string

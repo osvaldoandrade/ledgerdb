@@ -21,12 +21,16 @@ type PatchService struct {
 	idGen         IDGenerator
 	layout        domain.StreamLayout
 	historyMode   domain.HistoryMode
+	schema        SchemaValidator
+}
+
+// WithSchemaValidator enables schema enforcement for collections that opt in.
+func (s *PatchService) WithSchemaValidator(validator SchemaValidator) *PatchService {
+	s.schema = validator
+	return s
 }
 
 func NewPatchService(writeStore WriteStore, readStore ReadStore, canonicalizer Canonicalizer, encoder Encoder, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *PatchService {
-	if layout == "" {
-		layout = domain.StreamLayoutFlat
-	}
 	layout = domain.NormalizeStreamLayout(layout)
 	historyMode = domain.NormalizeHistoryMode(historyMode)
 	return &PatchService{
@@ -94,16 +98,22 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 		return PutResult{}, err
 	}
 
+	schemaVersion, err := validateDocument(ctx, s.schema, absRepoPath, collection, updatedDoc)
+	if err != nil {
+		return PutResult{}, err
+	}
+
 	txID, err := s.idGen.NewID()
 	if err != nil {
 		return PutResult{}, err
 	}
 
 	tx := domain.Transaction{
-		TxID:       txID,
-		Timestamp:  s.clock.Now().UnixNano(),
-		Collection: collection,
-		DocID:      docID,
+		TxID:          txID,
+		Timestamp:     s.clock.Now().UnixNano(),
+		Collection:    collection,
+		DocID:         docID,
+		SchemaVersion: schemaVersion,
 	}
 	if s.historyMode == domain.HistoryModeAmend {
 		snapshot, err := s.canonicalizer.Canonicalize(ctx, updatedDoc)
@@ -129,15 +139,18 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 		return PutResult{}, err
 	}
 	result, err := s.writeStore.PutTx(ctx, TxWrite{
-		RepoPath:     absRepoPath,
-		StreamPath:   streamPath,
-		TxBytes:      encoded,
-		TxHash:       txHash,
-		Tx:           tx,
-		StatePath:    domain.StatePath(s.layout, collection, docID),
-		StateTxBytes: stateEncoded,
-		StateTxHash:  stateHash,
-		StateTx:      stateTx,
+		RepoPath:   absRepoPath,
+		StreamPath: streamPath,
+		TxBytes:    encoded,
+		TxHash:     txHash,
+		Tx:         tx,
+		// The patch was computed from headHash: in amend mode (no ParentHash)
+		// this is what makes a concurrent patch fail instead of being lost.
+		ExpectedStreamHead: headHash,
+		StatePath:          domain.StatePath(s.layout, collection, docID),
+		StateTxBytes:       stateEncoded,
+		StateTxHash:        stateHash,
+		StateTx:            stateTx,
 	})
 	if err != nil {
 		return PutResult{}, err
@@ -173,21 +186,13 @@ func (s *PatchService) loadCurrentDoc(ctx context.Context, repoPath, collection,
 		}
 	}
 
-	txBlobs, err := s.readStore.LoadStreamTxs(ctx, repoPath, streamPath)
+	// No usable state snapshot: replay the stream from the newest snapshot
+	// before headHash (lazily when the store can walk).
+	entries, err := loadHeadChain(ctx, s.readStore, s.decoder, s.hasher, repoPath, streamPath, headHash)
 	if err != nil {
 		return nil, err
 	}
-
-	index, err := buildTxIndex(txBlobs, s.decoder, s.hasher)
-	if err != nil {
-		return nil, err
-	}
-	chain, err := buildTxChain(headHash, index)
-	if err != nil {
-		return nil, err
-	}
-
-	currentDoc, _, err := rehydrateChain(ctx, chain, s.patcher)
+	currentDoc, _, err := rehydrateHead(ctx, entries, s.patcher)
 	if err != nil {
 		return nil, err
 	}

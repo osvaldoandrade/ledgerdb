@@ -17,12 +17,16 @@ type PutService struct {
 	idGen         IDGenerator
 	layout        domain.StreamLayout
 	historyMode   domain.HistoryMode
+	schema        SchemaValidator
+}
+
+// WithSchemaValidator enables schema enforcement for collections that opt in.
+func (s *PutService) WithSchemaValidator(validator SchemaValidator) *PutService {
+	s.schema = validator
+	return s
 }
 
 func NewPutService(store WriteStore, canonicalizer Canonicalizer, encoder Encoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *PutService {
-	if layout == "" {
-		layout = domain.StreamLayoutFlat
-	}
 	layout = domain.NormalizeStreamLayout(layout)
 	historyMode = domain.NormalizeHistoryMode(historyMode)
 	return &PutService{
@@ -61,16 +65,23 @@ func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string
 	}
 
 	streamPath := domain.StreamPath(s.layout, collection, docID)
+	// The head is read in every history mode: append chains the tx to it and
+	// both modes ask PutTx to verify it did not move (no lost updates).
+	headHash, err := s.store.LoadStreamHead(ctx, absRepoPath, streamPath)
+	if err != nil {
+		return PutResult{}, err
+	}
 	parentHash := ""
 	if s.historyMode != domain.HistoryModeAmend {
-		var err error
-		parentHash, err = s.store.LoadStreamHead(ctx, absRepoPath, streamPath)
-		if err != nil {
-			return PutResult{}, err
-		}
+		parentHash = headHash
 	}
 
 	canonical, err := s.canonicalizer.Canonicalize(ctx, payload)
+	if err != nil {
+		return PutResult{}, err
+	}
+
+	schemaVersion, err := validateDocument(ctx, s.schema, absRepoPath, collection, canonical)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -81,13 +92,14 @@ func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string
 	}
 
 	tx := domain.Transaction{
-		TxID:       txID,
-		Timestamp:  s.clock.Now().UnixNano(),
-		Collection: collection,
-		DocID:      docID,
-		Op:         domain.TxOpPut,
-		Snapshot:   canonical,
-		ParentHash: parentHash,
+		TxID:          txID,
+		Timestamp:     s.clock.Now().UnixNano(),
+		Collection:    collection,
+		DocID:         docID,
+		Op:            domain.TxOpPut,
+		Snapshot:      canonical,
+		ParentHash:    parentHash,
+		SchemaVersion: schemaVersion,
 	}
 
 	encoded, err := s.encoder.Encode(tx)
@@ -97,28 +109,19 @@ func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string
 
 	txHash := s.hasher.SumHex(encoded)
 
-	stateTx := tx
-	stateTx.ParentHash = ""
-	stateEncoded := encoded
-	stateTxHash := txHash
-	if tx.ParentHash != "" {
-		stateEncoded, err = s.encoder.Encode(stateTx)
-		if err != nil {
-			return PutResult{}, err
-		}
-		stateTxHash = s.hasher.SumHex(stateEncoded)
-	}
-
+	// The state entry is the stream tx itself (same bytes, ParentHash
+	// included), so git stores one blob for both paths.
 	result, err := s.store.PutTx(ctx, TxWrite{
-		RepoPath:     absRepoPath,
-		StreamPath:   streamPath,
-		TxBytes:      encoded,
-		TxHash:       txHash,
-		Tx:           tx,
-		StatePath:    domain.StatePath(s.layout, collection, docID),
-		StateTxBytes: stateEncoded,
-		StateTxHash:  stateTxHash,
-		StateTx:      stateTx,
+		RepoPath:           absRepoPath,
+		StreamPath:         streamPath,
+		TxBytes:            encoded,
+		TxHash:             txHash,
+		Tx:                 tx,
+		ExpectedStreamHead: expectedStreamHead(headHash),
+		StatePath:          domain.StatePath(s.layout, collection, docID),
+		StateTxBytes:       encoded,
+		StateTxHash:        txHash,
+		StateTx:            tx,
 	})
 	if err != nil {
 		return PutResult{}, err
@@ -132,4 +135,12 @@ func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string
 	}
 
 	return result, nil
+}
+
+// expectedStreamHead maps the head a writer read to TxWrite.ExpectedStreamHead.
+func expectedStreamHead(headHash string) string {
+	if headHash == "" {
+		return ExpectNoStream
+	}
+	return headHash
 }

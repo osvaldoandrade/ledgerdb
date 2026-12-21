@@ -1,34 +1,132 @@
 package gitrepo
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/go-git/go-billy/v5"
+	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/cache"
+	"github.com/go-git/go-git/v5/plumbing/transport"
+	"github.com/go-git/go-git/v5/storage/filesystem"
+	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+const originRemoteName = "origin"
+
+// mainPushRefSpec publishes local main as origin's main. It is never forced:
+// a push may only fast-forward the remote, so it cannot discard remote work.
+var mainPushRefSpec = config.RefSpec(mainRefName + ":" + mainRefName)
+
+// errPushRejected marks a push refused because origin's main moved (or is not
+// an ancestor of local main). Fetching and integrating again resolves it.
+var errPushRejected = errors.New("push rejected: origin main moved")
+
+// pushOutcome describes a push that did not fail.
+type pushOutcome struct {
+	hasOrigin bool
+	upToDate  bool
+}
+
+// Push sends local main to origin as a fast-forward. A rejected push returns
+// domain.ErrSyncConflict: run Sync to integrate the remote first.
 func (s *Store) Push(ctx context.Context, repoPath string) error {
+	_, err := pushMain(ctx, repoPath, plumbing.ZeroHash)
+	if errors.Is(err, errPushRejected) {
+		return domain.ErrSyncConflict
+	}
+	return err
+}
+
+// pushMain pushes refs/heads/main to origin without force. When expected is
+// not zero the push also requires origin's main to still be at that commit,
+// so a remote that moved since the last fetch is rejected up front instead of
+// after go-git walks the local history looking for the new remote tip.
+func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pushOutcome, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return pushOutcome{}, err
 	}
 
-	repo, err := git.PlainOpen(repoPath)
+	// Network operations use their own handle (not acquireRepo) so the cached
+	// repository is never locked during network I/O.
+	repo, err := openStableRepo(repoPath)
 	if err != nil {
-		return fmt.Errorf("open git repo: %w", err)
+		return pushOutcome{}, err
+	}
+	auth, found, err := originAuth(repo)
+	if err != nil || !found {
+		return pushOutcome{}, err
 	}
 
-	remote, err := repo.Remote("origin")
+	options := &git.PushOptions{
+		RemoteName: originRemoteName,
+		RefSpecs:   []config.RefSpec{mainPushRefSpec},
+		Auth:       auth,
+	}
+	if !expected.IsZero() {
+		options.RequireRemoteRefs = []config.RefSpec{config.RefSpec(expected.String() + ":" + mainRefName)}
+	}
+
+	err = retryTornRefRead(ctx, func() error { return repo.PushContext(ctx, options) })
+	switch {
+	case err == nil:
+		return pushOutcome{hasOrigin: true}, nil
+	case errors.Is(err, git.NoErrAlreadyUpToDate):
+		return pushOutcome{hasOrigin: true, upToDate: true}, nil
+	case isPushRejection(err):
+		return pushOutcome{hasOrigin: true}, fmt.Errorf("%w: %v", errPushRejected, err)
+	case isAuthFailure(err):
+		fallbackErr := pushWithSystemGit(ctx, repoPath)
+		if fallbackErr == nil {
+			return pushOutcome{hasOrigin: true}, nil
+		}
+		if errors.Is(fallbackErr, errPushRejected) {
+			return pushOutcome{hasOrigin: true}, fallbackErr
+		}
+		return pushOutcome{}, fmt.Errorf("push git repo: %w (git push fallback: %v)", err, fallbackErr)
+	default:
+		return pushOutcome{}, fmt.Errorf("push git repo: %w", err)
+	}
+}
+
+// retryTornRefRead reruns a network operation that failed because go-git read
+// a loose ref while another writer was rewriting it in place (the file is
+// empty for an instant). Fetch and push are idempotent, so a rerun is safe.
+func retryTornRefRead(ctx context.Context, op func() error) error {
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err = op(); !errors.Is(err, dotgit.ErrEmptyRefFile) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 5 * time.Millisecond):
+		}
+	}
+	return err
+}
+
+// originAuth resolves the origin remote and the credentials for its URL.
+// found is false when the repository has no origin (a local-only database).
+func originAuth(repo *git.Repository) (transport.AuthMethod, bool, error) {
+	remote, err := repo.Remote(originRemoteName)
 	if err != nil {
 		if errors.Is(err, git.ErrRemoteNotFound) {
-			return nil
+			return nil, false, nil
 		}
-		return fmt.Errorf("read git remote: %w", err)
+		return nil, false, fmt.Errorf("read git remote: %w", err)
 	}
 	remoteURL := ""
 	if cfg := remote.Config(); cfg != nil && len(cfg.URLs) > 0 {
@@ -36,35 +134,47 @@ func (s *Store) Push(ctx context.Context, repoPath string) error {
 	}
 	auth, err := authForURL(remoteURL)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-
-	err = repo.PushContext(ctx, &git.PushOptions{
-		RemoteName: "origin",
-		RefSpecs: []config.RefSpec{
-			config.RefSpec("refs/heads/main:refs/heads/main"),
-		},
-		Auth: auth,
-	})
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return nil
-	}
-	if isNonFastForward(err) {
-		return domain.ErrSyncConflict
-	}
-	if isAuthFailure(err) {
-		if fallbackErr := pushWithSystemGit(ctx, repoPath); fallbackErr == nil {
-			return nil
-		}
-	}
-	return fmt.Errorf("push git repo: %w", err)
+	return auth, true, nil
 }
 
 func isNonFastForward(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "non-fast-forward update")
+}
+
+// pushRaceMarkers are the reasons go-git and git-receive-pack give when the
+// remote ref is not where the pusher expected: another writer pushed first.
+var pushRaceMarkers = []string{
+	"non-fast-forward",
+	"fetch first",
+	"required to be",
+	"failed to update ref",
+	"failed to lock",
+	"cannot lock ref",
+	"stale info",
+	"incorrect old value",
+}
+
+func isPushRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isNonFastForward(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	// go-git reports remote-side refusals as "command error on <ref>: <reason>"
+	// and RequireRemoteRefs mismatches as "remote ref <ref> required to be ...".
+	if !strings.Contains(msg, "command error on") && !strings.Contains(msg, "required to be") {
+		return false
+	}
+	for _, marker := range pushRaceMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAuthFailure(err error) bool {
@@ -78,18 +188,151 @@ func isAuthFailure(err error) bool {
 		strings.Contains(msg, "permission denied")
 }
 
+// pushWithSystemGit retries a push with the git CLI so users' credential
+// helpers apply. It never prompts and never touches the process's stdio: a
+// resident `serve --stdio` process owns stdout for its protocol, and a prompt
+// would hang a background writer forever.
 func pushWithSystemGit(ctx context.Context, repoPath string) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	out, err := runSystemGit(ctx, repoPath, "push", "--porcelain", originRemoteName, string(mainPushRefSpec))
+	if err == nil {
+		return nil
 	}
+	if porcelainRejected(out.stdout) || isPushRejection(err) {
+		return fmt.Errorf("%w: %v", errPushRejected, err)
+	}
+	return err
+}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", repoPath, "push", "-u", "origin", "main")
-	cmd.Env = os.Environ()
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Stdin = os.Stdin
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git push: %w", err)
+// fetchWithSystemGit mirrors pushWithSystemGit for fetches. --refmap= stops git
+// from also applying a configured fetch refspec (a mirror-style
+// "+refs/heads/*:refs/heads/*" would force-update local main).
+func fetchWithSystemGit(ctx context.Context, repoPath string) error {
+	_, err := runSystemGit(ctx, repoPath, "fetch", "--no-tags", "--refmap=", originRemoteName, string(remoteMainRefSpec))
+	return err
+}
+
+// porcelainRejected reports whether `git push --porcelain` refused main
+// because the remote moved ("!" status with fetch first / non-fast-forward).
+func porcelainRejected(stdout string) bool {
+	for _, line := range strings.Split(stdout, "\n") {
+		if !strings.HasPrefix(line, "!") {
+			continue
+		}
+		if strings.Contains(line, "non-fast-forward") || strings.Contains(line, "fetch first") || strings.Contains(line, "stale info") {
+			return true
+		}
 	}
-	return nil
+	return false
+}
+
+type systemGitOutput struct {
+	stdout string
+	stderr string
+}
+
+// runSystemGit runs git against repoPath with stdin closed, terminal and GUI
+// credential prompts disabled, background gc off, and output captured; the
+// captured stderr is part of the returned error.
+func runSystemGit(ctx context.Context, repoPath string, args ...string) (systemGitOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return systemGitOutput{}, err
+	}
+	full := append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", repoPath}, args...)
+	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=never",
+	)
+	// A nil Stdin reads from the null device: git and its helpers can never
+	// consume (or block on) the caller's stdin.
+	cmd.Stdin = nil
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	out := systemGitOutput{stdout: stdout.String(), stderr: stderr.String()}
+	if err == nil {
+		return out, nil
+	}
+	if msg := strings.TrimSpace(out.stderr); msg != "" {
+		return out, fmt.Errorf("git %s: %w: %s", args[0], err, msg)
+	}
+	return out, fmt.Errorf("git %s: %w", args[0], err)
+}
+
+// openStableRepo opens a repository like git.PlainOpen, except that directory
+// listings tolerate entries that vanish while they are listed.
+//
+// go-billy's ReadDir lstats every entry and fails the whole listing when one
+// of them disappears in between, and go-git treats that IsNotExist failure on
+// objects/pack as "no pack directory": the handle then indexes no packs at
+// all and reports every packed object as not found for the rest of its life.
+// go-git itself creates and renames loose-object temp files (tmp_obj_*)
+// inside objects/pack, so any concurrent writer can trigger it.
+func openStableRepo(repoPath string) (*git.Repository, error) {
+	abs, err := filepath.Abs(repoPath)
+	if err != nil {
+		return nil, fmt.Errorf("open git repo: %w", err)
+	}
+	dotGit := filepath.Join(abs, git.GitDirName)
+	var dot, worktree billy.Filesystem
+	switch info, err := os.Stat(dotGit); {
+	case err == nil && info.IsDir():
+		dot, worktree = osfs.New(dotGit), osfs.New(abs)
+	case err == nil:
+		// A .git file (linked worktree, submodule): keep go-git's resolution.
+		repo, err := git.PlainOpen(abs)
+		if err != nil {
+			return nil, fmt.Errorf("open git repo: %w", err)
+		}
+		return repo, nil
+	default:
+		dot = osfs.New(abs)
+	}
+	if _, err := os.Stat(abs); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
+		}
+		return nil, fmt.Errorf("open git repo: %w", err)
+	}
+	storage := filesystem.NewStorage(stableDirFS{Filesystem: dot}, cache.NewObjectLRUDefault())
+	repo, err := git.Open(storage, worktree)
+	if err != nil {
+		return nil, fmt.Errorf("open git repo: %w", err)
+	}
+	return repo, nil
+}
+
+// stableDirFS is a billy filesystem whose ReadDir skips entries removed
+// between listing the directory and reading their metadata.
+type stableDirFS struct {
+	billy.Filesystem
+}
+
+func (fs stableDirFS) Capabilities() billy.Capability {
+	return billy.Capabilities(fs.Filesystem)
+}
+
+func (fs stableDirFS) ReadDir(dir string) ([]os.FileInfo, error) {
+	entries, err := os.ReadDir(filepath.Join(fs.Root(), filepath.FromSlash(dir)))
+	if err != nil {
+		return nil, err
+	}
+	return stableFileInfos(entries)
+}
+
+func stableFileInfos(entries []os.DirEntry) ([]os.FileInfo, error) {
+	infos := make([]os.FileInfo, 0, len(entries))
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		infos = append(infos, info)
+	}
+	return infos, nil
 }

@@ -1,5 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
+import { ResidentProcess, type ServeResponse } from "./resident";
 
 export type IndexMode = "history" | "state";
 
@@ -14,12 +16,35 @@ export interface IndexConfig {
   onlyChanges?: boolean;
 }
 
+/**
+ * Resident mode runs `ledgerdb serve --stdio` once per client and sends every
+ * command to it, so the repository and its pack indexes are loaded once
+ * instead of once per call. Binaries without `serve` are detected and the
+ * client falls back to one process per call.
+ */
+export interface ResidentConfig {
+  /** Default true (unless LEDGERDB_RESIDENT=0 is set in the environment). */
+  enabled?: boolean;
+  /** Keep `index.dbPath` at main after every write (`serve --index-db`). Default false. */
+  indexWriteThrough?: boolean;
+  /** Idle maintenance in the resident process. Default: the binary's default (on). */
+  autoMaintenance?: boolean;
+  /** Idle time before maintenance may run (`--maintenance-idle`). */
+  maintenanceIdleMs?: number;
+  /** Loose objects that make idle maintenance due (`--maintenance-loose-threshold`). */
+  maintenanceLooseThreshold?: number;
+  /** How long the resident process may take to answer its first request. Default 10000. */
+  startupTimeoutMs?: number;
+}
+
 export interface ClientConfig {
   repoPath: string;
   binaryPath?: string;
   env?: Record<string, string>;
   autoSync?: boolean;
   index?: IndexConfig;
+  /** Resident mode (default on); `false` spawns one process per call. */
+  resident?: boolean | ResidentConfig;
 }
 
 export interface PutResult {
@@ -59,6 +84,134 @@ export interface IndexWatchOptions extends IndexConfig {
   stdio?: "inherit" | "pipe";
 }
 
+export interface ObjectStats {
+  loose_objects: number;
+  loose_bytes: number;
+  packs: number;
+  pack_bytes: number;
+  idx_bytes: number;
+}
+
+export interface MaintenanceOptions {
+  /** Repack everything into one pack (slower than the default geometric repack). */
+  full?: boolean;
+  /** Check object connectivity after repacking. */
+  fsck?: boolean;
+  /** Sidecar to checkpoint and optimize (default: `index.dbPath`, skipped when missing). */
+  dbPath?: string;
+  /** Leave the SQLite sidecar alone. */
+  skipIndex?: boolean;
+  /** How long to wait for in-flight writers (default 2 minutes). */
+  lockTimeoutMs?: number;
+}
+
+export interface MaintenanceResult {
+  status: string;
+  repo: string;
+  strategy: string;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  before: ObjectStats;
+  after: ObjectStats;
+  steps: { name: string; status: string; detail?: string; duration_ms: number }[];
+  fsck?: { ok: boolean; output?: string };
+  sqlite?: {
+    path: string;
+    skipped: boolean;
+    reason?: string;
+    busy: number;
+    log_frames: number;
+    checkpointed_frames: number;
+    optimized: boolean;
+  };
+}
+
+export type DoctorStatus = "ok" | "warn" | "critical";
+
+export interface DoctorCheck {
+  name: string;
+  status: DoctorStatus;
+  message: string;
+}
+
+export interface DoctorReport {
+  status: DoctorStatus;
+  repo: string;
+  checked_at: string;
+  checks: DoctorCheck[];
+  main: { exists: boolean; hash?: string; error?: string };
+  manifest: {
+    present: boolean;
+    layout?: string;
+    history_mode?: string;
+    error?: string;
+    detected: { found: boolean; layout?: string; history_mode?: string; error?: string };
+    consistent?: boolean;
+  };
+  objects: ObjectStats;
+  stale_locks: { path: string; age_seconds: number }[];
+  gc_auto: { set: boolean; value?: string; error?: string };
+  remote: {
+    tracking_ref: string;
+    present: boolean;
+    hash?: string;
+    ahead: number;
+    behind: number;
+    local_missing?: boolean;
+    error?: string;
+  };
+  sidecar?: { path: string; exists: boolean; last_commit?: string; behind_commits: number; error?: string };
+  maintenance: {
+    last_run_at?: string;
+    last_status?: string;
+    last_strategy?: string;
+    last_error?: string;
+    last_success_at?: string;
+    error?: string;
+  };
+}
+
+/** Output of one CLI invocation. */
+export interface CommandResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * A ledgerdb command failed. The message keeps the historical format
+ * ("Command failed: <binary> <args>\n<stderr>: <stderr>"); `kind` is the
+ * `kind` of the CLI error JSON (not_found, validation, conflict, internal).
+ */
+export class LedgerDBCommandError extends Error {
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly kind?: string;
+
+  constructor(message: string, details: { exitCode: number | null; stdout: string; stderr: string }) {
+    super(message);
+    this.exitCode = details.exitCode;
+    this.stdout = details.stdout;
+    this.stderr = details.stderr;
+    this.kind = parseErrorKind(details.stderr);
+  }
+}
+
+const DEFAULT_RESIDENT_STARTUP_TIMEOUT_MS = 10000;
+/** After this many unexpected exits the client stops restarting the server. */
+const MAX_RESIDENT_RESTARTS = 3;
+
+interface ResolvedResidentConfig {
+  enabled: boolean;
+  indexWriteThrough: boolean;
+  autoMaintenance?: boolean;
+  maintenanceIdleMs?: number;
+  maintenanceLooseThreshold?: number;
+  startupTimeoutMs: number;
+}
+
 export function resolveBinaryPath(): string {
   if (process.env.LEDGERDB_BIN && process.env.LEDGERDB_BIN.trim() !== "") {
     return process.env.LEDGERDB_BIN;
@@ -73,6 +226,11 @@ export class LedgerDBClient {
   private readonly env: NodeJS.ProcessEnv;
   private readonly autoSync: boolean;
   private readonly index: Required<IndexConfig>;
+  private readonly resident: ResolvedResidentConfig;
+  private residentPromise?: Promise<ResidentProcess | undefined>;
+  private residentUnsupported = false;
+  private residentRestarts = 0;
+  private closed = false;
 
   constructor(cfg: ClientConfig) {
     if (!cfg.repoPath || cfg.repoPath.trim() === "") {
@@ -92,6 +250,7 @@ export class LedgerDBClient {
       fetch: cfg.index?.fetch ?? true,
       onlyChanges: cfg.index?.onlyChanges ?? true,
     };
+    this.resident = resolveResidentConfig(cfg.resident, this.env);
   }
 
   get indexDbPath(): string {
@@ -150,13 +309,64 @@ export class LedgerDBClient {
     await this.execPlain(["push"], false);
   }
 
+  /** Runs `ledgerdb maintenance run` (pack refs/objects, safe prune, sidecar checkpoint). */
+  async maintain(options?: MaintenanceOptions): Promise<MaintenanceResult> {
+    const args = ["maintenance", "run"];
+    if (options?.full) {
+      args.push("--full");
+    }
+    if (options?.fsck) {
+      args.push("--fsck");
+    }
+    if (!options?.skipIndex) {
+      args.push("--db", options?.dbPath || this.index.dbPath);
+    }
+    if (options?.lockTimeoutMs && options.lockTimeoutMs > 0) {
+      args.push("--lock-timeout", `${options.lockTimeoutMs}ms`);
+    }
+    return this.execJson<MaintenanceResult>(args, false);
+  }
+
+  /**
+   * Runs `ledgerdb doctor`. Warn and critical reports (exit codes 1 and 2)
+   * resolve with the report; only failures to inspect the repository reject.
+   */
+  async doctor(options?: { dbPath?: string }): Promise<DoctorReport> {
+    const args = [...this.baseArgs(false, true), "doctor"];
+    const dbPath = options?.dbPath || (fs.existsSync(this.index.dbPath) ? this.index.dbPath : undefined);
+    if (dbPath) {
+      args.push("--db", dbPath);
+    }
+    let stdout: string;
+    try {
+      stdout = (await this.run(args)).stdout;
+    } catch (err) {
+      if (err instanceof LedgerDBCommandError && (err.exitCode === 1 || err.exitCode === 2) && err.stdout.trim() !== "") {
+        stdout = err.stdout;
+      } else {
+        throw err;
+      }
+    }
+    return JSON.parse(stdout) as DoctorReport;
+  }
+
+  /**
+   * Stops the resident process, if any. Later calls still work, one process
+   * per call.
+   */
+  async close(): Promise<void> {
+    this.closed = true;
+    const pending = this.residentPromise;
+    this.residentPromise = undefined;
+    const proc = pending ? await pending : undefined;
+    if (proc) {
+      await proc.close();
+    }
+  }
+
   private async execJson<T>(args: string[], writeOperation: boolean): Promise<T> {
     const fullArgs = [...this.baseArgs(writeOperation, true), ...args];
-    const result = await execFileAsync(this.binaryPath, fullArgs, {
-      cwd: this.repoPath,
-      env: this.env,
-      maxBuffer: 10 * 1024 * 1024,
-    });
+    const result = await this.run(fullArgs);
     try {
       return JSON.parse(result.stdout) as T;
     } catch (err) {
@@ -167,12 +377,90 @@ export class LedgerDBClient {
 
   private async execPlain(args: string[], writeOperation: boolean): Promise<string> {
     const fullArgs = [...this.baseArgs(writeOperation, false), ...args];
-    const result = await execFileAsync(this.binaryPath, fullArgs, {
-      cwd: this.repoPath,
-      env: this.env,
-      maxBuffer: 10 * 1024 * 1024,
-    });
+    const result = await this.run(fullArgs);
     return result.stdout;
+  }
+
+  /** Runs one CLI invocation; rejects with LedgerDBCommandError on a non-zero exit. */
+  private async run(args: string[]): Promise<CommandResult> {
+    const proc = await this.residentProcess();
+    if (!proc) {
+      return execFileAsync(this.binaryPath, args, {
+        cwd: this.repoPath,
+        env: this.env,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+    }
+    // A request is never retried on another transport: the server may have
+    // applied it before failing.
+    const result = decodeServeResponse(await proc.request(args));
+    if (result.exitCode !== 0) {
+      const details = result.stderr.trim();
+      const command = [this.binaryPath, ...args].join(" ");
+      const message = `Command failed: ${command}\n${result.stderr}${details ? `: ${details}` : ""}`;
+      throw new LedgerDBCommandError(message, result);
+    }
+    return result;
+  }
+
+  private residentProcess(): Promise<ResidentProcess | undefined> {
+    if (!this.resident.enabled || this.residentUnsupported || this.closed) {
+      return Promise.resolve(undefined);
+    }
+    if (!this.residentPromise) {
+      this.residentPromise = this.startResident();
+    }
+    const current = this.residentPromise;
+    return current.then((proc) => {
+      if (!proc || proc.alive) {
+        return proc;
+      }
+      // The server exited since the last call: start a new one, a bounded
+      // number of times.
+      if (this.residentPromise === current) {
+        this.residentRestarts++;
+        if (this.residentRestarts > MAX_RESIDENT_RESTARTS) {
+          this.residentUnsupported = true;
+          this.residentPromise = undefined;
+          return undefined;
+        }
+        this.residentPromise = this.startResident();
+      }
+      return this.residentProcess();
+    });
+  }
+
+  private async startResident(): Promise<ResidentProcess | undefined> {
+    try {
+      return await ResidentProcess.start(
+        this.binaryPath,
+        this.serveArgs(),
+        { cwd: this.repoPath, env: this.env },
+        this.resident.startupTimeoutMs
+      );
+    } catch {
+      // Older binaries have no `serve` and exit before answering: keep using
+      // one process per call.
+      this.residentUnsupported = true;
+      return undefined;
+    }
+  }
+
+  private serveArgs(): string[] {
+    const args = ["serve", "--stdio", "--repo", this.repoPath];
+    if (this.resident.indexWriteThrough) {
+      args.push("--index-db", this.index.dbPath);
+    }
+    if (this.resident.autoMaintenance !== undefined) {
+      args.push(`--auto-maintenance=${this.resident.autoMaintenance}`);
+    }
+    if (this.resident.maintenanceIdleMs !== undefined && this.resident.maintenanceIdleMs > 0) {
+      args.push("--maintenance-idle", `${this.resident.maintenanceIdleMs}ms`);
+    }
+    if (this.resident.maintenanceLooseThreshold !== undefined && this.resident.maintenanceLooseThreshold > 0) {
+      args.push("--maintenance-loose-threshold", String(this.resident.maintenanceLooseThreshold));
+    }
+    return args;
   }
 
   private baseArgs(writeOperation: boolean, json: boolean): string[] {
@@ -216,6 +504,44 @@ export class LedgerDBClient {
   }
 }
 
+function resolveResidentConfig(value: boolean | ResidentConfig | undefined, env: NodeJS.ProcessEnv): ResolvedResidentConfig {
+  const fromEnv = (env.LEDGERDB_RESIDENT || "").trim().toLowerCase();
+  const envDisabled = fromEnv === "0" || fromEnv === "false" || fromEnv === "off";
+  const cfg: ResidentConfig = typeof value === "boolean" ? { enabled: value } : value || {};
+  return {
+    enabled: cfg.enabled ?? !envDisabled,
+    indexWriteThrough: cfg.indexWriteThrough ?? false,
+    autoMaintenance: cfg.autoMaintenance,
+    maintenanceIdleMs: cfg.maintenanceIdleMs,
+    maintenanceLooseThreshold: cfg.maintenanceLooseThreshold,
+    startupTimeoutMs: cfg.startupTimeoutMs ?? DEFAULT_RESIDENT_STARTUP_TIMEOUT_MS,
+  };
+}
+
+function decodeServeResponse(response: ServeResponse): CommandResult {
+  return {
+    exitCode: response.exit_code,
+    stdout: decodeServeStream(response.stdout, response.stdout_encoding),
+    stderr: decodeServeStream(response.stderr, response.stderr_encoding),
+  };
+}
+
+function decodeServeStream(value: string | undefined, encoding: string | undefined): string {
+  if (!value) {
+    return "";
+  }
+  return encoding === "base64" ? Buffer.from(value, "base64").toString("utf8") : value;
+}
+
+function parseErrorKind(stderr: string): string | undefined {
+  try {
+    const parsed = JSON.parse(stderr.trim()) as { kind?: unknown };
+    return typeof parsed.kind === "string" ? parsed.kind : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function normalizePayload(payload: unknown): string {
   if (typeof payload === "string") {
     return payload;
@@ -227,16 +553,19 @@ function execFileAsync(
   file: string,
   args: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; maxBuffer?: number }
-): Promise<{ stdout: string; stderr: string }> {
+): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
     execFile(file, args, options, (error, stdout, stderr) => {
+      const out = stdout.toString();
+      const errOut = stderr.toString();
       if (error) {
-        const details = stderr ? stderr.toString().trim() : "";
+        const details = errOut.trim();
         const message = details ? `${error.message}: ${details}` : error.message;
-        reject(new Error(message));
+        const exitCode = typeof error.code === "number" ? error.code : null;
+        reject(new LedgerDBCommandError(message, { exitCode, stdout: out, stderr: errOut }));
         return;
       }
-      resolve({ stdout: stdout.toString(), stderr: stderr.toString() });
+      resolve({ exitCode: 0, stdout: out, stderr: errOut });
     });
   });
 }

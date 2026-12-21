@@ -1,0 +1,34 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "doc",
+    "get",
+    "tasks",
+    "task-1"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "doc": {
+      "done": "boolean",
+      "due": "null",
+      "estimate": "number",
+      "kind": "string",
+      "owner": {
+        "id": "string",
+        "name": "string"
+      },
+      "status": "string",
+      "tags": [
+        "string"
+      ],
+      "title": "string"
+    },
+    "op": "string",
+    "tx_hash": "string",
+    "tx_id": "string"
+  },
+  "stderr": null
+}

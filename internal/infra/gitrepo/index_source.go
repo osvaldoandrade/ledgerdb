@@ -8,55 +8,24 @@ import (
 	"path"
 	"strings"
 
-	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/utils/merkletrie"
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// Fetch updates refs/remotes/origin/main and fast-forwards local main to it
+// only when that cannot discard anything: local main is missing or is an
+// ancestor of origin's main. Unpublished or diverged local commits are left
+// untouched (Sync integrates them). A repository without origin is a no-op.
+//
+// It used to fetch "+refs/heads/*:refs/heads/*", which force-overwrote local
+// main and silently dropped commits that had not been pushed yet.
 func (s *Store) Fetch(ctx context.Context, repoPath string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	repo, err := git.PlainOpen(repoPath)
-	if err != nil {
-		return fmt.Errorf("open git repo: %w", err)
-	}
-
-	remote, err := repo.Remote("origin")
-	if err != nil {
-		if errors.Is(err, git.ErrRemoteNotFound) {
-			return nil
-		}
-		return fmt.Errorf("read git remote: %w", err)
-	}
-	remoteURL := ""
-	if cfg := remote.Config(); cfg != nil && len(cfg.URLs) > 0 {
-		remoteURL = cfg.URLs[0]
-	}
-	auth, err := authForURL(remoteURL)
-	if err != nil {
-		return err
-	}
-
-	err = repo.FetchContext(ctx, &git.FetchOptions{
-		RemoteName: "origin",
-		RefSpecs: []config.RefSpec{
-			"+refs/heads/*:refs/heads/*",
-		},
-		Auth: auth,
-	})
-	if err != nil {
-		if errors.Is(err, git.NoErrAlreadyUpToDate) {
-			return nil
-		}
-		return fmt.Errorf("fetch git repo: %w", err)
-	}
-	return nil
+	_, _, err := s.fetchAndFastForward(ctx, repoPath)
+	return err
 }
 
 func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string) ([]string, error) {
@@ -64,10 +33,11 @@ func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string
 		return nil, err
 	}
 
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
+		return nil, err
 	}
+	defer release()
 
 	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
 	if err != nil {
@@ -119,136 +89,208 @@ func (s *Store) CommitStateTxs(ctx context.Context, repoPath, commitHash string)
 	return s.commitTxsForRoot(ctx, repoPath, commitHash, domain.StateRoot)
 }
 
-func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexapp.State) (indexapp.StateTxsResult, error) {
+// StateTxsSince streams the state transactions that changed between the
+// indexed state and the head of main, in batches bounded by limits.
+//
+// The head commit, its state tree and the base state tree are resolved once
+// and pinned by hash; every batch then re-acquires the repository, resumes
+// the diff walk right after the last path of the previous batch and reads the
+// blobs of the next batch. The repository handle is released before fn runs,
+// so neither the blob bytes of the whole state nor the repository lock are
+// held while the index applies a batch.
+func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexapp.State, limits indexapp.BatchLimits, fn indexapp.StateBatchFunc) (indexapp.StateTxsResult, error) {
 	if err := ctx.Err(); err != nil {
 		return indexapp.StateTxsResult{}, err
 	}
 
-	repo, err := git.PlainOpen(repoPath)
-	if err != nil {
-		return indexapp.StateTxsResult{}, fmt.Errorf("open git repo: %w", err)
+	plan, found, err := planStateDiff(repoPath, state)
+	if err != nil || !found {
+		return indexapp.StateTxsResult{}, err
 	}
+	result := indexapp.StateTxsResult{
+		HeadHash:  plan.headCommit.String(),
+		StateHash: plan.headState.String(),
+	}
+	if plan.baseState == plan.headState {
+		return result, fn(indexapp.StateBatch{HeadHash: result.HeadHash, StateHash: result.StateHash, Last: true})
+	}
+
+	limits = limits.Normalize()
+	var resume []string
+	for {
+		batch, err := readStateBatch(ctx, repoPath, plan, resume, limits)
+		if err != nil {
+			return result, err
+		}
+		err = fn(indexapp.StateBatch{
+			HeadHash:  result.HeadHash,
+			StateHash: result.StateHash,
+			Txs:       batch.txs,
+			Last:      !batch.more,
+		})
+		if err != nil || !batch.more {
+			return result, err
+		}
+		resume = batch.resume
+	}
+}
+
+// stateDiffPlan pins the trees a streamed state sync reads from.
+type stateDiffPlan struct {
+	headCommit plumbing.Hash
+	headState  plumbing.Hash
+	// baseState is the indexed state tree; ZeroHash lists every tx under
+	// headState (fresh index, or the indexed commit has no state tree).
+	baseState plumbing.Hash
+}
+
+// planStateDiff resolves the head of main and the state tree the index was
+// last built from. found is false when main does not exist yet.
+func planStateDiff(repoPath string, state indexapp.State) (stateDiffPlan, bool, error) {
+	repo, release, err := acquireRepo(repoPath)
+	if err != nil {
+		return stateDiffPlan{}, false, err
+	}
+	defer release()
 
 	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
 	if err != nil {
 		if errors.Is(err, plumbing.ErrReferenceNotFound) {
-			return indexapp.StateTxsResult{}, nil
+			return stateDiffPlan{}, false, nil
 		}
-		return indexapp.StateTxsResult{}, fmt.Errorf("read main ref: %w", err)
+		return stateDiffPlan{}, false, fmt.Errorf("read main ref: %w", err)
 	}
-
 	headCommit, err := repo.CommitObject(ref.Hash())
 	if err != nil {
-		return indexapp.StateTxsResult{}, fmt.Errorf("read main commit: %w", err)
+		return stateDiffPlan{}, false, fmt.Errorf("read main commit: %w", err)
 	}
 	headTree, err := headCommit.Tree()
 	if err != nil {
-		return indexapp.StateTxsResult{}, fmt.Errorf("read main tree: %w", err)
+		return stateDiffPlan{}, false, fmt.Errorf("read main tree: %w", err)
 	}
-
-	headStateTree, err := headTree.Tree(domain.StateRoot)
+	headState, err := headTree.Tree(domain.StateRoot)
 	if err != nil {
 		if errors.Is(err, object.ErrDirectoryNotFound) {
-			return indexapp.StateTxsResult{}, indexapp.ErrStateUnavailable
+			return stateDiffPlan{}, false, indexapp.ErrStateUnavailable
 		}
-		return indexapp.StateTxsResult{}, fmt.Errorf("read state tree: %w", err)
+		return stateDiffPlan{}, false, fmt.Errorf("read state tree: %w", err)
 	}
 
-	result := indexapp.StateTxsResult{
-		HeadHash:  headCommit.Hash.String(),
-		StateHash: headStateTree.Hash.String(),
-	}
-	if state.LastCommit == "" && state.LastStateTree == "" {
-		txs, err := listAllTxsInTree(ctx, headStateTree, domain.StateRoot)
-		if err != nil {
-			return indexapp.StateTxsResult{}, err
-		}
-		result.Txs = txs
-		return result, nil
-	}
-	if state.LastStateTree != "" && state.LastStateTree == result.StateHash {
-		return result, nil
-	}
-
-	var sinceStateTree *object.Tree
-	if state.LastStateTree != "" {
-		sinceStateTree, err = repo.TreeObject(plumbing.NewHash(state.LastStateTree))
-		if err != nil {
-			if !errors.Is(err, plumbing.ErrObjectNotFound) {
-				return indexapp.StateTxsResult{}, fmt.Errorf("read state tree: %w", err)
-			}
-			sinceStateTree = nil
-		}
-	}
-
-	if sinceStateTree == nil && state.LastCommit != "" {
-		sinceCommit, err := repo.CommitObject(plumbing.NewHash(state.LastCommit))
-		if err != nil {
-			if errors.Is(err, plumbing.ErrObjectNotFound) {
-				return indexapp.StateTxsResult{}, indexapp.ErrCommitNotFound
-			}
-			return indexapp.StateTxsResult{}, fmt.Errorf("read commit: %w", err)
-		}
-
-		sinceTree, err := sinceCommit.Tree()
-		if err != nil {
-			return indexapp.StateTxsResult{}, fmt.Errorf("read commit tree: %w", err)
-		}
-		sinceStateTree, err = sinceTree.Tree(domain.StateRoot)
-		if err != nil {
-			if errors.Is(err, object.ErrDirectoryNotFound) {
-				txs, err := listAllTxsInTree(ctx, headStateTree, domain.StateRoot)
-				if err != nil {
-					return indexapp.StateTxsResult{}, err
-				}
-				result.Txs = txs
-				return result, nil
-			}
-			return indexapp.StateTxsResult{}, fmt.Errorf("read state tree: %w", err)
-		}
-	}
-
-	if sinceStateTree == nil {
-		txs, err := listAllTxsInTree(ctx, headStateTree, domain.StateRoot)
-		if err != nil {
-			return indexapp.StateTxsResult{}, err
-		}
-		result.Txs = txs
-		return result, nil
-	}
-
-	changes, err := object.DiffTreeContext(ctx, sinceStateTree, headStateTree)
+	baseState, err := indexedStateTree(repo, state, headState.Hash)
 	if err != nil {
-		return indexapp.StateTxsResult{}, fmt.Errorf("diff state trees: %w", err)
+		return stateDiffPlan{}, false, err
+	}
+	return stateDiffPlan{headCommit: headCommit.Hash, headState: headState.Hash, baseState: baseState}, true, nil
+}
+
+// indexedStateTree returns the state tree the index was built from, falling
+// back to the state tree of the indexed commit when the recorded tree object
+// is gone. ZeroHash means "index everything".
+func indexedStateTree(repo *git.Repository, state indexapp.State, headState plumbing.Hash) (plumbing.Hash, error) {
+	if state.LastStateTree != "" {
+		recorded := plumbing.NewHash(state.LastStateTree)
+		if recorded == headState {
+			return recorded, nil
+		}
+		if _, err := repo.TreeObject(recorded); err == nil {
+			return recorded, nil
+		} else if !errors.Is(err, plumbing.ErrObjectNotFound) {
+			return plumbing.ZeroHash, fmt.Errorf("read state tree: %w", err)
+		}
+	}
+	if state.LastCommit == "" {
+		return plumbing.ZeroHash, nil
 	}
 
-	var txs []indexapp.CommitTx
-	for _, change := range changes {
-		if err := ctx.Err(); err != nil {
-			return indexapp.StateTxsResult{}, err
+	commit, err := repo.CommitObject(plumbing.NewHash(state.LastCommit))
+	if err != nil {
+		if errors.Is(err, plumbing.ErrObjectNotFound) {
+			return plumbing.ZeroHash, indexapp.ErrCommitNotFound
 		}
-		action, err := change.Action()
+		return plumbing.ZeroHash, fmt.Errorf("read commit: %w", err)
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return plumbing.ZeroHash, fmt.Errorf("read commit tree: %w", err)
+	}
+	stateTree, err := tree.Tree(domain.StateRoot)
+	if err != nil {
+		if errors.Is(err, object.ErrDirectoryNotFound) {
+			return plumbing.ZeroHash, nil
+		}
+		return plumbing.ZeroHash, fmt.Errorf("read state tree: %w", err)
+	}
+	return stateTree.Hash, nil
+}
+
+type stateBatch struct {
+	txs []indexapp.CommitTx
+	// more reports that at least one changed tx follows this batch; resume
+	// is then the path (relative to the state root) of the last tx read.
+	more   bool
+	resume []string
+}
+
+// readStateBatch reads the next batch of changed state txs after resume.
+func readStateBatch(ctx context.Context, repoPath string, plan stateDiffPlan, resume []string, limits indexapp.BatchLimits) (stateBatch, error) {
+	repo, release, err := acquireRepo(repoPath)
+	if err != nil {
+		return stateBatch{}, err
+	}
+	defer release()
+
+	head, err := repo.TreeObject(plan.headState)
+	if err != nil {
+		return stateBatch{}, fmt.Errorf("read state tree: %w", err)
+	}
+	var base *object.Tree
+	if !plan.baseState.IsZero() {
+		base, err = repo.TreeObject(plan.baseState)
 		if err != nil {
-			return indexapp.StateTxsResult{}, fmt.Errorf("read change action: %w", err)
+			return stateBatch{}, fmt.Errorf("read indexed state tree: %w", err)
 		}
-		if action == merkletrie.Delete {
-			continue
-		}
-		if change.To.Name == "" || !isTxPath(change.To.Name) {
-			continue
-		}
-		txBytes, err := readTreeFile(headStateTree, change.To.Name)
-		if err != nil {
-			return indexapp.StateTxsResult{}, err
-		}
-		txs = append(txs, indexapp.CommitTx{
-			Path:  path.Join(domain.StateRoot, change.To.Name),
-			Bytes: txBytes,
-		})
 	}
 
-	result.Txs = txs
-	return result, nil
+	var batch stateBatch
+	var size int64
+	last := ""
+	walker := changedTxWalker{ctx: ctx, repo: repo, visit: func(relPath string, hash plumbing.Hash) (bool, error) {
+		if len(batch.txs) >= limits.MaxTxs || (len(batch.txs) > 0 && size >= limits.MaxBytes) {
+			// The batch is full and another tx exists: stop before reading it.
+			batch.more = true
+			return true, nil
+		}
+		data, err := readBlobBytes(repo, hash)
+		if err != nil {
+			return true, fmt.Errorf("read tx file %s: %w", relPath, err)
+		}
+		batch.txs = append(batch.txs, indexapp.CommitTx{Path: path.Join(domain.StateRoot, relPath), Bytes: data})
+		size += int64(len(data))
+		last = relPath
+		return false, nil
+	}}
+	if _, err := walker.walk(base, head, "", resume); err != nil {
+		return stateBatch{}, err
+	}
+	if batch.more {
+		batch.resume = strings.Split(last, "/")
+	}
+	return batch, nil
+}
+
+func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
+	blob, err := repo.BlobObject(hash)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := blob.Reader()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = reader.Close()
+	}()
+	return io.ReadAll(reader)
 }
 
 func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root string) ([]indexapp.CommitTx, error) {
@@ -256,10 +298,11 @@ func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root
 		return nil, err
 	}
 
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
+		return nil, err
 	}
+	defer release()
 
 	commit, err := repo.CommitObject(plumbing.NewHash(commitHash))
 	if err != nil {
@@ -340,40 +383,6 @@ func listAllTxs(ctx context.Context, tree *object.Tree, root string) ([]indexapp
 			return fmt.Errorf("read tx file %s: %w", file.Name, err)
 		}
 		txs = append(txs, indexapp.CommitTx{Path: file.Name, Bytes: data})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return txs, nil
-}
-
-func listAllTxsInTree(ctx context.Context, tree *object.Tree, prefix string) ([]indexapp.CommitTx, error) {
-	iter := tree.Files()
-	var txs []indexapp.CommitTx
-	err := iter.ForEach(func(file *object.File) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !isTxPath(file.Name) {
-			return nil
-		}
-		reader, err := file.Reader()
-		if err != nil {
-			return fmt.Errorf("read tx file %s: %w", file.Name, err)
-		}
-		defer func() {
-			_ = reader.Close()
-		}()
-		data, err := io.ReadAll(reader)
-		if err != nil {
-			return fmt.Errorf("read tx file %s: %w", file.Name, err)
-		}
-		txPath := file.Name
-		if prefix != "" {
-			txPath = path.Join(prefix, file.Name)
-		}
-		txs = append(txs, indexapp.CommitTx{Path: txPath, Bytes: data})
 		return nil
 	})
 	if err != nil {

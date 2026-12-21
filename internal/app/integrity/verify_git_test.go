@@ -1,0 +1,197 @@
+package integrity_test
+
+import (
+	"context"
+	"testing"
+
+	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
+	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+)
+
+const layout = domain.StreamLayoutSharded
+
+// ledger drives the production services against a real repository.
+type ledger struct {
+	t     *testing.T
+	ctx   context.Context
+	repo  string
+	store *gitrepo.Store
+}
+
+func newLedger(t *testing.T) *ledger {
+	t.Helper()
+	repo := t.TempDir()
+	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
+	if err := store.Init(context.Background(), repo); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	return &ledger{t: t, ctx: context.Background(), repo: repo, store: store}
+}
+
+func (l *ledger) put(docID, payload string) {
+	l.t.Helper()
+	svc := docapp.NewPutService(l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Put(l.ctx, l.repo, "items", docID, []byte(payload)); err != nil {
+		l.t.Fatalf("put %s: %v", docID, err)
+	}
+}
+
+func (l *ledger) patch(docID, ops string) {
+	l.t.Helper()
+	svc := docapp.NewPatchService(l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Patch(l.ctx, l.repo, "items", docID, []byte(ops)); err != nil {
+		l.t.Fatalf("patch %s: %v", docID, err)
+	}
+}
+
+func (l *ledger) del(docID string) {
+	l.t.Helper()
+	svc := docapp.NewDeleteService(l.store, l.store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Delete(l.ctx, l.repo, "items", docID); err != nil {
+		l.t.Fatalf("delete %s: %v", docID, err)
+	}
+}
+
+func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
+	l.t.Helper()
+	svc := maintenanceapp.NewSnapshotService(l.store, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), domain.HistoryModeAppend)
+	result, err := svc.Snapshot(l.ctx, l.repo, maintenanceapp.SnapshotOptions{Threshold: threshold})
+	if err != nil {
+		l.t.Fatalf("snapshot: %v", err)
+	}
+	return result
+}
+
+func (l *ledger) verify(opts integrityapp.VerifyOptions) integrityapp.VerifyResult {
+	l.t.Helper()
+	svc := integrityapp.NewVerifyService(l.store, l.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	result, err := svc.Verify(l.ctx, l.repo, opts)
+	if err != nil {
+		l.t.Fatalf("verify %+v: %v", opts, err)
+	}
+	return result
+}
+
+func streamOf(docID string) string {
+	return domain.StreamPath(layout, "items", docID)
+}
+
+func TestDeepVerifyAcceptsEverythingTheServicesWrite(t *testing.T) {
+	l := newLedger(t)
+	// Payloads whose canonical form differs from what JSON patches produce.
+	l.put("a", `{"text":"café ☕","price":1.50,"big":9007199254740993,"nested":{"z":1,"a":[1,2,{"k":"v"}]}}`)
+	l.patch("a", `[{"op":"replace","path":"/price","value":2.0},{"op":"add","path":"/nested/new","value":{"y":1e2}},{"op":"remove","path":"/text"}]`)
+	l.patch("a", `[{"op":"add","path":"/nested/a/-","value":-0.0}]`)
+	l.put("b", `{"x":1}`)
+	l.del("b")
+	l.put("c", `{"n":0}`)
+	for i := 0; i < 5; i++ {
+		l.patch("c", `[{"op":"add","path":"/n","value":1}]`)
+	}
+	if got := l.snapshot(3); got.Snapshotted != 1 {
+		t.Fatalf("expected one snapshot, got %+v", got)
+	}
+	l.patch("c", `[{"op":"add","path":"/after","value":true}]`)
+	l.put("d", `{"v":1}`)
+	l.del("d")
+	l.put("d", `{"v":2}`) // re-created after a delete
+
+	for _, deep := range []bool{false, true} {
+		result := l.verify(integrityapp.VerifyOptions{Deep: deep, Workers: 3})
+		if result.Streams != 4 || result.Valid != 4 || len(result.Issues) != 0 {
+			t.Fatalf("deep=%v: expected 4 valid streams, got %+v", deep, result)
+		}
+		if result.Mode != integrityapp.ModeFull || result.RefUpdated {
+			t.Fatalf("deep=%v: a default verify must be a read-only full verify: %+v", deep, result)
+		}
+	}
+	if ref, err := l.store.ReadLedgerRef(l.ctx, l.repo, integrityapp.VerifiedRef); err != nil || ref != "" {
+		t.Fatalf("a full verify must not write refs: %q %v", ref, err)
+	}
+}
+
+func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
+	l := newLedger(t)
+	l.put("a", `{"v":1}`)
+	l.put("b", `{"v":1}`)
+	head, err := l.store.LoadStreamHead(l.ctx, l.repo, streamOf("a"))
+	if err != nil {
+		t.Fatalf("head: %v", err)
+	}
+
+	// A write whose state entry disagrees with its stream tx.
+	streamTx := domain.Transaction{TxID: "01TAMPER000000000000000000", Timestamp: 1_900_000_000_000_000_000, Collection: "items", DocID: "a",
+		Op: domain.TxOpPatch, Patch: []byte(`[{"op":"replace","path":"/v","value":2}]`), ParentHash: head}
+	stateTx := domain.Transaction{TxID: streamTx.TxID, Timestamp: streamTx.Timestamp, Collection: "items", DocID: "a",
+		Op: domain.TxOpMerge, Snapshot: []byte(`{"v":3}`)}
+	streamBytes, err := txv3.Encode(streamTx)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	stateBytes, err := txv3.Encode(stateTx)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if _, err := l.store.PutTx(l.ctx, docapp.TxWrite{
+		RepoPath: l.repo, StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx,
+		StatePath: domain.StatePath(layout, "items", "a"), StateTxBytes: stateBytes, StateTxHash: hash.SHA256{}.SumHex(stateBytes), StateTx: stateTx,
+	}); err != nil {
+		t.Fatalf("PutTx: %v", err)
+	}
+
+	if shallow := l.verify(integrityapp.VerifyOptions{}); len(shallow.Issues) != 0 {
+		t.Fatalf("shallow verify does not read state: %+v", shallow)
+	}
+	deep := l.verify(integrityapp.VerifyOptions{Deep: true})
+	if deep.Valid != 1 || len(deep.Issues) != 1 {
+		t.Fatalf("expected one state mismatch, got %+v", deep)
+	}
+	issue := deep.Issues[0]
+	if issue.Code != integrityapp.IssueStateMismatch || issue.StreamPath != streamOf("a") {
+		t.Fatalf("unexpected issue %+v", issue)
+	}
+}
+
+func TestIncrementalVerifyOnGit(t *testing.T) {
+	l := newLedger(t)
+	l.put("a", `{"v":1}`)
+	l.put("b", `{"v":1}`)
+
+	first := l.verify(integrityapp.VerifyOptions{Incremental: true})
+	if first.Streams != 2 || !first.RefUpdated || first.BaseCommit != "" {
+		t.Fatalf("first run: %+v", first)
+	}
+	if ref, _ := l.store.ReadLedgerRef(l.ctx, l.repo, integrityapp.VerifiedRef); ref != first.Commit {
+		t.Fatalf("verified ref %q, want %q", ref, first.Commit)
+	}
+
+	if again := l.verify(integrityapp.VerifyOptions{Incremental: true}); again.Streams != 0 || again.RefUpdated || again.BaseCommit != first.Commit {
+		t.Fatalf("unchanged repository: %+v", again)
+	}
+
+	l.patch("a", `[{"op":"replace","path":"/v","value":2}]`)
+	third := l.verify(integrityapp.VerifyOptions{Incremental: true})
+	if third.Streams != 1 || third.Valid != 1 || !third.RefUpdated || third.BaseCommit != first.Commit {
+		t.Fatalf("after one write: %+v", third)
+	}
+
+	// Deep incremental tracks its own ref, so its first run rebuilds everything.
+	deep := l.verify(integrityapp.VerifyOptions{Incremental: true, Deep: true})
+	if deep.Streams != 2 || deep.VerifiedRef != integrityapp.VerifiedDeepRef || !deep.RefUpdated {
+		t.Fatalf("deep incremental: %+v", deep)
+	}
+
+	since := l.verify(integrityapp.VerifyOptions{Since: first.Commit})
+	if since.Streams != 1 || since.Mode != integrityapp.ModeSince || since.RefUpdated {
+		t.Fatalf("since: %+v", since)
+	}
+}

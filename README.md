@@ -2,7 +2,7 @@
 
 LedgerDB is a git-native immutable document database. It accepts JSON documents, serializes each write as a TxV3 protobuf blob, and commits the result to a bare git repository on local disk under optimistic concurrency control on `refs/heads/main`. The CLI is the primary surface; a Go SDK and a TypeScript SDK sit on top of the same core. A SQLite sidecar maintained by `ledgerdb index watch` projects the immutable commit log into per-collection tables so the same data is reachable through SQL. The substrate is a real git repository — `git log`, `git cat-file`, `git fetch`, and `git push` all work against it without modification — which means replication is whatever git already does, no consensus protocol, no service mesh, no broker.
 
-That shape carries weight. There is no ledgerdb server process to run. There is no gRPC plane and no raft cluster. A multi-writer topology is a set of clones with a shared remote; merges are handled by the optimistic-concurrency layer the CLI ships with and, where automatic merging is insufficient, by the conflict-resolution helpers exposed in the SDK. Offline writes are the default — you commit locally and synchronize when you have a network. The cost model and the failure model are the cost model and the failure model of git, plus one SQLite file per replica that wants SQL access.
+That shape carries weight. There is no ledgerdb server process to run. There is no gRPC plane and no raft cluster. A multi-writer topology is a set of clones with a shared remote. `ledgerdb sync` fetches the remote, replays the local-only commits on top of it byte for byte (transaction hashes and every document's chain stay valid), and pushes. When the same document changed on both sides it stops, keeps the local commits under `refs/ledgerdb/conflicts/<timestamp>`, and lets you choose `--on-conflict theirs` or `--on-conflict ours`; nothing local is ever discarded. Offline writes are the default — you commit locally and synchronize when you have a network. The cost model and the failure model are the cost model and the failure model of git, plus one SQLite file per replica that wants SQL access.
 
 This README is the project front door. The wiki at [github.com/osvaldoandrade/ledgerdb/wiki](https://github.com/osvaldoandrade/ledgerdb/wiki) is the deep reference; this file aims to get you installed, get you writing your first document, and point you at the right wiki page for the next step.
 
@@ -25,6 +25,8 @@ The sections below are arranged to be read top to bottom on a first pass. The "Q
 | I want to call LedgerDB from Node | [TypeScript SDK](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-TypeScript-SDK) |
 | I want to tune throughput | [Tuning Knobs](https://github.com/osvaldoandrade/ledgerdb/wiki/Performance-Tuning-Knobs) |
 | I want the v1.0 stability contract | [v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1) |
+| I want to keep a workspace healthy for years | [Operating LedgerDB over the years](#operating-ledgerdb-over-the-years) and [Maintenance Runbook](https://github.com/osvaldoandrade/ledgerdb/wiki/Ops-Maintenance-Runbook) |
+| I read the repository or sidecar directly | [Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract) |
 
 ## Install
 
@@ -36,7 +38,7 @@ There are three supported install paths. Each lands the same `ledgerdb` binary i
 curl -fsSL https://raw.githubusercontent.com/osvaldoandrade/ledgerdb/main/install.sh | sh
 ```
 
-The script is the canonical install path on macOS, Linux, and Windows-via-Git-Bash. It detects your platform, downloads a prebuilt binary from the latest GitHub Release, and copies it into the first writable directory on `PATH`. The script honours a handful of environment variables for non-default deployments: `LEDGERDB_REF` selects a git ref other than `main` (useful for pinning to a specific tag), `LEDGERDB_BIN_DIR` overrides the install directory, `LEDGERDB_BIN_NAME` renames the binary, and `LEDGERDB_PKG` selects a Go package other than the default `./cmd/ledgerdb`. The script itself lives at `install.sh` in this repository; read it before piping to `sh` if your environment requires that.
+The script is the canonical install path on macOS, Linux, and Windows-via-Git-Bash. It fetches the source at `LEDGERDB_REF` (default `main`), builds the CLI with your local Go toolchain (Go and git must be installed), stamps the version into the binary, and copies it into the first writable directory on `PATH`. If you want a prebuilt, checksummed binary instead, download it from the [GitHub Releases](https://github.com/osvaldoandrade/ledgerdb/releases) page (each release ships `SHA256SUMS.txt`) or use the npm package below. The script honours a handful of environment variables for non-default deployments: `LEDGERDB_REF` selects a git ref other than `main` (useful for pinning to a specific tag), `LEDGERDB_BIN_DIR` overrides the install directory, `LEDGERDB_BIN_NAME` renames the binary, and `LEDGERDB_PKG` selects a Go package other than the default `./cmd/ledgerdb`. The script itself lives at `install.sh` in this repository; read it before piping to `sh` if your environment requires that.
 
 ### Path 2: npm
 
@@ -59,16 +61,17 @@ make build      # produces ./build/ledgerdb
 make install    # copies to $PREFIX/bin (defaults to /usr/local or /opt/homebrew)
 ```
 
-`go install` is the fastest path for contributors with a working Go toolchain. The pinned Go version is in `go.mod` (currently Go 1.25); the Makefile target builds both the CLI and the C-shared core library used by foreign-language SDKs, falling back to a static archive on platforms where shared mode is unsupported. The Makefile is the canonical source for build flags — read `Makefile` for the full target list, including `make build-core-shared` and the `PREFIX`/`BINDIR`/`LIBDIR` overrides for `make install`.
+`go install` is the fastest path for contributors with a working Go toolchain. The pinned Go version is in `go.mod` (currently Go 1.26, built with toolchain go1.26.12; with the default `GOTOOLCHAIN=auto` an older local Go downloads it automatically); the Makefile target builds both the CLI and the C-shared core library used by foreign-language SDKs, falling back to a static archive on platforms where shared mode is unsupported. The Makefile is the canonical source for build flags — read `Makefile` for the full target list, including `make build-core-shared` and the `PREFIX`/`BINDIR`/`LIBDIR` overrides for `make install`.
 
 ### Verifying the install
 
 ```sh
 ledgerdb --version
+ledgerdb version --json
 ledgerdb --help
 ```
 
-The first command prints the embedded build version; the second prints the command tree. If `ledgerdb` is not on your `PATH` after install, the most common cause is that `~/.local/bin` or `/opt/homebrew/bin` is not in your shell profile — fix the profile, not the install.
+The first two commands print the embedded build version (`version --json` adds the commit and build date); the last prints the command tree. If `ledgerdb` is not on your `PATH` after install, the most common cause is that `~/.local/bin` or `/opt/homebrew/bin` is not in your shell profile — fix the profile, not the install.
 
 ## Quickstart
 
@@ -109,7 +112,7 @@ ledgerdb doc log tasks "task_0001" --repo ./ledgerdb.git
 
 Each `doc put` canonicalizes the JSON payload, serializes it into a TxV3 protobuf blob, writes the blob into the git object database, updates the relevant state-tree paths, and commits the result against `refs/heads/main` using compare-and-swap. If another writer raced you and won the CAS, the command retries with exponential backoff (the default policy is five retries; see [Tuning Knobs](https://github.com/osvaldoandrade/ledgerdb/wiki/Performance-Tuning-Knobs) for the knobs). `doc get` reads the latest state directly from the state tree. `doc patch` applies an RFC 6902 JSON patch and writes a new transaction whose parent is the previous one — the chain is what makes the ledger verifiable. `doc log` walks that chain and prints every revision of the document. The TxV3 wire format and the on-disk layout are documented at [TxV3 Format](https://github.com/osvaldoandrade/ledgerdb/wiki/IO-TxV3-Format) and [Git Object Layout](https://github.com/osvaldoandrade/ledgerdb/wiki/IO-Git-Object-Layout).
 
-By default, `doc put` and `doc patch` auto-fetch from `origin` before the CAS and auto-push after a successful commit. Pass `--sync=false` (or set `LEDGERDB_AUTO_SYNC=false`) to keep everything local; this is the right choice on a laptop with no remote configured. Commit signing is opt-in via `--sign` or `LEDGERDB_GIT_SIGN=1`, and follows your local git signing configuration — see [Integrity and Verification](https://github.com/osvaldoandrade/ledgerdb/wiki/Concepts-Integrity-And-Verification) for what signing actually buys you.
+By default, `doc put` and `doc patch` synchronize with `origin`: before the write they fast-forward `main` to the remote when that is safe (local commits are never discarded), and after the write they run the same integration as `ledgerdb sync` (replay on top of the remote if it moved, then push). A conflict is reported with exit code 4 and the conflicting documents; the local write stays committed and preserved. Pass `--sync=false` (or set `LEDGERDB_AUTO_SYNC=false`) to keep everything local; this is the right choice on a laptop with no remote configured. Commit signing is opt-in via `--sign` or `LEDGERDB_GIT_SIGN=1`, and follows your local git signing configuration — see [Integrity and Verification](https://github.com/osvaldoandrade/ledgerdb/wiki/Concepts-Integrity-And-Verification) for what signing actually buys you.
 
 ### Step 4 (optional): Attach the SQLite sidecar
 
@@ -136,6 +139,36 @@ The default mode (`--mode state`) reads from the state tree and applies only the
 For interactive exploration, `ledgerdb repl --repo ./ledgerdb.git` opens a session that supports SQL queries, `doc get`/`doc log` shortcuts, and `query explain` for inspecting the SQLite query plan against your indexes. The REPL is documented at [REPL and Query Explain](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-REPL-And-Query-Explain).
 
 This is the entire happy path. Every other command — `integrity verify`, `inspect blob`, `maintenance gc`, `maintenance snapshot`, `backup`, `restore`, `truncate` — is documented in the [SDK CLI Reference](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-CLI-Reference).
+
+## Operating LedgerDB over the years
+
+LedgerDB is meant to be run by small teams for a long time without a database administrator. Five habits keep a workspace fast and recoverable as it ages; each maps to one command. The full routine, with thresholds and incident playbooks, is in the wiki page [Ops: Maintenance Runbook](https://github.com/osvaldoandrade/ledgerdb/wiki/Ops-Maintenance-Runbook).
+
+### Keep one process warm instead of spawning one per call
+
+A one-shot CLI call no longer pays for the age of the repository: objects are looked up with a binary search on the pack indexes on disk, so a cold `doc get` costs about the same after a year (~13 ms, ~19 MiB on the measured team workload of ~1,065 writes per day) as after a month (~12 ms). Most of that is starting a process. A resident process answers the same read in under a millisecond (p50 0.4 ms) and keeps decoded objects cached.
+
+Applications should therefore keep LedgerDB resident. Go services use the Go SDK client for the lifetime of the service. Other languages use `ledgerdb serve --stdio`, a JSON Lines protocol (`{"id", "args"}` in, `{"id", "exit_code", "stdout", "stderr"}` out) that runs the same commands with the same JSON output in-process. The TypeScript SDK uses it automatically and falls back to one process per call on older binaries. Add `--index-db <path>` to keep the SQLite sidecar at `main` after every write, so readers never need a separate `index sync`.
+
+### Run maintenance and watch the doctor
+
+Every write stores its objects in one small pack, and compaction merges those packs automatically (geometric merging, without blocking writers). `ledgerdb maintenance run` delta-compresses history (git repack), expires reflogs, prunes unreachable objects with a two-week grace period, optionally runs `git fsck` (`--fsck`) and checkpoints the sidecar (`--db`). It takes the repository's exclusive lock, so it never races a writer. `serve` runs it on its own when idle; Go services call `client.Maintain(ctx, ledgerdbsdk.MaintainOptions{})` from a daily job (and `client.Doctor(ctx)` for health checks); anything else should run it daily from cron or a systemd timer, with `--full` once a month. `ledgerdb doctor --json` reports loose objects, pack count, stale locks, manifest consistency, remote divergence, sidecar lag and the age of the last maintenance, and exits 0, 1 or 2 (ok, warn, critical) so it can feed monitoring directly.
+
+### Verify integrity continuously
+
+`ledgerdb integrity verify --incremental --fail-on-issues` checks only the documents changed since the last successful run and exits 4 when it finds a problem; run it nightly. Run `--deep` weekly: it replays every patch and checks that `state/` matches the rebuilt document.
+
+### Back up, then prove the backup restores
+
+`ledgerdb backup -o ledger.tar.gz --include-sidecar --sidecar-path index.db` writes a self-describing archive (git bundle, `db.yaml`, `collections/`, `migrations/`, and a consistent sidecar snapshot) with a SHA-256 for every file, atomically. `ledgerdb backup verify ledger.tar.gz` restores it into a temporary directory and runs a deep integrity verify. A backup that has not been verified is a hope, not a backup; run the verify after every scheduled backup.
+
+### Know the guarantees
+
+- **Durability.** The ref always moves with git's lockfile protocol. The CLI and `serve` default to `full` and the Go SDK to `ordered` (set `Config.Durability` to `ledgerdbsdk.DurabilityFull` when every acknowledged write must survive a power loss). With `--durability full`, a write's objects and the new ref value are ordered by a write barrier before the ref moves and the device is flushed once before the write returns, so an acknowledged write survives a power loss. `ordered` keeps the barrier but skips the device flush: a crash never corrupts the repository, but the last writes before a power loss may be lost (the guarantee SQLite gives by default on macOS, at a fraction of the cost there). `relaxed` keeps only the atomic ref update (bulk imports).
+- **Concurrency.** Writers in one process are serialized; writers in different processes use compare-and-swap with backoff and share a repository lock that maintenance takes exclusively.
+- **Data quality.** `collection apply --enforce-schema` makes puts, patches and reverts validate against the collection schema and record the schema version in each transaction. `unique` index specs are reported in the sidecar's `ledger_index_violations` table; uniqueness is not enforced at write time.
+
+Capacity numbers come from the scale harness in [`bench/scale`](bench/scale/README.md), which generates repositories with the measured team workload for one month, one year or three years and runs nightly in CI.
 
 ## Architecture at a glance
 
@@ -177,13 +210,13 @@ The load-bearing reference pages — the ones the README and the issue templates
 - [Alerts](https://github.com/osvaldoandrade/ledgerdb/wiki/Ops-Alerts) — the recommended Prometheus alerts for an `index watch` deployment.
 - [Blobs](https://github.com/osvaldoandrade/ledgerdb/wiki/Ops-Blobs) — the planned binary-blob design layered on `git-lfs`.
 
-Design decisions are recorded as wiki pages under the appropriate section; the RFC workflow is in `GOVERNANCE.md` §3. [`ROADMAP.md`](ROADMAP.md) is the summary of active epics with links to their GitHub issues. Read it before opening a feature request to check whether someone is already on it.
+Design decisions are recorded as ADR pages in the wiki (for example [ADR: Pack reader and one pack per write](https://github.com/osvaldoandrade/ledgerdb/wiki/ADR-Pack-Storage) and [ADR: History Compaction](https://github.com/osvaldoandrade/ledgerdb/wiki/ADR-History-Compaction)). The storage surfaces that external readers depend on are frozen in [Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract). Check the open GitHub issues before opening a feature request to see whether someone is already on it.
 
 ## Release cadence
 
 LedgerDB ships on a predictable, low-ceremony cadence.
 
-Minor releases (`0.x` → `0.(x+1)`) target the **first Tuesday of each month**. They bundle whatever has landed on `main` since the previous minor. If the first Tuesday falls on a holiday or the release pipeline is unhealthy, the release slips to the next business day rather than cutting from a broken state. Patch releases (`0.x.y` → `0.x.(y+1)`) are cut on demand for bug fixes and security patches between minors — there is no fixed schedule, and when a fix needs to ship, it ships.
+Releases are cut deliberately: pushing a `vX.Y.Z` tag (or running the release workflow manually, which computes the next patch tag) builds every platform with the version stamped into the binary, runs the full test suite, publishes the GitHub Release with `SHA256SUMS.txt`, and publishes the npm package. Merging to `main` does **not** release; every pull request runs the CI workflow (build, vet, lint, race-enabled tests, shell tests, govulncheck) first. Changes that touch a surface listed in the [Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract) are called out in [`CHANGELOG.md`](CHANGELOG.md).
 
 Releases are produced by [`.github/workflows/release.yml`](.github/workflows/release.yml). The workflow builds the CLI for every supported platform, attaches the binaries to a GitHub Release, and publishes the npm package [`@osvaldoandrade/ledgerdb`](https://www.npmjs.com/package/@osvaldoandrade/ledgerdb) automatically so that the `npm install -g` install path stays current with each tag. The install script (`install.sh`) reads the GitHub Release feed directly, so it picks up the new binary on the same cadence.
 
@@ -195,11 +228,9 @@ LedgerDB is licensed under the terms in [`LICENSE`](LICENSE) at the repository r
 
 ## Contributing
 
-Issues and pull requests are accepted on GitHub at [github.com/osvaldoandrade/ledgerdb](https://github.com/osvaldoandrade/ledgerdb). Before sending a PR, read the four governance documents that define how the project is run:
+Issues and pull requests are accepted on GitHub at [github.com/osvaldoandrade/ledgerdb](https://github.com/osvaldoandrade/ledgerdb). Before sending a PR, read the documents that define how the project is run:
 
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development environment setup, project layout, the conventional-commit rules, branch naming, and the DCO sign-off requirement (`git commit -s` is mandatory).
-- [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) — the behavioural baseline expected of contributors and reviewers.
-- [`GOVERNANCE.md`](GOVERNANCE.md) — the decision model (lazy consensus with a 7-day window, except for changes to frozen surfaces which require explicit maintainer approval) and the RFC / ADR process for substantial design changes.
 - [`SECURITY.md`](SECURITY.md) — the coordinated-disclosure policy, the supported-versions matrix, and the severity rubric. Do not file public issues for security bugs.
 
 Small PRs land fastest. The repository follows the rule of thumb in `CONTRIBUTING.md` §3.1: if you cannot summarize the change in one sentence without the word "and", split it.

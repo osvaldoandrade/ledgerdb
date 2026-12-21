@@ -21,6 +21,29 @@ type BundleRestorer interface {
 	RestoreBundle(ctx context.Context, bundlePath, repoPath string) error
 }
 
+// RepoForgetter is implemented by restorers that keep process-wide state per
+// repository path (cached git handles). Restore calls ForgetRepo after it
+// deletes a repository it created, so a long-lived process (serve, SDK) never
+// reuses a handle for a directory that no longer exists.
+type RepoForgetter interface {
+	ForgetRepo(repoPath string)
+}
+
+// SidecarSnapshotter copies a possibly live SQLite sidecar into a standalone,
+// transactionally consistent database file at dstPath (which must not exist).
+type SidecarSnapshotter interface {
+	SnapshotTo(ctx context.Context, srcPath, dstPath string) error
+}
+
+// SidecarSnapshotFunc adapts a function such as sqliteindex.SnapshotTo to
+// SidecarSnapshotter.
+type SidecarSnapshotFunc func(ctx context.Context, srcPath, dstPath string) error
+
+// SnapshotTo calls f.
+func (f SidecarSnapshotFunc) SnapshotTo(ctx context.Context, srcPath, dstPath string) error {
+	return f(ctx, srcPath, dstPath)
+}
+
 // IntegrityVerifier verifies the integrity of a repository (deep mode is used
 // by restore to fail fast if the imported history is broken).
 type IntegrityVerifier interface {
@@ -33,9 +56,9 @@ type Clock interface {
 	Now() time.Time
 }
 
-// TruncateExecutor performs the actual rewrite of the underlying git history,
-// producing a new branch that contains only the post-threshold transactions
-// while keeping the latest snapshot per document.
+// TruncateExecutor records a truncate plan. Implementations must not remove
+// data: they keep a safety branch at the current main and record the plan on
+// a separate branch, leaving main and its history untouched.
 type TruncateExecutor interface {
 	Truncate(ctx context.Context, repoPath string, plan TruncatePlan, opts TruncateOptions) (TruncateExecution, error)
 }

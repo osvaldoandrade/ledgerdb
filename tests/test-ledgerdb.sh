@@ -731,11 +731,11 @@ total_seconds=$((total_end - total_start))
 
 ensure_watch_alive
 if [ "$EFFECTIVE_WAIT_MODE" = "commit" ]; then
-  if [ -n "${head_after_updates:-}" ]; then
-    wait_for_index_commit "$head_after_updates"
-  fi
-  if [ -n "${head_after_deletes:-}" ]; then
-    wait_for_index_commit "$head_after_deletes"
+  # Only the newest head can be awaited: once deletes moved main, the watcher
+  # may never record the post-update head as its last commit.
+  final_head="${head_after_deletes:-${head_after_updates:-}}"
+  if [ -n "$final_head" ]; then
+    wait_for_index_commit "$final_head"
   fi
   if [ -n "$last_updated_doc_id" ]; then
     wait_for_updated_at "collection_tasks" "$last_updated_doc_id" "$last_updated_at"

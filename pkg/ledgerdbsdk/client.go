@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -26,10 +24,9 @@ type Client struct {
 	indexStore *sqliteindex.Store
 	db         *sql.DB
 
-	watchMu      sync.Mutex
-	watchCancel  context.CancelFunc
-	watchErr     chan error
-	watchResults chan IndexSyncResult
+	// watchMu guards watch, the running index watch (nil when stopped).
+	watchMu sync.Mutex
+	watch   *watchState
 }
 
 // New creates a client without opening the SQLite index or starting a watch.
@@ -38,22 +35,30 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	manifest, manifestExists, err := loadManifest(normalized.RepoPath)
+	// A client lives as long as its process: merge write packs in the
+	// background instead of inside the write that triggers it.
+	gitrepo.SetBackgroundCompaction(true)
+	manifest, source, err := loadManifest(normalized.RepoPath)
 	if err != nil {
 		return nil, err
 	}
 
-	layout, historyMode, err := resolveManifestOverrides(normalized, manifest, manifestExists)
+	layout, historyMode, err := resolveManifestOverrides(normalized, manifest, source)
 	if err != nil {
 		return nil, err
 	}
 	normalized.StreamLayout = StreamLayout(layout)
 	normalized.HistoryMode = HistoryMode(historyMode)
 
+	durability, err := gitrepo.ParseDurability(string(sdkDurability(normalized.Durability)))
+	if err != nil {
+		return nil, err
+	}
 	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{
 		SignCommits: normalized.SignCommits,
 		SignKey:     normalized.SignKey,
 		HistoryMode: historyMode,
+		Durability:  durability,
 	})
 
 	return &Client{
@@ -83,9 +88,11 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	return client, nil
 }
 
-// Close stops the index watch (if running) and closes SQLite.
+// Close stops the index watch (if running), waits for background pack
+// compaction and closes SQLite.
 func (c *Client) Close() error {
 	_ = c.StopIndexWatch()
+	gitrepo.WaitBackgroundCompaction()
 
 	c.mu.Lock()
 	indexStore := c.indexStore
@@ -135,28 +142,36 @@ func (c *Client) ensureIndexStore() (*sqliteindex.Store, error) {
 	return c.indexStore, nil
 }
 
-func loadManifest(repoPath string) (domain.Manifest, bool, error) {
-	manifestPath := filepath.Join(repoPath, "db.yaml")
-	_, err := os.Stat(manifestPath)
-	manifestExists := err == nil
-	manifest, err := gitrepo.LoadManifest(repoPath)
-	if err != nil {
-		return domain.Manifest{}, false, err
-	}
-	return manifest, manifestExists, nil
+// ErrFormatAmbiguous is returned by New and Open when db.yaml is missing and
+// the documents in the repository do not share one stream format, so opening
+// it with either layout would hide documents. Write db.yaml with
+// `ledgerdb repair manifest` (choosing the format) before opening it.
+var ErrFormatAmbiguous = gitrepo.ErrFormatAmbiguous
+
+// loadManifest resolves the manifest exactly like the CLI: db.yaml when
+// present; otherwise the format detected from the documents (db.yaml is not
+// versioned, so clones lack it); defaults when there is nothing to detect.
+func loadManifest(repoPath string) (domain.Manifest, gitrepo.ManifestSource, error) {
+	return gitrepo.ResolveManifest(context.Background(), repoPath)
 }
 
-func resolveManifestOverrides(cfg Config, manifest domain.Manifest, manifestExists bool) (domain.StreamLayout, domain.HistoryMode, error) {
+// resolveManifestOverrides applies Config.StreamLayout/HistoryMode. They must
+// agree with what the repository already holds (its db.yaml or, without one,
+// the detected format of its documents): a mismatch returns
+// ErrManifestMismatch instead of writing documents where readers will not
+// look. Only a repository with nothing to detect takes the configured format.
+func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source gitrepo.ManifestSource) (domain.StreamLayout, domain.HistoryMode, error) {
 	layout := manifest.StreamLayout
 	historyMode := manifest.HistoryMode
+	binding := source != gitrepo.ManifestSourceDefault
 
 	if cfg.StreamLayout != "" {
 		parsed, err := toDomainStreamLayout(cfg.StreamLayout)
 		if err != nil {
 			return "", "", err
 		}
-		if manifestExists && parsed != manifest.StreamLayout {
-			return "", "", fmt.Errorf("%w: stream layout", ErrManifestMismatch)
+		if binding && parsed != manifest.StreamLayout {
+			return "", "", fmt.Errorf("%w: stream layout %s, but the repository uses %s (%s)", ErrManifestMismatch, parsed, manifest.StreamLayout, describeManifestSource(source))
 		}
 		layout = parsed
 	}
@@ -165,20 +180,22 @@ func resolveManifestOverrides(cfg Config, manifest domain.Manifest, manifestExis
 		if err != nil {
 			return "", "", err
 		}
-		if manifestExists && parsed != manifest.HistoryMode {
-			return "", "", fmt.Errorf("%w: history mode", ErrManifestMismatch)
+		if binding && parsed != manifest.HistoryMode {
+			return "", "", fmt.Errorf("%w: history mode %s, but the repository uses %s (%s)", ErrManifestMismatch, parsed, manifest.HistoryMode, describeManifestSource(source))
 		}
 		historyMode = parsed
 	}
 
 	layout = domain.NormalizeStreamLayout(layout)
-	if layout == "" {
-		layout = domain.DefaultStreamLayout
-	}
-	if historyMode == "" {
-		historyMode = domain.DefaultHistoryMode
-	}
+	historyMode = domain.NormalizeHistoryMode(historyMode)
 	return layout, historyMode, nil
+}
+
+func describeManifestSource(source gitrepo.ManifestSource) string {
+	if source == gitrepo.ManifestSourceDetected {
+		return "detected from its documents; db.yaml is missing"
+	}
+	return "per db.yaml"
 }
 
 func toDomainStreamLayout(layout StreamLayout) (domain.StreamLayout, error) {

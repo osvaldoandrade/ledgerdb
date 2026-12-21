@@ -89,3 +89,51 @@ jobs:
             benchstat bench-baseline.txt bench-results.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  scale:
+    # Scale harness (bench/scale): one month of the measured team workload.
+    # Runs only on schedule/dispatch; PR runs stay on the micro-benchmarks.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run scale profile
+        env:
+          LEDGERDB_SCALE_PROFILE: month
+          LEDGERDB_SCALE_OUT: ${{ runner.temp }}/scale-month.json
+          # Regression budgets (p95). Tune from the uploaded reports.
+          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_GET_MS: '25'
+          LEDGERDB_SCALE_BUDGET_SERVE_DOC_GET_MS: '50'
+          # One-shot processes must not pay for the size of the repository:
+          # ~20 MiB today, ~80 MiB at this profile if pack indexes were
+          # loaded into memory again.
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_RSS_MIB: '48'
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_PUT_RSS_MIB: '48'
+        run: |
+          go test -tags scale -run TestScale -count=1 -timeout 80m -v ./bench/scale/ | tee scale.log
+
+      - name: Append scale results to job summary
+        if: always()
+        run: |
+          {
+            echo '## Scale harness (month profile)'
+            echo ''
+            grep -E '^\s*(\||profile=)' scale.log | sed 's/^ *//' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scale report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scale-month
+          path: ${{ runner.temp }}/scale-month.json
+          retention-days: 90
+

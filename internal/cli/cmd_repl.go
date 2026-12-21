@@ -70,7 +70,7 @@ func runRepl(cmd *cobra.Command, opts *RootOptions, input io.Reader, interactive
 
 		args, err := splitReplLine(line)
 		if err != nil {
-			fmt.Fprintf(errOut, "parse error: %v\n", err)
+			_, _ = fmt.Fprintf(errOut, "parse error: %v\n", err)
 			continue
 		}
 		if len(args) == 0 {
@@ -103,10 +103,10 @@ func isReplExitCommand(line string) bool {
 }
 
 func printReplHelp(out io.Writer) {
-	fmt.Fprintln(out, "Commands:")
-	fmt.Fprintln(out, "  Any ledgerdb subcommand, e.g. 'doc put users u1 --payload {...}'")
-	fmt.Fprintln(out, "  \\h, help   Show this help")
-	fmt.Fprintln(out, "  \\q, exit   Quit the REPL")
+	_, _ = fmt.Fprintln(out, "Commands:")
+	_, _ = fmt.Fprintln(out, "  Any ledgerdb subcommand, e.g. 'doc put users u1 --payload {...}'")
+	_, _ = fmt.Fprintln(out, "  \\h, help   Show this help")
+	_, _ = fmt.Fprintln(out, "  \\q, exit   Quit the REPL")
 }
 
 func dispatchReplCommand(parent *cobra.Command, opts *RootOptions, args []string) error {

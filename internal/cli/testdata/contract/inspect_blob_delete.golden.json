@@ -1,0 +1,23 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "inspect",
+    "blob",
+    "<delete-state-blob>"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "collection": "string",
+    "doc_id": "string",
+    "object_hash": "string",
+    "op": "string",
+    "parent_hash": "string",
+    "timestamp": "number",
+    "tx_hash": "string",
+    "tx_id": "string"
+  },
+  "stderr": null
+}

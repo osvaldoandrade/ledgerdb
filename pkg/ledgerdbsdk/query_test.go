@@ -54,7 +54,7 @@ func TestQueryPaginatedAgainstSQLite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	db := store.DB()
 	ctx := context.Background()
@@ -125,7 +125,7 @@ func TestQueryPaginatedRejectsMissingOrderBy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	client := &Client{cfg: Config{RepoPath: dir, Index: IndexConfig{DBPath: dbPath}}}
 	client.indexStore = store
@@ -144,7 +144,7 @@ func TestQueryPaginatedRejectsInvalidCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 
 	client := &Client{cfg: Config{RepoPath: dir, Index: IndexConfig{DBPath: dbPath}}}
 	client.indexStore = store

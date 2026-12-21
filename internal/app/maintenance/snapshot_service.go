@@ -3,8 +3,8 @@ package maintenance
 import (
 	"context"
 	"errors"
-	"fmt"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -21,13 +21,6 @@ const (
 	IssueRehydrate     = "rehydrate_failed"
 	IssueCanonicalize  = "canonicalize_failed"
 	IssueWriteSnapshot = "write_failed"
-)
-
-var (
-	errDocDeleted       = errors.New("document deleted")
-	errPatchUnsupported = errors.New("patch operations not supported")
-	errPatchWithoutBase = errors.New("patch without base document")
-	errMergeWithoutBase = errors.New("merge patch without base document")
 )
 
 type SnapshotService struct {
@@ -118,46 +111,33 @@ const (
 	snapshotCreated
 )
 
+// snapshotStream writes a MERGE snapshot when reading the document would
+// replay more than opts.Threshold txs. Only the suffix of the chain after the
+// newest self-contained tx is loaded (lazily when the store can walk): that
+// suffix is exactly what a read replays, so a stream snapshotted once is
+// skipped on later runs until enough new patches accumulate.
 func (s *SnapshotService) snapshotStream(ctx context.Context, repoPath, streamPath string, opts SnapshotOptions, apply bool) (snapshotAction, []Issue) {
-	headHash, err := s.readStore.LoadStreamHead(ctx, repoPath, streamPath)
+	entries, err := chain.Load(ctx, doc.NewChainSource(s.readStore, repoPath, streamPath), s.decoder, s.hasher, chain.LoadOptions{Validate: true})
 	if err != nil {
-		return snapshotNone, []Issue{newIssue(streamPath, IssueHeadRead, err)}
-	}
-	if headHash == "" {
-		return snapshotNone, []Issue{newIssue(streamPath, IssueHeadMissing, errors.New("HEAD not found"))}
+		return snapshotNone, []Issue{loadIssue(streamPath, err)}
 	}
 
-	txBlobs, err := s.readStore.LoadStreamTxs(ctx, repoPath, streamPath)
-	if err != nil {
-		return snapshotNone, []Issue{newIssue(streamPath, IssueTxRead, err)}
-	}
-	if len(txBlobs) == 0 {
-		return snapshotNone, []Issue{newIssue(streamPath, IssueTxMissing, errors.New("no tx blobs found"))}
-	}
-
-	index, err := buildTxIndex(txBlobs, s.decoder, s.hasher)
-	if err != nil {
-		return snapshotNone, []Issue{newIssue(streamPath, IssueTxDecode, err)}
-	}
-
-	chain, err := buildTxChain(headHash, index)
-	if err != nil {
-		return snapshotNone, []Issue{newIssue(streamPath, IssueChain, err)}
-	}
-
-	if len(chain) <= opts.Threshold {
+	if len(entries) <= opts.Threshold {
 		return snapshotSkipped, nil
 	}
 
-	docBytes, headTx, err := rehydrateChain(ctx, chain, s.patcher)
+	state, err := chain.Rehydrate(ctx, entries, s.patcher)
 	if err != nil {
-		if errors.Is(err, errDocDeleted) {
-			return snapshotSkipped, nil
-		}
 		return snapshotNone, []Issue{newIssue(streamPath, IssueRehydrate, err)}
 	}
+	if state.Deleted {
+		return snapshotSkipped, nil
+	}
+	if state.Doc == nil {
+		return snapshotNone, []Issue{newIssue(streamPath, IssueRehydrate, doc.ErrDocNotFound)}
+	}
 
-	canonical, err := s.canonicalizer.Canonicalize(ctx, docBytes)
+	canonical, err := s.canonicalizer.Canonicalize(ctx, state.Doc)
 	if err != nil {
 		return snapshotNone, []Issue{newIssue(streamPath, IssueCanonicalize, err)}
 	}
@@ -167,6 +147,7 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, repoPath, streamPa
 		return snapshotNone, []Issue{newIssue(streamPath, IssueWriteSnapshot, err)}
 	}
 
+	headTx := state.Head.Tx
 	newTx := domain.Transaction{
 		TxID:          txID,
 		Timestamp:     s.clock.Now().UnixNano(),
@@ -177,7 +158,7 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, repoPath, streamPa
 		SchemaVersion: headTx.SchemaVersion,
 	}
 	if s.historyMode != domain.HistoryModeAmend {
-		newTx.ParentHash = headHash
+		newTx.ParentHash = state.Head.Hash
 	}
 
 	encoded, err := s.encoder.Encode(newTx)
@@ -196,6 +177,9 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, repoPath, streamPa
 		TxBytes:    encoded,
 		TxHash:     txHash,
 		Tx:         newTx,
+		// Refuse to snapshot over a head that moved since it was read (also
+		// in amend mode, where ParentHash is empty).
+		ExpectedStreamHead: state.Head.Hash,
 	})
 	if err != nil {
 		return snapshotNone, []Issue{newIssue(streamPath, IssueWriteSnapshot, err)}
@@ -204,104 +188,22 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, repoPath, streamPa
 	return snapshotCreated, nil
 }
 
-type chainEntry struct {
-	Hash string
-	Tx   domain.Transaction
-}
-
-func buildTxIndex(blobs []doc.TxBlob, decoder Decoder, hasher Hasher) (map[string]chainEntry, error) {
-	index := make(map[string]chainEntry, len(blobs))
-	for _, blob := range blobs {
-		tx, err := decoder.Decode(blob.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		if err := tx.Validate(); err != nil {
-			return nil, err
-		}
-		hash := hasher.SumHex(blob.Bytes)
-		if _, exists := index[hash]; exists {
-			return nil, fmt.Errorf("duplicate tx hash %s", hash)
-		}
-		index[hash] = chainEntry{Hash: hash, Tx: tx}
+// loadIssue classifies a chain load failure with the historical issue codes.
+func loadIssue(streamPath string, err error) Issue {
+	switch {
+	case errors.Is(err, chain.ErrStreamNotFound), errors.Is(err, doc.ErrDocNotFound):
+		return newIssue(streamPath, IssueHeadMissing, errors.New("HEAD not found"))
+	case errors.Is(err, chain.ErrNoTxs):
+		return newIssue(streamPath, IssueTxMissing, err)
+	case errors.Is(err, chain.ErrDecode):
+		return newIssue(streamPath, IssueTxDecode, err)
+	case errors.Is(err, chain.ErrInvalidTx):
+		return newIssue(streamPath, IssueTxInvalid, err)
+	case chain.IsStructural(err):
+		return newIssue(streamPath, IssueChain, err)
+	default:
+		return newIssue(streamPath, IssueTxRead, err)
 	}
-	return index, nil
-}
-
-func buildTxChain(headHash string, index map[string]chainEntry) ([]chainEntry, error) {
-	var chain []chainEntry
-	visited := make(map[string]struct{}, len(index))
-	current := headHash
-	for current != "" {
-		if _, ok := visited[current]; ok {
-			return nil, fmt.Errorf("cycle detected at %s", current)
-		}
-		visited[current] = struct{}{}
-
-		entry, ok := index[current]
-		if !ok {
-			return nil, fmt.Errorf("missing tx %s", current)
-		}
-		chain = append(chain, entry)
-		current = entry.Tx.ParentHash
-	}
-	return chain, nil
-}
-
-func rehydrateChain(ctx context.Context, chain []chainEntry, patcher Patcher) ([]byte, domain.Transaction, error) {
-	var docBytes []byte
-	for i := len(chain) - 1; i >= 0; i-- {
-		if err := ctx.Err(); err != nil {
-			return nil, domain.Transaction{}, err
-		}
-
-		tx := chain[i].Tx
-		switch tx.Op {
-		case domain.TxOpPut:
-			docBytes = tx.Snapshot
-		case domain.TxOpPatch:
-			if patcher == nil {
-				return nil, domain.Transaction{}, errPatchUnsupported
-			}
-			if docBytes == nil {
-				return nil, domain.Transaction{}, errPatchWithoutBase
-			}
-			updated, err := patcher.Apply(ctx, docBytes, tx.Patch)
-			if err != nil {
-				return nil, domain.Transaction{}, err
-			}
-			docBytes = updated
-		case domain.TxOpDelete:
-			return nil, domain.Transaction{}, errDocDeleted
-		case domain.TxOpMerge:
-			if len(tx.Snapshot) > 0 {
-				docBytes = tx.Snapshot
-				continue
-			}
-			if len(tx.Patch) == 0 {
-				return nil, domain.Transaction{}, domain.ErrMissingPayload
-			}
-			if patcher == nil {
-				return nil, domain.Transaction{}, errPatchUnsupported
-			}
-			if docBytes == nil {
-				return nil, domain.Transaction{}, errMergeWithoutBase
-			}
-			updated, err := patcher.Apply(ctx, docBytes, tx.Patch)
-			if err != nil {
-				return nil, domain.Transaction{}, err
-			}
-			docBytes = updated
-		default:
-			return nil, domain.Transaction{}, domain.ErrInvalidOp
-		}
-	}
-
-	if docBytes == nil {
-		return nil, domain.Transaction{}, doc.ErrDocNotFound
-	}
-
-	return docBytes, chain[0].Tx, nil
 }
 
 func newIssue(streamPath, code string, err error) Issue {

@@ -15,6 +15,14 @@ CORE_DYLIB := $(BUILD_DIR)/libledgerdb.dylib
 CORE_PKG := ./pkg/ledgerdb
 CLI_PKG := ./cmd/ledgerdb
 
+# Version metadata stamped into the CLI (`ledgerdb version`), mirroring the
+# release workflow. Override as needed, e.g. `make build-cli VERSION=v1.2.3`.
+BUILDINFO_PKG := github.com/osvaldoandrade/ledgerdb/internal/buildinfo
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -X $(BUILDINFO_PKG).Version=$(VERSION) -X $(BUILDINFO_PKG).Commit=$(COMMIT) -X $(BUILDINFO_PKG).Date=$(BUILD_DATE)
+
 LINK_SHARED ?= 0
 ifeq ($(GOOS),darwin)
   ifeq ($(GOARCH),arm64)
@@ -59,7 +67,7 @@ build-core-shared: | build-dir
 build-cli: | build-dir
 	@flags=""; \
 	if [ "$(LINK_SHARED)" = "1" ]; then flags="$$flags -linkshared"; fi; \
-	$(GO) build $$flags -o $(CLI_BIN) $(CLI_PKG)
+	$(GO) build $$flags -ldflags "$(LDFLAGS)" -o $(CLI_BIN) $(CLI_PKG)
 
 build-dir:
 	mkdir -p $(BUILD_DIR)

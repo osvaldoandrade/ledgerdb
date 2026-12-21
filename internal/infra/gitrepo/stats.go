@@ -13,13 +13,13 @@ import (
 	"strconv"
 	"strings"
 
-	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/utils/merkletrie"
+	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
 // RepoDiskBytes returns the byte size of the on-disk git directory.
@@ -142,10 +142,11 @@ func (s *Store) AheadBehind(ctx context.Context, repoPath, localRef, remoteRef s
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return 0, 0, fmt.Errorf("open git repo: %w", err)
+		return 0, 0, err
 	}
+	defer release()
 
 	localHash, err := repo.ResolveRevision(plumbing.Revision(localRef))
 	if err != nil {
@@ -227,10 +228,11 @@ func (s *Store) ResolveRefHash(ctx context.Context, repoPath, ref string) (strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return "", fmt.Errorf("open git repo: %w", err)
+		return "", err
 	}
+	defer release()
 	resolved, err := repo.ResolveRevision(plumbing.Revision(ref))
 	if err != nil {
 		return "", fmt.Errorf("resolve %s: %w", ref, err)
@@ -245,10 +247,11 @@ func (s *Store) CommitsInRange(ctx context.Context, repoPath, from, to string) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
+		return nil, err
 	}
+	defer release()
 
 	excluded := make(map[plumbing.Hash]struct{})
 	if from != "" {
@@ -297,10 +300,11 @@ func (s *Store) CollectCommitTxs(ctx context.Context, repoPath, commitHash strin
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, err := git.PlainOpen(repoPath)
+	repo, release, err := acquireRepo(repoPath)
 	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
+		return nil, err
 	}
+	defer release()
 
 	commit, err := repo.CommitObject(plumbing.NewHash(commitHash))
 	if err != nil {
@@ -426,4 +430,3 @@ func collectionFromTxPath(filePath string) string {
 	}
 	return parts[1]
 }
-

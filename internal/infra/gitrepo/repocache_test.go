@@ -1,0 +1,179 @@
+package gitrepo
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+)
+
+func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	first, release, err := acquireRepo(repoDir)
+	if err != nil {
+		t.Fatalf("acquireRepo: %v", err)
+	}
+	release()
+	second, release2, err := acquireRepo(repoDir + "/")
+	if err != nil {
+		t.Fatalf("acquireRepo: %v", err)
+	}
+	release2()
+	if first != second {
+		t.Fatal("expected the cached handle to be reused for the same path")
+	}
+
+	// Concurrent writers in one process are serialized by the handle and must
+	// all succeed without exhausting the CAS loop.
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			tx := domain.Transaction{
+				TxID:       fmt.Sprintf("01HCACHE%02d", i),
+				Timestamp:  int64(i + 1),
+				Collection: "cache",
+				DocID:      fmt.Sprintf("doc%02d", i),
+				Op:         domain.TxOpPut,
+				Snapshot:   []byte(`{"v":1}`),
+			}
+			txBytes, err := txv3.Encode(tx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, err = store.PutTx(ctx, doc.TxWrite{
+				RepoPath:   repoDir,
+				StreamPath: domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
+				TxBytes:    txBytes,
+				TxHash:     hash.SHA256{}.SumHex(txBytes),
+				Tx:         tx,
+			})
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent PutTx: %v", err)
+		}
+	}
+
+	streams, err := store.ListDocStreams(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("ListDocStreams: %v", err)
+	}
+	if len(streams) != 16 {
+		t.Fatalf("expected 16 streams, got %d", len(streams))
+	}
+}
+
+func TestAcquireRepoSeesExternalRepack(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	_, _, txBytes := writeTx(t, ctx, store, repoDir, domain.Transaction{
+		TxID: "01HREPACK1", Timestamp: 1, Collection: "c", DocID: "d1",
+		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
+	})
+	// Warm the cache, then repack from another process: loose objects move
+	// into a new pack the cached handle has not indexed yet.
+	if _, err := store.LoadHeadTx(ctx, repoDir, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1")); err != nil {
+		t.Fatalf("LoadHeadTx: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "repack", "-a", "-d", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git repack: %v: %s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "prune-packed").CombinedOutput(); err != nil {
+		t.Fatalf("git prune-packed: %v: %s", err, out)
+	}
+	blob, err := store.LoadHeadTx(ctx, repoDir, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1"))
+	if err != nil {
+		t.Fatalf("LoadHeadTx after repack: %v", err)
+	}
+	if string(blob.Bytes) != string(txBytes) {
+		t.Fatal("unexpected bytes after repack")
+	}
+}
+
+// TestCachedHandleSurvivesRepackMidOperation covers the window acquireRepo
+// cannot see: the handle is already acquired (pack indexes loaded) when
+// another process repacks and deletes the loose copies.
+func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	// One packed object so go-git loads (and caches) the pack indexes.
+	writeTx(t, ctx, store, repoDir, domain.Transaction{
+		TxID: "01HMIDOP01", Timestamp: 1, Collection: "c", DocID: "d1",
+		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
+	})
+	if out, err := exec.Command("git", "-C", repoDir, "repack", "-a", "-d", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git repack: %v: %s", err, out)
+	}
+	// A second write leaves new loose objects that the warm handle reads.
+	_, _, txBytes := writeTx(t, ctx, store, repoDir, domain.Transaction{
+		TxID: "01HMIDOP02", Timestamp: 2, Collection: "c", DocID: "d2",
+		Op: domain.TxOpPut, Snapshot: []byte(`{"b":2}`),
+	})
+
+	repo, release, err := acquireRepo(repoDir)
+	if err != nil {
+		t.Fatalf("acquireRepo: %v", err)
+	}
+	defer release()
+	tree, err := loadMainTree(repo) // loads pack indexes into the handle
+	if err != nil {
+		t.Fatalf("loadMainTree: %v", err)
+	}
+	streamPath := domain.StreamPath(domain.StreamLayoutSharded, "c", "d2")
+	head, err := readTreeFile(tree, normalizeTreePath(streamPath)+"/HEAD")
+	if err != nil {
+		t.Fatalf("read HEAD: %v", err)
+	}
+
+	// Another process packs everything and removes the loose copies while the
+	// handle is held.
+	if out, err := exec.Command("git", "-C", repoDir, "repack", "-a", "-d", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git repack: %v: %s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "prune-packed").CombinedOutput(); err != nil {
+		t.Fatalf("git prune-packed: %v: %s", err, out)
+	}
+
+	got, err := readTreeFile(tree, normalizeTreePath(streamPath)+"/"+strings.TrimSpace(string(head)))
+	if err != nil {
+		t.Fatalf("read tx after concurrent repack: %v", err)
+	}
+	if string(got) != string(txBytes) {
+		t.Fatal("unexpected tx bytes after concurrent repack")
+	}
+}

@@ -1,0 +1,126 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+)
+
+func requireGitForCLITest(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+}
+
+func cliSyncIndexForTest(t *testing.T, repo, db string) {
+	t.Helper()
+	code, _, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "index", "sync", "--db", db,
+		"--mode", "state", "--fetch=false", "--fast", "--batch-commits", "200")
+	if code != 0 {
+		t.Fatalf("index sync failed (%d): %s", code, stderr)
+	}
+}
+
+func TestMaintenanceRunCommandPacksAndKeepsReadsWorking(t *testing.T) {
+	requireGitForCLITest(t)
+	repo := cliInitRepoForTest(t)
+	for i := 0; i < 20; i++ {
+		cliPutDocForTest(t, repo, "notes", fmt.Sprintf("n%02d", i), fmt.Sprintf(`{"i":%d}`, i))
+	}
+	db := filepath.Join(t.TempDir(), "index.db")
+	cliSyncIndexForTest(t, repo, db)
+	// Warm the process-wide handle before repacking.
+	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "doc", "get", "notes", "n00"); code != 0 {
+		t.Fatalf("get before maintenance: %s", stderr)
+	}
+
+	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "maintenance", "run", "--db", db, "--fsck")
+	if code != 0 {
+		t.Fatalf("maintenance run failed (%d): %s", code, stderr)
+	}
+	var out maintenanceRunOutput
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("unexpected output %q: %v", stdout, err)
+	}
+	// Writes store their objects in small packs: maintenance consolidates
+	// them (and anything loose).
+	if out.Status != "ok" || out.Repo == "" || out.Before.PendingObjects < 100 || out.After.Packs == 0 ||
+		out.After.Packs >= out.Before.Packs || out.After.PendingObjects >= out.Before.PendingObjects {
+		t.Fatalf("unexpected result %+v", out)
+	}
+	if out.Strategy == gitrepo.RepackGeometric && out.After.LooseObjects != 0 {
+		t.Fatalf("geometric repack must leave nothing loose: %+v", out.After)
+	}
+	names := make([]string, 0, len(out.Steps))
+	for _, step := range out.Steps {
+		names = append(names, step.Name)
+	}
+	if got := strings.Join(names, ","); got != "pack-refs,reflog-expire,repack,prune,fsck,sqlite" {
+		t.Fatalf("unexpected steps %s", got)
+	}
+	if out.Fsck == nil || !out.Fsck.OK || out.SQLite == nil || out.SQLite.Skipped || !out.SQLite.Optimized {
+		t.Fatalf("unexpected fsck/sqlite results %+v %+v", out.Fsck, out.SQLite)
+	}
+	if fsck, err := exec.Command("git", "-C", repo, "fsck", "--full", "--no-dangling").CombinedOutput(); err != nil {
+		t.Fatalf("git fsck after maintenance: %v: %s", err, fsck)
+	}
+	if _, err := os.Stat(filepath.Join(repo, gitrepo.MaintenanceRecordFile)); err != nil {
+		t.Fatalf("maintenance record missing: %v", err)
+	}
+
+	// Reads (warm handle) and writes keep working on the packed repository.
+	for _, id := range []string{"n00", "n19"} {
+		if code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "doc", "get", "notes", id); code != 0 || !strings.Contains(stdout, `"i"`) {
+			t.Fatalf("get %s after maintenance (%d): %s", id, code, stderr)
+		}
+	}
+	cliPutDocForTest(t, repo, "notes", "after", `{"after":true}`)
+
+	code, stdout, _ = cliInvokeForTest(t, "--repo", repo, "maintenance", "run")
+	if code != 0 || !strings.Contains(stdout, "Maintenance") || !strings.Contains(stdout, "Loose objects:") {
+		t.Fatalf("unexpected text output (%d): %q", code, stdout)
+	}
+}
+
+func TestMaintenanceRunIgnoresBrokenManifestAndReportsBusy(t *testing.T) {
+	requireGitForCLITest(t)
+	repo := cliInitRepoForTest(t)
+	cliPutDocForTest(t, repo, "c", "d", `{"x":1}`)
+	if err := os.WriteFile(filepath.Join(repo, "db.yaml"), []byte("version: not-a-number\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Maintenance does not need the manifest, so a broken one must not block it.
+	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "maintenance", "run"); code != 0 {
+		t.Fatalf("maintenance must not depend on db.yaml (%d): %s", code, stderr)
+	}
+
+	writer, err := gitrepo.LockRepoShared(context.Background(), repo, time.Second)
+	if err != nil {
+		t.Fatalf("shared lock: %v", err)
+	}
+	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "maintenance", "run", "--lock-timeout", "50ms")
+	_ = writer.Unlock()
+	if code == 0 || stdout != "" {
+		t.Fatalf("maintenance must not run while a writer holds the lock, got %d %q", code, stdout)
+	}
+	if _, message := cliDecodeErrorForTest(t, stderr); !strings.Contains(message, "busy") {
+		t.Fatalf("expected a busy error, got %q", stderr)
+	}
+
+	notRepo := t.TempDir()
+	if code, _, _ := cliInvokeForTest(t, "--repo", notRepo, "--json", "maintenance", "run"); code == 0 {
+		t.Fatal("maintenance of a non-repository must fail")
+	}
+	if _, err := os.Stat(filepath.Join(notRepo, gitrepo.RepoLockFile)); !os.IsNotExist(err) {
+		t.Fatalf("no lock file may be created outside a repository, stat err=%v", err)
+	}
+}

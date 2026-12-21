@@ -1,0 +1,21 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "doc",
+    "put",
+    "tasks",
+    "task-1",
+    "--file",
+    "<payload>"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "commit": "string",
+    "tx_hash": "string",
+    "tx_id": "string"
+  },
+  "stderr": null
+}

@@ -12,6 +12,9 @@ type StreamLister interface {
 	ListDocStreams(ctx context.Context, repoPath string) ([]string, error)
 }
 
+// ReadStore reads document streams. Stores that also implement
+// doc.StreamWalker let the snapshot service read only the txs after the
+// newest snapshot of each stream instead of the whole history.
 type ReadStore interface {
 	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
 	LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error)

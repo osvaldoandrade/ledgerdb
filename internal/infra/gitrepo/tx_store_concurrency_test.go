@@ -15,6 +15,7 @@ import (
 )
 
 func TestPutTxConcurrentCAS(t *testing.T) {
+	simulateIndependentProcesses(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore()
@@ -140,6 +141,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping CAS retry ramp under -short")
 	}
+	simulateIndependentProcesses(t)
 	// 100 writes * 2 phases * 64 writers is too heavy for a -timeout 60s
 	// run; we scale writes inversely with fan-out to keep the wall clock
 	// bounded while still exercising the CAS retry loop at every level.
@@ -173,7 +175,9 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 		t.Run(fmt.Sprintf("writers=%d", writers), func(t *testing.T) {
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := NewStore()
+			// The ramp measures CAS retries, not durability: relaxed keeps
+			// hundreds of contended writes from queueing on device flushes.
+			store := NewStoreWithOptions(StoreOptions{Durability: DurabilityRelaxed})
 			if err := store.Init(ctx, repoDir); err != nil {
 				t.Fatalf("Init returned error: %v", err)
 			}
@@ -346,6 +350,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 // against a shared "hot" stream via b.RunParallel. It reports allocs
 // and ns/op alongside the total CAS retries observed during the run.
 func BenchmarkCASContention(b *testing.B) {
+	simulateIndependentProcesses(b)
 	ctx := context.Background()
 	repoDir := b.TempDir()
 	store := NewStore()
@@ -421,4 +426,15 @@ func buildTxWrite(t testing.TB, repoPath, streamPath string, tx domain.Transacti
 		TxHash:     txHash,
 		Tx:         tx,
 	}
+}
+
+// simulateIndependentProcesses disables the process-wide repository cache so
+// each goroutine behaves like a separate process with its own handle. Within a
+// single process the cache serializes writers, so CAS retries only happen
+// across processes.
+func simulateIndependentProcesses(tb testing.TB) {
+	tb.Helper()
+	previous := repoCacheDisabled
+	repoCacheDisabled = true
+	tb.Cleanup(func() { repoCacheDisabled = previous })
 }
