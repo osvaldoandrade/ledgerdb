@@ -66,3 +66,77 @@ func (s *Store) ReadCollectionIndexes(ctx context.Context, repoPath, collection 
 	}
 	return collectionapp.DecodeIndexesJSON(data)
 }
+
+const (
+	collectionSchemaFile = "schema.json"
+	collectionPolicyFile = "policy.json"
+)
+
+// WriteCollectionPolicy stores the collection's write policy atomically.
+func (s *Store) WriteCollectionPolicy(ctx context.Context, repoPath, collection string, policy domain.CollectionPolicy) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir := filepath.Join(repoPath, "collections", collection)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create collection dir: %w", err)
+	}
+	payload, err := json.MarshalIndent(policy, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode collection policy: %w", err)
+	}
+	payload = append(payload, '\n')
+	tmp, err := os.CreateTemp(dir, ".policy-*.json")
+	if err != nil {
+		return fmt.Errorf("write collection policy: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write collection policy: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync collection policy: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close collection policy: %w", err)
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, collectionPolicyFile)); err != nil {
+		return fmt.Errorf("commit collection policy: %w", err)
+	}
+	return nil
+}
+
+// ReadCollectionPolicy returns the collection's write policy; a collection
+// without policy.json has the zero policy (no enforcement).
+func (s *Store) ReadCollectionPolicy(ctx context.Context, repoPath, collection string) (domain.CollectionPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.CollectionPolicy{}, err
+	}
+	data, err := os.ReadFile(filepath.Join(repoPath, "collections", collection, collectionPolicyFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return domain.CollectionPolicy{}, nil
+		}
+		return domain.CollectionPolicy{}, fmt.Errorf("read collection policy: %w", err)
+	}
+	var policy domain.CollectionPolicy
+	if err := json.Unmarshal(data, &policy); err != nil {
+		return domain.CollectionPolicy{}, fmt.Errorf("decode collection policy %s: %w", collection, err)
+	}
+	return policy, nil
+}
+
+// ReadCollectionSchema returns the collection's JSON schema bytes.
+func (s *Store) ReadCollectionSchema(ctx context.Context, repoPath, collection string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(filepath.Join(repoPath, "collections", collection, collectionSchemaFile))
+	if err != nil {
+		return nil, fmt.Errorf("read collection schema: %w", err)
+	}
+	return data, nil
+}

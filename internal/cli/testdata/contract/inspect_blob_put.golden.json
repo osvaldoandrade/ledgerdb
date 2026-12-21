@@ -1,0 +1,37 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "inspect",
+    "blob",
+    "<put-state-blob>"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "collection": "string",
+    "doc_id": "string",
+    "object_hash": "string",
+    "op": "string",
+    "snapshot": {
+      "done": "boolean",
+      "due": "null",
+      "estimate": "number",
+      "kind": "string",
+      "owner": {
+        "id": "string",
+        "name": "string"
+      },
+      "status": "string",
+      "tags": [
+        "string"
+      ],
+      "title": "string"
+    },
+    "timestamp": "number",
+    "tx_hash": "string",
+    "tx_id": "string"
+  },
+  "stderr": null
+}

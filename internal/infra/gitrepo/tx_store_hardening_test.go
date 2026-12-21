@@ -1,0 +1,423 @@
+package gitrepo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+)
+
+// requireGit skips tests that shell out to the git CLI and isolates them from
+// the developer's global/system git configuration.
+func requireGit(tb testing.TB) {
+	tb.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		tb.Skip("git binary not available")
+	}
+	tb.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	tb.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+// gitFsck fails the test when git reports a broken or corrupt repository.
+func gitFsck(tb testing.TB, repoDir string, args ...string) {
+	tb.Helper()
+	cmdArgs := append([]string{"-C", repoDir, "fsck", "--no-dangling"}, args...)
+	out, err := exec.Command("git", cmdArgs...).CombinedOutput()
+	if err != nil {
+		tb.Fatalf("git fsck %v failed: %v\n%s", args, err, out)
+	}
+}
+
+// countMainCommits walks first parents from refs/heads/main.
+func countMainCommits(tb testing.TB, repoDir string) int {
+	tb.Helper()
+	repo, release, err := acquireRepo(repoDir)
+	if err != nil {
+		tb.Fatalf("acquireRepo: %v", err)
+	}
+	defer release()
+	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	if err != nil {
+		tb.Fatalf("read main: %v", err)
+	}
+	count := 0
+	for hash := ref.Hash(); !hash.IsZero(); {
+		commit, err := repo.CommitObject(hash)
+		if err != nil {
+			tb.Fatalf("read commit %s: %v", hash, err)
+		}
+		count++
+		hash = plumbing.ZeroHash
+		if len(commit.ParentHashes) > 0 {
+			hash = commit.ParentHashes[0]
+		}
+	}
+	return count
+}
+
+// TestPutTxConcurrentFirstWritesLoseNothing reproduces the first-write race:
+// with no refs/heads/main every writer used to set the ref without any
+// compare-and-swap, so concurrent first writes silently replaced each other.
+func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
+	simulateIndependentProcesses(t)
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatalf("Init returned error: %v", err)
+	}
+
+	const writers = 8
+	type outcome struct {
+		stream string
+		hash   string
+		err    error
+	}
+	outcomes := make([]outcome, writers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			tx := domain.Transaction{
+				TxID:       fmt.Sprintf("01HFIRST%d", i),
+				Timestamp:  int64(i + 1),
+				Collection: "users",
+				DocID:      fmt.Sprintf("doc%d", i),
+				Op:         domain.TxOpPut,
+				Snapshot:   []byte(fmt.Sprintf(`{"n":%d}`, i)),
+			}
+			stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
+			write := buildTxWrite(t, repoDir, stream, tx)
+			<-start
+			_, err := store.PutTx(ctx, write)
+			outcomes[i] = outcome{stream: stream, hash: write.TxHash, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	acknowledged := 0
+	for i, o := range outcomes {
+		if o.err != nil {
+			if !errors.Is(o.err, domain.ErrHeadChanged) {
+				t.Fatalf("writer %d: unexpected error: %v", i, o.err)
+			}
+			continue
+		}
+		acknowledged++
+		head, err := store.LoadStreamHead(ctx, repoDir, o.stream)
+		if err != nil {
+			t.Fatalf("LoadStreamHead: %v", err)
+		}
+		if head != o.hash {
+			t.Errorf("writer %d: acknowledged write lost (head %q, want %q)", i, head, o.hash)
+		}
+	}
+	if acknowledged == 0 {
+		t.Fatal("expected at least one acknowledged write")
+	}
+	// Exactly one commit wins each CAS round: the history is a single chain
+	// with one commit per acknowledged write.
+	if got := countMainCommits(t, repoDir); got != acknowledged {
+		t.Fatalf("expected %d commits on main, got %d", acknowledged, got)
+	}
+}
+
+// TestPutTxGCDuringWriteKeepsObjects reproduces the gc race: `git gc
+// --prune=now` used to run without coordination, deleting the loose objects of
+// an in-flight write right before the write pointed refs/heads/main at them.
+func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatalf("Init returned error: %v", err)
+	}
+	writeTx(t, ctx, store, repoDir, domain.Transaction{
+		TxID: "01HGCBASE", Timestamp: 1, Collection: "users", DocID: "base",
+		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
+	})
+
+	reached := make(chan struct{})
+	resume := make(chan struct{})
+	var once sync.Once
+	beforeRefUpdateHook = func() {
+		once.Do(func() {
+			close(reached)
+			<-resume
+		})
+	}
+	t.Cleanup(func() { beforeRefUpdateHook = nil })
+
+	tx := domain.Transaction{
+		TxID: "01HGCWRITE", Timestamp: 2, Collection: "users", DocID: "inflight",
+		Op: domain.TxOpPut, Snapshot: []byte(`{"b":2}`),
+	}
+	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
+	write := buildTxWrite(t, repoDir, stream, tx)
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := store.PutTx(ctx, write)
+		writeDone <- err
+	}()
+
+	select {
+	case <-reached:
+	case err := <-writeDone:
+		t.Fatalf("write finished before the hook: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("write never reached the ref update")
+	}
+
+	gcDone := make(chan error, 1)
+	go func() { gcDone <- store.RunGC(ctx, repoDir, "now") }()
+	// An uncoordinated gc finishes (and prunes) while the writer is parked;
+	// with the repository lock it must wait for the writer instead.
+	select {
+	case err := <-gcDone:
+		gcDone <- err
+	case <-time.After(750 * time.Millisecond):
+	}
+	close(resume)
+
+	if err := <-writeDone; err != nil {
+		t.Fatalf("PutTx returned error: %v", err)
+	}
+	if err := <-gcDone; err != nil {
+		t.Fatalf("RunGC returned error: %v", err)
+	}
+	gitFsck(t, repoDir, "--connectivity-only")
+	head, err := store.LoadStreamHead(ctx, repoDir, stream)
+	if err != nil || head != write.TxHash {
+		t.Fatalf("in-flight write not readable after gc: head=%q err=%v", head, err)
+	}
+}
+
+// TestPutTxGCStressNeverBreaksConnectivity runs gc with --prune=now in a loop
+// while writers commit, then checks that nothing reachable is missing.
+func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("gc stress skipped under -short")
+	}
+	requireGit(t)
+	simulateIndependentProcesses(t)
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatalf("Init returned error: %v", err)
+	}
+
+	stop := make(chan struct{})
+	gcErr := make(chan error, 1)
+	go func() {
+		defer close(gcErr)
+		for {
+			// Pause between runs: the repository lock is not fair, and a gc
+			// loop without gaps would starve the writers (not a real pattern).
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			if err := store.RunGC(ctx, repoDir, "now"); err != nil {
+				gcErr <- err
+				return
+			}
+		}
+	}()
+
+	const writers, writes = 3, 15
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*writes)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < writes; i++ {
+				tx := domain.Transaction{
+					TxID: fmt.Sprintf("01HGCS%d-%d", w, i), Timestamp: int64(w*1000 + i + 1),
+					Collection: "stress", DocID: fmt.Sprintf("w%d-%d", w, i),
+					Op: domain.TxOpPut, Snapshot: []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)),
+				}
+				stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
+				if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); err != nil &&
+					!errors.Is(err, domain.ErrHeadChanged) {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+	if err, ok := <-gcErr; ok && err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	close(errs)
+	for err := range errs {
+		t.Fatalf("PutTx: %v", err)
+	}
+	gitFsck(t, repoDir, "--connectivity-only")
+}
+
+// barrierWriteStore parks every PutTx until `parties` writers arrived, so
+// concurrent read-modify-write cycles are forced to interleave.
+type barrierWriteStore struct {
+	*Store
+	mu      sync.Mutex
+	arrived int
+	parties int
+	release chan struct{}
+}
+
+func newBarrierWriteStore(store *Store, parties int) *barrierWriteStore {
+	return &barrierWriteStore{Store: store, parties: parties, release: make(chan struct{})}
+}
+
+func (b *barrierWriteStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, error) {
+	b.mu.Lock()
+	b.arrived++
+	if b.arrived == b.parties {
+		close(b.release)
+	}
+	b.mu.Unlock()
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return doc.PutResult{}, ctx.Err()
+	}
+	return b.Store.PutTx(ctx, write)
+}
+
+func newTestPatchService(write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.PatchService {
+	return doc.NewPatchService(write, read, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
+		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(),
+		domain.StreamLayoutSharded, mode)
+}
+
+func newTestPutService(write doc.WriteStore, mode domain.HistoryMode) *doc.PutService {
+	return doc.NewPutService(write, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{},
+		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, mode)
+}
+
+func newTestGetService(read doc.ReadStore) *doc.GetService {
+	return doc.NewGetService(read, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
+}
+
+// TestAmendConcurrentPatchesOneGetsHeadChanged reproduces the amend-mode lost
+// update: two patches based on the same head both used to succeed, the second
+// silently discarding the first.
+func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
+	for _, independent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("independentProcesses=%v", independent), func(t *testing.T) {
+			if independent {
+				simulateIndependentProcesses(t)
+			}
+			ctx := context.Background()
+			repoDir := t.TempDir()
+			store := NewStoreWithOptions(StoreOptions{HistoryMode: domain.HistoryModeAmend})
+			if err := store.Init(ctx, repoDir); err != nil {
+				t.Fatalf("Init returned error: %v", err)
+			}
+			if _, err := newTestPutService(store, domain.HistoryModeAmend).Put(ctx, repoDir, "users", "u1", []byte(`{"a":0,"b":0}`)); err != nil {
+				t.Fatalf("Put returned error: %v", err)
+			}
+
+			barrier := newBarrierWriteStore(store, 2)
+			patches := []string{
+				`[{"op":"replace","path":"/a","value":1}]`,
+				`[{"op":"replace","path":"/b","value":2}]`,
+			}
+			errs := make([]error, len(patches))
+			var wg sync.WaitGroup
+			for i, patch := range patches {
+				wg.Add(1)
+				go func(i int, patch string) {
+					defer wg.Done()
+					// One service per writer: like separate CLI invocations
+					// (the ULID generator is not goroutine safe).
+					patcher := newTestPatchService(barrier, store, domain.HistoryModeAmend)
+					_, errs[i] = patcher.Patch(ctx, repoDir, "users", "u1", []byte(patch))
+				}(i, patch)
+			}
+			wg.Wait()
+
+			winner := -1
+			for i, err := range errs {
+				switch {
+				case err == nil:
+					if winner != -1 {
+						t.Fatalf("both concurrent patches succeeded: lost update")
+					}
+					winner = i
+				case errors.Is(err, domain.ErrHeadChanged):
+				default:
+					t.Fatalf("patch %d: unexpected error: %v", i, err)
+				}
+			}
+			if winner == -1 {
+				t.Fatal("expected one patch to succeed")
+			}
+			got, err := newTestGetService(store).Get(ctx, repoDir, "users", "u1")
+			if err != nil {
+				t.Fatalf("Get returned error: %v", err)
+			}
+			want := []string{`{"a":1,"b":0}`, `{"a":0,"b":2}`}[winner]
+			if string(got.Payload) != want {
+				t.Fatalf("document = %s, want %s", got.Payload, want)
+			}
+		})
+	}
+}
+
+// TestPutTxRefusesToRestartHistoryOverEmptyRef covers repositories damaged by
+// the old non-atomic ref write: an empty refs/heads/main must not be mistaken
+// for a fresh repository (that would orphan the whole history).
+func TestPutTxRefusesToRestartHistoryOverEmptyRef(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatalf("Init returned error: %v", err)
+	}
+	writeTx(t, ctx, store, repoDir, domain.Transaction{
+		TxID: "01HTORN1", Timestamp: 1, Collection: "users", DocID: "kept",
+		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
+	})
+	refPath := filepath.Join(repoDir, "refs", "heads", "main")
+	if err := os.WriteFile(refPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tx := domain.Transaction{
+		TxID: "01HTORN2", Timestamp: 2, Collection: "users", DocID: "new",
+		Op: domain.TxOpPut, Snapshot: []byte(`{"b":1}`),
+	}
+	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
+	_, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx))
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected an error about the empty ref, got %v", err)
+	}
+	if data, _ := os.ReadFile(refPath); len(data) != 0 {
+		t.Fatalf("empty ref was overwritten with %q", data)
+	}
+}

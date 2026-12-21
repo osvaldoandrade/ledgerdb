@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,8 +21,7 @@ func TestMetricsObserverRecordsTxAndDuration(t *testing.T) {
 	metrics.OnTxApplied(TxEvent{Collection: "orders", Op: "put"})
 	metrics.OnSyncDuration(0.42)
 	metrics.OnSyncError("users", "missing_document")
-	metrics.OnReplicationFetch(0) // no new commits — lag grows
-	metrics.OnReplicationFetch(1) // new commits — lag resets to 0
+	metrics.OnSyncSuccess(SyncResult{UniqueViolations: 2})
 
 	srv, err := metrics.Server(ServerConfig{Addr: "127.0.0.1:0"})
 	if err != nil {
@@ -69,7 +70,7 @@ func TestMetricsRunServerExposesPrometheusEndpoint(t *testing.T) {
 	for time.Now().Before(deadline) {
 		resp, err := http.Get("http://" + addr + "/metrics")
 		if err == nil {
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			data, _ := io.ReadAll(resp.Body)
 			body = string(data)
 			break
@@ -131,10 +132,10 @@ func TestCombinedObserverFansOut(t *testing.T) {
 	observer.OnTxApplied(TxEvent{Collection: "c"})
 	observer.OnSyncError("c", "r")
 	observer.OnSyncDuration(0.1)
-	observer.OnReplicationFetch(2)
+	observer.OnSyncSuccess(SyncResult{Commits: 2})
 
 	for _, observer := range []*countingObserver{a, b} {
-		if observer.txEvents != 1 || observer.errs != 1 || observer.durations != 1 || observer.fetches != 1 {
+		if observer.txEvents != 1 || observer.errs != 1 || observer.durations != 1 || observer.successes != 1 {
 			t.Fatalf("observer not invoked once: %+v", observer)
 		}
 	}
@@ -176,10 +177,118 @@ type countingObserver struct {
 	txEvents  int
 	errs      int
 	durations int
-	fetches   int
+	successes int
 }
 
-func (c *countingObserver) OnTxApplied(TxEvent)            { c.txEvents++ }
-func (c *countingObserver) OnSyncError(string, string)     { c.errs++ }
-func (c *countingObserver) OnSyncDuration(float64)         { c.durations++ }
-func (c *countingObserver) OnReplicationFetch(int)         { c.fetches++ }
+func (c *countingObserver) OnTxApplied(TxEvent)        { c.txEvents++ }
+func (c *countingObserver) OnSyncError(string, string) { c.errs++ }
+func (c *countingObserver) OnSyncDuration(float64)     { c.durations++ }
+func (c *countingObserver) OnSyncSuccess(SyncResult)   { c.successes++ }
+
+// fakeClock is a manually advanced clock for lag assertions.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// gaugeValue reads a gauge from the registry the way a scrape would.
+func gaugeValue(t *testing.T, metrics *Metrics, name string) float64 {
+	t.Helper()
+	families, err := metrics.Registry().Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		if len(family.GetMetric()) != 1 || family.GetMetric()[0].GetGauge() == nil {
+			t.Fatalf("metric %s is not a single gauge", name)
+		}
+		return family.GetMetric()[0].GetGauge().GetValue()
+	}
+	t.Fatalf("metric %s not registered", name)
+	return 0
+}
+
+func TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	metrics := newMetrics(clock.Now)
+
+	clock.Advance(30 * time.Second)
+	if got := gaugeValue(t, metrics, "ledgerdb_replication_lag_seconds"); got != 30 {
+		t.Fatalf("before the first success the lag counts from start, got %v", got)
+	}
+
+	metrics.OnSyncSuccess(SyncResult{Commits: 3})
+	if got := gaugeValue(t, metrics, "ledgerdb_replication_lag_seconds"); got != 0 {
+		t.Fatalf("a successful sync catches up, got lag %v", got)
+	}
+
+	// Failing syncs do not catch up: the lag keeps growing whatever was
+	// fetched, and so does it while the watcher is idle between polls.
+	clock.Advance(10 * time.Second)
+	metrics.OnSyncError("", "other")
+	clock.Advance(15 * time.Second)
+	if got := gaugeValue(t, metrics, "ledgerdb_replication_lag_seconds"); got != 25 {
+		t.Fatalf("expected 25s of lag after failures, got %v", got)
+	}
+
+	metrics.OnSyncSuccess(SyncResult{})
+	if got := gaugeValue(t, metrics, "ledgerdb_replication_lag_seconds"); got != 0 {
+		t.Fatalf("an idle successful sync is caught up too, got %v", got)
+	}
+}
+
+func TestMetricsLastSuccessAndUniqueViolations(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 500_000_000)}
+	metrics := newMetrics(clock.Now)
+
+	if got := gaugeValue(t, metrics, "ledgerdb_index_last_success_timestamp_seconds"); got != 0 {
+		t.Fatalf("expected no success yet, got %v", got)
+	}
+	metrics.OnSyncSuccess(SyncResult{UniqueViolations: 3})
+	if got := gaugeValue(t, metrics, "ledgerdb_index_last_success_timestamp_seconds"); got != 1_700_000_000.5 {
+		t.Fatalf("unexpected last success timestamp %v", got)
+	}
+	if got := gaugeValue(t, metrics, "ledgerdb_index_unique_violations"); got != 3 {
+		t.Fatalf("unexpected unique violations %v", got)
+	}
+
+	clock.Advance(time.Minute)
+	metrics.OnSyncError("", "other")
+	if got := gaugeValue(t, metrics, "ledgerdb_index_last_success_timestamp_seconds"); got != 1_700_000_000.5 {
+		t.Fatalf("errors must not move the last success, got %v", got)
+	}
+	metrics.OnSyncSuccess(SyncResult{})
+	if got := gaugeValue(t, metrics, "ledgerdb_index_unique_violations"); got != 0 {
+		t.Fatalf("resolved violations must clear the gauge, got %v", got)
+	}
+}
+
+func TestAuditLoggerDashWritesToInjectedStdout(t *testing.T) {
+	var out bytes.Buffer
+	logger, err := NewAuditLogger(AuditOptions{Path: "-", Stdout: &out})
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+	logger.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	if err := logger.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !strings.Contains(out.String(), `"tx_id":"t1"`) {
+		t.Fatalf("expected the record on the injected writer, got %q", out.String())
+	}
+}

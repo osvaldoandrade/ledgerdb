@@ -3,12 +3,14 @@ package dr
 import (
 	"context"
 	"fmt"
+	"math"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -166,47 +168,29 @@ func (s *TruncateService) planStream(ctx context.Context, repoPath, streamPath s
 		return TruncateStreamPlan{}, err
 	}
 
-	type entry struct {
-		hash string
-		tx   domain.Transaction
-	}
-	index := make(map[string]entry, len(txBlobs))
+	// Truncation reasons about the whole history, so it always reads every
+	// tx; the chain package applies the same link checks (duplicate content,
+	// cycles, dangling parents) as reads, maintenance and integrity.
+	index := chain.NewIndex(s.decoder, s.hasher, chain.IndexOptions{})
 	for _, blob := range txBlobs {
-		tx, err := s.decoder.Decode(blob.Bytes)
-		if err != nil {
-			return TruncateStreamPlan{}, fmt.Errorf("decode tx in %s: %w", streamPath, err)
+		if _, err := index.Add(blob.Path, blob.Bytes); err != nil {
+			return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
 		}
-		hash := s.hasher.SumHex(blob.Bytes)
-		index[hash] = entry{hash: hash, tx: tx}
+	}
+	newestFirst, err := index.Chain(head)
+	if err != nil {
+		return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
 	}
 
-	// Walk the chain from HEAD back to the root.
-	var chain []entry
-	current := head
-	visited := map[string]struct{}{}
-	for current != "" {
-		if _, seen := visited[current]; seen {
-			return TruncateStreamPlan{}, fmt.Errorf("cycle in %s at %s", streamPath, current)
-		}
-		visited[current] = struct{}{}
-		e, ok := index[current]
-		if !ok {
-			return TruncateStreamPlan{}, fmt.Errorf("missing tx %s in %s", current, streamPath)
-		}
-		chain = append(chain, e)
-		current = e.tx.ParentHash
-	}
-
-	// chain is newest-first; reverse to oldest-first to make threshold logic
-	// easier to read.
-	oldestFirst := make([]entry, len(chain))
-	for i := range chain {
-		oldestFirst[len(chain)-1-i] = chain[i]
+	// Oldest first makes the threshold logic easier to read.
+	oldestFirst := make([]chain.Entry, len(newestFirst))
+	for i := range newestFirst {
+		oldestFirst[len(newestFirst)-1-i] = newestFirst[i]
 	}
 
 	keepStart := -1
 	for i, e := range oldestFirst {
-		if isAtOrAfterThreshold(e.tx, thresholdTs, thresholdTxID) {
+		if isAtOrAfterThreshold(e.Tx, thresholdTs, thresholdTxID) {
 			keepStart = i
 			break
 		}
@@ -228,10 +212,10 @@ func (s *TruncateService) planStream(ctx context.Context, repoPath, streamPath s
 		DroppedTx:  dropped,
 	}
 	// The synthesised base must be a self-contained snapshot. Use the hash of
-	// the kept first tx if it is already a snapshot, otherwise leave it empty
-	// for the executor to materialise.
-	if oldestFirst[keepStart].tx.Op == domain.TxOpPut {
-		plan.NewBaseHash = oldestFirst[keepStart].hash
+	// the kept first tx if it is already a snapshot (PUT or MERGE with
+	// snapshot), otherwise leave it empty for the executor to materialise.
+	if chain.IsSnapshot(oldestFirst[keepStart].Tx) {
+		plan.NewBaseHash = oldestFirst[keepStart].Hash
 	}
 	return plan, nil
 }
@@ -243,9 +227,11 @@ func parseThreshold(before string) (int64, string, error) {
 	}
 
 	if ts, err := strconv.ParseInt(before, 10, 64); err == nil && ts > 0 {
-		// Accept unix nanos or seconds — anything below year 2200 in nanos
-		// (~7.25e18) is fine.
-		return ts, "", nil
+		nanos, ok := unixToNanos(ts)
+		if !ok {
+			return 0, "", fmt.Errorf("%w: %q is out of range (after year 2262)", ErrInvalidThreshold, before)
+		}
+		return nanos, "", nil
 	}
 
 	if t, err := time.Parse(time.RFC3339Nano, before); err == nil {
@@ -265,12 +251,36 @@ func parseThreshold(before string) (int64, string, error) {
 	return 0, "", fmt.Errorf("%w: %q", ErrInvalidThreshold, before)
 }
 
+// unixToNanos reads an integer Unix timestamp by magnitude, so seconds,
+// milliseconds, microseconds and nanoseconds all work: below 1e11 it is
+// seconds (until year 5138), below 1e14 milliseconds, below 1e17
+// microseconds, and nanoseconds above that. Every unit therefore covers dates
+// from 1973 on. Values whose nanosecond form does not fit int64 (after year
+// 2262) are rejected.
+func unixToNanos(v int64) (int64, bool) {
+	var scale int64
+	switch {
+	case v < 1e11:
+		scale = 1e9
+	case v < 1e14:
+		scale = 1e6
+	case v < 1e17:
+		scale = 1e3
+	default:
+		return v, true
+	}
+	if v > math.MaxInt64/scale {
+		return 0, false
+	}
+	return v * scale, true
+}
+
 func looksLikeULID(value string) bool {
 	if len(value) != 26 {
 		return false
 	}
 	for _, r := range value {
-		if !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z')) {
+		if (r < '0' || r > '9') && (r < 'A' || r > 'Z') {
 			return false
 		}
 	}

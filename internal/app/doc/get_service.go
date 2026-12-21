@@ -18,9 +18,6 @@ type GetService struct {
 }
 
 func NewGetService(store ReadStore, decoder Decoder, hasher Hasher, patcher Patcher, layout domain.StreamLayout) *GetService {
-	if layout == "" {
-		layout = domain.StreamLayoutFlat
-	}
 	layout = domain.NormalizeStreamLayout(layout)
 	return &GetService{
 		store:   store,
@@ -76,38 +73,22 @@ func (s *GetService) Get(ctx context.Context, repoPath, collection, docID string
 			}
 		}
 	}
-	headHash, err := s.store.LoadStreamHead(ctx, absRepoPath, streamPath)
+	// No usable state snapshot: rebuild from the stream. The lazy walk reads
+	// only the txs after the newest snapshot, so `maintenance snapshot` bounds
+	// this cost.
+	entries, err := loadHeadChain(ctx, s.store, s.decoder, s.hasher, absRepoPath, streamPath, "")
 	if err != nil {
 		return GetResult{}, err
 	}
-	if headHash == "" {
-		return GetResult{}, ErrDocNotFound
-	}
-
-	txBlobs, err := s.store.LoadStreamTxs(ctx, absRepoPath, streamPath)
-	if err != nil {
-		return GetResult{}, err
-	}
-
-	index, err := buildTxIndex(txBlobs, s.decoder, s.hasher)
-	if err != nil {
-		return GetResult{}, err
-	}
-
-	chain, err := buildTxChain(headHash, index)
-	if err != nil {
-		return GetResult{}, err
-	}
-
-	doc, headTx, err := rehydrateChain(ctx, chain, s.patcher)
+	doc, head, err := rehydrateHead(ctx, entries, s.patcher)
 	if err != nil {
 		return GetResult{}, err
 	}
 
 	return GetResult{
 		Payload: doc,
-		TxHash:  headHash,
-		TxID:    headTx.TxID,
-		Op:      headTx.Op,
+		TxHash:  head.Hash,
+		TxID:    head.Tx.TxID,
+		Op:      head.Tx.Op,
 	}, nil
 }

@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "integrity",
+    "verify"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "streams": "number",
+    "valid": "number"
+  },
+  "stderr": null
+}

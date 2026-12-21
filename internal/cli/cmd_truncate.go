@@ -17,7 +17,19 @@ func newTruncateCmd(opts *RootOptions) *cobra.Command {
 	var yes bool
 	cmd := &cobra.Command{
 		Use:   "truncate",
-		Short: "Drop history older than a threshold (keeps latest snapshot per doc)",
+		Short: "Record a history-truncation plan (no data is removed)",
+		Long: `Plan the truncation of history older than a threshold and record the plan.
+
+Truncate does NOT remove data or rewrite history. With --yes it creates two
+branches and leaves main untouched:
+
+  ledgerdb-backup-pretruncate-<utc>  safety branch at main's current tip
+  ledgerdb-truncated-<utc>           a commit on top of main (same tree) whose
+                                     message records the plan
+
+"dropped_tx" counts the transactions a future history compaction would drop;
+today every transaction stays in the repository. Use --dry-run to preview the
+plan without recording anything.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			service := drapp.NewTruncateService(
@@ -31,7 +43,7 @@ func newTruncateCmd(opts *RootOptions) *cobra.Command {
 
 			var result drapp.TruncateResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
-			labelText := "Truncating history"
+			labelText := "Recording truncate plan"
 			if dryRun {
 				labelText = "Planning truncate"
 			}
@@ -52,10 +64,10 @@ func newTruncateCmd(opts *RootOptions) *cobra.Command {
 			return writeTruncateResult(cmd, result, opts.JSONOutput)
 		},
 	}
-	cmd.Flags().StringVar(&before, "before", "", "ISO-8601 timestamp, unix-nanos, or tx_id threshold")
-	cmd.Flags().StringVar(&collection, "collection", "", "Limit truncation to a single collection")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report the plan without modifying refs")
-	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm the destructive truncation (required outside --dry-run)")
+	cmd.Flags().StringVar(&before, "before", "", "Threshold: ISO-8601 timestamp, tx_id, or Unix time (seconds, ms, µs or ns, inferred from magnitude)")
+	cmd.Flags().StringVar(&collection, "collection", "", "Limit the plan to a single collection")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report the plan without recording anything")
+	cmd.Flags().BoolVar(&yes, "yes", false, "Confirm recording the plan and safety branches (required outside --dry-run; no data is removed)")
 	return cmd
 }
 
@@ -76,12 +88,29 @@ type truncatePlanOutput struct {
 type truncateExecutionOutput struct {
 	BackupBranch string `json:"backup_branch"`
 	NewBranch    string `json:"new_branch"`
+	PlanCommit   string `json:"plan_commit,omitempty"`
 }
 
 type truncateOutput struct {
-	DryRun    bool                     `json:"dry_run"`
-	Plan      truncatePlanOutput       `json:"plan"`
-	Execution *truncateExecutionOutput `json:"execution,omitempty"`
+	DryRun bool `json:"dry_run"`
+	// Status states plainly what happened; DataRemoved is always false
+	// because truncate only records a plan.
+	Status      string                   `json:"status"`
+	DataRemoved bool                     `json:"data_removed"`
+	Plan        truncatePlanOutput       `json:"plan"`
+	Execution   *truncateExecutionOutput `json:"execution,omitempty"`
+}
+
+const (
+	truncateStatusDryRun   = "dry run (nothing recorded, no data removed)"
+	truncateStatusRecorded = "plan recorded (no data removed)"
+)
+
+func truncateStatus(result drapp.TruncateResult) string {
+	if result.DryRun {
+		return truncateStatusDryRun
+	}
+	return truncateStatusRecorded
 }
 
 func writeTruncateResult(cmd *cobra.Command, result drapp.TruncateResult, asJSON bool) error {
@@ -89,6 +118,7 @@ func writeTruncateResult(cmd *cobra.Command, result drapp.TruncateResult, asJSON
 	if asJSON {
 		payload := truncateOutput{
 			DryRun: result.DryRun,
+			Status: truncateStatus(result),
 			Plan: truncatePlanOutput{
 				ThresholdTimestamp: result.Plan.ThresholdTimestamp,
 				ThresholdTxID:      result.Plan.ThresholdTxID,
@@ -108,6 +138,7 @@ func writeTruncateResult(cmd *cobra.Command, result drapp.TruncateResult, asJSON
 			payload.Execution = &truncateExecutionOutput{
 				BackupBranch: result.Execution.BackupBranch,
 				NewBranch:    result.Execution.NewBranch,
+				PlanCommit:   result.Execution.PlanCommit,
 			}
 		}
 		encoder := json.NewEncoder(out)
@@ -127,17 +158,24 @@ func writeTruncateResult(cmd *cobra.Command, result drapp.TruncateResult, asJSON
 	if err := writeKV(out, ui, "Kept Tx", fmt.Sprintf("%d", totalKept)); err != nil {
 		return err
 	}
-	if err := writeKV(out, ui, "Dropped Tx", fmt.Sprintf("%d", totalDropped)); err != nil {
+	if err := writeKV(out, ui, "Would Drop Tx", fmt.Sprintf("%d", totalDropped)); err != nil {
 		return err
 	}
-	if result.DryRun {
-		return writeKV(out, ui, "Dry Run", ui.warn("true"))
+	if err := writeKV(out, ui, "Status", ui.warn(truncateStatus(result))); err != nil {
+		return err
 	}
 	if result.Execution != nil {
 		if err := writeKV(out, ui, "Backup Branch", result.Execution.BackupBranch); err != nil {
 			return err
 		}
-		return writeKV(out, ui, "New Branch", result.Execution.NewBranch)
+		if err := writeKV(out, ui, "Plan Branch", result.Execution.NewBranch); err != nil {
+			return err
+		}
+		if result.Execution.PlanCommit != "" {
+			if err := writeKV(out, ui, "Plan Commit", result.Execution.PlanCommit); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

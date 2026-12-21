@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "doc",
+    "delete",
+    "tasks",
+    "task-1"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "commit": "string",
+    "tx_hash": "string",
+    "tx_id": "string"
+  },
+  "stderr": null
+}

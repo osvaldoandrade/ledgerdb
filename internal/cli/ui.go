@@ -133,7 +133,7 @@ func withSpinner(ctx context.Context, out io.Writer, enabled bool, label string,
 			clearLine(out)
 			return err
 		case <-ticker.C:
-			fmt.Fprintf(out, "\r%s %s", frames[frame%len(frames)], label)
+			_, _ = fmt.Fprintf(out, "\r%s %s", frames[frame%len(frames)], label)
 			frame++
 		case <-ctx.Done():
 			// Continue until fn returns to avoid breaking output mid-flight.
@@ -142,5 +142,5 @@ func withSpinner(ctx context.Context, out io.Writer, enabled bool, label string,
 }
 
 func clearLine(out io.Writer) {
-	fmt.Fprint(out, "\r\x1b[2K")
+	_, _ = fmt.Fprint(out, "\r\x1b[2K")
 }

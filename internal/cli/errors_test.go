@@ -1,14 +1,20 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/go-git/go-git/v5/storage"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
 func TestNormalizeError(t *testing.T) {
@@ -53,5 +59,103 @@ func TestExitCode(t *testing.T) {
 	custom := ExitError{Code: 9, Kind: KindInternal, Message: "custom"}
 	if ExitCode(custom) != 9 {
 		t.Fatalf("expected ExitCode(custom) == 9")
+	}
+}
+
+func TestNormalizeErrorRetryable(t *testing.T) {
+	conflict := &domain.SyncConflictError{
+		Conflicts: []domain.SyncConflict{{Collection: "users", DocID: "u1", Stream: "users/ab/cd/DOC_x"}},
+		Ref:       "refs/ledgerdb/conflicts/20261220T000000.000000000Z",
+	}
+	tests := []struct {
+		name      string
+		err       error
+		wantCode  int
+		wantKind  ErrorKind
+		retryable bool
+		details   bool
+	}{
+		{"head changed", domain.ErrHeadChanged, ExitConflict, KindConflict, true, false},
+		{"remote changed", fmt.Errorf("sync: %w", domain.ErrRemoteChanged), ExitConflict, KindConflict, true, false},
+		{"ref lock contention", fmt.Errorf("sync: %w", storage.ErrReferenceHasChanged), ExitConflict, KindConflict, true, false},
+		{"repo busy", gitrepo.ErrRepoBusy, ExitConflict, KindConflict, true, false},
+		{"push rejected", domain.ErrSyncConflict, ExitConflict, KindConflict, false, false},
+		{"sync conflict", fmt.Errorf("sync: %w", conflict), ExitConflict, KindConflict, false, true},
+		{"commit not found", indexapp.ErrCommitNotFound, ExitConflict, KindConflict, false, false},
+		{"integrity", drapp.ErrIntegrityFailed, ExitConflict, KindConflict, false, false},
+		{"invalid policy", domain.ErrInvalidConflictPolicy, ExitInvalid, KindValidation, false, false},
+		{"internal", errors.New("boom"), ExitInternal, KindInternal, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := NormalizeError(tt.err)
+			if got.Code != tt.wantCode || got.Kind != tt.wantKind || got.Retryable != tt.retryable {
+				t.Fatalf("got code=%d kind=%s retryable=%t, want %d %s %t", got.Code, got.Kind, got.Retryable, tt.wantCode, tt.wantKind, tt.retryable)
+			}
+			if (got.Details != nil) != tt.details {
+				t.Fatalf("details = %#v", got.Details)
+			}
+		})
+	}
+}
+
+func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
+	conflict := &domain.SyncConflictError{
+		Conflicts:  []domain.SyncConflict{{Collection: "users", DocID: "u1", Stream: "users/ab/cd/DOC_x"}, {Stream: "README.md"}},
+		Ref:        "refs/ledgerdb/conflicts/20261220T000000.000000000Z",
+		LocalHead:  "aaaa",
+		RemoteHead: "bbbb",
+	}
+	var buf bytes.Buffer
+	if err := writeCLIError(&buf, NormalizeError(conflict), true); err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &payload); err != nil {
+		t.Fatalf("decode %s: %v", buf.String(), err)
+	}
+	if payload["kind"] != "conflict" || payload["code"] != float64(ExitConflict) || payload["retryable"] != false {
+		t.Fatalf("unexpected payload: %s", buf.String())
+	}
+	details, ok := payload["details"].(map[string]any)
+	if !ok || details["conflicts_ref"] != conflict.Ref || details["local_head"] != "aaaa" {
+		t.Fatalf("unexpected details: %s", buf.String())
+	}
+	docs, ok := details["docs"].([]any)
+	if !ok || len(docs) != 2 {
+		t.Fatalf("unexpected docs: %s", buf.String())
+	}
+	first := docs[0].(map[string]any)
+	if first["collection"] != "users" || first["doc_id"] != "u1" || first["stream"] != "users/ab/cd/DOC_x" {
+		t.Fatalf("unexpected doc: %v", first)
+	}
+
+	buf.Reset()
+	if err := writeCLIError(&buf, NormalizeError(domain.ErrHeadChanged), true); err != nil {
+		t.Fatal(err)
+	}
+	payload = map[string]any{}
+	if err := json.Unmarshal(buf.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["retryable"] != true {
+		t.Fatalf("head changed must be retryable: %s", buf.String())
+	}
+	if _, has := payload["details"]; has {
+		t.Fatalf("details must be omitted when empty: %s", buf.String())
+	}
+}
+
+func TestNormalizeErrorValidationForNewSentinels(t *testing.T) {
+	for _, sentinel := range []error{
+		docapp.ErrSchemaViolation,
+		gitrepo.ErrInvalidDurability,
+		gitrepo.ErrFormatAmbiguous,
+		drapp.ErrSidecarPathRequired,
+	} {
+		got := NormalizeError(fmt.Errorf("wrapped: %w", sentinel))
+		if got.Code != ExitInvalid || got.Kind != KindValidation || got.Retryable {
+			t.Errorf("%v: got code=%d kind=%s retryable=%v, want validation exit 2", sentinel, got.Code, got.Kind, got.Retryable)
+		}
 	}
 }

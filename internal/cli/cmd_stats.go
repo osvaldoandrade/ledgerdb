@@ -221,4 +221,3 @@ func formatTimestamp(nanos int64) string {
 	t := time.Unix(0, nanos).UTC()
 	return t.Format("2006-01-02T15:04:05Z")
 }
-

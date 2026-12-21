@@ -24,3 +24,15 @@ type Cloner interface {
 type Clock interface {
 	Now() time.Time
 }
+
+// ManifestRepairStore is the port RepairManifestService uses to inspect the
+// repository and persist db.yaml.
+type ManifestRepairStore interface {
+	// DetectFormat samples the documents on the main branch. Documents that
+	// disagree are reported through DetectedFormat.Ambiguous, not as an error.
+	DetectFormat(ctx context.Context, path string) (DetectedFormat, error)
+	// ReadManifestFile reads db.yaml leniently (see ManifestFile).
+	ReadManifestFile(ctx context.Context, path string) (ManifestFile, error)
+	// ReplaceManifest atomically writes db.yaml, replacing any existing file.
+	ReplaceManifest(ctx context.Context, path string, manifest domain.Manifest) error
+}

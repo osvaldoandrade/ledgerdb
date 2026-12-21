@@ -73,3 +73,25 @@ func (s *Service) Apply(ctx context.Context, repoPath, collection, schemaPath st
 
 	return s.store.WriteSchema(ctx, absRepoPath, collection, schema, normalized)
 }
+
+// SetSchemaEnforcement turns schema validation of written documents on or off
+// for a collection. The collection must already have a schema.
+func (s *Service) SetSchemaEnforcement(ctx context.Context, store PolicyStore, repoPath, collection string, enforce bool) error {
+	collection = strings.TrimSpace(collection)
+	if collection == "" {
+		return ErrCollectionRequired
+	}
+	if !domain.IsValidCollectionName(collection) {
+		return ErrInvalidCollectionName
+	}
+	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
+	if err != nil {
+		return err
+	}
+	policy, err := store.ReadCollectionPolicy(ctx, absRepoPath, collection)
+	if err != nil {
+		return err
+	}
+	policy.EnforceSchema = enforce
+	return store.WriteCollectionPolicy(ctx, absRepoPath, collection, policy)
+}

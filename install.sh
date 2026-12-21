@@ -120,8 +120,18 @@ detect_pkg() {
 		bin_name="$(basename "$pkg")"
 	fi
 
+	# Stamp version metadata (`ledgerdb version`) like release builds do. The
+	# shallow fetch above carries no tags, so fetch the ref's tag when it names
+	# one; branches and commits fall back to the abbreviated commit.
+	git fetch -q --depth 1 origin "+refs/tags/${LEDGERDB_REF}:refs/tags/${LEDGERDB_REF}" 2>/dev/null || true
+	version="$(git describe --tags --always --dirty 2>/dev/null || printf 'dev')"
+	commit="$(git rev-parse HEAD 2>/dev/null || true)"
+	build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	buildinfo_pkg="github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
+	ldflags="-s -w -X ${buildinfo_pkg}.Version=${version} -X ${buildinfo_pkg}.Commit=${commit} -X ${buildinfo_pkg}.Date=${build_date}"
+
 	out_path="$tmp_dir/${bin_name}${exe}"
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$out_path" "$pkg"
+	CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o "$out_path" "$pkg"
 
 	dest_path="${bin_dir%/}/${bin_name}${exe}"
 	if command -v install >/dev/null 2>&1; then
@@ -131,7 +141,7 @@ detect_pkg() {
 		chmod 0755 "$dest_path" 2>/dev/null || true
 	fi
 
-	say "Installed to: $dest_path"
+	say "Installed ${bin_name} ${version} to: $dest_path"
 	case ":$PATH:" in
 		*":$bin_dir:"*) ;;
 		*)

@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -42,7 +43,7 @@ func NewSyncService(fetcher Fetcher, source CommitSource, store Store, canonical
 
 // WithIndexSpecReader registers an optional reader used to materialize
 // secondary indexes during sync. When unset, no secondary indexes are
-// emitted.
+// emitted and unique violations are not re-evaluated.
 func (s *SyncService) WithIndexSpecReader(reader IndexSpecReader) *SyncService {
 	s.specReader = reader
 	return s
@@ -55,8 +56,8 @@ func (s *SyncService) Sync(ctx context.Context, repoPath string, opts SyncOption
 		s.observer.OnSyncDuration(time.Since(start).Seconds())
 		if err != nil {
 			s.observer.OnSyncError("", classifyErr(err))
-		} else if opts.Fetch {
-			s.observer.OnReplicationFetch(result.Commits)
+		} else {
+			s.observer.OnSyncSuccess(result)
 		}
 	}
 	return result, err
@@ -76,17 +77,27 @@ func (s *SyncService) syncInternal(ctx context.Context, repoPath string, opts Sy
 		}
 	}
 
-	mode := NormalizeMode(opts.Mode)
-	if mode == ModeState {
+	result, err := s.syncMode(ctx, repoPath, opts)
+	if err != nil {
+		return result, err
+	}
+	count, err := s.store.UniqueViolationCount(ctx)
+	if err != nil {
+		return result, fmt.Errorf("count unique violations: %w", err)
+	}
+	result.UniqueViolations = count
+	return result, nil
+}
+
+func (s *SyncService) syncMode(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
+	if NormalizeMode(opts.Mode) == ModeState {
 		result, err := s.syncState(ctx, repoPath, opts)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.Is(err, ErrStateUnavailable) {
+		// The state tree is resolved before the first batch is applied, so
+		// the history fallback never mixes the two sources in one index.
+		if !errors.Is(err, ErrStateUnavailable) || result.Batches > 0 {
 			return result, err
 		}
 	}
-
 	return s.syncHistory(ctx, repoPath, opts)
 }
 
@@ -115,6 +126,88 @@ func classifyErr(err error) string {
 	}
 }
 
+// syncRun is the state shared by the SQLite transactions of one Sync call.
+type syncRun struct {
+	repoPath    string
+	collections map[string]*collectionIndexes
+	result      SyncResult
+}
+
+func newSyncRun(repoPath string, fetched bool) *syncRun {
+	return &syncRun{
+		repoPath:    repoPath,
+		collections: make(map[string]*collectionIndexes),
+		result:      SyncResult{Fetched: fetched},
+	}
+}
+
+// collectionIndexes remembers, for one sync, the unique specs of a collection
+// whose violations must be refreshed whenever the collection changes.
+type collectionIndexes struct {
+	unique []domain.IndexSpec
+}
+
+// txUnit is the work applied in one SQLite transaction. Observer events and
+// counters are buffered and published only after the transaction commits, so
+// audit records never describe changes that were rolled back.
+type txUnit struct {
+	tx       StoreTx
+	events   []TxEvent
+	touched  map[string][]string
+	txs      int
+	upserted int
+	deleted  int
+}
+
+func (s *SyncService) beginUnit(ctx context.Context) (*txUnit, error) {
+	tx, err := s.store.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &txUnit{tx: tx, touched: make(map[string][]string)}, nil
+}
+
+// commitUnit refreshes the unique violations touched by the unit, commits it
+// and only then publishes its counters and events.
+func (s *SyncService) commitUnit(ctx context.Context, run *syncRun, unit *txUnit) error {
+	if err := s.refreshTouchedViolations(ctx, run, unit); err != nil {
+		_ = unit.tx.Rollback()
+		return err
+	}
+	if err := unit.tx.Commit(); err != nil {
+		return fmt.Errorf("commit index transaction: %w", err)
+	}
+	run.result.Batches++
+	run.result.TxsApplied += unit.txs
+	run.result.DocsUpserted += unit.upserted
+	run.result.DocsDeleted += unit.deleted
+	if s.observer != nil {
+		for _, event := range unit.events {
+			s.observer.OnTxApplied(event)
+		}
+	}
+	return nil
+}
+
+func (s *SyncService) refreshTouchedViolations(ctx context.Context, run *syncRun, unit *txUnit) error {
+	collections := make([]string, 0, len(unit.touched))
+	for collection := range unit.touched {
+		collections = append(collections, collection)
+	}
+	sort.Strings(collections)
+	for _, collection := range collections {
+		indexes := run.collections[collection]
+		if indexes == nil || len(indexes.unique) == 0 {
+			continue
+		}
+		scope := ViolationScope{DocIDs: unit.touched[collection]}
+		if err := unit.tx.RefreshUniqueViolations(ctx, collection, indexes.unique, scope); err != nil {
+			return fmt.Errorf("refresh unique violations for %s: %w", collection, err)
+		}
+	}
+	return nil
+}
+
 func (s *SyncService) syncHistory(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
 	state, err := s.store.GetState(ctx)
 	if err != nil {
@@ -137,142 +230,139 @@ func (s *SyncService) syncHistory(ctx context.Context, repoPath string, opts Syn
 		}
 	}
 
-	result := SyncResult{
-		Reset:   reset,
-		Fetched: opts.Fetch,
-		Commits: len(commitHashes),
-	}
+	run := newSyncRun(repoPath, opts.Fetch)
+	run.result.Reset = reset
+	run.result.Commits = len(commitHashes)
 
 	batchSize := opts.BatchCommits
 	if batchSize <= 0 {
 		batchSize = 1
 	}
-
-	collections := make(map[string]struct{})
 	for start := 0; start < len(commitHashes); start += batchSize {
-		end := start + batchSize
-		if end > len(commitHashes) {
-			end = len(commitHashes)
-		}
-
-		storeTx, err := s.store.Begin(ctx)
-		if err != nil {
-			return result, err
-		}
-
-		for _, commitHash := range commitHashes[start:end] {
-			if err := ctx.Err(); err != nil {
-				_ = storeTx.Rollback()
-				return result, err
-			}
-
-			txBlobs, err := s.source.CommitTxs(ctx, repoPath, commitHash)
-			if err != nil {
-				_ = storeTx.Rollback()
-				return result, err
-			}
-
-			decoded, err := s.decodeTxs(txBlobs)
-			if err != nil {
-				_ = storeTx.Rollback()
-				return result, err
-			}
-
-			if err := s.applyTxs(ctx, repoPath, storeTx, decoded, collections, &result); err != nil {
-				_ = storeTx.Rollback()
-				return result, err
-			}
-
-			result.LastCommit = commitHash
-		}
-
-		if result.LastCommit != "" {
-			if err := storeTx.SetState(ctx, State{LastCommit: result.LastCommit}); err != nil {
-				_ = storeTx.Rollback()
-				return result, err
-			}
-		}
-		if err := storeTx.Commit(); err != nil {
-			return result, err
+		end := min(start+batchSize, len(commitHashes))
+		if err := s.applyCommitBatch(ctx, run, repoPath, commitHashes[start:end]); err != nil {
+			return run.result, err
 		}
 	}
 
-	result.Collections = len(collections)
+	result := run.result
+	result.Collections = len(run.collections)
 	if result.LastCommit == "" {
 		result.LastCommit = state.LastCommit
 	}
 	return result, nil
 }
 
+// applyCommitBatch applies a run of commits in one transaction that also
+// advances ledger_index_state to the last of them.
+func (s *SyncService) applyCommitBatch(ctx context.Context, run *syncRun, repoPath string, commits []string) error {
+	unit, err := s.beginUnit(ctx)
+	if err != nil {
+		return err
+	}
+	for _, commitHash := range commits {
+		if err := s.applyCommit(ctx, run, unit, repoPath, commitHash); err != nil {
+			_ = unit.tx.Rollback()
+			return err
+		}
+	}
+	last := commits[len(commits)-1]
+	if err := unit.tx.SetState(ctx, State{LastCommit: last}); err != nil {
+		_ = unit.tx.Rollback()
+		return err
+	}
+	if err := s.commitUnit(ctx, run, unit); err != nil {
+		return err
+	}
+	run.result.LastCommit = last
+	return nil
+}
+
+func (s *SyncService) applyCommit(ctx context.Context, run *syncRun, unit *txUnit, repoPath, commitHash string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	txBlobs, err := s.source.CommitTxs(ctx, repoPath, commitHash)
+	if err != nil {
+		return err
+	}
+	decoded, err := s.decodeTxs(txBlobs)
+	if err != nil {
+		return err
+	}
+	return s.applyTxs(ctx, run, unit, decoded)
+}
+
+// syncState streams the state tree diff in bounded batches, one SQLite
+// transaction per batch, so neither memory nor the size of a transaction
+// grows with the size of the state.
 func (s *SyncService) syncState(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
-	state, err := s.store.GetState(ctx)
+	indexed, err := s.store.GetState(ctx)
 	if err != nil {
 		return SyncResult{}, err
 	}
+	limits := BatchLimits{MaxTxs: opts.StateBatchSize}.Normalize()
 
-	result := SyncResult{
-		Fetched: opts.Fetch,
-	}
-
-	stateResult, err := s.source.StateTxsSince(ctx, repoPath, state)
-	if err != nil {
-		if errors.Is(err, ErrCommitNotFound) && opts.AllowReset {
-			if err := s.store.Reset(ctx); err != nil {
-				return SyncResult{}, err
-			}
-			state = State{}
-			result.Reset = true
-			stateResult, err = s.source.StateTxsSince(ctx, repoPath, state)
+	run := newSyncRun(repoPath, opts.Fetch)
+	snapshot, err := s.source.StateTxsSince(ctx, repoPath, indexed, limits, s.stateBatchApplier(ctx, run, indexed))
+	if err != nil && errors.Is(err, ErrCommitNotFound) && opts.AllowReset && run.result.Batches == 0 {
+		if err := s.store.Reset(ctx); err != nil {
+			return SyncResult{}, err
 		}
-		if err != nil {
-			return result, err
-		}
+		indexed = State{}
+		run = newSyncRun(repoPath, opts.Fetch)
+		run.result.Reset = true
+		snapshot, err = s.source.StateTxsSince(ctx, repoPath, indexed, limits, s.stateBatchApplier(ctx, run, indexed))
 	}
 
-	if stateResult.StateHash == "" {
-		result.LastCommit = state.LastCommit
-		return result, nil
-	}
-	if stateResult.StateHash == state.LastStateTree && len(stateResult.Txs) == 0 && stateResult.HeadHash == state.LastCommit {
-		result.LastCommit = state.LastCommit
-		return result, nil
-	}
-
-	storeTx, err := s.store.Begin(ctx)
+	result := run.result
+	result.Collections = len(run.collections)
 	if err != nil {
 		return result, err
 	}
-
-	collections := make(map[string]struct{})
-	if len(stateResult.Txs) > 0 {
-		decoded, err := s.decodeTxs(stateResult.Txs)
-		if err != nil {
-			_ = storeTx.Rollback()
-			return result, err
-		}
-
-		if err := s.applyTxs(ctx, repoPath, storeTx, decoded, collections, &result); err != nil {
-			_ = storeTx.Rollback()
-			return result, err
-		}
+	if snapshot.HeadHash == "" {
+		result.LastCommit = indexed.LastCommit
+		return result, nil
 	}
-
-	if stateResult.StateHash != state.LastStateTree || stateResult.HeadHash != state.LastCommit {
-		if err := storeTx.SetState(ctx, State{LastCommit: stateResult.HeadHash, LastStateTree: stateResult.StateHash}); err != nil {
-			_ = storeTx.Rollback()
-			return result, err
-		}
-	}
-	if err := storeTx.Commit(); err != nil {
-		return result, err
-	}
-
-	result.Collections = len(collections)
-	result.LastCommit = stateResult.HeadHash
-	if stateResult.HeadHash != state.LastCommit {
+	result.LastCommit = snapshot.HeadHash
+	if snapshot.HeadHash != indexed.LastCommit {
 		result.Commits = 1
 	}
 	return result, nil
+}
+
+// stateBatchApplier applies each state batch in its own transaction.
+// ledger_index_state only moves with the last batch: a crash between batches
+// leaves the previous state in place, and the next sync re-diffs from it and
+// re-applies the (idempotent) upserts, so the index always converges.
+func (s *SyncService) stateBatchApplier(ctx context.Context, run *syncRun, indexed State) StateBatchFunc {
+	return func(batch StateBatch) error {
+		advance := batch.Last && (batch.HeadHash != indexed.LastCommit || batch.StateHash != indexed.LastStateTree)
+		if len(batch.Txs) == 0 && !advance {
+			return nil
+		}
+		// Decode before opening the transaction to keep the write lock short.
+		decoded, err := s.decodeTxs(batch.Txs)
+		if err != nil {
+			return err
+		}
+		unit, err := s.beginUnit(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.applyTxs(ctx, run, unit, decoded); err != nil {
+			_ = unit.tx.Rollback()
+			return err
+		}
+		if advance {
+			next := State{LastCommit: batch.HeadHash, LastStateTree: batch.StateHash}
+			if err := unit.tx.SetState(ctx, next); err != nil {
+				_ = unit.tx.Rollback()
+				return err
+			}
+		}
+		return s.commitUnit(ctx, run, unit)
+	}
 }
 
 type decodedTx struct {
@@ -303,70 +393,74 @@ func (s *SyncService) decodeTxs(blobs []CommitTx) ([]decodedTx, error) {
 	return decoded, nil
 }
 
-func (s *SyncService) applyTxs(ctx context.Context, repoPath string, storeTx StoreTx, txs []decodedTx, collections map[string]struct{}, result *SyncResult) error {
+func (s *SyncService) applyTxs(ctx context.Context, run *syncRun, unit *txUnit, txs []decodedTx) error {
 	for _, item := range txs {
-		tx := item.Tx
-		if _, err := storeTx.EnsureCollection(ctx, tx.Collection); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, seen := collections[tx.Collection]; !seen {
-			if err := s.materializeIndexes(ctx, repoPath, storeTx, tx.Collection); err != nil {
-				return err
-			}
-			collections[tx.Collection] = struct{}{}
+		tx := item.Tx
+		if _, err := unit.tx.EnsureCollection(ctx, tx.Collection); err != nil {
+			return err
 		}
-
-		switch tx.Op {
-		case domain.TxOpPut:
-			payload, err := s.canonicalizer.Canonicalize(ctx, tx.Snapshot)
-			if err != nil {
-				return err
-			}
-			if err := storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, payload, false)); err != nil {
-				return err
-			}
-			result.TxsApplied++
-			result.DocsUpserted++
-		case domain.TxOpPatch:
-			payload, err := s.applyPatch(ctx, storeTx, tx)
-			if err != nil {
-				return err
-			}
-			if err := storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, payload, false)); err != nil {
-				return err
-			}
-			result.TxsApplied++
-			result.DocsUpserted++
-		case domain.TxOpMerge:
-			payload, err := s.applyMerge(ctx, storeTx, tx)
-			if err != nil {
-				return err
-			}
-			if err := storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, payload, false)); err != nil {
-				return err
-			}
-			result.TxsApplied++
-			result.DocsUpserted++
-		case domain.TxOpDelete:
-			if err := storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, nil, true)); err != nil {
-				return err
-			}
-			result.TxsApplied++
-			result.DocsDeleted++
-		default:
-			return domain.ErrInvalidOp
+		indexes, err := s.collectionIndexes(ctx, run, unit, tx.Collection)
+		if err != nil {
+			return err
 		}
-
-		if s.observer != nil {
-			s.observer.OnTxApplied(TxEvent{
-				TxID:       tx.TxID,
-				Collection: tx.Collection,
-				DocID:      tx.DocID,
-				Op:         tx.Op.String(),
-			})
+		if err := s.applyTx(ctx, unit.tx, item); err != nil {
+			return err
 		}
+		s.record(unit, tx, len(indexes.unique) > 0)
 	}
 	return nil
+}
+
+func (s *SyncService) applyTx(ctx context.Context, storeTx StoreTx, item decodedTx) error {
+	tx := item.Tx
+	switch tx.Op {
+	case domain.TxOpPut:
+		payload, err := s.canonicalizer.Canonicalize(ctx, tx.Snapshot)
+		if err != nil {
+			return err
+		}
+		return storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, payload, false))
+	case domain.TxOpPatch:
+		payload, err := s.applyPatch(ctx, storeTx, tx)
+		if err != nil {
+			return err
+		}
+		return storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, payload, false))
+	case domain.TxOpMerge:
+		payload, err := s.applyMerge(ctx, storeTx, tx)
+		if err != nil {
+			return err
+		}
+		return storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, payload, false))
+	case domain.TxOpDelete:
+		return storeTx.UpsertDoc(ctx, tx.Collection, s.newRecord(tx, item.Bytes, nil, true))
+	default:
+		return domain.ErrInvalidOp
+	}
+}
+
+// record buffers the bookkeeping of an applied tx until its unit commits.
+func (s *SyncService) record(unit *txUnit, tx domain.Transaction, trackKeys bool) {
+	unit.txs++
+	if tx.Op == domain.TxOpDelete {
+		unit.deleted++
+	} else {
+		unit.upserted++
+	}
+	if trackKeys {
+		unit.touched[tx.Collection] = append(unit.touched[tx.Collection], tx.DocID)
+	}
+	if s.observer != nil {
+		unit.events = append(unit.events, TxEvent{
+			TxID:       tx.TxID,
+			Collection: tx.Collection,
+			DocID:      tx.DocID,
+			Op:         tx.Op.String(),
+		})
+	}
 }
 
 func (s *SyncService) applyPatch(ctx context.Context, storeTx StoreTx, tx domain.Transaction) ([]byte, error) {
@@ -421,18 +515,43 @@ func (s *SyncService) newRecord(tx domain.Transaction, txBytes []byte, payload [
 	}
 }
 
-func (s *SyncService) materializeIndexes(ctx context.Context, repoPath string, storeTx StoreTx, collection string) error {
-	if s.specReader == nil {
-		return nil
+// collectionIndexes materializes the index specs of a collection once per
+// sync and, for unique specs, re-establishes the violation baseline with a
+// full scan. The scan reads only the expression index, and running it once
+// per sync (instead of trusting earlier runs) heals entries left stale by a
+// spec change or by an older binary that wrote the same sidecar.
+func (s *SyncService) collectionIndexes(ctx context.Context, run *syncRun, unit *txUnit, collection string) (*collectionIndexes, error) {
+	if indexes, ok := run.collections[collection]; ok {
+		return indexes, nil
 	}
-	specs, err := s.specReader.ReadCollectionIndexes(ctx, repoPath, collection)
-	if err != nil {
-		return err
+	indexes := &collectionIndexes{}
+	if s.specReader != nil {
+		specs, err := s.specReader.ReadCollectionIndexes(ctx, run.repoPath, collection)
+		if err != nil {
+			return nil, err
+		}
+		if len(specs) > 0 {
+			if err := unit.tx.EnsureIndexes(ctx, collection, specs); err != nil {
+				return nil, err
+			}
+		}
+		indexes.unique = uniqueSpecs(specs)
+		if err := unit.tx.RefreshUniqueViolations(ctx, collection, indexes.unique, ViolationScope{Full: true}); err != nil {
+			return nil, fmt.Errorf("scan unique violations for %s: %w", collection, err)
+		}
 	}
-	if len(specs) == 0 {
-		return nil
+	run.collections[collection] = indexes
+	return indexes, nil
+}
+
+func uniqueSpecs(specs []domain.IndexSpec) []domain.IndexSpec {
+	var unique []domain.IndexSpec
+	for _, spec := range specs {
+		if spec.Unique {
+			unique = append(unique, spec)
+		}
 	}
-	return storeTx.EnsureIndexes(ctx, collection, specs)
+	return unique
 }
 
 func (s *SyncService) ensureDeps() error {

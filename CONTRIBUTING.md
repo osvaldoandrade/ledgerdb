@@ -16,7 +16,7 @@ storage features.
 ### 1.1 Toolchain
 
 LedgerDB pins its Go toolchain in `go.mod`. At the time of writing this is
-**Go 1.25**. Always use the version declared there — do not downgrade. If you
+**Go 1.26** (toolchain go1.26.12). Always use the version declared there — do not downgrade. If you
 use a version manager (`gvm`, `asdf`, `mise`), point it at the `go` directive
 in `go.mod`.
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/go-git/go-git/v5/storage"
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
@@ -17,6 +18,7 @@ import (
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
 type ErrorKind string
@@ -40,6 +42,13 @@ type ExitError struct {
 	Kind    ErrorKind
 	Message string
 	Err     error
+	// Retryable reports that running the same command again can succeed
+	// without changing anything: lock contention or a ref that moved under a
+	// concurrent writer. Conflicts that need a decision are not retryable.
+	Retryable bool
+	// Details carries structured data for errors that have it (sync
+	// conflicts list the documents and the ref preserving local commits).
+	Details any
 }
 
 func (e ExitError) Error() string {
@@ -65,8 +74,13 @@ func NormalizeError(err error) ExitError {
 		errors.Is(err, inspectapp.ErrBlobNotFound):
 		return ExitError{Code: ExitNotFound, Kind: KindNotFound, Err: err}
 	case errors.Is(err, domain.ErrHeadChanged),
-		errors.Is(err, domain.ErrSyncConflict),
-		errors.Is(err, indexapp.ErrCommitNotFound),
+		errors.Is(err, domain.ErrRemoteChanged),
+		errors.Is(err, storage.ErrReferenceHasChanged),
+		errors.Is(err, gitrepo.ErrRepoBusy):
+		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err, Retryable: true}
+	case errors.Is(err, domain.ErrSyncConflict):
+		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err, Details: syncConflictDetails(err)}
+	case errors.Is(err, indexapp.ErrCommitNotFound),
 		errors.Is(err, indexapp.ErrMissingDocument),
 		errors.Is(err, drapp.ErrIntegrityFailed):
 		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err}
@@ -109,7 +123,12 @@ func NormalizeError(err error) ExitError {
 		errors.Is(err, drapp.ErrInvalidBackup),
 		errors.Is(err, drapp.ErrTruncateThresholdRequired),
 		errors.Is(err, drapp.ErrTruncateConfirmation),
-		errors.Is(err, drapp.ErrInvalidThreshold):
+		errors.Is(err, drapp.ErrInvalidThreshold),
+		errors.Is(err, domain.ErrInvalidConflictPolicy),
+		errors.Is(err, docapp.ErrSchemaViolation),
+		errors.Is(err, gitrepo.ErrInvalidDurability),
+		errors.Is(err, gitrepo.ErrFormatAmbiguous),
+		errors.Is(err, drapp.ErrSidecarPathRequired):
 		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 	default:
 		return ExitError{Code: ExitInternal, Kind: KindInternal, Err: err}
@@ -130,13 +149,17 @@ func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 	message := errorMessage(exitErr)
 	if asJSON {
 		payload := struct {
-			Code    int    `json:"code"`
-			Kind    string `json:"kind"`
-			Message string `json:"message"`
+			Code      int    `json:"code"`
+			Kind      string `json:"kind"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+			Details   any    `json:"details,omitempty"`
 		}{
-			Code:    exitErr.Code,
-			Kind:    string(exitErr.Kind),
-			Message: message,
+			Code:      exitErr.Code,
+			Kind:      string(exitErr.Kind),
+			Message:   message,
+			Retryable: exitErr.Retryable,
+			Details:   exitErr.Details,
 		}
 		encoder := json.NewEncoder(w)
 		encoder.SetIndent("", "  ")
@@ -161,4 +184,41 @@ func errorMessage(exitErr ExitError) string {
 		return exitErr.Err.Error()
 	}
 	return "unknown error"
+}
+
+// syncConflictDetailsOutput is the error JSON "details" of a sync conflict.
+type syncConflictDetailsOutput struct {
+	Docs         []syncConflictOutput `json:"docs"`
+	ConflictsRef string               `json:"conflicts_ref,omitempty"`
+	LocalHead    string               `json:"local_head,omitempty"`
+	RemoteHead   string               `json:"remote_head,omitempty"`
+}
+
+type syncConflictOutput struct {
+	Collection string `json:"collection,omitempty"`
+	DocID      string `json:"doc_id,omitempty"`
+	Stream     string `json:"stream"`
+}
+
+func toSyncConflictOutputs(conflicts []domain.SyncConflict) []syncConflictOutput {
+	out := make([]syncConflictOutput, 0, len(conflicts))
+	for _, c := range conflicts {
+		out = append(out, syncConflictOutput{Collection: c.Collection, DocID: c.DocID, Stream: c.Stream})
+	}
+	return out
+}
+
+// syncConflictDetails returns nil (no "details" key) for conflicts without
+// per-document data, such as a rejected push.
+func syncConflictDetails(err error) any {
+	var conflict *domain.SyncConflictError
+	if !errors.As(err, &conflict) {
+		return nil
+	}
+	return syncConflictDetailsOutput{
+		Docs:         toSyncConflictOutputs(conflict.Conflicts),
+		ConflictsRef: conflict.Ref,
+		LocalHead:    conflict.LocalHead,
+		RemoteHead:   conflict.RemoteHead,
+	}
 }

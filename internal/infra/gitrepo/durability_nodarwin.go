@@ -1,0 +1,18 @@
+//go:build !darwin
+
+package gitrepo
+
+import "os"
+
+// syncWriteout makes f durable. Outside darwin fsync (FlushFileBuffers on
+// Windows) already flushes the device cache, and a writeout-only variant
+// (sync_file_range) would not persist the metadata of new files, so every
+// object pays a full fsync.
+func syncWriteout(f *os.File) error {
+	return f.Sync()
+}
+
+// syncBarrier is a no-op: every syncWriteout was already a full flush.
+func syncBarrier(string) error {
+	return nil
+}

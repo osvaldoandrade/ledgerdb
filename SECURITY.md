@@ -40,7 +40,7 @@ Include, where applicable:
 - Whether you intend to publish your own write-up, and on what timeline.
 
 You should receive an acknowledgement within **3 business days**. If you do
-not, please re-send and CC the project maintainer listed in `GOVERNANCE.md`.
+not, please re-send and CC the repository owner on GitHub.
 
 ---
 

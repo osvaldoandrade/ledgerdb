@@ -1,0 +1,23 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "status"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "bare": "boolean",
+    "head": "string",
+    "manifest": {
+      "created_at": "string",
+      "history_mode": "string",
+      "name": "string",
+      "stream_layout": "string",
+      "version": "number"
+    },
+    "path": "string"
+  },
+  "stderr": null
+}

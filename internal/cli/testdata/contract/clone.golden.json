@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--json",
+    "--sync=false",
+    "clone",
+    "<repo>",
+    "<clone>"
+  ],
+  "exit_code": 0,
+  "stdout": null,
+  "stderr": null
+}

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -21,6 +22,11 @@ type RootOptions struct {
 	AutoSync     bool
 	StreamLayout domain.StreamLayout
 	HistoryMode  domain.HistoryMode
+	// Durability selects how writes reach stable storage: "full" flushes the
+	// device before acknowledging a write; "ordered" never corrupts but a
+	// power loss may lose the last writes; "relaxed" only makes the ref
+	// update atomic (bulk imports, tests).
+	Durability string
 }
 
 func newRootCmd() *cobra.Command {
@@ -30,12 +36,14 @@ func newRootCmd() *cobra.Command {
 		SignCommits:  envBoolDefault("LEDGERDB_GIT_SIGN", false),
 		SignKey:      envDefault("LEDGERDB_GIT_SIGN_KEY", ""),
 		AutoSync:     envBoolDefault("LEDGERDB_AUTO_SYNC", true),
-		StreamLayout: domain.StreamLayoutFlat,
+		Durability:   envDefault("LEDGERDB_DURABILITY", "full"),
+		StreamLayout: domain.DefaultStreamLayout,
 		HistoryMode:  domain.HistoryModeAppend,
 	}
 	cmd := &cobra.Command{
 		Use:           "ledgerdb",
 		Short:         "LedgerDB CLI",
+		Version:       buildinfo.ResolvedVersion(),
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
@@ -46,8 +54,7 @@ func newRootCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			switch cmd.Name() {
-			case "init", "clone", "restore":
+			if skipsManifest(cmd) {
 				return nil
 			}
 			manifest, err := gitrepo.LoadManifest(opts.RepoPath)
@@ -67,6 +74,8 @@ func newRootCmd() *cobra.Command {
 	cmd.PersistentFlags().BoolVar(&opts.SignCommits, "sign", opts.SignCommits, "Sign git commits (requires gpg/ssh configuration)")
 	cmd.PersistentFlags().StringVar(&opts.SignKey, "sign-key", opts.SignKey, "Signing key id for git commit signing")
 	cmd.PersistentFlags().BoolVar(&opts.AutoSync, "sync", opts.AutoSync, "Auto-fetch before writes and auto-push after")
+	cmd.PersistentFlags().StringVar(&opts.Durability, "durability", opts.Durability, "Write durability: full (every acknowledged write survives a power loss), ordered (never corrupts; a power loss may lose the last writes), relaxed (bulk imports)")
+	cmd.SetVersionTemplate("{{.Version}}\n")
 
 	cmd.AddCommand(
 		newCloneCmd(opts),
@@ -89,6 +98,7 @@ func newRootCmd() *cobra.Command {
 		newQueryCmd(opts),
 		newReplCmd(opts),
 	)
+	attachRegisteredCommands(cmd, opts)
 
 	return cmd
 }
@@ -110,4 +120,24 @@ func envBoolDefault(key string, fallback bool) bool {
 		return fallback
 	}
 	return parsed
+}
+
+// skipManifestAnnotation marks commands that must run without loading the
+// repository manifest (they create repositories, inspect or repair broken
+// ones, or do not touch a repository at all).
+const skipManifestAnnotation = "ledgerdb/skip-manifest"
+
+// skipsManifest reports whether cmd (or one of its parents) opts out of the
+// manifest load performed by the root PersistentPreRunE.
+func skipsManifest(cmd *cobra.Command) bool {
+	for c := cmd; c != nil && c.HasParent(); c = c.Parent() {
+		switch c.Name() {
+		case "init", "clone", "restore", "version", "doctor", "repair", "serve":
+			return true
+		}
+		if c.Annotations[skipManifestAnnotation] == "true" {
+			return true
+		}
+	}
+	return false
 }

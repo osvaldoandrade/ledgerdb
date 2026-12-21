@@ -1,0 +1,30 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "index",
+    "sync",
+    "--db",
+    "<db>",
+    "--mode",
+    "state",
+    "--batch-commits",
+    "200",
+    "--fast",
+    "--fetch=false"
+  ],
+  "exit_code": 0,
+  "stdout": {
+    "collections": "number",
+    "commits": "number",
+    "docs_deleted": "number",
+    "docs_upserted": "number",
+    "fetched": "boolean",
+    "last_commit": "string",
+    "reset": "boolean",
+    "txs_applied": "number"
+  },
+  "stderr": null
+}

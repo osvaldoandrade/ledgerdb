@@ -21,9 +21,6 @@ type DeleteService struct {
 }
 
 func NewDeleteService(writeStore WriteStore, readStore ReadStore, encoder Encoder, decoder Decoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *DeleteService {
-	if layout == "" {
-		layout = domain.StreamLayoutFlat
-	}
 	layout = domain.NormalizeStreamLayout(layout)
 	historyMode = domain.NormalizeHistoryMode(historyMode)
 	return &DeleteService{
@@ -75,9 +72,10 @@ func (s *DeleteService) Delete(ctx context.Context, repoPath, collection, docID 
 		return PutResult{}, ErrDocDeleted
 	}
 
+	headHash := s.hasher.SumHex(headBlob.Bytes)
 	parentHash := ""
 	if s.historyMode != domain.HistoryModeAmend {
-		parentHash = s.hasher.SumHex(headBlob.Bytes)
+		parentHash = headHash
 	}
 	txID, err := s.idGen.NewID()
 	if err != nil {
@@ -99,27 +97,18 @@ func (s *DeleteService) Delete(ctx context.Context, repoPath, collection, docID 
 	}
 
 	txHash := s.hasher.SumHex(encoded)
-	stateTx := tx
-	stateTx.ParentHash = ""
-	stateEncoded := encoded
-	stateHash := txHash
-	if tx.ParentHash != "" {
-		stateEncoded, err = s.encoder.Encode(stateTx)
-		if err != nil {
-			return PutResult{}, err
-		}
-		stateHash = s.hasher.SumHex(stateEncoded)
-	}
+	// The tombstone is stored once: the state entry reuses the stream bytes.
 	result, err := s.writeStore.PutTx(ctx, TxWrite{
-		RepoPath:     absRepoPath,
-		StreamPath:   streamPath,
-		TxBytes:      encoded,
-		TxHash:       txHash,
-		Tx:           tx,
-		StatePath:    domain.StatePath(s.layout, collection, docID),
-		StateTxBytes: stateEncoded,
-		StateTxHash:  stateHash,
-		StateTx:      stateTx,
+		RepoPath:           absRepoPath,
+		StreamPath:         streamPath,
+		TxBytes:            encoded,
+		TxHash:             txHash,
+		Tx:                 tx,
+		ExpectedStreamHead: headHash,
+		StatePath:          domain.StatePath(s.layout, collection, docID),
+		StateTxBytes:       encoded,
+		StateTxHash:        txHash,
+		StateTx:            tx,
 	})
 	if err != nil {
 		return PutResult{}, err

@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -37,5 +38,25 @@ func TestGCServiceRunsGC(t *testing.T) {
 	}
 	if executor.prune != "now" {
 		t.Fatalf("expected prune 'now', got %q", executor.prune)
+	}
+}
+
+func TestGCServiceKeepsGitDefaultPruneWhenUnset(t *testing.T) {
+	for _, prune := range []string{"", "   "} {
+		executor := &fakeGCExecutor{prune: "sentinel"}
+		if err := NewGCService(executor).GC(context.Background(), t.TempDir(), GCOptions{Prune: prune}); err != nil {
+			t.Fatalf("GC returned error: %v", err)
+		}
+		if executor.prune != "" {
+			t.Fatalf("prune %q: expected the executor to get \"\" (git default), got %q", prune, executor.prune)
+		}
+	}
+}
+
+func TestGCServicePropagatesExecutorErrors(t *testing.T) {
+	busy := errors.New("repository is busy")
+	err := NewGCService(&fakeGCExecutor{err: busy}).GC(context.Background(), t.TempDir(), GCOptions{})
+	if !errors.Is(err, busy) {
+		t.Fatalf("expected the executor error, got %v", err)
 	}
 }

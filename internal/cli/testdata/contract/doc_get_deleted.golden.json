@@ -1,0 +1,20 @@
+{
+  "args": [
+    "--json",
+    "--repo",
+    "<repo>",
+    "--sync=false",
+    "doc",
+    "get",
+    "tasks",
+    "task-1"
+  ],
+  "exit_code": 3,
+  "stdout": null,
+  "stderr": {
+    "code": "number",
+    "kind": "string",
+    "message": "string",
+    "retryable": "boolean"
+  }
+}

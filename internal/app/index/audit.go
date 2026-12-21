@@ -16,7 +16,9 @@ import (
 const auditActor = "index-watch"
 
 // AuditRecord is the JSON Lines envelope emitted for every applied tx when
-// --audit-log is set. Fields are kept short to keep the file compact.
+// --audit-log is set. Records are emitted only after the SQLite transaction
+// that applied the tx committed, so the log never lists rolled-back work.
+// Fields are kept short to keep the file compact.
 type AuditRecord struct {
 	Timestamp  string `json:"ts"`
 	TxID       string `json:"tx_id"`
@@ -47,9 +49,13 @@ type AuditLogger struct {
 
 // AuditOptions controls AuditLogger behavior.
 type AuditOptions struct {
-	// Path is the output destination. "-" means stdout; any other value is
+	// Path is the output destination. "-" means Stdout; any other value is
 	// opened with O_APPEND|O_CREATE|O_WRONLY mode 0o644.
 	Path string
+	// Stdout receives the records when Path is "-". Commands pass their own
+	// output stream so in-process execution never writes to os.Stdout
+	// directly; nil falls back to os.Stdout.
+	Stdout io.Writer
 	// FlushInterval defaults to 1 second when zero.
 	FlushInterval time.Duration
 }
@@ -64,7 +70,10 @@ func NewAuditLogger(opts AuditOptions) (*AuditLogger, error) {
 	case "":
 		return nil, fmt.Errorf("audit log path is empty")
 	case "-":
-		writer = os.Stdout
+		writer = opts.Stdout
+		if writer == nil {
+			writer = os.Stdout
+		}
 	default:
 		file, err := os.OpenFile(opts.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		if err != nil {
@@ -137,8 +146,8 @@ func (a *AuditLogger) OnSyncError(string, string) {}
 // OnSyncDuration satisfies Observer.
 func (a *AuditLogger) OnSyncDuration(float64) {}
 
-// OnReplicationFetch satisfies Observer.
-func (a *AuditLogger) OnReplicationFetch(int) {}
+// OnSyncSuccess satisfies Observer.
+func (a *AuditLogger) OnSyncSuccess(SyncResult) {}
 
 // Flush writes any buffered records to the underlying destination.
 func (a *AuditLogger) Flush() error {
@@ -206,8 +215,8 @@ func (c *CombinedObserver) OnSyncDuration(seconds float64) {
 	}
 }
 
-func (c *CombinedObserver) OnReplicationFetch(commitsObserved int) {
+func (c *CombinedObserver) OnSyncSuccess(result SyncResult) {
 	for _, observer := range c.observers {
-		observer.OnReplicationFetch(commitsObserved)
+		observer.OnSyncSuccess(result)
 	}
 }

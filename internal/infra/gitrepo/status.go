@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 func (s *Store) LoadStatus(ctx context.Context, path string) (domain.RepoStatus, error) {
@@ -17,10 +17,11 @@ func (s *Store) LoadStatus(ctx context.Context, path string) (domain.RepoStatus,
 		return domain.RepoStatus{}, err
 	}
 
-	repo, err := git.PlainOpen(path)
+	repo, release, err := acquireRepo(path)
 	if err != nil {
-		return domain.RepoStatus{}, fmt.Errorf("open git repo: %w", err)
+		return domain.RepoStatus{}, err
 	}
+	defer release()
 
 	isBare := false
 	if _, err := repo.Worktree(); err != nil {
@@ -34,6 +35,11 @@ func (s *Store) LoadStatus(ctx context.Context, path string) (domain.RepoStatus,
 	status := domain.RepoStatus{IsBare: isBare}
 
 	ref, err := repo.Head()
+	if err != nil && (errors.Is(err, plumbing.ErrReferenceNotFound) || errors.Is(err, plumbing.ErrObjectNotFound)) {
+		// Repositories created by older releases point HEAD at a
+		// refs/heads/master that never exists; the ledger lives on main.
+		ref, err = repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	}
 	if err == nil {
 		status.HasHead = true
 		status.HeadHash = ref.Hash().String()

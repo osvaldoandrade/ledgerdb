@@ -1,0 +1,260 @@
+package gitrepo
+
+import (
+	"bytes"
+	"compress/zlib"
+	"crypto/sha1" //nolint:gosec // git pack and index trailers are SHA-1 checksums
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/go-git/go-git/v5/plumbing"
+)
+
+// Write packs.
+//
+// A write used to store every new object (commit, trees, blobs: about 17 per
+// document write in the sharded layout) as a loose file, each created, written,
+// flushed, renamed and its directory flushed. On APFS those file operations
+// cost about half a millisecond each and dominated the latency of a write;
+// they also left tens of thousands of small files behind between maintenance
+// runs. Like JGit's PackInserter, a write now stores its objects in one pack
+// (a .pack and its .idx): two files whatever the number of objects. Small
+// packs are merged by compactWritePacks and delta compressed by maintenance
+// (git repack), so the number of packs stays bounded.
+
+// packObject is an object staged in memory for a write pack.
+type packObject struct {
+	hash plumbing.Hash
+	typ  plumbing.ObjectType
+	data []byte
+}
+
+// packFiles is an encoded pack and its version 2 index.
+type packFiles struct {
+	pack     []byte
+	idx      []byte
+	checksum plumbing.Hash // pack trailer; names the files
+}
+
+// encodePack builds a version 2 pack holding objects (whole objects, no
+// deltas) and its version 2 index. Objects must have distinct hashes.
+func encodePack(objects []packObject) (packFiles, error) {
+	var pack bytes.Buffer
+	pack.WriteString("PACK")
+	_ = binary.Write(&pack, binary.BigEndian, uint32(2))
+	_ = binary.Write(&pack, binary.BigEndian, uint32(len(objects)))
+
+	entries := make([]mergeEntry, 0, len(objects))
+	seen := make(map[plumbing.Hash]struct{}, len(objects))
+	for _, obj := range objects {
+		if _, dup := seen[obj.hash]; dup {
+			return packFiles{}, fmt.Errorf("pack object %s appears twice", obj.hash)
+		}
+		seen[obj.hash] = struct{}{}
+		offset := int64(pack.Len())
+		crc, err := appendPackEntry(&pack, obj)
+		if err != nil {
+			return packFiles{}, fmt.Errorf("pack object %s: %w", obj.hash, err)
+		}
+		entries = append(entries, mergeEntry{hash: obj.hash, offset: offset, crc: crc})
+	}
+	sum := sha1.Sum(pack.Bytes()) //nolint:gosec // pack trailer
+	pack.Write(sum[:])
+	checksum := plumbing.Hash(sum)
+	return packFiles{pack: pack.Bytes(), idx: encodePackIndex(entries, checksum), checksum: checksum}, nil
+}
+
+// packZlib pools deflate states: allocating one per object would dominate
+// the allocations of a write. Level 1 (best speed) is git's default for
+// loose objects (core.looseCompression); maintenance recompresses.
+var packZlib = sync.Pool{New: func() any {
+	zw, _ := zlib.NewWriterLevel(nil, zlib.BestSpeed)
+	return zw
+}}
+
+// appendPackEntry appends the header and compressed content of one whole
+// object entry to buf and returns the CRC32 of what it appended.
+func appendPackEntry(buf *bytes.Buffer, obj packObject) (uint32, error) {
+	code, err := packTypeCode(obj.typ)
+	if err != nil {
+		return 0, err
+	}
+	start := buf.Len()
+	var header [16]byte
+	buf.Write(header[:encodeEntryHeader(header[:], code, uint64(len(obj.data)))])
+	zw := packZlib.Get().(*zlib.Writer)
+	defer packZlib.Put(zw)
+	zw.Reset(buf)
+	if _, err := zw.Write(obj.data); err != nil {
+		return 0, err
+	}
+	if err := zw.Close(); err != nil {
+		return 0, err
+	}
+	return crc32.ChecksumIEEE(buf.Bytes()[start:]), nil
+}
+
+func packTypeCode(t plumbing.ObjectType) (byte, error) {
+	switch t {
+	case plumbing.CommitObject:
+		return 1, nil
+	case plumbing.TreeObject:
+		return 2, nil
+	case plumbing.BlobObject:
+		return 3, nil
+	case plumbing.TagObject:
+		return 4, nil
+	default:
+		return 0, plumbing.ErrInvalidType
+	}
+}
+
+// encodeEntryHeader writes the type and size varint of a pack entry.
+func encodeEntryHeader(buf []byte, code byte, size uint64) int {
+	c := code<<4 | byte(size&0x0f)
+	size >>= 4
+	n := 0
+	for size != 0 {
+		buf[n] = c | 0x80
+		n++
+		c = byte(size & 0x7f)
+		size >>= 7
+	}
+	buf[n] = c
+	return n + 1
+}
+
+// writePackFiles stores an encoded pack under objects/pack. In synced
+// durability both files are written out and ordered by one barrier before they
+// become visible; the barrier also orders everything written out before it
+// (the ref lock of the write). The index is renamed into place before the pack:
+// go-git lists packs by their .pack file and needs the index to exist, git and
+// packread list indexes and skip one whose pack is missing.
+func writePackFiles(gitDir string, files packFiles, sync bool, ops durabilityOps) (string, error) {
+	packDir := filepath.Join(gitDir, "objects", "pack")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		return "", fmt.Errorf("create pack directory: %w", err)
+	}
+	base := filepath.Join(packDir, "pack-"+files.checksum.String())
+	tmpPack, err := writeTempPackFile(packDir, "tmp_pack_", files.pack, sync, ops)
+	if err != nil {
+		return "", err
+	}
+	tmpIdx, err := writeTempPackFile(packDir, "tmp_idx_", files.idx, sync, ops)
+	if err != nil {
+		_ = os.Remove(tmpPack)
+		return "", err
+	}
+	if sync {
+		if err := ops.barrier(tmpIdx); err != nil {
+			_ = os.Remove(tmpPack)
+			_ = os.Remove(tmpIdx)
+			return "", fmt.Errorf("flush pack: %w", err)
+		}
+	}
+	if err := renameIntoPlace(tmpIdx, base+".idx"); err != nil {
+		_ = os.Remove(tmpPack)
+		return "", err
+	}
+	if err := renameIntoPlace(tmpPack, base+".pack"); err != nil {
+		return "", err
+	}
+	if sync {
+		if err := ops.dir(packDir); err != nil {
+			return "", fmt.Errorf("sync pack directory: %w", err)
+		}
+	}
+	return base, nil
+}
+
+func writeTempPackFile(dir, prefix string, data []byte, sync bool, ops durabilityOps) (path string, err error) {
+	f, err := os.CreateTemp(dir, prefix)
+	if err != nil {
+		return "", fmt.Errorf("create pack file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		return "", fmt.Errorf("write pack file: %w", err)
+	}
+	if sync {
+		if err := ops.writeout(f); err != nil {
+			return "", fmt.Errorf("sync pack file: %w", err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("close pack file: %w", err)
+	}
+	// Packs are immutable: read only, like git creates them.
+	if err := os.Chmod(f.Name(), 0o444); err != nil {
+		return "", fmt.Errorf("protect pack file: %w", err)
+	}
+	return f.Name(), nil
+}
+
+// renameIntoPlace moves a finished pack file to its final name. The name is
+// the checksum of the content, so an existing file with that name (the same
+// pack written by an earlier attempt, possibly open and therefore not
+// replaceable on Windows) is as good as the new one.
+func renameIntoPlace(tmp, final string) error {
+	err := os.Rename(tmp, final)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Stat(final); statErr == nil {
+		removeReadOnly(tmp)
+		return nil
+	}
+	return fmt.Errorf("publish pack: %w", err)
+}
+
+// removeReadOnly deletes a file created read only (Windows refuses to delete
+// read-only files).
+func removeReadOnly(path string) {
+	if runtime.GOOS == "windows" {
+		_ = os.Chmod(path, 0o644)
+	}
+	_ = os.Remove(path)
+}
+
+// removePack deletes a pack and its companion files: the .pack first, so
+// go-git (which lists packs by .pack) stops seeing it before its index goes,
+// while git and packread skip an index whose pack is missing.
+func removePack(base string) error {
+	var first error
+	for _, ext := range []string{".pack", ".idx", ".rev", ".bitmap", ".mtimes", ".promisor"} {
+		path := base + ext
+		if runtime.GOOS == "windows" {
+			_ = os.Chmod(path, 0o644)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// isPackBaseName reports whether name is pack-<40 hex>.
+func isPackBaseName(name string) bool {
+	hex, ok := strings.CutPrefix(name, "pack-")
+	if !ok || len(hex) != 40 {
+		return false
+	}
+	for _, c := range hex {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}

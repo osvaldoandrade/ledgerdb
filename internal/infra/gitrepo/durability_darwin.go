@@ -1,0 +1,49 @@
+//go:build darwin
+
+package gitrepo
+
+import (
+	"errors"
+	"os"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// syncWriteout pushes f's data and metadata to the device without flushing
+// the drive's write cache. On darwin fsync(2) is exactly that, while
+// os.File.Sync issues F_FULLFSYNC (a full drive-cache flush, ~6-12 ms on Apple
+// SSDs). Objects pay the cheap writeout; one barrier per write orders them.
+func syncWriteout(f *os.File) error {
+	for {
+		err := syscall.Fsync(int(f.Fd()))
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+// syncBarrier issues F_BARRIERFSYNC through a file on the volume: everything
+// written out before it is persisted before anything written after it (see
+// fcntl(2): "execute operations of phase one, then fsync(2) each FD and issue
+// a single barrier. Finally execute operations of phase two."). Phase one is
+// staging the objects, phase two is renaming them into place; durability
+// itself comes from the F_FULLFSYNC the ref update performs before moving the
+// ref. Filesystems without barrier support get a full flush instead.
+func syncBarrier(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	for {
+		_, err = unix.FcntlInt(f.Fd(), unix.F_BARRIERFSYNC, 0)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	return f.Sync()
+}
