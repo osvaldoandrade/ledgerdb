@@ -183,20 +183,32 @@ func compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool, 
 		return 0, err
 	}
 	if runtime.GOOS == "windows" {
-		// Windows cannot delete files this process still has open. Elsewhere
-		// open descriptors keep working and the next refresh drops them.
+		// Windows cannot delete files this process still has open: close
+		// them and delete while holding the handle, so no lookup of this
+		// process reopens a pack in between. The next operation reloads the
+		// pack list. Elsewhere open descriptors keep working and the next
+		// refresh drops them.
 		if repo, release, err := acquireRepo(repoPath); err == nil {
 			closePackDescriptors(repo)
+			removed := removePacks(rollup)
 			release()
+			return removed, nil
 		}
 	}
+	return removePacks(rollup), nil
+}
+
+// removePacks deletes packs a merge replaced and returns how many went away.
+// A pack another process keeps open (Windows) stays until a later compaction:
+// its objects are also in the merged pack.
+func removePacks(packs []packOnDisk) int {
 	removed := 0
-	for _, p := range rollup {
+	for _, p := range packs {
 		if removePack(p.base) == nil {
 			removed++
 		}
 	}
-	return removed, nil
+	return removed
 }
 
 // Long-lived processes (the Go SDK, serve) compact in the background so a

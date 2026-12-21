@@ -39,7 +39,7 @@ func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string
 	}
 	defer release()
 
-	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		if errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return nil, nil
@@ -153,7 +153,7 @@ func planStateDiff(repoPath string, state indexapp.State) (stateDiffPlan, bool, 
 	}
 	defer release()
 
-	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		if errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return stateDiffPlan{}, false, nil

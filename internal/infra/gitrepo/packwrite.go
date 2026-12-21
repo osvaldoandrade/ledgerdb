@@ -208,7 +208,7 @@ func writeTempPackFile(dir, prefix string, data []byte, sync bool, ops durabilit
 // pack written by an earlier attempt, possibly open and therefore not
 // replaceable on Windows) is as good as the new one.
 func renameIntoPlace(tmp, final string) error {
-	err := os.Rename(tmp, final)
+	err := renameShared(tmp, final)
 	if err == nil {
 		return nil
 	}
@@ -225,7 +225,7 @@ func removeReadOnly(path string) {
 	if runtime.GOOS == "windows" {
 		_ = os.Chmod(path, 0o644)
 	}
-	_ = os.Remove(path)
+	_ = removeShared(path)
 }
 
 // removePack deletes a pack and its companion files: the .pack first, so

@@ -34,11 +34,11 @@ func (s *Store) LoadStatus(ctx context.Context, path string) (domain.RepoStatus,
 
 	status := domain.RepoStatus{IsBare: isBare}
 
-	ref, err := repo.Head()
+	ref, err := headShared(repo)
 	if err != nil && (errors.Is(err, plumbing.ErrReferenceNotFound) || errors.Is(err, plumbing.ErrObjectNotFound)) {
 		// Repositories created by older releases point HEAD at a
 		// refs/heads/master that never exists; the ledger lives on main.
-		ref, err = repo.Reference(plumbing.ReferenceName(mainRefName), true)
+		ref, err = referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	}
 	if err == nil {
 		status.HasHead = true

@@ -76,12 +76,15 @@ is called out under **Storage contract**.
   (it targeted `refs/heads/master`).
 - **Numbers keep their exact text.** JSON canonicalization no longer rewrites
   integers above 2^53 or long decimals through float64.
+- **Document paths use `/` on every platform.** Stream and state paths were
+  joined with the OS separator, so on Windows they held `\` and were
+  converted only where git trees are read and written.
 
 ### Added
 
 - CI on every pull request (`.github/workflows/ci.yml`): golangci-lint v2 over
   the whole module, race-enabled tests and offline shell suites on Linux and
-  macOS, Windows build/vet, govulncheck, installer tests. Contract tests
+  macOS, tests on Windows, govulncheck, installer tests. Contract tests
   (`internal/cli/contract_test.go`) freeze the CLI JSON shapes, exit codes,
   tree layout and sidecar schema that consumers rely on; additive changes are
   recorded with `-update`, breaking ones fail.
@@ -158,7 +161,8 @@ is called out under **Storage contract**.
   reads and writes alike, paid time and memory proportional to the age of the
   repository. Loose objects, alternates and anything the reader does not
   handle still go through go-git. Reads look in packs before loose objects,
-  as git does.
+  as git does, and follow packs that a repack or a compaction replaces while
+  they read.
 - Writes store the objects they create in one pack per write
   (`objects/pack/pack-<sha1>.{pack,idx}`) instead of about 17 loose files.
   Small packs are merged by compaction: geometric (factor 2, the policy of
@@ -218,6 +222,12 @@ is called out under **Storage contract**.
   `ledger_index_violations` (uniqueness is not enforced at write time).
 - The SQLite sidecar always uses WAL with a 5 s busy timeout, so readers no
   longer make a sync fail. A `--db` path containing `?` is rejected.
+- On Windows, where a file another handle holds open cannot be renamed over,
+  deleted or created again, ref locks, ref updates and reads, and pack
+  publication retry for up to about 0.6 s while another process or a virus
+  scanner holds the file, as git for Windows does; fetch and push retry when
+  go-git's ref listing meets a lock being renamed. Compaction deletes the
+  packs it merged while no operation of its process can reopen them.
 - Repository handles are cached per process (Go SDK, `serve`, `index watch`):
   decoded objects stay cached, and a repack or compaction done by another
   process is detected and picked up transparently.

@@ -18,6 +18,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/storage/filesystem"
+	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
 )
@@ -68,9 +69,10 @@ func acquireRepo(repoPath string) (*git.Repository, func(), error) {
 			return nil, nil, fmt.Errorf("open git repo: %w", err)
 		}
 		// Same storage stack as cached handles, so tests that emulate
-		// separate processes exercise the production read path.
+		// separate processes exercise the production read path. Nothing
+		// reuses the handle: its files close with the operation.
 		installReindexingStorage(repo)
-		return repo, func() {}, nil
+		return repo, func() { closePackDescriptors(repo) }, nil
 	}
 
 	repoCache.Lock()
@@ -82,7 +84,12 @@ func acquireRepo(repoPath string) (*git.Repository, func(), error) {
 	repoCache.Unlock()
 
 	handle.mu.Lock()
-	release := func() { handle.mu.Unlock() }
+	release := func() {
+		if closePackFilesWhenIdle.Load() && handle.repo != nil {
+			closePackDescriptors(handle.repo)
+		}
+		handle.mu.Unlock()
+	}
 
 	if handle.repo == nil {
 		// openStableRepo, not git.PlainOpen: a reindex racing a writer's
@@ -170,6 +177,19 @@ func isOSFilesystem(fs billy.Basic) bool {
 // maxOpenPackDescriptors bounds the packfiles a cached handle keeps open.
 const maxOpenPackDescriptors = 16
 
+// closePackFilesWhenIdle makes a cached handle close its pack files whenever
+// an operation releases it. Off by default: an open pack index answers the
+// next lookup without reopening the file and keeps its sampled names. A
+// process that holds pack files open stops other processes from deleting them
+// on Windows; this process deletes its own (compaction, maintenance) after
+// closing them.
+var closePackFilesWhenIdle atomic.Bool
+
+// SetClosePackFilesWhenIdle turns closePackFilesWhenIdle on or off. Test
+// binaries on Windows turn it on: Windows cannot remove a temporary
+// repository whose files a cached handle keeps open.
+func SetClosePackFilesWhenIdle(enabled bool) { closePackFilesWhenIdle.Store(enabled) }
+
 // closePackDescriptors closes the packfiles a cached handle keeps open. The
 // storage reopens them on demand. Maintenance calls it while holding the
 // handle so Windows can delete packs that repack/gc replace.
@@ -233,10 +253,18 @@ func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 		s.fallbacks.Add(1)
 	}
 	obj, err := s.Storage.EncodedObject(t, h)
-	if errors.Is(err, plumbing.ErrObjectNotFound) && s.refreshPacks() {
+	if packsMayHaveChanged(err) && s.refreshPacks() {
 		return s.Storage.EncodedObject(t, h)
 	}
 	return obj, err
+}
+
+// packsMayHaveChanged reports whether a go-git lookup failed in a way a
+// stale pack list explains: the object is in a pack added since the list was
+// loaded, or the pack the list points to was deleted by a repack, a gc or a
+// compaction (go-git reopens packs by name when it closed them).
+func packsMayHaveChanged(err error) bool {
+	return errors.Is(err, plumbing.ErrObjectNotFound) || errors.Is(err, dotgit.ErrPackfileNotFound)
 }
 
 // directObject reads h from the object cache, the packs (through packread)
@@ -281,7 +309,7 @@ func (s *reindexingStorage) HasEncodedObject(h plumbing.Hash) error {
 		s.fallbacks.Add(1)
 	}
 	err := s.Storage.HasEncodedObject(h)
-	if errors.Is(err, plumbing.ErrObjectNotFound) && s.refreshPacks() {
+	if packsMayHaveChanged(err) && s.refreshPacks() {
 		return s.Storage.HasEncodedObject(h)
 	}
 	return err
@@ -299,7 +327,11 @@ func (s *reindexingStorage) EncodedObjectSize(h plumbing.Hash) (int64, error) {
 		}
 		s.fallbacks.Add(1)
 	}
-	return s.Storage.EncodedObjectSize(h)
+	size, err := s.Storage.EncodedObjectSize(h)
+	if packsMayHaveChanged(err) && s.refreshPacks() {
+		return s.Storage.EncodedObjectSize(h)
+	}
+	return size, err
 }
 
 func (s *reindexingStorage) isLoose(h plumbing.Hash) bool {

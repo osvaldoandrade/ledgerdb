@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -71,7 +72,11 @@ func snapshotTestCopy(t *testing.T, src, dst string) {
 // backup copied only the main file and archived a database that was missing
 // them; SnapshotTo must capture every committed row and nothing uncommitted.
 func TestSnapshotToCapturesLiveWALDatabase(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "side car ?#%")
+	name := "side car ?#%" // characters a SQLite URI must escape
+	if runtime.GOOS == "windows" {
+		name = "side car #%" // '?' cannot appear in a Windows file name
+	}
+	dir := filepath.Join(t.TempDir(), name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}

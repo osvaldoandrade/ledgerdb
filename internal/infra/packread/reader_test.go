@@ -255,6 +255,53 @@ func TestReaderSearchesEveryPackAndRescans(t *testing.T) {
 	checkAllObjects(t, dir, r, allObjects(t, dir))
 }
 
+// A repack deletes a pack whose index the reader has open but whose data it
+// never opened: the lookup finds the object through the open index, fails to
+// open the pack, and must look again in the packs that replaced it.
+func TestReaderRecoversFromPackDeletedAfterItsIndexWasRead(t *testing.T) {
+	dir := newRepo(t)
+	fastImportHistory(t, dir, 10, 4, "")
+	runGit(t, dir, nil, "repack", "-adf", "--quiet")
+	packDir := filepath.Join(dir, "objects", "pack")
+	idxs, err := filepath.Glob(filepath.Join(packDir, "pack-*.idx"))
+	if err != nil || len(idxs) != 1 {
+		t.Fatalf("want one pack, have %v (%v)", idxs, err)
+	}
+	oldBase := strings.TrimSuffix(idxs[0], ".idx")
+	want := allObjects(t, dir)
+
+	r := NewReader(filepath.Join(dir, "objects"))
+	defer func() { _ = r.Close() }()
+	var h plumbing.Hash
+	for h = range want {
+		break
+	}
+	// Has opens the index only.
+	if ok, err := r.Has(h); err != nil || !ok {
+		t.Fatalf("Has(%s) = %v, %v", h, ok, err)
+	}
+
+	// The same objects under another name, then the old pack goes (.pack
+	// first, as git and compaction delete; on Windows the index stays while
+	// the reader keeps it open).
+	newBase := filepath.Join(packDir, "pack-"+strings.Repeat("ab", 20))
+	for _, ext := range []string{".pack", ".idx"} {
+		data, err := os.ReadFile(oldBase + ext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(newBase+ext, data, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(oldBase + ".pack"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(oldBase + ".idx")
+
+	checkAllObjects(t, dir, r, want)
+}
+
 func TestReaderSampledIndexMatchesBinarySearch(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 150, 90, "")

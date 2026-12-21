@@ -312,7 +312,7 @@ func isPlainTxName(name string) bool {
 // loadMainTree returns the tree of refs/heads/main. The caller must hold the
 // repository handle (acquireRepo) while it reads through the returned tree.
 func loadMainTree(repo *git.Repository) (*object.Tree, error) {
-	ref, err := repo.Reference(plumbing.ReferenceName(mainRefName), true)
+	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		if errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return nil, doc.ErrDocNotFound

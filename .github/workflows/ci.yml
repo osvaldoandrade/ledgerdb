@@ -4,8 +4,8 @@
 #                (`golangci-lint run ./...` is clean; keep it that way).
 #   test         build, vet and race-enabled tests, then the offline shell
 #                suites against a freshly built CLI, on Linux and macOS.
-#   windows      build and vet gate. The test suite has never run on Windows, so
-#                it runs for information only (see the step) until it passes.
+#   windows      build, vet and tests on Windows, where file sharing rules differ
+#                (an open file cannot be renamed over or deleted).
 #   govulncheck  known vulnerabilities reachable from our code, analysed with the
 #                toolchain from go.mod, the one release binaries are built with.
 #   installers   unit tests of the npm postinstall download scripts.
@@ -112,12 +112,7 @@ jobs:
         run: go build ./...
       - name: Vet
         run: go vet ./...
-      - name: Test (informational)
-        # Not a gate yet: the suite was written for POSIX hosts (for example
-        # temp directories removed while cached git handles keep pack files
-        # open) and has never run on Windows. Failures surface as annotations
-        # without failing the job; make this step blocking once it is green.
-        continue-on-error: true
+      - name: Test
         run: go test -count=1 ./...
 
   govulncheck:

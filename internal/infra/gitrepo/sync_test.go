@@ -1023,7 +1023,8 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 		t.Skipf("ssh-keygen: %v %s", err, out)
 	}
 	gitConfig := filepath.Join(keyDir, "gitconfig")
-	if err := os.WriteFile(gitConfig, []byte("[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = "+key+"\n"), 0o644); err != nil {
+	// git config reads '\' as an escape: Windows paths go in with '/'.
+	if err := os.WriteFile(gitConfig, []byte("[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = "+filepath.ToSlash(key)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)

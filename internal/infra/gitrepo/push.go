@@ -101,19 +101,22 @@ func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pus
 }
 
 // retryTornRefRead reruns a network operation that failed because go-git read
-// a loose ref while another writer was rewriting it in place (the file is
-// empty for an instant). Fetch and push are idempotent, so a rerun is safe.
+// a loose ref while another writer was replacing it: go-git reads every loose
+// ref, and one being rewritten in place is empty for an instant, while on
+// Windows one being renamed (another writer's main.lock) cannot be opened at
+// all. Fetch and push are idempotent, so a rerun is safe.
 func retryTornRefRead(ctx context.Context, op func() error) error {
-	var err error
-	for attempt := 1; attempt <= 3; attempt++ {
-		if err = op(); !errors.Is(err, dotgit.ErrEmptyRefFile) {
+	err := op()
+	for delay := 5 * time.Millisecond; delay <= 80*time.Millisecond; delay *= 2 {
+		if !errors.Is(err, dotgit.ErrEmptyRefFile) && !isSharingViolation(err) {
 			return err
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Duration(attempt) * 5 * time.Millisecond):
+		case <-time.After(delay):
 		}
+		err = op()
 	}
 	return err
 }
