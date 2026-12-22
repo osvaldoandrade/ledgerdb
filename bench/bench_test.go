@@ -20,8 +20,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -204,4 +206,35 @@ func toDomainHistory(tb testing.TB, mode ledgerdbsdk.HistoryMode) domain.History
 		tb.Fatalf("unknown history mode: %s", mode)
 		return ""
 	}
+}
+
+// latency records how long each timed operation takes, so a benchmark can
+// report the median (p50-ms) next to the mean (sec/op). On shared CI disks a
+// few writes stall for tens of milliseconds behind write-back: the stalls
+// swing the mean of a write benchmark by ±50% from run to run but barely move
+// its median, which is what the gate judges when a benchmark reports it.
+type latency struct {
+	samples []time.Duration
+}
+
+// newLatency allocates room for n samples up front, outside the timed loop.
+func newLatency(n int) *latency {
+	return &latency{samples: make([]time.Duration, 0, n)}
+}
+
+// time runs op and records its duration.
+func (l *latency) time(op func()) {
+	start := time.Now()
+	op()
+	l.samples = append(l.samples, time.Since(start))
+}
+
+// report adds the median of the recorded durations as p50-ms.
+func (l *latency) report(b *testing.B) {
+	if len(l.samples) == 0 {
+		return
+	}
+	sorted := slices.Clone(l.samples)
+	slices.Sort(sorted)
+	b.ReportMetric(float64(sorted[(len(sorted)-1)/2].Nanoseconds())/1e6, "p50-ms")
 }

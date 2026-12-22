@@ -15,9 +15,11 @@ import (
 // CPU work of a write (canonical JSON, encoding, hashing, tree edits, the
 // pack) without device flushes, whose latency on shared CI disks would hide
 // small regressions. BenchmarkPutDurable keeps the SDK default durability,
-// so an extra flush per write still shows. A write gets slower as the
-// repository grows, so the gate runs every write benchmark with a fixed
-// iteration count.
+// so an extra flush per write still shows. Every write benchmark reports the
+// median latency of its writes (p50-ms), which the gate judges instead of the
+// mean: write-back stalls on CI runners swing the mean, not the median. A
+// write gets slower as the repository grows, so the gate runs every write
+// benchmark with a fixed iteration count.
 
 // patchOps returns a JSON Patch (RFC 6902) replacing the "i" field.
 func patchOps(i int) []byte {
@@ -51,13 +53,18 @@ func benchPuts(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsd
 		keys[i], payloads[i] = docKey(i), payload(i)
 	}
 
+	lat := newLatency(b.N)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := client.Put(ctx, benchCollection, keys[i], payloads[i]); err != nil {
-			b.Fatalf("put: %v", err)
-		}
+		lat.time(func() {
+			if _, err := client.Put(ctx, benchCollection, keys[i], payloads[i]); err != nil {
+				b.Fatalf("put: %v", err)
+			}
+		})
 	}
+	b.StopTimer()
+	lat.report(b)
 }
 
 func benchPut(b *testing.B, layout ledgerdbsdk.StreamLayout) {
@@ -84,13 +91,18 @@ func benchPatch(b *testing.B, layout ledgerdbsdk.StreamLayout) {
 				ops[i] = patchOps(i + 1)
 			}
 
+			lat := newLatency(b.N)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := client.Patch(ctx, benchCollection, docID, ops[i]); err != nil {
-					b.Fatalf("patch: %v", err)
-				}
+				lat.time(func() {
+					if _, err := client.Patch(ctx, benchCollection, docID, ops[i]); err != nil {
+						b.Fatalf("patch: %v", err)
+					}
+				})
 			}
+			b.StopTimer()
+			lat.report(b)
 		})
 	}
 }

@@ -74,9 +74,9 @@ func verdictLine(rep report, pol policy) string {
 	case len(regs) == 0 && !rep.geoRegressed:
 		return "no significant regression"
 	case len(regs) == 0:
-		return fmt.Sprintf("the geometric mean of sec/op grew %+.2f%% (limit +%g%%)", 100*rep.geomean, 100*pol.geomean)
+		return fmt.Sprintf("the geometric mean of the time per operation grew %+.2f%% (limit +%g%%)", 100*rep.geomean, 100*pol.geomean)
 	case rep.geoRegressed:
-		return fmt.Sprintf("%d regression(s), and the geometric mean of sec/op grew %+.2f%% (limit +%g%%)",
+		return fmt.Sprintf("%d regression(s), and the geometric mean of the time per operation grew %+.2f%% (limit +%g%%)",
 			len(regs), 100*rep.geomean, 100*pol.geomean)
 	}
 	return fmt.Sprintf("%d regression(s)", len(regs))
@@ -84,8 +84,9 @@ func verdictLine(rep report, pol policy) string {
 
 func policyLine(pol policy) string {
 	return fmt.Sprintf("A regression is a result confidently worse (one-sided U test, p < %g) than the base grown by "+
-		"%g%% in time (sec/op, *-ms) or %g%% in allocations and per-op counters (B/op, allocs/op, */op), "+
-		"or a geometric mean of sec/op more than %g%% above the base's. "+
+		"%g%% in time or %g%% in allocations and per-op counters (B/op, allocs/op, */op), "+
+		"or a geometric mean of the time per operation more than %g%% above the base's. "+
+		"Time is the median latency (p50-ms) of benchmarks that report it, else the mean (sec/op); tail percentiles are not judged. "+
 		"🟠 marks a significant slowdown whose median is past the limit without that confidence; it does not fail the gate.",
 		pol.alpha, 100*pol.time, 100*pol.alloc, 100*pol.geomean)
 }
@@ -118,7 +119,7 @@ func writeText(w io.Writer, rep report, pol policy) error {
 	}
 	p = &printer{w: w}
 	if rep.geoN > 0 {
-		p.printf("\ngeomean of sec/op over %d benchmarks: %+.2f%%\n", rep.geoN, 100*rep.geomean)
+		p.printf("\ngeomean of the time per operation over %d benchmarks: %+.2f%%\n", rep.geoN, 100*rep.geomean)
 	}
 	if n := len(rep.rows) - rep.judged(); n > 0 {
 		p.printf("not judged: %d results with fewer than %d samples on a side\n", n, pol.minSamples)
@@ -157,7 +158,7 @@ func writeMarkdown(w io.Writer, rep report, pol policy, title, context string) e
 		p.printf("\n")
 	}
 	if rep.geoN > 0 {
-		p.printf("Geometric mean of sec/op over %d benchmarks: %+.2f%%.\n\n", rep.geoN, 100*rep.geomean)
+		p.printf("Geometric mean of the time per operation over %d benchmarks: %+.2f%%.\n\n", rep.geoN, 100*rep.geomean)
 	}
 	if n := len(rep.rows) - rep.judged(); n > 0 {
 		p.printf("Not judged: %d results with fewer than %d samples on a side.\n\n", n, pol.minSamples)

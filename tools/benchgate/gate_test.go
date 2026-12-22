@@ -151,9 +151,38 @@ func TestCustomUnits(t *testing.T) {
 		t.Fatalf("blobs-read/op: class %v verdict %v, want counter regression", r.class, r.verdict)
 	}
 	for _, r := range rep.rows {
-		if r.unit == "cas_retries" || r.unit == "B/s" {
-			t.Fatalf("unit %s should not be judged", r.unit)
+		if r.unit == "cas_retries" || r.unit == "B/s" || r.unit == "sec/op" {
+			t.Fatalf("unit %s should not be judged (sec/op gives way to p50-ms)", r.unit)
 		}
+	}
+}
+
+// Write benchmarks on a shared runner: stalls double the mean and the tail
+// of the head while its median stays put. Nothing of that is a regression,
+// and the geomean follows the median.
+func TestMedianReplacesTheMeanAndTailsAreNotJudged(t *testing.T) {
+	base := mustLoad(t, map[string]string{"m/bench": bench("Put", series(1000, 8), "\t 1.00 p50-ms\t 2.0 p90-ms")})
+	head := mustLoad(t, map[string]string{"m/bench": bench("Put", series(2000, 8), "\t 1.00 p50-ms\t 4.0 p90-ms")})
+	rep := compare(base, head, testPolicy)
+	if rep.failed() {
+		t.Fatalf("stalls in the mean or the tail failed the gate: %+v", rep.regressions())
+	}
+	if r := find(t, rep, "Put", "p50-ms"); r.verdict != unchanged {
+		t.Fatalf("p50-ms verdict = %v, want unchanged", r.verdict)
+	}
+	for _, r := range rep.rows {
+		if r.unit == "sec/op" || r.unit == "p90-ms" {
+			t.Fatalf("%s should not be judged", r.unit)
+		}
+	}
+	if rep.geoN != 1 || rep.geomean != 0 {
+		t.Fatalf("geomean %.3f over %d benchmarks, want 0 over 1 (the median)", rep.geomean, rep.geoN)
+	}
+
+	// A real slowdown moves the median too.
+	slow := mustLoad(t, map[string]string{"m/bench": bench("Put", series(2000, 8), "\t 1.50 p50-ms\t 4.0 p90-ms")})
+	if r := find(t, compare(base, slow, testPolicy), "Put", "p50-ms"); r.verdict != regression {
+		t.Fatalf("p50-ms +50%%: verdict = %v, want regression", r.verdict)
 	}
 }
 

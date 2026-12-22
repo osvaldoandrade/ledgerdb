@@ -34,6 +34,7 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 	for _, depth := range []int{5, 50, 500} {
 		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {
 			ctx := context.Background()
+			lat := newLatency(b.N)
 			b.ReportAllocs()
 
 			for i := 0; i < b.N; i++ {
@@ -52,10 +53,14 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 				svc := newSnapshotService(domain.HistoryModeAppend)
 				b.StartTimer()
 
-				if _, err := svc.Snapshot(ctx, repoPath, maintenanceapp.SnapshotOptions{Threshold: 1}); err != nil {
-					b.Fatalf("snapshot: %v", err)
-				}
+				lat.time(func() {
+					if _, err := svc.Snapshot(ctx, repoPath, maintenanceapp.SnapshotOptions{Threshold: 1}); err != nil {
+						b.Fatalf("snapshot: %v", err)
+					}
+				})
 			}
+			b.StopTimer()
+			lat.report(b)
 		})
 	}
 }

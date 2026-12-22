@@ -5,13 +5,19 @@
 // It uses the statistics of benchstat (golang.org/x/perf): the median of each
 // benchmark on each side and Mann-Whitney U tests between the sides. A result
 // is a regression when the head is confidently worse than the base grown by
-// the threshold of its unit (a one-sided U test, p < -alpha): -time for sec/op
-// and latency metrics whose unit ends in "-ms", -alloc for B/op, allocs/op and
-// every other per-op counter. A significant slowdown whose median merely
-// lands past the threshold is reported without failing, so a noisy metric does
-// not fail the gate by chance. The geometric mean of sec/op over all
-// benchmarks must not grow by more than -geomean either, which catches a
-// slowdown spread thinly over many benchmarks. Units that are neither (throughput such as B/s, which mirrors
+// the threshold of its unit (a one-sided U test, p < -alpha): -time for time,
+// -alloc for B/op, allocs/op and every other per-op counter. A significant
+// slowdown whose median merely lands past the threshold is reported without
+// failing, so a noisy metric does not fail the gate by chance. The geometric
+// mean of the time per operation over all benchmarks must not grow by more
+// than -geomean either, which catches a slowdown spread thinly over many
+// benchmarks.
+//
+// The time of a benchmark is the median latency of its operations (p50-ms)
+// when it reports one, and its mean (sec/op) otherwise: on a shared runner a
+// few stalled disk writes swing the mean of a write benchmark by tens of
+// percent while the median holds. Tail percentiles (p90-ms and the like) are
+// not judged. Units that are neither (throughput such as B/s, which mirrors
 // sec/op, and the units listed in -ignore) are not judged, and neither is a
 // result with fewer than -min-samples values on a side: with fewer, two noisy
 // rounds are enough to move a median.
@@ -41,7 +47,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	alpha := fs.Float64("alpha", 0.05, "significance level of the U test")
 	timeThreshold := fs.Float64("time", 10, "largest accepted significant slowdown of a time metric, in percent")
 	allocThreshold := fs.Float64("alloc", 10, "largest accepted significant growth of an allocation or per-op counter, in percent")
-	geomeanThreshold := fs.Float64("geomean", 5, "largest accepted growth of the geometric mean of sec/op, in percent")
+	geomeanThreshold := fs.Float64("geomean", 5, "largest accepted growth of the geometric mean of the time per operation, in percent")
 	minSamples := fs.Int("min-samples", 6, "fewest values per side a result needs to be judged")
 	ignore := fs.String("ignore", "cas_retries", "comma-separated units that are reported but never judged")
 	summary := fs.String("summary", "", "append the Markdown report to this file (for example $GITHUB_STEP_SUMMARY)")

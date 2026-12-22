@@ -83,9 +83,12 @@ confidently worse than its base by more than:
 
 "Confidently" means a one-sided Mann-Whitney U test of the pull request
 against the base grown by the limit, at p < 0.05. A significant slowdown whose
-median lands past the limit without that confidence, which happens with noisy
-metrics such as tail latencies of disk writes, is shown in the report but does
-not fail the job.
+median lands past the limit without that confidence is shown in the report but
+does not fail the job. A benchmark that reports the median latency of its
+operations (`p50-ms`) is judged on it instead of its mean (`sec/op`): on a
+shared runner a few writes stalled behind the disk swing the mean of a write
+benchmark by tens of percent, not its median. Tail percentiles (`p90-ms`) are
+recorded in the raw results but not judged.
 
 Run it before you push. It compares your working tree, uncommitted changes
 included, with the base you name, and prints the same report:
@@ -104,8 +107,9 @@ between releases.
 
 To add a benchmark to the gate, list it in `bench/gate.conf`. It must do the
 same work in every round and on both sides: build expensive fixtures once per
-process (see `sharedRepo` in `bench/bench_test.go`), and pin the iteration
-count (for example `200x`) when an operation gets slower as writes accumulate.
+process (see `sharedRepo` in `bench/bench_test.go`), pin the iteration count
+(for example `200x`) when an operation gets slower as writes accumulate, and
+report `p50-ms` (see `latency` in the same file) when it writes to disk.
 
 ---
 

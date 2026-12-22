@@ -15,8 +15,10 @@ is called out under **Storage contract**.
   interleaved rounds on one runner. `tools/benchgate`, using benchstat's
   statistics (medians and Mann-Whitney U tests), fails the job when the head
   is confidently worse than the base grown by 10% in time, or by 10% in
-  allocations or another per-op counter, or when the geometric mean of
-  `sec/op` grows by more than 5%. A slowdown accepted
+  allocations or another per-op counter, or when the geometric mean of the
+  time per operation grows by more than 5%. Write benchmarks are judged on
+  their median latency (`p50-ms`), which disk stalls on shared runners do not
+  move. A slowdown accepted
   on purpose needs the `perf-regression-accepted` label. A nightly `drift` job
   runs the same comparison between `main` and the latest release. Run it
   locally with `scripts/bench-gate.sh origin/main`.

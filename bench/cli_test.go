@@ -92,13 +92,17 @@ func BenchmarkCLIDocPut(b *testing.B) {
 	}
 
 	var peak float64
+	lat := newLatency(b.N)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		peak = max(peak, runCLI(b, bin, "--repo", repo, "--sync=false", "--durability", "relaxed", "--json",
-			"doc", "put", benchCollection, docKey(i), "--payload", payloads[i]))
+		lat.time(func() {
+			peak = max(peak, runCLI(b, bin, "--repo", repo, "--sync=false", "--durability", "relaxed", "--json",
+				"doc", "put", benchCollection, docKey(i), "--payload", payloads[i]))
+		})
 	}
 	b.StopTimer()
 	b.ReportMetric(peak, "peak-rss-B/op")
+	lat.report(b)
 }
 
 // BenchmarkServeDocGet sends `doc get` requests to one resident

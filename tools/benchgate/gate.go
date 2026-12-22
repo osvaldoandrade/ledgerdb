@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/aclements/go-moremath/stats"
@@ -76,12 +77,21 @@ const (
 	classCount         // B/op, allocs/op and other per-op counters: -alloc
 )
 
+// tailPercentile matches latency percentiles other than the median, such as
+// p90-ms: a tail of one run is too noisy on a shared runner to judge.
+var tailPercentile = regexp.MustCompile(`^p([0-9.]+)-`)
+
+func isTail(unit string) bool {
+	m := tailPercentile.FindStringSubmatch(unit)
+	return m != nil && m[1] != "50"
+}
+
 func classify(unit string, ignore map[string]bool) class {
 	switch {
-	case ignore[unit]:
+	case ignore[unit], isTail(unit):
 		return classIgnored
 	case unit == "sec/op", strings.HasSuffix(unit, "-ms"), strings.HasSuffix(unit, "-sec"):
-		return classTime
+		return classTime // p50-ms included; tails were excluded above
 	case strings.HasSuffix(unit, "/op"):
 		return classCount
 	}
@@ -133,7 +143,8 @@ type report struct {
 	rows    []row
 	added   []key // measured only on the head
 	removed []key // measured only on the base
-	// geomean is the change of the geometric mean of sec/op over geoN
+	// geomean is the change of the geometric mean of the time per operation
+	// (p50-ms where a benchmark reports it, sec/op otherwise) over geoN
 	// benchmarks measured on both sides (head/base - 1).
 	geomean      float64
 	geoN         int
@@ -165,13 +176,40 @@ func (r report) judged() int {
 	return n
 }
 
+// benchmarkOf identifies the benchmark a key measures, whatever its unit.
+func benchmarkOf(k key) key {
+	k.unit = ""
+	return k
+}
+
+// primaryTime returns, for each benchmark, the unit its time is judged in: the
+// median latency of its operations (p50-ms) when it reports one on both
+// sides, otherwise the mean (sec/op). A few stalled writes on a shared disk
+// swing the mean of a write benchmark by tens of percent; its median holds.
+func primaryTime(base, head *results) map[key]string {
+	primary := map[key]string{}
+	for _, k := range head.keys {
+		if k.unit != "p50-ms" {
+			continue
+		}
+		if _, ok := base.values[k]; ok {
+			primary[benchmarkOf(k)] = "p50-ms"
+		}
+	}
+	return primary
+}
+
 func compare(base, head *results, pol policy) report {
 	thresholds := benchmath.DefaultThresholds
 	thresholds.CompareAlpha = pol.alpha
+	primary := primaryTime(base, head)
 	var rep report
 	var logSum float64
 	for _, k := range head.keys {
 		c := classify(k.unit, pol.ignore)
+		if c == classTime && k.unit == "sec/op" && primary[benchmarkOf(k)] == "p50-ms" {
+			c = classIgnored // judged on its median instead
+		}
 		if c == classIgnored {
 			continue
 		}
@@ -209,7 +247,7 @@ func compare(base, head *results, pol policy) report {
 			r.verdict = slower
 		}
 		rep.rows = append(rep.rows, r)
-		if k.unit == "sec/op" && r.verdict != tooFew && r.base.Center > 0 && r.head.Center > 0 {
+		if isPrimaryTime(k, primary) && r.verdict != tooFew && r.base.Center > 0 && r.head.Center > 0 {
 			logSum += math.Log(r.head.Center / r.base.Center)
 			rep.geoN++
 		}
@@ -244,6 +282,16 @@ func beyond(base, head []float64, threshold, alpha float64) bool {
 		return false
 	}
 	return res.P < alpha
+}
+
+// isPrimaryTime reports whether k is the time a benchmark is judged in, so the
+// geometric mean counts every benchmark once.
+func isPrimaryTime(k key, primary map[key]string) bool {
+	want := primary[benchmarkOf(k)]
+	if want == "" {
+		want = "sec/op"
+	}
+	return k.unit == want
 }
 
 // change returns head/base - 1, treating growth from zero as infinite.

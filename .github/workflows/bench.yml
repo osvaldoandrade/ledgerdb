@@ -5,8 +5,9 @@
 #        in interleaved rounds on one runner. tools/benchgate fails the job
 #        when the head is confidently worse (one-sided U test, p < 0.05) than
 #        the base grown by 10% in time or by 10% in allocations or another
-#        per-op counter, or when the geometric mean of sec/op grows by more
-#        than 5%.
+#        per-op counter, or when the geometric mean of the time per operation
+#        grows by more than 5%. Write benchmarks are judged on their median
+#        latency (p50-ms), which disk stalls on the runner do not move.
 #        To accept a slowdown on purpose, a maintainer adds the
 #        `perf-regression-accepted` label and re-runs the job. Pull requests
 #        that change no Go code and no benchmark finish at once, so the check
