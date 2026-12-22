@@ -200,18 +200,21 @@ jobs:
         env:
           LEDGERDB_SCALE_PROFILE: month
           LEDGERDB_SCALE_OUT: ${{ runner.temp }}/scale-month.json
-          # p95 budgets, about three times the p95 of the first nightly report
-          # (2026-12-22, ubuntu-latest), in the comments. They catch costs
+          # Latency budgets, about three times the highest value measured on
+          # ubuntu-latest in December 2026 (in the comments). They catch costs
           # that grow with the repository; the gate catches relative
-          # regressions.
-          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_MS: '25'      # 8.4 ms
-          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_PUT_MS: '60'      # 21.3 ms
-          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_GET_MS: '5'       # 0.45 ms
-          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_PUT_MS: '30'      # 9.2 ms
-          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_PUT_FULL_MS: '30' # 9.1 ms
-          LEDGERDB_SCALE_BUDGET_SERVE_DOC_GET_MS: '5'          # 0.76 ms
-          LEDGERDB_SCALE_BUDGET_CLI_INDEX_SYNC_FULL_MS: '4500' # 1,464 ms
-          LEDGERDB_SCALE_BUDGET_CLI_INDEX_SYNC_NOOP_MS: '30'   # 9.1 ms
+          # regressions. Reads and index syncs are bounded at p95. Writes are
+          # bounded at the median (_P50_MS): one write stalled behind the
+          # runner's disk is the p95 of a few samples (a cold put once
+          # measured p95 140 ms with a median of 13.5 ms).
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_MS: '25'          # p95 9.5 ms
+          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_GET_MS: '5'           # p95 0.6 ms
+          LEDGERDB_SCALE_BUDGET_SERVE_DOC_GET_MS: '5'              # p95 1.0 ms
+          LEDGERDB_SCALE_BUDGET_CLI_INDEX_SYNC_FULL_MS: '4500'     # 1,464 ms
+          LEDGERDB_SCALE_BUDGET_CLI_INDEX_SYNC_NOOP_MS: '30'       # 10.4 ms
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_PUT_P50_MS: '45'      # p50 15.8 ms
+          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_PUT_P50_MS: '15'      # p50 4.5 ms
+          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_PUT_FULL_P50_MS: '15' # p50 4.1 ms
           # Peak memory: a one-shot process must not pay for the size of the
           # repository. It is 55 MiB on Linux today (19 MiB on macOS);
           # loading the 14 MiB of pack indexes of this profile into memory

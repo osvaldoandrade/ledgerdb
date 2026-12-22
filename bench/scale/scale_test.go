@@ -48,7 +48,8 @@ type Report struct {
 // TestScale generates (or reuses) a repository for LEDGERDB_SCALE_PROFILE and
 // measures cold CLI latency/RSS, warm in-process latency, resident serve mode
 // (when available) and a full sidecar rebuild. Budgets come from
-// LEDGERDB_SCALE_BUDGET_<METRIC>_MS (p95) and fail the test when exceeded.
+// LEDGERDB_SCALE_BUDGET_<METRIC>_MS (p95) or LEDGERDB_SCALE_BUDGET_<METRIC>_P50_MS
+// and fail the test when exceeded.
 func TestScale(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary required")
@@ -381,6 +382,11 @@ func checkBudgets(t *testing.T, r Report) {
 		prefix := "LEDGERDB_SCALE_BUDGET_" + strings.ToUpper(res.Metric)
 		if budget, ok := budgetFromEnv(t, prefix+"_MS"); ok && res.P95ms > budget {
 			t.Errorf("%s p95 %.1fms exceeds budget %.1fms", res.Metric, res.P95ms, budget)
+		}
+		// Writes are bounded by their median: one write stalled behind the
+		// disk of a shared runner is the p95 of a few samples.
+		if budget, ok := budgetFromEnv(t, prefix+"_P50_MS"); ok && res.P50ms > budget {
+			t.Errorf("%s p50 %.1fms exceeds budget %.1fms", res.Metric, res.P50ms, budget)
 		}
 		// Memory is the stable signal across machines: a one-shot process
 		// whose memory grows with the repository is the regression to catch.

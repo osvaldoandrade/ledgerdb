@@ -42,7 +42,10 @@ Generation streams commits into `git fast-import`, so a year takes minutes.
 
 Set `LEDGERDB_SCALE_BUDGET_<METRIC>_MS` (upper-case metric name) to fail the
 run when that metric's p95 exceeds the budget, for example
-`LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_MS=25`, and
+`LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_MS=25`;
+`LEDGERDB_SCALE_BUDGET_<METRIC>_P50_MS` to bound its median instead, which
+suits writes: on a shared runner a single write can stall behind the disk for
+over 100 ms, and with ten samples that stall is the p95; and
 `LEDGERDB_SCALE_BUDGET_<METRIC>_RSS_MIB` to fail it when the metric's
 maximum resident memory exceeds the budget. Memory is the steadier signal for
 one-shot processes, whose memory must not grow with the repository, but it
@@ -50,9 +53,10 @@ differs between platforms (about 55 MiB for a cold `doc get` on Linux, 19 MiB
 on macOS), so budgets hold for one platform.
 
 The nightly workflow (`.github/workflows/bench.yml`, job `scale`) runs the
-`month` profile on ubuntu-latest with a p95 budget for every latency metric
-and memory budgets for the one-shot CLI processes, and uploads the JSON report
-as an artifact. The budgets sit at about three times the measured p95: they
-catch costs that grow with the repository. Relative regressions, a few percent
+`month` profile on ubuntu-latest with a budget for every latency metric (p95
+for reads and index syncs, the median for writes) and memory budgets for the
+one-shot CLI processes, and uploads the JSON report as an artifact. The
+budgets sit at about three times the measured values: they catch costs that
+grow with the repository. Relative regressions, a few percent
 slower than the base, are the job of the performance gate
 (`scripts/bench-gate.sh`), which runs on every pull request.
