@@ -71,6 +71,11 @@ func TestScale(t *testing.T) {
 
 	repoDir, gen := prepareRepo(t, ctx, profile)
 	bin := buildCLI(t)
+	// Generating the repository leaves hundreds of megabytes of dirty pages.
+	// Flush them before measuring, or durable writes queue behind the
+	// generator's write-back: a cold put once measured a 92 ms median
+	// instead of 14 ms.
+	syscall.Sync()
 	report := Report{Profile: profile, Gen: gen, When: time.Now().UTC(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
 
 	objects, packBytes, idxBytes := repoSize(t, repoDir)

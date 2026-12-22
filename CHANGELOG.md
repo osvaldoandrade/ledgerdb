@@ -33,7 +33,10 @@ is called out under **Storage contract**.
   was piped into `tee` without `pipefail`, so the job passed while the log
   reported `cold_cli_doc_get max RSS 54.6 MiB exceeds budget 48.0 MiB` (a
   budget calibrated on macOS, where the same process uses 19 MiB). Every
-  latency metric now has a p95 budget and the memory budgets match Linux.
+  latency metric now has a budget, p95 for reads and index syncs and the
+  median for writes (`LEDGERDB_SCALE_BUDGET_<METRIC>_P50_MS`, new), since a
+  single write stalled behind a shared runner's disk is the p95 of ten
+  samples. The memory budgets match Linux.
 - The read benchmarks seeded their 1,000-document corpus again on every
   `b.N` round (pull request benchmark runs took up to 29 minutes); fixtures
   are now built once per process. The nightly baseline comparison never ran:
