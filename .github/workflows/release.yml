@@ -9,6 +9,11 @@
 # Binaries are stamped with their version, commit and build date
 # (`ledgerdb version`). Pre-releases are marked as such on GitHub and published
 # to npm under the `next` dist-tag so they never become the default install.
+#
+# The npm package is published by npm-publish.yml, in its own job after the
+# GitHub release. If only that job fails (an expired NPM_TOKEN, say),
+# re-running the failed jobs retries the publish without rebuilding or
+# replacing the release binaries.
 
 name: Release
 
@@ -30,10 +35,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write # push the tag (manual runs) and create the GitHub release
-    env:
-      # GitHub Actions doesn't allow referencing `secrets.*` directly in `if:` expressions.
-      # Copy into `env` and check for emptiness via `env.NPM_TOKEN`.
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -79,7 +82,7 @@ jobs:
             done
           fi
 
-          # The tag reaches shell commands, ldflags and npm below: accept only
+          # The tag reaches shell commands, ldflags and the npm job: accept only
           # semantic versions.
           if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "tag $tag is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2
@@ -92,7 +95,6 @@ jobs:
 
           {
             echo "tag=$tag"
-            echo "ver=${tag#v}"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
 
@@ -179,46 +181,10 @@ jobs:
           files: |
             dist/*
 
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          package-manager-cache: false
-
-      - name: Prepare npm package version
-        shell: bash
-        env:
-          VER: ${{ steps.vars.outputs.ver }}
-        run: |
-          set -euo pipefail
-          cd npm/ledgerdb
-          npm version "$VER" --no-git-tag-version
-
-      - name: Set up Node (npmjs)
-        if: ${{ env.NPM_TOKEN != '' }}
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-
-      - name: Publish npm package (npmjs)
-        if: ${{ env.NPM_TOKEN != '' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
-          PRERELEASE: ${{ steps.vars.outputs.prerelease }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd npm/ledgerdb
-          dist_tag=latest
-          if [ "$PRERELEASE" = "true" ]; then
-            dist_tag=next
-          fi
-          npm publish --access public --tag "$dist_tag"
-
-      - name: Skip npmjs publish (missing NPM_TOKEN)
-        if: ${{ env.NPM_TOKEN == '' }}
-        shell: bash
-        run: |
-          echo "NPM_TOKEN is not set; skipping publish to npmjs."
+  npm:
+    needs: release
+    uses: ./.github/workflows/npm-publish.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    secrets:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

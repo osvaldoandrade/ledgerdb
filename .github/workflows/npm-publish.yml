@@ -1,0 +1,138 @@
+# Publishes the npm package (npm/ledgerdb) for a release that already exists
+# on GitHub. The package carries no binary: its postinstall downloads the
+# platform binary from the GitHub release of the same version and checks it
+# against that release's SHA256SUMS.txt. Publishing never rebuilds or replaces
+# release assets, so it can be retried on its own:
+#
+# - release.yml calls this workflow once the GitHub release exists: re-running
+#   the failed jobs of a release run retries the publish alone;
+# - for a release that is already out, run it by hand:
+#     gh workflow run npm-publish.yml -f tag=vX.Y.Z
+#
+# A version npm already has is left alone, so a re-run is always safe.
+# Pre-releases are published under the `next` dist-tag so they never become
+# the default install.
+
+name: Publish npm package
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE).
+        required: true
+        type: string
+    secrets:
+      NPM_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of an existing GitHub release (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Not the `release` group: release.yml holds that one while it calls this
+    # workflow.
+    concurrency:
+      group: npm-publish
+      cancel-in-progress: false
+    env:
+      # GitHub Actions doesn't allow referencing `secrets.*` directly in `if:` expressions.
+      # Copy into `env` and check for emptiness via `env.NPM_TOKEN`.
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - name: Resolve version
+        id: vars
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # The tag reaches shell commands and npm below: accept only semantic
+          # versions.
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "tag $TAG is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2
+            exit 1
+          fi
+          dist_tag=latest
+          if [[ "$TAG" == *-* ]]; then
+            dist_tag=next
+          fi
+          {
+            echo "ver=${TAG#v}"
+            echo "dist_tag=$dist_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: ${{ env.NPM_TOKEN != '' }}
+        uses: actions/checkout@v7
+        with:
+          # The package as it was at the release, not as it is on main.
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Set up Node (npmjs)
+        if: ${{ env.NPM_TOKEN != '' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Install from the GitHub release
+        if: ${{ env.NPM_TOKEN != '' }}
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          VER: ${{ steps.vars.outputs.ver }}
+        run: |
+          set -euo pipefail
+          # Never publish a package that cannot install: run its postinstall
+          # against the release first. It runs on a copy, so the downloaded
+          # binary stays out of the published tarball.
+          check="$RUNNER_TEMP/npm-install-check"
+          cp -R npm/ledgerdb "$check"
+          cd "$check"
+          npm version "$VER" --no-git-tag-version
+          node scripts/postinstall.js
+          got="$(./bin/ledgerdb version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          if [ "$got" != "$TAG" ]; then
+            echo "the release binary reports version $got, expected $TAG" >&2
+            exit 1
+          fi
+
+      - name: Publish npm package (npmjs)
+        if: ${{ env.NPM_TOKEN != '' }}
+        shell: bash
+        working-directory: npm/ledgerdb
+        env:
+          NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
+          VER: ${{ steps.vars.outputs.ver }}
+          DIST_TAG: ${{ steps.vars.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          name="$(node -p 'require("./package.json").name')"
+          # npm never takes the same version twice: if an earlier attempt got
+          # through, there is nothing left to do.
+          published="$(npm view "$name@$VER" version 2>/dev/null || true)"
+          if [ "$published" = "$VER" ]; then
+            echo "$name@$VER is already on npm"
+            exit 0
+          fi
+          npm version "$VER" --no-git-tag-version
+          npm publish --access public --tag "$DIST_TAG"
+
+      - name: Skip npmjs publish (missing NPM_TOKEN)
+        if: ${{ env.NPM_TOKEN == '' }}
+        shell: bash
+        run: |
+          echo "NPM_TOKEN is not set; skipping publish to npmjs."
