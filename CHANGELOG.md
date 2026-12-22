@@ -5,6 +5,38 @@ All notable changes to LedgerDB are recorded here. Releases are cut from tags
 [Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract)
 is called out under **Storage contract**.
 
+## Unreleased
+
+### Added
+
+- **Performance gate on every pull request** (`.github/workflows/bench.yml`,
+  job `performance gate`). `scripts/bench-gate.sh` builds the base and the head
+  of a pull request, runs the benchmarks listed in `bench/gate.conf` on both in
+  interleaved rounds on one runner. `tools/benchgate`, using benchstat's
+  statistics (medians and Mann-Whitney U tests), fails the job when the head
+  is confidently worse than the base grown by 10% in time, or by 10% in
+  allocations or another per-op counter, or when the geometric mean of
+  `sec/op` grows by more than 5%. A slowdown accepted
+  on purpose needs the `perf-regression-accepted` label. A nightly `drift` job
+  runs the same comparison between `main` and the latest release. Run it
+  locally with `scripts/bench-gate.sh origin/main`.
+- Benchmarks for one-shot CLI processes (`doc get`, `doc put`, with their
+  peak memory), the resident `serve` mode, 256 KiB documents, the default
+  durable write path, a full and an incremental index sync, and object lookups
+  in one pack and in 32 packs.
+
+### Fixed
+
+- **The nightly scale job now fails when a budget is exceeded.** Its output
+  was piped into `tee` without `pipefail`, so the job passed while the log
+  reported `cold_cli_doc_get max RSS 54.6 MiB exceeds budget 48.0 MiB` (a
+  budget calibrated on macOS, where the same process uses 19 MiB). Every
+  latency metric now has a p95 budget and the memory budgets match Linux.
+- The read benchmarks seeded their 1,000-document corpus again on every
+  `b.N` round (pull request benchmark runs took up to 29 minutes); fixtures
+  are now built once per process. The nightly baseline comparison never ran:
+  it downloaded an artifact that no job uploaded.
+
 ## v0.3.0 — 2026-12-21
 
 ### Upgrading from v0.2.x
