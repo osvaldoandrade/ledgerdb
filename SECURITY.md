@@ -24,6 +24,12 @@ Every week CI runs [govulncheck](https://go.dev/doc/security/vuln/) over
 releases are built with the newest patch of a supported Go release
 (`.github/workflows/vulnerabilities.yml`).
 
+Releases after v0.3.0 can be verified before use. Every file carries SLSA
+build provenance, signed through Sigstore, and each binary has a CycloneDX
+SBOM. The npm package carries npm provenance and is published without a
+long-lived token. The README section
+[Verifying a release](README.md#verifying-a-release) gives the commands.
+
 ---
 
 ## 2. Reporting a vulnerability

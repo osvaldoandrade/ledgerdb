@@ -1,36 +1,28 @@
-# Publishes the npm package (npm/ledgerdb) for a release that already exists
-# on GitHub. The package carries no binary: its postinstall downloads the
-# platform binary from the GitHub release of the same version and checks it
-# against that release's SHA256SUMS.txt. Publishing never rebuilds or replaces
-# release assets, so it can be retried on its own:
+# Publishes the npm package (npm/ledgerdb) of a release that is already on
+# GitHub. The package carries no binary: its postinstall downloads the platform
+# binary from the GitHub release of the same version and checks it against
+# that release's SHA256SUMS.txt.
 #
-# - release.yml calls this workflow once the GitHub release exists: re-running
-#   the failed jobs of a release run retries the publish alone;
-# - for a release that is already out, run it by hand:
-#     gh workflow run npm-publish.yml -f tag=vX.Y.Z
+# It runs on the release tag. release.yml starts it there once the GitHub
+# release exists, and a failed or missed publish is retried with
+#     gh workflow run npm-publish.yml --ref vX.Y.Z
+# Publishing never rebuilds or replaces release assets, and a version npm
+# already has is left alone, so a re-run is always safe.
 #
-# A version npm already has is left alone, so a re-run is always safe.
+# npm trusted publishing authenticates the job with a short-lived OIDC token,
+# so no npm token is stored anywhere, and npm signs provenance that ties the
+# package to this workflow at its tag. On npmjs.com, @osvaldoandrade/ledgerdb
+# trusts GitHub Actions for osvaldoandrade/ledgerdb, workflow npm-publish.yml,
+# with `npm publish` allowed. npm checks the workflow that started the run, so
+# this workflow must run on its own, never through workflow_call.
+#
 # Pre-releases are published under the `next` dist-tag so they never become
 # the default install.
 
 name: Publish npm package
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        description: Release tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE).
-        required: true
-        type: string
-    secrets:
-      NPM_TOKEN:
-        required: false
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Tag of an existing GitHub release (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE).
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -40,27 +32,31 @@ jobs:
     name: publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Not the `release` group: release.yml holds that one while it calls this
-    # workflow.
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
     concurrency:
       group: npm-publish
       cancel-in-progress: false
-    env:
-      # GitHub Actions doesn't allow referencing `secrets.*` directly in `if:` expressions.
-      # Copy into `env` and check for emptiness via `env.NPM_TOKEN`.
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - name: Resolve version
         id: vars
         shell: bash
         env:
-          TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # The package and its provenance must come from the release commit.
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "::error::run this workflow on a release tag: gh workflow run npm-publish.yml --ref vX.Y.Z (got $REF)"
+            exit 1
+          fi
           # The tag reaches shell commands and npm below: accept only semantic
           # versions.
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "tag $TAG is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2
+            echo "::error::tag $TAG is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])"
             exit 1
           fi
           dist_tag=latest
@@ -68,31 +64,39 @@ jobs:
             dist_tag=next
           fi
           {
+            echo "tag=$TAG"
             echo "ver=${TAG#v}"
             echo "dist_tag=$dist_tag"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout
-        if: ${{ env.NPM_TOKEN != '' }}
         uses: actions/checkout@v7
         with:
-          # The package as it was at the release, not as it is on main.
-          ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
 
       - name: Set up Node (npmjs)
-        if: ${{ env.NPM_TOKEN != '' }}
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          # Trusted publishing needs npm 11.5.1 or later; Node 24 ships it.
+          node-version: 24
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
+      - name: Check npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_version="$(npm --version)"
+          if [ "$(printf '%s\n' 11.5.1 "$npm_version" | sort -V | head -n 1)" != 11.5.1 ]; then
+            echo "::error::npm $npm_version cannot use trusted publishing, which needs npm 11.5.1 or later"
+            exit 1
+          fi
+          echo "npm $npm_version"
+
       - name: Install from the GitHub release
-        if: ${{ env.NPM_TOKEN != '' }}
         shell: bash
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.vars.outputs.tag }}
           VER: ${{ steps.vars.outputs.ver }}
         run: |
           set -euo pipefail
@@ -106,18 +110,18 @@ jobs:
           node scripts/postinstall.js
           got="$(./bin/ledgerdb version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
           if [ "$got" != "$TAG" ]; then
-            echo "the release binary reports version $got, expected $TAG" >&2
+            echo "::error::the release binary reports version $got, expected $TAG"
             exit 1
           fi
 
       - name: Publish npm package (npmjs)
-        if: ${{ env.NPM_TOKEN != '' }}
         shell: bash
         working-directory: npm/ledgerdb
         env:
-          NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
+          TAG: ${{ steps.vars.outputs.tag }}
           VER: ${{ steps.vars.outputs.ver }}
           DIST_TAG: ${{ steps.vars.outputs.dist_tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           name="$(node -p 'require("./package.json").name')"
@@ -129,10 +133,8 @@ jobs:
             exit 0
           fi
           npm version "$VER" --no-git-tag-version
-          npm publish --access public --tag "$DIST_TAG"
-
-      - name: Skip npmjs publish (missing NPM_TOKEN)
-        if: ${{ env.NPM_TOKEN == '' }}
-        shell: bash
-        run: |
-          echo "NPM_TOKEN is not set; skipping publish to npmjs."
+          if ! npm publish --access public --tag "$DIST_TAG" --provenance; then
+            echo "::error::npm publish failed. If npm could not authenticate, check on npmjs.com that $name trusts GitHub Actions for $REPO, workflow npm-publish.yml, with npm publish allowed. Then retry: gh workflow run npm-publish.yml --ref $TAG"
+            exit 1
+          fi
+          echo "Published $name@$VER under the $DIST_TAG dist-tag, with provenance: https://www.npmjs.com/package/$name/v/$VER" >> "$GITHUB_STEP_SUMMARY"

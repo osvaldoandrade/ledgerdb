@@ -41,7 +41,20 @@ is called out under **Storage contract**.
   after its release.
 - A `minimum Go` CI job builds and tests with Go 1.26, the oldest release that
   LedgerDB and its Go SDK support. It fails when a dependency update raises
-  the `go` line of `go.mod`. The lint job checks that both modules are tidy.
+  the `go` line of `go.mod`. The lint job checks that every module is tidy.
+- **Verifiable releases.** Every release file has signed SLSA build
+  provenance, created with `actions/attest` and recorded in Sigstore's public
+  transparency log. It states that `release.yml` built the file from the
+  release tag.
+  - `gh attestation verify` checks a download, and so does
+    `cosign verify-blob-attestation` with the release's
+    `provenance.sigstore.json`.
+  - Each binary has a CycloneDX 1.6 SBOM, `ledgerdb-<os>-<arch>.cdx.json`. It
+    lists the Go version, the modules linked into that binary and their
+    detected licenses.
+  - README, "Verifying a release", has the commands (#84, #86).
+- A `release build` CI job runs `scripts/release-build.sh`, the release's own
+  build, on every pull request. It builds the binaries and checks their SBOMs.
 
 ### Changed
 
@@ -68,6 +81,19 @@ is called out under **Storage contract**.
   sides with the local Go instead.
 - Third-party actions in the workflows are pinned to a commit SHA, and
   Dependabot updates the pin.
+- **The npm package is published without a token.** `npm-publish.yml`
+  authenticates through npm trusted publishing (OIDC), and npm adds
+  provenance to each version. It runs on its own, on the release tag. To retry
+  a publish, run `gh workflow run npm-publish.yml --ref vX.Y.Z`; the old
+  `-f tag=vX.Y.Z` form no longer exists. The `NPM_TOKEN` secret is no longer
+  read.
+- **Releases always run on their tag.** A manual run of `release.yml` on
+  `main` pushes the next patch tag and starts the release on that tag. The
+  release itself has three jobs:
+  - `build` tests and builds without write access;
+  - `release` signs the provenance and creates the GitHub release with `gh`,
+    no longer through a third-party action;
+  - `npm` starts the npm publish and waits for it.
 
 ### Fixed
 

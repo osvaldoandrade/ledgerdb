@@ -2,7 +2,8 @@
 #
 #   lint         golangci-lint v2 with .golangci.yml over the whole module
 #                (`golangci-lint run ./...` is clean; keep it that way), and
-#                go.mod and go.sum tidy in both modules.
+#                go.mod and go.sum tidy in every module (the main one and
+#                tools/benchgate and tools/release).
 #   test         build, vet and race-enabled tests, then the offline shell
 #                suites against a freshly built CLI, on Linux and macOS.
 #   windows      build, vet and tests on Windows, where file sharing rules differ
@@ -12,6 +13,11 @@
 #   govulncheck  known vulnerabilities reachable from our code, analysed with the
 #                toolchain from go.mod, the one release binaries are built with.
 #   installers   unit tests of the npm postinstall download scripts.
+#   release build
+#                scripts/release-build.sh with a made-up version: the six
+#                binaries, SHA256SUMS.txt and the SBOMs a release would get,
+#                unsigned and unpublished, so a change cannot break the release
+#                build unnoticed.
 #
 # Every job but `minimum Go` uses the Go named by the toolchain line of go.mod
 # (setup-go reads it), the toolchain release binaries are built with.
@@ -50,9 +56,10 @@ jobs:
           cache-dependency-path: |
             go.sum
             tools/benchgate/go.sum
+            tools/release/go.sum
       - name: Tidy
         run: |
-          for dir in . tools/benchgate; do
+          for dir in . tools/benchgate tools/release; do
             # Prints what `go mod tidy` would change, and fails if anything.
             (cd "$dir" && go mod tidy -diff) || {
               echo "::error file=$dir/go.mod::go.mod or go.sum is not tidy: run go mod tidy in $dir"
@@ -206,3 +213,23 @@ jobs:
           node-version: 22
       - name: Postinstall script tests
         run: node --test npm/ledgerdb/test/postinstall.test.js packages/sdk-typescript/test/postinstall.test.js
+
+  release-build:
+    name: release build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/release/go.sum
+      - name: Build as a release would
+        env:
+          VERSION: v0.0.0-ci.${{ github.run_number }}
+        run: scripts/release-build.sh "$VERSION"
