@@ -120,6 +120,14 @@ type Reader struct {
 // (filesystems with coarse timestamps can change it twice within one tick).
 const dirSettle = 2 * time.Second
 
+// maxRescans bounds how often one lookup lists the pack directory again. A
+// rescan follows a miss only when the set of packs changed since the last
+// listing, so the bound is reached only while packs keep being replaced.
+const maxRescans = 8
+
+// testHookOpenIndex, when set by a test, runs before an index is opened.
+var testHookOpenIndex func(name string)
+
 type pack struct {
 	name    string // pack-<hash>, without extension
 	idx     *packIndex
@@ -141,7 +149,7 @@ func NewReader(objectsDir string) *Reader {
 func (r *Reader) Object(h plumbing.Hash) (*Object, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for retried := false; ; retried = true {
+	for retries := 0; ; retries++ {
 		p, offset, err := r.locate(h)
 		if err != nil {
 			return nil, err
@@ -150,7 +158,7 @@ func (r *Reader) Object(h plumbing.Hash) (*Object, error) {
 		if err == nil {
 			return &Object{hash: h, typ: objectType(typ), data: data}, nil
 		}
-		if !retried && errors.Is(err, os.ErrNotExist) {
+		if retries < maxRescans && errors.Is(err, os.ErrNotExist) {
 			// A repack or a compaction deleted a pack (or its delta base's
 			// pack) after the scan, while its files were not open: list the
 			// packs again, which drops it, and look again.
@@ -198,26 +206,34 @@ func (r *Reader) Close() error {
 	return first
 }
 
-// locate finds the pack and offset of h, rescanning the pack directory once
-// when the object is missing and the set of packs changed (repack, fetch).
+// locate finds the pack and offset of h. When the object is missing it lists
+// the pack directory again and looks again, for as long as the set of packs
+// keeps changing (repack, fetch, compaction), at most maxRescans times.
+//
+// A compaction publishes the merged pack before it deletes the packs it
+// merged, so an object never leaves the directory. A lookup that races two
+// compactions can still find the pack it listed deleted before it opens it,
+// twice in a row: a single rescan then reported an object that was there all
+// along as missing.
 func (r *Reader) locate(h plumbing.Hash) (*pack, int64, error) {
 	if !r.scanned {
 		if _, err := r.rescan(); err != nil {
 			return nil, 0, err
 		}
 	}
-	p, offset, err := r.search(h)
-	if !errors.Is(err, ErrNotFound) {
-		return p, offset, err
-	}
-	changed, err := r.rescan()
-	if err != nil || !changed {
-		if err == nil {
-			err = ErrNotFound
+	for rescans := 0; ; rescans++ {
+		p, offset, err := r.search(h)
+		if !errors.Is(err, ErrNotFound) || rescans == maxRescans {
+			return p, offset, err
 		}
-		return nil, 0, err
+		changed, err := r.rescan()
+		if err != nil {
+			return nil, 0, err
+		}
+		if !changed {
+			return nil, 0, ErrNotFound
+		}
 	}
-	return r.search(h)
 }
 
 func (r *Reader) search(h plumbing.Hash) (*pack, int64, error) {
@@ -349,6 +365,9 @@ func (r *Reader) openIndex(p *pack) error {
 	p.lastUse = r.tick
 	if p.idx != nil {
 		return nil
+	}
+	if testHookOpenIndex != nil {
+		testHookOpenIndex(p.name)
 	}
 	r.evictOpenPacks()
 	idx, err := openPackIndex(filepath.Join(r.packDir, p.name+".idx"))

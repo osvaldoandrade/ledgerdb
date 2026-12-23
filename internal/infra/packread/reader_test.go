@@ -302,6 +302,71 @@ func TestReaderRecoversFromPackDeletedAfterItsIndexWasRead(t *testing.T) {
 	checkAllObjects(t, dir, r, want)
 }
 
+// Two compactions run while one lookup does: the first replaces the pack the
+// reader listed, the second replaces the pack its rescan found. Compaction
+// publishes the merged pack before deleting the old ones, so the object is
+// always in the directory, and the lookup must keep following the packs until
+// they settle instead of giving up after one rescan.
+func TestReaderFollowsCompactionsDuringOneLookup(t *testing.T) {
+	dir := newRepo(t)
+	fastImportHistory(t, dir, 10, 4, "")
+	runGit(t, dir, nil, "repack", "-adf", "--quiet")
+	packDir := filepath.Join(dir, "objects", "pack")
+	want := allObjects(t, dir)
+	var h plumbing.Hash
+	for h = range want {
+		break
+	}
+
+	r := NewReader(filepath.Join(dir, "objects"))
+	defer func() { _ = r.Close() }()
+	// List the packs without opening any index.
+	if _, err := r.rescan(); err != nil {
+		t.Fatal(err)
+	}
+
+	compactions := 0
+	testHookOpenIndex = func(name string) {
+		if compactions == 2 {
+			return
+		}
+		compactions++
+		replacePack(t, filepath.Join(packDir, name), filepath.Join(packDir, fmt.Sprintf("pack-%040d", compactions)))
+	}
+	defer func() { testHookOpenIndex = nil }()
+
+	obj, err := r.Object(h)
+	if err != nil {
+		t.Fatalf("Object(%s) after two compactions: %v", h, err)
+	}
+	if !bytes.Equal(obj.data, want[h].data) {
+		t.Fatalf("Object(%s) returned other data", h)
+	}
+	if compactions != 2 {
+		t.Fatalf("the lookup saw %d compactions, want 2", compactions)
+	}
+}
+
+// replacePack stores the pack at oldBase under newBase, then deletes it, the
+// way a compaction publishes a merged pack before removing what it merged.
+func replacePack(t testing.TB, oldBase, newBase string) {
+	t.Helper()
+	for _, ext := range []string{".pack", ".idx"} {
+		data, err := os.ReadFile(oldBase + ext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(newBase+ext, data, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ext := range []string{".pack", ".idx"} {
+		if err := os.Remove(oldBase + ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestReaderSampledIndexMatchesBinarySearch(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 150, 90, "")
