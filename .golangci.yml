@@ -11,6 +11,11 @@ linters:
     - ineffassign
     - staticcheck
     - unused
+  exclusions:
+    paths:
+      # Third-party code kept as close to upstream as possible (see the
+      # README.md of each package).
+      - internal/thirdparty/
 
 formatters:
   enable:

@@ -61,7 +61,7 @@ make build      # produces ./build/ledgerdb
 make install    # copies to $PREFIX/bin (defaults to /usr/local or /opt/homebrew)
 ```
 
-`go install` is the fastest path for contributors with a working Go toolchain. `go install` and the Go SDK need Go 1.26 or later, the `go` line of `go.mod`. Release binaries are built with the Go of its `toolchain` line, currently go1.26.12, which the default `GOTOOLCHAIN=auto` downloads automatically. The Makefile target builds both the CLI and the C-shared core library used by foreign-language SDKs, falling back to a static archive on platforms where shared mode is unsupported. The Makefile is the canonical source for build flags — read `Makefile` for the full target list, including `make build-core-shared` and the `PREFIX`/`BINDIR`/`LIBDIR` overrides for `make install`.
+`go install` is the fastest path for contributors with a working Go toolchain. `go install` and the Go SDK need Go 1.26 or later, the `go` line of `go.mod`. Release binaries are built with the Go of its `toolchain` line, currently go1.27.5, which the default `GOTOOLCHAIN=auto` downloads automatically. The Makefile target builds both the CLI and the C-shared core library used by foreign-language SDKs, falling back to a static archive on platforms where shared mode is unsupported. The Makefile is the canonical source for build flags — read `Makefile` for the full target list, including `make build-core-shared` and the `PREFIX`/`BINDIR`/`LIBDIR` overrides for `make install`.
 
 ### Verifying the install
 

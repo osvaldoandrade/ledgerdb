@@ -45,6 +45,23 @@ is called out under **Storage contract**.
 
 ### Changed
 
+- **One-shot CLI processes start about 0.9 ms faster and use about 1 MiB less
+  memory.**
+  - The JSON Schema library compiled the metaschemas of five drafts in `init`,
+    which cost 1.2 ms and 1 MB at the start of every process, even a
+    `doc get`. LedgerDB now carries a copy of it
+    (`internal/thirdparty/jsonschema`, v5.3.1, Apache-2.0) that compiles them
+    on the first schema compile.
+  - Validation is unchanged: the copy passes upstream's full test suite.
+  - Measured on an M1 Max with 400 interleaved runs, `doc get` went from
+    8.54 to 7.65 ms (−10%) and its peak memory from 18.9 to 18.0 MiB.
+- **Release binaries are built with Go 1.27** (toolchain go1.27.5). Building
+  the module or the Go SDK still needs only Go 1.26.
+  - On identical code, the performance gate's benchmarks are 3.4% faster in
+    geometric mean.
+  - Writes are 3–9% faster, and puts of 256 KiB documents are 17% faster.
+  - Alone, Go 1.27 would make process start 0.35 ms slower. The change above
+    more than makes up for that.
 - The performance gate builds each side with the Go named by the `toolchain`
   line of its own `go.mod`, as its release binaries would be. A Go upgrade is
   therefore measured like any other change. `--local-toolchain` builds both

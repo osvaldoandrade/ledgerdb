@@ -24,7 +24,7 @@ storage features.
   Raise it only on purpose, together with `MIN_GO` in
   `.github/workflows/ci.yml`, and never past the oldest Go release that the
   Go team still supports (see the [release policy](https://go.dev/doc/devel/release#policy)).
-- **The `toolchain` line (go1.26.12) is the Go that release binaries are built
+- **The `toolchain` line (go1.27.5) is the Go that release binaries are built
   with.** Every other CI job uses it too. With the default `GOTOOLCHAIN=auto`,
   the go command downloads it when your local Go is older.
   - Keep it on the newest patch of a supported Go release, because Go patch

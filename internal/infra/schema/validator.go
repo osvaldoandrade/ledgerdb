@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/santhosh-tekuri/jsonschema/v5"
+	"github.com/osvaldoandrade/ledgerdb/internal/thirdparty/jsonschema"
 )
 
 type JSONSchemaValidator struct{}
