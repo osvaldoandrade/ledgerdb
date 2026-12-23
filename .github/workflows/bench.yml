@@ -1,107 +1,198 @@
-# Nightly + on-demand benchmark workflow for ledgerdb.
+# Performance checks for LedgerDB.
 #
-# Runs `go test -bench=.` across the repo every night at 04:00 UTC, on manual
-# dispatch, and on pull requests that touch performance-sensitive paths
-# (`bench/**` and `internal/infra/gitrepo/**`). Results are captured to
-# `bench-results.txt`, appended to the job summary, and uploaded as a 90-day
-# artifact for offline inspection.
-#
-# When a `bench-baseline.txt` artifact exists from a prior run, the workflow
-# downloads it and runs `benchstat` for a best-effort regression check. The
-# whole compare step is allowed to fail without failing the job.
-#
-# Publishing trend graphs to gh-pages is deferred for now — this workflow is
-# artifact-only. See issue #30 for the broader benchmark dashboard rollout.
+# gate   (pull requests) runs scripts/bench-gate.sh. The benchmarks listed in
+#        bench/gate.conf run on the base and on the head of the pull request,
+#        in interleaved rounds on one runner. tools/benchgate fails the job
+#        when the head is confidently worse (one-sided U test, p < 0.05) than
+#        the base grown by 10% in time or by 10% in allocations or another
+#        per-op counter, or when the geometric mean of the time per operation
+#        grows by more than 5%. Write benchmarks are judged on their median
+#        latency (p50-ms), which disk stalls on the runner do not move.
+#        To accept a slowdown on purpose, a maintainer adds the
+#        `perf-regression-accepted` label and re-runs the job. Pull requests
+#        that change no Go code and no benchmark finish at once, so the check
+#        can be required.
+# drift  (nightly, manual) compares main with the latest release tag using
+#        the same script and the same thresholds. A slowdown that stays under
+#        the per-PR threshold in every pull request still accumulates, and
+#        this job catches it. The baseline can be changed with the `base`
+#        input or the BENCH_BASELINE_REF repository variable, for example
+#        after an accepted slowdown.
+# scale  (nightly, manual) runs the scale harness (bench/scale) on one month
+#        of the measured team workload, with latency and memory budgets.
 
 name: bench
 
 on:
+  pull_request:
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'bench/**'
-      - 'internal/infra/gitrepo/**'
+    inputs:
+      base:
+        description: Revision to compare main with (default the latest release tag)
+        required: false
+        default: ''
 
 permissions:
   contents: read
-  actions: read
-  pull-requests: write
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # Explicit bash adds -o pipefail: a failure piped into tee fails the step.
+    shell: bash
 
 jobs:
-  benchmark:
+  gate:
+    name: performance gate
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      # The checkout is the merge commit GitHub prepared, so its first parent
+      # is exactly the base the change will land on.
+      - name: Detect Go changes
+        id: changes
+        run: |
+          base="$(git rev-parse HEAD^1)"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          # Read the whole list first: under pipefail, grep -q closing the
+          # pipe early would fail the pipeline and skip the gate.
+          changed="$(git diff --name-only "$base" HEAD)"
+          if grep -Eq '(\.go$|^go\.(mod|sum)$|^bench/|^tools/benchgate/|^scripts/bench-gate\.sh$|^\.github/workflows/bench\.yml$)' <<<"$changed"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "## Performance gate: skipped, no Go code and no benchmark changed" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/benchgate/go.sum
 
-      - name: Run benchmarks
+      - name: Test the gate
+        if: steps.changes.outputs.run == 'true'
+        working-directory: tools/benchgate
         run: |
-          go test -bench=. -benchmem -benchtime=2s -run='^$' -count=3 ./... > bench-results.txt 2>&1 || true
+          go vet ./...
+          go test ./...
 
-      - name: Append results to job summary
+      - name: Compare base and head
+        if: steps.changes.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.changes.outputs.base }}
+          BASE_REF: ${{ github.base_ref }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          ACCEPT_LABEL: perf-regression-accepted
         run: |
-          {
-            echo '## Benchmark results'
-            echo ''
-            echo '```'
-            cat bench-results.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          scripts/bench-gate.sh --out "$RUNNER_TEMP/bench-gate" --summary "$GITHUB_STEP_SUMMARY" \
+            --base-label "$BASE_REF" --head-label "#$PR merged into $BASE_REF" "$BASE"
+          status=$?
+          set -e
+          if [ "$status" -eq 1 ]; then
+            # The labels are read now, not from the event payload, so adding
+            # the label and re-running the job is enough.
+            labels="$(gh api "repos/$REPO/pulls/$PR" --jq '.labels[].name')"
+            if grep -qx "$ACCEPT_LABEL" <<<"$labels"; then
+              echo "::warning::Performance regressions accepted with the $ACCEPT_LABEL label."
+              printf '**Accepted** with the `%s` label.\n' "$ACCEPT_LABEL" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::This pull request makes LedgerDB significantly slower (see the job summary). To accept the slowdown on purpose, add the $ACCEPT_LABEL label and re-run this job."
+          fi
+          exit "$status"
 
-      - name: Upload bench-results artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload raw results
+        if: always() && steps.changes.outputs.run == 'true'
+        uses: actions/upload-artifact@v7
         with:
-          name: bench-results
-          path: bench-results.txt
+          name: bench-gate
+          path: |
+            ${{ runner.temp }}/bench-gate/*.txt
+            ${{ runner.temp }}/bench-gate/*.err
+            ${{ runner.temp }}/bench-gate/overlay.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+  drift:
+    name: drift since the last release
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/benchgate/go.sum
+
+      - name: Compare main with the baseline
+        env:
+          INPUT_BASE: ${{ inputs.base }}
+          BASELINE_REF: ${{ vars.BENCH_BASELINE_REF }}
+        run: |
+          base="${INPUT_BASE:-$BASELINE_REF}"
+          if [ -z "$base" ]; then
+            base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD)"
+          fi
+          scripts/bench-gate.sh --out "$RUNNER_TEMP/bench-gate" --summary "$GITHUB_STEP_SUMMARY" \
+            --title "Drift since $base" --head-label "$GITHUB_REF_NAME" "$base"
+
+      - name: Upload raw results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-drift
+          path: |
+            ${{ runner.temp }}/bench-gate/*.txt
+            ${{ runner.temp }}/bench-gate/*.err
+            ${{ runner.temp }}/bench-gate/overlay.log
+          if-no-files-found: ignore
           retention-days: 90
-
-      - name: Download baseline artifact (best-effort)
-        id: download-baseline
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: bench-baseline
-          path: .
-
-      - name: Install benchstat (best-effort)
-        if: steps.download-baseline.outcome == 'success'
-        continue-on-error: true
-        run: go install golang.org/x/perf/cmd/benchstat@latest
-
-      - name: Compare against baseline (best-effort)
-        if: steps.download-baseline.outcome == 'success'
-        continue-on-error: true
-        run: |
-          {
-            echo ''
-            echo '## benchstat vs baseline'
-            echo ''
-            echo '```'
-            benchstat bench-baseline.txt bench-results.txt || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
   scale:
     # Scale harness (bench/scale): one month of the measured team workload.
-    # Runs only on schedule/dispatch; PR runs stay on the micro-benchmarks.
+    name: scale (month)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -109,14 +200,29 @@ jobs:
         env:
           LEDGERDB_SCALE_PROFILE: month
           LEDGERDB_SCALE_OUT: ${{ runner.temp }}/scale-month.json
-          # Regression budgets (p95). Tune from the uploaded reports.
-          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_GET_MS: '25'
-          LEDGERDB_SCALE_BUDGET_SERVE_DOC_GET_MS: '50'
-          # One-shot processes must not pay for the size of the repository:
-          # ~20 MiB today, ~80 MiB at this profile if pack indexes were
-          # loaded into memory again.
-          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_RSS_MIB: '48'
-          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_PUT_RSS_MIB: '48'
+          # Latency budgets, about three times the highest value measured on
+          # ubuntu-latest in December 2026 (in the comments). They catch costs
+          # that grow with the repository; the gate catches relative
+          # regressions. Reads and index syncs are bounded at p95. Writes are
+          # bounded at the median (_P50_MS): one write stalled behind the
+          # runner's disk is the p95 of a few samples (a cold put once
+          # measured p95 140 ms with a median of 13.5 ms).
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_MS: '25'          # p95 9.5 ms
+          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_GET_MS: '5'           # p95 0.6 ms
+          LEDGERDB_SCALE_BUDGET_SERVE_DOC_GET_MS: '5'              # p95 1.0 ms
+          LEDGERDB_SCALE_BUDGET_CLI_INDEX_SYNC_FULL_MS: '4500'     # 1,464 ms
+          LEDGERDB_SCALE_BUDGET_CLI_INDEX_SYNC_NOOP_MS: '30'       # 10.4 ms
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_PUT_P50_MS: '45'      # p50 15.8 ms
+          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_PUT_P50_MS: '15'      # p50 4.5 ms
+          LEDGERDB_SCALE_BUDGET_WARM_SDK_DOC_PUT_FULL_P50_MS: '15' # p50 4.1 ms
+          # Peak memory: a one-shot process must not pay for the size of the
+          # repository. It is 55 MiB on Linux today (19 MiB on macOS);
+          # loading the 14 MiB of pack indexes of this profile into memory
+          # again would add about 30 MiB. The full index sync works in
+          # bounded batches.
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_GET_RSS_MIB: '64'
+          LEDGERDB_SCALE_BUDGET_COLD_CLI_DOC_PUT_RSS_MIB: '64'
+          LEDGERDB_SCALE_BUDGET_CLI_INDEX_SYNC_FULL_RSS_MIB: '225' # 151 MiB
         run: |
           go test -tags scale -run TestScale -count=1 -timeout 80m -v ./bench/scale/ | tee scale.log
 
@@ -131,9 +237,8 @@ jobs:
 
       - name: Upload scale report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: scale-month
           path: ${{ runner.temp }}/scale-month.json
           retention-days: 90
-

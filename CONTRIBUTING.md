@@ -67,6 +67,50 @@ When you add a new feature, please include both:
 2. Where the surface is user-visible (CLI flag, SDK method, on-disk format),
    an integration test under `tests/` that exercises the full path.
 
+### 1.4 Performance gate
+
+LedgerDB must not get slower. Every pull request that changes Go code runs
+the **performance gate** (`.github/workflows/bench.yml`, job
+`performance gate`). It builds the pull request and its base, runs the
+benchmarks listed in [`bench/gate.conf`](bench/gate.conf) on both, in
+interleaved rounds on one runner, and fails when the pull request is
+confidently worse than its base by more than:
+
+- 10% in time (`sec/op`, and latency metrics such as `p50-ms`);
+- 10% in allocations or another per-op counter (`B/op`, `allocs/op`,
+  `blobs-read/op`, `peak-rss-B/op` of the CLI processes);
+- 5% in the geometric mean of `sec/op` over all the benchmarks.
+
+"Confidently" means a one-sided Mann-Whitney U test of the pull request
+against the base grown by the limit, at p < 0.05. A significant slowdown whose
+median lands past the limit without that confidence is shown in the report but
+does not fail the job. A benchmark that reports the median latency of its
+operations (`p50-ms`) is judged on it instead of its mean (`sec/op`): on a
+shared runner a few writes stalled behind the disk swing the mean of a write
+benchmark by tens of percent, not its median. Tail percentiles (`p90-ms`) are
+recorded in the raw results but not judged.
+
+Run it before you push. It compares your working tree, uncommitted changes
+included, with the base you name, and prints the same report:
+
+```bash
+scripts/bench-gate.sh origin/main          # 8 rounds per side
+scripts/bench-gate.sh -n 6 origin/main     # the minimum: quicker, less robust to noise
+```
+
+If a change makes LedgerDB slower on purpose, for example to give a stronger
+guarantee, explain the trade-off in the description with the numbers. A
+maintainer who agrees adds the `perf-regression-accepted` label and re-runs
+the job. Every night the `drift` job compares `main` with the latest release
+with the same thresholds, so slowdowns that each stay under them cannot add up
+between releases.
+
+To add a benchmark to the gate, list it in `bench/gate.conf`. It must do the
+same work in every round and on both sides: build expensive fixtures once per
+process (see `sharedRepo` in `bench/bench_test.go`), pin the iteration count
+(for example `200x`) when an operation gets slower as writes accumulate, and
+report `p50-ms` (see `latency` in the same file) when it writes to disk.
+
 ---
 
 ## 2. Project layout

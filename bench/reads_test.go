@@ -2,7 +2,6 @@ package bench
 
 import (
 	"context"
-	"fmt"
 	"math/rand"
 	"os"
 	"strconv"
@@ -11,11 +10,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/pkg/ledgerdbsdk"
 )
 
-// readCorpusSize is the number of docs pre-populated for read benchmarks.
-//
-// The default (1k) keeps `go test -bench=. -benchtime=1x` finishing in under a
-// minute for CI. Set BENCH_READ_CORPUS=10000 (or any positive int) to scale
-// the corpus toward the 10k/100k tiers called out in issue #19.
+// readCorpusSize is the number of documents in the corpus that the read
+// benchmarks sample. BENCH_READ_CORPUS overrides it (for example 10000 or
+// 100000) to look at larger tiers locally; the gate uses the default.
 var readCorpusSize = readEnvInt("BENCH_READ_CORPUS", 1_000)
 
 func readEnvInt(key string, fallback int) int {
@@ -27,26 +24,34 @@ func readEnvInt(key string, fallback int) int {
 	return fallback
 }
 
-func benchGet(b *testing.B, layout ledgerdbsdk.StreamLayout) {
-	client, _ := setupRepo(b, layout, ledgerdbsdk.HistoryModeAppend)
-	ctx := context.Background()
-
-	b.StopTimer()
-	keys := make([]string, readCorpusSize)
-	for i := 0; i < readCorpusSize; i++ {
-		keys[i] = fmt.Sprintf("doc-%05d", i)
-		if _, err := client.Put(ctx, benchCollection, keys[i], samplePayload(i)); err != nil {
-			b.Fatalf("seed put: %v", err)
-		}
-	}
+// randomKeys returns n document keys of the read corpus in a fixed
+// pseudo-random order, so both sides of a comparison read the same documents.
+func randomKeys(n int) []string {
 	rng := rand.New(rand.NewSource(1))
-	b.ReportAllocs()
-	b.StartTimer()
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = docKey(rng.Intn(readCorpusSize))
+	}
+	return keys
+}
 
+// benchGet times warm SDK reads: one long-lived client whose repository
+// handle and pack indexes are already open.
+func benchGet(b *testing.B, layout ledgerdbsdk.StreamLayout) {
+	repo := sharedRepo(b, layout, readCorpusSize)
+	client := newClient(b, repo, layout, ledgerdbsdk.HistoryModeAppend, ledgerdbsdk.DurabilityRelaxed)
+	defer func() { _ = client.Close() }()
+	ctx := context.Background()
+	if _, err := client.Get(ctx, benchCollection, docKey(0)); err != nil {
+		b.Fatalf("warm get: %v", err)
+	}
+	keys := randomKeys(b.N)
+
+	b.ReportAllocs()
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		key := keys[rng.Intn(readCorpusSize)]
-		if _, err := client.Get(ctx, benchCollection, key); err != nil {
-			b.Fatalf("get %s: %v", key, err)
+		if _, err := client.Get(ctx, benchCollection, keys[i]); err != nil {
+			b.Fatalf("get %s: %v", keys[i], err)
 		}
 	}
 }

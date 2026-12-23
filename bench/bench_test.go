@@ -1,17 +1,29 @@
-// Package bench provides Go benchmark harnesses for LedgerDB's SDK and core.
+// Package bench holds LedgerDB's Go benchmarks for the SDK, the CLI and the
+// resident `serve` mode.
 //
-// The harness exercises the public SDK (pkg/ledgerdbsdk) end-to-end against a
-// fresh repository created in b.TempDir(). Benchmarks reuse the in-module
-// internal/app/repo init service so no on-disk binary or new dependency is
-// required. Run with:
+// The SDK benchmarks drive pkg/ledgerdbsdk end to end against real
+// repositories; cli_test.go runs the ledgerdb binary as separate processes,
+// the way most clients call it. Run them with:
 //
-//	go test -bench=. ./bench/...
+//	go test -run '^$' -bench . ./bench/
+//
+// The performance gate (scripts/bench-gate.sh, configured by bench/gate.conf)
+// runs these benchmarks on the base and on the head of every pull request and
+// fails on significant slowdowns. A benchmark the gate compares must do the
+// same work on both sides and in every round: build expensive fixtures once
+// per process (sharedRepo) and pin the iteration count (-benchtime=Nx in
+// gate.conf) wherever an operation gets more expensive as writes accumulate.
 package bench
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -20,77 +32,209 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/pkg/ledgerdbsdk"
 )
 
-// setupRepo initializes a fresh LedgerDB repo in b.TempDir() with the given
-// layout and history mode and returns an opened SDK client. The client and its
-// SQLite index are closed automatically at the end of the benchmark.
+const benchCollection = "bench"
+
+// fixtures holds the repositories that benchmarks share within one process.
+// Go calls a benchmark function several times (b.N = 1, then larger counts),
+// so a corpus seeded inside the function is rebuilt on every call: the old
+// read benchmark wrote its 1,000 documents again on each of them.
 //
-// AutoSync is disabled because the benchmark repos have no remote configured.
-func setupRepo(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode) (*ledgerdbsdk.Client, string) {
-	b.Helper()
+// LEDGERDB_BENCH_FIXTURES names a directory that outlives the process, so
+// repeated runs (the gate runs each benchmark once per round) seed the shared
+// repositories once. A repository there is reused only after it was seeded
+// completely, which its ".ready" marker records.
+var fixtures struct {
+	mu         sync.Mutex
+	dir        string
+	persistent bool
+	repos      map[string]string
+	bin        string
+}
 
-	repoPath := b.TempDir()
+func TestMain(m *testing.M) {
+	code := m.Run()
+	fixtures.mu.Lock()
+	if fixtures.dir != "" && !fixtures.persistent {
+		_ = os.RemoveAll(fixtures.dir)
+	}
+	fixtures.mu.Unlock()
+	os.Exit(code)
+}
+
+// fixturePathLocked returns name inside the fixture directory. The caller
+// holds fixtures.mu.
+func fixturePathLocked(tb testing.TB, name string) string {
+	tb.Helper()
+	if fixtures.dir == "" {
+		if dir := os.Getenv("LEDGERDB_BENCH_FIXTURES"); dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				tb.Fatalf("fixture dir: %v", err)
+			}
+			fixtures.dir, fixtures.persistent = dir, true
+		} else {
+			dir, err := os.MkdirTemp("", "ledgerdb-bench-")
+			if err != nil {
+				tb.Fatalf("fixture dir: %v", err)
+			}
+			fixtures.dir = dir
+		}
+	}
+	return filepath.Join(fixtures.dir, name)
+}
+
+// sharedRepo returns a repository holding docs documents, docKey(0) to
+// docKey(docs-1) with samplePayload, in append history mode. It is written
+// once per process and must only be read.
+func sharedRepo(tb testing.TB, layout ledgerdbsdk.StreamLayout, docs int) string {
+	tb.Helper()
+	fixtures.mu.Lock()
+	defer fixtures.mu.Unlock()
+
+	key := fmt.Sprintf("%s-%d", layout, docs)
+	if repo, ok := fixtures.repos[key]; ok {
+		return repo
+	}
+	repo := fixturePathLocked(tb, key)
+	ready := repo + ".ready"
+	if _, err := os.Stat(ready); err == nil {
+		return remember(key, repo)
+	}
+	if err := os.RemoveAll(repo); err != nil { // a seed interrupted earlier
+		tb.Fatalf("remove partial fixture: %v", err)
+	}
+	initRepo(tb, repo, layout, ledgerdbsdk.HistoryModeAppend)
+	client := newClient(tb, repo, layout, ledgerdbsdk.HistoryModeAppend, ledgerdbsdk.DurabilityRelaxed)
 	ctx := context.Background()
+	for i := 0; i < docs; i++ {
+		if _, err := client.Put(ctx, benchCollection, docKey(i), samplePayload(i)); err != nil {
+			_ = client.Close()
+			tb.Fatalf("seed put: %v", err)
+		}
+	}
+	// Close waits for the background pack compaction of the SDK, so every
+	// benchmark reads the same set of packs.
+	if err := client.Close(); err != nil {
+		tb.Fatalf("close seed client: %v", err)
+	}
+	if err := os.WriteFile(ready, nil, 0o644); err != nil {
+		tb.Fatalf("mark fixture ready: %v", err)
+	}
+	return remember(key, repo)
+}
 
-	domainLayout := toDomainLayout(b, layout)
-	domainHistory := toDomainHistory(b, history)
+// remember records a shared repository. The caller holds fixtures.mu.
+func remember(key, repo string) string {
+	if fixtures.repos == nil {
+		fixtures.repos = make(map[string]string)
+	}
+	fixtures.repos[key] = repo
+	return repo
+}
 
+// setupRepo initializes a fresh repository in b.TempDir() and returns an SDK
+// client on it, closed when the benchmark ends. AutoSync is off: the
+// benchmark repositories have no remote.
+func setupRepo(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode, durability ledgerdbsdk.Durability) (*ledgerdbsdk.Client, string) {
+	b.Helper()
+	repoPath := b.TempDir()
+	initRepo(b, repoPath, layout, history)
+	client := newClient(b, repoPath, layout, history, durability)
+	b.Cleanup(func() { _ = client.Close() })
+	return client, repoPath
+}
+
+func initRepo(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode) {
+	tb.Helper()
+	domainHistory := toDomainHistory(tb, history)
 	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: domainHistory})
 	initSvc := repoapp.NewInitService(store, platform.RealClock{})
-	if err := initSvc.Init(ctx, repoPath, repoapp.InitOptions{
+	if err := initSvc.Init(context.Background(), repoPath, repoapp.InitOptions{
 		Name:         "bench",
-		StreamLayout: domainLayout,
+		StreamLayout: toDomainLayout(tb, layout),
 		HistoryMode:  domainHistory,
 	}); err != nil {
-		b.Fatalf("init repo: %v", err)
+		tb.Fatalf("init repo: %v", err)
 	}
+}
 
-	cfg := ledgerdbsdk.Config{
+// newClient opens an SDK client on repoPath without opening its sidecar
+// index. The caller closes it.
+func newClient(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode, durability ledgerdbsdk.Durability) *ledgerdbsdk.Client {
+	tb.Helper()
+	client, err := ledgerdbsdk.New(ledgerdbsdk.Config{
 		RepoPath:     repoPath,
 		AutoSync:     false,
 		AutoWatch:    false,
 		StreamLayout: layout,
 		HistoryMode:  history,
-		Index: ledgerdbsdk.IndexConfig{
-			DBPath: filepath.Join(repoPath, "index.db"),
-			Mode:   ledgerdbsdk.IndexModeState,
-			Fast:   true,
-		},
-	}
-
-	client, err := ledgerdbsdk.New(cfg)
+		Durability:   durability,
+	})
 	if err != nil {
-		b.Fatalf("new client: %v", err)
+		tb.Fatalf("new client: %v", err)
 	}
-	if err := client.OpenIndex(ctx); err != nil {
-		b.Fatalf("open index: %v", err)
-	}
-	b.Cleanup(func() { _ = client.Close() })
-
-	return client, repoPath
+	return client
 }
 
-func toDomainLayout(b *testing.B, layout ledgerdbsdk.StreamLayout) domain.StreamLayout {
-	b.Helper()
+func docKey(i int) string { return fmt.Sprintf("doc-%05d", i) }
+
+// samplePayload returns a small, fixed-shape JSON document.
+func samplePayload(i int) []byte {
+	return []byte(fmt.Sprintf(`{"i":%d,"name":"bench","tags":["a","b"]}`, i))
+}
+
+func toDomainLayout(tb testing.TB, layout ledgerdbsdk.StreamLayout) domain.StreamLayout {
+	tb.Helper()
 	switch layout {
 	case ledgerdbsdk.StreamLayoutFlat:
 		return domain.StreamLayoutFlat
 	case ledgerdbsdk.StreamLayoutSharded:
 		return domain.StreamLayoutSharded
 	default:
-		b.Fatalf("unknown layout: %s", layout)
+		tb.Fatalf("unknown layout: %s", layout)
 		return ""
 	}
 }
 
-func toDomainHistory(b *testing.B, mode ledgerdbsdk.HistoryMode) domain.HistoryMode {
-	b.Helper()
+func toDomainHistory(tb testing.TB, mode ledgerdbsdk.HistoryMode) domain.HistoryMode {
+	tb.Helper()
 	switch mode {
 	case ledgerdbsdk.HistoryModeAppend:
 		return domain.HistoryModeAppend
 	case ledgerdbsdk.HistoryModeAmend:
 		return domain.HistoryModeAmend
 	default:
-		b.Fatalf("unknown history mode: %s", mode)
+		tb.Fatalf("unknown history mode: %s", mode)
 		return ""
 	}
+}
+
+// latency records how long each timed operation takes, so a benchmark can
+// report the median (p50-ms) next to the mean (sec/op). On shared CI disks a
+// few writes stall for tens of milliseconds behind write-back: the stalls
+// swing the mean of a write benchmark by ±50% from run to run but barely move
+// its median, which is what the gate judges when a benchmark reports it.
+type latency struct {
+	samples []time.Duration
+}
+
+// newLatency allocates room for n samples up front, outside the timed loop.
+func newLatency(n int) *latency {
+	return &latency{samples: make([]time.Duration, 0, n)}
+}
+
+// time runs op and records its duration.
+func (l *latency) time(op func()) {
+	start := time.Now()
+	op()
+	l.samples = append(l.samples, time.Since(start))
+}
+
+// report adds the median of the recorded durations as p50-ms.
+func (l *latency) report(b *testing.B) {
+	if len(l.samples) == 0 {
+		return
+	}
+	sorted := slices.Clone(l.samples)
+	slices.Sort(sorted)
+	b.ReportMetric(float64(sorted[(len(sorted)-1)/2].Nanoseconds())/1e6, "p50-ms")
 }
