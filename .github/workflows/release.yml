@@ -101,9 +101,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
+          # The toolchain line of go.mod names the Go that builds releases; the
+          # weekly vulnerability scan reports when a newer patch is out. Build
+          # from a clean module cache: this job can write to the repository.
           go-version-file: go.mod
-          # Build releases with the newest patch of the go.mod toolchain, from
-          # a clean module cache: this job can write to the repository.
           check-latest: true
           cache: false
 
@@ -172,7 +173,8 @@ jobs:
           git push origin "$TAG"
 
       - name: GitHub Release
-        uses: softprops/action-gh-release@v2
+        # Third-party actions are pinned to a commit; Dependabot updates the pin.
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
           name: ${{ steps.vars.outputs.tag }}

@@ -15,10 +15,27 @@ storage features.
 
 ### 1.1 Toolchain
 
-LedgerDB pins its Go toolchain in `go.mod`. At the time of writing this is
-**Go 1.26** (toolchain go1.26.12). Always use the version declared there — do not downgrade. If you
-use a version manager (`gvm`, `asdf`, `mise`), point it at the `go` directive
-in `go.mod`.
+`go.mod` names two Go versions, and each has its own job:
+
+- **The `go` line (Go 1.26) is the oldest Go release that builds LedgerDB and
+  its Go SDK.** Applications that embed the SDK build with their own Go, so
+  this line is a promise to them. The `minimum Go` CI job builds and tests
+  with that release, and fails when a dependency update raises the line.
+  Raise it only on purpose, together with `MIN_GO` in
+  `.github/workflows/ci.yml`, and never past the oldest Go release that the
+  Go team still supports (see the [release policy](https://go.dev/doc/devel/release#policy)).
+- **The `toolchain` line (go1.26.12) is the Go that release binaries are built
+  with.** Every other CI job uses it too. With the default `GOTOOLCHAIN=auto`,
+  the go command downloads it when your local Go is older.
+  - Keep it on the newest patch of a supported Go release, because Go patch
+    releases carry security fixes. The weekly vulnerability scan (§1.5) fails
+    when a newer patch is out.
+  - Raise it with `go mod edit -toolchain=go1.X.Y`.
+  - The performance gate builds each side with its own toolchain, so the pull
+    request shows what the new Go does to performance.
+
+If you use a version manager (`gvm`, `asdf`, `mise`), point it at the
+`toolchain` line.
 
 You will also need:
 
@@ -110,6 +127,40 @@ same work in every round and on both sides: build expensive fixtures once per
 process (see `sharedRepo` in `bench/bench_test.go`), pin the iteration count
 (for example `200x`) when an operation gets slower as writes accumulate, and
 report `p50-ms` (see `latency` in the same file) when it writes to disk.
+
+Each side is built with the Go named by the `toolchain` line of its own
+`go.mod`, as its release binaries would be. A pull request that raises the
+toolchain is therefore measured like any other change. To compare code alone
+on a machine without network access, pass `--local-toolchain`.
+
+### 1.5 Dependencies and security scans
+
+**Dependabot** (`.github/dependabot.yml`) proposes updates on this schedule:
+
+- the Go modules, weekly;
+- the actions the workflows use, monthly;
+- the TypeScript SDK's dev dependencies, monthly.
+
+Minor and patch updates of an ecosystem come as one grouped pull request.
+Major updates come one per pull request. An update is proposed only 7 days
+after its release.
+
+Review these pull requests like any other. CI, `minimum Go` and the
+performance gate must pass, and you must read the release notes of a major
+update before merging it. Third-party actions are pinned to a commit SHA, with
+the version in a comment. Dependabot updates both.
+
+**The weekly vulnerability scan** (`.github/workflows/vulnerabilities.yml`)
+runs every Monday:
+
+- it runs govulncheck over `main`;
+- it runs govulncheck over the six binaries of the latest release;
+- it checks that the `toolchain` line of `go.mod` is the newest patch of a
+  supported Go release.
+
+When the scan fails, it opens the issue "Weekly vulnerability scan failed",
+which says what to do. A later scan that passes closes it. A vulnerability
+found in the release binaries needs a patch release to reach users.
 
 ---
 

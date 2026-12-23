@@ -8,18 +8,21 @@ the same.
 
 ## 1. Supported versions
 
-Only the **latest published 0.2.x** release receives security fixes. Older
-0.x lines are not maintained.
+Only the **latest release** receives security fixes. Older releases are not
+maintained.
 
-| Version       | Supported           |
-|---------------|---------------------|
-| 0.2.x (latest)| Yes — active patches|
-| 0.2.x (older) | No                  |
-| 0.1.x         | No                  |
-| < 0.1         | No                  |
+| Version         | Supported            |
+|-----------------|----------------------|
+| Latest release  | Yes — active patches |
+| Any older       | No                   |
 
 After v1.0 we will switch to a more conservative window (current minor +
 previous minor); the policy will be revised here when that happens.
+
+Every week CI runs [govulncheck](https://go.dev/doc/security/vuln/) over
+`main` and over the binaries of the latest release. It also checks that
+releases are built with the newest patch of a supported Go release
+(`.github/workflows/vulnerabilities.yml`).
 
 ---
 

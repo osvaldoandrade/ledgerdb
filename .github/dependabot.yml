@@ -1,0 +1,64 @@
+# Dependabot keeps LedgerDB's dependencies current: the Go modules (the main
+# module and tools/benchgate), the actions the workflows use, and the dev
+# dependencies of the TypeScript SDK.
+#
+# - Minor and patch updates of an ecosystem come grouped in one pull request.
+#   Major updates come one per pull request, so each can be read on its own.
+# - A version update waits 7 days after its release, long enough for a broken
+#   or compromised release to be pulled upstream. Security updates never wait.
+# - Dependabot's pull requests run CI like any other: the `minimum Go` job
+#   rejects an update that raises the go line of go.mod, and the performance
+#   gate rejects one that makes LedgerDB slower.
+#
+# The Go toolchain (the toolchain line of go.mod) is not updated here. The
+# weekly vulnerability scan (vulnerabilities.yml) reports a newer Go patch.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /tools/benchgate
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      go-modules:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: ci
+      include: scope
+
+  - package-ecosystem: npm
+    directory: /packages/sdk-typescript
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      sdk-typescript:
+        patterns: ['*']
+        update-types: [minor, patch]
+    ignore:
+      # The SDK supports old Node releases (engines in package.json). Newer
+      # type definitions would let it use APIs that those releases lack.
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
+    commit-message:
+      prefix: build
+      include: scope
