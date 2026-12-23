@@ -41,6 +41,18 @@ is called out under **Storage contract**.
   `b.N` round (pull request benchmark runs took up to 29 minutes); fixtures
   are now built once per process. The nightly baseline comparison never ran:
   it downloaded an artifact that no job uploaded.
+- **A read or a write could fail with "object not found" while pack
+  compaction ran in another process.**
+  - A lookup that missed listed the pack directory again only once.
+  - Compaction publishes the merged pack before it deletes the packs it
+    replaced, so the object never left the repository. A lookup that raced two
+    compactions could still find the pack it had just listed deleted before
+    opening it, twice in a row.
+  - Lookups now list the packs again for as long as the set of packs keeps
+    changing, at most 8 times. When nothing changes, a miss costs what it did.
+  - CI caught it as an intermittent failure of
+    `TestCompactionRunsAlongsideWriters`, where one of four concurrent writers
+    failed with `read main commit: object not found`.
 
 ## v0.3.0 — 2026-12-21
 
