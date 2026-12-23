@@ -1,14 +1,20 @@
 # Continuous integration for pull requests and pushes to main.
 #
 #   lint         golangci-lint v2 with .golangci.yml over the whole module
-#                (`golangci-lint run ./...` is clean; keep it that way).
+#                (`golangci-lint run ./...` is clean; keep it that way), and
+#                go.mod and go.sum tidy in both modules.
 #   test         build, vet and race-enabled tests, then the offline shell
 #                suites against a freshly built CLI, on Linux and macOS.
 #   windows      build, vet and tests on Windows, where file sharing rules differ
 #                (an open file cannot be renamed over or deleted).
+#   minimum Go   build, vet and tests with the oldest Go release that LedgerDB
+#                and its Go SDK support (MIN_GO, the go line of go.mod).
 #   govulncheck  known vulnerabilities reachable from our code, analysed with the
 #                toolchain from go.mod, the one release binaries are built with.
 #   installers   unit tests of the npm postinstall download scripts.
+#
+# Every job but `minimum Go` uses the Go named by the toolchain line of go.mod
+# (setup-go reads it), the toolchain release binaries are built with.
 #
 # tests/test_push_remote.sh is not run: it needs GITHUB_REMOTE_URL and push
 # credentials for a real remote.
@@ -41,9 +47,21 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache-dependency-path: go.sum
+          cache-dependency-path: |
+            go.sum
+            tools/benchgate/go.sum
+      - name: Tidy
+        run: |
+          for dir in . tools/benchgate; do
+            # Prints what `go mod tidy` would change, and fails if anything.
+            (cd "$dir" && go mod tidy -diff) || {
+              echo "::error file=$dir/go.mod::go.mod or go.sum is not tidy: run go mod tidy in $dir"
+              exit 1
+            }
+          done
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        # Third-party actions are pinned to a commit; Dependabot updates the pin.
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16
 
@@ -107,6 +125,44 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -count=1 ./...
+
+  minimum-go:
+    name: minimum Go
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The oldest Go release LedgerDB and its Go SDK support. Raising it drops
+      # users of older Go releases, so it is a decision, never the side effect
+      # of a dependency update: change it together with the go line of go.mod
+      # (CONTRIBUTING, Toolchain).
+      MIN_GO: '1.26'
+      # Build with that release although the toolchain line names a newer one.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The go line still supports the minimum
+        run: |
+          line="$(awk '$1 == "go" { print $2; exit }' go.mod)"
+          case "$line" in
+            "$MIN_GO" | "$MIN_GO".*) ;;
+            *)
+              echo "::error file=go.mod::the go line of go.mod says $line, but LedgerDB supports Go $MIN_GO and later (MIN_GO in ci.yml). If a dependency update raised it, keep the older version of that dependency; to change the minimum on purpose, change MIN_GO too."
+              exit 1
+              ;;
+          esac
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.MIN_GO }}
+          check-latest: true
           cache-dependency-path: go.sum
       - name: Build
         run: go build ./...

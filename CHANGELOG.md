@@ -26,6 +26,31 @@ is called out under **Storage contract**.
   peak memory), the resident `serve` mode, 256 KiB documents, the default
   durable write path, a full and an incremental index sync, and object lookups
   in one pack and in 32 packs.
+- **Weekly vulnerability scan** (`.github/workflows/vulnerabilities.yml`).
+  Every Monday it does three checks:
+  - govulncheck over `main`;
+  - govulncheck over the six binaries of the latest release, the ones users
+    run;
+  - that the `toolchain` line of `go.mod` names the newest patch of a Go
+    release the Go team still supports.
+
+  A failing scheduled run opens an issue, and the next passing one closes it.
+- **Dependabot** for the Go modules (weekly), the workflows' actions and the
+  TypeScript SDK's dev dependencies (monthly). Minor and patch updates are
+  grouped into one pull request per ecosystem, and each update waits 7 days
+  after its release.
+- A `minimum Go` CI job builds and tests with Go 1.26, the oldest release that
+  LedgerDB and its Go SDK support. It fails when a dependency update raises
+  the `go` line of `go.mod`. The lint job checks that both modules are tidy.
+
+### Changed
+
+- The performance gate builds each side with the Go named by the `toolchain`
+  line of its own `go.mod`, as its release binaries would be. A Go upgrade is
+  therefore measured like any other change. `--local-toolchain` builds both
+  sides with the local Go instead.
+- Third-party actions in the workflows are pinned to a commit SHA, and
+  Dependabot updates the pin.
 
 ### Fixed
 
@@ -53,6 +78,10 @@ is called out under **Storage contract**.
   - CI caught it as an intermittent failure of
     `TestCompactionRunsAlongsideWriters`, where one of four concurrent writers
     failed with `read main commit: object not found`.
+- `go.mod` and `go.sum` were not tidy. They carried an unused
+  `golang.org/x/exp` requirement and stale checksums.
+- `SECURITY.md` named 0.2.x as the supported line. Security fixes go to the
+  latest release.
 
 ## v0.3.0 — 2026-12-21
 

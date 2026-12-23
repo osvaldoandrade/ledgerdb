@@ -1,0 +1,188 @@
+# Weekly vulnerability scan. Advisories are published whether or not the code
+# changes, so CI's govulncheck job, which runs on pull requests and pushes, is
+# not enough on its own:
+#
+#   source     govulncheck over main, with the Go of the toolchain line of
+#              go.mod.
+#   release    govulncheck over the six binaries of the latest release, the
+#              ones users run. A finding here calls for a patch release.
+#   toolchain  the toolchain line of go.mod names the newest patch of a Go
+#              release that the Go team still supports. Go patch releases
+#              carry security fixes.
+#
+# A scheduled run that fails opens an issue, or comments on the one already
+# open; the next scheduled run that passes closes it. To run it by hand:
+#   gh workflow run vulnerabilities.yml [-f report=true]
+# where report=true updates the issue as a scheduled run does. A pull request
+# that changes this workflow runs it too, without touching the issue.
+
+name: Vulnerability scan
+
+on:
+  schedule:
+    - cron: '17 6 * * 1' # Mondays, 06:17 UTC
+  pull_request:
+    paths:
+      - .github/workflows/vulnerabilities.yml
+  workflow_dispatch:
+    inputs:
+      report:
+        description: Open, update or close the tracking issue, as a scheduled run does.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vulnerability-scan
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source:
+    name: source (main)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Install govulncheck
+        env:
+          # govulncheck may require a newer Go than go.mod to build itself.
+          GOTOOLCHAIN: auto
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: govulncheck
+        run: govulncheck ./...
+
+  release:
+    name: latest release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Download the latest release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          tag="$(gh release view --repo "$REPO" --json tagName --jq .tagName)"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          gh release download "$tag" --repo "$REPO" --dir dist --pattern 'ledgerdb-*' --pattern SHA256SUMS.txt
+          # SHA256SUMS.txt names the binaries dist/ledgerdb-*, as release.yml
+          # wrote them.
+          sha256sum --check --strict dist/SHA256SUMS.txt
+      - name: govulncheck
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          # The binaries keep their build information when stripped, so
+          # govulncheck sees their Go version, modules and reachable symbols.
+          status=0
+          for bin in dist/ledgerdb-*; do
+            echo "::group::$bin"
+            if govulncheck -mode binary "$bin"; then
+              echo "- \`$(basename "$bin")\` of $TAG: no vulnerability found" >>"$GITHUB_STEP_SUMMARY"
+            else
+              status=1
+              echo "::error::govulncheck found vulnerabilities in $(basename "$bin") of $TAG"
+              echo "- \`$(basename "$bin")\` of $TAG: **vulnerable**, see the job log" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+  toolchain:
+    name: Go toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The toolchain line names a supported, patched Go
+        run: |
+          toolchain="$(awk '$1 == "toolchain" { print $2; exit }' go.mod)"
+          if ! [[ "$toolchain" =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=go.mod::the toolchain line of go.mod must name a Go release such as go1.27.5, got '$toolchain'"
+            exit 1
+          fi
+          # go.dev lists the newest patch of each Go release the Go team
+          # supports.
+          releases="$(curl -fsSL --retry 3 'https://go.dev/dl/?mode=json' | jq -r '.[] | select(.stable) | .version')" || {
+            echo "::error::cannot read the list of Go releases from https://go.dev/dl/"
+            exit 1
+          }
+          supported="$(tr '\n' ' ' <<<"$releases")"
+          newest="$(jq -Rr --arg minor "${toolchain%.*}." 'select(startswith($minor))' <<<"$releases")"
+          if [ -z "$newest" ]; then
+            echo "::error file=go.mod::$toolchain no longer gets security fixes (supported: $supported). Move the toolchain line of go.mod to a supported Go release."
+            exit 1
+          fi
+          if [ "$newest" != "$toolchain" ]; then
+            echo "::error file=go.mod::the toolchain line of go.mod names $toolchain, but $newest is out. Go patch releases carry security fixes: raise the toolchain line; the performance gate measures the new toolchain."
+            exit 1
+          fi
+          echo "$toolchain is the newest patch of a supported Go release (supported: $supported)."
+
+  report:
+    name: report
+    needs: [source, release, toolchain]
+    if: always() && (github.event_name == 'schedule' || inputs.report)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SOURCE: ${{ needs.source.result }}
+          RELEASE: ${{ needs.release.result }}
+          TOOLCHAIN: ${{ needs.toolchain.result }}
+        run: |
+          title="Weekly vulnerability scan failed"
+          issue="$(gh issue list --repo "$REPO" --state open --limit 500 --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")"
+
+          findings=()
+          if [ "$SOURCE" != success ]; then
+            findings+=("- **source (main)**, $SOURCE: govulncheck found a vulnerability reachable from \`main\`. Update the module, or the toolchain line of go.mod, to the fixed version the log names.")
+          fi
+          if [ "$RELEASE" != success ]; then
+            findings+=("- **latest release**, $RELEASE: the binaries of the latest release contain a vulnerability reachable from LedgerDB. Fix it on \`main\`, then cut a patch release.")
+          fi
+          if [ "$TOOLCHAIN" != success ]; then
+            findings+=("- **Go toolchain**, $TOOLCHAIN: the toolchain line of go.mod is behind the newest Go patch, or names a Go release that no longer gets fixes. Raise it in a pull request; the performance gate measures the new toolchain.")
+          fi
+
+          if [ ${#findings[@]} -eq 0 ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --repo "$REPO" --comment "The scan passed again: $RUN_URL"
+            fi
+            exit 0
+          fi
+          body="$(printf 'The weekly vulnerability scan failed: %s\n\n' "$RUN_URL"
+            printf '%s\n' "${findings[@]}"
+            printf '\nThis issue closes itself when a later scheduled scan passes.\n')"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi

@@ -19,6 +19,8 @@
 #   -t, --title TEXT    heading of the Markdown report
 #   --base-label TEXT   how the report names the base (default: the ref)
 #   --head-label TEXT   how the report names the head (default: the ref)
+#   --local-toolchain   build both sides with the local go, not with the
+#                       toolchain each side's go.mod names (for offline runs)
 #   -h, --help          print this help
 #   -- ARGS             pass ARGS to benchgate (for example -- -time 15)
 #
@@ -27,6 +29,11 @@
 # measure the base too whenever they compile against it, so a change to a
 # benchmark cannot pass for a change in performance. Benchmarks inside other
 # packages run each side's own copy.
+#
+# Toolchain: each side is built with the Go toolchain named by the toolchain
+# line of its go.mod, the one its release binaries are built with. The go
+# command downloads it when needed. A toolchain upgrade is therefore measured
+# like any other change.
 #
 # Exit status: 0 no significant regression, 1 regression, 2 error (a build
 # failed, or a benchmark failed on the head).
@@ -47,6 +54,7 @@ summary=""
 title="Performance gate"
 base_label=""
 head_label=""
+local_toolchain=0
 gate_args=()
 refs=()
 while [ $# -gt 0 ]; do
@@ -57,6 +65,7 @@ while [ $# -gt 0 ]; do
     -t|--title) [ $# -ge 2 ] || die "$1 needs a value"; title="$2"; shift 2 ;;
     --base-label) [ $# -ge 2 ] || die "$1 needs a value"; base_label="$2"; shift 2 ;;
     --head-label) [ $# -ge 2 ] || die "$1 needs a value"; head_label="$2"; shift 2 ;;
+    --local-toolchain) local_toolchain=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; gate_args=("$@"); break ;;
     -*) die "unknown option $1 (see --help)" ;;
@@ -154,26 +163,52 @@ test_bin() { # <side> <package>
   echo "$bin/$1/${name:-root}.test"
 }
 
+# The toolchain line of a tree's go.mod ("local" with --local-toolchain), or
+# nothing when it has none: that side then builds with the ambient go.
+tree_toolchain() { # <tree>
+  if [ "$local_toolchain" = 1 ]; then
+    echo local
+    return
+  fi
+  awk '$1 == "toolchain" && $2 ~ /^go[0-9]/ { print $2; exit }' "$1/go.mod"
+}
+base_toolchain="$(tree_toolchain "$base_tree")"
+head_toolchain="$(tree_toolchain "$head_tree")"
+
+side_go() { # <side> <go arguments>: runs go with the side's toolchain
+  local side="$1" toolchain
+  shift
+  if [ "$side" = base ]; then toolchain="$base_toolchain"; else toolchain="$head_toolchain"; fi
+  if [ -n "$toolchain" ]; then
+    GOTOOLCHAIN="$toolchain" go "$@"
+  else
+    go "$@"
+  fi
+}
+
 build_tests() { # <side> <tree>
   local pkg
   for pkg in "${pkgs[@]}"; do
     [ -d "$2/$pkg" ] || continue # the package is new on the head
-    (cd "$2" && go test -c -o "$(test_bin "$1" "$pkg")" "$pkg") || return 1
+    (cd "$2" && side_go "$1" test -c -o "$(test_bin "$1" "$pkg")" "$pkg") || return 1
   done
 }
 
-echo "bench-gate: base $base_desc, head $head_desc, $rounds rounds per side" >&2
+# Resolving the version downloads the toolchain when the machine lacks it.
+base_go="$(cd "$base_tree" && side_go base env GOVERSION)" || die "cannot get the base's Go toolchain (${base_toolchain:-go})"
+head_go="$(cd "$head_tree" && side_go head env GOVERSION)" || die "cannot get the head's Go toolchain (${head_toolchain:-go})"
+echo "bench-gate: base $base_desc on $base_go, head $head_desc on $head_go, $rounds rounds per side" >&2
 echo "bench-gate: building" >&2
 (cd "$root/tools/benchgate" && go build -o "$bin/benchgate" .) || die "cannot build tools/benchgate"
-(cd "$head_tree" && go build -o "$bin/head/ledgerdb" ./cmd/ledgerdb) || die "cannot build the head"
+(cd "$head_tree" && side_go head build -o "$bin/head/ledgerdb" ./cmd/ledgerdb) || die "cannot build the head"
 build_tests head "$head_tree" || die "cannot build the head's benchmarks"
-(cd "$base_tree" && go build -o "$bin/base/ledgerdb" ./cmd/ledgerdb) || die "cannot build the base"
+(cd "$base_tree" && side_go base build -o "$bin/base/ledgerdb" ./cmd/ledgerdb) || die "cannot build the base"
 
 notes=()
 if [ -d "$head_tree/bench" ] && [ -d "$base_tree/bench" ]; then
   rm -f "$base_tree"/bench/*.go
   cp "$head_tree"/bench/*.go "$base_tree/bench/"
-  if ! (cd "$base_tree" && go test -c -o "$(test_bin base ./bench)" ./bench) >"$work/overlay.log" 2>&1; then
+  if ! (cd "$base_tree" && side_go base test -c -o "$(test_bin base ./bench)" ./bench) >"$work/overlay.log" 2>&1; then
     echo "bench-gate: the head's bench/ does not compile against the base; the base runs its own (see $work/overlay.log)" >&2
     git -C "$base_tree" checkout --quiet -- bench
     git -C "$base_tree" clean -fdq -- bench
@@ -222,7 +257,12 @@ if [ "$base_failed" = 1 ]; then
 fi
 
 cpu="$(awk '/^cpu: /{sub(/^cpu: /, ""); print; exit}' "$work/head.txt")"
-context="Base \`$base_desc\`, head \`$head_desc\`: $rounds interleaved rounds per side on one machine${cpu:+ ($cpu)}."
+if [ "$base_go" = "$head_go" ]; then
+  toolchains="Both sides built with $head_go."
+else
+  toolchains="The base built with $base_go, the head with $head_go."
+fi
+context="Base \`$base_desc\`, head \`$head_desc\`: $rounds interleaved rounds per side on one machine${cpu:+ ($cpu)}. $toolchains"
 for note in ${notes[@]+"${notes[@]}"}; do
   context="$context $note"
 done
