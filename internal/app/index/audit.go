@@ -139,8 +139,9 @@ func (a *AuditLogger) OnTxApplied(event TxEvent) {
 }
 
 // OnSyncError satisfies Observer. Sync-level errors are surfaced via metrics
-// and slog; we deliberately do not write them to the audit log so the file
-// stays a faithful record of applied txs only.
+// and on stderr (index watch prints each failed pass); they are deliberately
+// kept out of the audit log so the file stays a faithful record of applied
+// txs only.
 func (a *AuditLogger) OnSyncError(string, string) {}
 
 // OnSyncDuration satisfies Observer.
