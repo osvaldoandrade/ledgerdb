@@ -37,7 +37,13 @@ func newSchemaScaffoldCmd(_ *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "scaffold <name>",
 		Short: "Emit a starter JSON Schema for a collection",
-		Args:  cobra.ExactArgs(1),
+		Long: `Write a starter JSON Schema for a collection to schemas/<name>.json, to
+--output, or to stdout with --output -. The default schema requires id,
+created_at and updated_at and allows no other properties than the ones it
+lists; --minimal writes only "type": "object". An existing file is kept
+unless --force is given. Edit the file, then pass it to "ledgerdb
+collection apply --schema".`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := strings.TrimSpace(args[0])
 			if name == "" {

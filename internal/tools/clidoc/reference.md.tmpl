@@ -1,0 +1,67 @@
+<!-- Generated from the LedgerDB source for {{.Version}} by internal/tools/clidoc. The release workflow republishes this page for every release, so edits made on the wiki are lost: change the command help in internal/cli or internal/tools/clidoc/reference.md.tmpl instead. -->
+# SDK CLI Reference
+
+This page lists every command and flag of the `ledgerdb` command-line interface in **{{.Version}}**. It is generated from the command definitions in the source each time a version is released, so it says what `ledgerdb <command> --help` says in that version. [Run Locally](Get-Started-Run-Locally) walks through the commands in the order a new repository needs them, and the [Go SDK](SDK-Go-SDK) and [TypeScript SDK](SDK-TypeScript-SDK) run the same operations from a program.
+
+## Global flags
+
+These flags apply to every command. A flag given on the command line takes precedence over its environment variable, and the environment variable over the default.
+
+{{.GlobalFlags}}
+
+`ledgerdb --version` prints the version, and `--help` (or `-h`) prints the help of any command.
+
+## Environment variables
+
+Besides the variables of the global flags above, LedgerDB reads these:
+
+| Variable | Purpose |
+|---|---|
+| `LEDGERDB_GIT_TOKEN` | Token for HTTPS remotes, used by `clone`, fetch and push. When it is not set, `GITHUB_TOKEN` and then `GH_TOKEN` are used. |
+| `LEDGERDB_GIT_USERNAME` | User name sent with the token. The default is `x-access-token`. |
+
+When a fetch or push fails to authenticate, LedgerDB runs it again with the `git` command, so git's own credential helpers apply. It never prompts for credentials.
+
+## Output and exit codes
+
+Commands print text meant for people. With `--json` they print JSON on stdout instead, and tools should always use it. [Storage Contract](Stability-Storage-Contract) lists the JSON fields and exit codes that tools can rely on.
+
+| Exit code | `kind` | Meaning |
+|---|---|---|
+| 0 | | The command succeeded. |
+| {{.Exit.Internal}} | `{{.Kind.Internal}}` | Unexpected failure: I/O, git, or a bug. |
+| {{.Exit.Invalid}} | `{{.Kind.Validation}}` | Invalid input: a flag, an argument, a JSON payload, a name, a schema violation, or a repository whose format cannot be determined. |
+| {{.Exit.NotFound}} | `{{.Kind.NotFound}}` | The document, transaction or blob does not exist. A deleted document is reported as not found. |
+| {{.Exit.Conflict}} | `{{.Kind.Conflict}}` | The repository changed under the command or is inconsistent: another writer, a busy repository, a sync conflict, or a failed integrity check. |
+
+With `--json`, a command that fails prints one JSON object on stderr:
+
+```json
+{
+  "code": {{.Exit.Conflict}},
+  "kind": "{{.Kind.Conflict}}",
+  "message": "...",
+  "retryable": true
+}
+```
+
+`retryable` is true when running the same command again can succeed without changing anything: the repository was busy, or another writer moved `main` first. A conflict that needs a decision, such as a document changed on both sides of a sync, is not retryable and carries a `details` object; for a sync conflict it lists the documents and the ref that keeps the local commits. Decide on `retryable` and `kind`, never on the message text.
+
+`doctor` is the exception: its exit code is the health of the repository (0 ok, 1 warnings, 2 critical).
+
+## Commands
+
+{{.Index}}
+
+{{.Commands}}
+
+## See also
+
+- [Go SDK](SDK-Go-SDK) and [TypeScript SDK](SDK-TypeScript-SDK): the same operations from a program.
+- [REPL and Query Explain](SDK-REPL-And-Query-Explain): `ledgerdb repl` and `ledgerdb query explain` in practice.
+- [Maintenance Runbook](Ops-Maintenance-Runbook): which commands to run, and when, to keep a repository healthy.
+- [Storage Contract](Stability-Storage-Contract): the JSON output and exit codes that tools can rely on.
+
+---
+
+This page is generated from the LedgerDB source for every release, and changes made on the wiki are overwritten. To change it, edit the command help in [`internal/cli`](https://github.com/osvaldoandrade/ledgerdb/tree/main/internal/cli) or the page template, [`internal/tools/clidoc/reference.md.tmpl`](https://github.com/osvaldoandrade/ledgerdb/blob/main/internal/tools/clidoc/reference.md.tmpl).

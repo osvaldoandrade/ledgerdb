@@ -15,6 +15,12 @@ func newReplCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "repl",
 		Short: "Start an interactive REPL",
+		Long: `Read ledgerdb commands line by line and run each one: the line
+"doc get tasks t-1" runs "ledgerdb doc get tasks t-1". --repo and --json,
+given to repl, apply to every line that does not set them. Words can be
+quoted with double or single quotes. Type \h for help, and \q or exit to
+quit. With --script the lines come from a file, and the REPL ends at its
+end.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(scriptPath) == "" {
 				return runRepl(cmd, opts, os.Stdin, true)

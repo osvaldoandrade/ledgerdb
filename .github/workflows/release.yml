@@ -7,10 +7,11 @@
 #   no workflow run by itself.
 #
 # Either way the release runs on its tag, so every release's provenance names
-# release.yml at refs/tags/vX.Y.Z. A release takes three jobs:
+# release.yml at refs/tags/vX.Y.Z. A release takes four jobs:
 #
 # 1. build: tests, then runs scripts/release-build.sh, which builds the six
-#    binaries, SHA256SUMS.txt and a CycloneDX SBOM per binary. It has no write
+#    binaries, SHA256SUMS.txt and a CycloneDX SBOM per binary, and renders the
+#    wiki page SDK-CLI-Reference from the tagged source. It has no write
 #    access and cannot sign, so the tests and the code they run cannot either.
 # 2. release: signs SLSA build provenance for every file (actions/attest:
 #    keyless, through Sigstore's public transparency log, and kept with the
@@ -20,6 +21,9 @@
 #    publishes the npm package through npm trusted publishing, without a token,
 #    and npm adds its own provenance. If only this job fails, re-running it
 #    starts the publish again without rebuilding or replacing the release.
+# 4. wiki: publishes the rendered SDK-CLI-Reference page to the wiki, for
+#    final releases only, so the CLI reference always matches the latest
+#    release. It runs no code from the repository. Re-running it is safe.
 #
 # Binaries are stamped with their version, commit and build date
 # (`ledgerdb version`). Pre-releases are marked as such on GitHub and published
@@ -167,6 +171,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Render the CLI reference
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cli-reference"
+          go run ./internal/tools/clidoc -version "$TAG" -o "$RUNNER_TEMP/cli-reference/SDK-CLI-Reference.md"
+
+      - name: Keep the CLI reference for the wiki job
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-reference
+          path: ${{ runner.temp }}/cli-reference/
+          if-no-files-found: error
+          retention-days: 30
+
   release:
     name: release
     needs: build
@@ -264,3 +283,45 @@ jobs:
           fi
           echo "npm publish of $TAG: https://github.com/$REPO/actions/runs/$run_id" >> "$GITHUB_STEP_SUMMARY"
           gh run watch "$run_id" --repo "$REPO" --exit-status --interval 15
+
+  wiki:
+    name: wiki
+    needs: [build, release]
+    if: needs.build.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push to the repository's wiki
+    steps:
+      - name: Download the CLI reference
+        uses: actions/download-artifact@v8
+        with:
+          name: cli-reference
+          path: cli-reference
+
+      - name: Check out the wiki
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}.wiki
+          ref: master
+          path: wiki
+
+      - name: Publish the CLI reference
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cp cli-reference/SDK-CLI-Reference.md wiki/SDK-CLI-Reference.md
+          cd wiki
+          if [ -z "$(git status --porcelain -- SDK-CLI-Reference.md)" ]; then
+            echo "SDK-CLI-Reference already matches $TAG." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add SDK-CLI-Reference.md
+          git commit -m "docs: CLI reference for $TAG"
+          git push origin HEAD:master
+          echo "Published [SDK-CLI-Reference](https://github.com/$REPO/wiki/SDK-CLI-Reference) for $TAG." >> "$GITHUB_STEP_SUMMARY"

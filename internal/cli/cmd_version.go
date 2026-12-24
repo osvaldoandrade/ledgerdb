@@ -24,7 +24,10 @@ func newVersionCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print the CLI version, source commit and build date",
-		Args:  cobra.NoArgs,
+		Long: `Print the version, the source commit and the build date stamped into the
+binary. With --json it prints {"version", "commit", "date"}. "ledgerdb
+--version" prints the version alone.`,
+		Args: cobra.NoArgs,
 		// Overriding the root hook keeps `version` independent of --repo:
 		// it must work outside a repository and must never fail because a
 		// manifest is missing or unreadable (cobra runs only the nearest

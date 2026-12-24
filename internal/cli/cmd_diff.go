@@ -15,7 +15,12 @@ func newDiffCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "diff <refA> <refB>",
 		Short: "Compare per-collection document state between two refs",
-		Args:  cobra.ExactArgs(2),
+		Long: `Compare the documents of two refs (commits, branches or tags) and list, per
+collection, the documents added, changed and removed from refA to refB. The
+state of each document at each ref is folded from the transactions
+reachable from it. Counts are always complete; --limit caps the documents
+listed per category and collection.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := statsapp.NewDiffService(newGitStore(opts))
 			result, err := service.Diff(cmd.Context(), opts.RepoPath, args[0], args[1], statsapp.DiffOptions{

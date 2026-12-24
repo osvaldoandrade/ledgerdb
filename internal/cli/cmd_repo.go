@@ -18,6 +18,24 @@ func newInitCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize a LedgerDB repository",
+		Long: `Create a bare git repository at --repo and write its manifest, db.yaml.
+
+The layout and the history mode are fixed for the life of the repository:
+
+  --layout sharded       documents/<collection>/<aa>/<bb>/DOC_<hash>: two
+                         levels of directories named after the hash (default)
+  --layout flat          documents/<collection>/DOC_<hash>
+  --history-mode append  every write adds a transaction file and a commit, so
+                         the whole history stays readable (default)
+  --history-mode amend   every write replaces the document's transaction and
+                         makes a commit without parent: only the latest state
+                         stays reachable
+
+git does not version db.yaml: a clone recreates it from the documents (see
+"ledgerdb clone"). init sets gc.auto=0, so git never starts a gc while
+LedgerDB writes; "ledgerdb maintenance run" does that work. With --remote,
+origin is configured, and writes then fetch from it and push to it (see
+--sync).`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			parsedLayout, err := domain.ParseStreamLayout(layout)
 			if err != nil {
@@ -47,7 +65,18 @@ func newCloneCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "clone <url> [path]",
 		Short: "Clone a LedgerDB repository",
-		Args:  cobra.RangeArgs(1, 2),
+		Long: `Clone a LedgerDB repository as a bare repository into path, by default a
+directory named after the last part of the URL. LedgerDB uses only main: the
+clone takes refs/heads/main, or the remote's HEAD when it has no main.
+
+git does not version db.yaml, so clone writes it from the format detected in
+the documents, or with the defaults when there are no documents yet. When the
+documents do not settle the format, the clone is kept and the command fails,
+asking for "ledgerdb repair manifest". Collection definitions (collections/)
+are not in git either: apply them again in the clone. The git settings are
+the same as after "ledgerdb init". HTTPS remotes take their token from
+LEDGERDB_GIT_TOKEN, GITHUB_TOKEN or GH_TOKEN.`,
+		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := ""
 			if len(args) == 2 {
@@ -64,6 +93,10 @@ func newStatusCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show repository status",
+		Long: `Print the repository path, whether it is bare, the commit main points to,
+and the manifest: name, version, layout, history mode and creation time.
+There is no head before the first write, and the manifest is reported
+missing when db.yaml does not exist.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := repoapp.NewStatusService(newGitStore(opts))
 			status, err := service.Status(cmd.Context(), opts.RepoPath)
@@ -79,6 +112,11 @@ func newPushCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "push",
 		Short: "Push local commits to origin",
+		Long: `Push local main to origin as a fast-forward. Writes push by themselves
+unless --sync=false is set; push publishes the commits made that way. A push
+never overwrites origin: when origin's main has moved, it fails with a
+conflict (exit 4), and "ledgerdb sync" integrates both sides. Without an
+origin there is nothing to do.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			return autoPush(cmd, opts, store)

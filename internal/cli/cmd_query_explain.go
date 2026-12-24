@@ -27,7 +27,11 @@ func newQueryExplainCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "explain <sql>",
 		Short: "Run EXPLAIN QUERY PLAN against the SQLite sidecar",
-		Args:  cobra.ExactArgs(1),
+		Long: `Show how SQLite would run a query on the sidecar: the SQL runs under EXPLAIN
+QUERY PLAN, on a read-only connection, and the plan is printed as a tree.
+Use it to check that a query uses the indexes declared with "ledgerdb
+collection apply".`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := resolveSidecarPath(dbPath, opts.RepoPath)
 			plan, err := explainQueryPlan(cmd.Context(), path, args[0])

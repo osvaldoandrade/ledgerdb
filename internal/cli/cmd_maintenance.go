@@ -60,6 +60,14 @@ func newMaintenanceSnapshotCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "snapshot",
 		Short: "Create snapshot txs for long patch chains",
+		Long: `Write a snapshot transaction (op merge, holding the whole document) at the
+head of every document whose read would replay more than --threshold
+transactions since its newest self-contained one. Reads and index rebuilds
+then start from the snapshot. --max caps the snapshots written in one run,
+and --dry-run only lists the candidates.
+
+Snapshots are ordinary writes: by default they fetch origin first and sync
+afterwards (see --sync).`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			idGen := ident.NewULIDGenerator()
 			store := newGitStore(opts)

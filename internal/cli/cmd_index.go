@@ -100,6 +100,20 @@ func newIndexSyncCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Sync the SQLite index from the ledger",
+		Long: `Bring the SQLite sidecar at --db up to date with main, once. The sidecar is
+a projection that can be rebuilt at any time: LedgerDB itself never reads
+it.
+
+  --mode state    one row per document with its current version, read from
+                  the state/ tree; each sync applies only the documents that
+                  changed since the previous one (default)
+  --mode history  every transaction, replayed commit by commit
+
+With --fetch (the default), origin's main is fetched first, and local main
+moves to it only when that discards nothing. The last indexed commit is
+recorded in the sidecar (ledger_index_state), so the next sync starts there.
+When that commit no longer exists, the sidecar is rebuilt in amend mode or
+with --auto-rebuild; otherwise the sync fails (exit 4).`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			syncOpts, err := flags.syncOptions(opts)
 			if err != nil {

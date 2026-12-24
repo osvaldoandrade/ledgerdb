@@ -24,7 +24,11 @@ func newInspectBlobCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "blob <hash>",
 		Short: "Decode a transaction blob by git object hash",
-		Args:  cobra.ExactArgs(1),
+		Long: `Decode the TxV3 transaction stored in a git blob, given the blob's object
+hash (as "git ls-tree" shows it), and print its fields: tx_hash, tx_id,
+timestamp, collection, doc_id, op, parent_hash, schema_version, and the
+snapshot or the patch.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := inspectapp.NewService(newGitStore(opts), txv3.Decoder{}, hash.SHA256{})
 			result, err := service.InspectBlob(cmd.Context(), opts.RepoPath, args[0])
