@@ -20,7 +20,8 @@ type StoreOptions struct {
 	SignCommits bool
 	SignKey     string
 	HistoryMode domain.HistoryMode
-	// Durability is DurabilityFull (default when empty) or DurabilityRelaxed.
+	// Durability is DurabilityFull (default when empty), DurabilityOrdered or
+	// DurabilityRelaxed.
 	// Invalid values make writes fail with ErrInvalidDurability.
 	Durability Durability
 }
