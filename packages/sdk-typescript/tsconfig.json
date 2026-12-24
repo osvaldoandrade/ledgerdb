@@ -3,6 +3,8 @@
     "target": "ES2020",
     "module": "CommonJS",
     "declaration": true,
+    "types": ["node"],
+    "rootDir": "src",
     "outDir": "dist",
     "strict": true,
     "esModuleInterop": true,
