@@ -45,7 +45,7 @@ With `--json`, a command that fails prints one JSON object on stderr:
 }
 ```
 
-`retryable` is true when running the same command again can succeed without changing anything: the repository was busy, or another writer moved `main` first. A conflict that needs a decision, such as a document changed on both sides of a sync, is not retryable and carries a `details` object; for a sync conflict it lists the documents and the ref that keeps the local commits. Decide on `retryable` and `kind`, never on the message text.
+`retryable` is true when running the same command again can succeed without changing anything: the repository was busy, or another writer moved `main` first. When that writer changed the same document, running a `doc put` again replaces its version, so read the document first if that matters. A conflict that needs a decision, such as a document changed on both sides of a sync, is not retryable and carries a `details` object; for a sync conflict it lists the documents and the ref that keeps the local commits. Decide on `retryable` and `kind`, never on the message text.
 
 `doctor` is the exception: its exit code is the health of the repository (0 ok, 1 warnings, 2 critical).
 
