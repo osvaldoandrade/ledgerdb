@@ -25,8 +25,11 @@ func (e syncVanishedEntry) Info() (fs.FileInfo, error) {
 
 func TestStableFileInfosSkipsVanishedEntries(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pack-1.pack"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
+	// pack-2.pack has no index (being published, or half deleted).
+	for _, name := range []string{"pack-1.idx", "pack-1.pack", "pack-2.pack"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -39,8 +42,29 @@ func TestStableFileInfosSkipsVanishedEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stableFileInfos: %v", err)
 	}
-	if len(infos) != 1 || infos[0].Name() != "pack-1.pack" {
-		t.Fatalf("infos = %v", infos)
+	names := make([]string, 0, len(infos))
+	for _, info := range infos {
+		names = append(names, info.Name())
+	}
+	if strings.Join(names, " ") != "pack-1.idx pack-1.pack" {
+		t.Fatalf("infos = %v", names)
+	}
+
+	// Entries not sorted by name: a pack before its index is still kept.
+	reversed := make([]os.DirEntry, 0, len(entries))
+	for i := len(entries) - 1; i >= 0; i-- {
+		reversed = append(reversed, entries[i])
+	}
+	infos, err = stableFileInfos(reversed)
+	if err != nil {
+		t.Fatalf("stableFileInfos: %v", err)
+	}
+	names = names[:0]
+	for _, info := range infos {
+		names = append(names, info.Name())
+	}
+	if strings.Join(names, " ") != "pack-1.pack pack-1.idx" {
+		t.Fatalf("infos of unsorted entries = %v", names)
 	}
 }
 
