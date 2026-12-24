@@ -157,7 +157,7 @@ The default mode (`--mode state`) reads from the state tree and applies only the
 
 ### Step 5: The REPL
 
-For interactive exploration, `ledgerdb repl --repo ./ledgerdb.git` opens a session that supports SQL queries, `doc get`/`doc log` shortcuts, and `query explain` for inspecting the SQLite query plan against your indexes. The REPL is documented at [REPL and Query Explain](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-REPL-And-Query-Explain).
+For interactive exploration, `ledgerdb repl --repo ./ledgerdb.git` opens a session in which each line is a `ledgerdb` subcommand without the `ledgerdb` prefix, run against the same repository (`--repo` and `--json` carry over): `doc get tasks task_0001`, `doc log tasks task_0001`, or `query explain "<sql>"` to inspect the SQLite query plan against your indexes. The REPL does not run SQL itself; query the sidecar with the Go SDK or any SQLite client. The REPL is documented at [REPL and Query Explain](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-REPL-And-Query-Explain).
 
 This is the entire happy path. Every other command — `integrity verify`, `inspect blob`, `maintenance gc`, `maintenance snapshot`, `backup`, `restore`, `truncate` — is documented in the [SDK CLI Reference](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-CLI-Reference).
 
