@@ -87,7 +87,7 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 
 	canonicalPatch, err := s.canonicalizer.Canonicalize(ctx, patch)
 	if err != nil {
-		return PutResult{}, err
+		return PutResult{}, invalidInput(ErrInvalidJSON, err)
 	}
 
 	if s.patcher == nil {
@@ -95,7 +95,7 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 	}
 	updatedDoc, err := s.patcher.Apply(ctx, currentDoc, canonicalPatch)
 	if err != nil {
-		return PutResult{}, err
+		return PutResult{}, invalidInput(ErrInvalidPatch, err)
 	}
 
 	schemaVersion, err := validateDocument(ctx, s.schema, absRepoPath, collection, updatedDoc)

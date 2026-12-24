@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 var (
@@ -27,6 +28,17 @@ var (
 	// ErrSchemaViolation reports a document rejected by its collection schema
 	// (only collections applied with --enforce-schema validate writes).
 	ErrSchemaViolation = docapp.ErrSchemaViolation
+	// ErrInvalidJSON reports a payload or patch that is not valid JSON.
+	ErrInvalidJSON = docapp.ErrInvalidJSON
+	// ErrInvalidPatch reports a JSON Patch that is malformed or does not
+	// apply to the current document (a missing path, a failed test).
+	ErrInvalidPatch = docapp.ErrInvalidPatch
+	// ErrHeadChanged reports a write that lost a race with another writer:
+	// refs/heads/main moved on every attempt, or the document changed after
+	// the write read it. Nothing was written, and retrying can succeed; when
+	// another writer changed the same document, read it first if its changes
+	// matter, because a new Put replaces them.
+	ErrHeadChanged = domain.ErrHeadChanged
 )
 
 // SyncConflictError lists the documents changed both locally and remotely.

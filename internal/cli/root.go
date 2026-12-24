@@ -99,6 +99,8 @@ func newRootCmd() *cobra.Command {
 		newReplCmd(opts),
 	)
 	attachRegisteredCommands(cmd, opts)
+	// Flag errors of every subcommand become validation errors (exit 2).
+	cmd.SetFlagErrorFunc(markUsageError)
 
 	return cmd
 }

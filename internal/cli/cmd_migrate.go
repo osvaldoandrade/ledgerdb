@@ -78,7 +78,6 @@ run.`,
 }
 
 func newMigrateStatusCmd(opts *RootOptions) *cobra.Command {
-	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Report applied and pending migrations",
@@ -90,10 +89,9 @@ in the migrations/ directory that are still pending.`,
 			if err != nil {
 				return err
 			}
-			return writeMigrateStatusResult(cmd, result, opts.JSONOutput || asJSON)
+			return writeMigrateStatusResult(cmd, result, opts.JSONOutput)
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit JSON output")
 	return cmd
 }
 

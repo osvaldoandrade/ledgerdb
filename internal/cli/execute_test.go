@@ -48,7 +48,7 @@ func cliPutDocForTest(t *testing.T, repo, collection, id, payload string) string
 
 func TestExecuteArgsRendersErrorsLikeTheCLI(t *testing.T) {
 	code, stdout, stderr := cliInvokeForTest(t, "--json", "doc", "get")
-	if code != ExitInternal || stdout != "" {
+	if code != ExitInvalid || stdout != "" {
 		t.Fatalf("unexpected result %d %q", code, stdout)
 	}
 	var payload struct {
@@ -56,15 +56,17 @@ func TestExecuteArgsRendersErrorsLikeTheCLI(t *testing.T) {
 		Kind    string `json:"kind"`
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal([]byte(stderr), &payload); err != nil || payload.Kind != string(KindInternal) || !strings.Contains(payload.Message, "accepts 2 arg") {
+	if err := json.Unmarshal([]byte(stderr), &payload); err != nil || payload.Kind != string(KindValidation) || !strings.Contains(payload.Message, "accepts 2 arg") {
 		t.Fatalf("expected a JSON error on stderr, got %q (%v)", stderr, err)
 	}
 
-	// Unknown commands fail before flags are parsed, so (as before) the error
-	// is rendered as text even with --json.
+	// Unknown commands fail before flags are parsed; --json is still honoured.
 	code, _, stderr = cliInvokeForTest(t, "--json", "no-such-command")
-	if code != ExitInternal || !strings.Contains(stderr, `unknown command "no-such-command"`) {
+	if code != ExitInvalid {
 		t.Fatalf("unexpected unknown-command result %d %q", code, stderr)
+	}
+	if kind, msg := cliDecodeErrorForTest(t, stderr); kind != string(KindValidation) || !strings.Contains(msg, `unknown command "no-such-command"`) {
+		t.Fatalf("unexpected unknown-command error %s %q", kind, msg)
 	}
 
 	code, stdout, _ = cliInvokeForTest(t, "--version")
