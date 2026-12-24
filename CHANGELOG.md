@@ -14,6 +14,16 @@ is called out under **Storage contract**.
   and type declarations it emits are byte for byte those TypeScript 5.9 built.
   `package-lock.json` pins its dev dependencies, and a new `TypeScript SDK`
   CI job builds it, so a compiler update can no longer break it unnoticed.
+- **go-json-experiment/json v1.27.2**, which now mirrors Go 1.27's
+  `encoding/json/v2`. It produces the canonical bytes documents are hashed
+  with, and those are unchanged, so the storage contract is too. On 200,066
+  inputs, every output and every rejection was identical between the two
+  versions. The inputs were edge cases, the repository's JSON files and
+  200,000 generated documents. One-shot CLI processes keep their time and
+  peak memory, measured on macOS and Linux.
+- New tests pin the canonical bytes (`internal/infra/canonicaljson`): edge
+  cases for each rule, and a digest over 20,000 generated documents. A
+  library update or a refactoring that changes a single byte fails CI.
 
 ## v0.3.1 — 2026-12-24
 
