@@ -73,6 +73,28 @@ ledgerdb --help
 
 The first two commands print the embedded build version (`version --json` adds the commit and build date); the last prints the command tree. If `ledgerdb` is not on your `PATH` after install, the most common cause is that `~/.local/bin` or `/opt/homebrew/bin` is not in your shell profile — fix the profile, not the install.
 
+### Verifying a release
+
+Each file of a release after v0.3.0 comes with signed SLSA build provenance. Through Sigstore, GitHub signs a statement that [`release.yml`](.github/workflows/release.yml) built the file from the release tag, and keeps that statement with the repository. The commands below fail unless the file is byte for byte what that workflow built from that tag. Replace `vX.Y.Z` with the release you downloaded:
+
+```sh
+gh attestation verify ledgerdb-linux-amd64 --repo osvaldoandrade/ledgerdb \
+  --cert-identity https://github.com/osvaldoandrade/ledgerdb/.github/workflows/release.yml@refs/tags/vX.Y.Z
+```
+
+Without the GitHub CLI, check the same provenance with [cosign](https://docs.sigstore.dev/cosign/) and the release's `provenance.sigstore.json`:
+
+```sh
+cosign verify-blob-attestation --bundle provenance.sigstore.json --type slsaprovenance1 \
+  --certificate-identity https://github.com/osvaldoandrade/ledgerdb/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ledgerdb-linux-amd64
+```
+
+- **Checksums.** `SHA256SUMS.txt` names each binary `dist/<file>`. Strip the prefix to check the files you downloaded: `sed 's|dist/||' SHA256SUMS.txt | sha256sum --check --ignore-missing` (on macOS, `shasum -a 256` instead of `sha256sum`). The provenance covers `SHA256SUMS.txt` too.
+- **SBOMs.** `ledgerdb-<os>-<arch>.cdx.json` is the CycloneDX 1.6 SBOM of that binary. It lists the Go version and every module linked into it, with each module's license as detected evidence. The SBOMs are covered by the provenance too. Scanners take the file directly, for example `grype sbom:ledgerdb-linux-amd64.cdx.json` or `trivy sbom ledgerdb-linux-amd64.cdx.json`.
+- **npm.** The package is published through npm trusted publishing, with no long-lived token, and carries npm provenance from [`npm-publish.yml`](.github/workflows/npm-publish.yml). In a project that installs it, `npm audit signatures` checks the registry signature and the provenance. The binary that its postinstall downloads, `bin/ledgerdb-bin` (`.exe` on Windows) in the package directory, is the release file. The postinstall checks it against `SHA256SUMS.txt`, and `gh attestation verify` accepts it too.
+
 ## Quickstart
 
 The Quickstart creates a bare git repository, declares one collection with a schema and a couple of indexes, writes a document, reads it back, and (optionally) starts the SQLite sidecar so you can query the same document with SQL. Each step explains what is happening on disk so the commands stop being magic.
@@ -216,9 +238,15 @@ Design decisions are recorded as ADR pages in the wiki (for example [ADR: Pack r
 
 LedgerDB ships on a predictable, low-ceremony cadence.
 
-Releases are cut deliberately: pushing a `vX.Y.Z` tag (or running the release workflow manually, which computes the next patch tag) builds every platform with the version stamped into the binary, runs the full test suite, publishes the GitHub Release with `SHA256SUMS.txt`, and publishes the npm package. Merging to `main` does **not** release; every pull request runs the CI workflow (build, vet, lint, race-enabled tests, shell tests, govulncheck) and the performance gate first. The gate ([`.github/workflows/bench.yml`](.github/workflows/bench.yml)) runs the benchmarks of [`bench/gate.conf`](bench/gate.conf) on the pull request and on its base on one runner, and fails when the pull request makes LedgerDB significantly slower; every night the same comparison runs between `main` and the latest release, so small slowdowns cannot add up between releases. Every week, [`vulnerabilities.yml`](.github/workflows/vulnerabilities.yml) scans `main` and the binaries of the latest release with govulncheck. It also checks that releases are built with the newest patch of a supported Go release. Dependabot proposes dependency updates, which go through the same checks as any other pull request. Changes that touch a surface listed in the [Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract) are called out in [`CHANGELOG.md`](CHANGELOG.md).
+Releases are cut deliberately: pushing a `vX.Y.Z` tag (or running the release workflow manually, which tags the next patch version) runs the full test suite, builds every platform with the version stamped into the binary, publishes the GitHub Release with `SHA256SUMS.txt`, an SBOM per binary and signed provenance, and publishes the npm package. Merging to `main` does **not** release; every pull request runs the CI workflow (build, vet, lint, race-enabled tests, shell tests, govulncheck) and the performance gate first. The gate ([`.github/workflows/bench.yml`](.github/workflows/bench.yml)) runs the benchmarks of [`bench/gate.conf`](bench/gate.conf) on the pull request and on its base on one runner, and fails when the pull request makes LedgerDB significantly slower; every night the same comparison runs between `main` and the latest release, so small slowdowns cannot add up between releases. Every week, [`vulnerabilities.yml`](.github/workflows/vulnerabilities.yml) scans `main` and the binaries of the latest release with govulncheck. It also checks that releases are built with the newest patch of a supported Go release. Dependabot proposes dependency updates, which go through the same checks as any other pull request. Changes that touch a surface listed in the [Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract) are called out in [`CHANGELOG.md`](CHANGELOG.md).
 
-Releases are produced by [`.github/workflows/release.yml`](.github/workflows/release.yml). The workflow builds the CLI for every supported platform, attaches the binaries to a GitHub Release, and then publishes the npm package [`@osvaldoandrade/ledgerdb`](https://www.npmjs.com/package/@osvaldoandrade/ledgerdb) through [`.github/workflows/npm-publish.yml`](.github/workflows/npm-publish.yml), so that the `npm install -g` install path stays current with each tag. The npm package carries no binary: on install it downloads the one for its platform from the GitHub Release and checks it against `SHA256SUMS.txt`. A failed npm publish can therefore be retried on its own, without rebuilding the release: re-run the failed jobs of the release run, or run `gh workflow run npm-publish.yml -f tag=vX.Y.Z` for a release that is already out. The install script (`install.sh`) reads the GitHub Release feed directly, so it picks up the new binary on the same cadence.
+Releases are produced by [`.github/workflows/release.yml`](.github/workflows/release.yml), always on the release tag. A manual run on `main` only pushes the next patch tag and starts the workflow again on it. The steps are:
+
+1. A job without write access runs the tests, then [`scripts/release-build.sh`](scripts/release-build.sh). The script builds the CLI for every supported platform and writes `SHA256SUMS.txt` and a CycloneDX SBOM per binary. CI runs the same script on every pull request.
+2. A second job signs SLSA build provenance for every file and attaches the files to a GitHub Release, along with the provenance bundle.
+3. The workflow then starts [`.github/workflows/npm-publish.yml`](.github/workflows/npm-publish.yml) on the tag. It publishes the npm package [`@osvaldoandrade/ledgerdb`](https://www.npmjs.com/package/@osvaldoandrade/ledgerdb) through npm trusted publishing, with npm provenance and no npm token, so that the `npm install -g` install path stays current with each tag.
+
+The npm package carries no binary: on install it downloads the one for its platform from the GitHub Release and checks it against `SHA256SUMS.txt`. A failed npm publish can therefore be retried on its own, without rebuilding the release: run `gh workflow run npm-publish.yml --ref vX.Y.Z`. [Verifying a release](#verifying-a-release) shows how to check the provenance, checksums, SBOMs and npm package. The install script (`install.sh`) builds from source and does not use releases.
 
 The pre-v1.0 caveat applies while the series is still `0.x`: minor releases may include breaking changes. When they do, the release notes call them out explicitly and link migration guidance, and the change goes through the deprecation flow on [Deprecation Policy](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Deprecation) wherever feasible. [v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1) is the canonical statement of what v1.0 will freeze and what stays mutable. Once v1.0 is tagged, LedgerDB adopts strict semantic versioning — major bumps for any change to a frozen surface, minor bumps for additive changes, patch bumps for behaviour-preserving fixes.
 

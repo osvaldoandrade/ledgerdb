@@ -3,17 +3,28 @@
 # - push a tag vMAJOR.MINOR.PATCH (or vMAJOR.MINOR.PATCH-PRERELEASE) to release
 #   that tag;
 # - or run the workflow manually on main: it tags the next patch version and
-#   releases it in the same run (a tag pushed with GITHUB_TOKEN does not start
-#   another workflow run).
+#   starts this workflow on the new tag. A tag pushed with GITHUB_TOKEN starts
+#   no workflow run by itself.
+#
+# Either way the release runs on its tag, so every release's provenance names
+# release.yml at refs/tags/vX.Y.Z. A release takes three jobs:
+#
+# 1. build: tests, then runs scripts/release-build.sh, which builds the six
+#    binaries, SHA256SUMS.txt and a CycloneDX SBOM per binary. It has no write
+#    access and cannot sign, so the tests and the code they run cannot either.
+# 2. release: signs SLSA build provenance for every file (actions/attest:
+#    keyless, through Sigstore's public transparency log, and kept with the
+#    repository), then creates the GitHub release with the files and the
+#    provenance bundle, provenance.sigstore.json.
+# 3. npm: starts npm-publish.yml on the tag and waits for it. That workflow
+#    publishes the npm package through npm trusted publishing, without a token,
+#    and npm adds its own provenance. If only this job fails, re-running it
+#    starts the publish again without rebuilding or replacing the release.
 #
 # Binaries are stamped with their version, commit and build date
 # (`ledgerdb version`). Pre-releases are marked as such on GitHub and published
 # to npm under the `next` dist-tag so they never become the default install.
-#
-# The npm package is published by npm-publish.yml, in its own job after the
-# GitHub release. If only that job fails (an expired NPM_TOKEN, say),
-# re-running the failed jobs retries the publish without rebuilding or
-# replacing the release binaries.
+# README.md ("Verifying a release") shows how to check a release.
 
 name: Release
 
@@ -30,80 +41,112 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  cut:
+    name: tag the next patch
+    if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
-      contents: write # push the tag (manual runs) and create the GitHub release
-    outputs:
-      tag: ${{ steps.vars.outputs.tag }}
+      contents: write # push the tag
+      actions: write # start this workflow on the tag
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - name: Tag the next patch version
+        id: tag
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::manual releases run on main only (got $REF)"
+            exit 1
+          fi
+          git fetch --tags --force
+
+          # Next patch after the highest final release (pre-releases ignored).
+          latest="$(git tag -l 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V | tail -n 1 || true)"
+          if [ -z "$latest" ]; then
+            major=0
+            minor=0
+            patch=0
+          else
+            IFS='.' read -r major minor patch <<< "$latest"
+          fi
+          new_patch=$((patch + 1))
+          tag="v${major}.${minor}.${new_patch}"
+          # In case of a re-run or a race, find the next free patch number.
+          while git rev-parse -q --verify "refs/tags/$tag" >/dev/null; do
+            new_patch=$((new_patch + 1))
+            tag="v${major}.${minor}.${new_patch}"
+          done
+
+          git tag "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Release the tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml --repo "$REPO" --ref "$TAG"
+          echo "Tagged $GITHUB_SHA as $TAG and started its release in a new run of this workflow." >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+      prerelease: ${{ steps.vars.outputs.prerelease }}
+    steps:
       - name: Resolve release tag
         id: vars
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          git fetch --tags --force
-
-          if [ "$EVENT_NAME" = "push" ]; then
-            tag="$REF_NAME"
-          else
-            if [ "$REF" != "refs/heads/main" ]; then
-              echo "manual releases run on main only (got $REF)" >&2
-              exit 1
-            fi
-
-            # Next patch after the highest final release (pre-releases ignored).
-            latest="$(git tag -l 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V | tail -n 1 || true)"
-            if [ -z "$latest" ]; then
-              major=0
-              minor=0
-              patch=0
-            else
-              IFS='.' read -r major minor patch <<< "$latest"
-            fi
-
-            new_patch=$((patch + 1))
-            tag="v${major}.${minor}.${new_patch}"
-
-            # In case of a re-run or a race, find the next free patch number.
-            while git rev-parse -q --verify "refs/tags/$tag" >/dev/null; do
-              new_patch=$((new_patch + 1))
-              tag="v${major}.${minor}.${new_patch}"
-            done
-          fi
-
           # The tag reaches shell commands, ldflags and the npm job: accept only
           # semantic versions.
-          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "tag $tag is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag $TAG is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])"
             exit 1
           fi
           prerelease=false
-          if [[ "$tag" == *-* ]]; then
+          if [[ "$TAG" == *-* ]]; then
             prerelease=true
           fi
-
           {
-            echo "tag=$tag"
+            echo "tag=$TAG"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The tags let the go command stamp the release version into the
+          # build information of the binaries.
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           # The toolchain line of go.mod names the Go that builds releases; the
           # weekly vulnerability scan reports when a newer patch is out. Build
-          # from a clean module cache: this job can write to the repository.
+          # from a clean module cache.
           go-version-file: go.mod
           check-latest: true
           cache: false
@@ -111,82 +154,113 @@ jobs:
       - name: Test
         run: go test -count=1 ./...
 
-      - name: Build binaries
-        shell: bash
+      - name: Build the binaries, checksums and SBOMs
         env:
           TAG: ${{ steps.vars.outputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
+        run: scripts/release-build.sh "$TAG"
 
-          # Stamp `ledgerdb version` (internal/buildinfo). HEAD is the commit
-          # being released (GITHUB_SHA) for both triggers.
-          buildinfo=github.com/osvaldoandrade/ledgerdb/internal/buildinfo
-          commit="$(git rev-parse HEAD)"
-          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ldflags="-s -w -X ${buildinfo}.Version=${TAG} -X ${buildinfo}.Commit=${commit} -X ${buildinfo}.Date=${build_date}"
-
-          CMD="ledgerdb"
-          for GOOS in linux darwin windows; do
-            for GOARCH in amd64 arm64; do
-              ext=""
-              if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-              echo "Building $CMD $GOOS/$GOARCH"
-              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-                go build -trimpath -ldflags "$ldflags" \
-                -o "dist/${CMD}-${GOOS}-${GOARCH}${ext}" \
-                "./cmd/${CMD}"
-            done
-          done
-
-      - name: Verify version stamp
-        shell: bash
-        env:
-          TAG: ${{ steps.vars.outputs.tag }}
-        run: |
-          set -euo pipefail
-          native="./dist/ledgerdb-$(go env GOHOSTOS)-$(go env GOHOSTARCH)"
-          got="$("$native" version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
-          if [ "$got" != "$TAG" ]; then
-            echo "binary reports version $got, expected $TAG" >&2
-            exit 1
-          fi
-
-      - name: Checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum dist/* > dist/SHA256SUMS.txt
-          else
-            shasum -a 256 dist/* > dist/SHA256SUMS.txt
-          fi
-
-      - name: Create and push tag
-        if: github.event_name == 'workflow_dispatch'
-        shell: bash
-        env:
-          TAG: ${{ steps.vars.outputs.tag }}
-        run: |
-          set -euo pipefail
-          git tag "$TAG"
-          git push origin "$TAG"
-
-      - name: GitHub Release
-        # Third-party actions are pinned to a commit; Dependabot updates the pin.
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+      - name: Keep dist for the release job
+        uses: actions/upload-artifact@v7
         with:
-          tag_name: ${{ steps.vars.outputs.tag }}
-          name: ${{ steps.vars.outputs.tag }}
-          prerelease: ${{ steps.vars.outputs.prerelease == 'true' }}
-          generate_release_notes: true
-          files: |
-            dist/*
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # sign the provenance through Sigstore
+      attestations: write # keep the provenance with the repository
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Sign build provenance
+        id: provenance
+        uses: actions/attest@v4
+        with:
+          # One SLSA provenance statement for every file of the release.
+          subject-path: |
+            dist/ledgerdb-*
+            dist/SHA256SUMS.txt
+
+      - name: Create the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cp "$BUNDLE" dist/provenance.sigstore.json
+
+          identity="https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG"
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "## Verify this release"
+            echo
+            echo "Every file below was built and signed by [release.yml](https://github.com/$REPO/blob/$TAG/.github/workflows/release.yml) at $TAG. Check a download with the GitHub CLI:"
+            echo
+            echo '```sh'
+            echo "gh attestation verify ledgerdb-linux-amd64 --repo $REPO \\"
+            echo "  --cert-identity $identity"
+            echo '```'
+            echo
+            echo "\`provenance.sigstore.json\` is the signed provenance, for checking without GitHub (cosign). \`ledgerdb-<os>-<arch>.cdx.json\` is the CycloneDX SBOM of each binary: its Go version and the modules linked into it. [Verifying a release](https://github.com/$REPO#verifying-a-release) covers checksums, cosign, the SBOMs and the npm package."
+            echo
+          } > "$notes"
+
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
+            --notes-file "$notes" --generate-notes "${flags[@]}" dist/*
 
   npm:
-    needs: release
-    uses: ./.github/workflows/npm-publish.yml
-    with:
-      tag: ${{ needs.release.outputs.tag }}
-    secrets:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    name: npm
+    needs: [build, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: write # start npm-publish.yml and follow its run
+    steps:
+      - name: Publish the npm package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # npm trusts npm-publish.yml, and npm checks the workflow that
+          # started the run, so it runs on its own rather than as a reusable
+          # workflow of this one.
+          out="$(gh workflow run npm-publish.yml --repo "$REPO" --ref "$TAG" 2>&1)"
+          echo "$out"
+          run_id="$(printf '%s\n' "$out" | grep -Eo '/actions/runs/[0-9]+' | tail -n 1 | grep -Eo '[0-9]+$' || true)"
+          # Older gh releases do not print the run they created: look it up.
+          for _ in $(seq 1 12); do
+            if [ -n "$run_id" ]; then
+              break
+            fi
+            sleep 5
+            run_id="$(gh run list --repo "$REPO" --workflow npm-publish.yml --event workflow_dispatch \
+              --branch "$TAG" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::could not find the npm-publish.yml run started for $TAG"
+            exit 1
+          fi
+          echo "npm publish of $TAG: https://github.com/$REPO/actions/runs/$run_id" >> "$GITHUB_STEP_SUMMARY"
+          gh run watch "$run_id" --repo "$REPO" --exit-status --interval 15

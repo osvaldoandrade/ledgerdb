@@ -94,6 +94,9 @@ jobs:
           # govulncheck sees their Go version, modules and reachable symbols.
           status=0
           for bin in dist/ledgerdb-*; do
+            # Skip the SBOMs (ledgerdb-<os>-<arch>.cdx.json) that newer releases
+            # carry next to each binary.
+            case "$bin" in *.json) continue ;; esac
             echo "::group::$bin"
             if govulncheck -mode binary "$bin"; then
               echo "- \`$(basename "$bin")\` of $TAG: no vulnerability found" >>"$GITHUB_STEP_SUMMARY"
