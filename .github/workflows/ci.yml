@@ -13,6 +13,10 @@
 #   govulncheck  known vulnerabilities reachable from our code, analysed with the
 #                toolchain from go.mod, the one release binaries are built with.
 #   installers   unit tests of the npm postinstall download scripts.
+#   TypeScript SDK
+#                builds packages/sdk-typescript from its lockfile with the
+#                TypeScript release it pins, so a compiler update cannot break
+#                the SDK unnoticed.
 #   release build
 #                scripts/release-build.sh with a made-up version: the six
 #                binaries, SHA256SUMS.txt and the SBOMs a release would get,
@@ -213,6 +217,27 @@ jobs:
           node-version: 22
       - name: Postinstall script tests
         run: node --test npm/ledgerdb/test/postinstall.test.js packages/sdk-typescript/test/postinstall.test.js
+
+  sdk-typescript:
+    name: TypeScript SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/sdk-typescript
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # --ignore-scripts: the package's own postinstall downloads the CLI.
+      - name: Install the dev dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build
+        run: npm run build
 
   release-build:
     name: release build

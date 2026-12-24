@@ -7,6 +7,14 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+### Changed
+
+- **The TypeScript SDK builds with TypeScript 7.** Its `tsconfig.json` sets
+  `rootDir` and `types`, which TypeScript 6 stopped inferring. The JavaScript
+  and type declarations it emits are byte for byte those TypeScript 5.9 built.
+  `package-lock.json` pins its dev dependencies, and a new `TypeScript SDK`
+  CI job builds it, so a compiler update can no longer break it unnoticed.
+
 ## v0.3.1 — 2026-12-24
 
 ### Upgrading from v0.3.0
