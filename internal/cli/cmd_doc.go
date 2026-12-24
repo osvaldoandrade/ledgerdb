@@ -38,7 +38,18 @@ func newDocPutCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "put <collection> <doc_id>",
 		Short: "Write a document snapshot",
-		Args:  cobra.ExactArgs(2),
+		Long: `Write the whole document, from --payload (inline JSON) or --file.
+
+The JSON is canonicalized (members sorted as in RFC 8785, numbers kept as
+written) and stored as a TxV3 transaction whose parent is the document's
+previous transaction. The commit moves main with a compare-and-swap: when
+another writer moved main first, the write is retried with backoff, and the
+command exits 4 (retryable) if it keeps losing. A collection that enforces
+its schema rejects a document that does not validate (exit 2).
+
+By default the write fetches origin first and syncs afterwards (see --sync).
+With --json it prints {"commit", "tx_hash", "tx_id"}.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data, err := readJSONInput("payload", payload, payloadFile)
 			if err != nil {
@@ -77,7 +88,11 @@ func newDocGetCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <collection> <doc_id>",
 		Short: "Read a document state",
-		Args:  cobra.ExactArgs(2),
+		Long: `Print the current version of a document, as canonical JSON. It is read
+from the state/ tree, or rebuilt from the transaction stream when the
+document has no state entry. A deleted or unknown document exits 3 (not
+found). With --json it prints {"doc", "tx_hash", "tx_id", "op"}.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := docapp.NewGetService(newGitStore(opts), txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, opts.StreamLayout)
 			result, err := service.Get(cmd.Context(), opts.RepoPath, args[0], args[1])
@@ -95,7 +110,15 @@ func newDocPatchCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "patch <collection> <doc_id>",
 		Short: "Apply a JSON Patch delta",
-		Args:  cobra.ExactArgs(2),
+		Long: `Apply a JSON Patch (RFC 6902), from --ops (inline JSON array) or --file, to
+the current document. The patch is stored as a transaction linked to the
+previous one, and the state/ tree receives the patched document, so reads
+do not replay it. A collection that enforces its schema rejects a result
+that does not validate (exit 2).
+
+By default the write fetches origin first and syncs afterwards (see --sync).
+With --json it prints {"commit", "tx_hash", "tx_id"}.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data, err := readJSONInput("ops", ops, opsFile)
 			if err != nil {
@@ -135,7 +158,13 @@ func newDocDeleteCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "delete <collection> <doc_id>",
 		Short: "Delete a document (tombstone)",
-		Args:  cobra.ExactArgs(2),
+		Long: `Delete a document by writing a tombstone transaction. Nothing is erased:
+"ledgerdb doc log" still lists every revision, and "ledgerdb doc revert"
+can bring the document back. "ledgerdb doc get" then exits 3 (not found).
+
+By default the write fetches origin first and syncs afterwards (see --sync).
+With --json it prints {"commit", "tx_hash", "tx_id"}.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			idGen := ident.NewULIDGenerator()
 			store := newGitStore(opts)
@@ -167,7 +196,14 @@ func newDocRevertCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "revert <collection> <doc_id>",
 		Short: "Revert a document to a previous transaction",
-		Args:  cobra.ExactArgs(2),
+		Long: `Write a new revision whose content is the document as of an earlier
+transaction, named by --tx-id or --tx-hash (see "ledgerdb doc log").
+History is never rewritten: reverting to a tombstone deletes the document
+again, and reverting to any other transaction writes it in full.
+
+By default the write fetches origin first and syncs afterwards (see --sync).
+With --json it prints {"commit", "tx_hash", "tx_id"}.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			idGen := ident.NewULIDGenerator()
 			store := newGitStore(opts)
@@ -207,7 +243,12 @@ func newDocLogCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "log <collection> <doc_id>",
 		Short: "Show document history",
-		Args:  cobra.ExactArgs(2),
+		Long: `List the transactions of a document, newest first, with the tx_hash, tx_id,
+parent_hash, timestamp (Unix nanoseconds) and op of each. A page holds at
+most --limit entries; when the history goes on, the output carries a
+next_cursor to pass as --cursor for the next page. With --json it prints
+{"entries": [...], "next_cursor"}.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := docapp.NewLogService(newGitStore(opts), txv3.Decoder{}, hash.SHA256{}, opts.StreamLayout)
 			page, err := service.LogPaginated(cmd.Context(), opts.RepoPath, args[0], args[1], docapp.LogOptions{

@@ -17,6 +17,14 @@ func newStatsCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "stats",
 		Short: "Show repository operational summary",
+		Long: `Summarize the repository: disk usage, git objects (loose objects and packs),
+the manifest, per collection the number of documents, the time of the last
+write and the average and maximum chain depth (sampled over part of the
+streams), and how far main is ahead of or behind origin's main.
+
+A deep chain means reads replay many transactions: run "ledgerdb
+maintenance snapshot". Many loose objects or packs call for "ledgerdb
+maintenance run"; "ledgerdb doctor" checks both.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := statsapp.NewService(newGitStore(opts), txv3.Decoder{})
 			result, err := service.Stats(cmd.Context(), opts.RepoPath, statsapp.Options{

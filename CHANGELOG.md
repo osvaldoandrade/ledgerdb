@@ -7,7 +7,27 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+### Added
+
+- **The CLI reference is generated from the commands themselves.**
+  `go run ./internal/tools/clidoc -version vX.Y.Z` renders the wiki page
+  [SDK CLI Reference](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-CLI-Reference)
+  from the command tree: every command, flag, default, required flag and
+  environment variable, plus exit codes and the error JSON. The release
+  workflow renders it from the tagged source and publishes it to the wiki for
+  every final release, so the page always matches the latest release. Tests
+  fail when a command or flag has no description, or when the code reads a
+  `LEDGERDB_*` variable that the page does not document.
+- `--help` of 22 commands that had only a one-line summary now explains what
+  they do (`init`, `clone`, `status`, `push`, `collection apply`, every `doc`
+  command, `index sync`, `inspect blob`, `maintenance snapshot`, `stats`,
+  `diff`, `migrate`, `query explain`, `repl`, `schema scaffold`, `version`).
+
 ### Changed
+
+- The `wiki/` folder is gone again: as decided in #128, the GitHub wiki is
+  the only source of the documentation, and the pages the folder held were
+  identical to the published ones.
 
 - **The TypeScript SDK builds with TypeScript 7.** Its `tsconfig.json` sets
   `rootDir` and `types`, which TypeScript 6 stopped inferring. The JavaScript

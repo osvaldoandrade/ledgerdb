@@ -24,7 +24,21 @@ func newCollectionApplyCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "apply <name>",
 		Short: "Create or update a collection schema",
-		Args:  cobra.ExactArgs(1),
+		Long: `Create or update a collection. --schema is checked to be a valid JSON Schema
+and stored as the collection's schema. --indexes declares the fields the
+SQLite sidecar indexes: a comma-separated list of fields, or a JSON array of
+{"name", "fields", "unique"} objects for composite and unique indexes. A
+unique index does not block indexing: duplicates are recorded in the
+sidecar's ledger_index_violations table.
+
+Writes are not validated against the schema unless the collection enforces
+it: --enforce-schema=true makes every put, patch and revert validate the
+resulting document, --enforce-schema=false stops it, and leaving the flag
+out keeps the current setting.
+
+The definition is stored in collections/<name>/ in the repository directory,
+outside the git history: backups include it, but clones do not.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := newGitStore(opts)
 			service := collectionapp.NewService(store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
