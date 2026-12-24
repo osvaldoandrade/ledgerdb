@@ -215,11 +215,12 @@ func closePackDescriptors(repo *git.Repository) {
 // stays the reference implementation.
 //
 // go-git loads pack indexes once; when another process repacks (moving loose
-// objects into a new pack and deleting the loose copies) an object lookup made
-// through the stale indexes misses. On a miss, if the set of packfiles changed,
-// the indexes are reloaded and the lookup is retried once (the direct reader
-// rescans the pack directory itself). All access to a cached handle happens
-// under the handle mutex.
+// objects into a new pack and deleting the loose copies) or compacts packs, an
+// object lookup made through the stale indexes misses, or finds the pack it
+// names deleted. Then, if the set of packfiles changed, the indexes are
+// reloaded and the lookup is retried, for as long as the set keeps changing
+// (at most maxPackRefreshes times, like the direct reader's rescans). All
+// access to a cached handle happens under the handle mutex.
 type reindexingStorage struct {
 	*filesystem.Storage
 	stamp string
@@ -250,13 +251,39 @@ func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 		}
 		// Alternates, or data the direct reader does not handle: go-git
 		// decides.
-		s.fallbacks.Add(1)
+		s.fellBack(h, err)
 	}
 	obj, err := s.Storage.EncodedObject(t, h)
-	if packsMayHaveChanged(err) && s.refreshPacks() {
-		return s.Storage.EncodedObject(t, h)
+	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(); refreshes++ {
+		if testHookGoGitRetry != nil {
+			testHookGoGitRetry()
+		}
+		obj, err = s.Storage.EncodedObject(t, h)
 	}
 	return obj, err
+}
+
+// maxPackRefreshes bounds how often one go-git lookup reloads the pack
+// indexes. A reload follows a failed lookup only when the set of packfiles
+// changed since the last load, so the bound is reached only while packs keep
+// being replaced: a lookup that raced two compactions found the pack named by
+// the indexes it had just reloaded deleted as well.
+const maxPackRefreshes = 8
+
+// Test hooks: testHookGoGitRetry runs before each go-git lookup retried after
+// a reload of the pack indexes; testHookFallback sees each lookup the direct
+// reader handed to go-git, with the direct reader's error.
+var (
+	testHookGoGitRetry func()
+	testHookFallback   func(h plumbing.Hash, err error)
+)
+
+// fellBack counts a lookup the direct reader handed to go-git.
+func (s *reindexingStorage) fellBack(h plumbing.Hash, err error) {
+	s.fallbacks.Add(1)
+	if testHookFallback != nil {
+		testHookFallback(h, err)
+	}
 }
 
 // packsMayHaveChanged reports whether a go-git lookup failed in a way a
@@ -306,11 +333,11 @@ func (s *reindexingStorage) HasEncodedObject(h plumbing.Hash) error {
 		case err == nil && !s.alternates:
 			return plumbing.ErrObjectNotFound
 		}
-		s.fallbacks.Add(1)
+		s.fellBack(h, err)
 	}
 	err := s.Storage.HasEncodedObject(h)
-	if packsMayHaveChanged(err) && s.refreshPacks() {
-		return s.Storage.HasEncodedObject(h)
+	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(); refreshes++ {
+		err = s.Storage.HasEncodedObject(h)
 	}
 	return err
 }
@@ -325,11 +352,11 @@ func (s *reindexingStorage) EncodedObjectSize(h plumbing.Hash) (int64, error) {
 		case errors.Is(err, plumbing.ErrObjectNotFound) && !s.alternates:
 			return 0, err
 		}
-		s.fallbacks.Add(1)
+		s.fellBack(h, err)
 	}
 	size, err := s.Storage.EncodedObjectSize(h)
-	if packsMayHaveChanged(err) && s.refreshPacks() {
-		return s.Storage.EncodedObjectSize(h)
+	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(); refreshes++ {
+		size, err = s.Storage.EncodedObjectSize(h)
 	}
 	return size, err
 }

@@ -121,6 +121,21 @@ is called out under **Storage contract**.
   - CI caught it as an intermittent failure of
     `TestCompactionRunsAlongsideWriters`, where one of four concurrent writers
     failed with `read main commit: object not found`.
+- **A read or a write could also fail with "packfile not found" while
+  another process compacted packs, as seen on Windows.** LedgerDB reads packs
+  with its own reader and hands what that reader cannot answer to go-git;
+  `sync` and `push` read through go-git. Two cases broke go-git's lookups:
+  - A pack file without its index. Windows refuses to delete a file that
+    another process has open, so a compaction could delete a merged pack's
+    index but not its pack file. git and LedgerDB's reader ignore such a
+    pack. go-git loaded the index of every pack file it listed, so every
+    packed read failed. It now ignores a pack file without its index, as git
+    does.
+  - Two compactions during one lookup. go-git reloaded the pack indexes and
+    tried again only once. It now tries again for as long as the set of
+    packs keeps changing, at most 8 times, as LedgerDB's reader does.
+  - CI caught it as an intermittent failure of the same test on Windows,
+    where a writer failed with `read main commit: packfile not found`.
 - `go.mod` and `go.sum` were not tidy. They carried an unused
   `golang.org/x/exp` requirement and stale checksums.
 - `SECURITY.md` named 0.2.x as the supported line. Security fixes go to the

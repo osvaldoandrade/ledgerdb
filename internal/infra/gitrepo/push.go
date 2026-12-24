@@ -308,7 +308,8 @@ func openStableRepo(repoPath string) (*git.Repository, error) {
 }
 
 // stableDirFS is a billy filesystem whose ReadDir skips entries removed
-// between listing the directory and reading their metadata.
+// between listing the directory and reading their metadata, and pack files
+// without their index (see stableFileInfos).
 type stableDirFS struct {
 	billy.Filesystem
 }
@@ -325,9 +326,32 @@ func (fs stableDirFS) ReadDir(dir string) ([]os.FileInfo, error) {
 	return stableFileInfos(entries)
 }
 
+// stableFileInfos returns the metadata of entries. It skips entries removed
+// since the listing, and every pack-<hash>.pack whose pack-<hash>.idx is not
+// listed with it.
+//
+// A pack file without its index is one git is still publishing (git renames
+// the index last), one being deleted, or one left behind when its deletion
+// removed the index but not the pack file: Windows refuses to delete a file
+// that another process has open. git and packread ignore such a pack. go-git
+// lists packs by their .pack file and loads the index of every pack it lists
+// before its first packed read, so one pack without an index made every
+// packed read through the handle fail with "packfile not found".
+//
+// os.ReadDir sorts entries by name, so a pack's .idx comes before its .pack,
+// with only files of the same pack in between: the check costs a string
+// comparison. Entries in another order are searched.
 func stableFileInfos(entries []os.DirEntry) ([]os.FileInfo, error) {
 	infos := make([]os.FileInfo, 0, len(entries))
+	idxBase := "" // pack-<hash> of the last index listed
 	for _, entry := range entries {
+		if name := entry.Name(); strings.HasPrefix(name, "pack-") {
+			if base, ok := strings.CutSuffix(name, ".idx"); ok {
+				idxBase = base
+			} else if base, ok := strings.CutSuffix(name, ".pack"); ok && base != idxBase && !hasEntry(entries, base+".idx") {
+				continue
+			}
+		}
 		info, err := entry.Info()
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -338,4 +362,14 @@ func stableFileInfos(entries []os.DirEntry) ([]os.FileInfo, error) {
 		infos = append(infos, info)
 	}
 	return infos, nil
+}
+
+// hasEntry reports whether entries holds a file called name.
+func hasEntry(entries []os.DirEntry, name string) bool {
+	for _, entry := range entries {
+		if entry.Name() == name {
+			return true
+		}
+	}
+	return false
 }

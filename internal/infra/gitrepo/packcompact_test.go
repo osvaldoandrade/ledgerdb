@@ -210,6 +210,34 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 	if err := newDurabilityStore(DurabilityRelaxed).Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
+	// On a failure, report what the direct pack reader handed to go-git and
+	// what the pack directory held: the interleavings this test catches are
+	// rare, and mostly seen on Windows.
+	var fallbacks struct {
+		sync.Mutex
+		errs []string
+	}
+	testHookFallback = func(h plumbing.Hash, err error) {
+		fallbacks.Lock()
+		defer fallbacks.Unlock()
+		fallbacks.errs = append(fallbacks.errs, fmt.Sprintf("%s: %v", h, err))
+	}
+	t.Cleanup(func() { testHookFallback = nil })
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		fallbacks.Lock()
+		t.Logf("lookups handed to go-git: %d %q", len(fallbacks.errs), fallbacks.errs)
+		fallbacks.Unlock()
+		if entries, err := os.ReadDir(filepath.Join(repoDir, "objects", "pack")); err == nil {
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			t.Logf("objects/pack: %v", names)
+		}
+	}()
 	const writers, perWriter = 4, 30
 	var wg sync.WaitGroup
 	errs := make(chan error, writers)
