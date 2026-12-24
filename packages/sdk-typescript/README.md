@@ -37,6 +37,28 @@ resolved against the working directory of the Node process, not against the
 repository the CLI runs in. The sidecar defaults to `index.db` inside the
 repository.
 
+## Document history
+
+`log()` resolves with every transaction of a document, newest first. The CLI
+returns a history in pages, 100 transactions each unless a limit is given;
+`log()` follows the cursor of each page until it reaches the first
+transaction of the document.
+
+To read a long history one page at a time, use `logPage()`. Pass the
+`nextCursor` of a page as `cursor` to get the next one; the last page has no
+`nextCursor`.
+
+```ts
+let cursor: string | undefined;
+do {
+  const page = await client.logPage("tasks", "task_0001", { limit: 500, cursor });
+  for (const entry of page.entries) {
+    console.log(entry.tx_id, entry.op);
+  }
+  cursor = page.nextCursor;
+} while (cursor);
+```
+
 ## Resident mode
 
 By default the client starts one `ledgerdb serve --stdio` process on first use
