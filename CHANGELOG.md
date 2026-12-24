@@ -7,6 +7,16 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+## v0.3.1 — 2026-12-24
+
+### Upgrading from v0.3.0
+
+Replace the binary or update the npm package. Nothing in the
+[Storage Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Storage-Contract)
+changes: the repository format, the sidecar schema and the CLI's JSON output
+are those of v0.3.0. This is the first release whose files can be verified
+(README, "Verifying a release").
+
 ### Added
 
 - **Performance gate on every pull request** (`.github/workflows/bench.yml`,
@@ -81,6 +91,10 @@ is called out under **Storage contract**.
   sides with the local Go instead.
 - Third-party actions in the workflows are pinned to a commit SHA, and
   Dependabot updates the pin.
+- Dependency updates: go-git 5.19.5, prometheus/client_golang 1.25.0,
+  protobuf 1.36.12, pflag 1.1.0 and ulid 2.1.2. In the performance gate the
+  time per operation fell 2.4% in geometric mean, and one-shot `doc get` and
+  `doc put` processes peak at 5–6% less memory.
 - **The npm package is published without a token.** `npm-publish.yml`
   authenticates through npm trusted publishing (OIDC), and npm adds
   provenance to each version. It runs on its own, on the release tag. To retry
