@@ -216,7 +216,7 @@ jobs:
         with:
           node-version: 22
       - name: Postinstall script tests
-        run: node --test npm/ledgerdb/test/postinstall.test.js packages/sdk-typescript/test/postinstall.test.js
+        run: node --test npm/ledgerdb/test/postinstall.test.js packages/sdk-typescript/test/postinstall.test.js packages/sdk-typescript/test/version.test.js
 
   sdk-typescript:
     name: TypeScript SDK

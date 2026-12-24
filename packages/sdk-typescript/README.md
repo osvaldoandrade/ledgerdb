@@ -87,7 +87,9 @@ rejects when the repository cannot be inspected.
 
 ## Binary download
 
-The postinstall script downloads a release asset named:
+The postinstall script downloads the CLI of the package's own version:
+version X.Y.Z installs the binary of release vX.Y.Z. The release asset is
+named:
 
 ```
 ledgerdb-<platform>-<arch>
