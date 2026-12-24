@@ -104,7 +104,7 @@ afterwards (see --sync).`,
 			})
 		},
 	}
-	cmd.Flags().IntVar(&threshold, "threshold", 50, "Minimum tx chain length to snapshot")
+	cmd.Flags().IntVar(&threshold, "threshold", 50, "Snapshot a document when a read would replay more than this many transactions")
 	cmd.Flags().IntVar(&max, "max", 0, "Maximum snapshots to create (0 = unlimited)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report snapshot candidates without writing")
 	return cmd
