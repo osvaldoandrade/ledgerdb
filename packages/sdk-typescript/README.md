@@ -32,6 +32,11 @@ await client.indexSync();
 client.startIndexWatch();
 ```
 
+Relative paths (`repoPath`, and `dbPath` wherever an option takes one) are
+resolved against the working directory of the Node process, not against the
+repository the CLI runs in. The sidecar defaults to `index.db` inside the
+repository.
+
 ## Resident mode
 
 By default the client starts one `ledgerdb serve --stdio` process on first use

@@ -236,12 +236,15 @@ export class LedgerDBClient {
     if (!cfg.repoPath || cfg.repoPath.trim() === "") {
       throw new Error("repoPath is required");
     }
-    this.repoPath = cfg.repoPath;
+    // The CLI runs in the repository directory and would resolve a relative
+    // path against it: resolve paths here, against this process's working
+    // directory.
+    this.repoPath = path.resolve(cfg.repoPath);
     this.binaryPath = cfg.binaryPath || resolveBinaryPath();
     this.env = { ...process.env, ...(cfg.env || {}) };
     this.autoSync = cfg.autoSync !== false;
     this.index = {
-      dbPath: cfg.index?.dbPath || path.join(cfg.repoPath, "index.db"),
+      dbPath: cfg.index?.dbPath ? path.resolve(cfg.index.dbPath) : path.join(this.repoPath, "index.db"),
       mode: cfg.index?.mode || "state",
       intervalMs: cfg.index?.intervalMs ?? 1000,
       jitterMs: cfg.index?.jitterMs ?? 0,
@@ -319,7 +322,7 @@ export class LedgerDBClient {
       args.push("--fsck");
     }
     if (!options?.skipIndex) {
-      args.push("--db", options?.dbPath || this.index.dbPath);
+      args.push("--db", path.resolve(options?.dbPath || this.index.dbPath));
     }
     if (options?.lockTimeoutMs && options.lockTimeoutMs > 0) {
       args.push("--lock-timeout", `${options.lockTimeoutMs}ms`);
@@ -335,7 +338,7 @@ export class LedgerDBClient {
     const args = [...this.baseArgs(false, true), "doctor"];
     const dbPath = options?.dbPath || (fs.existsSync(this.index.dbPath) ? this.index.dbPath : undefined);
     if (dbPath) {
-      args.push("--db", dbPath);
+      args.push("--db", path.resolve(dbPath));
     }
     let stdout: string;
     try {
@@ -476,7 +479,7 @@ export class LedgerDBClient {
 
   private buildIndexArgs(subcommand: "sync" | "watch", overrides?: IndexConfig): string[] {
     const cfg = { ...this.index, ...(overrides || {}) };
-    const args = ["index", subcommand, "--db", cfg.dbPath, "--mode", cfg.mode];
+    const args = ["index", subcommand, "--db", path.resolve(cfg.dbPath), "--mode", cfg.mode];
 
     if (subcommand === "watch") {
       if (cfg.intervalMs <= 0) {
