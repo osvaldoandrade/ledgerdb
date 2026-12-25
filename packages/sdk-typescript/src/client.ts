@@ -68,6 +68,20 @@ export interface LogEntry {
   op: string;
 }
 
+export interface LogPageOptions {
+  /** Maximum entries in the page (`doc log --limit`). Default: the binary's default, 100. */
+  limit?: number;
+  /** `nextCursor` of the previous page. Omit it for the first page, which starts at the newest transaction. */
+  cursor?: string;
+}
+
+/** One page of a document's history, newest transaction first. */
+export interface LogPage {
+  entries: LogEntry[];
+  /** Pass it as `cursor` to get the next page; absent on the last page. */
+  nextCursor?: string;
+}
+
 export interface IndexSyncResult {
   reset: boolean;
   fetched: boolean;
@@ -200,6 +214,13 @@ export class LedgerDBCommandError extends Error {
 }
 
 const DEFAULT_RESIDENT_STARTUP_TIMEOUT_MS = 10000;
+/**
+ * Entries per page when log() follows a cursor (`doc log --limit`). Each
+ * page costs a call, so long histories are read in large pages. At about
+ * 300 bytes of JSON per entry, a page is about 1.5 MiB, well below the
+ * 10 MiB maxBuffer of one process per call.
+ */
+const LOG_PAGE_LIMIT = 5000;
 /** After this many unexpected exits the client stops restarting the server. */
 const MAX_RESIDENT_RESTARTS = 3;
 
@@ -236,12 +257,15 @@ export class LedgerDBClient {
     if (!cfg.repoPath || cfg.repoPath.trim() === "") {
       throw new Error("repoPath is required");
     }
-    this.repoPath = cfg.repoPath;
+    // The CLI runs in the repository directory and would resolve a relative
+    // path against it: resolve paths here, against this process's working
+    // directory.
+    this.repoPath = path.resolve(cfg.repoPath);
     this.binaryPath = cfg.binaryPath || resolveBinaryPath();
     this.env = { ...process.env, ...(cfg.env || {}) };
     this.autoSync = cfg.autoSync !== false;
     this.index = {
-      dbPath: cfg.index?.dbPath || path.join(cfg.repoPath, "index.db"),
+      dbPath: cfg.index?.dbPath ? path.resolve(cfg.index.dbPath) : path.join(this.repoPath, "index.db"),
       mode: cfg.index?.mode || "state",
       intervalMs: cfg.index?.intervalMs ?? 1000,
       jitterMs: cfg.index?.jitterMs ?? 0,
@@ -275,9 +299,47 @@ export class LedgerDBClient {
     return this.execJson<PutResult>(["doc", "delete", collection, docId], true);
   }
 
+  /**
+   * Every transaction of the document, newest first. The binary returns the
+   * history in pages; this follows `next_cursor` until the history is
+   * complete. The first page has the binary's default size, so a history
+   * that fits in it costs one call, and binaries older than v0.2.12, which
+   * print the whole history and have no `--limit`, keep working. Each later
+   * page holds LOG_PAGE_LIMIT entries.
+   */
   async log(collection: string, docId: string): Promise<LogEntry[]> {
-    const result = await this.execJson<{ entries: LogEntry[] }>(["doc", "log", collection, docId], false);
-    return result.entries || [];
+    let page = await this.logPage(collection, docId);
+    const entries = page.entries;
+    while (page.nextCursor) {
+      const cursor = page.nextCursor;
+      page = await this.logPage(collection, docId, { limit: LOG_PAGE_LIMIT, cursor });
+      if (page.nextCursor === cursor) {
+        // The binary did not move past the cursor: following it would never end.
+        throw new Error(`ledgerdb doc log returned the cursor it was given (${cursor})`);
+      }
+      entries.push(...page.entries);
+    }
+    return entries;
+  }
+
+  /**
+   * One page of the document's history, newest first (`doc log --limit
+   * --cursor`). Pass `nextCursor` back as `cursor` until a page has none.
+   */
+  async logPage(collection: string, docId: string, opts?: LogPageOptions): Promise<LogPage> {
+    const args = ["doc", "log", collection, docId];
+    if (opts?.limit !== undefined && opts.limit > 0) {
+      args.push("--limit", String(opts.limit));
+    }
+    if (opts?.cursor) {
+      args.push("--cursor", opts.cursor);
+    }
+    const result = await this.execJson<{ entries?: LogEntry[]; next_cursor?: string }>(args, false);
+    const page: LogPage = { entries: result.entries || [] };
+    if (result.next_cursor) {
+      page.nextCursor = result.next_cursor;
+    }
+    return page;
   }
 
   async revert(collection: string, docId: string, opts: { txId?: string; txHash?: string }): Promise<PutResult> {
@@ -319,7 +381,7 @@ export class LedgerDBClient {
       args.push("--fsck");
     }
     if (!options?.skipIndex) {
-      args.push("--db", options?.dbPath || this.index.dbPath);
+      args.push("--db", path.resolve(options?.dbPath || this.index.dbPath));
     }
     if (options?.lockTimeoutMs && options.lockTimeoutMs > 0) {
       args.push("--lock-timeout", `${options.lockTimeoutMs}ms`);
@@ -335,7 +397,7 @@ export class LedgerDBClient {
     const args = [...this.baseArgs(false, true), "doctor"];
     const dbPath = options?.dbPath || (fs.existsSync(this.index.dbPath) ? this.index.dbPath : undefined);
     if (dbPath) {
-      args.push("--db", dbPath);
+      args.push("--db", path.resolve(dbPath));
     }
     let stdout: string;
     try {
@@ -476,7 +538,7 @@ export class LedgerDBClient {
 
   private buildIndexArgs(subcommand: "sync" | "watch", overrides?: IndexConfig): string[] {
     const cfg = { ...this.index, ...(overrides || {}) };
-    const args = ["index", subcommand, "--db", cfg.dbPath, "--mode", cfg.mode];
+    const args = ["index", subcommand, "--db", path.resolve(cfg.dbPath), "--mode", cfg.mode];
 
     if (subcommand === "watch") {
       if (cfg.intervalMs <= 0) {
