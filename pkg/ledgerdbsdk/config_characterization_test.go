@@ -17,13 +17,14 @@ import (
 // charStoreOptions reads the options the client gave to its git store. The
 // store does not expose them, so this looks at the unexported fields by name:
 // when the refactor changes how the client builds or holds its store, pin the
-// same four values through whatever replaces these fields.
+// same four values through whatever replaces these fields. The client holds
+// its store in the core.Repo it builds its use cases on.
 func charStoreOptions(t *testing.T, client *Client) gitrepo.StoreOptions {
 	t.Helper()
-	if client.store == nil {
+	if client.repo.Store == nil {
 		t.Fatal("the client has no git store")
 	}
-	options := reflect.ValueOf(client.store).Elem().FieldByName("options")
+	options := reflect.ValueOf(client.repo.Store).Elem().FieldByName("options")
 	if !options.IsValid() {
 		t.Fatal("gitrepo.Store no longer has an options field: read the store options of the client another way")
 	}

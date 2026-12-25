@@ -6,7 +6,6 @@ import (
 
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -46,8 +45,7 @@ origin is configured, and writes then fetch from it and push to it (see
 			if err != nil {
 				return usageError{err: err}
 			}
-			service := repoapp.NewInitService(newGitStore(opts), platform.RealClock{})
-			return service.Init(cmd.Context(), opts.RepoPath, repoapp.InitOptions{
+			return opts.deps.Repo.InitService(opts.Config).Init(cmd.Context(), opts.RepoPath, repoapp.InitOptions{
 				Name:         name,
 				StreamLayout: parsedLayout,
 				HistoryMode:  parsedHistory,
@@ -86,8 +84,7 @@ which never prompts.`,
 			if len(args) == 2 {
 				path = args[1]
 			}
-			service := repoapp.NewCloneService(newGitStore(opts))
-			return service.Clone(cmd.Context(), args[0], path)
+			return opts.deps.Repo.CloneService(opts.Config).Clone(cmd.Context(), args[0], path)
 		},
 	}
 	return cmd
@@ -103,8 +100,7 @@ There is no head before the first write, and the manifest is reported
 missing when db.yaml does not exist.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := repoapp.NewStatusService(newGitStore(opts))
-			status, err := service.Status(cmd.Context(), opts.RepoPath)
+			status, err := opts.deps.Repo.StatusService(opts.Config).Status(cmd.Context(), opts.RepoPath)
 			if err != nil {
 				return err
 			}
@@ -124,8 +120,7 @@ conflict (exit 4), and "ledgerdb sync" integrates both sides. Without an
 origin there is nothing to do.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store := newGitStore(opts)
-			return autoPush(cmd, opts, store)
+			return autoPush(cmd, opts)
 		},
 	}
 }

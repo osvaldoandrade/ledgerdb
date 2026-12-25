@@ -6,24 +6,16 @@ import (
 	"strings"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
-func newMaintenanceCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newMaintenanceCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "maintenance",
 		Short: "Repository maintenance operations",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(newMaintenanceGCCmd(opts), newMaintenanceSnapshotCmd(opts))
-	return cmd
 }
 
 func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
@@ -36,7 +28,7 @@ func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
 			"then fails with a repository busy error).",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := maintenanceapp.NewGCService(newGitStore(opts))
+			service := opts.deps.Maintenance.GCService(opts.Config)
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Running git gc")
 			err := withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
@@ -72,22 +64,8 @@ Snapshots are ordinary writes: by default they fetch origin first and sync
 afterwards (see --sync).`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			idGen := ident.NewULIDGenerator()
-			store := newGitStore(opts)
-			service := maintenanceapp.NewSnapshotService(
-				store,
-				store,
-				store,
-				canonicaljson.Canonicalizer{},
-				txv3.Encoder{},
-				txv3.Decoder{},
-				jsonpatch.Patcher{},
-				hash.SHA256{},
-				platform.RealClock{},
-				idGen,
-				opts.HistoryMode,
-			)
-			return runWithAutoSync(cmd, opts, store, func() error {
+			service := opts.deps.Maintenance.SnapshotService(opts.Config)
+			return runWithAutoSync(cmd, opts, func() error {
 				var result maintenanceapp.SnapshotResult
 				spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 				label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Creating snapshots")

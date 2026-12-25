@@ -8,6 +8,8 @@ import "github.com/spf13/cobra"
 //
 // Flag defaults that come from LEDGERDB_* environment variables reflect the
 // environment at the time of the call.
+// Guarantees: the tree is built on the zero Deps, which is enough because
+// building a tree calls no dependency; running a command of it panics.
 func CommandTree() *cobra.Command {
-	return newRootCmd()
+	return newRootCmd(Deps{})
 }

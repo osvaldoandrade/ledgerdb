@@ -1,49 +1,20 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 
-	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 	"github.com/spf13/cobra"
 )
 
-// manifestStoreAdapter bridges *Store.LoadManifest and *Store.WriteManifest
-// into the migrate.ManifestStore port.
-type manifestStoreAdapter struct {
-	store *gitrepo.Store
-}
-
-func (a manifestStoreAdapter) LoadManifest(repoPath string) (domain.Manifest, error) {
-	return a.store.LoadManifest(repoPath)
-}
-
-func (a manifestStoreAdapter) WriteManifest(ctx context.Context, repoPath string, manifest domain.Manifest) error {
-	return a.store.WriteManifest(ctx, repoPath, manifest)
-}
-
-func newMigrateCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newMigrateCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "migrate",
 		Short: "Run ordered schema migrations",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(newMigrateApplyCmd(opts), newMigrateStatusCmd(opts))
-	return cmd
-}
-
-func buildMigrateService(opts *RootOptions) (*migrateapp.Service, *gitrepo.Store) {
-	store := newGitStore(opts)
-	collectionSvc := collectionapp.NewService(store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
-	migrateSvc := migrateapp.NewService(collectionSvc, manifestStoreAdapter{store: store}, filesystem.MigrationFiles{})
-	return migrateSvc, store
 }
 
 func newMigrateApplyCmd(opts *RootOptions) *cobra.Command {
@@ -61,8 +32,8 @@ after the migration with that number, and --dry-run only lists what would
 run.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service, store := buildMigrateService(opts)
-			return runWithAutoSync(cmd, opts, store, func() error {
+			service := opts.deps.Collections.MigrateService(opts.Config)
+			return runWithAutoSync(cmd, opts, func() error {
 				result, err := service.Apply(cmd.Context(), opts.RepoPath, migrateapp.ApplyOptions{
 					Target: target,
 					DryRun: dryRun,
@@ -87,8 +58,7 @@ func newMigrateStatusCmd(opts *RootOptions) *cobra.Command {
 in the migrations/ directory that are still pending.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service, _ := buildMigrateService(opts)
-			result, err := service.Status(cmd.Context(), opts.RepoPath)
+			result, err := opts.deps.Collections.MigrateService(opts.Config).Status(cmd.Context(), opts.RepoPath)
 			if err != nil {
 				return err
 			}

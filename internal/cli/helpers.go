@@ -39,13 +39,20 @@ func rawJSON(data []byte) json.RawMessage {
 	return json.RawMessage(data)
 }
 
-// configureLogger sets up logging from --log-level and --log-format. A value
-// it does not know is a usage error (exit 2), like any flag value that does
-// not parse; it exited 1 (internal).
+// configureLogger sets up logging from --log-level and --log-format, on the
+// command's stderr, and keeps the logger in opts for the commands that log
+// (serve). platform.ConfigureLogger also installs it as the default logger
+// of the process (see there why).
+//
+// Errors: a value it does not know is a usage error (exit 2), like any flag
+// value that does not parse; it exited 1 (internal).
+// Concurrency: see RootOptions; the default logger is the process's.
 func configureLogger(cmd *cobra.Command, opts *RootOptions) error {
-	if _, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr()); err != nil {
+	logger, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
+	if err != nil {
 		return usageError{err: err}
 	}
+	opts.log = logger
 	return nil
 }
 

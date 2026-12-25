@@ -8,21 +8,16 @@ import (
 	"strings"
 
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/spf13/cobra"
 )
 
-func newIntegrityCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newIntegrityCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "integrity",
 		Short: "Verify ledger integrity",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(newIntegrityVerifyCmd(opts))
-	return cmd
 }
 
 func newIntegrityVerifyCmd(opts *RootOptions) *cobra.Command {
@@ -60,14 +55,7 @@ and alerting can act on the exit code.`,
 			if workers < 0 {
 				return validationError(errors.New("--workers must be zero or greater"))
 			}
-			store := newGitStore(opts)
-			service := integrityapp.NewVerifyService(
-				store,
-				store,
-				txv3.Decoder{},
-				hash.SHA256{},
-				jsonpatch.Patcher{},
-			)
+			service := opts.deps.Inspect.VerifyService(opts.Config)
 			var result integrityapp.VerifyResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Verifying integrity")

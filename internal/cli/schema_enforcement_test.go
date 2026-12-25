@@ -20,7 +20,7 @@ func TestCollectionSchemaEnforcementEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := func(args ...string) (string, error) {
-		cmd := newRootCmd()
+		cmd := newTestRootCmd()
 		var out bytes.Buffer
 		cmd.SetArgs(args)
 		cmd.SetOut(&out)

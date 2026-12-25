@@ -41,7 +41,7 @@ func syncCLIEnv(t *testing.T) string {
 // syncCLIRun executes the real command tree in-process and returns stdout.
 func syncCLIRun(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	cmd := newRootCmd()
+	cmd := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)

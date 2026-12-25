@@ -34,7 +34,7 @@ func TestQueryExplainPrintsThePlan(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	var plan []explainPlanRow
+	var plan []PlanRow
 	if err := json.Unmarshal([]byte(stdout), &plan); err != nil {
 		t.Fatalf("plan is not JSON: %v: %q", err, stdout)
 	}

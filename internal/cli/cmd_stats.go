@@ -6,7 +6,6 @@ import (
 	"time"
 
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/spf13/cobra"
 )
 
@@ -27,8 +26,7 @@ maintenance snapshot". Many loose objects or packs call for "ledgerdb
 maintenance run"; "ledgerdb doctor" checks both.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := statsapp.NewService(newGitStore(opts), txv3.Decoder{})
-			result, err := service.Stats(cmd.Context(), opts.RepoPath, statsapp.Options{
+			result, err := opts.deps.Inspect.StatsService(opts.Config).Stats(cmd.Context(), opts.RepoPath, statsapp.Options{
 				Collection:    collection,
 				SampleStreams: statsSampleStreams,
 			})

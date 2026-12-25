@@ -20,15 +20,13 @@ var ErrScaffoldFileExists = errors.New("scaffold file already exists")
 // ErrInvalidScaffoldName is returned when the collection name is invalid.
 var ErrInvalidScaffoldName = errors.New("invalid scaffold collection name")
 
-func newSchemaCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newSchemaCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "schema",
 		Short: "Manage JSON Schema files",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(newSchemaScaffoldCmd(opts))
-	return cmd
 }
 
 func newSchemaScaffoldCmd(_ *RootOptions) *cobra.Command {

@@ -8,10 +8,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func init() {
-	registerCommand("", newSyncCmd)
-}
-
 func newSyncCmd(opts *RootOptions) *cobra.Command {
 	var onConflict string
 	cmd := &cobra.Command{
@@ -35,13 +31,12 @@ so local commits are never lost.`,
 			if err != nil {
 				return err
 			}
-			store := newGitStore(opts)
 			var result domain.SyncResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).dim("Syncing origin")
 			err = withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
 				var err error
-				result, err = store.Sync(cmd.Context(), opts.RepoPath, domain.SyncOptions{OnConflict: policy})
+				result, err = opts.deps.Remote.Sync(cmd.Context(), opts.Config, opts.RepoPath, domain.SyncOptions{OnConflict: policy})
 				return err
 			})
 			if err != nil {

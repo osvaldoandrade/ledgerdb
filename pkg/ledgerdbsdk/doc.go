@@ -7,13 +7,6 @@ import (
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 type PutResult struct {
@@ -62,8 +55,7 @@ type RevertOptions struct {
 
 // Get reads a document directly from the ledger (key-value path).
 func (c *Client) Get(ctx context.Context, collection, docID string) (Doc, error) {
-	service := docapp.NewGetService(c.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, c.layout)
-	result, err := service.Get(ctx, c.cfg.RepoPath, collection, docID)
+	result, err := c.repo.GetService(c.layout).Get(ctx, c.cfg.RepoPath, collection, docID)
 	if err != nil {
 		return Doc{}, mapDocErr(err)
 	}
@@ -91,17 +83,7 @@ func (c *Client) GetInto(ctx context.Context, collection, docID string, target a
 
 // Put writes a full snapshot payload (JSON bytes).
 func (c *Client) Put(ctx context.Context, collection, docID string, payload []byte) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewPutService(
-		c.store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store, process.schemas))
+	service := c.repo.PutService(c.layout, c.historyMode)
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Put(ctx, c.cfg.RepoPath, collection, docID, payload)
 	})
@@ -122,20 +104,7 @@ func (c *Client) PutJSON(ctx context.Context, collection, docID string, value an
 
 // Patch applies JSON Patch operations (RFC 6902).
 func (c *Client) Patch(ctx context.Context, collection, docID string, ops []byte) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewPatchService(
-		c.store,
-		c.store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{},
-		txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store, process.schemas))
+	service := c.repo.PatchService(c.layout, c.historyMode)
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Patch(ctx, c.cfg.RepoPath, collection, docID, ops)
 	})
@@ -156,18 +125,7 @@ func (c *Client) PatchJSON(ctx context.Context, collection, docID string, ops an
 
 // Delete marks a document as deleted (tombstone).
 func (c *Client) Delete(ctx context.Context, collection, docID string) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewDeleteService(
-		c.store,
-		c.store,
-		txv3.Encoder{},
-		txv3.Decoder{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	)
+	service := c.repo.DeleteService(c.layout, c.historyMode)
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Delete(ctx, c.cfg.RepoPath, collection, docID)
 	})
@@ -179,20 +137,7 @@ func (c *Client) Delete(ctx context.Context, collection, docID string) (PutResul
 
 // Revert rewinds a document to a previous transaction.
 func (c *Client) Revert(ctx context.Context, collection, docID string, opts RevertOptions) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewRevertService(
-		c.store,
-		c.store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{},
-		txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store, process.schemas))
+	service := c.repo.RevertService(c.layout, c.historyMode)
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Revert(ctx, c.cfg.RepoPath, collection, docID, docapp.RevertOptions{
 			TxID:   opts.TxID,
@@ -207,8 +152,7 @@ func (c *Client) Revert(ctx context.Context, collection, docID string, opts Reve
 
 // Log returns the transaction history for a document.
 func (c *Client) Log(ctx context.Context, collection, docID string) ([]LogEntry, error) {
-	service := docapp.NewLogService(c.store, txv3.Decoder{}, hash.SHA256{}, c.layout)
-	entries, err := service.Log(ctx, c.cfg.RepoPath, collection, docID)
+	entries, err := c.repo.LogService(c.layout).Log(ctx, c.cfg.RepoPath, collection, docID)
 	if err != nil {
 		return nil, mapDocErr(err)
 	}
@@ -224,8 +168,7 @@ func (c *Client) Log(ctx context.Context, collection, docID string) ([]LogEntry,
 // The cursor is opaque (base64(JSON)). Pass an empty cursor to start at the
 // head; on each page, feed the returned NextCursor back in until it is empty.
 func (c *Client) LogPaginated(ctx context.Context, collection, docID string, opts LogOptions) (LogPage, error) {
-	service := docapp.NewLogService(c.store, txv3.Decoder{}, hash.SHA256{}, c.layout)
-	page, err := service.LogPaginated(ctx, c.cfg.RepoPath, collection, docID, docapp.LogOptions{
+	page, err := c.repo.LogService(c.layout).LogPaginated(ctx, c.cfg.RepoPath, collection, docID, docapp.LogOptions{
 		Limit:  opts.Limit,
 		Cursor: opts.Cursor,
 	})
@@ -254,12 +197,12 @@ func toSDKLogEntry(entry docapp.LogEntry) LogEntry {
 
 // Fetch pulls remote updates into the local repo.
 func (c *Client) Fetch(ctx context.Context) error {
-	return c.store.Fetch(ctx, c.cfg.RepoPath)
+	return c.repo.Store.Fetch(ctx, c.cfg.RepoPath)
 }
 
 // Push sends local commits to the remote.
 func (c *Client) Push(ctx context.Context) error {
-	return c.store.Push(ctx, c.cfg.RepoPath)
+	return c.repo.Store.Push(ctx, c.cfg.RepoPath)
 }
 
 // withAutoSync mirrors the CLI: a fetch before the write (it only
@@ -269,7 +212,7 @@ func (c *Client) Push(ctx context.Context) error {
 // under the ref named by *SyncConflictError.
 func (c *Client) withAutoSync(ctx context.Context, fn func() (docapp.PutResult, error)) (docapp.PutResult, error) {
 	if c.cfg.AutoSync {
-		if err := c.store.Fetch(ctx, c.cfg.RepoPath); err != nil {
+		if err := c.repo.Store.Fetch(ctx, c.cfg.RepoPath); err != nil {
 			return docapp.PutResult{}, err
 		}
 	}
@@ -280,7 +223,7 @@ func (c *Client) withAutoSync(ctx context.Context, fn func() (docapp.PutResult, 
 	if c.cfg.AutoSync {
 		// The write was based on a fresh fetch, so a plain push usually
 		// suffices; Sync falls back to fetch+replay when origin moved.
-		if _, err := c.store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{PushFirst: true}); err != nil {
+		if _, err := c.repo.Store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{PushFirst: true}); err != nil {
 			return docapp.PutResult{}, mapSyncErr(err)
 		}
 	}

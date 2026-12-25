@@ -16,7 +16,7 @@ func TestIntegrityVerifyFailOnIssues(t *testing.T) {
 	}
 	repo := filepath.Join(t.TempDir(), "repo")
 	run := func(args ...string) error {
-		cmd := newRootCmd()
+		cmd := newTestRootCmd()
 		cmd.SetArgs(args)
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})

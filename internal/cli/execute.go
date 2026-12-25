@@ -11,28 +11,21 @@ import (
 	"github.com/spf13/pflag"
 )
 
-// Execute runs the CLI with the process arguments and standard streams and
-// returns the process exit code.
-func Execute() int {
-	return executeArgs(context.Background(), os.Args[1:], nil, nil, nil)
-}
-
-// executeArgs runs one CLI invocation in-process on a fresh command tree and
-// returns its exit code. Errors are normalized and rendered exactly like the
-// CLI does (JSON on stderr with --json). Nil streams keep cobra's defaults,
-// i.e. the process stdin, stdout and stderr.
+// Execute runs one CLI invocation with the process arguments and standard
+// streams on deps, and returns the exit code the process ends with. Errors
+// are rendered as the CLI renders them (JSON on stderr with --json).
 //
-// The invocation runs in a process of its own (newProcess), as a ledgerdb
-// command does, and closes its runtime when it ends: a caller that runs
-// several invocations, such as a test, keeps no file open in between, which
-// Windows needs to delete a repository.
-func executeArgs(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	proc := newProcess()
-	defer proc.git.Close()
-	return runInvocation(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Process: proc}).Code
+// Requires: deps implements every family (pkg/ledgerdb passes those of
+// internal/wire). The caller owns what deps holds and closes it afterwards.
+// Concurrency: one invocation at a time per process: commands write the
+// default logger and serve swaps the process streams.
+func Execute(deps Deps) int {
+	return runInvocation(context.Background(), invocation{Args: os.Args[1:], Deps: deps}).Code
 }
 
-// invocation is one in-process CLI run.
+// invocation is one in-process CLI run: its arguments, its streams (nil keeps
+// cobra's defaults, the process stdin, stdout and stderr), and the
+// dependencies of its commands.
 type invocation struct {
 	Args   []string
 	Stdin  io.Reader
@@ -41,9 +34,10 @@ type invocation struct {
 	// Prepare may adjust the fresh command tree before it runs; serve uses it
 	// to disable commands that cannot run inside the resident process.
 	Prepare func(root *cobra.Command)
-	// Process is what the commands share with the rest of the process (see
-	// process); nil leaves the tree to make a process of its own.
-	Process *process
+	// Deps is what the commands of the invocation share with the rest of
+	// the process: serve gives each request its own, so that they share
+	// repository handles, compaction and the schema cache.
+	Deps Deps
 }
 
 // invocationResult describes how an invocation ended.
@@ -56,8 +50,17 @@ type invocationResult struct {
 	RepoPath string
 }
 
+// runInvocation runs inv on a fresh command tree built on inv.Deps, renders
+// its error like the CLI does, and reports how it ended.
+//
+// Guarantees: a nil inv.Args runs the root without arguments, never with the
+// arguments of the process.
+// Concurrency: see Execute.
+//
+// Time: O(c + a) | Space: O(c + a), plus what the command does, where c is
+// the size of the command tree and a that of the arguments.
 func runInvocation(ctx context.Context, inv invocation) invocationResult {
-	root := newRootCmd()
+	root := newRootCmd(inv.Deps)
 	if inv.Stdin != nil {
 		root.SetIn(inv.Stdin)
 	}
@@ -76,11 +79,6 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	if inv.Prepare != nil {
 		inv.Prepare(root)
 	}
-	if inv.Process != nil {
-		// The commands find it there (RootOptions.process), and so do the
-		// trees the REPL builds for its lines.
-		ctx = context.WithValue(ctx, processKey{}, inv.Process)
-	}
 
 	cmd, err := root.ExecuteContextC(ctx)
 	return invocationResult{
@@ -90,7 +88,13 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	}
 }
 
-// exitCodeFor renders err like the CLI does and returns the exit code.
+// exitCodeFor renders err like the CLI does, on the stderr of root, and
+// returns the exit code: 0 for no error and for --help, the code of an
+// exitStatusError without printing anything, else the code of NormalizeError
+// with the error written as JSON when --json was asked for, even when cobra
+// stopped before it parsed the flag.
+//
+// Time: O(a) | Space: O(1), plus writing the error, where a is len(args).
 func exitCodeFor(root, cmd *cobra.Command, args []string, err error) int {
 	if err == nil || errors.Is(err, pflag.ErrHelp) {
 		return 0
@@ -118,10 +122,14 @@ type exitStatusError struct {
 	reason string
 }
 
+// Error returns the reason of the exit status, for callers outside the
+// executor, which still see an error.
 func (e exitStatusError) Error() string {
 	return e.reason
 }
 
+// commandPathBelowRoot returns the path of cmd without the name of root
+// ("doc put"), or "" when no subcommand was resolved.
 func commandPathBelowRoot(root, cmd *cobra.Command) string {
 	if cmd == nil || cmd == root {
 		return ""
@@ -129,19 +137,8 @@ func commandPathBelowRoot(root, cmd *cobra.Command) string {
 	return strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
 }
 
-// preRunWithoutManifest replaces the root pre-run for commands that must work
-// even when db.yaml is missing, ambiguous or invalid (doctor reports it,
-// maintenance does not need it) or that do not target a single repository
-// (serve). It only configures logging.
-func preRunWithoutManifest(opts *RootOptions) func(*cobra.Command, []string) error {
-	return func(cmd *cobra.Command, _ []string) error {
-		if strings.TrimSpace(opts.SignKey) != "" {
-			opts.SignCommits = true
-		}
-		return configureLogger(cmd, opts)
-	}
-}
-
+// flagString returns the value of the flag name of cmd, persistent or local,
+// as text; "" when cmd has no such flag.
 func flagString(cmd *cobra.Command, name string) string {
 	flag := cmd.PersistentFlags().Lookup(name)
 	if flag == nil {
@@ -153,6 +150,9 @@ func flagString(cmd *cobra.Command, name string) string {
 	return flag.Value.String()
 }
 
+// flagBool returns the value of the boolean flag name of cmd, looked up in
+// its local, persistent and inherited flags in that order; false when none
+// of them has it or it does not parse.
 func flagBool(cmd interface {
 	Flags() *pflag.FlagSet
 	PersistentFlags() *pflag.FlagSet
@@ -170,6 +170,8 @@ func flagBool(cmd interface {
 	return false
 }
 
+// getBool returns the value of the boolean flag name of flags and whether
+// flags has it as a boolean; a nil flags has none.
 func getBool(flags *pflag.FlagSet, name string) (bool, bool) {
 	if flags == nil {
 		return false, false

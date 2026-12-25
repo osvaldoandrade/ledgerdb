@@ -5,4 +5,4 @@ package ledgerdbsdk
 // Windows cannot remove a test's temporary repository while a cached
 // repository handle keeps its pack files open: close them after every
 // operation (production keeps them open between operations).
-func init() { process.git.SetClosePackFilesWhenIdle(true) }
+func init() { process.Git.SetClosePackFilesWhenIdle(true) }

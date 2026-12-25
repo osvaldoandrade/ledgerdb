@@ -2,20 +2,16 @@ package cli
 
 import (
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 	"github.com/spf13/cobra"
 )
 
-func newCollectionCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newCollectionCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "collection",
 		Short: "Manage collections and schemas",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(newCollectionApplyCmd(opts))
-	return cmd
 }
 
 func newCollectionApplyCmd(opts *RootOptions) *cobra.Command {
@@ -41,20 +37,19 @@ The definition is stored in collections/<name>/ in the repository directory,
 outside the git history: backups include it, but clones do not.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store := newGitStore(opts)
-			service := collectionapp.NewService(store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
+			service, policies := opts.deps.Collections.CollectionService(opts.Config)
 			parsedIndexes, err := collectionapp.ParseIndexSpecs(indexes)
 			if err != nil {
 				return err
 			}
-			return runWithAutoSync(cmd, opts, store, func() error {
+			return runWithAutoSync(cmd, opts, func() error {
 				if err := service.Apply(cmd.Context(), opts.RepoPath, args[0], schemaPath, parsedIndexes); err != nil {
 					return err
 				}
 				// Only an explicit flag changes enforcement: callers that
 				// re-apply schemas on every session keep the current policy.
 				if cmd.Flags().Changed("enforce-schema") {
-					return service.SetSchemaEnforcement(cmd.Context(), store, opts.RepoPath, args[0], enforceSchema)
+					return service.SetSchemaEnforcement(cmd.Context(), policies, opts.RepoPath, args[0], enforceSchema)
 				}
 				return nil
 			})

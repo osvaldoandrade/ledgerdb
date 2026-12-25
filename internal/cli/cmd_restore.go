@@ -5,12 +5,6 @@ import (
 	"fmt"
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
-	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -32,10 +26,7 @@ The SQLite sidecar is never restored, even when the archive contains one:
 rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store := newGitStore(opts)
-			verifier := integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
-			service := drapp.NewRestoreService(store, verifier, backupfile.Files{}, platform.RealClock{})
-
+			service := opts.deps.Recovery.RestoreService(opts.Config)
 			if skipVerify {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --skip-verify disables post-restore integrity verification")
 			}

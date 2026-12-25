@@ -116,8 +116,16 @@ func printReplHelp(out io.Writer) {
 	_, _ = fmt.Fprintln(out, "  \\q, exit   Quit the REPL")
 }
 
+// dispatchReplCommand runs one REPL line, args, on a fresh command tree built
+// on the dependencies of the repl command, so that every line runs in the
+// process of the REPL, and with the streams and the context of the repl
+// command. The --repo and --json of the REPL apply unless the line sets its
+// own (replInheritedArgs).
+//
+// Errors: the command's, as cobra returns it; the REPL renders it.
+// Concurrency: lines run one after the other, on the REPL's goroutine.
 func dispatchReplCommand(parent *cobra.Command, opts *RootOptions, args []string) error {
-	root := newRootCmd()
+	root := newRootCmd(opts.deps)
 	root.SetOut(parent.OutOrStdout())
 	root.SetErr(parent.ErrOrStderr())
 	root.SetArgs(replInheritedArgs(opts, args))

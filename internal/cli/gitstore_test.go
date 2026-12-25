@@ -6,18 +6,19 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/spf13/cobra"
 )
 
 // runCLI executes the real command tree in-process.
 func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := newRootCmd()
+	root := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
@@ -37,41 +38,72 @@ func initCLIRepo(t *testing.T) string {
 	return repo
 }
 
-// TestCommandsRunInTheProcessOfTheirInvocation pins the interim wiring of
-// the process (work package S4 replaces it): runInvocation hands the process
-// of the invocation to the context its commands run with, which is how serve
-// shares its process with the requests it runs and the REPL with its lines;
-// RootOptions.process finds it there and keeps it; a tree that runs without
-// one makes a single process of its own.
-func TestCommandsRunInTheProcessOfTheirInvocation(t *testing.T) {
-	proc := newProcess()
-	var seen any
-	probe := &cobra.Command{
-		Use:               "probe",
-		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			seen = cmd.Context().Value(processKey{})
-			return nil
-		},
+// probeDeps stands for the dependencies of one process. It records the
+// repository of every manifest a command loads, and fails every load but the
+// one of a repository named "repl", so that a command run on it says so.
+type probeDeps struct {
+	Repository // nil: only LoadManifest is called
+	Resident   // nil: only the compaction switches are called
+
+	mu    sync.Mutex
+	repos []string
+}
+
+func (p *probeDeps) LoadManifest(_ context.Context, repoPath string) (domain.Manifest, error) {
+	name := filepath.Base(repoPath)
+	p.mu.Lock()
+	p.repos = append(p.repos, name)
+	p.mu.Unlock()
+	if name == "repl" {
+		return domain.Manifest{}, nil
 	}
-	result := runInvocation(context.Background(), invocation{
-		Args:    []string{"probe"},
-		Prepare: func(root *cobra.Command) { root.AddCommand(probe) },
-		Process: proc,
-	})
-	if result.Code != 0 || seen != proc {
-		t.Fatalf("a command of the invocation saw %v (exit %d), want the process of the invocation", seen, result.Code)
+	return domain.Manifest{}, fmt.Errorf("probe deps loaded %s", name)
+}
+
+func (*probeDeps) CompactInBackground() {}
+func (*probeDeps) WaitCompaction()      {}
+
+// TestCommandsRunInTheProcessOfTheirInvocation pins how the dependencies of
+// the composition root reach the commands: runInvocation hands the Deps of
+// the invocation to its command tree, the REPL hands its own to the tree of
+// every line, and serve its own to every request it runs in-process, so
+// that all of them run in the process of their invocation. Nothing builds
+// dependencies of its own on the way.
+func TestCommandsRunInTheProcessOfTheirInvocation(t *testing.T) {
+	dir := t.TempDir()
+	probe := &probeDeps{}
+	deps := Deps{Repo: probe, Resident: probe}
+	run := func(stdin string, args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := runInvocation(context.Background(), invocation{
+			Args: args, Stdin: strings.NewReader(stdin), Stdout: &stdout, Stderr: &stderr, Deps: deps,
+		}).Code
+		return code, stdout.String(), stderr.String()
 	}
 
-	opts := &RootOptions{root: &cobra.Command{}}
-	opts.root.SetContext(context.WithValue(context.Background(), processKey{}, proc))
-	if opts.process() != proc || opts.proc != proc {
-		t.Fatal("RootOptions.process did not return and keep the process of the context")
+	code, _, stderr := run("", "--repo", filepath.Join(dir, "direct"), "status")
+	if code != ExitInternal || !strings.Contains(stderr, "probe deps loaded direct") {
+		t.Fatalf("a command of the invocation: exit %d, stderr %q; want it to run on the Deps of the invocation", code, stderr)
 	}
-	own := &RootOptions{root: &cobra.Command{}}
-	own.root.SetContext(context.Background())
-	if first := own.process(); first == nil || first == proc || own.process() != first {
-		t.Fatal("a tree without a process in its context did not keep one process of its own")
+
+	script := charWriteFile(t, filepath.Join(dir, "script"), "--repo '"+filepath.Join(dir, "line")+"' status\n")
+	code, _, stderr = run("", "--repo", filepath.Join(dir, "repl"), "repl", "--script", script)
+	if code != 0 || !strings.Contains(stderr, "probe deps loaded line") {
+		t.Fatalf("a line of the REPL: exit %d, stderr %q; want it to run on the Deps of the REPL", code, stderr)
+	}
+
+	request, err := json.Marshal(map[string]any{"id": 1, "args": []string{"--repo", filepath.Join(dir, "request"), "status"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := run(string(request)+"\n", "--repo", filepath.Join(dir, "serve"), "serve", "--stdio", "--auto-maintenance=false")
+	if code != 0 || !strings.Contains(stdout, "probe deps loaded request") {
+		t.Fatalf("a request of serve: exit %d, stdout %q, stderr %q; want it to run on the Deps of serve", code, stdout, stderr)
+	}
+
+	if got, want := strings.Join(probe.repos, " "), "direct repl line request"; got != want {
+		t.Fatalf("manifests loaded through the Deps of the invocations: %q, want %q", got, want)
 	}
 }
 
@@ -162,7 +194,7 @@ func TestStateReadersAcceptDedupedStateTxs(t *testing.T) {
 }
 
 func TestMaintenanceGCDefaultsToGitPruneExpiry(t *testing.T) {
-	root := newRootCmd()
+	root := newTestRootCmd()
 	gc, _, err := root.Find([]string{"maintenance", "gc"})
 	if err != nil {
 		t.Fatal(err)

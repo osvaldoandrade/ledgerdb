@@ -20,7 +20,7 @@ type repairCLIResult struct {
 // would, with auto-sync disabled (no remote).
 func runRepairTestCLI(t *testing.T, args ...string) repairCLIResult {
 	t.Helper()
-	root := newRootCmd()
+	root := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)

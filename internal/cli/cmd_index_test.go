@@ -17,7 +17,7 @@ import (
 // indexTestRun executes the CLI in-process and returns stdout, stderr and the
 // command error.
 func indexTestRun(ctx context.Context, args ...string) (string, string, error) {
-	root := newRootCmd()
+	root := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)

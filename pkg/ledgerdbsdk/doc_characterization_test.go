@@ -211,7 +211,7 @@ func TestDocumentLifecycleResults(t *testing.T) {
 	if len(seen) != len(writes) || charMainHead(t, repoPath) != revertToDelete.CommitHash {
 		t.Fatalf("expected %d distinct commits ending at main, got %v (main %s)", len(writes), writes, charMainHead(t, repoPath))
 	}
-	commits, err := process.git.NewStore(gitrepo.StoreOptions{}).ListCommitHashes(ctx, repoPath, "")
+	commits, err := process.Git.NewStore(gitrepo.StoreOptions{}).ListCommitHashes(ctx, repoPath, "")
 	if err != nil || len(commits) != len(writes) {
 		t.Fatalf("append mode must keep one commit per write, got %d (%v)", len(commits), err)
 	}
@@ -710,7 +710,7 @@ func TestAmendModeDocumentResults(t *testing.T) {
 	if head := charMainHead(t, repoPath); head != del.CommitHash {
 		t.Fatalf("main = %s, want the commit of the last write %s", head, del.CommitHash)
 	}
-	commits, err := process.git.NewStore(gitrepo.StoreOptions{}).ListCommitHashes(ctx, repoPath, "")
+	commits, err := process.Git.NewStore(gitrepo.StoreOptions{}).ListCommitHashes(ctx, repoPath, "")
 	if err != nil || len(commits) != 1 || commits[0] != del.CommitHash {
 		t.Fatalf("amend mode must keep a single commit, got %v (%v)", commits, err)
 	}
@@ -731,7 +731,7 @@ func TestSchemaEnforcementThroughTheClient(t *testing.T) {
 	ctx := context.Background()
 	client, repoPath := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	const schema = `{"type":"object","required":["title"],"properties":{"title":{"type":"string"}}}`
-	store := process.git.NewStore(gitrepo.StoreOptions{})
+	store := process.Git.NewStore(gitrepo.StoreOptions{})
 	if err := store.WriteSchema(ctx, repoPath, "tasks", []byte(schema), nil); err != nil {
 		t.Fatalf("write schema: %v", err)
 	}

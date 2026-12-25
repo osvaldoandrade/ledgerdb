@@ -13,7 +13,7 @@ import (
 // execIntegrityTestCLI runs one CLI invocation in-process.
 func execIntegrityTestCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	cmd := newRootCmd()
+	cmd := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)

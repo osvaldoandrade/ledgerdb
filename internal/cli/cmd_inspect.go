@@ -5,20 +5,16 @@ import (
 	"fmt"
 
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/spf13/cobra"
 )
 
-func newInspectCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newInspectCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "inspect",
 		Short: "Decode internal blobs",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(newInspectBlobCmd(opts))
-	return cmd
 }
 
 func newInspectBlobCmd(opts *RootOptions) *cobra.Command {
@@ -31,8 +27,7 @@ timestamp, collection, doc_id, op, parent_hash, schema_version, and the
 snapshot or the patch.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			service := inspectapp.NewService(newGitStore(opts), txv3.Decoder{}, hash.SHA256{})
-			result, err := service.InspectBlob(cmd.Context(), opts.RepoPath, args[0])
+			result, err := opts.deps.Inspect.InspectService(opts.Config).InspectBlob(cmd.Context(), opts.RepoPath, args[0])
 			if err != nil {
 				return err
 			}

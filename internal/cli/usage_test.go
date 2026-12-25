@@ -171,7 +171,7 @@ func TestEveryCommandChecksItsArguments(t *testing.T) {
 			t.Errorf("%s with an empty argument: %v", cmd.CommandPath(), err)
 		}
 	}
-	walk(newRootCmd())
+	walk(newTestRootCmd())
 }
 
 // TestStrayArgumentRunsNothing: the command fails before it runs, so init
@@ -213,7 +213,7 @@ func TestEmptyArgumentIsAccepted(t *testing.T) {
 func TestCommandGroupsPrintTheirHelp(t *testing.T) {
 	repo := cliInitRepoForTest(t)
 	groups := 0
-	for _, cmd := range newRootCmd().Commands() {
+	for _, cmd := range newTestRootCmd().Commands() {
 		if cmd.Args == nil || reflect.ValueOf(cmd.Args).Pointer() != reflect.ValueOf(groupArgs).Pointer() {
 			continue
 		}

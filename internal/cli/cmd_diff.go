@@ -22,8 +22,7 @@ reachable from it. Counts are always complete; --limit caps the documents
 listed per category and collection.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			service := statsapp.NewDiffService(newGitStore(opts))
-			result, err := service.Diff(cmd.Context(), opts.RepoPath, args[0], args[1], statsapp.DiffOptions{
+			result, err := opts.deps.Inspect.DiffService(opts.Config).Diff(cmd.Context(), opts.RepoPath, args[0], args[1], statsapp.DiffOptions{
 				Collection: collection,
 				Limit:      limit,
 			})

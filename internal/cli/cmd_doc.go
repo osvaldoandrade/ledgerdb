@@ -5,32 +5,16 @@ import (
 	"fmt"
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
-func newDocCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newDocCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "doc",
 		Short: "Operate on documents",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(
-		newDocPutCmd(opts),
-		newDocGetCmd(opts),
-		newDocPatchCmd(opts),
-		newDocDeleteCmd(opts),
-		newDocRevertCmd(opts),
-		newDocLogCmd(opts),
-	)
-	return cmd
 }
 
 func newDocPutCmd(opts *RootOptions) *cobra.Command {
@@ -57,20 +41,8 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 				return err
 			}
 
-			idGen := ident.NewULIDGenerator()
-			store := newGitStore(opts)
-			service := docapp.NewPutService(
-				store,
-				canonicaljson.Canonicalizer{},
-				txv3.Encoder{},
-				hash.SHA256{},
-				platform.RealClock{},
-				idGen,
-				opts.StreamLayout,
-				opts.HistoryMode,
-			).WithSchemaValidator(schema.NewDocumentValidator(store, opts.process().schemas))
-
-			return runWithAutoSync(cmd, opts, store, func() error {
+			service := opts.deps.Docs.PutService(opts.Config)
+			return runWithAutoSync(cmd, opts, func() error {
 				result, err := service.Put(cmd.Context(), opts.RepoPath, args[0], args[1], data)
 				if err != nil {
 					return err
@@ -95,8 +67,7 @@ document has no state entry. A deleted or unknown document exits 3 (not
 found). With --json it prints {"doc", "tx_hash", "tx_id", "op"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			service := docapp.NewGetService(newGitStore(opts), txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, opts.StreamLayout)
-			result, err := service.Get(cmd.Context(), opts.RepoPath, args[0], args[1])
+			result, err := opts.deps.Docs.GetService(opts.Config).Get(cmd.Context(), opts.RepoPath, args[0], args[1])
 			if err != nil {
 				return err
 			}
@@ -126,22 +97,8 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 				return err
 			}
 
-			idGen := ident.NewULIDGenerator()
-			store := newGitStore(opts)
-			service := docapp.NewPatchService(
-				store,
-				store,
-				canonicaljson.Canonicalizer{},
-				txv3.Encoder{},
-				txv3.Decoder{},
-				jsonpatch.Patcher{},
-				hash.SHA256{},
-				platform.RealClock{},
-				idGen,
-				opts.StreamLayout,
-				opts.HistoryMode,
-			).WithSchemaValidator(schema.NewDocumentValidator(store, opts.process().schemas))
-			return runWithAutoSync(cmd, opts, store, func() error {
+			service := opts.deps.Docs.PatchService(opts.Config)
+			return runWithAutoSync(cmd, opts, func() error {
 				result, err := service.Patch(cmd.Context(), opts.RepoPath, args[0], args[1], data)
 				if err != nil {
 					return err
@@ -167,20 +124,8 @@ By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			idGen := ident.NewULIDGenerator()
-			store := newGitStore(opts)
-			service := docapp.NewDeleteService(
-				store,
-				store,
-				txv3.Encoder{},
-				txv3.Decoder{},
-				hash.SHA256{},
-				platform.RealClock{},
-				idGen,
-				opts.StreamLayout,
-				opts.HistoryMode,
-			)
-			return runWithAutoSync(cmd, opts, store, func() error {
+			service := opts.deps.Docs.DeleteService(opts.Config)
+			return runWithAutoSync(cmd, opts, func() error {
 				result, err := service.Delete(cmd.Context(), opts.RepoPath, args[0], args[1])
 				if err != nil {
 					return err
@@ -206,22 +151,8 @@ By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			idGen := ident.NewULIDGenerator()
-			store := newGitStore(opts)
-			service := docapp.NewRevertService(
-				store,
-				store,
-				canonicaljson.Canonicalizer{},
-				txv3.Encoder{},
-				txv3.Decoder{},
-				jsonpatch.Patcher{},
-				hash.SHA256{},
-				platform.RealClock{},
-				idGen,
-				opts.StreamLayout,
-				opts.HistoryMode,
-			).WithSchemaValidator(schema.NewDocumentValidator(store, opts.process().schemas))
-			return runWithAutoSync(cmd, opts, store, func() error {
+			service := opts.deps.Docs.RevertService(opts.Config)
+			return runWithAutoSync(cmd, opts, func() error {
 				result, err := service.Revert(cmd.Context(), opts.RepoPath, args[0], args[1], docapp.RevertOptions{
 					TxID:   txID,
 					TxHash: txHash,
@@ -251,8 +182,7 @@ next_cursor to pass as --cursor for the next page. With --json it prints
 {"entries": [...], "next_cursor"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			service := docapp.NewLogService(newGitStore(opts), txv3.Decoder{}, hash.SHA256{}, opts.StreamLayout)
-			page, err := service.LogPaginated(cmd.Context(), opts.RepoPath, args[0], args[1], docapp.LogOptions{
+			page, err := opts.deps.Docs.LogService(opts.Config).LogPaginated(cmd.Context(), opts.RepoPath, args[0], args[1], docapp.LogOptions{
 				Limit:  limit,
 				Cursor: cursor,
 			})

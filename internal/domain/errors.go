@@ -51,6 +51,16 @@ var ErrFormatAmbiguous = errors.New("stream format is ambiguous")
 // ErrInvalidPrune rejects a prune expiry that git does not read as a date.
 var ErrInvalidPrune = errors.New("invalid prune expiry")
 
+// ErrInvalidSQL reports SQL that the SQLite sidecar cannot run as written: a
+// syntax error, a table, column or function that does not exist, or more
+// statements than the operation takes. It is the caller's mistake, not a
+// fault of the sidecar: the CLI maps it to a validation error (exit 2), while
+// a sidecar that is missing or is not a database stays an internal error.
+//
+// The sidecar adapter wraps it in front of the detail, so a caller reads
+// "invalid SQL: <SQLite's message>" and errors.Is still matches.
+var ErrInvalidSQL = errors.New("invalid SQL")
+
 // SyncConflict identifies one document (or, for paths outside the document
 // layout, one tree path) changed both locally and remotely since the
 // histories diverged.

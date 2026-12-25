@@ -133,9 +133,10 @@ The paths `bench/gate.conf` measures, and the code they run:
 
 ```
 cmd/ledgerdb ──► pkg/ledgerdb ──► internal/wire ──► internal/infra/*  ──► internal/app/* ──► internal/domain
-                      │                 │                                      ▲
-                      └──► internal/cli ┴──────────────────────────────────────┘
-pkg/ledgerdbsdk ──► internal/wire, internal/infra/*, internal/app/*, internal/domain
+                      │                 │  │                                   ▲
+                      └──► internal/cli ┴──┼───────────────────────────────────┘
+                                           ▼
+pkg/ledgerdbsdk ─────────────────► internal/wire/core ──► internal/infra/*, internal/app/*, internal/domain
 ```
 
 Dependencies point inwards only. The directory names stay (`app` holds the use
@@ -149,10 +150,11 @@ measurement against `main`.
 | Use cases | `internal/app/*` | `domain`, other `app` packages, standard library without I/O | `os`, `os/exec`, `net`, `net/http`, `database/sql`, `archive/*`, `compress/*`, any other module, `infra`, `cli`, `wire`, `platform`, `buildinfo` |
 | Driven adapters | `internal/infra/*`, `internal/platform` | `domain`, `app` (the ports and their types), the standard library, other modules | `cli`, `wire`, `pkg` |
 | Driving adapter | `internal/cli` | `domain`, `app`, `platform` (logger), `buildinfo`, cobra and pflag | `infra`, go-git, SQLite, `wire`, `pkg` |
-| Composition roots | `internal/wire`, `pkg/ledgerdb`, `pkg/ledgerdbsdk`, `cmd/ledgerdb` | everything inside | each other, except `pkg/ledgerdb` → `wire` and `cmd` → `pkg/ledgerdb` |
+| Composition roots | `internal/wire`, `internal/wire/core`, `pkg/ledgerdb`, `pkg/ledgerdbsdk`, `cmd/ledgerdb` | everything inside | each other, except `pkg/ledgerdb` → `wire`, `wire` → `wire/core`, `pkg/ledgerdbsdk` → `wire/core` and `cmd` → `pkg/ledgerdb` |
 
-`internal/archtest` holds a test that reads the import graph with `go list`
-and fails on any import outside this table, so the rule cannot erode.
+`internal/archtest` holds a test that reads the imports of every non-test
+file of the module and fails on any import outside this table, so the rule
+cannot erode.
 
 Decisions:
 
@@ -164,8 +166,11 @@ Decisions:
   public entry that `cmd/ledgerdb` calls, hands it to `cli`. The wiring is
   manual: constructors and struct literals.
 - **The SDK is a composition root too.** `pkg/ledgerdbsdk` is the entry for
-  programs that embed LedgerDB, so it builds its own graph, from the same
-  constructors of `internal/wire`.
+  programs that embed LedgerDB, so it builds its own graph, from the
+  constructors it shares with the CLI's root, in `internal/wire/core`. They
+  live apart from `internal/wire` because that package imports the CLI and
+  the telemetry adapter (cobra, Prometheus), which a program that embeds the
+  SDK must not link.
 - **State has an owner.** The process-wide state of the git adapter moves into
   one value, `gitrepo.Runtime`, which a composition root creates and every
   store receives. Tests give their hooks to the runtime they create.
@@ -227,7 +232,7 @@ it.
 | S1 | F1 | Metrics and audit log move to `internal/infra/telemetry`; `app/index` keeps `Observer` | S0 |
 | S2 | F2, F3 | Archive and file mechanics of backup, restore and migrations move behind intent-level ports with adapters in `internal/infra`; the version is injected | S0 |
 | S3 | F7 | `gitrepo.Runtime` owns the handle cache, compaction, fetch locks, git version, timeouts and hooks; the schema cache belongs to its validator; `packread` hook becomes an option | S0 |
-| S4 | F4, F5, F6, F8, F9 | `internal/wire`; `cli.Deps` and its per-family interfaces; error table; explicit command table; SDK built from `wire` | S1, S2, S3 |
+| S4 | F4, F5, F6, F8, F9 | `internal/wire`; `cli.Deps` and its per-family interfaces; error table; explicit command table; SDK built from `wire/core` | S1, S2, S3 |
 | S5 | section 4 | `internal/archtest` enforces the import rules | S4 |
 
 S1, S2 and S3 touch disjoint files and run in parallel.
@@ -252,7 +257,7 @@ code. Exported names other packages use are frozen.
 | P10 | `internal/infra/{txv3,schema,canonicaljson,jsonpatch,ident,filesystem,hash,telemetry}` and the adapters S2 adds |
 | P11 | `internal/cli`: root, execution, errors, usage, output helpers, `serve`, `repl` |
 | P12 | `internal/cli`: the commands (`cmd_*.go` but `serve` and `repl`) |
-| P13 | `pkg/ledgerdbsdk`, `internal/wire`, `internal/archtest`, `internal/tools/clidoc`, `tests/sdk_example` |
+| P13 | `pkg/ledgerdbsdk`, `internal/wire`, `internal/wire/core`, `internal/archtest`, `internal/tools/clidoc`, `tests/sdk_example` |
 | P14 | Tests and benchmarks: helpers, names and comments of `*_test.go` and `bench/`, without changing what they assert |
 
 ### Phase 3: review rounds

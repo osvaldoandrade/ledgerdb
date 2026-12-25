@@ -8,21 +8,8 @@ import (
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
-
-func init() {
-	registerCommand("maintenance", newMaintenanceRunCmd)
-}
-
-// newMaintenanceRunService builds the maintenance run on the maintainer of
-// git, the runtime of the process it runs in.
-func newMaintenanceRunService(git *gitrepo.Runtime) *maintenanceapp.RunService {
-	return maintenanceapp.NewRunService(git.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
-}
 
 func newMaintenanceRunCmd(opts *RootOptions) *cobra.Command {
 	var dbPath string
@@ -51,9 +38,9 @@ Unreachable objects younger than ` + maintenanceapp.UnreachableExpire + ` are al
 is recorded in <git dir>/` + domain.MaintenanceRecordFile + ` (read by "ledgerdb doctor").
 A failing fsck exits with code 4 after printing the result.`,
 		Args:              noArgs,
-		PersistentPreRunE: preRunWithoutManifest(opts),
+		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := newMaintenanceRunService(opts.process().git)
+			service := opts.deps.Maintenance.RunService()
 			var result maintenanceapp.RunResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Running maintenance")

@@ -7,10 +7,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func init() {
-	registerCommand("", newVersionCmd)
-}
-
 // versionOutput is the JSON shape of `ledgerdb version --json`. Every key is
 // always present (empty string when unknown) so callers can
 // pin and compare versions without probing for optional fields.

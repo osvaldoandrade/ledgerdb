@@ -5,8 +5,6 @@ import (
 	"fmt"
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/spf13/cobra"
 )
 
@@ -32,16 +30,7 @@ today every transaction stays in the repository. Use --dry-run to preview the
 plan without recording anything.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store := newGitStore(opts)
-			service := drapp.NewTruncateService(
-				store,
-				store,
-				txv3.Decoder{},
-				hash.SHA256{},
-				store,
-				opts.StreamLayout,
-			)
-
+			service := opts.deps.Recovery.TruncateService(opts.Config)
 			var result drapp.TruncateResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			labelText := "Recording truncate plan"

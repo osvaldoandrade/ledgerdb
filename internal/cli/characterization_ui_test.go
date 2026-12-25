@@ -47,8 +47,10 @@ func TestCharacterizationHelp(t *testing.T) {
 	tr.finish()
 }
 
-// charProcess runs Execute the way main does: with the arguments in os.Args
-// and the standard streams of the process, here replaced by files.
+// charProcess runs Execute the way main does (through pkg/ledgerdb.Execute,
+// on the dependencies of a process it closes afterwards): with the arguments
+// in os.Args and the standard streams of the process, here replaced by
+// files.
 func charProcess(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	return charProcessWithInput(t, "", args...)
@@ -75,7 +77,9 @@ func charProcessWithInput(t *testing.T, input string, args ...string) (int, stri
 	os.Args, os.Stdin, os.Stdout, os.Stderr = append([]string{"ledgerdb"}, args...), stdin, stdout, stderr
 	code := func() int {
 		defer func() { os.Args, os.Stdin, os.Stdout, os.Stderr = savedArgs, savedIn, savedOut, savedErr }()
-		return Execute()
+		deps, closeProcess := newTestDeps(false)
+		defer closeProcess()
+		return Execute(deps)
 	}()
 	if err := stdout.Close(); err != nil {
 		t.Fatal(err)

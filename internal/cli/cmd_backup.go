@@ -8,14 +8,6 @@ import (
 	"time"
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
-	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
-	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -43,9 +35,7 @@ restores it: the index is rebuilt with "ledgerdb index sync".
 Check an archive with "ledgerdb backup verify <file>".`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store := newGitStore(opts)
-			service := drapp.NewBackupService(store, drapp.SidecarSnapshotFunc(sqliteindex.SnapshotTo), backupfile.Files{}, platform.RealClock{}, buildinfo.ResolvedVersion())
-
+			service := opts.deps.Recovery.BackupService(opts.Config)
 			var result drapp.BackupResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Creating backup")
@@ -70,7 +60,6 @@ Check an archive with "ledgerdb backup verify <file>".`,
 	// Either flag alone used to be ignored silently; a backup must contain
 	// what was asked for or fail.
 	cmd.MarkFlagsRequiredTogether("include-sidecar", "sidecar-path")
-	cmd.AddCommand(newBackupVerifyCmd(opts))
 	return cmd
 }
 
@@ -133,10 +122,7 @@ or the restored repository fails verification (exit 4).`,
 			return configureLogger(cmd, opts)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			store := newGitStore(opts)
-			verifier := integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
-			service := drapp.NewRestoreService(store, verifier, backupfile.Files{}, platform.RealClock{})
-
+			service := opts.deps.Recovery.RestoreService(opts.Config)
 			var result drapp.BackupVerifyResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Verifying backup")

@@ -155,8 +155,8 @@ func TestCharacterizationEnvironmentEffects(t *testing.T) {
 // is ignored and the write is published.
 //
 // The automatic sync wraps every write command (runWithAutoSync) with a fetch
-// before and a sync after, using the git store the command built; that
-// wrapper is rewired by the refactor.
+// before and a sync after, through the Remote dependencies of the invocation,
+// on a store with the settings of the write.
 func TestCharacterizationAutoSyncVariable(t *testing.T) {
 	charRequireGit(t, 2, 0)
 	charIsolate(t)

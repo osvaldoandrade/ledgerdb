@@ -13,24 +13,16 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/telemetry"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/spf13/cobra"
 )
 
-func newIndexCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+func newIndexCmd(*RootOptions) *cobra.Command {
+	return &cobra.Command{
 		Use:   "index",
 		Short: "External index operations",
 		Args:  groupArgs,
 		RunE:  runHelp,
 	}
-	cmd.AddCommand(newIndexSyncCmd(opts), newIndexWatchCmd(opts))
-	return cmd
 }
 
 // indexSyncFlags are the flags shared by `index sync` and `index watch`.
@@ -76,25 +68,17 @@ func (f *indexSyncFlags) syncOptions(opts *RootOptions) (indexapp.SyncOptions, e
 	}, nil
 }
 
-func (f *indexSyncFlags) openStore() (*sqliteindex.Store, error) {
-	return sqliteindex.OpenWithOptions(f.dbPath, sqliteindex.OpenOptions{Fast: f.fast})
+// openSync opens the sidecar of --db, with relaxed SQLite durability under
+// --fast, and returns the sync use case that fills it from the repository
+// of opts, and the sidecar, to close once the command is done.
+//
+// Errors: those of opening the sidecar (see Index.IndexSync).
+func (f *indexSyncFlags) openSync(ctx context.Context, opts *RootOptions) (*indexapp.SyncService, io.Closer, error) {
+	return opts.deps.Index.IndexSync(ctx, opts.Config, f.dbPath, f.fast)
 }
 
 func invalidFlagError(message string) error {
 	return ExitError{Code: ExitInvalid, Kind: KindValidation, Message: message}
-}
-
-func newIndexSyncService(opts *RootOptions, store *sqliteindex.Store) *indexapp.SyncService {
-	gitStore := newGitStore(opts)
-	return indexapp.NewSyncService(
-		gitStore,
-		gitStore,
-		store,
-		canonicaljson.Canonicalizer{},
-		txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-	).WithIndexSpecReader(gitStore)
 }
 
 func newIndexSyncCmd(opts *RootOptions) *cobra.Command {
@@ -122,14 +106,13 @@ with --auto-rebuild; otherwise the sync fails (exit 4).`,
 			if err != nil {
 				return err
 			}
-			store, err := flags.openStore()
+			service, sidecar, err := flags.openSync(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
 			defer func() {
-				_ = store.Close()
+				_ = sidecar.Close()
 			}()
-			service := newIndexSyncService(opts, store)
 
 			var result indexapp.SyncResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
@@ -196,22 +179,20 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 			ctx, stop := signal.NotifyContext(commandContext(cmd), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			store, err := flags.openStore()
+			service, sidecar, err := flags.openSync(ctx, opts)
 			if err != nil {
 				return err
 			}
 			defer func() {
-				_ = store.Close()
+				_ = sidecar.Close()
 			}()
-			service := newIndexSyncService(opts, store)
 
-			var metrics *telemetry.Metrics
+			// The observers are added only once they exist: the Deps never
+			// hand back a typed nil, which an Observer interface would hold
+			// as a non-nil value that crashes on the first callback.
+			var observers []indexapp.Observer
 			if strings.TrimSpace(metricsAddr) != "" {
-				metrics = telemetry.NewMetrics()
-				addr, stopMetrics, err := metrics.RunServer(ctx, telemetry.ServerConfig{
-					Addr:        metricsAddr,
-					AllowPublic: metricsAllowPublic,
-				}, func(err error) {
+				metrics, addr, stopMetrics, err := opts.deps.Index.ServeMetrics(ctx, metricsAddr, metricsAllowPublic, func(err error) {
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "metrics server error: %v\n", err)
 				})
 				if err != nil {
@@ -223,32 +204,16 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 				if !quiet {
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "metrics: serving /metrics on %s\n", addr)
 				}
+				observers = append(observers, metrics)
 			}
-
-			var audit *telemetry.AuditLogger
 			if strings.TrimSpace(auditLogPath) != "" {
-				audit, err = telemetry.NewAuditLogger(telemetry.AuditOptions{
-					Path:          auditLogPath,
-					Stdout:        cmd.OutOrStdout(),
-					FlushInterval: auditFlushInterval,
-				})
+				audit, auditLog, err := opts.deps.Index.OpenAuditLog(ctx, auditLogPath, cmd.OutOrStdout(), auditFlushInterval)
 				if err != nil {
 					return err
 				}
-				audit.Start(ctx, auditFlushInterval)
 				defer func() {
-					_ = audit.Close()
+					_ = auditLog.Close()
 				}()
-			}
-
-			// Build the observer list explicitly: a typed-nil *Metrics or
-			// *AuditLogger wrapped into an Observer interface compares != nil
-			// and would crash on the first callback.
-			var observers []indexapp.Observer
-			if metrics != nil {
-				observers = append(observers, metrics)
-			}
-			if audit != nil {
 				observers = append(observers, audit)
 			}
 			if observer := indexapp.NewCombinedObserver(observers...); observer != nil {

@@ -12,11 +12,7 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
 )
 
 type IndexSyncResult struct {
@@ -54,7 +50,7 @@ func (c *Client) OpenIndex(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 
-	store, err := sqliteindex.OpenWithOptions(c.cfg.Index.DBPath, sqliteindex.OpenOptions{Fast: c.cfg.Index.Fast})
+	store, err := core.OpenSidecar(c.cfg.Index.DBPath, c.cfg.Index.Fast)
 	if err != nil {
 		return err
 	}
@@ -220,10 +216,9 @@ func (c *Client) GetIndexed(ctx context.Context, collection, docID string) (Inde
 	if err != nil {
 		return IndexedDoc{}, err
 	}
-	table := sqliteindex.TableNameForCollection(collection)
 	stmt := fmt.Sprintf(
 		`SELECT doc_id, payload, tx_hash, tx_id, op, schema_version, updated_at, deleted FROM %s WHERE doc_id = ?`,
-		sqliteindex.QuoteIdent(table),
+		core.SidecarTable(collection),
 	)
 	var payload []byte
 	var schemaVersion sql.NullString
@@ -555,16 +550,7 @@ func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions
 	if err != nil {
 		return nil, indexapp.SyncOptions{}, err
 	}
-	service := indexapp.NewSyncService(
-		c.store,
-		c.store,
-		store,
-		canonicaljson.Canonicalizer{},
-		txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-	)
-	return service, opts, nil
+	return c.repo.IndexSyncService(store), opts, nil
 }
 
 func hasIndexChanges(result indexapp.SyncResult) bool {

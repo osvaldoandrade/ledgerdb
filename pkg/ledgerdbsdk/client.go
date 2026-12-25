@@ -8,22 +8,18 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
+	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
 )
 
-// process is what every client of this process shares: the git runtime
+// process is what every client of this process shares, built by the
+// constructors the CLI uses too (internal/wire/core): the git runtime
 // (repository handles, background compaction, fetch locks, git version) and
 // the cache of compiled schemas. It is the only package-level state of the
 // SDK, and it lives as long as the process, because New and Open have no
 // place to receive it and callers that create a client per operation rely on
 // the handles, with their decoded objects and open pack files, and on the
 // compiled schemas surviving from one client to the next.
-var process = struct {
-	git     *gitrepo.Runtime
-	schemas *schema.Cache
-}{git: gitrepo.NewRuntime(), schemas: schema.NewCache()}
+var process = core.NewProcess()
 
 // Client provides direct access to LedgerDB core services.
 type Client struct {
@@ -31,10 +27,13 @@ type Client struct {
 	manifest    domain.Manifest
 	layout      domain.StreamLayout
 	historyMode domain.HistoryMode
-	store       *gitrepo.Store
+	// repo is the git store of the client, with its signing and durability,
+	// on the runtime of the process: every use case of the client is built
+	// on it.
+	repo core.Repo
 
 	mu         sync.Mutex
-	indexStore *sqliteindex.Store
+	indexStore *core.Sidecar
 	db         *sql.DB
 
 	// watchMu guards watch, the running index watch (nil when stopped).
@@ -50,7 +49,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	// A client lives as long as its process: merge write packs in the
 	// background instead of inside the write that triggers it.
-	process.git.SetBackgroundCompaction(true)
+	process.Git.SetBackgroundCompaction(true)
 	manifest, source, err := loadManifest(normalized.RepoPath)
 	if err != nil {
 		return nil, err
@@ -67,7 +66,7 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := process.git.NewStore(gitrepo.StoreOptions{
+	repo := process.Repo(core.StoreOptions{
 		SignCommits: normalized.SignCommits,
 		SignKey:     normalized.SignKey,
 		HistoryMode: historyMode,
@@ -79,7 +78,7 @@ func New(cfg Config) (*Client, error) {
 		manifest:    manifest,
 		layout:      layout,
 		historyMode: historyMode,
-		store:       store,
+		repo:        repo,
 	}, nil
 }
 
@@ -105,7 +104,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 // compaction and closes SQLite.
 func (c *Client) Close() error {
 	_ = c.StopIndexWatch()
-	process.git.WaitBackgroundCompaction()
+	process.Git.WaitBackgroundCompaction()
 
 	c.mu.Lock()
 	indexStore := c.indexStore
@@ -146,7 +145,7 @@ func (c *Client) indexDB() (*sql.DB, error) {
 	return c.db, nil
 }
 
-func (c *Client) ensureIndexStore() (*sqliteindex.Store, error) {
+func (c *Client) ensureIndexStore() (*core.Sidecar, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.indexStore == nil {
@@ -164,8 +163,8 @@ var ErrFormatAmbiguous = domain.ErrFormatAmbiguous
 // loadManifest resolves the manifest exactly like the CLI: db.yaml when
 // present; otherwise the format detected from the documents (db.yaml is not
 // versioned, so clones lack it); defaults when there is nothing to detect.
-func loadManifest(repoPath string) (domain.Manifest, gitrepo.ManifestSource, error) {
-	return process.git.ResolveManifest(context.Background(), repoPath)
+func loadManifest(repoPath string) (domain.Manifest, core.ManifestSource, error) {
+	return process.Git.ResolveManifest(context.Background(), repoPath)
 }
 
 // resolveManifestOverrides applies Config.StreamLayout/HistoryMode. They must
@@ -173,10 +172,10 @@ func loadManifest(repoPath string) (domain.Manifest, gitrepo.ManifestSource, err
 // the detected format of its documents): a mismatch returns
 // ErrManifestMismatch instead of writing documents where readers will not
 // look. Only a repository with nothing to detect takes the configured format.
-func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source gitrepo.ManifestSource) (domain.StreamLayout, domain.HistoryMode, error) {
+func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source core.ManifestSource) (domain.StreamLayout, domain.HistoryMode, error) {
 	layout := manifest.StreamLayout
 	historyMode := manifest.HistoryMode
-	binding := source != gitrepo.ManifestSourceDefault
+	binding := source != core.ManifestDefault
 
 	if cfg.StreamLayout != "" {
 		parsed, err := toDomainStreamLayout(cfg.StreamLayout)
@@ -204,8 +203,8 @@ func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source gitre
 	return layout, historyMode, nil
 }
 
-func describeManifestSource(source gitrepo.ManifestSource) string {
-	if source == gitrepo.ManifestSourceDetected {
+func describeManifestSource(source core.ManifestSource) string {
+	if source == core.ManifestDetected {
 		return "detected from its documents; db.yaml is missing"
 	}
 	return "per db.yaml"

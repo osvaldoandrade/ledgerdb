@@ -66,7 +66,7 @@ type SyncResult struct {
 // (errors.Is(err, ErrSyncConflict)) and the local tip is preserved under the
 // ref it names.
 func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
-	result, err := c.store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{
+	result, err := c.repo.Store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{
 		OnConflict:  domain.ConflictPolicy(opts.OnConflict),
 		MaxAttempts: opts.MaxAttempts,
 	})

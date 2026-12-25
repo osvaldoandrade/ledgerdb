@@ -20,7 +20,6 @@ import (
 	"unicode/utf8"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/spf13/cobra"
 )
 
@@ -38,6 +37,7 @@ const (
 // serveMutatingCommands change refs/heads/main or the index specs. After one
 // of them succeeds against the serve repository, --index-db is refreshed.
 // Any request that moves main (also from another process) triggers it too.
+// It is never written.
 var serveMutatingCommands = map[string]bool{
 	"doc put":              true,
 	"doc patch":            true,
@@ -52,17 +52,13 @@ var serveMutatingCommands = map[string]bool{
 
 // serveUnsupportedCommands cannot run inside the resident process: they
 // never return (blocking every later request) or read the process stdin,
-// which carries the requests.
+// which carries the requests. It is never written.
 var serveUnsupportedCommands = [][]string{{"serve"}, {"repl"}, {"index", "watch"}}
 
 // processStdinPaths name the process stdin; reading them inside serve would
-// consume the protocol stream.
+// consume the protocol stream. It is never written.
 var processStdinPaths = map[string]bool{
 	"/dev/stdin": true, "/dev/fd/0": true, "/proc/self/fd/0": true, "CONIN$": true,
-}
-
-func init() {
-	registerCommand("", newServeCmd)
 }
 
 type serveOptions struct {
@@ -111,20 +107,21 @@ maintenance (objects outside the largest pack, loose ones included),
 EOF on stdin ends the process with exit code 0; SIGINT/SIGTERM end it after
 the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
 		Args:              noArgs,
-		PersistentPreRunE: preRunWithoutManifest(opts),
+		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := so.validate(); err != nil {
 				return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 			}
-			proc := opts.process()
-			srv, err := newServer(opts.RepoPath, so, slog.Default(), proc)
+			// The logger is the one the pre-run configured from the flags
+			// of serve; every request reconfigures its own.
+			srv, err := newServer(opts.RepoPath, so, opts.log, opts.deps)
 			if err != nil {
 				return err
 			}
 			// Resident process: merge write packs in the background, and
 			// finish any merge before exiting.
-			proc.git.SetBackgroundCompaction(true)
-			defer proc.git.WaitBackgroundCompaction()
+			opts.deps.Resident.CompactInBackground()
+			defer opts.deps.Resident.WaitCompaction()
 			return srv.serveStdio(cmd)
 		},
 	}
@@ -181,9 +178,13 @@ type server struct {
 	idle           time.Duration
 	log            *slog.Logger
 	now            func() time.Time
-	// proc is the process serve runs in: every request runs in it, so the
-	// requests share its repository handles, compaction and schema cache.
-	proc *process
+	// deps are the dependencies of the process serve runs in: every request
+	// runs on them, so the requests share its repository handles,
+	// compaction and schema cache.
+	deps Deps
+	// prepare adjusts the command tree of every request before it runs:
+	// disableUnsupportedCommands, to which tests add commands of their own.
+	prepare func(root *cobra.Command)
 
 	// indexedHead is the main commit the last successful write-through
 	// reached. Any other head (written by a request or another process) makes
@@ -204,7 +205,12 @@ type server struct {
 	onMaintenance  func(maintenanceapp.RunResult, error)
 }
 
-func newServer(repoPath string, so serveOptions, logger *slog.Logger, proc *process) (*server, error) {
+// newServer returns the state of a serve process on the repository at
+// repoPath, which logs to logger and runs every request on deps.
+//
+// Errors: "resolve repository path: " and "resolve index path: " with the
+// cause, when a path cannot be made absolute.
+func newServer(repoPath string, so serveOptions, logger *slog.Logger, deps Deps) (*server, error) {
 	absRepo, err := filepath.Abs(strings.TrimSpace(repoPath))
 	if err != nil {
 		return nil, fmt.Errorf("resolve repository path: %w", err)
@@ -223,14 +229,15 @@ func newServer(repoPath string, so serveOptions, logger *slog.Logger, proc *proc
 		idle:           so.idle,
 		log:            logger,
 		now:            time.Now,
-		proc:           proc,
+		deps:           deps,
+		prepare:        disableUnsupportedCommands,
 	}
 	s.pendingObjects = func(ctx context.Context) (int64, error) {
-		stats, err := s.proc.git.NewMaintainer().ObjectStats(ctx, s.repoPath)
+		stats, err := s.deps.Resident.ObjectStats(ctx, s.repoPath)
 		return stats.PendingObjects, err
 	}
 	s.maintain = func(ctx context.Context) (maintenanceapp.RunResult, error) {
-		return newMaintenanceRunService(s.proc.git).Run(ctx, s.repoPath, maintenanceapp.RunOptions{
+		return s.deps.Maintenance.RunService().Run(ctx, s.repoPath, maintenanceapp.RunOptions{
 			DBPath:      s.indexDB,
 			LockTimeout: autoMaintenanceLockTimeout,
 		})
@@ -381,7 +388,7 @@ func (s *server) execute(ctx context.Context, req serveRequest) serveResponse {
 	response := serveResponse{ID: req.ID, ExitCode: result.Code}
 	response.Stdout, response.StdoutEncoding = encodeStream(stdout.Bytes())
 	response.Stderr, response.StderrEncoding = encodeStream(stderr.Bytes())
-	if s.indexDB != "" && s.needsIndexSync(result) {
+	if s.indexDB != "" && s.needsIndexSync(ctx, result) {
 		response.IndexSync = s.syncIndex(ctx)
 		if response.IndexSync.OK {
 			s.indexedHead = response.IndexSync.LastCommit
@@ -394,7 +401,10 @@ func (s *server) execute(ctx context.Context, req serveRequest) serveResponse {
 // not take down the process every later request depends on.
 func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (result invocationResult) {
 	defer func() {
-		// Commands point the global logger at their own stderr buffer.
+		// The pre-run of every request installs a logger on its own stderr
+		// buffer as the default logger of the process; serve puts its own
+		// back, because the default is still read (see
+		// platform.ConfigureLogger) and that buffer is gone.
 		slog.SetDefault(s.log)
 		if recovered := recover(); recovered != nil {
 			s.log.Error("serve: request panicked", "panic", recovered, "stack", string(debug.Stack()))
@@ -408,8 +418,8 @@ func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, std
 		Stdin:   stdin,
 		Stdout:  stdout,
 		Stderr:  stderr,
-		Prepare: disableUnsupportedCommands,
-		Process: s.proc,
+		Prepare: s.prepare,
+		Deps:    s.deps,
 	})
 }
 
@@ -450,8 +460,10 @@ func encodeStream(data []byte) (string, string) {
 	return base64.StdEncoding.EncodeToString(data), serveStreamBase64
 }
 
-func (s *server) defaultHead() string {
-	head, err := gitrepo.ReadMainHead(s.repoPath)
+// defaultHead returns the commit main of the serve repository points to, ""
+// before the first commit or when the ref cannot be read.
+func (s *server) defaultHead(ctx context.Context) string {
+	head, err := s.deps.Resident.MainHead(ctx, s.repoPath)
 	if err != nil {
 		return ""
 	}
@@ -461,8 +473,8 @@ func (s *server) defaultHead() string {
 // needsIndexSync reports whether the sidecar may be behind main: main is not
 // the commit last indexed (moved by this request, an earlier failed sync or
 // another process), or a command that changes index inputs succeeded.
-func (s *server) needsIndexSync(result invocationResult) bool {
-	if head := s.defaultHead(); head != "" && head != s.indexedHead {
+func (s *server) needsIndexSync(ctx context.Context, result invocationResult) bool {
+	if head := s.defaultHead(ctx); head != "" && head != s.indexedHead {
 		return true
 	}
 	return result.Code == 0 && serveMutatingCommands[result.Command] && sameDir(result.RepoPath, s.repoPath)

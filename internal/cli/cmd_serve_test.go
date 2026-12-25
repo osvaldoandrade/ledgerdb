@@ -54,20 +54,35 @@ type serveHarness struct {
 
 func startServe(t *testing.T, args ...string) *serveHarness {
 	t.Helper()
+	h := newServeHarness(t)
+	h.start(func(in io.Reader, out io.Writer) int {
+		return executeArgs(context.Background(), append([]string{"serve", "--stdio"}, args...), in, out, h.stderr)
+	})
+	return h
+}
+
+// newServeHarness returns a harness whose server is not running yet: start
+// runs it.
+func newServeHarness(t *testing.T) *serveHarness {
+	return &serveHarness{t: t, stderr: &serveLogBuffer{}, done: make(chan int, 1)}
+}
+
+// start runs serve, which reads requests from in and answers on out until in
+// ends, and returns its exit code, on a goroutine that close awaits.
+func (h *serveHarness) start(serve func(in io.Reader, out io.Writer) int) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	h := &serveHarness{t: t, in: inW, out: bufio.NewReader(outR), stderr: &serveLogBuffer{}, done: make(chan int, 1)}
+	h.in, h.out = inW, bufio.NewReader(outR)
 	go func() {
-		code := executeArgs(context.Background(), append([]string{"serve", "--stdio"}, args...), inR, outW, h.stderr)
+		code := serve(inR, outW)
 		_ = outW.Close()
 		h.done <- code
 	}()
-	t.Cleanup(func() {
+	h.t.Cleanup(func() {
 		if !h.closed {
 			_ = h.close()
 		}
 	})
-	return h
 }
 
 func (h *serveHarness) send(line []byte) {
@@ -282,9 +297,7 @@ func serveTestJSON(t *testing.T, v any) []byte {
 }
 
 func TestServePassesStdinAndEncodesBinaryOutput(t *testing.T) {
-	saved := commandRegistry
-	t.Cleanup(func() { commandRegistry = saved })
-	registerCommand("", func(*RootOptions) *cobra.Command {
+	echo := func() *cobra.Command {
 		return &cobra.Command{Use: "echo-stdin", RunE: func(cmd *cobra.Command, _ []string) error {
 			data, err := io.ReadAll(cmd.InOrStdin())
 			if err != nil {
@@ -297,14 +310,28 @@ func TestServePassesStdinAndEncodesBinaryOutput(t *testing.T) {
 			_, err = cmd.OutOrStdout().Write(data)
 			return err
 		}}
-	})
-	registerCommand("", func(*RootOptions) *cobra.Command {
+	}
+	explode := func() *cobra.Command {
 		return &cobra.Command{Use: "explode", RunE: func(*cobra.Command, []string) error {
 			panic("boom")
 		}}
-	})
+	}
 	repo := cliInitRepoForTest(t)
-	h := startServe(t, "--repo", repo, "--auto-maintenance=false")
+	// The server runs as `serve --stdio --repo <repo> --auto-maintenance=false`
+	// builds it, and every request tree gets the two commands above.
+	h := newServeHarness(t)
+	srv, err := newServer(repo, serveOptions{stdio: true, looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle},
+		slog.New(slog.NewTextHandler(h.stderr, nil)), testDeps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.prepare = func(root *cobra.Command) {
+		disableUnsupportedCommands(root)
+		root.AddCommand(echo(), explode())
+	}
+	h.start(func(in io.Reader, out io.Writer) int {
+		return ExitCode(srv.run(context.Background(), in, out, nil))
+	})
 
 	h.send([]byte(`{"id":1,"args":["echo-stdin"],"stdin":"héllo\nworld"}`))
 	if echo := h.read(); echo.ExitCode != 0 || echo.Stdout != "héllo\nworld" || echo.StdoutEncoding != "" {

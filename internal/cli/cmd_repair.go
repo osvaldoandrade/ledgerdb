@@ -1,45 +1,26 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"time"
 
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/spf13/cobra"
 )
 
-func init() {
-	registerCommand("", newRepairCmd)
-}
-
 func newRepairCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "repair",
 		Short: "Repair repository metadata",
 		Args:  groupArgs,
 		RunE:  runHelp,
 		// The root hook loads db.yaml and fails when it is damaged, or missing
 		// while the documents mix formats: exactly what these commands fix.
-		PersistentPreRunE: repairPreRun(opts),
-	}
-	cmd.AddCommand(newRepairManifestCmd(opts))
-	return cmd
-}
-
-// repairPreRun performs the root hook's duties except loading the manifest.
-func repairPreRun(opts *RootOptions) func(*cobra.Command, []string) error {
-	return func(cmd *cobra.Command, _ []string) error {
-		if strings.TrimSpace(opts.SignKey) != "" {
-			opts.SignCommits = true
-		}
-		return configureLogger(cmd, opts)
+		PersistentPreRunE: opts.configure,
 	}
 }
 
@@ -65,8 +46,7 @@ written with --force; when collections disagree on the format, pass both
 			if err != nil {
 				return err
 			}
-			service := repoapp.NewRepairManifestService(manifestRepairAdapter{git: opts.process().git})
-			result, err := service.Repair(cmd.Context(), opts.RepoPath, repairOpts)
+			result, err := opts.deps.Repo.RepairManifestService().Repair(cmd.Context(), opts.RepoPath, repairOpts)
 			if err != nil {
 				return repairManifestError(err)
 			}
@@ -110,46 +90,6 @@ func repairManifestError(err error) error {
 	default:
 		return err
 	}
-}
-
-// manifestRepairAdapter binds the repair service to the git repository; git
-// is the runtime of the process it runs in, through whose handles the
-// documents are read.
-type manifestRepairAdapter struct {
-	git *gitrepo.Runtime
-}
-
-func (a manifestRepairAdapter) DetectFormat(ctx context.Context, path string) (repoapp.DetectedFormat, error) {
-	format, err := a.git.DetectStreamFormat(ctx, path)
-	if errors.Is(err, domain.ErrFormatAmbiguous) {
-		return repoapp.DetectedFormat{Ambiguous: true, Detail: err.Error()}, nil
-	}
-	if err != nil {
-		return repoapp.DetectedFormat{}, err
-	}
-	return repoapp.DetectedFormat{
-		Found:       format.Found,
-		Layout:      format.Layout,
-		HistoryMode: format.HistoryMode,
-		Ref:         format.Ref,
-		Collections: format.Collections,
-	}, nil
-}
-
-func (manifestRepairAdapter) ReadManifestFile(_ context.Context, path string) (repoapp.ManifestFile, error) {
-	file, err := gitrepo.ReadManifestFile(path)
-	if err != nil {
-		return repoapp.ManifestFile{}, err
-	}
-	problems := make([]string, 0, len(file.Problems))
-	for _, problem := range file.Problems {
-		problems = append(problems, problem.Error())
-	}
-	return repoapp.ManifestFile{Exists: file.Exists, Manifest: file.Manifest, Problems: problems}, nil
-}
-
-func (manifestRepairAdapter) ReplaceManifest(_ context.Context, path string, manifest domain.Manifest) error {
-	return gitrepo.WriteManifestFile(path, manifest, true)
 }
 
 type repairManifestOutput struct {

@@ -237,7 +237,7 @@ type invocationOutput struct {
 // os.Exit.
 func invokeCLI(t *testing.T, args ...string) invocationOutput {
 	t.Helper()
-	cmd := newRootCmd()
+	cmd := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetArgs(args)
 	cmd.SetIn(strings.NewReader(""))

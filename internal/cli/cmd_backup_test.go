@@ -30,7 +30,7 @@ type backupCLIResult struct {
 // does, without reading os.Args or exiting.
 func runBackupCLI(t *testing.T, args ...string) backupCLIResult {
 	t.Helper()
-	cmd := newRootCmd()
+	cmd := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)

@@ -6,8 +6,6 @@ import (
 	"time"
 
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -18,10 +16,6 @@ const (
 	doctorExitWarn     = 1
 	doctorExitCritical = 2
 )
-
-func init() {
-	registerCommand("", newDoctorCmd)
-}
 
 func newDoctorCmd(opts *RootOptions) *cobra.Command {
 	var dbPath string
@@ -44,10 +38,9 @@ The report status is the worst check status. Exit code: 0 ok, 1 warn,
 2 critical. When the repository cannot be inspected at all, an error is
 printed on stderr (JSON with --json) and the usual error exit code is used.`,
 		Args:              noArgs,
-		PersistentPreRunE: preRunWithoutManifest(opts),
+		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := doctorapp.NewService(opts.process().git.NewInspector(), sqlitemaint.New(), platform.RealClock{})
-			report, err := service.Diagnose(cmd.Context(), opts.RepoPath, doctorapp.Options{DBPath: dbPath})
+			report, err := opts.deps.Maintenance.DoctorService().Diagnose(cmd.Context(), opts.RepoPath, doctorapp.Options{DBPath: dbPath})
 			if err != nil {
 				return err
 			}

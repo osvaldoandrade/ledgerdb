@@ -23,11 +23,15 @@
 // Store opens a sidecar, creating or migrating its schema, and is the
 // indexapp.Store port; its transactions are the indexapp.StoreTx port.
 // SnapshotTo copies a live sidecar into a standalone file for backups.
+// ExplainQueryPlan shows the plan SQLite chooses for a query, on a read-only
+// connection that never creates or writes the file (explain.go).
 //
-// Errors: ErrSchemaTooNew when a newer release wrote the sidecar. The other
-// errors say what was being done and, when the driver failed, wrap its
-// error, which keeps sql.ErrTxDone and context errors matchable; the CLI
-// prints their texts, so they never change.
+// Errors: ErrSchemaTooNew when a newer release wrote the sidecar;
+// domain.ErrInvalidSQL, wrapped in front of SQLite's message, when
+// ExplainQueryPlan gets SQL that SQLite cannot run. The other errors say
+// what was being done and, when the driver failed, wrap its error, which
+// keeps sql.ErrTxDone and context errors matchable; the CLI prints their
+// texts, so they never change.
 //
 // Concurrency: a Store holds one connection, so its calls and its
 // transactions are serialized: while a transaction is open, every other call
