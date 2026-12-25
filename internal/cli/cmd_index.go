@@ -25,6 +25,7 @@ func newIndexCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "index",
 		Short: "External index operations",
+		Args:  groupArgs,
 		RunE:  runHelp,
 	}
 	cmd.AddCommand(newIndexSyncCmd(opts), newIndexWatchCmd(opts))
@@ -114,6 +115,7 @@ moves to it only when that discards nothing. The last indexed commit is
 recorded in the sidecar (ledger_index_state), so the next sync starts there.
 When that commit no longer exists, the sidecar is rebuilt in amend mode or
 with --auto-rebuild; otherwise the sync fails (exit 4).`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			syncOpts, err := flags.syncOptions(opts)
 			if err != nil {
@@ -171,6 +173,7 @@ with --quiet) and in the metrics, and the sync is retried with exponential
 backoff starting at --interval and capped at one minute. Use
 --exit-after-errors to let a supervisor restart a watcher that keeps failing.
 SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !once && interval <= 0 {
 				return indexapp.ErrInvalidInterval

@@ -116,6 +116,16 @@ is called out under **Storage contract**.
   Nothing ever removed either. Compaction now keeps a pack whole when it
   cannot delete its pack file, and merges it again later. `maintenance run`
   deletes such leftovers once they are an hour old.
+- **A mistyped subcommand or a stray argument is a usage error** (#159).
+  `ledgerdb doc gte` printed the help of `doc` and exited 0, as if it had
+  run. Fourteen commands that take no arguments ignored any they were given,
+  so `ledgerdb init ./data` initialized the directory of `--repo`, the
+  current one by default, instead of `./data`. Both now exit 2
+  (`validation`) before the command runs, and an unknown subcommand gets the
+  suggestions an unknown command gets. The fourteen are `init`, `status`,
+  `push`, `stats`, `restore`, `truncate`, `repl`, `index sync`,
+  `index watch`, `integrity verify`, `maintenance gc`,
+  `maintenance snapshot`, `migrate apply` and `migrate status`.
 
 ### Storage contract
 
@@ -127,6 +137,10 @@ is called out under **Storage contract**.
 - `maintenance run --json` has a new field, `orphan_packs_removed` (#157).
 - `doctor`'s `remote` check warns for an amend repository with a remote
   (#153).
+- A command given an argument it does not take, or a command group given a
+  subcommand that does not exist, exits 2 with kind `validation` (#159).
+  The command used to run without the argument, and the group to print its
+  help and exit 0.
 
 ## v0.3.1 — 2026-12-24
 

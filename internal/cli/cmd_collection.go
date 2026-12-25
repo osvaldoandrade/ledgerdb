@@ -11,6 +11,7 @@ func newCollectionCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "collection",
 		Short: "Manage collections and schemas",
+		Args:  groupArgs,
 		RunE:  runHelp,
 	}
 	cmd.AddCommand(newCollectionApplyCmd(opts))

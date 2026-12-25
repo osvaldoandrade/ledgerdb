@@ -24,6 +24,7 @@ func newRepairCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "repair",
 		Short: "Repair repository metadata",
+		Args:  groupArgs,
 		RunE:  runHelp,
 		// The root hook loads db.yaml and fails when it is damaged, or missing
 		// while the documents mix formats: exactly what these commands fix.

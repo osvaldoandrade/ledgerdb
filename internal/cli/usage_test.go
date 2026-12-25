@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
 // TestUsageErrorsAreValidationErrors runs each kind of invocation mistake
@@ -23,6 +27,9 @@ func TestUsageErrorsAreValidationErrors(t *testing.T) {
 	}{
 		{name: "unknown command", args: []string{"nosuchcmd"}, want: `unknown command "nosuchcmd" for "ledgerdb"`},
 		{name: "argument to a command without arguments", args: []string{"doctor", "extra"}, want: `unknown command "extra" for "ledgerdb doctor"`},
+		{name: "argument an older command ignored", args: []string{"status", "extra"}, want: `unknown command "extra" for "ledgerdb status"`},
+		{name: "unknown subcommand", args: []string{"doc", "nosuchcmd"}, want: `unknown command "nosuchcmd" for "ledgerdb doc"`},
+		{name: "mistyped subcommand", args: []string{"index", "snyc"}, want: "unknown command \"snyc\" for \"ledgerdb index\"\n\nDid you mean this?\n\tsync\n"},
 		{name: "unknown flag", args: []string{"doc", "put", "tasks", "t1", "--bogus", "x"}, want: "unknown flag: --bogus"},
 		{name: "flag without its value", args: []string{"doc", "put", "tasks", "t1", "--payload"}, want: "flag needs an argument: --payload", jsonFirstOnly: true},
 		{name: "flag value that does not parse", args: []string{"doc", "log", "tasks", "t1", "--limit", "abc"}, want: `invalid argument "abc" for "--limit" flag`},
@@ -99,6 +106,73 @@ func TestMigrateStatusErrorsHonourJSON(t *testing.T) {
 	}
 	if kind, msg := cliDecodeErrorForTest(t, stderr); kind != string(KindValidation) || !strings.Contains(msg, "bad-name.json") {
 		t.Fatalf("got %s %q", kind, msg)
+	}
+}
+
+// TestEveryCommandChecksItsArguments: cobra accepts any argument of a command
+// whose Args is nil, and the command then ignores it. `ledgerdb init ./data`
+// initialized the directory of --repo, and `ledgerdb doc gte` printed the
+// help of doc and exited 0. A command that takes no arguments, or only
+// groups subcommands, must reject one as a usage error; a command with
+// arguments in its Use line checks their number itself.
+func TestEveryCommandChecksItsArguments(t *testing.T) {
+	var walk func(cmd *cobra.Command)
+	walk = func(cmd *cobra.Command) {
+		for _, sub := range cmd.Commands() {
+			walk(sub)
+		}
+		if !cmd.HasParent() {
+			return // cobra reports an unknown command of the root itself
+		}
+		if cmd.Args == nil {
+			t.Errorf("%s: Args is nil, so an argument would be accepted and ignored", cmd.CommandPath())
+			return
+		}
+		if strings.ContainsAny(cmd.Use, "<[") {
+			return
+		}
+		want := fmt.Sprintf("unknown command %q for %q", "nosuchcmd", cmd.CommandPath())
+		err := cmd.ValidateArgs([]string{"nosuchcmd"})
+		if err == nil || !strings.HasPrefix(err.Error(), want) || !isUsageError(err) {
+			t.Errorf("%s nosuchcmd: got %v, want a usage error starting with %q", cmd.CommandPath(), err, want)
+		}
+	}
+	walk(newRootCmd())
+}
+
+// TestStrayArgumentRunsNothing: the command fails before it runs, so init
+// creates no repository, neither at --repo nor at the argument.
+func TestStrayArgumentRunsNothing(t *testing.T) {
+	dir := t.TempDir()
+	repo, stray := filepath.Join(dir, "repo"), filepath.Join(dir, "data")
+	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "init", stray, "--name", "test")
+	if code != ExitInvalid || stdout != "" || !strings.Contains(stderr, `unknown command "`+stray+`" for "ledgerdb init"`) {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want exit %d", code, stdout, stderr, ExitInvalid)
+	}
+	for _, path := range []string{repo, stray} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s exists (err %v): init ran", path, err)
+		}
+	}
+}
+
+// TestCommandGroupsPrintTheirHelp: without arguments, a command that only
+// groups subcommands still prints its help and exits 0.
+func TestCommandGroupsPrintTheirHelp(t *testing.T) {
+	repo := cliInitRepoForTest(t)
+	groups := 0
+	for _, cmd := range newRootCmd().Commands() {
+		if cmd.Args == nil || reflect.ValueOf(cmd.Args).Pointer() != reflect.ValueOf(groupArgs).Pointer() {
+			continue
+		}
+		groups++
+		code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, cmd.Name())
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "\n  ledgerdb "+cmd.Name()+" [command]\n") {
+			t.Errorf("%s: exit %d, stdout %q, stderr %q; want its help and exit 0", cmd.Name(), code, stdout, stderr)
+		}
+	}
+	if groups < 10 {
+		t.Fatalf("found %d command groups, want at least 10", groups)
 	}
 }
 

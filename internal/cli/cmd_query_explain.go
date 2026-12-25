@@ -16,6 +16,7 @@ func newQueryCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "query",
 		Short: "Query the SQLite sidecar index",
+		Args:  groupArgs,
 		RunE:  runHelp,
 	}
 	cmd.AddCommand(newQueryExplainCmd(opts))
