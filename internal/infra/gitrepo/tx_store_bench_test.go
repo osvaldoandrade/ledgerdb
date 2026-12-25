@@ -11,30 +11,52 @@ func fixedBackoff(attempt int) time.Duration {
 	return casBackoffBase * time.Duration(1<<attempt)
 }
 
-// BenchmarkFixedBackoffSchedule measures the worst-case cumulative wait
-// across all CAS attempts under the pre-jitter exponential schedule.
+// BenchmarkFixedBackoffSchedule measures the worst-case cumulative wait of
+// one write under the pre-jitter exponential schedule. A write makes
+// casMaxRetries attempts and sleeps between them, so casMaxRetries-1 times.
 func BenchmarkFixedBackoffSchedule(b *testing.B) {
 	b.ReportAllocs()
 	var total time.Duration
 	for i := 0; i < b.N; i++ {
 		total = 0
-		for attempt := 0; attempt < casMaxRetries; attempt++ {
+		for attempt := 0; attempt < casMaxRetries-1; attempt++ {
 			total += fixedBackoff(attempt)
 		}
 	}
 	b.ReportMetric(float64(total.Microseconds()), "worst_us")
 }
 
-// BenchmarkJitteredBackoffSchedule measures the cumulative wait across all
-// CAS attempts using full jitter; on average this is half the fixed schedule.
+// BenchmarkJitteredBackoffSchedule measures the cumulative wait of one write
+// that uses every attempt, with full jitter; on average this is half the fixed
+// schedule.
 func BenchmarkJitteredBackoffSchedule(b *testing.B) {
 	b.ReportAllocs()
 	var total time.Duration
 	for i := 0; i < b.N; i++ {
 		total = 0
-		for attempt := 0; attempt < casMaxRetries; attempt++ {
+		for attempt := 0; attempt < casMaxRetries-1; attempt++ {
 			total += jitteredBackoff(attempt)
 		}
 	}
 	b.ReportMetric(float64(total.Microseconds()), "sample_us")
+}
+
+// TestCASWaitIsBounded pins the longest time a write can spend waiting for
+// other writers: casMaxRetries attempts with a full-jitter sleep below
+// casBackoffBase<<attempt between them. The README and the wiki (Concepts:
+// Transactions and TxV3, Performance: Write Throughput) state 375 ms and five
+// attempts; change them together with these constants.
+func TestCASWaitIsBounded(t *testing.T) {
+	var worst time.Duration
+	for attempt := 0; attempt < casMaxRetries-1; attempt++ {
+		worst += fixedBackoff(attempt)
+		for i := 0; i < 1000; i++ {
+			if d := jitteredBackoff(attempt); d < 0 || d >= fixedBackoff(attempt) {
+				t.Fatalf("jitteredBackoff(%d) = %v, want [0, %v)", attempt, d, fixedBackoff(attempt))
+			}
+		}
+	}
+	if casMaxRetries != 5 || worst != 375*time.Millisecond {
+		t.Fatalf("%d attempts with at most %v of sleep; the documentation says 5 attempts and 375 ms", casMaxRetries, worst)
+	}
 }
