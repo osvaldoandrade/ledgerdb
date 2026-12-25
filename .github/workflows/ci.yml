@@ -12,7 +12,8 @@
 #                and its Go SDK support (MIN_GO, the go line of go.mod).
 #   govulncheck  known vulnerabilities reachable from our code, analysed with the
 #                toolchain from go.mod, the one release binaries are built with.
-#   installers   unit tests of the npm postinstall download scripts.
+#   installers   unit tests of the npm postinstall download scripts, and of
+#                scripts/npm-publish.sh against a fake npm.
 #   TypeScript SDK
 #                builds packages/sdk-typescript from its lockfile with the
 #                TypeScript release it pins, so a compiler update cannot break
@@ -217,6 +218,8 @@ jobs:
           node-version: 22
       - name: Postinstall script tests
         run: node --test npm/ledgerdb/test/postinstall.test.js packages/sdk-typescript/test/postinstall.test.js packages/sdk-typescript/test/version.test.js
+      - name: npm publish script tests
+        run: node --test scripts/npm-publish.test.js
 
   sdk-typescript:
     name: TypeScript SDK
