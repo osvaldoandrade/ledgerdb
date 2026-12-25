@@ -19,7 +19,9 @@ const skip = process.platform === "win32" && "the stand-in binary is a shell scr
 // $FAKE_LEDGERDB_CALLS. Like the binary, it resolves --repo against its
 // working directory and fails when that is not a directory. `doc log` pages
 // through a history of $FAKE_LEDGERDB_TXS transactions (--limit, default
-// 100, and --cursor); with $FAKE_LEDGERDB_UNPAGED it prints the whole history
+// 100, and --cursor); the timestamp of transaction n is n, or with
+// $FAKE_LEDGERDB_TS_BASE that many nanoseconds plus n, printed with every
+// digit as the binary prints an int64; with $FAKE_LEDGERDB_UNPAGED it prints the whole history
 // and rejects both flags, as binaries before v0.2.12 did, and with
 // $FAKE_LEDGERDB_IGNORE_CURSOR it always starts at the newest transaction
 // (and fails after ten calls). Every other command prints {}.
@@ -37,6 +39,7 @@ function fakeLedgerdb() {
 
   function docLog(args) {
     const total = Number(process.env.FAKE_LEDGERDB_TXS || 0);
+    const base = process.env.FAKE_LEDGERDB_TS_BASE;
     const unpaged = Boolean(process.env.FAKE_LEDGERDB_UNPAGED);
     if (unpaged && (args.includes("--limit") || args.includes("--cursor"))) {
       return failure("validation", "unknown flag");
@@ -54,14 +57,17 @@ function fakeLedgerdb() {
     let n = cursor === undefined ? total : JSON.parse(Buffer.from(cursor, "base64url").toString()).after - 1;
     const entries = [];
     for (; n >= 1 && entries.length < limit; n--) {
-      entries.push({ tx_hash: hash(n), tx_id: `tx-${n}`, parent_hash: n > 1 ? hash(n - 1) : undefined, timestamp: n, op: "put" });
+      // JSON.stringify cannot print a nanosecond timestamp: mark its place.
+      const timestamp = base === undefined ? n : `@timestamp:${n}@`;
+      entries.push({ tx_hash: hash(n), tx_id: `tx-${n}`, parent_hash: n > 1 ? hash(n - 1) : undefined, timestamp, op: "put" });
     }
     const page = { entries };
     // A full page whose last transaction has a parent ends with a cursor.
     if (entries.length === limit && n >= 1) {
       page.next_cursor = Buffer.from(JSON.stringify({ after: n + 1 })).toString("base64url");
     }
-    return { exit_code: 0, stdout: JSON.stringify(page, null, 2) + "\n", stderr: "" };
+    const stdout = JSON.stringify(page, null, 2).replace(/"@timestamp:(\d+)@"/g, (_, k) => String(BigInt(base) + BigInt(k)));
+    return { exit_code: 0, stdout: stdout + "\n", stderr: "" };
   }
 
   function run(args) {
@@ -266,6 +272,49 @@ test("log() rejects when the binary returns the cursor it was given", { skip, ti
   });
 
   await assert.rejects(client.log("tasks", "t1"), /returned the cursor it was given/);
+});
+
+for (const resident of [false, true]) {
+  test(`log entries keep every digit of their nanosecond timestamp (resident: ${resident})`, { skip }, async (t) => {
+    const fake = fakeBinary(t);
+    // A multiple of 256 ns, the spacing of the numbers JavaScript can hold
+    // at this magnitude: the three timestamps after it round to it.
+    const base = 1766620800123456512n;
+    const client = new LedgerDBClient({
+      repoPath: fake.dir,
+      binaryPath: fake.binaryPath,
+      env: { ...fake.env, FAKE_LEDGERDB_TXS: "3", FAKE_LEDGERDB_TS_BASE: String(base) },
+      resident,
+    });
+    let entries;
+    try {
+      entries = await client.log("tasks", "t1");
+    } finally {
+      await client.close();
+    }
+
+    assert.deepEqual(
+      entries.map((entry) => entry.timestamp_ns),
+      ["1766620800123456515", "1766620800123456514", "1766620800123456513"],
+    );
+    // The numbers are what JSON.parse made of them: all three are the base.
+    assert.deepEqual(entries.map((entry) => entry.timestamp), [Number(base), Number(base), Number(base)]);
+    assert.equal(BigInt(entries[0].timestamp_ns) - BigInt(entries[2].timestamp_ns), 2n);
+  });
+}
+
+test("small timestamps have the same digits in both fields", { skip }, async (t) => {
+  const fake = fakeBinary(t);
+  const client = new LedgerDBClient({
+    repoPath: fake.dir,
+    binaryPath: fake.binaryPath,
+    env: { ...fake.env, FAKE_LEDGERDB_TXS: "2" },
+    resident: false,
+  });
+
+  const page = await client.logPage("tasks", "t1");
+
+  assert.deepEqual(page.entries.map((entry) => [entry.timestamp, entry.timestamp_ns]), [[2, "2"], [1, "1"]]);
 });
 
 test("logPage() returns one page and the cursor of the next", { skip }, async (t) => {
