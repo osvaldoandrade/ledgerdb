@@ -93,7 +93,7 @@ func TestParseThresholdRejectsInvalid(t *testing.T) {
 }
 
 func TestTruncateRequiresConfirmation(t *testing.T) {
-	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil, domain.StreamLayoutFlat)
+	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
 	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "2026-01-01"})
 	if !errors.Is(err, ErrTruncateConfirmation) {
 		t.Fatalf("expected ErrTruncateConfirmation, got %v", err)
@@ -101,7 +101,7 @@ func TestTruncateRequiresConfirmation(t *testing.T) {
 }
 
 func TestTruncateRequiresThreshold(t *testing.T) {
-	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil, domain.StreamLayoutFlat)
+	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
 	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{DryRun: true})
 	if !errors.Is(err, ErrTruncateThresholdRequired) {
 		t.Fatalf("expected ErrTruncateThresholdRequired, got %v", err)
@@ -180,7 +180,7 @@ func twoTxStream(stream string) (fakeReadStore, fakeDecoder) {
 func TestTruncatePlansDropForOlderTxs(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
-	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil, domain.StreamLayoutFlat)
+	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
 
 	// The same instant in seconds, milliseconds and nanoseconds (2022-04-15).
 	// Before the magnitude fix, "1650000000" was read as nanoseconds (1970)
@@ -214,7 +214,7 @@ func TestTruncateRejectsDuplicateTxContent(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
 	store.blobs[stream] = append(store.blobs[stream], doc.TxBlob{Path: "copy", Bytes: []byte("tx1")})
-	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil, domain.StreamLayoutFlat)
+	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
 
 	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "1650000000", DryRun: true})
 	if !errors.Is(err, chain.ErrDuplicateHash) || !strings.Contains(err.Error(), stream) {
@@ -226,7 +226,7 @@ func TestTruncateRejectsBrokenChain(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
 	store.blobs[stream] = store.blobs[stream][1:] // drop the parent
-	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil, domain.StreamLayoutFlat)
+	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
 
 	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "1650000000", DryRun: true})
 	if !errors.Is(err, chain.ErrMissingTx) {

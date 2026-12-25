@@ -10,14 +10,23 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 )
 
-// PutService implements cli.Documents: `doc put` in the repository of cfg,
-// as the SDK builds it (core.Repo.PutService).
+// The document use cases are built as the SDK builds them (core.Repo), on a
+// store with the settings of cfg and with its stream layout and history
+// mode; put, patch and revert validate the documents of the collections
+// that enforce their schema. Repo's methods take a pointer, hence the local
+// variable.
+
+// PutService implements cli.Documents: `doc put` in the repository of cfg.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) PutService(cfg cli.Config) *docapp.PutService {
 	repo := p.repo(cfg)
 	return repo.PutService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // GetService implements cli.Documents: `doc get` in the repository of cfg.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) GetService(cfg cli.Config) *docapp.GetService {
 	repo := p.repo(cfg)
 	return repo.GetService(cfg.StreamLayout)
@@ -25,6 +34,8 @@ func (p *Process) GetService(cfg cli.Config) *docapp.GetService {
 
 // PatchService implements cli.Documents: `doc patch` in the repository of
 // cfg.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) PatchService(cfg cli.Config) *docapp.PatchService {
 	repo := p.repo(cfg)
 	return repo.PatchService(cfg.StreamLayout, cfg.HistoryMode)
@@ -32,6 +43,8 @@ func (p *Process) PatchService(cfg cli.Config) *docapp.PatchService {
 
 // DeleteService implements cli.Documents: `doc delete` in the repository of
 // cfg.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) DeleteService(cfg cli.Config) *docapp.DeleteService {
 	repo := p.repo(cfg)
 	return repo.DeleteService(cfg.StreamLayout, cfg.HistoryMode)
@@ -39,12 +52,16 @@ func (p *Process) DeleteService(cfg cli.Config) *docapp.DeleteService {
 
 // RevertService implements cli.Documents: `doc revert` in the repository of
 // cfg.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) RevertService(cfg cli.Config) *docapp.RevertService {
 	repo := p.repo(cfg)
 	return repo.RevertService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // LogService implements cli.Documents: `doc log` in the repository of cfg.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) LogService(cfg cli.Config) *docapp.LogService {
 	repo := p.repo(cfg)
 	return repo.LogService(cfg.StreamLayout)
@@ -52,21 +69,27 @@ func (p *Process) LogService(cfg cli.Config) *docapp.LogService {
 
 // CollectionService implements cli.Collections: `collection apply` on the
 // store of cfg, which is also the policy store of its --enforce-schema.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) CollectionService(cfg cli.Config) (*collectionapp.Service, collectionapp.PolicyStore) {
 	store := p.repo(cfg).Store
 	return collectionService(store), store
 }
 
 // MigrateService implements cli.Collections: the migrations of the
-// repository of cfg, applied as collection applies on its store, which also
-// keeps the applied ones in db.yaml.
+// repository of cfg, read from its migrations directory and applied as
+// collection applies on its store, which also keeps the applied ones in
+// db.yaml.
+//
+// Time: O(1) | Space: O(1).
 func (p *Process) MigrateService(cfg cli.Config) *migrateapp.Service {
 	store := p.repo(cfg).Store
 	return migrateapp.NewService(collectionService(store), store, filesystem.MigrationFiles{})
 }
 
 // collectionService returns the collection use case on store: it reads a
-// schema from its file and checks that it compiles before storing it.
+// schema from its file and checks that it compiles before storing it. Both
+// collection apply and every migration build it.
 //
 // Time: O(1) | Space: O(1).
 func collectionService(store *gitrepo.Store) *collectionapp.Service {

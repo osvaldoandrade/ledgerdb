@@ -12,6 +12,7 @@ type Sidecar = sqliteindex.Store
 // sqliteindex.OpenWithOptions).
 //
 // Errors: those of sqliteindex.OpenWithOptions, as they are.
+// Concurrency: safe from any goroutine; each call opens a handle of its own.
 //
 // Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration costs
 // what sqliteindex documents.

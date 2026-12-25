@@ -12,6 +12,8 @@ import (
 // and remotely since the histories diverged.
 type ConflictPolicy string
 
+// The conflict policies; any other value fails Sync with
+// ErrInvalidConflictPolicy.
 const (
 	// ConflictFail stops with a *SyncConflictError and leaves local main
 	// untouched (default).
@@ -25,6 +27,8 @@ const (
 
 // SyncOptions configures Client.Sync.
 type SyncOptions struct {
+	// OnConflict is applied to the documents changed on both sides; empty
+	// means ConflictFail.
 	OnConflict ConflictPolicy
 	// MaxAttempts bounds the fetch→integrate→push cycles retried when the
 	// remote moves during the sync (default 3).
@@ -42,15 +46,22 @@ type SyncConflict struct {
 // SyncResult reports what Sync did.
 type SyncResult struct {
 	// Remote is false when the repository has no origin.
-	Remote          bool
-	Fetched         bool
+	Remote bool
+	// Fetched reports that origin's main was fetched at least once.
+	Fetched bool
+	// LocalHeadBefore and LocalHead are local main when the sync started
+	// and when it ended; RemoteHead is origin's main as last seen.
 	LocalHeadBefore string
 	LocalHead       string
 	RemoteHead      string
-	FastForwarded   bool
+	// FastForwarded reports that local main moved to origin's main without
+	// rewriting anything.
+	FastForwarded bool
 	// Replayed counts local commits rewritten on top of the remote main.
 	Replayed int
-	Pushed   bool
+	// Pushed reports that local main was pushed.
+	Pushed bool
+	// Attempts counts the fetch→integrate→push cycles that ran.
 	Attempts int
 	// Resolution is the policy applied to Conflicts; empty without conflicts.
 	Resolution ConflictPolicy
@@ -65,6 +76,17 @@ type SyncResult struct {
 // opts.OnConflict; with the default policy Sync returns a *SyncConflictError
 // (errors.Is(err, ErrSyncConflict)) and the local tip is preserved under the
 // ref it names.
+//
+// Guarantees: the result reports what ran also when Sync fails.
+// Errors: those of mapSyncErr: a *SyncConflictError; ErrSyncConflict,
+// ErrRemoteChanged or ErrInvalidConflictPolicy, wrapped; the git adapter's
+// others (see gitrepo.Store.Sync).
+// Concurrency: safe from any goroutine and any process (see
+// gitrepo.Store.Sync).
+//
+// Time: O(a·(t + r)) | Space: O(t + r), where a is the number of cycles, t
+// the size of what one fetch and one push transfer and r the size of the
+// local commits replayed.
 func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	result, err := c.repo.Store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{
 		OnConflict:  domain.ConflictPolicy(opts.OnConflict),
@@ -73,6 +95,9 @@ func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error)
 	return toSDKSyncResult(result), mapSyncErr(err)
 }
 
+// toSDKSyncResult returns result in the form of the SDK.
+//
+// Time: O(n) | Space: O(n), where n is the number of conflicts.
 func toSDKSyncResult(result domain.SyncResult) SyncResult {
 	return SyncResult{
 		Remote:          result.Remote,
@@ -90,18 +115,40 @@ func toSDKSyncResult(result domain.SyncResult) SyncResult {
 	}
 }
 
+// toSDKSyncConflicts returns conflicts in the form of the SDK, nil when
+// there are none.
+//
+// Time: O(n) | Space: O(n), where n is len(conflicts).
 func toSDKSyncConflicts(conflicts []domain.SyncConflict) []SyncConflict {
 	if len(conflicts) == 0 {
 		return nil
 	}
-	out := make([]SyncConflict, 0, len(conflicts))
-	for _, c := range conflicts {
-		out = append(out, SyncConflict{Collection: c.Collection, DocID: c.DocID, Stream: c.Stream})
+	out := make([]SyncConflict, len(conflicts))
+	for i, c := range conflicts {
+		out[i] = SyncConflict(c)
 	}
 	return out
 }
 
-// mapSyncErr converts sync errors into exported SDK errors.
+// syncErrors are the sync errors of the domain the SDK wraps in its own
+// sentinels, tested in order. Read-only.
+var syncErrors = [...]struct{ domain, sdk error }{
+	{domain.ErrSyncConflict, ErrSyncConflict},
+	{domain.ErrRemoteChanged, ErrRemoteChanged},
+	{domain.ErrInvalidConflictPolicy, ErrInvalidConflictPolicy},
+}
+
+// mapSyncErr converts sync errors into exported SDK errors: a conflict of
+// documents becomes a *SyncConflictError, an error that matches one of
+// syncErrors is wrapped as "<sdk sentinel>: <err>", so that both sentinels
+// match, and any other error, nil included, passes as it is.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why the early return: errors.As needs its target on the heap, and Sync
+// maps the nil of every sync that succeeds.
+//
+// Time: O(s·k + n) | Space: O(n), where s is len(syncErrors), k the depth of
+// the chain of wrapped errors and n the number of conflicts.
 func mapSyncErr(err error) error {
 	if err == nil {
 		return nil
@@ -116,13 +163,10 @@ func mapSyncErr(err error) error {
 			cause:      err,
 		}
 	}
-	switch {
-	case errors.Is(err, domain.ErrSyncConflict):
-		return fmt.Errorf("%w: %w", ErrSyncConflict, err)
-	case errors.Is(err, domain.ErrRemoteChanged):
-		return fmt.Errorf("%w: %w", ErrRemoteChanged, err)
-	case errors.Is(err, domain.ErrInvalidConflictPolicy):
-		return fmt.Errorf("%w: %w", ErrInvalidConflictPolicy, err)
+	for _, m := range syncErrors {
+		if errors.Is(err, m.domain) {
+			return fmt.Errorf("%w: %w", m.sdk, err)
+		}
 	}
 	return err
 }

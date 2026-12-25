@@ -1,3 +1,12 @@
+// Command sdk_example is a smoke test of the Go SDK on a real repository,
+// run by hand: it opens a client of the repository LEDGERDB_REPO names with
+// the index watch on, syncs the sidecar once, reads the document task_0001
+// of tasks from the repository and up to five rows of the tasks table from
+// the sidecar, and prints them.
+//
+// Errors: without LEDGERDB_REPO, or when the client does not open, it exits
+// with status 1; any later failure is printed and the example goes on, or
+// stops at the query.
 package main
 
 import (
@@ -9,6 +18,10 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/pkg/ledgerdbsdk"
 )
 
+// main runs the example once, on one goroutine besides the watch the client
+// owns, which Close stops.
+//
+// Time: O(1) | Space: O(1) here, plus the SDK calls it makes.
 func main() {
 	repo := os.Getenv("LEDGERDB_REPO")
 	if repo == "" {

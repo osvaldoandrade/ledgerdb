@@ -20,7 +20,8 @@ import (
 // Errors: those of opening the sidecar (core.OpenSidecar), with nothing
 // built.
 //
-// Time: O(1) | Space: O(1) for an up-to-date sidecar.
+// Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
+// schema costs what sqliteindex documents.
 func (p *Process) IndexSync(_ context.Context, cfg cli.Config, db string, fast bool) (*indexapp.SyncService, io.Closer, error) {
 	sidecar, err := core.OpenSidecar(db, fast)
 	if err != nil {
@@ -31,11 +32,16 @@ func (p *Process) IndexSync(_ context.Context, cfg cli.Config, db string, fast b
 }
 
 // ServeMetrics implements cli.Index: it makes the Prometheus metrics of the
-// index sync and serves them (see telemetry.Metrics.RunServer).
+// index sync and serves them (see telemetry.Metrics.RunServer), until stop
+// is called or ctx ends.
 //
 // Guarantees: on an error nothing is bound and the observer is nil, never a
 // typed nil.
 // Errors: those of RunServer.
+// Concurrency: the server runs on a goroutine of the metrics adapter, which
+// stop or the end of ctx shuts down (see RunServer).
+//
+// Time: O(1) | Space: O(1).
 func (*Process) ServeMetrics(ctx context.Context, addr string, allowPublic bool, onError func(error)) (indexapp.Observer, string, func() error, error) {
 	metrics := telemetry.NewMetrics()
 	bound, stop, err := metrics.RunServer(ctx, telemetry.ServerConfig{Addr: addr, AllowPublic: allowPublic}, onError)
@@ -46,13 +52,21 @@ func (*Process) ServeMetrics(ctx context.Context, addr string, allowPublic bool,
 }
 
 // OpenAuditLog implements cli.Index: it opens the audit log of the index
-// sync at path and starts its flusher (see telemetry.AuditLogger).
+// sync at path and starts its flusher, which flushes every flush (see
+// telemetry.AuditLogger) until ctx ends or the log is closed.
 //
 // Guarantees: on an error nothing is open and the observer is nil, never a
 // typed nil.
 // Errors: those of telemetry.NewAuditLogger.
+// Concurrency: the flusher is a goroutine of the logger; Close stops it and
+// waits for it.
+// Why the interval goes to Start only: the flusher takes its interval from
+// Start; telemetry.AuditOptions.FlushInterval is accepted and ignored, so it
+// stays unset.
+//
+// Time: O(1) | Space: O(1), the logger's buffer.
 func (*Process) OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration) (indexapp.Observer, io.Closer, error) {
-	audit, err := telemetry.NewAuditLogger(telemetry.AuditOptions{Path: path, Stdout: stdout, FlushInterval: flush})
+	audit, err := telemetry.NewAuditLogger(telemetry.AuditOptions{Path: path, Stdout: stdout})
 	if err != nil {
 		return nil, nil, err
 	}

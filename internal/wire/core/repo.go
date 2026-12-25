@@ -32,7 +32,8 @@ type StoreOptions = gitrepo.StoreOptions
 type Repo struct {
 	// Store is the git adapter of the use cases. Its owner calls it directly
 	// for what has no use case: fetch, sync and push.
-	Store   *gitrepo.Store
+	Store *gitrepo.Store
+	// schemas is the schema cache of the process the store came from.
 	schemas *schema.Cache
 }
 
@@ -98,7 +99,7 @@ func (r *Repo) RevertService(layout domain.StreamLayout, mode domain.HistoryMode
 
 // validator returns the schema validator of the writes of r: it reads the
 // policy and the schema of a collection from the store, and keeps what it
-// compiles in the cache of the process.
+// compiles in the cache of the process. Put, patch and revert share it.
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) validator() *schema.DocumentValidator {

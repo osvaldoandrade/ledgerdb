@@ -20,16 +20,16 @@ type ring int
 
 const (
 	unchecked ring = iota // benchmarks, examples, tools: outside the layering
-	domain
-	usecase
-	adapter
-	driver
-	root
-	leaf // buildinfo and the vendored third-party code: import nothing of ours
+	domain                // internal/domain
+	usecase               // internal/app/*
+	adapter               // internal/infra/* and internal/platform
+	driver                // internal/cli
+	root                  // the composition roots
+	leaf                  // buildinfo and the vendored third-party code: import nothing of ours
 )
 
 // rings maps package path prefixes (relative to the module) to their ring;
-// the longest matching prefix wins.
+// the longest matching prefix wins. Read-only.
 var rings = []struct {
 	prefix string
 	ring   ring
@@ -62,7 +62,7 @@ func ringOf(pkg string) ring {
 
 // ioPackages are the standard library packages that reach the operating
 // system, the network or a database. The domain and the use cases do I/O only
-// through ports, so they may import none of them.
+// through ports, so they may import none of them. Read-only.
 var ioPackages = []string{
 	"os", "os/exec", "os/signal", "syscall", "io/fs", "net", "database/sql",
 	"archive/", "compress/",
@@ -81,7 +81,7 @@ func isIO(imp string) bool {
 }
 
 // driverModules are the only third-party modules the driving adapter may
-// import: its command-line framework.
+// import: its command-line framework. Read-only.
 var driverModules = []string{"github.com/spf13/cobra", "github.com/spf13/pflag"}
 
 // isStd reports whether imp is a standard library package: its first path
@@ -96,7 +96,7 @@ func isStd(imp string) bool {
 // use cases and adapters with the constructors of internal/wire/core; the
 // binary calls the CLI entry. The SDK may not import internal/wire itself:
 // that package links the CLI, cobra and Prometheus, which every program
-// embedding the SDK would then carry.
+// embedding the SDK would then carry. Read-only.
 var rootEdges = map[[2]string]bool{
 	{"pkg/ledgerdb", "internal/wire"}:         true,
 	{"internal/wire", "internal/wire/core"}:   true,
@@ -157,6 +157,8 @@ func violation(pkg string, from ring, imp string) string {
 }
 
 // hasPrefixIn reports whether imp is one of mods or a package below one.
+//
+// Time: O(m) | Space: O(1), where m is len(mods).
 func hasPrefixIn(imp string, mods []string) bool {
 	for _, m := range mods {
 		if imp == m || strings.HasPrefix(imp, m+"/") {

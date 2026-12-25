@@ -7,18 +7,40 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Fetch implements cli.Remote with the store of cfg (see gitrepo.Store.Fetch).
+// The remote operations have no use case: each runs the store of cfg, whose
+// signing and durability the commits a sync replays follow, as the SDK's
+// Client does.
+
+// Fetch implements cli.Remote: origin's main fetched, and local main
+// fast-forwarded to it when that discards nothing.
+//
+// Errors and concurrency: those of gitrepo.Store.Fetch.
+//
+// Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
+// transfers and d the commits the fast-forward check walks.
 func (p *Process) Fetch(ctx context.Context, cfg cli.Config, repoPath string) error {
 	return p.repo(cfg).Store.Fetch(ctx, repoPath)
 }
 
-// Sync implements cli.Remote with the store of cfg, whose signing and
-// durability the replayed commits follow (see gitrepo.Store.Sync).
+// Sync implements cli.Remote: origin's main integrated and the local
+// commits pushed, without discarding any.
+//
+// Errors and concurrency: those of gitrepo.Store.Sync.
+//
+// Time: O(a·(t + d + r·s·log s)) | Space: O(t + d + r·s), as in
+// gitrepo.Store.Sync: a passes, t the bytes one fetch and one push
+// transfer, d the commits walked, r the local commits replayed and s the
+// entries of the directories one of them changes.
 func (p *Process) Sync(ctx context.Context, cfg cli.Config, repoPath string, opts domain.SyncOptions) (domain.SyncResult, error) {
 	return p.repo(cfg).Store.Sync(ctx, repoPath, opts)
 }
 
-// Push implements cli.Remote with the store of cfg (see gitrepo.Store.Push).
+// Push implements cli.Remote: local main pushed to origin as a
+// fast-forward.
+//
+// Errors and concurrency: those of gitrepo.Store.Push.
+//
+// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
 func (p *Process) Push(ctx context.Context, cfg cli.Config, repoPath string) error {
 	return p.repo(cfg).Store.Push(ctx, repoPath)
 }

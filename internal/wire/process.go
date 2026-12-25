@@ -13,8 +13,12 @@
 // its one git runtime, so the commands of an invocation, the lines of a REPL
 // and the requests of serve, which all run on the Deps of one Process, share
 // repository handles, compaction, fetch locks and the schema cache.
-// Concurrency: a Process may be used from any goroutine; each method builds
-// a new value. Commands use it from their own goroutine.
+// Errors: a method returns the errors of the adapter or use case it calls as
+// they are, so the CLI classifies them by the domain sentinels they match.
+// Concurrency: every method of a Process may be called from any goroutine at
+// once: it builds a new value from the state of the process, which is safe
+// for concurrent use (see gitrepo.Runtime), or calls an adapter that says
+// what it locks. Commands use it from their own goroutine.
 package wire
 
 import (
@@ -44,13 +48,21 @@ func NewProcess() *Process {
 	return (*Process)(core.NewProcess())
 }
 
-// shared returns p as the process of the shared constructors.
+// shared returns p as the process of the shared constructors; the
+// conversion costs nothing.
 func (p *Process) shared() *core.Process {
 	return (*core.Process)(p)
 }
 
 // Close waits for the background compactions of the process and closes the
-// files its repository handles keep open (see core.Process.Close).
+// files its repository handles keep open (see core.Process.Close). The
+// process stays usable: a handle reopens its files on its next operation.
+//
+// Concurrency: safe from any goroutine; an operation in flight keeps its
+// files until it ends (see gitrepo.Runtime.Close).
+//
+// Time: O(h + f) | Space: O(h), where h is the number of cached repository
+// handles and f the number of files they keep open.
 func (p *Process) Close() {
 	p.shared().Close()
 }
@@ -74,7 +86,8 @@ func (p *Process) Deps() cli.Deps {
 }
 
 // repo returns a store of p with the settings of cfg: its signing, history
-// mode and durability, which the store validates when it writes.
+// mode and durability, which the store validates when it writes. The stream
+// layout is not a setting of the store: each use case takes it.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) repo(cfg cli.Config) core.Repo {

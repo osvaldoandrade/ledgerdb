@@ -14,6 +14,8 @@ import (
 // repository file stays open after it, which Windows needs to delete one.
 //
 // Concurrency: one call at a time per process (see cli.Execute).
+//
+// Time: O(1) | Space: O(1) here, plus the command it runs.
 func Execute() int {
 	process := wire.NewProcess()
 	defer process.Close()

@@ -55,17 +55,17 @@ type TruncateService struct {
 }
 
 // NewTruncateService builds a TruncateService over its ports. executor may
-// be nil when only dry runs are needed. The stream layout is ignored: a
-// truncate names streams by path and filters a collection by the prefix
-// documents/<collection>/, which both layouts share; the parameter stays so
-// that the signature the CLI calls does not change.
+// be nil when only dry runs are needed.
+//
+// Why no stream layout: a truncate names streams by path and filters a
+// collection by the prefix documents/<collection>/, which both layouts
+// share.
 func NewTruncateService(
 	lister TruncateStreamLister,
 	store TruncateReadStore,
 	decoder TruncateDecoder,
 	hasher TruncateHasher,
 	executor TruncateExecutor,
-	_ domain.StreamLayout,
 ) *TruncateService {
 	return &TruncateService{lister: lister, store: store, decoder: decoder, hasher: hasher, executor: executor}
 }

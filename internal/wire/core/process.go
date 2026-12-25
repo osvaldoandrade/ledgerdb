@@ -12,6 +12,8 @@
 // Invariants: everything is built on the git runtime of its Process, so two
 // clients or invocations of one process share repository handles,
 // compaction and fetch locks, as one process must (see gitrepo.Runtime).
+// Errors: building cannot fail, except OpenSidecar; the use cases return
+// their own errors.
 // Concurrency: a Process and a Repo may be used from any goroutine; the
 // use cases they build are as safe as their own documentation says.
 // Why a package of its own: internal/wire implements the dependencies of the
@@ -44,7 +46,9 @@ type Process struct {
 	// and its methods that build no use case: background compaction for a
 	// resident process, the manifest of a repository, and, in tests, the
 	// closing of pack files between operations.
-	Git     *gitrepo.Runtime
+	Git *gitrepo.Runtime
+	// schemas keeps the JSON Schemas the writes of every Repo of the process
+	// compiled, so that a collection's schema compiles once per process.
 	schemas *schema.Cache
 }
 
@@ -93,10 +97,10 @@ func (p *Process) DoctorService() *doctorapp.Service {
 // may not import the git adapter can still name it.
 type ManifestSource = gitrepo.ManifestSource
 
-// The sources of a manifest that the SDK tells apart: the format detected
-// from the documents, because db.yaml is missing, and the defaults, because
-// there was nothing to detect either.
+// The sources of a manifest that bind the format of an SDK client: db.yaml,
+// and the format detected from the documents because db.yaml is missing.
+// The third source, the defaults, binds nothing, so no root needs its name.
 const (
+	ManifestFile     = gitrepo.ManifestSourceFile
 	ManifestDetected = gitrepo.ManifestSourceDetected
-	ManifestDefault  = gitrepo.ManifestSourceDefault
 )
