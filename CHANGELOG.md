@@ -20,7 +20,8 @@ is called out under **Storage contract**.
   command that sets up the trusted publisher. npm is ending direct
   publishing with tokens that bypass 2FA (it targets 2027-02-28), so the
   token is the way in until the trusted publisher exists, not a second way
-  to keep.
+  to keep. 0.3.2 reached npm this way on 2026-12-25, and `latest` moved from
+  0.3.0 to it. 0.3.1 is not on npm.
 - A release published after a newer one no longer becomes npm's default
   install: it goes under the `previous` dist-tag instead of `latest`.
 
@@ -30,7 +31,9 @@ is called out under **Storage contract**.
   release with main's copy of the workflow, for a release whose own copy
   cannot publish. It refuses unless `npm/ledgerdb` on main is the one at the
   tag. The provenance of a package published this way names the workflow at
-  main instead of the tag.
+  main instead of the tag: for 0.3.2, `npm-publish.yml` at
+  `refs/heads/main`, commit `7c336e0`. The binary the package downloads is
+  the release's, whose own provenance names the tag.
 - `scripts/npm-publish.sh` holds the publish logic, and CI tests it against
   a fake npm (`scripts/npm-publish.test.js`).
 
