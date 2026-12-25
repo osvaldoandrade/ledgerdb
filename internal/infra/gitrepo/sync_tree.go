@@ -359,7 +359,7 @@ func (r *treeReader) diffDir(c *unitCollector, root, dir string, from, to plumbi
 			err = r.diffDir(c, p.name, full, a.Hash, b.Hash)
 		case root == "":
 			c.add(syncUnit{key: full, foreign: true})
-		case strings.HasPrefix(p.name, docStreamPrefix):
+		case strings.HasPrefix(p.name, domain.StreamDirPrefix):
 			c.add(syncUnit{key: strings.TrimPrefix(full, root+"/")})
 		case recurse:
 			err = r.diffDir(c, root, full, a.Hash, b.Hash)

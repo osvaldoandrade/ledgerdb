@@ -50,10 +50,6 @@ const (
 	// syncBackoffBase bounds the wait before the second pass; the bound
 	// doubles with every further pass (syncBackoff).
 	syncBackoffBase = 100 * time.Millisecond
-	// docStreamPrefix starts the name of every document stream directory,
-	// DOC_<SHA-256 of collection/id>: diffDir tells a stream from the
-	// directories of the layout above it by this prefix.
-	docStreamPrefix = "DOC_"
 )
 
 // The errors of the steps of a pass. They are unexported: a caller matches

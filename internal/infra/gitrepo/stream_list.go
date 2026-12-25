@@ -101,7 +101,7 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, strea
 			continue
 		}
 		fullPath := path.Join(dir, entry.Name)
-		if strings.HasPrefix(entry.Name, "DOC_") {
+		if strings.HasPrefix(entry.Name, domain.StreamDirPrefix) {
 			streams = append(streams, fullPath)
 			continue
 		}
@@ -281,7 +281,7 @@ func (sc *streamScan) descend(level scanLevel, dir string) error {
 		fullPath := path.Join(dir, entry.Name)
 		// Entries right under documents/ are collections, whatever their
 		// name (as in ListDocStreams); below them DOC_* directories are streams.
-		if dir != domain.DocumentsRoot && strings.HasPrefix(entry.Name, "DOC_") {
+		if dir != domain.DocumentsRoot && strings.HasPrefix(entry.Name, domain.StreamDirPrefix) {
 			data, err := sc.readStream(level, entry, stateEntry, fullPath)
 			if err != nil {
 				return err

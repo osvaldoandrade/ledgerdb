@@ -1,5 +1,12 @@
 package domain
 
+// StreamDirPrefix starts the name of every document directory, under
+// documents/<collection>/ (its stream) and state/<collection>/ (its current
+// state): DOC_ followed by the 64 hexadecimal digits of HDSHash. Readers tell
+// a document directory from the fan-out directories of the sharded layout by
+// it, so it is part of the format on disk.
+const StreamDirPrefix = "DOC_"
+
 // Names inside the directory of a document, under documents/ (its stream)
 // and under state/ (its current state). They are the format on disk: every
 // document already written is read through them.

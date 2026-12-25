@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // The rules of the archive format that backup and restore share. They are
@@ -16,7 +18,7 @@ import (
 // restore needs: the manifest (layout, history mode, applied migrations),
 // collection schemas and index specs, and migration files. Backup archives
 // them in this order. Read-only.
-var repoArchiveRoots = []string{"db.yaml", "collections", "migrations"}
+var repoArchiveRoots = []string{domain.ManifestFileName, "collections", "migrations"}
 
 // isRestorableRepoFile reports whether rel (slash-separated, relative to the
 // repository directory) belongs to repoArchiveRoots. Anything else under
@@ -25,7 +27,7 @@ var repoArchiveRoots = []string{"db.yaml", "collections", "migrations"}
 // directory named db.yaml is walked by backup like the other roots, but only
 // the file db.yaml is restorable: such an archive is refused (pinned as is).
 func isRestorableRepoFile(rel string) bool {
-	return rel == "db.yaml" ||
+	return rel == domain.ManifestFileName ||
 		strings.HasPrefix(rel, "collections/") ||
 		strings.HasPrefix(rel, "migrations/")
 }

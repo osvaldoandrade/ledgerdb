@@ -352,7 +352,7 @@ func formatFirstDir(tree *object.Tree, match func(string) bool) (object.TreeEntr
 // isFormatStreamDir matches DOC_<sha256 hex>, the directory of one document
 // stream (domain.StreamPath).
 func isFormatStreamDir(name string) bool {
-	const prefix = "DOC_"
+	const prefix = domain.StreamDirPrefix
 	return len(name) == len(prefix)+64 && strings.HasPrefix(name, prefix) && isHexString(name[len(prefix):])
 }
 

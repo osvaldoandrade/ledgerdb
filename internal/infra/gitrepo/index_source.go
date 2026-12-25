@@ -112,6 +112,10 @@ func (s *Store) CommitTxs(ctx context.Context, repoPath, commitHash string) ([]i
 // CommitStateTxs is CommitTxs for the state entries: the transaction files
 // below state/ that the commit added or changed.
 //
+// Why it stays although no production code calls it (the index sync reads
+// state through StateTxsSince): tests pin what it returns, and with it the
+// layout of a commit's state entries; tests are never deleted.
+//
 // Errors: those of commitTxsForRoot.
 // Concurrency: holds the cached handle while it reads.
 //

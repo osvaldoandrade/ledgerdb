@@ -91,7 +91,7 @@ func StatePath(layout StreamLayout, collection, key string) string {
 func docPath(root string, layout StreamLayout, collection, key string) string {
 	hash := HDSHash(collection, key)
 	if layout == StreamLayoutFlat {
-		return path.Join(root, collection, "DOC_"+hash)
+		return path.Join(root, collection, StreamDirPrefix+hash)
 	}
-	return path.Join(root, collection, hash[0:2], hash[2:4], "DOC_"+hash)
+	return path.Join(root, collection, hash[0:2], hash[2:4], StreamDirPrefix+hash)
 }
