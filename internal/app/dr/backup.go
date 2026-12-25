@@ -50,13 +50,13 @@ func NewBackupService(bundler Bundler, snapshotter SidecarSnapshotter, files Bac
 // to the nearest second. The archive appears at the output path complete or
 // not at all, and a previous archive there survives any failure; the staging
 // directory is removed in every case.
-// Errors: paths.ErrRepoPathRequired, ErrSidecarPathRequired and "sidecar
-// snapshotter not configured", tested in this order before anything is
-// touched; "resolve output path: <cause>"; "create staging dir: <cause>";
-// "snapshot sidecar: <cause>"; the bundler's error as it is; the errors of
-// BackupFiles.RepoFiles and WriteArchive as they are, ctx.Err() among them
-// when ctx ends while a file is archived. Every error comes with a zero
-// result.
+// Errors: paths.ErrRepoPathRequired (or "resolve repo path: <cause>"),
+// ErrSidecarPathRequired and "sidecar snapshotter not configured", tested
+// in this order before anything is touched; "resolve output path: <cause>";
+// "create staging dir: <cause>"; "snapshot sidecar: <cause>"; the bundler's
+// error as it is; the errors of BackupFiles.RepoFiles and WriteArchive as
+// they are, among them one wrapping ctx.Err() when ctx ends while a file is
+// archived. Every error comes with a zero result.
 // Concurrency: see BackupService.
 //
 // Time: O(R + B) | Space: O(f), where R is the size of the repository the
@@ -131,8 +131,8 @@ func (s *BackupService) Backup(ctx context.Context, repoPath string, opts Backup
 // so every commit the snapshot has indexed is then also in the bundle and the
 // pair stays usable together.
 //
-// Requires: stagingDir is private to this backup; with includeSidecar, a
-// snapshotter and a non-blank sidecarPath.
+// Requires: repoPath is absolute; stagingDir is private to this backup; with
+// includeSidecar, a snapshotter and a non-blank sidecarPath.
 // Errors: "snapshot sidecar: <cause>"; the bundler's error as it is; the
 // error of BackupFiles.RepoFiles as it is.
 //
@@ -170,6 +170,8 @@ func (s *BackupService) stageSources(ctx context.Context, repoPath, stagingDir s
 // Guarantees: m.Files is files; m.BundleHash and m.BundleSize describe the
 // entry repo.bundle.
 // Errors: "encode backup manifest: <cause>".
+// Concurrency: it fills m, which only the Backup call that built it holds;
+// WriteArchive calls it once.
 //
 // Time: O(f) | Space: O(f), where f is the number of files.
 func (m *BackupManifest) seal(files []BackupFile) (string, []byte, error) {

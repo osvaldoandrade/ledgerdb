@@ -4,20 +4,31 @@ import (
 	"context"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Bundler creates a single-file git bundle of the repository.
+// The ports of the three services. The git adapter (internal/infra/gitrepo)
+// implements the bundle, stream and truncate ports, internal/infra the
+// codecs, the sidecar snapshot and the file side, internal/platform the
+// clock, and integrity.VerifyService the verifier. An implementation must be
+// safe for the concurrent use its caller makes of the service.
+
+// Bundler writes the git side of a backup.
 type Bundler interface {
-	// Bundle writes a bundle file at bundlePath containing every reachable
-	// object from the repository at repoPath.
+	// Bundle writes at bundlePath, which does not exist yet, a git bundle of
+	// every ref of the repository at repoPath and every object they reach.
 	Bundle(ctx context.Context, repoPath, bundlePath string) error
 }
 
-// BundleRestorer restores a bundle into a fresh bare repository.
+// BundleRestorer restores the git side of a backup into a fresh bare
+// repository.
 type BundleRestorer interface {
-	// RestoreBundle initialises a bare repository at repoPath and pulls every
-	// ref from bundlePath into it.
+	// RestoreBundle initialises a bare repository at repoPath, which is
+	// absent or an empty directory, and pulls every ref from bundlePath into
+	// it. It may leave a partial repository behind when it fails: Restore
+	// then undoes the target.
 	RestoreBundle(ctx context.Context, bundlePath, repoPath string) error
 }
 
@@ -26,12 +37,15 @@ type BundleRestorer interface {
 // deletes a repository it created, so a long-lived process (serve, SDK) never
 // reuses a handle for a directory that no longer exists.
 type RepoForgetter interface {
+	// ForgetRepo drops what the restorer keeps for repoPath; it cannot fail.
 	ForgetRepo(repoPath string)
 }
 
-// SidecarSnapshotter copies a possibly live SQLite sidecar into a standalone,
-// transactionally consistent database file at dstPath (which must not exist).
+// SidecarSnapshotter copies the SQLite sidecar for a backup.
 type SidecarSnapshotter interface {
+	// SnapshotTo copies the possibly live database at srcPath into a
+	// standalone, transactionally consistent database file at dstPath, which
+	// must not exist.
 	SnapshotTo(ctx context.Context, srcPath, dstPath string) error
 }
 
@@ -39,27 +53,61 @@ type SidecarSnapshotter interface {
 // SidecarSnapshotter.
 type SidecarSnapshotFunc func(ctx context.Context, srcPath, dstPath string) error
 
-// SnapshotTo calls f.
+// SnapshotTo calls f with its arguments and returns f's error as it is; it
+// is as safe for concurrent use as f.
+//
+// Time: O(1) | Space: O(1), beyond the cost of f.
 func (f SidecarSnapshotFunc) SnapshotTo(ctx context.Context, srcPath, dstPath string) error {
 	return f(ctx, srcPath, dstPath)
 }
 
-// IntegrityVerifier verifies the integrity of a repository (deep mode is used
-// by restore to fail fast if the imported history is broken).
+// IntegrityVerifier verifies the integrity of a repository; Restore runs a
+// deep verify to fail fast when the imported history is broken.
 type IntegrityVerifier interface {
+	// Verify checks the repository at repoPath as integrity.VerifyService
+	// does, and reports broken streams as issues, not as an error.
 	Verify(ctx context.Context, repoPath string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error)
 }
 
-// Clock returns the current time. The same shape used elsewhere in app
-// services to keep clocks fakeable.
+// Clock returns the current time; tests inject a fixed or scripted one.
 type Clock interface {
 	Now() time.Time
 }
 
-// TruncateExecutor records a truncate plan. Implementations must not remove
-// data: they keep a safety branch at the current main and record the plan on
-// a separate branch, leaving main and its history untouched.
+// TruncateStreamLister enumerates the document streams a truncate plans for.
+type TruncateStreamLister interface {
+	// ListDocStreams returns the path of every document stream on the main
+	// branch of repoPath (e.g. "documents/users/DOC_<hash>").
+	ListDocStreams(ctx context.Context, repoPath string) ([]string, error)
+}
+
+// TruncateReadStore reads the transactions of a stream.
+type TruncateReadStore interface {
+	// LoadStreamHead returns the content hash of the transaction the stream's
+	// HEAD names, or "" when the stream has no HEAD.
+	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
+	// LoadStreamTxs returns every transaction file of the stream.
+	LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error)
+}
+
+// TruncateDecoder turns stored transaction bytes (TxV3) back into a
+// transaction.
+type TruncateDecoder interface {
+	Decode(data []byte) (domain.Transaction, error)
+}
+
+// TruncateHasher returns the content hash that links a transaction to its
+// parent (hex SHA-256).
+type TruncateHasher interface {
+	SumHex(data []byte) string
+}
+
+// TruncateExecutor records a truncate plan.
 type TruncateExecutor interface {
+	// Truncate records plan for the repository at repoPath and says where.
+	// It must not remove data: it keeps a safety branch at the current main
+	// and records the plan on a separate branch, leaving main and its
+	// history untouched.
 	Truncate(ctx context.Context, repoPath string, plan TruncatePlan, opts TruncateOptions) (TruncateExecution, error)
 }
 
@@ -68,7 +116,9 @@ type TruncateExecutor interface {
 // with tar, gzip, temporary files and renames, and the use cases keep every
 // decision (what an archive holds, which entries are refused, where each one
 // goes, which errors a caller reads). An implementation must be safe for
-// concurrent calls that do not share a path.
+// concurrent calls that do not share a path. The cleanup functions they
+// return take no context on purpose: a cleanup must run even when the
+// context of the operation has ended.
 
 // Workspace gives backup and restore the places they work in: the absolute
 // form of the paths their caller names, and private scratch directories for

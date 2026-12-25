@@ -1,0 +1,32 @@
+// Package integrity holds the use case that proves the document streams of
+// a LedgerDB repository intact: VerifyService checks every stream, or only
+// the streams changed since a commit, and reports what it finds as issues
+// instead of failing.
+//
+// A stream is valid when its HEAD names a transaction, every transaction
+// decodes and passes validation, and the transactions link from the head
+// back to a root by their content hashes, with no two files of one content,
+// no cycle, no missing parent and no transaction the chain does not reach. A
+// deep verify also replays every patch, even those a later snapshot hides
+// from readers, and compares the document at the head with the stream's
+// state/ entry. Restore (internal/app/dr) runs a deep verify on every
+// repository it creates.
+//
+// An incremental verify reads only the streams whose subtree changed since
+// the commit recorded in refs/ledgerdb/verified (refs/ledgerdb/verified-deep
+// for a deep one), and moves that ref to the verified commit when it finds no
+// issue; a verify since a given commit selects streams the same way and
+// records nothing. Both need a store that can compare two commits
+// (StreamScanner), and the first one a store that keeps the ref (RefStore).
+//
+// The package does no I/O itself: git and the codecs are reached through the
+// ports of ports.go, which the composition roots fill with the git adapter
+// (internal/infra/gitrepo) and the codecs of internal/infra.
+//
+// Concurrency: a VerifyService holds only the ports it was built with and
+// never changes them, so it is safe for concurrent use whenever its ports
+// are. Each Verify call owns a pool of worker goroutines that decode, hash
+// and replay streams while the scan reads the next ones; the pool has ended
+// when Verify returns. Every function that is not a method reads only its
+// arguments and the package's read-only table, so any goroutine may call it.
+package integrity
