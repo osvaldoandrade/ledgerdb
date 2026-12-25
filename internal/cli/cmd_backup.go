@@ -39,7 +39,7 @@ at --sidecar-path, taken safely while the index is in use. Restore never
 restores it: the index is rebuilt with "ledgerdb index sync".
 
 Check an archive with "ledgerdb backup verify <file>".`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			service := drapp.NewBackupService(store, drapp.SidecarSnapshotFunc(sqliteindex.SnapshotTo), platform.RealClock{})

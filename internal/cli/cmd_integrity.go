@@ -52,7 +52,7 @@ nothing.
 By default the command exits 0 and reports issues in its output. With
 --fail-on-issues it exits 4 (conflict) when any issue is found, so schedulers
 and alerting can act on the exit code.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if incremental && strings.TrimSpace(since) != "" {
 				return validationError(errors.New("--incremental and --since cannot be used together"))

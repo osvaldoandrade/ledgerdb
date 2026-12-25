@@ -30,7 +30,7 @@ branches and leaves main untouched:
 "dropped_tx" counts the transactions a future history compaction would drop;
 today every transaction stays in the repository. Use --dry-run to preview the
 plan without recording anything.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			service := drapp.NewTruncateService(

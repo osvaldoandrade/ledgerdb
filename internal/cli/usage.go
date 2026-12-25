@@ -36,7 +36,8 @@ func isUsageError(err error) bool {
 	msg := err.Error()
 	switch {
 	case strings.HasPrefix(msg, "unknown command "):
-		// A subcommand that does not exist, or an argument to cobra.NoArgs.
+		// A subcommand that does not exist (cobra for the root, groupArgs
+		// below it), or an argument to a command that takes none (noArgs).
 		return true
 	case strings.HasPrefix(msg, "accepts ") && strings.Contains(msg, " arg(s), received "):
 		// cobra.ExactArgs, cobra.MaximumNArgs, cobra.RangeArgs.

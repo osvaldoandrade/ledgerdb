@@ -21,7 +21,7 @@ given to repl, apply to every line that does not set them. Words can be
 quoted with double or single quotes. Type \h for help, and \q or exit to
 quit. With --script the lines come from a file, and the REPL ends at its
 end.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(scriptPath) == "" {
 				return runRepl(cmd, opts, os.Stdin, true)

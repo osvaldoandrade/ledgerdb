@@ -127,7 +127,10 @@ is called out under **Storage contract**.
   suggestions an unknown command gets. The fourteen are `init`, `status`,
   `push`, `stats`, `restore`, `truncate`, `repl`, `index sync`,
   `index watch`, `integrity verify`, `maintenance gc`,
-  `maintenance snapshot`, `migrate apply` and `migrate status`.
+  `maintenance snapshot`, `migrate apply` and `migrate status`. An empty
+  argument is still accepted, by every command that takes none: a shell
+  passes one for an empty array, as `"${flags[@]:-}"` does in bash 3.2
+  under `set -u`.
 
 ### Storage contract
 
@@ -142,7 +145,7 @@ is called out under **Storage contract**.
 - A command given an argument it does not take, or a command group given a
   subcommand that does not exist, exits 2 with kind `validation` (#159).
   The command used to run without the argument, and the group to print its
-  help and exit 0.
+  help and exit 0. An empty argument is still accepted.
 
 ## v0.3.1 — 2026-12-24
 

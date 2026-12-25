@@ -59,7 +59,7 @@ is a "ledgerdb collection apply" of that collection. The names of applied
 migrations are recorded in db.yaml (applied_migrations). --target stops
 after the migration with that number, and --dry-run only lists what would
 run.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service, store := buildMigrateService(opts)
 			return runWithAutoSync(cmd, opts, store, func() error {
@@ -85,7 +85,7 @@ func newMigrateStatusCmd(opts *RootOptions) *cobra.Command {
 		Short: "Report applied and pending migrations",
 		Long: `List the migrations already applied, as recorded in db.yaml, and the ones
 in the migrations/ directory that are still pending.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service, _ := buildMigrateService(opts)
 			result, err := service.Status(cmd.Context(), opts.RepoPath)

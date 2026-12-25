@@ -29,7 +29,7 @@ new --target directory and "integrity verify --deep" runs on the result unless
 
 The SQLite sidecar is never restored, even when the archive contains one:
 rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			verifier := integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})

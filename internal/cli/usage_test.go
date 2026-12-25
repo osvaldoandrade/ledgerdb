@@ -113,8 +113,9 @@ func TestMigrateStatusErrorsHonourJSON(t *testing.T) {
 // whose Args is nil, and the command then ignores it. `ledgerdb init ./data`
 // initialized the directory of --repo, and `ledgerdb doc gte` printed the
 // help of doc and exited 0. A command that takes no arguments, or only
-// groups subcommands, must reject one as a usage error; a command with
-// arguments in its Use line checks their number itself.
+// groups subcommands, must reject one as a usage error, but accept an empty
+// one, which shells pass for an empty array; a command with arguments in its
+// Use line checks their number itself.
 func TestEveryCommandChecksItsArguments(t *testing.T) {
 	var walk func(cmd *cobra.Command)
 	walk = func(cmd *cobra.Command) {
@@ -132,9 +133,14 @@ func TestEveryCommandChecksItsArguments(t *testing.T) {
 			return
 		}
 		want := fmt.Sprintf("unknown command %q for %q", "nosuchcmd", cmd.CommandPath())
-		err := cmd.ValidateArgs([]string{"nosuchcmd"})
-		if err == nil || !strings.HasPrefix(err.Error(), want) || !isUsageError(err) {
-			t.Errorf("%s nosuchcmd: got %v, want a usage error starting with %q", cmd.CommandPath(), err, want)
+		for _, args := range [][]string{{"nosuchcmd"}, {"", "nosuchcmd"}} {
+			err := cmd.ValidateArgs(args)
+			if err == nil || !strings.HasPrefix(err.Error(), want) || !isUsageError(err) {
+				t.Errorf("%s %q: got %v, want a usage error starting with %q", cmd.CommandPath(), args, err, want)
+			}
+		}
+		if err := cmd.ValidateArgs([]string{""}); err != nil {
+			t.Errorf("%s with an empty argument: %v", cmd.CommandPath(), err)
 		}
 	}
 	walk(newRootCmd())
@@ -146,13 +152,31 @@ func TestStrayArgumentRunsNothing(t *testing.T) {
 	dir := t.TempDir()
 	repo, stray := filepath.Join(dir, "repo"), filepath.Join(dir, "data")
 	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "init", stray, "--name", "test")
-	if code != ExitInvalid || stdout != "" || !strings.Contains(stderr, `unknown command "`+stray+`" for "ledgerdb init"`) {
-		t.Fatalf("exit %d, stdout %q, stderr %q; want exit %d", code, stdout, stderr, ExitInvalid)
+	want := fmt.Sprintf("unknown command %q for %q", stray, "ledgerdb init")
+	if code != ExitInvalid || stdout != "" || !strings.Contains(stderr, want) {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want exit %d and %q", code, stdout, stderr, ExitInvalid, want)
 	}
 	for _, path := range []string{repo, stray} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("%s exists (err %v): init ran", path, err)
 		}
+	}
+}
+
+// TestEmptyArgumentIsAccepted: bash 3.2 under set -u turns an empty array into
+// one empty argument with "${flags[@]:-}", and scripts written for it, this
+// repository's tests/test-ledgerdb.sh among them, pass one to init. The
+// commands ignored it before they checked their arguments, and still do.
+func TestEmptyArgumentIsAccepted(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "init", "--name", "test", ""); code != 0 {
+		t.Fatalf("init with an empty argument: exit %d, %s", code, stderr)
+	}
+	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "status", ""); code != 0 {
+		t.Fatalf("status with an empty argument: exit %d, %s", code, stderr)
+	}
+	if code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "doc", ""); code != 0 || !strings.Contains(stdout, "\n  ledgerdb doc [command]\n") {
+		t.Fatalf("doc with an empty argument: exit %d, stdout %q, stderr %q; want its help", code, stdout, stderr)
 	}
 }
 

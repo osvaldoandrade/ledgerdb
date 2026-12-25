@@ -61,7 +61,7 @@ append). Name, created_at and applied_migrations of an existing db.yaml are
 kept. A value that contradicts the documents or a readable db.yaml is only
 written with --force; when collections disagree on the format, pass both
 --layout and --history-mode together with --force.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			repairOpts, err := parseRepairManifestFlags(cmd, layout, historyMode, force)
 			if err != nil {

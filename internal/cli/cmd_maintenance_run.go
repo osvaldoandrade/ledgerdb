@@ -47,7 +47,7 @@ lock (writers wait; the command fails with "repository is busy" after
 Unreachable objects younger than ` + maintenanceapp.UnreachableExpire + ` are always kept. The outcome
 is recorded in <git dir>/` + gitrepo.MaintenanceRecordFile + ` (read by "ledgerdb doctor").
 A failing fsck exits with code 4 after printing the result.`,
-		Args:              cobra.NoArgs,
+		Args:              noArgs,
 		PersistentPreRunE: preRunWithoutManifest(opts),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := newMaintenanceRunService()

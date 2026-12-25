@@ -36,7 +36,7 @@ git does not version db.yaml: a clone recreates it from the documents (see
 LedgerDB writes; "ledgerdb maintenance run" does that work. With --remote,
 origin is configured, and writes then fetch from it and push to it (see
 --sync).`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			parsedLayout, err := domain.ParseStreamLayout(layout)
 			if err != nil {
@@ -101,7 +101,7 @@ func newStatusCmd(opts *RootOptions) *cobra.Command {
 and the manifest: name, version, layout, history mode and creation time.
 There is no head before the first write, and the manifest is reported
 missing when db.yaml does not exist.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := repoapp.NewStatusService(newGitStore(opts))
 			status, err := service.Status(cmd.Context(), opts.RepoPath)
@@ -122,7 +122,7 @@ unless --sync=false is set; push publishes the commits made that way. A push
 never overwrites origin: when origin's main has moved, it fails with a
 conflict (exit 4), and "ledgerdb sync" integrates both sides. Without an
 origin there is nothing to do.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			return autoPush(cmd, opts, store)

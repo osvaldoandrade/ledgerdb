@@ -29,7 +29,7 @@ unchanged. A document changed on both sides is a conflict:
 
 Before any resolution the local tip is saved under refs/ledgerdb/conflicts/,
 so local commits are never lost.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			policy, err := gitrepo.ParseConflictPolicy(onConflict)
 			if err != nil {

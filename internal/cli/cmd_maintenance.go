@@ -34,7 +34,7 @@ func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
 		Long: "Run git garbage collection under the exclusive repository lock: it waits for " +
 			"in-flight writes and holds new ones until it finishes (a writer waits up to 30s, " +
 			"then fails with a repository busy error).",
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := maintenanceapp.NewGCService(newGitStore(opts))
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
@@ -70,7 +70,7 @@ and --dry-run only lists the candidates.
 
 Snapshots are ordinary writes: by default they fetch origin first and sync
 afterwards (see --sync).`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			idGen := ident.NewULIDGenerator()
 			store := newGitStore(opts)
