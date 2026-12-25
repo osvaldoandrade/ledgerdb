@@ -2,12 +2,15 @@ package gitrepo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/go-git/go-git/v5"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
@@ -175,5 +178,25 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 	}
 	if string(got) != string(txBytes) {
 		t.Fatal("unexpected tx bytes after concurrent repack")
+	}
+}
+
+// TestAcquireRepoNamesAMissingRepositoryOnce: acquireRepo wrapped the error of
+// openStableRepo in the prefix that error already had, so every read and
+// write on a path that is not a repository said "open git repo: open git
+// repo: repository does not exist".
+func TestAcquireRepoNamesAMissingRepositoryOnce(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, disabled := range []bool{false, true} {
+		previous := repoCacheDisabled
+		repoCacheDisabled = disabled
+		_, _, err := acquireRepo(missing)
+		repoCacheDisabled = previous
+		if !errors.Is(err, git.ErrRepositoryNotExists) {
+			t.Fatalf("cache disabled=%v: got %v, want git.ErrRepositoryNotExists", disabled, err)
+		}
+		if got, want := err.Error(), "open git repo: repository does not exist"; got != want {
+			t.Fatalf("cache disabled=%v: message %q, want %q", disabled, got, want)
+		}
 	}
 }

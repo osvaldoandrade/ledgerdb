@@ -3,6 +3,7 @@ package gitrepo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,34 @@ import (
 
 // gcLockTimeout bounds how long gc waits for in-flight writes to finish.
 var gcLockTimeout = 2 * time.Minute
+
+// ErrInvalidPrune reports a prune expiry that git does not read as a date.
+var ErrInvalidPrune = errors.New("invalid prune expiry")
+
+// checkPruneExpiry asks git whether it reads prune as an expiry date ("now",
+// "never", "2.weeks.ago", a date), with the parser `git gc --prune` uses. A
+// mistyped value then fails as the caller's mistake and before gc waits for
+// the repository lock, not as a failure of git gc after it.
+func checkPruneExpiry(ctx context.Context, prune string) error {
+	cmd := exec.CommandContext(ctx, "git", "-c", "ledgerdb.prune="+prune,
+		"config", "--type=expiry-date", "--get", "ledgerdb.prune")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	err := cmd.Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case errors.As(err, &exit):
+		return fmt.Errorf("%w %q: git does not read it as a date (use \"now\", \"never\" or a date such as \"2.weeks.ago\")", ErrInvalidPrune, prune)
+	default:
+		// git itself did not run: gc below reports that.
+		return nil
+	}
+}
 
 // RunGC runs `git gc` under the exclusive repository lock, so it never runs
 // while a write holds objects that are not reachable from refs/heads/main yet
@@ -28,6 +57,12 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 		return err
 	}
 
+	prune = strings.TrimSpace(prune)
+	if prune != "" {
+		if err := checkPruneExpiry(ctx, prune); err != nil {
+			return err
+		}
+	}
 	if err := requireRepository(repoPath); err != nil {
 		return err
 	}
@@ -48,7 +83,7 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 	closePackDescriptors(repo)
 
 	args := []string{"-C", repoPath, "gc", "--quiet"}
-	if prune = strings.TrimSpace(prune); prune != "" {
+	if prune != "" {
 		args = append(args, "--prune="+prune)
 	}
 

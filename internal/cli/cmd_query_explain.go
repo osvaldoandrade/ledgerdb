@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 func newQueryCmd(opts *RootOptions) *cobra.Command {
@@ -46,6 +48,9 @@ collection apply".`,
 	return cmd
 }
 
+// explainPlanColumns are the columns of an EXPLAIN QUERY PLAN result.
+var explainPlanColumns = []string{"id", "parent", "notused", "detail"}
+
 // explainPlanRow mirrors the EXPLAIN QUERY PLAN output columns.
 type explainPlanRow struct {
 	ID     int    `json:"id"`
@@ -63,9 +68,25 @@ func resolveSidecarPath(flag, repoPath string) string {
 	return filepath.Join(repoPath, "index.db")
 }
 
+// sqliteError is SQLITE_ERROR, the primary result code of SQL that SQLite
+// cannot run on this database: a syntax error, a table, column or function
+// that does not exist.
+const sqliteError = 1
+
+// invalidSQL marks err as the caller's mistake (exit 2) when SQLite rejected
+// the query itself. A sidecar that is missing, unreadable or not a database
+// has other result codes and stays an internal error.
+func invalidSQL(step string, err error) error {
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqliteError {
+		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: fmt.Errorf("invalid SQL: %w", err)}
+	}
+	return fmt.Errorf("%s: %w", step, err)
+}
+
 func explainQueryPlan(ctx context.Context, dbPath, query string) ([]explainPlanRow, error) {
 	if strings.TrimSpace(query) == "" {
-		return nil, fmt.Errorf("sql query is required")
+		return nil, usageError{err: errors.New("sql query is required")}
 	}
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("sqlite path required")
@@ -86,11 +107,22 @@ func explainQueryPlan(ctx context.Context, dbPath, query string) ([]explainPlanR
 	stmt := "EXPLAIN QUERY PLAN " + query
 	rows, err := db.QueryContext(ctx, stmt)
 	if err != nil {
-		return nil, fmt.Errorf("explain query plan: %w", err)
+		return nil, invalidSQL("explain query plan", err)
 	}
 	defer func() {
 		_ = rows.Close()
 	}()
+
+	// Only the first statement of a query runs under EXPLAIN QUERY PLAN. A
+	// query with more hands back the rows of a later statement, not a plan.
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, invalidSQL("explain query plan", err)
+	}
+	if !slices.Equal(cols, explainPlanColumns) {
+		return nil, ExitError{Code: ExitInvalid, Kind: KindValidation,
+			Err: errors.New("invalid SQL: explain takes one statement, and the query has more")}
+	}
 
 	var plan []explainPlanRow
 	for rows.Next() {
@@ -102,7 +134,7 @@ func explainQueryPlan(ctx context.Context, dbPath, query string) ([]explainPlanR
 		plan = append(plan, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate plan rows: %w", err)
+		return nil, invalidSQL("iterate plan rows", err)
 	}
 	return plan, nil
 }

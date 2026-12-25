@@ -99,3 +99,36 @@ func TestRunGCOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 		t.Fatalf("lock file created outside a repository: %v", err)
 	}
 }
+
+// TestRunGCRejectsAPruneGitCannotRead: a mistyped --prune used to reach git
+// gc, which failed with exit status 128 after gc had waited for the lock. It
+// is now the caller's mistake, found before the lock is taken.
+func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	store, repoDir := newRepoWithDoc(t)
+	ctx := context.Background()
+
+	// A writer holds the lock: a gc that validated late would wait for it and
+	// report the repository as busy.
+	shortenLockTimeout(t, &gcLockTimeout)
+	held, err := LockRepoShared(ctx, repoDir, time.Second)
+	if err != nil {
+		t.Fatalf("LockRepoShared: %v", err)
+	}
+	err = store.RunGC(ctx, repoDir, "bogus")
+	if unlockErr := held.Unlock(); unlockErr != nil {
+		t.Fatalf("Unlock: %v", unlockErr)
+	}
+	if !errors.Is(err, ErrInvalidPrune) || !strings.Contains(err.Error(), `"bogus"`) {
+		t.Fatalf("RunGC with a bogus prune: %v, want ErrInvalidPrune naming the value", err)
+	}
+
+	for _, prune := range []string{"now", "never", "2.weeks.ago", "2026-01-01", " now "} {
+		if err := store.RunGC(ctx, repoDir, prune); err != nil {
+			t.Fatalf("RunGC with prune %q: %v", prune, err)
+		}
+	}
+	gitFsck(t, repoDir, "--connectivity-only")
+}

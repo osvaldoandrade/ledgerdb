@@ -66,7 +66,8 @@ func acquireRepo(repoPath string) (*git.Repository, func(), error) {
 	if repoCacheDisabled {
 		repo, err := openStableRepo(key)
 		if err != nil {
-			return nil, nil, fmt.Errorf("open git repo: %w", err)
+			// openStableRepo already says "open git repo".
+			return nil, nil, err
 		}
 		// Same storage stack as cached handles, so tests that emulate
 		// separate processes exercise the production read path. Nothing
@@ -98,7 +99,7 @@ func acquireRepo(repoPath string) (*git.Repository, func(), error) {
 		repo, err := openStableRepo(key)
 		if err != nil {
 			release()
-			return nil, nil, fmt.Errorf("open git repo: %w", err)
+			return nil, nil, err
 		}
 		handle.storage = installReindexingStorage(repo)
 		handle.repo = repo

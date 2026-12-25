@@ -129,6 +129,7 @@ func NormalizeError(err error) ExitError {
 		errors.Is(err, docapp.ErrInvalidJSON),
 		errors.Is(err, docapp.ErrInvalidPatch),
 		errors.Is(err, gitrepo.ErrInvalidDurability),
+		errors.Is(err, gitrepo.ErrInvalidPrune),
 		errors.Is(err, gitrepo.ErrFormatAmbiguous),
 		errors.Is(err, drapp.ErrSidecarPathRequired):
 		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}

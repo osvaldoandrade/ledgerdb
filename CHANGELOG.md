@@ -20,10 +20,22 @@ is called out under **Storage contract**.
   command that sets up the trusted publisher. npm is ending direct
   publishing with tokens that bypass 2FA (it targets 2027-02-28), so the
   token is the way in until the trusted publisher exists, not a second way
-  to keep. 0.3.2 reached npm this way on 2026-12-25, and `latest` moved from
-  0.3.0 to it. 0.3.1 is not on npm.
+  to keep. 0.3.2 reached npm this way on 2026-12-25 and took `latest` from
+  0.3.0. 0.3.1 followed the same day, under the `previous` dist-tag.
 - A release published after a newer one no longer becomes npm's default
   install: it goes under the `previous` dist-tag instead of `latest`.
+- **`query explain` reports SQL it cannot run as invalid input** (#164):
+  exit 2 (`validation`) with `invalid SQL: …`, for a syntax error, a table
+  or column that does not exist, and an empty query. It exited 1
+  (`internal`). A query with a second statement is refused: only the first
+  ran under `EXPLAIN QUERY PLAN`, and the rows of the second were read as
+  the plan. A sidecar that is missing or is not a database is still an
+  internal error.
+- **`maintenance gc --prune` with a value git does not read as a date exits
+  2** (#164), before gc waits for the repository lock. Only `git gc` read
+  the value, after the wait, and its failure was an internal error.
+- The error for a path that is not a repository says `open git repo:` once.
+  Reads and writes said it twice (#164).
 
 ### Added
 
@@ -36,6 +48,13 @@ is called out under **Storage contract**.
   the release's, whose own provenance names the tag.
 - `scripts/npm-publish.sh` holds the publish logic, and CI tests it against
   a fake npm (`scripts/npm-publish.test.js`).
+
+### Storage contract
+
+- Two more mistakes of the caller exit 2 with kind `validation` instead of 1
+  (`internal`): SQL that `query explain` cannot run, whose message now
+  starts with `invalid SQL: `, and a `maintenance gc --prune` value that is
+  not a date (#164).
 
 ## v0.3.2 — 2026-12-25
 
