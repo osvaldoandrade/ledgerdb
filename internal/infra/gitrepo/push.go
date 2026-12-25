@@ -21,6 +21,8 @@ import (
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 const originRemoteName = "origin"
@@ -86,7 +88,7 @@ func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pus
 		return pushOutcome{hasOrigin: true, upToDate: true}, nil
 	case isPushRejection(err):
 		return pushOutcome{hasOrigin: true}, fmt.Errorf("%w: %v", errPushRejected, err)
-	case isAuthFailure(err):
+	case systemGitMayRecover(err):
 		fallbackErr := pushWithSystemGit(ctx, repoPath)
 		if fallbackErr == nil {
 			return pushOutcome{hasOrigin: true}, nil
@@ -180,21 +182,89 @@ func isPushRejection(err error) bool {
 	return false
 }
 
-func isAuthFailure(err error) bool {
-	if err == nil {
+// systemGitMayRecover reports whether a fetch, push or clone that go-git
+// failed may succeed with the git binary. git applies the user's own setup:
+// credential helpers and, over SSH, the agent, the keys, known hosts files and
+// host aliases of ~/.ssh/config, and every algorithm OpenSSH supports. go-git
+// takes HTTPS tokens from the environment only (authForURL), offers only the
+// agent's keys over SSH, checks host keys against ~/.ssh/known_hosts and
+// /etc/ssh/ssh_known_hosts, and supports fewer algorithms.
+//
+// It matches failures to authenticate the user or the server and to agree on
+// algorithms. Network failures (connection refused, unknown host, timeouts),
+// rejected pushes and cancellations are left out: git would fail the same
+// way, or the caller handles them.
+func systemGitMayRecover(err error) bool {
+	if err == nil || isPushRejection(err) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	var keyErr *knownhosts.KeyError
+	var algoErr *ssh.AlgorithmNegotiationError
+	switch {
+	case errors.Is(err, transport.ErrAuthenticationRequired),
+		errors.Is(err, transport.ErrAuthorizationFailed),
+		errors.Is(err, transport.ErrRepositoryNotFound):
+		// go-git: HTTP 401, 403 and 404, and SSH servers reporting a missing
+		// or inaccessible repository, which is what they tell a key of
+		// another account.
+		return true
+	case errors.As(err, &keyErr):
+		// x/crypto/ssh/knownhosts: the host key is not in go-git's known
+		// hosts files ("knownhosts: key is unknown") or differs from the one
+		// recorded there ("knownhosts: key mismatch"), which go-git also
+		// reports when it negotiates another key type than the one recorded.
+		return true
+	case errors.As(err, &algoErr):
+		// x/crypto/ssh: "ssh: no common algorithm for <kind>; ...": the
+		// server offers none of the algorithms go-git uses, while OpenSSH
+		// knows more and ~/.ssh/config may enable older ones.
+		return true
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "authentication required") ||
-		strings.Contains(msg, "repository not found") ||
-		strings.Contains(msg, "authorization failed") ||
-		strings.Contains(msg, "permission denied")
+	// GitHub over SSH: "ERROR: Permission to <owner>/<repo>.git denied to
+	// <user>.": the key offered belongs to an account without access.
+	if strings.Contains(msg, "permission to ") && strings.Contains(msg, " denied to ") {
+		return true
+	}
+	for _, marker := range systemGitRecoverableMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
-// pushWithSystemGit retries a push with the git CLI so users' credential
-// helpers apply. It never prompts and never touches the process's stdio: a
-// resident `serve --stdio` process owns stdout for its protocol, and a prompt
-// would hang a background writer forever.
+// systemGitRecoverableMarkers are the lowercased texts of the failures
+// systemGitMayRecover matches although no typed error carries them.
+var systemGitRecoverableMarkers = []string{
+	// The texts this check matched before it knew the types above. go-git
+	// passes most server messages on as text, "unknown error: <first stderr
+	// line>", such as "unknown error: remote: Repository not found".
+	"authentication required",
+	"authorization failed",
+	"repository not found",
+	"permission denied",
+	// x/crypto/ssh: the server accepted none of the keys offered ("ssh:
+	// unable to authenticate, attempted methods [none publickey], no
+	// supported methods remain").
+	"ssh: unable to authenticate",
+	// OpenSSH servers disconnect a client that offers more keys than
+	// MaxAuthTries: go-git offers every key of the agent, OpenSSH only the
+	// ones ~/.ssh/config allows for the host.
+	"too many authentication failures",
+	// go-git: no SSH agent to take keys from (SSH_AUTH_SOCK unset or not
+	// answering; on Windows, neither Pageant nor the OpenSSH agent running).
+	"error creating ssh agent",
+	// go-git: neither ~/.ssh/known_hosts nor /etc/ssh/ssh_known_hosts exists.
+	"unable to find any valid known_hosts file",
+}
+
+// pushWithSystemGit retries a push go-git could not complete (see
+// systemGitMayRecover) with the git CLI, so the user's credential helpers,
+// SSH configuration and agent apply. It never prompts and never touches the
+// process's stdio: a resident `serve --stdio` process owns stdout for its
+// protocol, and a prompt would hang a background writer forever.
 func pushWithSystemGit(ctx context.Context, repoPath string) error {
 	out, err := runSystemGit(ctx, repoPath, "push", "--porcelain", originRemoteName, string(mainPushRefSpec))
 	if err == nil {

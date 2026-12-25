@@ -413,7 +413,7 @@ func fetchOriginMain(ctx context.Context, repoPath string) (fetchResult, error) 
 	case errors.Is(err, transport.ErrEmptyRemoteRepository), errors.Is(err, git.NoMatchingRefSpecError{}):
 		// The remote has no main yet: there is nothing to integrate.
 		return fetchResult{hasOrigin: true}, nil
-	case isAuthFailure(err):
+	case systemGitMayRecover(err):
 		if fallbackErr := fetchWithSystemGit(ctx, repoPath); fallbackErr != nil {
 			return fetchResult{}, fmt.Errorf("fetch git repo: %w (git fetch fallback: %v)", err, fallbackErr)
 		}
