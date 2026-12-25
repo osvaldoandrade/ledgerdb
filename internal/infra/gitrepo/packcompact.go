@@ -199,8 +199,10 @@ func compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool, 
 }
 
 // removePacks deletes packs a merge replaced and returns how many went away.
-// A pack another process keeps open (Windows) stays until a later compaction:
-// its objects are also in the merged pack.
+// A pack whose .pack file another process keeps open (Windows) stays, with
+// its index (see removePack), until a later compaction merges it again and
+// deletes it: its objects are also in the merged pack, and an object stored
+// in two packs is harmless.
 func removePacks(packs []packOnDisk) int {
 	removed := 0
 	for _, p := range packs {

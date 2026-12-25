@@ -21,6 +21,12 @@ const (
 	// deleted. It protects objects written by concurrent git processes that
 	// are not visible from any ref yet (git's own gc default).
 	UnreachableExpire = "2.weeks.ago"
+	// OrphanPackExpire is the age at which the repack step deletes a pack
+	// file that has no index, or an index that has no pack file. git renames
+	// a new pack file into place before its index, ledgerdb and go-git the
+	// index before its pack file, so a younger one may belong to a pack that
+	// is still being written.
+	OrphanPackExpire = time.Hour
 	// RecordVersion is the format version of the maintenance record file.
 	RecordVersion = 1
 )
@@ -121,6 +127,9 @@ type RunResult struct {
 	Steps      []StepResult
 	Fsck       *FsckReport
 	Sidecar    *SidecarReport
+	// OrphanPacksRemoved counts the pack files and indexes left without
+	// their counterpart that the repack step deleted.
+	OrphanPacksRemoved int
 }
 
 // Duration is the wall time of the run.
@@ -148,7 +157,8 @@ type Record struct {
 }
 
 // RunService performs routine repository maintenance: pack refs, expire
-// reflogs, repack loose objects, prune expired unreachable objects, optionally
+// reflogs, repack loose objects (and delete pack files and indexes left
+// without their counterpart), prune expired unreachable objects, optionally
 // check connectivity, and compact the SQLite sidecar.
 type RunService struct {
 	repo    RepoMaintainer
@@ -231,7 +241,14 @@ func (s *RunService) runLocked(ctx context.Context, repoPath string, opts RunOpt
 	if err := s.step(result, StepRepack, func() (string, error) {
 		strategy, err := s.repo.Repack(ctx, repoPath, opts.Full, UnreachableExpire)
 		result.Strategy = strategy
-		return strategy, err
+		if err != nil {
+			return strategy, err
+		}
+		// Neither git repack nor compaction deletes a pack file or an index
+		// left without its counterpart: neither lists them.
+		removed, err := s.repo.RemoveOrphanPacks(ctx, repoPath, OrphanPackExpire)
+		result.OrphanPacksRemoved = removed
+		return repackDetail(strategy, removed), err
 	}); err != nil {
 		return err
 	}
@@ -301,6 +318,20 @@ func (s *RunService) maintainSidecar(ctx context.Context, dbPath string, result 
 	}
 	result.Sidecar = &report
 	return err
+}
+
+// repackDetail describes the repack step: the strategy, followed by the
+// number of pack files and indexes left without their counterpart it
+// deleted, if any.
+func repackDetail(strategy string, orphans int) string {
+	switch orphans {
+	case 0:
+		return strategy
+	case 1:
+		return strategy + "; removed 1 pack file or index left without its counterpart"
+	default:
+		return fmt.Sprintf("%s; removed %d pack files and indexes left without their counterpart", strategy, orphans)
+	}
 }
 
 // errSkipped lets a step body mark itself as skipped without failing.
