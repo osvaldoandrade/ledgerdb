@@ -3,15 +3,21 @@ package gitrepo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/transport"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 type syncVanishedEntry struct{ name string }
@@ -114,7 +120,7 @@ func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) string {
 	dir := t.TempDir()
 	record := filepath.Join(dir, "record")
 	script := "#!/bin/sh\n" +
-		"echo \"prompt=$GIT_TERMINAL_PROMPT gcm=$GCM_INTERACTIVE args=$*\" > '" + record + "'\n" +
+		"echo \"prompt=$GIT_TERMINAL_PROMPT gcm=$GCM_INTERACTIVE askpass=$SSH_ASKPASS_REQUIRE:$SSH_ASKPASS args=$*\" > '" + record + "'\n" +
 		"cat >> '" + record + ".stdin'\n" +
 		"printf '%s' '" + stdout + "'\n" +
 		"printf '%s' '" + stderr + "' >&2\n" +
@@ -158,6 +164,9 @@ func syncTestCaptureStdio(t *testing.T, fn func()) string {
 
 func TestPushWithSystemGitNeverPromptsNorWritesProcessStdio(t *testing.T) {
 	record := syncTestFakeGit(t, "To remote\n", "fatal: Authentication failed", 1)
+	// The askpass dialog of a Linux desktop session.
+	t.Setenv("SSH_ASKPASS", "/usr/libexec/openssh/gnome-ssh-askpass")
+	t.Setenv("SSH_ASKPASS_REQUIRE", "")
 
 	var err error
 	leaked := syncTestCaptureStdio(t, func() {
@@ -179,11 +188,34 @@ func TestPushWithSystemGitNeverPromptsNorWritesProcessStdio(t *testing.T) {
 	if !strings.Contains(string(got), "prompt=0") || !strings.Contains(string(got), "gcm=never") {
 		t.Fatalf("prompts not disabled: %s", got)
 	}
+	// ssh ignores GIT_TERMINAL_PROMPT: its questions go to an askpass that
+	// answers none.
+	if !strings.Contains(string(got), "askpass=force:false ") {
+		t.Fatalf("ssh prompts not disabled: %s", got)
+	}
 	if !strings.Contains(string(got), "push --porcelain origin refs/heads/main:refs/heads/main") {
 		t.Fatalf("unexpected push arguments: %s", got)
 	}
 	if stdin, _ := os.ReadFile(record + ".stdin"); len(stdin) != 0 {
 		t.Fatalf("git read the parent's stdin: %q", stdin)
+	}
+}
+
+// A caller that chose how ssh uses askpass (an IDE that answers ssh's
+// questions itself, say) keeps its choice.
+func TestRunSystemGitKeepsCallersAskpassSetup(t *testing.T) {
+	record := syncTestFakeGit(t, "", "", 0)
+	t.Setenv("SSH_ASKPASS_REQUIRE", "prefer")
+	t.Setenv("SSH_ASKPASS", "/opt/ide/askpass")
+	if err := fetchWithSystemGit(context.Background(), t.TempDir()); err != nil {
+		t.Fatalf("fetchWithSystemGit: %v", err)
+	}
+	got, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "askpass=prefer:/opt/ide/askpass ") {
+		t.Fatalf("the caller's askpass setup was replaced: %s", got)
 	}
 }
 
@@ -214,6 +246,60 @@ func TestIsPushRejection(t *testing.T) {
 	for msg, want := range cases {
 		if got := isPushRejection(errors.New(msg)); got != want {
 			t.Errorf("isPushRejection(%q) = %t, want %t", msg, got, want)
+		}
+	}
+}
+
+// The failures go-git reports when it cannot authenticate, verify the host or
+// agree on algorithms, built as go-git and x/crypto build them, send fetch,
+// push and clone to the git binary; network failures, rejected pushes and
+// cancellations do not.
+func TestSystemGitMayRecover(t *testing.T) {
+	handshake := func(err error) error { return fmt.Errorf("ssh: handshake failed: %w", err) }
+	agent := func(msg string) error { return fmt.Errorf("error creating SSH agent: %q", errors.New(msg)) }
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"http 401", fmt.Errorf("%w: Bad credentials", transport.ErrAuthenticationRequired), true},
+		{"http 403", fmt.Errorf("%w: ", transport.ErrAuthorizationFailed), true},
+		{"repository not found", transport.ErrRepositoryNotFound, true},
+		{"repository not found, wrapped", fmt.Errorf("clone git repo: %w", transport.ErrRepositoryNotFound), true},
+		{"host key unknown", handshake(&knownhosts.KeyError{}), true},
+		{"host key changed", handshake(&knownhosts.KeyError{Want: []knownhosts.KnownKey{{Filename: "known_hosts", Line: 3}}}), true},
+		{"host key changed, wrapped", fmt.Errorf("push git repo: %w", handshake(&knownhosts.KeyError{Want: []knownhosts.KnownKey{{Line: 1}}})), true},
+		{"no common algorithm", handshake(&ssh.AlgorithmNegotiationError{
+			What:                "client to server cipher",
+			SupportedAlgorithms: []string{"aes128-gcm@openssh.com", "chacha20-poly1305@openssh.com"},
+			RequestedAlgorithms: []string{"aes128-cbc"},
+		}), true},
+		{"key not accepted", handshake(fmt.Errorf("ssh: unable to authenticate, attempted methods %v, no supported methods remain", []string{"none", "publickey"})), true},
+		{"too many keys offered", handshake(errors.New(`ssh: disconnect, reason 2: "Too many authentication failures"`)), true},
+		{"no agent", agent("SSH agent requested but SSH_AUTH_SOCK not-specified"), true},
+		{"agent not answering", agent("Error connecting to SSH_AUTH_SOCK: dial unix /tmp/ssh-x/agent.1: connect: connection refused"), true},
+		{"no agent on windows", agent("SSH agent requested, but could not detect Pageant or Windows native SSH agent"), true},
+		{"no known_hosts file", fmt.Errorf("cannot create known hosts callback: %w", errors.New("unable to find any valid known_hosts file, set SSH_KNOWN_HOSTS env variable")), true},
+		{"key of another github account", errors.New("unknown error: ERROR: Permission to acme/ledger.git denied to someone-else."), true},
+		{"server message about a missing repository", errors.New("unknown error: remote: Repository not found"), true},
+
+		{"nil", nil, false},
+		{"non-fast-forward", fmt.Errorf("non-fast-forward update: %s", "refs/heads/main"), false},
+		{"remote moved since fetch", errors.New("remote ref refs/heads/main required to be abc but is def"), false},
+		{"remote refused the ref update", errors.New("command error on refs/heads/main: failed to lock ref: permission denied"), false},
+		{"connection refused", fmt.Errorf("push git repo: %w", refused), false},
+		{"unknown host", &net.DNSError{Err: "no such host", Name: "git.example.invalid", IsNotFound: true}, false},
+		{"server hung up", handshake(io.EOF), false},
+		{"host key revoked", handshake(&knownhosts.RevokedError{}), false},
+		{"empty remote", transport.ErrEmptyRemoteRepository, false},
+		{"canceled", fmt.Errorf("fetch git repo: %w", context.Canceled), false},
+		{"canceled during the handshake", handshake(context.Canceled), false},
+		{"deadline exceeded", context.DeadlineExceeded, false},
+	}
+	for _, tc := range cases {
+		if got := systemGitMayRecover(tc.err); got != tc.want {
+			t.Errorf("%s: systemGitMayRecover(%v) = %t, want %t", tc.name, tc.err, got, tc.want)
 		}
 	}
 }

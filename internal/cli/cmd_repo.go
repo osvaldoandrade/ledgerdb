@@ -75,7 +75,10 @@ documents do not settle the format, the clone is kept and the command fails,
 asking for "ledgerdb repair manifest". Collection definitions (collections/)
 are not in git either: apply them again in the clone. The git settings are
 the same as after "ledgerdb init". HTTPS remotes take their token from
-LEDGERDB_GIT_TOKEN, GITHUB_TOKEN or GH_TOKEN.`,
+LEDGERDB_GIT_TOKEN, GITHUB_TOKEN or GH_TOKEN. When the in-process client cannot
+authenticate (an SSH remote that needs your SSH configuration, or credentials
+only a git credential helper has), clone runs once more with the git command,
+which never prompts.`,
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := ""

@@ -20,7 +20,7 @@ Besides the variables of the global flags above, LedgerDB reads these:
 | `LEDGERDB_GIT_TOKEN` | Token for HTTPS remotes, used by `clone`, fetch and push. When it is not set, `GITHUB_TOKEN` and then `GH_TOKEN` are used. |
 | `LEDGERDB_GIT_USERNAME` | User name sent with the token. The default is `x-access-token`. |
 
-When a fetch or push fails to authenticate, LedgerDB runs it again with the `git` command, so git's own credential helpers apply. It never prompts for credentials.
+When a fetch, push or clone fails to authenticate the user or the server, or to agree on SSH algorithms, LedgerDB runs it once more with the `git` command, so git's credential helpers and your SSH configuration, agent and known hosts apply. It never prompts: terminal, GUI and SSH prompts are disabled, so a missing credential fails instead of waiting.
 
 ## Output and exit codes
 
