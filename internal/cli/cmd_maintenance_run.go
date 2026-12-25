@@ -37,8 +37,9 @@ lock (writers wait; the command fails with "repository is busy" after
   2. git reflog expire --expire=` + maintenanceapp.ReflogExpire + ` --all
   3. git repack: geometric (git >= 2.33, incremental otherwise); with --full,
      one pack of everything reachable plus a cruft pack (git >= 2.37) that
-     keeps recently unreachable objects; then pack files that have no index
-     (no reader opens them) and are over an hour old are deleted
+     keeps recently unreachable objects; then pack files and indexes left
+     without their counterpart (no reader uses them) are deleted once they
+     are an hour old
   4. git prune --expire=` + maintenanceapp.UnreachableExpire + ` (skipped when nothing is left loose)
   5. git fsck --connectivity-only, with --fsck
   6. SQLite PRAGMA wal_checkpoint(TRUNCATE) and PRAGMA optimize, with --db
@@ -129,8 +130,8 @@ type maintenanceRunOutput struct {
 	Fsck       *maintenanceFsckOutput   `json:"fsck,omitempty"`
 	SQLite     *maintenanceSQLiteOutput `json:"sqlite,omitempty"`
 
-	// OrphanPacksRemoved counts the pack files without an index that the
-	// repack step deleted.
+	// OrphanPacksRemoved counts the pack files and indexes left without
+	// their counterpart that the repack step deleted.
 	OrphanPacksRemoved int `json:"orphan_packs_removed"`
 }
 

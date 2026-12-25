@@ -237,9 +237,9 @@ func removeReadOnly(path string) {
 // nothing else: the pack stays complete, so compaction keeps listing it and
 // a later one merges it again and deletes it then. Deleting its index anyway
 // left a pack file that no reader opens and no compaction lists, on disk for
-// good. Once the .pack is gone the pack counts as removed: a file of it that
-// cannot be deleted (an index another process has open) stays behind, and no
-// reader uses it.
+// good. Once the .pack is gone the pack counts as removed: an index another
+// process keeps open stays behind, unused by any reader, until maintenance
+// deletes it (see removeOrphanPacks).
 func removePack(base string) error {
 	for _, ext := range []string{".pack", ".idx", ".rev", ".bitmap", ".mtimes", ".promisor"} {
 		path := base + ext

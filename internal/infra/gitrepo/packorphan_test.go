@@ -290,12 +290,14 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	}
 }
 
-// TestMaintenanceRemovesOldOrphanedPackFiles leaves pack files without an
-// index next to the packs of a repository, as compactions of earlier versions
-// did on Windows; nothing ever deleted them. Maintenance must delete the ones
-// older than an hour, with the companion files of their pack, and nothing
-// else: not a pack that has its index, a younger pack file or one with a
-// .keep (git may be completing it), a temporary file or another name.
+// TestMaintenanceRemovesOldOrphanedPackFiles leaves pack files without their
+// index and indexes without their pack file next to the packs of a
+// repository, as compactions leave them on Windows when another process has
+// a file of a merged pack open; nothing ever deleted them. Maintenance must
+// delete the ones older than an hour, with the companion files of their pack,
+// and nothing else: not a pack that has both files, a younger pack file or
+// index or one with a .keep (its pack may still be being written), a
+// temporary file or another name.
 func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
@@ -314,36 +316,38 @@ func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 
 	packDir := filepath.Join(repoDir, "objects", "pack")
 	old, recent := time.Now().Add(-2*time.Hour), time.Now().Add(-30*time.Minute)
-	// age sets the modification time of a file of packDir (retried while a
-	// scanner has a new file open on Windows).
-	age := func(name string, mtime time.Time) {
-		t.Helper()
-		if err := retrySharing(func() error { return os.Chtimes(filepath.Join(packDir, name), mtime, mtime) }); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Only its index protects a pack, whatever its age.
+	// Only having both files protects a pack, whatever its age.
 	for name := range dirNames(t, packDir) {
-		age(name, old)
+		setModTime(t, filepath.Join(packDir, name), old)
 	}
 	create := func(name string, mtime time.Time) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(packDir, name), []byte("left behind"), 0o644); err != nil {
+		path := filepath.Join(packDir, name)
+		if err := os.WriteFile(path, []byte("left behind"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		age(name, mtime)
+		setModTime(t, path, mtime)
 	}
-	orphan := "pack-" + strings.Repeat("1", 40)
-	var orphanFiles []string
+	var leftovers []string // what maintenance must delete
+	orphanPack := "pack-" + strings.Repeat("1", 40)
 	for _, ext := range []string{".bitmap", ".mtimes", ".pack", ".promisor", ".rev"} {
-		create(orphan+ext, old)
-		orphanFiles = append(orphanFiles, orphan+ext)
+		create(orphanPack+ext, old)
+		leftovers = append(leftovers, orphanPack+ext)
 	}
+	orphanIndex := "pack-" + strings.Repeat("6", 40)
+	for _, ext := range []string{".bitmap", ".idx", ".mtimes", ".rev"} {
+		create(orphanIndex+ext, old)
+		leftovers = append(leftovers, orphanIndex+ext)
+	}
+	sort.Strings(leftovers)
 	create("pack-"+strings.Repeat("2", 40)+".pack", recent) // git may be completing it
+	create("pack-"+strings.Repeat("7", 40)+".idx", recent)  // a write may be completing it
 	create("pack-"+strings.Repeat("3", 40)+".pack", old)    // kept
 	create("pack-"+strings.Repeat("3", 40)+".keep", old)
-	create("pack-"+strings.Repeat("4", 40)+".rev", old) // no pack file
-	for _, name := range []string{"tmp_pack_123456", "pack-" + strings.Repeat("5", 39) + ".pack",
+	create("pack-"+strings.Repeat("8", 40)+".idx", old) // kept
+	create("pack-"+strings.Repeat("8", 40)+".keep", old)
+	create("pack-"+strings.Repeat("4", 40)+".rev", old) // neither a pack file nor an index
+	for _, name := range []string{"tmp_pack_123456", "tmp_idx_123456", "pack-" + strings.Repeat("5", 39) + ".pack",
 		"pack-" + strings.Repeat("A", 40) + ".pack", "other.pack"} {
 		create(name, old)
 	}
@@ -366,18 +370,59 @@ func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 		}
 	}
 	sort.Strings(removed)
-	if !reflect.DeepEqual(removed, orphanFiles) || len(added) != 0 {
-		t.Fatalf("maintenance removed %v and added %v; want it to remove exactly %v", removed, added, orphanFiles)
+	if !reflect.DeepEqual(removed, leftovers) || len(added) != 0 {
+		t.Fatalf("maintenance removed %v and added %v; want it to remove exactly %v", removed, added, leftovers)
 	}
-	if result.OrphanPacksRemoved != 1 || result.Fsck == nil || !result.Fsck.OK {
-		t.Fatalf("reported %d orphaned packs removed (want 1), fsck %+v", result.OrphanPacksRemoved, result.Fsck)
+	if result.OrphanPacksRemoved != 2 || result.Fsck == nil || !result.Fsck.OK {
+		t.Fatalf("reported %d pack files and indexes removed (want 2), fsck %+v", result.OrphanPacksRemoved, result.Fsck)
 	}
 	if repack := result.Steps[2]; repack.Name != maintenanceapp.StepRepack ||
-		repack.Detail != result.Strategy+"; removed 1 orphaned pack file" {
+		repack.Detail != result.Strategy+"; removed 2 pack files and indexes left without their counterpart" {
 		t.Fatalf("unexpected repack step %+v", repack)
 	}
 	maintGitFsckFull(t, repoDir)
 	maintTestReadViaCache(t, repoDir, docs)
+}
+
+// TestRemoveOrphanPacksRetriesWhatItCannotDelete fails the deletion of a pack
+// file left without its index and of an index left without its pack file, as
+// Windows does while another process has them open: neither counts as
+// removed, and the next run deletes both.
+func TestRemoveOrphanPacksRetriesWhatItCannotDelete(t *testing.T) {
+	packDir := t.TempDir()
+	leftovers := []string{
+		filepath.Join(packDir, "pack-"+strings.Repeat("1", 40)+".pack"),
+		filepath.Join(packDir, "pack-"+strings.Repeat("2", 40)+".idx"),
+	}
+	for _, path := range leftovers {
+		if err := os.WriteFile(path, []byte("left behind"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		setModTime(t, path, time.Now().Add(-2*time.Hour))
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	failRemovals(t, func(string) bool { return true })
+	if removed, err := removeOrphanPacks(packDir, cutoff); err != nil || removed != 0 {
+		t.Fatalf("removeOrphanPacks = %d, %v while no file can be deleted", removed, err)
+	}
+	testHookRemovePackFile = nil
+	if removed, err := removeOrphanPacks(packDir, cutoff); err != nil || removed != 2 {
+		t.Fatalf("the next run removed %d, %v; want 2", removed, err)
+	}
+	for _, path := range leftovers {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s is still there: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+// setModTime sets the modification time of path (retried while a scanner has
+// a new file open on Windows).
+func setModTime(t *testing.T, path string, mtime time.Time) {
+	t.Helper()
+	if err := retrySharing(func() error { return os.Chtimes(path, mtime, mtime) }); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // dirNames returns the names of the entries of dir.

@@ -214,8 +214,8 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 		wantDetail string
 	}{
 		{0, "geometric"},
-		{1, "geometric; removed 1 orphaned pack file"},
-		{3, "geometric; removed 3 orphaned pack files"},
+		{1, "geometric; removed 1 pack file or index left without its counterpart"},
+		{3, "geometric; removed 3 pack files and indexes left without their counterpart"},
 	}
 	for _, tc := range cases {
 		repo := &fakeRunMaintainer{stats: []ObjectStats{{Packs: 7}, {Packs: 4}}, orphans: tc.orphans}
