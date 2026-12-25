@@ -44,6 +44,89 @@ is called out under **Storage contract**.
 - New tests pin the canonical bytes (`internal/infra/canonicaljson`): edge
   cases for each rule, and a digest over 20,000 generated documents. A
   library update or a refactoring that changes a single byte fails CI.
+- New tests pin the bytes and hash of a TxV3 transaction of every op, which
+  every document's hash chain depends on, and the 375 ms bound of the wait
+  between write attempts that the documentation states (#154).
+
+### Deprecated
+
+- `ledgerdb_cas_retries_observed_total` is always 0: `index watch` writes
+  nothing, so it has no CAS retries to observe. Its help text says so, and
+  it will be removed in a later minor release (#151).
+
+### Fixed
+
+- **Invalid input exits 2 (`validation`), as the CLI reference documents**
+  (#149). These exited 1 (`internal`):
+  - a payload or patch that is not JSON, now reported as `invalid JSON: …`;
+  - a JSON Patch that is malformed or does not apply, as `invalid patch: …`;
+  - usage mistakes: an unknown command or flag, a flag value that does not
+    parse, a flag without its value, the wrong number of arguments, a missing
+    required flag.
+
+  With `--json`, an error raised before the flags were parsed (an unknown
+  command) now comes out as JSON. `migrate status` no longer declares its
+  own `--json`, which hid the global one and printed its errors as text. The
+  Go SDK exports `ErrInvalidJSON`, `ErrInvalidPatch` and `ErrHeadChanged`.
+- **Replayed commits keep their signatures** (#150). When origin had moved,
+  a `ledgerdb sync` without `--sign`, or the auto-sync of an unsigned write,
+  replayed commits written with `--sign` as unsigned commits. A commit whose
+  original was signed is now signed again, with `--sign-key` when given and
+  otherwise git's default signing key.
+- **Slow index syncs are visible** (#151).
+  `ledgerdb_index_sync_duration_seconds` used Prometheus' default buckets,
+  which stop at 10 s, so a slower sync only reached `+Inf`. The buckets now
+  continue to 600 s; the default ones stay. The Grafana dashboard in
+  `dashboards/grafana` queried two metrics that do not exist. Its panels now
+  show sync duration and unique-index violations, and name the alerts of the
+  wiki's Alerts page.
+- **The TypeScript SDK installs** (#152). Its postinstall downloads the CLI
+  release of the SDK's own version, and the SDK was at 0.1.0, a release that
+  does not exist, so `npm install` failed. The SDK is now 0.3.1. A test fails
+  when it falls behind the newest release in this file, so the pull request
+  that cuts a release must bump it. A relative `repoPath` or `dbPath` now
+  works, resolved against the process's working directory. `log()` returned
+  at most 100 transactions; it now returns the whole history, and the new
+  `logPage()` returns one page.
+- **Amend mode with a remote explains itself** (#153). Amend commits have
+  no parent, so with a remote every update of a document the remote already
+  has stops the sync, and so does every later write until the conflict is
+  resolved. `ledgerdb doctor` now warns about that setup instead of advising
+  `ledgerdb sync`, and the conflict message names the cause and points to
+  append mode.
+- **The Go SDK can restart a watch as soon as it ends** (#155). A watch
+  whose context was canceled closed its channels before it counted as
+  finished, so `StartIndexWatch` right after could fail with
+  `ErrWatchRunning`.
+- **The git fallback covers SSH remotes and `clone`, and never prompts**
+  (#156).
+  - **Scope:** when the in-process client cannot authenticate, or agree on
+    SSH algorithms, a fetch, push or clone runs once more with the `git`
+    command, so credential helpers and the SSH configuration, agent and
+    known hosts apply.
+  - **What was broken:** SSH failures never triggered that fallback, `clone`
+    had none, and OpenSSH could still prompt on the terminal.
+  - **Now:** SSH prompts are disabled along with git's own. A repository
+    the fallback clones has the layout of one the in-process client clones.
+- **Pack files and indexes left without their counterpart are deleted**
+  (#157). On Windows, a file another process has open cannot be deleted:
+  - compaction then deleted the index of a pack whose pack file stayed;
+  - or it left the index of a pack whose pack file went.
+
+  Nothing ever removed either. Compaction now keeps a pack whole when it
+  cannot delete its pack file, and merges it again later. `maintenance run`
+  deletes such leftovers once they are an hour old.
+
+### Storage contract
+
+- For the inputs listed under **Fixed** (#149), the exit code changes from 1
+  to 2, the code the contract documents, and the error `kind` from
+  `internal` to `validation`. Messages for a payload or patch the caller got
+  wrong start with `invalid JSON: ` or `invalid patch: `, followed by the
+  previous message.
+- `maintenance run --json` has a new field, `orphan_packs_removed` (#157).
+- `doctor`'s `remote` check warns for an amend repository with a remote
+  (#153).
 
 ## v0.3.1 — 2026-12-24
 
