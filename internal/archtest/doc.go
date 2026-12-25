@@ -1,0 +1,18 @@
+// Package archtest holds the architecture test of the module: it reads the
+// imports of every first-party package and fails on any import that breaks
+// the layering described in docs/refactor/PLAN.md, section 4.
+//
+// The rule it enforces is that dependencies point inwards:
+//
+//	domain ← use cases ← adapters ← composition roots
+//
+// internal/domain is the domain; internal/app/* are the use cases;
+// internal/infra/* and internal/platform are driven adapters; internal/cli is
+// the driving adapter; internal/wire, pkg/ledgerdb, pkg/ledgerdbsdk and
+// cmd/ledgerdb are composition roots. The package has no code of its own:
+// its only file besides this one is the test.
+//
+// Why a test and not a linter rule: the module's linter configuration has no
+// import rules, and a test runs in every CI job and in every `go test ./...`
+// without extra tools, so the layering cannot erode unnoticed.
+package archtest

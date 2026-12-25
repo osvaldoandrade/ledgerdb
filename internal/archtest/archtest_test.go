@@ -1,0 +1,294 @@
+package archtest
+
+import (
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// module is the import path of this module; first-party imports start with it.
+const module = "github.com/osvaldoandrade/ledgerdb/"
+
+// ring is the layer a first-party package belongs to.
+type ring int
+
+const (
+	unchecked ring = iota // benchmarks, examples, tools: outside the layering
+	domain
+	usecase
+	adapter
+	driver
+	root
+	leaf // buildinfo and the vendored third-party code: import nothing of ours
+)
+
+// rings maps package path prefixes (relative to the module) to their ring;
+// the longest matching prefix wins.
+var rings = []struct {
+	prefix string
+	ring   ring
+}{
+	{"internal/domain", domain},
+	{"internal/app/", usecase},
+	{"internal/infra", adapter},
+	{"internal/platform", adapter},
+	{"internal/cli", driver},
+	{"internal/wire", root},
+	{"pkg/ledgerdb", root},
+	{"pkg/ledgerdbsdk", root},
+	{"cmd/", root},
+	{"internal/buildinfo", leaf},
+	{"internal/thirdparty/", leaf},
+}
+
+// ringOf returns the ring of a package path relative to the module.
+//
+// Time: O(r) | Space: O(1), where r is len(rings).
+func ringOf(pkg string) ring {
+	best, found := 0, unchecked
+	for _, r := range rings {
+		if (pkg == strings.TrimSuffix(r.prefix, "/") || strings.HasPrefix(pkg, r.prefix)) && len(r.prefix) > best {
+			best, found = len(r.prefix), r.ring
+		}
+	}
+	return found
+}
+
+// ioPackages are the standard library packages that reach the operating
+// system, the network or a database. The domain and the use cases do I/O only
+// through ports, so they may import none of them.
+var ioPackages = []string{
+	"os", "os/exec", "os/signal", "syscall", "io/fs", "net", "database/sql",
+	"archive/", "compress/",
+}
+
+// isIO reports whether imp is one of ioPackages or below one of them.
+//
+// Time: O(n) | Space: O(1), where n is len(ioPackages).
+func isIO(imp string) bool {
+	for _, p := range ioPackages {
+		if imp == strings.TrimSuffix(p, "/") || strings.HasPrefix(imp, strings.TrimSuffix(p, "/")+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// driverModules are the only third-party modules the driving adapter may
+// import: its command-line framework.
+var driverModules = []string{"github.com/spf13/cobra", "github.com/spf13/pflag"}
+
+// isStd reports whether imp is a standard library package: its first path
+// element has no dot.
+func isStd(imp string) bool {
+	first, _, _ := strings.Cut(imp, "/")
+	return !strings.Contains(first, ".")
+}
+
+// rootEdges are the only imports allowed between composition roots: the CLI
+// entry hands internal/wire to the CLI; internal/wire and the SDK build their
+// use cases and adapters with the constructors of internal/wire/core; the
+// binary calls the CLI entry. The SDK may not import internal/wire itself:
+// that package links the CLI, cobra and Prometheus, which every program
+// embedding the SDK would then carry.
+var rootEdges = map[[2]string]bool{
+	{"pkg/ledgerdb", "internal/wire"}:         true,
+	{"internal/wire", "internal/wire/core"}:   true,
+	{"pkg/ledgerdbsdk", "internal/wire/core"}: true,
+	{"cmd/ledgerdb", "pkg/ledgerdb"}:          true,
+}
+
+// violation returns why pkg (in ring from) may not import imp, or "" when it
+// may. imp is a full import path; pkg is relative to the module.
+//
+// Time: O(n) | Space: O(1), where n is the length of the longest table above.
+func violation(pkg string, from ring, imp string) string {
+	own := strings.HasPrefix(imp, module)
+	rel := strings.TrimPrefix(imp, module)
+	to := ringOf(rel)
+	switch from {
+	case domain:
+		switch {
+		case own:
+			return "the domain imports nothing of this module"
+		case !isStd(imp):
+			return "the domain imports no other module"
+		case isIO(imp):
+			return "the domain does no I/O"
+		}
+	case usecase:
+		switch {
+		case own && to != domain && to != usecase:
+			return "a use case imports only the domain and other use cases"
+		case !own && !isStd(imp):
+			return "a use case imports no other module"
+		case isIO(imp):
+			return "a use case does I/O only through its ports"
+		}
+	case adapter:
+		if own && (to == driver || to == root) {
+			return "an adapter imports neither the CLI nor a composition root"
+		}
+	case driver:
+		switch {
+		case own && to != domain && to != usecase && to != leaf && rel != "internal/platform":
+			return "the CLI names no adapter and no composition root"
+		case !own && !isStd(imp) && !hasPrefixIn(imp, driverModules):
+			return "the CLI imports no module but its command-line framework"
+		case imp == "database/sql":
+			return "the CLI opens no database"
+		}
+	case root:
+		if own && to == root && !rootEdges[[2]string{pkg, rel}] {
+			return "composition roots do not import each other"
+		}
+	case leaf:
+		if own {
+			return "this package imports nothing of this module"
+		}
+	}
+	return ""
+}
+
+// hasPrefixIn reports whether imp is one of mods or a package below one.
+func hasPrefixIn(imp string, mods []string) bool {
+	for _, m := range mods {
+		if imp == m || strings.HasPrefix(imp, m+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestImportsPointInwards reads the imports of every non-test Go file of the
+// module (on every platform: build constraints are ignored, so a file for
+// another operating system cannot hide an import) and fails on each import
+// that breaks the layering. Test files are left out: a test may reach across
+// rings to exercise what it tests.
+//
+// Time: O(f·i) | Space: O(p·i), where f is the number of Go files, p the
+// number of packages and i the number of imports per file.
+func TestImportsPointInwards(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	imports := map[string]map[string]bool{} // package -> its imports
+	fset := token.NewFileSet()
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (strings.HasPrefix(name, ".") || name == "testdata" || name == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
+		dir, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		pkg := filepath.ToSlash(dir)
+		if imports[pkg] == nil {
+			imports[pkg] = map[string]bool{}
+		}
+		for _, spec := range f.Imports {
+			imp, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return err
+			}
+			imports[pkg][imp] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read the module: %v", err)
+	}
+	if len(imports) < 30 {
+		t.Fatalf("found %d packages under %s: the walk missed the module", len(imports), root)
+	}
+
+	var problems []string
+	for pkg, imps := range imports {
+		from := ringOf(pkg)
+		if from == unchecked {
+			continue
+		}
+		for imp := range imps {
+			if why := violation(pkg, from, imp); why != "" {
+				problems = append(problems, pkg+" imports "+imp+": "+why)
+			}
+		}
+	}
+	sort.Strings(problems)
+	for _, p := range problems {
+		t.Error(p)
+	}
+}
+
+// TestRingsCoverEveryProductionPackage fails when a package of internal/ or
+// pkg/ belongs to no ring: a new package must be placed in the layering
+// before it can be checked.
+//
+// Time: O(p·r) | Space: O(p), where p is the number of packages and r is
+// len(rings).
+func TestRingsCoverEveryProductionPackage(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, top := range []string{"internal", "pkg"} {
+		err := filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() || d.Name() == "testdata" {
+				return err
+			}
+			if !hasProductionGo(path) {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			pkg := filepath.ToSlash(rel)
+			if ringOf(pkg) == unchecked && !strings.HasPrefix(pkg, "internal/tools/") && pkg != "internal/archtest" {
+				t.Errorf("%s belongs to no ring of the layering", pkg)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// hasProductionGo reports whether dir holds a Go file that is not a test.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries of dir.
+func hasProductionGo(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if !e.IsDir() && strings.HasSuffix(n, ".go") && !strings.HasSuffix(n, "_test.go") {
+			return true
+		}
+	}
+	return false
+}
