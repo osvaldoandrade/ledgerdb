@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -117,6 +118,22 @@ func TestMigrateStatusErrorsHonourJSON(t *testing.T) {
 	}
 	if kind, msg := cliDecodeErrorForTest(t, stderr); kind != string(KindValidation) || !strings.Contains(msg, "bad-name.json") {
 		t.Fatalf("got %s %q", kind, msg)
+	}
+}
+
+// TestGCRejectsAPruneGitCannotRead: only git gc read --prune, after gc had
+// waited for the repository lock, so a mistyped value was an internal error.
+func TestGCRejectsAPruneGitCannotRead(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	repo := cliInitRepoForTest(t)
+	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "maintenance", "gc", "--prune", "bogus")
+	if code != ExitInvalid || stdout != "" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want exit %d", code, stdout, stderr, ExitInvalid)
+	}
+	if kind, msg := cliDecodeErrorForTest(t, stderr); kind != string(KindValidation) || !strings.Contains(msg, `invalid prune expiry "bogus"`) {
+		t.Fatalf("got %s %q, want a validation error naming the value", kind, msg)
 	}
 }
 
