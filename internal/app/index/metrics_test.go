@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestMetricsObserverRecordsTxAndDuration(t *testing.T) {
@@ -291,4 +293,36 @@ func TestAuditLoggerDashWritesToInjectedStdout(t *testing.T) {
 	if !strings.Contains(out.String(), `"tx_id":"t1"`) {
 		t.Fatalf("expected the record on the injected writer, got %q", out.String())
 	}
+}
+
+// TestSyncDurationBucketsReachMinutes: a sync over 10 s used to land in +Inf
+// only (Prometheus' default buckets), so histogram_quantile and alerts on
+// slow syncs could not see it. The default buckets stay, so existing queries
+// keep their series.
+func TestSyncDurationBucketsReachMinutes(t *testing.T) {
+	metrics := NewMetrics()
+	metrics.OnSyncDuration(45)
+	families, err := metrics.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "ledgerdb_index_sync_duration_seconds" {
+			continue
+		}
+		bounds := map[float64]uint64{}
+		for _, bucket := range family.GetMetric()[0].GetHistogram().GetBucket() {
+			bounds[bucket.GetUpperBound()] = bucket.GetCumulativeCount()
+		}
+		for _, def := range prometheus.DefBuckets {
+			if _, ok := bounds[def]; !ok {
+				t.Errorf("default bucket %v is gone", def)
+			}
+		}
+		if bounds[30] != 0 || bounds[60] != 1 || bounds[600] != 1 {
+			t.Fatalf("a 45 s sync must fall between the 30 s and 60 s buckets, got %v", bounds)
+		}
+		return
+	}
+	t.Fatal("ledgerdb_index_sync_duration_seconds not registered")
 }
