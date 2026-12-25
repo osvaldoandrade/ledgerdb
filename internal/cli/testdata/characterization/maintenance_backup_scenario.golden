@@ -1,0 +1,746 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== init
+$ ledgerdb --repo <repo> init --name demo
+exit: 0
+
+== db.yaml written by init
+db.yaml:
+  version: 2$
+  name: demo$
+  stream_layout: sharded$
+  history_mode: append$
+  created_at: <rfc3339nano>$
+
+== stats on a repository without commits
+$ ledgerdb --repo <repo> stats
+exit: 0
+stdout:
+  Repo$
+    Path: <repo>$
+    Layout: sharded$
+    History: append$
+    Version: 2$
+  Storage$
+    Size On Disk: <size>$
+    Loose Objects: 0$
+    Pack Count: 0$
+  Collections$
+    (none)$
+  Replication$
+    Ahead origin/main: 0$
+    Behind origin/main: 0$
+
+== stats
+$ ledgerdb --repo <repo> stats
+exit: 0
+stdout:
+  Repo$
+    Path: <repo>$
+    Layout: sharded$
+    History: append$
+    Version: 2$
+    Head: <sha1:5>$
+  Storage$
+    Size On Disk: <size>$
+    Loose Objects: 0$
+    Pack Count: 5$
+    Pack Size: <size>$
+  Collections$
+    Name                     Docs       Avg Chain    Max Chain    Last Tx$
+    notes                    1          1.00         1            <rfc3339>$
+    tasks                    2          2.00         2            <rfc3339>$
+  Replication$
+    Ahead origin/main: 0$
+    Behind origin/main: 0$
+
+== stats, --json
+$ ledgerdb --repo <repo> --json stats
+exit: 0
+stdout:
+  {$
+    "path": "<repo>",$
+    "head": "<sha1:5>",$
+    "manifest": {$
+      "version": 2,$
+      "name": "demo",$
+      "stream_layout": "sharded",$
+      "history_mode": "append"$
+    },$
+    "disk_bytes": <n>,$
+    "objects": {$
+      "loose_objects": 0,$
+      "pack_count": 5,$
+      "size_bytes": 0,$
+      "size_pack_kb": <n>$
+    },$
+    "collections": [$
+      {$
+        "name": "notes",$
+        "doc_count": 1,$
+        "last_timestamp": <nanos:1>,$
+        "avg_chain_depth": 1,$
+        "max_chain_depth": 1,$
+        "sampled_streams": 1$
+      },$
+      {$
+        "name": "tasks",$
+        "doc_count": 2,$
+        "last_timestamp": <nanos:2>,$
+        "avg_chain_depth": 2,$
+        "max_chain_depth": 2,$
+        "sampled_streams": 2$
+      }$
+    ],$
+    "replication": {$
+      "has_remote": true,$
+      "ahead": 0,$
+      "behind": 0$
+    }$
+  }$
+
+== stats --collection
+$ ledgerdb --repo <repo> stats --collection notes
+exit: 0
+stdout:
+  Repo$
+    Path: <repo>$
+    Layout: sharded$
+    History: append$
+    Version: 2$
+    Head: <sha1:5>$
+  Storage$
+    Size On Disk: <size>$
+    Loose Objects: 0$
+    Pack Count: 5$
+    Pack Size: <size>$
+  Collections$
+    Name                     Docs       Avg Chain    Max Chain    Last Tx$
+    notes                    1          1.00         1            <rfc3339>$
+  Replication$
+    Ahead origin/main: 0$
+    Behind origin/main: 0$
+
+== stats --collection without documents
+$ ledgerdb --repo <repo> stats --collection other
+exit: 0
+stdout:
+  Repo$
+    Path: <repo>$
+    Layout: sharded$
+    History: append$
+    Version: 2$
+    Head: <sha1:5>$
+  Storage$
+    Size On Disk: <size>$
+    Loose Objects: 0$
+    Pack Count: 5$
+    Pack Size: <size>$
+  Collections$
+    (none)$
+  Replication$
+    Ahead origin/main: 0$
+    Behind origin/main: 0$
+
+== maintenance gc
+$ ledgerdb --repo <repo> maintenance gc
+exit: 0
+stdout:
+  GC complete$
+
+== maintenance gc --prune
+$ ledgerdb --repo <repo> maintenance gc --prune now
+exit: 0
+stdout:
+  GC complete (prune=now)$
+
+== maintenance gc --prune, --json
+$ ledgerdb --repo <repo> --json maintenance gc --prune now
+exit: 0
+stdout:
+  {$
+    "status": "ok",$
+    "prune": "now"$
+  }$
+
+== maintenance gc, --json
+$ ledgerdb --repo <repo> --json maintenance gc
+exit: 0
+stdout:
+  {$
+    "status": "ok"$
+  }$
+
+== maintenance run
+$ ledgerdb --repo <repo> maintenance run
+exit: 0
+stdout:
+  Maintenance ok (geometric) in <duration>$
+  Loose objects: 0 -> 0 (0 B -> 0 B)$
+  Packs: 1 -> 1 (pack indexes <size> -> <size>)$
+    pack-refs      ok       <duration>$
+    reflog-expire  ok       <duration>  expire=90.days.ago$
+    repack         ok       <duration>  geometric$
+    prune          skipped  <duration>  no loose objects left$
+    fsck           skipped  <duration>  not requested$
+
+== maintenance run, --json
+$ ledgerdb --repo <repo> --json maintenance run
+exit: 0
+stdout:
+  {$
+    "status": "ok",$
+    "repo": "<repo>",$
+    "strategy": "geometric",$
+    "started_at": "<time>",$
+    "finished_at": "<time>",$
+    "duration_ms": <n>,$
+    "before": {$
+      "loose_objects": 0,$
+      "loose_bytes": 0,$
+      "packs": 1,$
+      "pack_bytes": <n>,$
+      "idx_bytes": <n>,$
+      "pending_objects": 0$
+    },$
+    "after": {$
+      "loose_objects": 0,$
+      "loose_bytes": 0,$
+      "packs": 1,$
+      "pack_bytes": <n>,$
+      "idx_bytes": <n>,$
+      "pending_objects": 0$
+    },$
+    "steps": [$
+      {$
+        "name": "pack-refs",$
+        "status": "ok",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "reflog-expire",$
+        "status": "ok",$
+        "detail": "expire=90.days.ago",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "repack",$
+        "status": "ok",$
+        "detail": "geometric",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "prune",$
+        "status": "skipped",$
+        "detail": "no loose objects left",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "fsck",$
+        "status": "skipped",$
+        "detail": "not requested",$
+        "duration_ms": <n>$
+      }$
+    ],$
+    "orphan_packs_removed": 0$
+  }$
+
+== truncate --yes records the plan
+$ ledgerdb --repo <repo> truncate --before 2100-01-01T00:00:00Z --yes
+exit: 0
+stdout:
+  Streams: 2$
+  Kept Tx: 2$
+  Would Drop Tx: 2$
+  Status: plan recorded (no data removed)$
+  Backup Branch: refs/heads/ledgerdb-backup-pretruncate-<stamp>$
+  Plan Branch: refs/heads/ledgerdb-truncated-<stamp>$
+  Plan Commit: <sha1:6>$
+
+== stats after truncate and maintenance
+$ ledgerdb --repo <repo> stats
+exit: 0
+stdout:
+  Repo$
+    Path: <repo>$
+    Layout: sharded$
+    History: append$
+    Version: 2$
+    Head: <sha1:5>$
+  Storage$
+    Size On Disk: <size>$
+    Loose Objects: 1$
+    Pack Count: 1$
+    Pack Size: <size>$
+  Collections$
+    Name                     Docs       Avg Chain    Max Chain    Last Tx$
+    notes                    1          1.00         1            <rfc3339>$
+    tasks                    2          2.00         2            <rfc3339>$
+  Replication$
+    Ahead origin/main: 0$
+    Behind origin/main: 0$
+
+== maintenance run --full --fsck --db
+$ ledgerdb --repo <repo> maintenance run --full --fsck --db <db>
+exit: 0
+stdout:
+  Maintenance ok (full-cruft) in <duration>$
+  Loose objects: 1 -> 0 (<size> -> 0 B)$
+  Packs: 1 -> 1 (pack indexes <size> -> <size>)$
+    pack-refs      ok       <duration>$
+    reflog-expire  ok       <duration>  expire=90.days.ago$
+    repack         ok       <duration>  full-cruft$
+    prune          skipped  <duration>  no loose objects left$
+    fsck           ok       <duration>$
+    sqlite         ok       <duration>  <db>$
+
+== maintenance run --full --fsck --db, --json
+$ ledgerdb --repo <repo> --json maintenance run --full --fsck --db <db>
+exit: 0
+stdout:
+  {$
+    "status": "ok",$
+    "repo": "<repo>",$
+    "strategy": "full-cruft",$
+    "started_at": "<time>",$
+    "finished_at": "<time>",$
+    "duration_ms": <n>,$
+    "before": {$
+      "loose_objects": 0,$
+      "loose_bytes": 0,$
+      "packs": 1,$
+      "pack_bytes": <n>,$
+      "idx_bytes": <n>,$
+      "pending_objects": 0$
+    },$
+    "after": {$
+      "loose_objects": 0,$
+      "loose_bytes": 0,$
+      "packs": 1,$
+      "pack_bytes": <n>,$
+      "idx_bytes": <n>,$
+      "pending_objects": 0$
+    },$
+    "steps": [$
+      {$
+        "name": "pack-refs",$
+        "status": "ok",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "reflog-expire",$
+        "status": "ok",$
+        "detail": "expire=90.days.ago",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "repack",$
+        "status": "ok",$
+        "detail": "full-cruft",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "prune",$
+        "status": "skipped",$
+        "detail": "no loose objects left",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "fsck",$
+        "status": "ok",$
+        "duration_ms": <n>$
+      },$
+      {$
+        "name": "sqlite",$
+        "status": "ok",$
+        "detail": "<db>",$
+        "duration_ms": <n>$
+      }$
+    ],$
+    "fsck": {$
+      "ok": true$
+    },$
+    "sqlite": {$
+      "path": "<db>",$
+      "skipped": false,$
+      "busy": 0,$
+      "log_frames": 0,$
+      "checkpointed_frames": 0,$
+      "optimized": true$
+    },$
+    "orphan_packs_removed": 0$
+  }$
+
+== doctor reports the last maintenance run
+$ ledgerdb --repo <repo> doctor --db <db>
+exit: 0
+stdout:
+  Status: ok       (<repo>)$
+    ok       main_ref           refs/heads/main at <sha1:5|12>$
+    ok       manifest           db.yaml sharded/append matches the documents$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              1 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    ok       sidecar            index sidecar is at main (<sha1:5|12>)$
+    ok       maintenance        last maintenance run at <rfc3339> (full-cruft): 0 -> 0 loose objects$
+
+== doctor reports the last maintenance run, --json
+$ ledgerdb --repo <repo> --json doctor --db <db>
+exit: 0
+stdout:
+  {$
+    "status": "ok",$
+    "repo": "<repo>",$
+    "checked_at": "<time>",$
+    "checks": [$
+      {$
+        "name": "main_ref",$
+        "status": "ok",$
+        "message": "refs/heads/main at <sha1:5|12>"$
+      },$
+      {$
+        "name": "manifest",$
+        "status": "ok",$
+        "message": "db.yaml sharded/append matches the documents"$
+      },$
+      {$
+        "name": "loose_objects",$
+        "status": "ok",$
+        "message": "0 loose objects (0.0 MiB)"$
+      },$
+      {$
+        "name": "packs",$
+        "status": "ok",$
+        "message": "1 packs (0.0 MiB)"$
+      },$
+      {$
+        "name": "stale_locks",$
+        "status": "ok",$
+        "message": "no stale lock files"$
+      },$
+      {$
+        "name": "gc_auto",$
+        "status": "ok",$
+        "message": "gc.auto=0 (maintenance is explicit)"$
+      },$
+      {$
+        "name": "remote",$
+        "status": "ok",$
+        "message": "no remote tracking ref (refs/remotes/origin/main)"$
+      },$
+      {$
+        "name": "sidecar",$
+        "status": "ok",$
+        "message": "index sidecar is at main (<sha1:5|12>)"$
+      },$
+      {$
+        "name": "maintenance",$
+        "status": "ok",$
+        "message": "last maintenance run at <rfc3339> (full-cruft): 0 -\\u003e 0 loose objects"$
+      }$
+    ],$
+    "main": {$
+      "exists": true,$
+      "hash": "<sha1:5>"$
+    },$
+    "manifest": {$
+      "present": true,$
+      "layout": "sharded",$
+      "history_mode": "append",$
+      "detected": {$
+        "found": true,$
+        "layout": "sharded",$
+        "history_mode": "append"$
+      },$
+      "consistent": true$
+    },$
+    "objects": {$
+      "loose_objects": 0,$
+      "loose_bytes": 0,$
+      "packs": 1,$
+      "pack_bytes": <n>,$
+      "idx_bytes": <n>,$
+      "pending_objects": 0$
+    },$
+    "stale_locks": [],$
+    "gc_auto": {$
+      "set": true,$
+      "value": "0"$
+    },$
+    "remote": {$
+      "tracking_ref": "refs/remotes/origin/main",$
+      "present": false,$
+      "ahead": 0,$
+      "behind": 0$
+    },$
+    "sidecar": {$
+      "path": "<db>",$
+      "exists": true,$
+      "last_commit": "<sha1:5>",$
+      "behind_commits": 0$
+    },$
+    "maintenance": {$
+      "last_run_at": "<time>",$
+      "last_status": "ok",$
+      "last_strategy": "full-cruft",$
+      "last_success_at": "<time>"$
+    }$
+  }$
+
+== backup to its default path
+$ ledgerdb --repo <repo> backup
+exit: 0
+stdout:
+  Output: <cwd>/ledgerdb-backup-<stamp>.tar.gz$
+  Bundle Hash: <sha256:6>$
+  Bundle Size: <bytes>$
+  Format: v2 (4 files hashed)$
+  Created At: <rfc3339>$
+  Sidecar: false$
+
+== backup verify
+$ ledgerdb backup verify <cwd>/ledgerdb-backup-<stamp>.tar.gz
+exit: 0
+stdout:
+  Backup: OK <cwd>/ledgerdb-backup-<stamp>.tar.gz$
+  Format: v2 (4 files hashed)$
+  Bundle Hash: <sha256:6>$
+  Created At: <rfc3339nano>$
+  Written By: ledgerdb v0.0.0-characterization$
+  Integrity: 3/3 streams valid$
+
+== restore to its default target
+$ ledgerdb restore --input <cwd>/ledgerdb-backup-<stamp>.tar.gz
+exit: 0
+stdout:
+  Target: <cwd>/restored-<stamp>$
+  Bundle Hash: <sha256:6>$
+  Format: v2 (4 files hashed)$
+  Restored Files: 3$
+  Integrity: 3/3 valid$
+  Sidecar: not restored$
+  note: SQLite sidecar not restored (it is rebuildable): run ledgerdb index sync --repo <cwd>/restored-<stamp> --db <path>$
+
+== status of the restored repository
+$ ledgerdb --repo <cwd>/restored-<stamp> status
+exit: 0
+stdout:
+  Path: <cwd>/restored-<stamp>$
+  Bare: true$
+  Head: <sha1:5>$
+  Manifest: demo (v2)$
+  Manifest Created: <rfc3339nano>$
+  Stream Layout: sharded$
+  History Mode: append$
+
+== doc get from the restored repository
+$ ledgerdb --repo <cwd>/restored-<stamp> doc get tasks t1
+exit: 0
+stdout:
+  {"status":"done","title":"one"}$
+
+== backup --output --include-sidecar
+$ ledgerdb --repo <repo> backup --output <archive> --include-sidecar --sidecar-path <db>
+exit: 0
+stdout:
+  Output: <archive>$
+  Bundle Hash: <sha256:8>$
+  Bundle Size: <bytes>$
+  Format: v2 (5 files hashed)$
+  Created At: <rfc3339>$
+  Sidecar: true$
+
+== backup verify of an archive with a sidecar
+$ ledgerdb backup verify <archive>
+exit: 0
+stdout:
+  Backup: OK <archive>$
+  Format: v2 (5 files hashed)$
+  Bundle Hash: <sha256:8>$
+  Created At: <rfc3339nano>$
+  Written By: ledgerdb v0.0.0-characterization$
+  Integrity: 4/4 streams valid$
+
+== restore --target --skip-verify
+$ ledgerdb restore -i <archive> --target <restored> --skip-verify
+exit: 0
+stdout:
+  Target: <restored>$
+  Bundle Hash: <sha256:8>$
+  Format: v2 (5 files hashed)$
+  Restored Files: 3$
+  Integrity: skipped$
+  Sidecar: not restored$
+  note: the archive contains a SQLite sidecar, which is never restored (it is rebuildable): run ledgerdb index sync --repo <restored> --db <path>$
+stderr:
+  warning: --skip-verify disables post-restore integrity verification$
+
+== restore into a directory that is not empty
+$ ledgerdb restore -i <archive> --target <restored>
+exit: 1
+stderr:
+  Error (internal): target <restored> is not empty$
+
+== backup, --json
+$ ledgerdb --repo <repo> --json backup --output <third-archive>
+exit: 0
+stdout:
+  {$
+    "output_path": "<third-archive>",$
+    "bundle_size": <n>,$
+    "bundle_hash": "<sha256:10>",$
+    "created_at": "<rfc3339nano>",$
+    "includes_sidecar": false,$
+    "format_version": 2,$
+    "files": 4,$
+    "ledgerdb_version": "v0.0.0-characterization"$
+  }$
+
+== backup verify, --json
+$ ledgerdb --json backup verify <third-archive>
+exit: 0
+stdout:
+  {$
+    "input_path": "<third-archive>",$
+    "valid": true,$
+    "format_version": 2,$
+    "created_at": "<rfc3339nano>",$
+    "ledgerdb_version": "v0.0.0-characterization",$
+    "bundle_hash": "<sha256:10>",$
+    "verified_files": 4,$
+    "restored_files": 3,$
+    "includes_sidecar": false,$
+    "streams": 5,$
+    "integrity_valid": 5$
+  }$
+
+== restore, --json
+$ ledgerdb --json restore --input <third-archive> --target <third-restored>
+exit: 0
+stdout:
+  {$
+    "target_path": "<third-restored>",$
+    "bundle_hash": "<sha256:10>",$
+    "streams": 5,$
+    "integrity_valid": 5,$
+    "integrity_skipped": false,$
+    "format_version": 2,$
+    "verified_files": 4,$
+    "restored_files": [$
+      "collections/tasks/indexes.json",$
+      "collections/tasks/schema.json",$
+      "db.yaml"$
+    ],$
+    "sidecar_restored": false,$
+    "sidecar_in_backup": false,$
+    "notes": [$
+      "SQLite sidecar not restored (it is rebuildable): run ledgerdb index sync --repo <third-restored> --db \\u003cpath\\u003e"$
+    ]$
+  }$
+
+== truncate --yes, --json
+$ ledgerdb --repo <repo> --json truncate --before 2100-01-01T00:00:00Z --yes --collection tasks
+exit: 0
+stdout:
+  {$
+    "dry_run": false,$
+    "status": "plan recorded (no data removed)",$
+    "data_removed": false,$
+    "plan": {$
+      "threshold_timestamp": 4102444800000000000,$
+      "collection": "tasks",$
+      "streams": [$
+        {$
+          "stream_path": "documents/tasks/e2/c1/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b",$
+          "kept_tx": 1,$
+          "dropped_tx": 1$
+        },$
+        {$
+          "stream_path": "documents/tasks/f1/8c/DOC_f18ce2b718f0e668a998bbca0b404f27a5cb0b35ff8e5bf271d84ad2d0a3ca2c",$
+          "kept_tx": 1,$
+          "dropped_tx": 1$
+        }$
+      ]$
+    },$
+    "execution": {$
+      "backup_branch": "refs/heads/ledgerdb-backup-pretruncate-<stamp>",$
+      "new_branch": "refs/heads/ledgerdb-truncated-<stamp>",$
+      "plan_commit": "<sha1:9>"$
+    }$
+  }$
+
+== stats without db.yaml
+$ ledgerdb --repo <repo> stats --collection notes
+exit: 0
+stdout:
+  Repo$
+    Path: <repo>$
+    Manifest: (missing)$
+    Head: <sha1:8>$
+  Storage$
+    Size On Disk: <size>$
+    Loose Objects: 1$
+    Pack Count: 3$
+    Pack Size: <size>$
+  Collections$
+    Name                     Docs       Avg Chain    Max Chain    Last Tx$
+    notes                    1          1.00         1            <rfc3339>$
+  Replication$
+    Ahead origin/main: 0$
+    Behind origin/main: 0$
+
+== stats without db.yaml, --json
+$ ledgerdb --repo <repo> --json stats --collection notes
+exit: 0
+stdout:
+  {$
+    "path": "<repo>",$
+    "head": "<sha1:8>",$
+    "disk_bytes": <n>,$
+    "objects": {$
+      "loose_objects": 1,$
+      "pack_count": 3,$
+      "size_bytes": <n>,$
+      "size_pack_kb": <n>$
+    },$
+    "collections": [$
+      {$
+        "name": "notes",$
+        "doc_count": 1,$
+        "last_timestamp": <nanos:1>,$
+        "avg_chain_depth": 1,$
+        "max_chain_depth": 1,$
+        "sampled_streams": 1$
+      }$
+    ],$
+    "replication": {$
+      "has_remote": true,$
+      "ahead": 0,$
+      "behind": 0$
+    }$
+  }$

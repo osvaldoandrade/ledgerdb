@@ -1,0 +1,175 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== the root command
+$ ledgerdb --help
+exit: 0
+stdout:
+  LedgerDB CLI$
+  $
+  Usage:$
+    ledgerdb [command]$
+  $
+  Available Commands:$
+    backup      Create a sealed tar.gz backup of the repository$
+    clone       Clone a LedgerDB repository$
+    collection  Manage collections and schemas$
+    completion  Generate the autocompletion script for the specified shell$
+    diff        Compare per-collection document state between two refs$
+    doc         Operate on documents$
+    doctor      Report repository health (exit 0 ok, 1 warn, 2 critical)$
+    help        Help about any command$
+    index       External index operations$
+    init        Initialize a LedgerDB repository$
+    inspect     Decode internal blobs$
+    integrity   Verify ledger integrity$
+    maintenance Repository maintenance operations$
+    migrate     Run ordered schema migrations$
+    push        Push local commits to origin$
+    query       Query the SQLite sidecar index$
+    repair      Repair repository metadata$
+    repl        Start an interactive REPL$
+    restore     Restore a repository from a sealed tar.gz backup$
+    schema      Manage JSON Schema files$
+    serve       Run a resident process that executes CLI requests sent as JSON Lines over stdio$
+    stats       Show repository operational summary$
+    status      Show repository status$
+    sync        Integrate origin's main and publish local commits without discarding any$
+    truncate    Record a history-truncation plan (no data is removed)$
+    version     Print the CLI version, source commit and build date$
+  $
+  Flags:$
+        --durability string      Write durability: full (every acknowledged write survives a power loss), ordered (never corrupts; a power loss may lose the last writes), relaxed (bulk imports) (default "full")$
+    -h, --help[=true|false]      help for ledgerdb$
+        --json[=true|false]      Emit JSON output$
+        --log-format string      Log format (text, json) (default "text")$
+        --log-level string       Log level (debug, info, warn, error) (default "info")$
+        --repo string            Path to the repository (default ".")$
+        --sign[=true|false]      Sign git commits (requires gpg/ssh configuration)$
+        --sign-key string        Signing key id for git commit signing$
+        --sync[=true|false]      Auto-fetch before writes and auto-push after (default true)$
+    -v, --version[=true|false]   version for ledgerdb$
+  $
+  Use "ledgerdb [command] --help" for more information about a command.$
+
+== a command group
+$ ledgerdb maintenance --help
+exit: 0
+stdout:
+  Repository maintenance operations$
+  $
+  Usage:$
+    ledgerdb maintenance [flags]$
+    ledgerdb maintenance [command]$
+  $
+  Available Commands:$
+    gc          Run git garbage collection$
+    run         Pack refs and objects, expire reflogs, prune safely and compact the index$
+    snapshot    Create snapshot txs for long patch chains$
+  $
+  Flags:$
+    -h, --help[=true|false]   help for maintenance$
+  $
+  Global Flags:$
+        --durability string   Write durability: full (every acknowledged write survives a power loss), ordered (never corrupts; a power loss may lose the last writes), relaxed (bulk imports) (default "full")$
+        --json[=true|false]   Emit JSON output$
+        --log-format string   Log format (text, json) (default "text")$
+        --log-level string    Log level (debug, info, warn, error) (default "info")$
+        --repo string         Path to the repository (default ".")$
+        --sign[=true|false]   Sign git commits (requires gpg/ssh configuration)$
+        --sign-key string     Signing key id for git commit signing$
+        --sync[=true|false]   Auto-fetch before writes and auto-push after (default true)$
+  $
+  Use "ledgerdb maintenance [command] --help" for more information about a command.$
+
+== a command with flags
+$ ledgerdb index sync --help
+exit: 0
+stdout:
+  Bring the SQLite sidecar at --db up to date with main, once. The sidecar is$
+  a projection that can be rebuilt at any time: LedgerDB itself never reads$
+  it.$
+  $
+    --mode state    one row per document with its current version, read from$
+                    the state/ tree; each sync applies only the documents that$
+                    changed since the previous one (default)$
+    --mode history  every transaction, replayed commit by commit$
+  $
+  With --fetch (the default), origin's main is fetched first, and local main$
+  moves to it only when that discards nothing. The last indexed commit is$
+  recorded in the sidecar (ledger_index_state), so the next sync starts there.$
+  When that commit no longer exists, the sidecar is rebuilt in amend mode or$
+  with --auto-rebuild; otherwise the sync fails (exit 4).$
+  $
+  Usage:$
+    ledgerdb index sync [flags]$
+  $
+  Flags:$
+        --auto-rebuild[=true|false]   Reset and rebuild the index when its last indexed commit no longer exists (amend mode always does)$
+        --batch-commits int           Commits per SQLite transaction (>=1, history mode) (default 1)$
+        --batch-docs int              Documents per SQLite transaction (>=1, state mode) (default 2000)$
+        --db string                   Path to SQLite index database$
+        --fast[=true|false]           Relax SQLite durability for faster indexing$
+        --fetch[=true|false]          Fetch remote updates before syncing (default true)$
+    -h, --help[=true|false]           help for sync$
+        --mode string                 Index source (history, state) (default "state")$
+  $
+  Global Flags:$
+        --durability string   Write durability: full (every acknowledged write survives a power loss), ordered (never corrupts; a power loss may lose the last writes), relaxed (bulk imports) (default "full")$
+        --json[=true|false]   Emit JSON output$
+        --log-format string   Log format (text, json) (default "text")$
+        --log-level string    Log level (debug, info, warn, error) (default "info")$
+        --repo string         Path to the repository (default ".")$
+        --sign[=true|false]   Sign git commits (requires gpg/ssh configuration)$
+        --sign-key string     Signing key id for git commit signing$
+        --sync[=true|false]   Auto-fetch before writes and auto-push after (default true)$
+
+== the help command
+$ ledgerdb help doc log
+exit: 0
+stdout:
+  List the transactions of a document, newest first, with the tx_hash, tx_id,$
+  parent_hash, timestamp (Unix nanoseconds) and op of each. A page holds at$
+  most --limit entries; when the history goes on, the output carries a$
+  next_cursor to pass as --cursor for the next page. With --json it prints$
+  {"entries": [...], "next_cursor"}.$
+  $
+  Usage:$
+    ledgerdb doc log <collection> <doc_id> [flags]$
+  $
+  Flags:$
+        --cursor string       Opaque cursor returned by a previous page$
+    -h, --help[=true|false]   help for log$
+        --limit int           Maximum entries per page (default 100)$
+  $
+  Global Flags:$
+        --durability string   Write durability: full (every acknowledged write survives a power loss), ordered (never corrupts; a power loss may lose the last writes), relaxed (bulk imports) (default "full")$
+        --json[=true|false]   Emit JSON output$
+        --log-format string   Log format (text, json) (default "text")$
+        --log-level string    Log level (debug, info, warn, error) (default "info")$
+        --repo string         Path to the repository (default ".")$
+        --sign[=true|false]   Sign git commits (requires gpg/ssh configuration)$
+        --sign-key string     Signing key id for git commit signing$
+        --sync[=true|false]   Auto-fetch before writes and auto-push after (default true)$

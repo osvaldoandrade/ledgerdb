@@ -1,0 +1,1102 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== init
+$ ledgerdb --repo <repo> init --name demo
+exit: 0
+
+== db.yaml written by init
+db.yaml:
+  version: 2$
+  name: demo$
+  stream_layout: sharded$
+  history_mode: append$
+  created_at: <rfc3339nano>$
+
+== status before the first write
+$ ledgerdb --repo <repo> status
+exit: 0
+stdout:
+  Path: <repo>$
+  Bare: true$
+  Head: (none)$
+  Manifest: demo (v2)$
+  Manifest Created: <rfc3339nano>$
+  Stream Layout: sharded$
+  History Mode: append$
+
+== doctor on a repository without commits
+$ ledgerdb --repo <repo> doctor
+exit: 0
+stdout:
+  Status: ok       (<repo>)$
+    ok       main_ref           no commits yet$
+    ok       manifest           db.yaml sharded/append (format not detected from documents)$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              0 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    ok       maintenance        maintenance never ran$
+
+== integrity verify on a repository without commits
+$ ledgerdb --repo <repo> integrity verify
+exit: 0
+stdout:
+  OK: 0 stream(s) verified$
+
+== index sync on a repository without commits
+$ ledgerdb --repo <repo> index sync --db <db> --fetch=false
+exit: 0
+stdout:
+  Status: idle$
+  Fetched: false$
+  Commits: 0$
+  Txs Applied: 0$
+  Docs Upserted: 0$
+  Docs Deleted: 0$
+  Collections: 0$
+  Last Commit: (none)$
+
+== collection apply
+$ ledgerdb --repo <repo> collection apply tasks --schema <schema> --indexes status
+exit: 0
+
+== doc put with an inline payload
+$ ledgerdb --repo <repo> doc put tasks t1 --payload '{"title": "one", "status": "todo", "n": 1.50}'
+exit: 0
+stdout:
+  Commit: <sha1:1>$
+  Tx Hash: <sha256:1>$
+  Tx ID: <ulid:1>$
+
+== status after the first write
+$ ledgerdb --repo <repo> status
+exit: 0
+stdout:
+  Path: <repo>$
+  Bare: true$
+  Head: <sha1:1>$
+  Manifest: demo (v2)$
+  Manifest Created: <rfc3339nano>$
+  Stream Layout: sharded$
+  History Mode: append$
+
+== doc get prints canonical JSON
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 0
+stdout:
+  {"n":1.50,"status":"todo","title":"one"}$
+
+== doc put with a payload file
+$ ledgerdb --repo <repo> doc put tasks t2 --file <payload>
+exit: 0
+stdout:
+  Commit: <sha1:2>$
+  Tx Hash: <sha256:2>$
+  Tx ID: <ulid:2>$
+
+== doc patch
+$ ledgerdb --repo <repo> doc patch tasks t1 --ops '[{"op":"replace","path":"/status","value":"done"}]'
+exit: 0
+stdout:
+  Commit: <sha1:3>$
+  Tx Hash: <sha256:3>$
+  Tx ID: <ulid:3>$
+
+== doc get after the patch
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 0
+stdout:
+  {"n":1.50,"status":"done","title":"one"}$
+
+== doc log
+$ ledgerdb --repo <repo> doc log tasks t1
+exit: 0
+stdout:
+  <sha256:3> <ulid:3> <sha256:1> <nanos:1> patch$
+  <sha256:1> <ulid:1>  <nanos:2> put$
+
+== doc log, first page
+$ ledgerdb --repo <repo> doc log tasks t1 --limit 1
+exit: 0
+stdout:
+  <sha256:3> <ulid:3> <sha256:1> <nanos:1> patch$
+  next-cursor: <cursor:1>$
+
+== doc log, first page, --json
+$ ledgerdb --repo <repo> --json doc log tasks t1 --limit 1
+exit: 0
+stdout:
+  {$
+    "entries": [$
+      {$
+        "tx_hash": "<sha256:3>",$
+        "tx_id": "<ulid:3>",$
+        "parent_hash": "<sha256:1>",$
+        "timestamp": <nanos:1>,$
+        "op": "patch"$
+      }$
+    ],$
+    "next_cursor": "<cursor:1>"$
+  }$
+
+== doc log, second page
+$ ledgerdb --repo <repo> doc log tasks t1 --limit 1 --cursor <cursor:1>
+exit: 0
+stdout:
+  <sha256:1> <ulid:1>  <nanos:2> put$
+
+== doc delete
+$ ledgerdb --repo <repo> doc delete tasks t1
+exit: 0
+stdout:
+  Commit: <sha1:4>$
+  Tx Hash: <sha256:4>$
+  Tx ID: <ulid:4>$
+
+== doc get of a deleted document
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 3
+stderr:
+  Error (not_found): document deleted$
+
+== doc log after the delete
+$ ledgerdb --repo <repo> doc log tasks t1
+exit: 0
+stdout:
+  <sha256:4> <ulid:4> <sha256:3> <nanos:3> delete$
+  <sha256:3> <ulid:3> <sha256:1> <nanos:1> patch$
+  <sha256:1> <ulid:1>  <nanos:2> put$
+
+== doc revert to a transaction id
+$ ledgerdb --repo <repo> doc revert tasks t1 --tx-id <ulid:1>
+exit: 0
+stdout:
+  Commit: <sha1:5>$
+  Tx Hash: <sha256:5>$
+  Tx ID: <ulid:5>$
+
+== doc get after the revert
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 0
+stdout:
+  {"n":1.50,"status":"todo","title":"one"}$
+
+== doc revert to a transaction hash
+$ ledgerdb --repo <repo> doc revert tasks t1 --tx-hash <sha256:3>
+exit: 0
+stdout:
+  Commit: <sha1:6>$
+  Tx Hash: <sha256:6>$
+  Tx ID: <ulid:6>$
+
+== doc get after the second revert
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 0
+stdout:
+  {"n":1.50,"status":"done","title":"one"}$
+
+== doc log after the reverts
+$ ledgerdb --repo <repo> doc log tasks t1
+exit: 0
+stdout:
+  <sha256:6> <ulid:6> <sha256:5> <nanos:4> put$
+  <sha256:5> <ulid:5> <sha256:4> <nanos:5> put$
+  <sha256:4> <ulid:4> <sha256:3> <nanos:3> delete$
+  <sha256:3> <ulid:3> <sha256:1> <nanos:1> patch$
+  <sha256:1> <ulid:1>  <nanos:2> put$
+
+== inspect blob of a put
+$ ledgerdb --repo <repo> inspect blob <sha1:7>
+exit: 0
+stdout:
+  Object Hash: <sha1:7>$
+  Tx Hash: <sha256:1>$
+  Tx ID: <ulid:1>$
+  Timestamp: <nanos:2>$
+  Collection: tasks$
+  Doc ID: t1$
+  Op: put$
+  Snapshot: {"n":1.50,"status":"todo","title":"one"}$
+
+== inspect blob of a patch
+$ ledgerdb --repo <repo> inspect blob <sha1:8>
+exit: 0
+stdout:
+  Object Hash: <sha1:8>$
+  Tx Hash: <sha256:3>$
+  Tx ID: <ulid:3>$
+  Timestamp: <nanos:1>$
+  Collection: tasks$
+  Doc ID: t1$
+  Op: patch$
+  Parent: <sha256:1>$
+  Patch: [{"op":"replace","path":"/status","value":"done"}]$
+
+== inspect blob of a delete
+$ ledgerdb --repo <repo> inspect blob <sha1:9>
+exit: 0
+stdout:
+  Object Hash: <sha1:9>$
+  Tx Hash: <sha256:4>$
+  Tx ID: <ulid:4>$
+  Timestamp: <nanos:3>$
+  Collection: tasks$
+  Doc ID: t1$
+  Op: delete$
+  Parent: <sha256:3>$
+
+== collection apply --enforce-schema
+$ ledgerdb --repo <repo> collection apply tasks --schema <schema> --indexes status --enforce-schema
+exit: 0
+
+== doc put that violates an enforced schema
+$ ledgerdb --repo <repo> doc put tasks t9 --payload '{"status": "todo"}'
+exit: 2
+stderr:
+  Error (validation): document violates collection schema (tasks): /: missing properties: 'title'$
+
+== collection apply --enforce-schema=false
+$ ledgerdb --repo <repo> collection apply tasks --schema <schema> --indexes status --enforce-schema=false
+exit: 0
+
+== doc put of a third document
+$ ledgerdb --repo <repo> doc put tasks t3 --payload '{"title": "three", "n": 0}'
+exit: 0
+stdout:
+  Commit: <sha1:10>$
+  Tx Hash: <sha256:7>$
+  Tx ID: <ulid:7>$
+
+== diff between a commit and main
+$ ledgerdb --repo <repo> diff <sha1:2> main
+exit: 0
+stdout:
+  Diff <sha1:2|12>..<sha1:15|12>$
+    Collection               Added    Changed  Removed $
+    tasks                    2        1        1       $
+  $
+  Collection tasks$
+    Added (2/2)$
+      - t3$
+      - t4$
+    Changed (1/1)$
+      - t1$
+    Removed (1/1)$
+      - t2$
+
+== diff between a commit and main, --json
+$ ledgerdb --repo <repo> --json diff <sha1:2> main
+exit: 0
+stdout:
+  {$
+    "ref_a": "<sha1:2>",$
+    "ref_b": "main",$
+    "hash_a": "<sha1:2>",$
+    "hash_b": "<sha1:15>",$
+    "limit": 50,$
+    "collections": [$
+      {$
+        "collection": "tasks",$
+        "added_count": 2,$
+        "changed_count": 1,$
+        "removed_count": 1,$
+        "added": [$
+          {$
+            "doc_id": "t3",$
+            "to_hash": "<the patch or the state entry>"$
+          },$
+          {$
+            "doc_id": "t4",$
+            "to_hash": "<sha256:11>"$
+          }$
+        ],$
+        "changed": [$
+          {$
+            "doc_id": "t1",$
+            "from_hash": "<sha256:1>",$
+            "to_hash": "<sha256:6>"$
+          }$
+        ],$
+        "removed": [$
+          {$
+            "doc_id": "t2",$
+            "from_hash": "<sha256:2>",$
+            "to_hash": "<sha256:12>"$
+          }$
+        ]$
+      }$
+    ]$
+  }$
+
+== diff --limit caps the documents listed
+$ ledgerdb --repo <repo> diff <sha1:2> main --limit 1
+exit: 0
+stdout:
+  Diff <sha1:2|12>..<sha1:15|12>$
+    Collection               Added    Changed  Removed $
+    tasks                    2        1        1       $
+  $
+  Collection tasks$
+    Added (1/2)$
+      - <t3 or t4>$
+    Changed (1/1)$
+      - t1$
+    Removed (1/1)$
+      - t2$
+
+== diff --collection without changes
+$ ledgerdb --repo <repo> diff <sha1:2> main --collection other
+exit: 0
+stdout:
+  Diff <sha1:2|12>..<sha1:15|12>$
+    (no changes)$
+
+== diff of a ref with itself
+$ ledgerdb --repo <repo> diff main main
+exit: 0
+stdout:
+  Diff <sha1:15|12>..<sha1:15|12>$
+    (no changes)$
+
+== integrity verify
+$ ledgerdb --repo <repo> integrity verify
+exit: 0
+stdout:
+  Integrity [========================] 4/4$
+  OK: 4 stream(s) verified$
+
+== integrity verify --deep
+$ ledgerdb --repo <repo> integrity verify --deep
+exit: 0
+stdout:
+  Integrity [========================] 4/4$
+  OK: 4 stream(s) verified$
+
+== integrity verify --incremental, first run
+$ ledgerdb --repo <repo> integrity verify --incremental
+exit: 0
+stdout:
+  Mode: incremental, all streams (no previous verification)$
+  Verified: refs/ledgerdb/verified advanced to <sha1:15|12>$
+  Integrity [========================] 4/4$
+  OK: 4 stream(s) verified$
+
+== integrity verify --incremental, nothing new
+$ ledgerdb --repo <repo> integrity verify --incremental
+exit: 0
+stdout:
+  Mode: incremental, streams changed since <sha1:15|12>$
+  Verified: refs/ledgerdb/verified unchanged$
+  OK: 0 stream(s) verified$
+
+== integrity verify --incremental, --json
+$ ledgerdb --repo <repo> --json integrity verify --incremental
+exit: 0
+stdout:
+  {$
+    "streams": 0,$
+    "valid": 0,$
+    "mode": "incremental",$
+    "base_commit": "<sha1:15>",$
+    "commit": "<sha1:15>",$
+    "verified_ref": "refs/ledgerdb/verified",$
+    "ref_updated": false$
+  }$
+
+== integrity verify --since
+$ ledgerdb --repo <repo> integrity verify --since <sha1:2>
+exit: 0
+stdout:
+  Mode: since, streams changed since <sha1:2|12>$
+  Integrity [========================] 4/4$
+  OK: 4 stream(s) verified$
+
+== integrity verify --since, --json
+$ ledgerdb --repo <repo> --json integrity verify --since <sha1:2>
+exit: 0
+stdout:
+  {$
+    "streams": 4,$
+    "valid": 4,$
+    "mode": "since",$
+    "base_commit": "<sha1:2>",$
+    "commit": "<sha1:15>"$
+  }$
+
+== index sync, state mode
+$ ledgerdb --repo <repo> index sync --db <db> --fetch=false
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 4$
+  Docs Upserted: 3$
+  Docs Deleted: 1$
+  Collections: 1$
+  Last Commit: <sha1:15>$
+
+== index sync, state mode, nothing new
+$ ledgerdb --repo <repo> index sync --db <db> --fetch=false
+exit: 0
+stdout:
+  Status: idle$
+  Fetched: false$
+  Commits: 0$
+  Txs Applied: 0$
+  Docs Upserted: 0$
+  Docs Deleted: 0$
+  Collections: 0$
+  Last Commit: <sha1:15>$
+
+== index sync, history mode
+$ ledgerdb --repo <repo> index sync --db <history-db> --mode history --fetch=false
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 12$
+  Txs Applied: 12$
+  Docs Upserted: 10$
+  Docs Deleted: 2$
+  Collections: 1$
+  Last Commit: <sha1:15>$
+
+== index sync, history mode, nothing new
+$ ledgerdb --repo <repo> index sync --db <history-db> --mode history --fetch=false
+exit: 0
+stdout:
+  Status: idle$
+  Fetched: false$
+  Commits: 0$
+  Txs Applied: 0$
+  Docs Upserted: 0$
+  Docs Deleted: 0$
+  Collections: 0$
+  Last Commit: <sha1:15>$
+
+== index sync with the default --fetch and no origin
+$ ledgerdb --repo <repo> index sync --db <db>
+exit: 0
+stdout:
+  Status: idle$
+  Fetched: true$
+  Commits: 0$
+  Txs Applied: 0$
+  Docs Upserted: 0$
+  Docs Deleted: 0$
+  Collections: 0$
+  Last Commit: <sha1:15>$
+
+== query explain
+$ ledgerdb --repo <repo> query explain --db <db> 'SELECT doc_id FROM collection_tasks WHERE json_extract(payload, '\''$.status'\'') = '\''todo'\'''
+exit: 0
+stdout:
+  QUERY PLAN$
+  - SEARCH collection_tasks USING INDEX idx_collection_tasks_status (<expr>=?)$
+
+== query explain, --json
+$ ledgerdb --repo <repo> --json query explain --db <db> 'SELECT doc_id FROM collection_tasks WHERE json_extract(payload, '\''$.status'\'') = '\''todo'\'''
+exit: 0
+stdout:
+  [$
+    {$
+      "id": 3,$
+      "parent": 0,$
+      "detail": "SEARCH collection_tasks USING INDEX idx_collection_tasks_status (\\u003cexpr\\u003e=?)"$
+    }$
+  ]$
+
+== query explain of a compound query
+$ ledgerdb --repo <repo> query explain --db <db> 'SELECT 1 UNION ALL SELECT 2'
+exit: 0
+stdout:
+  QUERY PLAN$
+  - COMPOUND QUERY$
+    - LEFT-MOST SUBQUERY$
+      - SCAN CONSTANT ROW$
+    - UNION ALL$
+      - SCAN CONSTANT ROW$
+
+== query explain of a statement without a plan
+$ ledgerdb --repo <repo> query explain --db <db> 'PRAGMA user_version'
+exit: 0
+stdout:
+  (empty plan)$
+
+== query explain of a statement without a plan, --json
+$ ledgerdb --repo <repo> --json query explain --db <db> 'PRAGMA user_version'
+exit: 0
+stdout:
+  []$
+
+== query explain with the default sidecar path
+$ ledgerdb --repo <repo> query explain 'SELECT doc_id FROM collection_tasks WHERE doc_id = '\''t1'\'''
+exit: 0
+stdout:
+  QUERY PLAN$
+  - SEARCH collection_tasks USING COVERING INDEX sqlite_autoindex_collection_tasks_1 (doc_id=?)$
+
+== doctor --db on a healthy repository
+$ ledgerdb --repo <repo> doctor --db <db>
+exit: 0
+stdout:
+  Status: ok       (<repo>)$
+    ok       main_ref           refs/heads/main at <sha1:15|12>$
+    ok       manifest           db.yaml sharded/append matches the documents$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              12 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    ok       sidecar            index sidecar is at main (<sha1:15|12>)$
+    ok       maintenance        maintenance never ran$
+
+== doctor --db on a healthy repository, --json
+$ ledgerdb --repo <repo> --json doctor --db <db>
+exit: 0
+stdout:
+  {$
+    "status": "ok",$
+    "repo": "<repo>",$
+    "checked_at": "<time>",$
+    "checks": [$
+      {$
+        "name": "main_ref",$
+        "status": "ok",$
+        "message": "refs/heads/main at <sha1:15|12>"$
+      },$
+      {$
+        "name": "manifest",$
+        "status": "ok",$
+        "message": "db.yaml sharded/append matches the documents"$
+      },$
+      {$
+        "name": "loose_objects",$
+        "status": "ok",$
+        "message": "0 loose objects (0.0 MiB)"$
+      },$
+      {$
+        "name": "packs",$
+        "status": "ok",$
+        "message": "12 packs (0.0 MiB)"$
+      },$
+      {$
+        "name": "stale_locks",$
+        "status": "ok",$
+        "message": "no stale lock files"$
+      },$
+      {$
+        "name": "gc_auto",$
+        "status": "ok",$
+        "message": "gc.auto=0 (maintenance is explicit)"$
+      },$
+      {$
+        "name": "remote",$
+        "status": "ok",$
+        "message": "no remote tracking ref (refs/remotes/origin/main)"$
+      },$
+      {$
+        "name": "sidecar",$
+        "status": "ok",$
+        "message": "index sidecar is at main (<sha1:15|12>)"$
+      },$
+      {$
+        "name": "maintenance",$
+        "status": "ok",$
+        "message": "maintenance never ran"$
+      }$
+    ],$
+    "main": {$
+      "exists": true,$
+      "hash": "<sha1:15>"$
+    },$
+    "manifest": {$
+      "present": true,$
+      "layout": "sharded",$
+      "history_mode": "append",$
+      "detected": {$
+        "found": true,$
+        "layout": "sharded",$
+        "history_mode": "append"$
+      },$
+      "consistent": true$
+    },$
+    "objects": {$
+      "loose_objects": 0,$
+      "loose_bytes": 0,$
+      "packs": 12,$
+      "pack_bytes": <n>,$
+      "idx_bytes": <n>,$
+      "pending_objects": 190$
+    },$
+    "stale_locks": [],$
+    "gc_auto": {$
+      "set": true,$
+      "value": "0"$
+    },$
+    "remote": {$
+      "tracking_ref": "refs/remotes/origin/main",$
+      "present": false,$
+      "ahead": 0,$
+      "behind": 0$
+    },$
+    "sidecar": {$
+      "path": "<db>",$
+      "exists": true,$
+      "last_commit": "<sha1:15>",$
+      "behind_commits": 0$
+    },$
+    "maintenance": {}$
+  }$
+
+== doctor --db with a sidecar behind main exits 1
+$ ledgerdb --repo <repo> doctor --db <db>
+exit: 1
+stdout:
+  Status: warn     (<repo>)$
+    ok       main_ref           refs/heads/main at <sha1:16|12>$
+    ok       manifest           db.yaml sharded/append matches the documents$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              13 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    warn     sidecar            index sidecar is 1 commit(s) behind main: run `ledgerdb index sync`$
+    ok       maintenance        maintenance never ran$
+
+== doctor --db with a sidecar behind main exits 1, --json
+$ ledgerdb --repo <repo> --json doctor --db <db>
+exit: 1
+stdout:
+  {$
+    "status": "warn",$
+    "repo": "<repo>",$
+    "checked_at": "<time>",$
+    "checks": [$
+      {$
+        "name": "main_ref",$
+        "status": "ok",$
+        "message": "refs/heads/main at <sha1:16|12>"$
+      },$
+      {$
+        "name": "manifest",$
+        "status": "ok",$
+        "message": "db.yaml sharded/append matches the documents"$
+      },$
+      {$
+        "name": "loose_objects",$
+        "status": "ok",$
+        "message": "0 loose objects (0.0 MiB)"$
+      },$
+      {$
+        "name": "packs",$
+        "status": "ok",$
+        "message": "13 packs (0.0 MiB)"$
+      },$
+      {$
+        "name": "stale_locks",$
+        "status": "ok",$
+        "message": "no stale lock files"$
+      },$
+      {$
+        "name": "gc_auto",$
+        "status": "ok",$
+        "message": "gc.auto=0 (maintenance is explicit)"$
+      },$
+      {$
+        "name": "remote",$
+        "status": "ok",$
+        "message": "no remote tracking ref (refs/remotes/origin/main)"$
+      },$
+      {$
+        "name": "sidecar",$
+        "status": "warn",$
+        "message": "index sidecar is 1 commit(s) behind main: run `ledgerdb index sync`"$
+      },$
+      {$
+        "name": "maintenance",$
+        "status": "ok",$
+        "message": "maintenance never ran"$
+      }$
+    ],$
+    "main": {$
+      "exists": true,$
+      "hash": "<sha1:16>"$
+    },$
+    "manifest": {$
+      "present": true,$
+      "layout": "sharded",$
+      "history_mode": "append",$
+      "detected": {$
+        "found": true,$
+        "layout": "sharded",$
+        "history_mode": "append"$
+      },$
+      "consistent": true$
+    },$
+    "objects": {$
+      "loose_objects": 0,$
+      "loose_bytes": 0,$
+      "packs": 13,$
+      "pack_bytes": <n>,$
+      "idx_bytes": <n>,$
+      "pending_objects": 207$
+    },$
+    "stale_locks": [],$
+    "gc_auto": {$
+      "set": true,$
+      "value": "0"$
+    },$
+    "remote": {$
+      "tracking_ref": "refs/remotes/origin/main",$
+      "present": false,$
+      "ahead": 0,$
+      "behind": 0$
+    },$
+    "sidecar": {$
+      "path": "<db>",$
+      "exists": true,$
+      "last_commit": "<sha1:15>",$
+      "behind_commits": 1$
+    },$
+    "maintenance": {}$
+  }$
+
+== maintenance snapshot --dry-run
+$ ledgerdb --repo <repo> maintenance snapshot --threshold 2 --dry-run
+exit: 0
+stdout:
+  Progress [========================] 5/5$
+  Streams: 5, Processed: 5, Snapshotted: 0, Planned: 1, Skipped: 4, Issues: 0$
+  Dry Run: true$
+
+== maintenance snapshot --dry-run, --json
+$ ledgerdb --repo <repo> --json maintenance snapshot --threshold 2 --dry-run
+exit: 0
+stdout:
+  {$
+    "streams": 5,$
+    "processed": 5,$
+    "snapshotted": 0,$
+    "planned": 1,$
+    "skipped": 4,$
+    "truncated": false,$
+    "dry_run": true$
+  }$
+
+== maintenance snapshot
+$ ledgerdb --repo <repo> maintenance snapshot --threshold 2
+exit: 0
+stdout:
+  Progress [========================] 5/5$
+  Streams: 5, Processed: 5, Snapshotted: 1, Planned: 0, Skipped: 4, Issues: 0$
+
+== maintenance snapshot, nothing left
+$ ledgerdb --repo <repo> maintenance snapshot --threshold 2
+exit: 0
+stdout:
+  Progress [========================] 5/5$
+  Streams: 5, Processed: 5, Snapshotted: 0, Planned: 0, Skipped: 5, Issues: 0$
+
+== doc log shows the snapshot as a merge
+$ ledgerdb --repo <repo> doc log tasks t3 --limit 2
+exit: 0
+stdout:
+  <sha256:14> <ulid:14> <sha256:10> <nanos:6> merge$
+  <sha256:10> <ulid:10> <sha256:9> <nanos:7> patch$
+  next-cursor: <cursor:2>$
+
+== doc get after the snapshot
+$ ledgerdb --repo <repo> doc get tasks t3
+exit: 0
+stdout:
+  {"n":3,"title":"three"}$
+
+== migrate status without migrations
+$ ledgerdb --repo <repo> migrate status
+exit: 0
+stdout:
+  Applied: 0$
+  Pending: 0$
+
+== migrate apply without migrations
+$ ledgerdb --repo <repo> migrate apply
+exit: 0
+stdout:
+  OK: nothing to apply$
+
+== migrate apply without migrations, --json
+$ ledgerdb --repo <repo> --json migrate apply
+exit: 0
+stdout:
+  {$
+    "applied": [],$
+    "pending": [],$
+    "dry_run": false$
+  }$
+
+== migrate status with pending migrations
+$ ledgerdb --repo <repo> migrate status
+exit: 0
+stdout:
+  Applied: 0$
+  Pending: 2$
+    - 0001_tasks_priority$
+    - 0002_notes$
+
+== migrate apply --dry-run
+$ ledgerdb --repo <repo> migrate apply --dry-run
+exit: 0
+stdout:
+  Dry run: 2 pending migration(s)$
+  - 0001_tasks_priority$
+  - 0002_notes$
+
+== migrate apply --dry-run, --json
+$ ledgerdb --repo <repo> --json migrate apply --dry-run
+exit: 0
+stdout:
+  {$
+    "applied": [],$
+    "pending": [$
+      "0001_tasks_priority",$
+      "0002_notes"$
+    ],$
+    "dry_run": true$
+  }$
+
+== migrate apply --target
+$ ledgerdb --repo <repo> migrate apply --target 1
+exit: 0
+stdout:
+  OK: applied 1 migration(s)$
+  - 0001_tasks_priority$
+
+== migrate status after the first migration
+$ ledgerdb --repo <repo> migrate status
+exit: 0
+stdout:
+  Applied: 1$
+    + 0001_tasks_priority$
+  Pending: 1$
+    - 0002_notes$
+
+== migrate status after the first migration, --json
+$ ledgerdb --repo <repo> --json migrate status
+exit: 0
+stdout:
+  {$
+    "applied": [$
+      "0001_tasks_priority"$
+    ],$
+    "pending": [$
+      "0002_notes"$
+    ]$
+  }$
+
+== migrate apply
+$ ledgerdb --repo <repo> migrate apply
+exit: 0
+stdout:
+  OK: applied 1 migration(s)$
+  - 0002_notes$
+
+== migrate apply, nothing left
+$ ledgerdb --repo <repo> migrate apply
+exit: 0
+stdout:
+  OK: nothing to apply$
+
+== migrate status after every migration
+$ ledgerdb --repo <repo> migrate status
+exit: 0
+stdout:
+  Applied: 2$
+    + 0001_tasks_priority$
+    + 0002_notes$
+  Pending: 0$
+
+== db.yaml after the migrations
+db.yaml:
+  version: 2$
+  name: demo$
+  stream_layout: sharded$
+  history_mode: append$
+  created_at: <rfc3339nano>$
+  applied_migrations: 0001_tasks_priority,0002_notes$
+
+== truncate --dry-run
+$ ledgerdb --repo <repo> truncate --before 2100-01-01T00:00:00Z --dry-run
+exit: 0
+stdout:
+  Streams: 3$
+  Kept Tx: 3$
+  Would Drop Tx: 9$
+  Status: dry run (nothing recorded, no data removed)$
+
+== truncate --dry-run, --json
+$ ledgerdb --repo <repo> --json truncate --before 2100-01-01T00:00:00Z --dry-run
+exit: 0
+stdout:
+  {$
+    "dry_run": true,$
+    "status": "dry run (nothing recorded, no data removed)",$
+    "data_removed": false,$
+    "plan": {$
+      "threshold_timestamp": 4102444800000000000,$
+      "streams": [$
+        {$
+          "stream_path": "documents/tasks/8d/b7/DOC_8db78323a1eefe50195b96027c3d540b2c5624deb2fbcd203669ae734280f9ce",$
+          "kept_tx": 1,$
+          "dropped_tx": 4,$
+          "new_base_hash": "<sha256:14>"$
+        },$
+        {$
+          "stream_path": "documents/tasks/e2/c1/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b",$
+          "kept_tx": 1,$
+          "dropped_tx": 4,$
+          "new_base_hash": "<sha256:6>"$
+        },$
+        {$
+          "stream_path": "documents/tasks/f1/8c/DOC_f18ce2b718f0e668a998bbca0b404f27a5cb0b35ff8e5bf271d84ad2d0a3ca2c",$
+          "kept_tx": 1,$
+          "dropped_tx": 1$
+        }$
+      ]$
+    }$
+  }$
+
+== truncate --dry-run --collection
+$ ledgerdb --repo <repo> truncate --before 2100-01-01T00:00:00Z --dry-run --collection notes
+exit: 0
+stdout:
+  Streams: 0$
+  Kept Tx: 0$
+  Would Drop Tx: 0$
+  Status: dry run (nothing recorded, no data removed)$
+
+== truncate without --yes or --dry-run
+$ ledgerdb --repo <repo> truncate --before 2100-01-01T00:00:00Z
+exit: 2
+stderr:
+  Error (validation): truncate records a plan and safety branches (no data is removed); pass --yes to confirm or --dry-run to preview$
+
+== truncate without --before
+$ ledgerdb --repo <repo> truncate --dry-run
+exit: 2
+stderr:
+  Error (validation): truncate threshold is required (--before)$
+
+== truncate with a threshold that is not one
+$ ledgerdb --repo <repo> truncate --before soon --dry-run
+exit: 2
+stderr:
+  Error (validation): invalid truncate threshold: "soon"$
+
+== schema scaffold to stdout
+$ ledgerdb --repo <repo> schema scaffold tasks --output -
+exit: 0
+stdout:
+  {$
+    "$schema": "https://json-schema.org/draft/2020-12/schema",$
+    "$id": "https://ledgerdb.local/schemas/tasks.json",$
+    "title": "tasks",$
+    "type": "object",$
+    "additionalProperties": false,$
+    "required": ["id", "created_at", "updated_at"],$
+    "properties": {$
+      "id": {$
+        "type": "string",$
+        "description": "ULID identifier",$
+        "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"$
+      },$
+      "created_at": {$
+        "type": "string",$
+        "format": "date-time",$
+        "description": "RFC 3339 creation timestamp"$
+      },$
+      "updated_at": {$
+        "type": "string",$
+        "format": "date-time",$
+        "description": "RFC 3339 last-update timestamp"$
+      },$
+      "name": {$
+        "type": "string",$
+        "description": "Example optional field; replace with your domain fields (string, integer, number, boolean, object, array)."$
+      }$
+    }$
+  }$
+
+== schema scaffold --minimal to stdout
+$ ledgerdb --repo <repo> schema scaffold notes --minimal -o -
+exit: 0
+stdout:
+  {$
+    "$schema": "https://json-schema.org/draft/2020-12/schema",$
+    "$id": "https://ledgerdb.local/schemas/notes.json",$
+    "title": "notes",$
+    "type": "object"$
+  }$
+
+== schema scaffold to its default path
+$ ledgerdb --repo <repo> schema scaffold tasks
+exit: 0
+
+== schema scaffold keeps an existing file
+$ ledgerdb --repo <repo> schema scaffold tasks
+exit: 2
+stderr:
+  Error (validation): scaffold file already exists: schemas/tasks.json (use --force to overwrite)$
+
+== schema scaffold --force
+$ ledgerdb --repo <repo> schema scaffold tasks --force --minimal
+exit: 0
+
+== schema scaffold --output creates the directory
+$ ledgerdb --repo <repo> schema scaffold notes --minimal --output out/notes.json
+exit: 0
+
+== schema scaffold of an invalid name
+$ ledgerdb --repo <repo> schema scaffold bad/name
+exit: 2
+stderr:
+  Error (validation): invalid scaffold collection name: "bad/name"$
+
+== version
+$ ledgerdb version
+exit: 0
+stdout:
+  Version: v0.0.0-characterization$
+  Commit: c0ffee0123456789c0ffee0123456789c0ffee01$
+  Date: 2026-01-02T03:04:05Z$
+
+== --version
+$ ledgerdb --version
+exit: 0
+stdout:
+  v0.0.0-characterization$

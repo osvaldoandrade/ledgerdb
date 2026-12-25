@@ -1,0 +1,204 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== init
+$ ledgerdb --repo <repo> init --layout flat --history-mode amend
+exit: 0
+
+== db.yaml written by init
+db.yaml:
+  version: 2$
+  name: ledger$
+  stream_layout: flat$
+  history_mode: amend$
+  created_at: <rfc3339nano>$
+
+== status
+$ ledgerdb --repo <repo> status
+exit: 0
+stdout:
+  Path: <repo>$
+  Bare: true$
+  Head: (none)$
+  Manifest: ledger (v2)$
+  Manifest Created: <rfc3339nano>$
+  Stream Layout: flat$
+  History Mode: amend$
+
+== doc put
+$ ledgerdb --repo <repo> doc put tasks t1 --payload '{"title": "one"}'
+exit: 0
+stdout:
+  Commit: <sha1:1>$
+  Tx Hash: <sha256:1>$
+  Tx ID: <ulid:1>$
+
+== index sync
+$ ledgerdb --repo <repo> index sync --db <db> --fetch=false
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 1$
+  Docs Upserted: 1$
+  Docs Deleted: 0$
+  Collections: 1$
+  Last Commit: <sha1:1>$
+
+== index sync, history mode
+$ ledgerdb --repo <repo> index sync --db <history-db> --mode history --fetch=false
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 1$
+  Docs Upserted: 1$
+  Docs Deleted: 0$
+  Collections: 1$
+  Last Commit: <sha1:1>$
+
+== doc put replaces the transaction
+$ ledgerdb --repo <repo> doc put tasks t1 --payload '{"title": "one", "v": 2}'
+exit: 0
+stdout:
+  Commit: <sha1:2>$
+  Tx Hash: <sha256:2>$
+  Tx ID: <ulid:2>$
+
+== doc patch
+$ ledgerdb --repo <repo> doc patch tasks t1 --ops '[{"op":"add","path":"/done","value":true}]'
+exit: 0
+stdout:
+  Commit: <sha1:3>$
+  Tx Hash: <sha256:3>$
+  Tx ID: <ulid:3>$
+
+== doc get
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 0
+stdout:
+  {"done":true,"title":"one","v":2}$
+
+== doc log has one entry
+$ ledgerdb --repo <repo> doc log tasks t1
+exit: 0
+stdout:
+  <sha256:3> <ulid:3>  <nanos:1> merge$
+
+== doc put of a second document
+$ ledgerdb --repo <repo> doc put tasks t2 --payload '{"title": "two"}'
+exit: 0
+stdout:
+  Commit: <sha1:4>$
+  Tx Hash: <sha256:4>$
+  Tx ID: <ulid:4>$
+
+== doc delete
+$ ledgerdb --repo <repo> doc delete tasks t2
+exit: 0
+stdout:
+  Commit: <sha1:5>$
+  Tx Hash: <sha256:5>$
+  Tx ID: <ulid:5>$
+
+== index sync after amended writes
+$ ledgerdb --repo <repo> index sync --db <db> --fetch=false
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 2$
+  Docs Upserted: 1$
+  Docs Deleted: 1$
+  Collections: 1$
+  Last Commit: <sha1:5>$
+
+== index sync, history mode, after amended writes
+$ ledgerdb --repo <repo> index sync --db <history-db> --mode history --fetch=false
+exit: 0
+stdout:
+  Status: applied$
+  Reset: true$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 2$
+  Docs Upserted: 1$
+  Docs Deleted: 1$
+  Collections: 1$
+  Last Commit: <sha1:5>$
+
+== integrity verify --deep
+$ ledgerdb --repo <repo> integrity verify --deep
+exit: 0
+stdout:
+  Integrity [========================] 2/2$
+  OK: 2 stream(s) verified$
+
+== truncate --dry-run
+$ ledgerdb --repo <repo> truncate --before 2100-01-01T00:00:00Z --dry-run
+exit: 0
+stdout:
+  Streams: 0$
+  Kept Tx: 0$
+  Would Drop Tx: 0$
+  Status: dry run (nothing recorded, no data removed)$
+
+== doctor
+$ ledgerdb --repo <repo> doctor --db <db>
+exit: 0
+stdout:
+  Status: ok       (<repo>)$
+    ok       main_ref           refs/heads/main at <sha1:5|12>$
+    ok       manifest           db.yaml flat/amend matches the documents$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              5 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    ok       sidecar            index sidecar is at main (<sha1:5|12>)$
+    ok       maintenance        maintenance never ran$
+
+== repair manifest detects the format
+$ ledgerdb --repo <repo> repair manifest
+exit: 0
+stdout:
+  Manifest: unchanged <repo>/db.yaml$
+  Stream Layout: flat$
+  History Mode: amend$
+  Detected: flat/amend on refs/heads/main (1 collections)$
+
+== files of refs/heads/main
+tree:
+  documents/tasks/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/HEAD$
+  documents/tasks/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/tx/current.txpb$
+  documents/tasks/DOC_f18ce2b718f0e668a998bbca0b404f27a5cb0b35ff8e5bf271d84ad2d0a3ca2c/HEAD$
+  documents/tasks/DOC_f18ce2b718f0e668a998bbca0b404f27a5cb0b35ff8e5bf271d84ad2d0a3ca2c/tx/current.txpb$
+  state/tasks/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/HEAD$
+  state/tasks/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/tx/current.txpb$
+  state/tasks/DOC_f18ce2b718f0e668a998bbca0b404f27a5cb0b35ff8e5bf271d84ad2d0a3ca2c/HEAD$
+  state/tasks/DOC_f18ce2b718f0e668a998bbca0b404f27a5cb0b35ff8e5bf271d84ad2d0a3ca2c/tx/current.txpb$

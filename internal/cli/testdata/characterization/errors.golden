@@ -1,0 +1,798 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== internal: a directory that is not a repository
+$ ledgerdb --repo <empty> status
+exit: 1
+stderr:
+  Error (internal): open git repo: repository does not exist$
+
+== internal: a directory that is not a repository, --json
+$ ledgerdb --json --repo <empty> status
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "open git repo: repository does not exist",$
+    "retryable": false$
+  }$
+
+== internal: a ref that does not exist
+$ ledgerdb --repo <repo> diff main nope
+exit: 1
+stderr:
+  Error (internal): resolve nope: reference not found$
+
+== internal: a ref that does not exist, --json
+$ ledgerdb --json --repo <repo> diff main nope
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "resolve nope: reference not found",$
+    "retryable": false$
+  }$
+
+== validation: a collection name with a slash
+$ ledgerdb --repo <repo> doc get bad/name t1
+exit: 2
+stderr:
+  Error (validation): invalid collection name$
+
+== validation: a collection name with a slash, --json
+$ ledgerdb --json --repo <repo> doc get bad/name t1
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid collection name",$
+    "retryable": false$
+  }$
+
+== validation: a hash that is not one
+$ ledgerdb --repo <repo> inspect blob zzz
+exit: 2
+stderr:
+  Error (validation): invalid git object hash$
+
+== validation: a hash that is not one, --json
+$ ledgerdb --json --repo <repo> inspect blob zzz
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid git object hash",$
+    "retryable": false$
+  }$
+
+== validation: doc revert without a transaction
+$ ledgerdb --repo <repo> doc revert tasks t1
+exit: 2
+stderr:
+  Error (validation): tx id or tx hash is required$
+
+== validation: doc revert without a transaction, --json
+$ ledgerdb --json --repo <repo> doc revert tasks t1
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "tx id or tx hash is required",$
+    "retryable": false$
+  }$
+
+== validation: a payload that is not JSON
+$ ledgerdb --repo <repo> doc put tasks t2 --payload '{bad'
+exit: 2
+stderr:
+  Error (validation): invalid JSON: canonicalize json: jsontext: invalid character 'b' at start of string (expecting '"') after offset 1$
+
+== validation: a payload that is not JSON, --json
+$ ledgerdb --json --repo <repo> doc put tasks t2 --payload '{bad'
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid JSON: canonicalize json: jsontext: invalid character 'b' at start of string (expecting '\\"') after offset 1",$
+    "retryable": false$
+  }$
+
+== validation: a negative diff limit
+$ ledgerdb --repo <repo> diff main main --limit -1
+exit: 2
+stderr:
+  Error (validation): limit must be >= 0$
+
+== validation: a negative diff limit, --json
+$ ledgerdb --json --repo <repo> diff main main --limit -1
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "limit must be \\u003e= 0",$
+    "retryable": false$
+  }$
+
+== validation: a durability that does not exist
+$ ledgerdb --repo <repo> --durability bogus doc put tasks t2 --payload '{}'
+exit: 2
+stderr:
+  Error (validation): invalid durability "bogus": expected "full", "ordered" or "relaxed"$
+
+== validation: a durability that does not exist, --json
+$ ledgerdb --json --repo <repo> --durability bogus doc put tasks t2 --payload '{}'
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid durability \\"bogus\\": expected \\"full\\", \\"ordered\\" or \\"relaxed\\"",$
+    "retryable": false$
+  }$
+
+== validation: an empty --repo for init
+$ ledgerdb --repo '' init
+exit: 2
+stderr:
+  Error (validation): repo path is required$
+
+== validation: an empty --repo for init, --json
+$ ledgerdb --json --repo '' init
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "repo path is required",$
+    "retryable": false$
+  }$
+
+== validation: no payload
+$ ledgerdb --repo <repo> doc put tasks t2
+exit: 2
+stderr:
+  Error (validation): payload is required (use --payload or --file)$
+
+== validation: no payload, --json
+$ ledgerdb --json --repo <repo> doc put tasks t2
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "payload is required (use --payload or --file)",$
+    "retryable": false$
+  }$
+
+== validation: flags that exclude each other
+$ ledgerdb --repo <repo> integrity verify --incremental --since main
+exit: 2
+stderr:
+  Error (validation): --incremental and --since cannot be used together$
+
+== validation: flags that exclude each other, --json
+$ ledgerdb --json --repo <repo> integrity verify --incremental --since main
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "--incremental and --since cannot be used together",$
+    "retryable": false$
+  }$
+
+== validation: a batch size of zero documents
+$ ledgerdb --repo <repo> index sync --db <db> --batch-docs 0
+exit: 2
+stderr:
+  Error (validation): --batch-docs must be >= 1$
+
+== validation: a batch size of zero documents, --json
+$ ledgerdb --json --repo <repo> index sync --db <db> --batch-docs 0
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "--batch-docs must be \\u003e= 1",$
+    "retryable": false$
+  }$
+
+== validation: serve without --stdio
+$ ledgerdb --repo <repo> serve
+exit: 2
+stderr:
+  Error (validation): serve requires --stdio (the only supported transport)$
+
+== validation: serve without --stdio, --json
+$ ledgerdb --json --repo <repo> serve
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "serve requires --stdio (the only supported transport)",$
+    "retryable": false$
+  }$
+
+== validation: serve with an idle time of zero
+$ ledgerdb --repo <repo> serve --stdio --maintenance-idle 0
+exit: 2
+stderr:
+  Error (validation): --maintenance-idle must be greater than zero$
+
+== validation: serve with an idle time of zero, --json
+$ ledgerdb --json --repo <repo> serve --stdio --maintenance-idle 0
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "--maintenance-idle must be greater than zero",$
+    "retryable": false$
+  }$
+
+== validation: serve with a threshold of zero
+$ ledgerdb --repo <repo> serve --stdio --maintenance-loose-threshold 0
+exit: 2
+stderr:
+  Error (validation): --maintenance-loose-threshold must be greater than zero$
+
+== validation: serve with a threshold of zero, --json
+$ ledgerdb --json --repo <repo> serve --stdio --maintenance-loose-threshold 0
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "--maintenance-loose-threshold must be greater than zero",$
+    "retryable": false$
+  }$
+
+== validation: index watch without an interval
+$ ledgerdb --repo <repo> index watch --db <db> --interval 0
+exit: 2
+stderr:
+  Error (validation): invalid sync interval$
+
+== validation: index watch without an interval, --json
+$ ledgerdb --json --repo <repo> index watch --db <db> --interval 0
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid sync interval",$
+    "retryable": false$
+  }$
+
+== validation: index watch with a negative jitter
+$ ledgerdb --repo <repo> index watch --db <db> --jitter -1s
+exit: 2
+stderr:
+  Error (validation): invalid sync jitter$
+
+== validation: index watch with a negative jitter, --json
+$ ledgerdb --json --repo <repo> index watch --db <db> --jitter -1s
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid sync jitter",$
+    "retryable": false$
+  }$
+
+== validation: index watch with a negative error budget
+$ ledgerdb --repo <repo> index watch --db <db> --exit-after-errors -1
+exit: 2
+stderr:
+  Error (validation): --exit-after-errors must be >= 0$
+
+== validation: index watch with a negative error budget, --json
+$ ledgerdb --json --repo <repo> index watch --db <db> --exit-after-errors -1
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "--exit-after-errors must be \\u003e= 0",$
+    "retryable": false$
+  }$
+
+== validation: maintenance snapshot with a threshold of zero
+$ ledgerdb --repo <repo> maintenance snapshot --threshold 0
+exit: 2
+stderr:
+  Error (validation): threshold must be greater than zero$
+
+== validation: maintenance snapshot with a threshold of zero, --json
+$ ledgerdb --json --repo <repo> maintenance snapshot --threshold 0
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "threshold must be greater than zero",$
+    "retryable": false$
+  }$
+
+== validation: maintenance snapshot with a negative maximum
+$ ledgerdb --repo <repo> maintenance snapshot --max -1
+exit: 2
+stderr:
+  Error (validation): max must be zero or greater$
+
+== validation: maintenance snapshot with a negative maximum, --json
+$ ledgerdb --json --repo <repo> maintenance snapshot --max -1
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "max must be zero or greater",$
+    "retryable": false$
+  }$
+
+== validation: integrity verify with negative workers
+$ ledgerdb --repo <repo> integrity verify --workers -1
+exit: 2
+stderr:
+  Error (validation): --workers must be zero or greater$
+
+== validation: integrity verify with negative workers, --json
+$ ledgerdb --json --repo <repo> integrity verify --workers -1
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "--workers must be zero or greater",$
+    "retryable": false$
+  }$
+
+== validation: integrity verify since a commit that does not exist
+$ ledgerdb --repo <repo> integrity verify --since 0000000000000000000000000000000000000000
+exit: 2
+stderr:
+  Error (validation): base commit not found: 0000000000000000000000000000000000000000: object not found$
+
+== validation: integrity verify since a commit that does not exist, --json
+$ ledgerdb --json --repo <repo> integrity verify --since 0000000000000000000000000000000000000000
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "base commit not found: 0000000000000000000000000000000000000000: object not found",$
+    "retryable": false$
+  }$
+
+== validation: clone without a URL
+$ ledgerdb clone
+exit: 2
+stderr:
+  Error (validation): accepts between 1 and 2 arg(s), received 0$
+
+== validation: clone without a URL, --json
+$ ledgerdb --json clone
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "accepts between 1 and 2 arg(s), received 0",$
+    "retryable": false$
+  }$
+
+== validation: query explain without SQL
+$ ledgerdb --repo <repo> query explain --db <db> ' '
+exit: 2
+stderr:
+  Error (validation): sql query is required$
+
+== validation: query explain without SQL, --json
+$ ledgerdb --json --repo <repo> query explain --db <db> ' '
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "sql query is required",$
+    "retryable": false$
+  }$
+
+== validation: a log level that does not exist
+$ ledgerdb --repo <repo> --log-level loud status
+exit: 2
+stderr:
+  Error (validation): invalid log level "loud"$
+
+== validation: a log level that does not exist, --json
+$ ledgerdb --json --repo <repo> --log-level loud status
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid log level \\"loud\\"",$
+    "retryable": false$
+  }$
+
+== validation: a command that does not exist
+$ ledgerdb --repo <repo> nosuchcmd
+exit: 2
+stderr:
+  Error (validation): unknown command "nosuchcmd" for "ledgerdb"$
+
+== validation: a command that does not exist, --json
+$ ledgerdb --json --repo <repo> nosuchcmd
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "unknown command \\"nosuchcmd\\" for \\"ledgerdb\\"",$
+    "retryable": false$
+  }$
+
+== validation: a mistyped command
+$ ledgerdb --repo <repo> stat
+exit: 2
+stderr:
+  Error (validation): unknown command "stat" for "ledgerdb"$
+  $
+  Did you mean this?$
+  \tstatus$
+  \tstats$
+  $
+
+== validation: a mistyped command, --json
+$ ledgerdb --json --repo <repo> stat
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "unknown command \\"stat\\" for \\"ledgerdb\\"\\n\\nDid you mean this?\\n\\tstatus\\n\\tstats\\n",$
+    "retryable": false$
+  }$
+
+== validation: a mistyped subcommand
+$ ledgerdb --repo <repo> doc gte tasks t1
+exit: 2
+stderr:
+  Error (validation): unknown command "gte" for "ledgerdb doc"$
+  $
+  Did you mean this?$
+  \tget$
+  $
+
+== validation: a mistyped subcommand, --json
+$ ledgerdb --json --repo <repo> doc gte tasks t1
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "unknown command \\"gte\\" for \\"ledgerdb doc\\"\\n\\nDid you mean this?\\n\\tget\\n",$
+    "retryable": false$
+  }$
+
+== validation: an argument to a command that takes none
+$ ledgerdb --repo <repo> status extra
+exit: 2
+stderr:
+  Error (validation): unknown command "extra" for "ledgerdb status"$
+
+== validation: an argument to a command that takes none, --json
+$ ledgerdb --json --repo <repo> status extra
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "unknown command \\"extra\\" for \\"ledgerdb status\\"",$
+    "retryable": false$
+  }$
+
+== validation: too few arguments
+$ ledgerdb --repo <repo> doc get tasks
+exit: 2
+stderr:
+  Error (validation): accepts 2 arg(s), received 1$
+
+== validation: too few arguments, --json
+$ ledgerdb --json --repo <repo> doc get tasks
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "accepts 2 arg(s), received 1",$
+    "retryable": false$
+  }$
+
+== validation: a flag that does not exist
+$ ledgerdb --repo <repo> doc get tasks t1 --bogus
+exit: 2
+stderr:
+  Error (validation): unknown flag: --bogus$
+
+== validation: a flag that does not exist, --json
+$ ledgerdb --json --repo <repo> doc get tasks t1 --bogus
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "unknown flag: --bogus",$
+    "retryable": false$
+  }$
+
+== validation: a flag value that does not parse
+$ ledgerdb --repo <repo> doc log tasks t1 --limit abc
+exit: 2
+stderr:
+  Error (validation): invalid argument "abc" for "--limit" flag: must be an integer$
+
+== validation: a flag value that does not parse, --json
+$ ledgerdb --json --repo <repo> doc log tasks t1 --limit abc
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "invalid argument \\"abc\\" for \\"--limit\\" flag: must be an integer",$
+    "retryable": false$
+  }$
+
+== validation: a required flag that is missing
+$ ledgerdb --repo <repo> index sync
+exit: 2
+stderr:
+  Error (validation): required flag(s) "db" not set$
+
+== validation: a required flag that is missing, --json
+$ ledgerdb --json --repo <repo> index sync
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "required flag(s) \\"db\\" not set",$
+    "retryable": false$
+  }$
+
+== validation: flags that must be set together
+$ ledgerdb --repo <repo> backup --include-sidecar
+exit: 2
+stderr:
+  Error (validation): if any flags in the group [include-sidecar sidecar-path] are set they must all be set; missing [sidecar-path]$
+
+== validation: flags that must be set together, --json
+$ ledgerdb --json --repo <repo> backup --include-sidecar
+exit: 2
+stderr:
+  {$
+    "code": 2,$
+    "kind": "validation",$
+    "message": "if any flags in the group [include-sidecar sidecar-path] are set they must all be set; missing [sidecar-path]",$
+    "retryable": false$
+  }$
+
+== not_found: a document that never existed
+$ ledgerdb --repo <repo> doc get tasks missing
+exit: 3
+stderr:
+  Error (not_found): document not found$
+
+== not_found: a document that never existed, --json
+$ ledgerdb --json --repo <repo> doc get tasks missing
+exit: 3
+stderr:
+  {$
+    "code": 3,$
+    "kind": "not_found",$
+    "message": "document not found",$
+    "retryable": false$
+  }$
+
+== not_found: a deleted document
+$ ledgerdb --repo <repo> doc get tasks gone
+exit: 3
+stderr:
+  Error (not_found): document deleted$
+
+== not_found: a deleted document, --json
+$ ledgerdb --json --repo <repo> doc get tasks gone
+exit: 3
+stderr:
+  {$
+    "code": 3,$
+    "kind": "not_found",$
+    "message": "document deleted",$
+    "retryable": false$
+  }$
+
+== not_found: a transaction that is not in the log
+$ ledgerdb --repo <repo> doc revert tasks t1 --tx-id no-such-tx
+exit: 3
+stderr:
+  Error (not_found): transaction not found$
+
+== not_found: a transaction that is not in the log, --json
+$ ledgerdb --json --repo <repo> doc revert tasks t1 --tx-id no-such-tx
+exit: 3
+stderr:
+  {$
+    "code": 3,$
+    "kind": "not_found",$
+    "message": "transaction not found",$
+    "retryable": false$
+  }$
+
+== not_found: a blob that does not exist
+$ ledgerdb --repo <repo> inspect blob 0000000000000000000000000000000000000000
+exit: 3
+stderr:
+  Error (not_found): blob not found$
+
+== not_found: a blob that does not exist, --json
+$ ledgerdb --json --repo <repo> inspect blob 0000000000000000000000000000000000000000
+exit: 3
+stderr:
+  {$
+    "code": 3,$
+    "kind": "not_found",$
+    "message": "blob not found",$
+    "retryable": false$
+  }$
+
+== conflict: a repair that contradicts the documents
+$ ledgerdb --repo <repo> repair manifest --layout flat
+exit: 4
+stderr:
+  Error (conflict): manifest repair contradicts the repository: flat/append contradicts the documents on refs/heads/main (sharded/append); flat/append contradicts db.yaml (sharded/append); rerun with --force to write it anyway$
+
+== conflict: a repair that contradicts the documents, --json
+$ ledgerdb --json --repo <repo> repair manifest --layout flat
+exit: 4
+stderr:
+  {$
+    "code": 4,$
+    "kind": "conflict",$
+    "message": "manifest repair contradicts the repository: flat/append contradicts the documents on refs/heads/main (sharded/append); flat/append contradicts db.yaml (sharded/append); rerun with --force to write it anyway",$
+    "retryable": false$
+  }$
+
+== internal, pinned as is: a batch size of zero commits
+$ ledgerdb --repo <repo> index sync --db <db> --batch-commits 0
+exit: 1
+stderr:
+  Error (internal): invalid commit batch size$
+
+== internal, pinned as is: a batch size of zero commits, --json
+$ ledgerdb --json --repo <repo> index sync --db <db> --batch-commits 0
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "invalid commit batch size",$
+    "retryable": false$
+  }$
+
+== internal, pinned as is: a cursor that is not one
+$ ledgerdb --repo <repo> doc log tasks t1 --cursor e30
+exit: 1
+stderr:
+  Error (internal): invalid cursor: unsupported version 0$
+
+== internal, pinned as is: a cursor that is not one, --json
+$ ledgerdb --json --repo <repo> doc log tasks t1 --cursor e30
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "invalid cursor: unsupported version 0",$
+    "retryable": false$
+  }$
+
+== internal, pinned as is: --indexes that is not JSON
+$ ledgerdb --repo <repo> collection apply tasks --schema schema.json --indexes '[{bad'
+exit: 1
+stderr:
+  Error (internal): decode indexes: invalid character 'b' looking for beginning of object key string$
+
+== internal, pinned as is: --indexes that is not JSON, --json
+$ ledgerdb --json --repo <repo> collection apply tasks --schema schema.json --indexes '[{bad'
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "decode indexes: invalid character 'b' looking for beginning of object key string",$
+    "retryable": false$
+  }$
+
+== internal, pinned as is: init of a repository that exists
+$ ledgerdb --repo <repo> init
+exit: 1
+stderr:
+  Error (internal): repository already exists: repository already exists$
+
+== internal, pinned as is: init of a repository that exists, --json
+$ ledgerdb --json --repo <repo> init
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "repository already exists: repository already exists",$
+    "retryable": false$
+  }$
+
+== internal, pinned as is: a metrics address that is not loopback
+$ ledgerdb --repo <repo> index watch --db <db> --once --fetch=false --metrics-addr 0.0.0.0:0
+exit: 1
+stderr:
+  Error (internal): metrics endpoint refusing to bind on non-loopback host; pass --metrics-allow-public to override$
+
+== internal, pinned as is: a metrics address that is not loopback, --json
+$ ledgerdb --json --repo <repo> index watch --db <db> --once --fetch=false --metrics-addr 0.0.0.0:0
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "metrics endpoint refusing to bind on non-loopback host; pass --metrics-allow-public to override",$
+    "retryable": false$
+  }$
+
+== internal, pinned as is: an empty --repo for status
+$ ledgerdb --repo '' status
+exit: 1
+stderr:
+  Error (internal): detect stream format: open git repo: empty path$
+
+== internal, pinned as is: an empty --repo for status, --json
+$ ledgerdb --json --repo '' status
+exit: 1
+stderr:
+  {$
+    "code": 1,$
+    "kind": "internal",$
+    "message": "detect stream format: open git repo: empty path",$
+    "retryable": false$
+  }$
