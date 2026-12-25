@@ -9,6 +9,10 @@ import (
 // locally and remotely since the two histories diverged. It is part of the
 // user-facing contract: the CLI flag --on-conflict and the Go SDK take these
 // exact strings.
+//
+// Invariants: only the three values below are policies; ParseConflictPolicy
+// is the one way in from user input.
+// Concurrency: a string value; safe to share.
 type ConflictPolicy string
 
 const (
@@ -34,7 +38,8 @@ const (
 // ErrInvalidConflictPolicy and quotes the value as given.
 // Concurrency: pure; safe from any goroutine.
 //
-// Time: O(n) | Space: O(n), where n is len(value) (case folding copies it).
+// Time: O(n) | Space: O(1), O(n) when value holds an upper-case letter (case
+// folding copies it) or on error, where n is len(value).
 func ParseConflictPolicy(value string) (ConflictPolicy, error) {
 	p := ConflictPolicy(strings.ToLower(strings.TrimSpace(value)))
 	switch p {
@@ -49,6 +54,8 @@ func ParseConflictPolicy(value string) (ConflictPolicy, error) {
 // SyncOptions configures one synchronisation of a repository with its
 // origin. The zero value is a valid request: fail on conflicts, three
 // attempts, fetch before pushing.
+//
+// Concurrency: a plain value; every copy is independent.
 type SyncOptions struct {
 	// OnConflict is applied to documents changed on both sides; empty means
 	// ConflictFail.
@@ -65,6 +72,8 @@ type SyncOptions struct {
 // SyncResult reports what one synchronisation did, for the CLI's output and
 // the SDK's callers. Heads are full hexadecimal commit hashes, or empty when
 // the branch did not exist.
+//
+// Concurrency: a plain value, read-only once returned; safe to share.
 type SyncResult struct {
 	// Remote is false when the repository has no origin; nothing else ran.
 	Remote bool

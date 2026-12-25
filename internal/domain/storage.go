@@ -1,10 +1,22 @@
 package domain
 
+// Names inside the directory of a document, under documents/ (its stream)
+// and under state/ (its current state). They are the format on disk: every
+// document already written is read through them.
 const (
+	// StreamHeadFile names the newest transaction of the directory: it holds
+	// that file's path relative to the directory and a line feed,
+	// "tx/<name>\n".
 	StreamHeadFile = "HEAD"
-	TxDirName      = "tx"
-	TxFileExt      = ".txpb"
-	TxCompactFile  = "current" + TxFileExt
+	// TxDirName is the subdirectory that holds the transaction files.
+	TxDirName = "tx"
+	// TxFileExt ends the name of every transaction file, an encoded TxV3
+	// message. In a stream of the append mode the name is
+	// <unix nanoseconds>_<TxOp.String()>.txpb.
+	TxFileExt = ".txpb"
+	// TxCompactFile is the single transaction of a state directory and of a
+	// stream in the amend mode.
+	TxCompactFile = "current" + TxFileExt
 )
 
 // Files LedgerDB keeps in the git directory of a repository, outside git

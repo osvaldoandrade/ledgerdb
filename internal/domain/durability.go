@@ -11,6 +11,10 @@ import (
 // flag --durability, the variable LEDGERDB_DURABILITY and the Go SDK take
 // these exact strings. Every level moves refs/heads/main atomically; they
 // differ in what a crash or a power loss may cost.
+//
+// Invariants: only the three values below are levels; ParseDurability is the
+// one way in from user input.
+// Concurrency: a string value; safe to share.
 type Durability string
 
 const (
@@ -35,7 +39,8 @@ const (
 )
 
 // ErrInvalidDurability rejects a durability other than "full", "ordered"
-// and "relaxed". Callers report it as a usage mistake.
+// and "relaxed". ParseDurability returns it wrapped, with the value; the CLI
+// reports it as invalid input and the SDK's New returns it.
 var ErrInvalidDurability = errors.New("invalid durability")
 
 // ParseDurability reads a durability as a user typed it. Case and
@@ -46,8 +51,11 @@ var ErrInvalidDurability = errors.New("invalid durability")
 // Errors: anything else fails with an error that wraps ErrInvalidDurability,
 // quotes the value as given and lists the accepted ones.
 // Concurrency: pure; safe from any goroutine.
+// Why it stays cheap: the git store parses its durability on every write, and
+// a value that is already lower case is neither copied nor allocated.
 //
-// Time: O(n) | Space: O(n), where n is len(value) (case folding copies it).
+// Time: O(n) | Space: O(1), O(n) when value holds an upper-case letter (case
+// folding copies it) or on error, where n is len(value).
 func ParseDurability(value string) (Durability, error) {
 	d := Durability(strings.ToLower(strings.TrimSpace(value)))
 	switch d {

@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+// ErrHeadChanged reports a write that lost a race with another writer: the
+// document's stream HEAD is no longer the one the write chained to or
+// expected (optimistic concurrency), or refs/heads/main kept moving through
+// every attempt. Nothing was written and retrying can succeed; the CLI maps
+// it to a retryable conflict and the SDK exports it as is.
 var ErrHeadChanged = errors.New("stream head changed")
 
 // ErrSyncConflict reports that local and remote history cannot be integrated
@@ -20,6 +25,7 @@ var ErrSyncConflict = errors.New("remote ahead; sync required")
 var ErrRemoteChanged = errors.New("remote changed during sync; retry")
 
 // ErrInvalidConflictPolicy rejects an unknown --on-conflict value.
+// ParseConflictPolicy returns it wrapped, with the value.
 var ErrInvalidConflictPolicy = errors.New("invalid conflict policy (use fail, theirs or ours)")
 
 // ErrRepoBusy reports that the repository lock could not be taken before
@@ -40,6 +46,11 @@ var ErrInvalidPrune = errors.New("invalid prune expiry")
 // SyncConflict identifies one document (or, for paths outside the document
 // layout, one tree path) changed both locally and remotely since the
 // histories diverged.
+//
+// Invariants: the sync always sets Stream. It takes Collection and DocID from
+// the head transaction of the stream on either side when one can be read,
+// and leaves them empty for paths outside the document layout.
+// Concurrency: a plain value; every copy is independent.
 type SyncConflict struct {
 	Collection string
 	DocID      string
@@ -49,7 +60,11 @@ type SyncConflict struct {
 	Stream string
 }
 
-// Label is a short human-readable name for the conflict.
+// Label returns the short name of the conflict that the sync error and the
+// CLI print: "<collection>/<doc id>" when both are known, the stream path
+// otherwise, even when one of the two is set.
+//
+// Concurrency: pure; safe from any goroutine.
 func (c SyncConflict) Label() string {
 	if c.Collection != "" && c.DocID != "" {
 		return c.Collection + "/" + c.DocID
@@ -57,9 +72,15 @@ func (c SyncConflict) Label() string {
 	return c.Stream
 }
 
-// SyncConflictError is returned when a sync stops on conflicts. The local tip
-// is preserved under Ref, so no local commit is lost even if main is later
-// rebuilt from the remote.
+// SyncConflictError is returned when a sync stops on conflicts, under the
+// policy ConflictFail. The local tip is preserved under Ref, so no local
+// commit is lost even if main is later rebuilt from the remote.
+//
+// Invariants: errors.Is matches ErrSyncConflict through Unwrap, and
+// errors.As finds the *SyncConflictError behind any wrapping, so callers get
+// the conflicts back. The heads are full hexadecimal commit hashes and stay
+// out of the message.
+// Concurrency: read-only once returned; safe to read from any goroutine.
 type SyncConflictError struct {
 	Conflicts  []SyncConflict
 	Ref        string
@@ -71,8 +92,22 @@ type SyncConflictError struct {
 	AmendMode bool
 }
 
+// maxConflictLabels bounds the labels a sync conflict message lists; the rest
+// is summed up as "and N more", so the message of a large conflict stays one
+// readable line.
 const maxConflictLabels = 5
 
+// Error returns the message `ledgerdb sync` ends with, in a fixed order: the
+// count, at most maxConflictLabels labels and "and N more", the ref that
+// keeps the local commits, how to resolve, and the amend mode hint.
+//
+// Guarantees: the list is left out when there is no conflict; Conflicts is
+// not modified. Deliberate compatibility: labels are listed as they are, so a
+// conflict without label leaves an empty item ("(, db.yaml)").
+// Concurrency: read-only; safe from any goroutine.
+//
+// Time: O(m) | Space: O(m), where m is the length of the message, bounded by
+// maxConflictLabels labels.
 func (e *SyncConflictError) Error() string {
 	labels := make([]string, 0, maxConflictLabels)
 	for i, conflict := range e.Conflicts {
@@ -96,7 +131,10 @@ func (e *SyncConflictError) Error() string {
 	return msg
 }
 
-// Unwrap lets errors.Is(err, ErrSyncConflict) match.
+// Unwrap returns ErrSyncConflict, so that errors.Is(err, ErrSyncConflict)
+// matches every sync that stopped on conflicts, however it was wrapped.
+//
+// Concurrency: read-only; safe from any goroutine.
 func (e *SyncConflictError) Unwrap() error {
 	return ErrSyncConflict
 }

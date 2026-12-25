@@ -2,8 +2,19 @@ package domain
 
 import "errors"
 
+// TxOp is the operation a transaction applies to its document.
+//
+// Invariants: the numbers are those of the Op enum of the TxV3 protobuf
+// message (PUT = 1 to MERGE = 4, 0 unknown), so they cannot be reordered;
+// only TxOpPut to TxOpMerge are valid.
+// Concurrency: an integer value; safe to share.
 type TxOp int
 
+// The operations. TxOpPut stores a whole document; TxOpPatch applies an RFC
+// 6902 patch to the previous version; TxOpDelete leaves a tombstone;
+// TxOpMerge carries a whole document, as written for a patch to state/ (and
+// to the stream in the amend mode) and by `maintenance snapshot`, or a patch,
+// which readers still apply.
 const (
 	TxOpUnknown TxOp = iota
 	TxOpPut
@@ -12,6 +23,9 @@ const (
 	TxOpMerge
 )
 
+// The errors of Transaction.Validate, one per rule. Validate returns them
+// unwrapped; the CLI prints their texts and maps them to its invalid-input
+// exit code.
 var (
 	ErrTxIDRequired       = errors.New("tx id is required")
 	ErrTimestampRequired  = errors.New("timestamp is required")
@@ -23,6 +37,19 @@ var (
 	ErrMultiplePayloads   = errors.New("multiple payloads provided")
 )
 
+// Transaction is one write to one document, the unit LedgerDB stores and
+// chains: the git adapter encodes it as a TxV3 message, one file per
+// transaction.
+//
+// Invariants: Timestamp is in Unix nanoseconds. A transaction carries at
+// most one payload: Snapshot, the whole document as canonical JSON, or
+// Patch, an RFC 6902 patch; Validate states which operation needs which.
+// ParentHash is the hex SHA-256 of the encoded previous transaction of the
+// stream, empty for the first one and in the amend mode; it is what makes a
+// stream a hash chain. SchemaVersion names the collection schema the
+// document was validated against, empty when none.
+// Concurrency: a plain value; copies share the payload arrays, which no
+// reader modifies.
 type Transaction struct {
 	TxID          string
 	Timestamp     int64
@@ -35,25 +62,48 @@ type Transaction struct {
 	SchemaVersion string
 }
 
+// IsValid reports whether op is one of the four operations.
+//
+// Concurrency: pure; safe from any goroutine.
 func (op TxOp) IsValid() bool {
 	return op >= TxOpPut && op <= TxOpMerge
 }
 
+// String returns the name of the operation, "unknown" for any value that is
+// not valid, whatever its sign or size.
+//
+// Invariants: the names are data, not labels. The git adapter puts them in
+// the name of every transaction file (<timestamp>_<op>.txpb), the index
+// stores them in the sidecar, and the CLI and the SDK print them, so they
+// stay byte for byte.
+// Concurrency: pure; safe from any goroutine.
+// Why a table inside the function: a lookup is as fast as the switch it
+// replaces, and a local array is no package state that anything could
+// change.
 func (op TxOp) String() string {
-	switch op {
-	case TxOpPut:
-		return "put"
-	case TxOpPatch:
-		return "patch"
-	case TxOpDelete:
-		return "delete"
-	case TxOpMerge:
-		return "merge"
-	default:
+	if !op.IsValid() {
 		return "unknown"
 	}
+	return [...]string{TxOpPut: "put", TxOpPatch: "patch", TxOpDelete: "delete", TxOpMerge: "merge"}[op]
 }
 
+// Validate checks the rules every stored transaction obeys, in a fixed
+// order: the id, the timestamp, the collection, the document id, the
+// operation, at most one payload, then the payload the operation needs (a
+// snapshot for a put, a patch for a patch, none for a delete, either one for
+// a merge).
+//
+// Guarantees: the first broken rule decides the error, so the same input
+// always gets the same one. Only presence is checked: a payload is present
+// when it has at least one byte, strings are not trimmed, a negative
+// timestamp passes, and the collection is not held to IsValidCollectionName.
+// Errors: ErrTxIDRequired, ErrTimestampRequired, ErrCollectionRequired,
+// ErrDocIDRequired, ErrInvalidOp, ErrMultiplePayloads, ErrMissingPayload or
+// ErrUnexpectedPayload, the sentinel itself, never wrapped.
+// Concurrency: pure; safe from any goroutine.
+// Why presence only: the encoder runs it before every write and readers that
+// verify history run it on every transaction, so it must accept everything
+// earlier releases wrote.
 func (t Transaction) Validate() error {
 	if t.TxID == "" {
 		return ErrTxIDRequired
@@ -70,28 +120,16 @@ func (t Transaction) Validate() error {
 	if !t.Op.IsValid() {
 		return ErrInvalidOp
 	}
-	if len(t.Snapshot) > 0 && len(t.Patch) > 0 {
+	snapshot, patch := len(t.Snapshot) > 0, len(t.Patch) > 0
+	switch {
+	case snapshot && patch:
 		return ErrMultiplePayloads
+	case t.Op == TxOpPut && !snapshot,
+		t.Op == TxOpPatch && !patch,
+		t.Op == TxOpMerge && !snapshot && !patch:
+		return ErrMissingPayload
+	case t.Op == TxOpDelete && (snapshot || patch):
+		return ErrUnexpectedPayload
 	}
-
-	switch t.Op {
-	case TxOpPut:
-		if len(t.Snapshot) == 0 {
-			return ErrMissingPayload
-		}
-	case TxOpPatch:
-		if len(t.Patch) == 0 {
-			return ErrMissingPayload
-		}
-	case TxOpDelete:
-		if len(t.Snapshot) > 0 || len(t.Patch) > 0 {
-			return ErrUnexpectedPayload
-		}
-	case TxOpMerge:
-		if len(t.Snapshot) == 0 && len(t.Patch) == 0 {
-			return ErrMissingPayload
-		}
-	}
-
 	return nil
 }
