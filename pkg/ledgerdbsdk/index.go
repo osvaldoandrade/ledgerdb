@@ -306,6 +306,17 @@ func newWatchState(cancel context.CancelFunc) *watchState {
 	}
 }
 
+// end marks the loop as finished and closes its channels. done is closed
+// first: a caller that sees WatchResults or WatchErrors closed must also see
+// the loop as finished, so that StartIndexWatch right after does not report
+// ErrWatchRunning. (Deferred closes ran in reverse order and closed done
+// last.)
+func (w *watchState) end() {
+	close(w.done)
+	close(w.errs)
+	close(w.results)
+}
+
 // finished reports whether the loop has exited (its context was canceled).
 func (w *watchState) finished() bool {
 	select {
@@ -393,9 +404,7 @@ func (c *Client) StartIndexWatch(ctx context.Context) error {
 // syncOnce and while waiting for the next round, both of which honor ctx, so
 // canceling ctx always ends it promptly.
 func runWatchLoop(ctx context.Context, cfg watchLoopConfig, syncOnce func(context.Context) (indexapp.SyncResult, error), w *watchState) {
-	defer close(w.done)
-	defer close(w.errs)
-	defer close(w.results)
+	defer w.end()
 
 	failures := 0
 	for {
