@@ -3,6 +3,7 @@ package maintenance
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -39,6 +40,8 @@ type fakeRunMaintainer struct {
 	fsck       FsckReport
 	previous   *Record
 	written    *Record
+	orphans    int
+	orphansErr error
 }
 
 func (f *fakeRunMaintainer) requireLock(name string) {
@@ -93,6 +96,14 @@ func (f *fakeRunMaintainer) Repack(_ context.Context, _ string, full bool, unrea
 		return "full-cruft", nil
 	}
 	return "geometric", nil
+}
+
+func (f *fakeRunMaintainer) RemoveOrphanPacks(_ context.Context, _ string, minAge time.Duration) (int, error) {
+	f.requireLock("orphans")
+	if minAge != OrphanPackExpire {
+		return 0, fmt.Errorf("unexpected orphan pack expiry %v", minAge)
+	}
+	return f.orphans, f.orphansErr
 }
 
 func (f *fakeRunMaintainer) PruneLoose(_ context.Context, _ string, expire string) error {
@@ -155,7 +166,7 @@ func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	wantCalls := []string{"lock", "stats", StepPackRefs, StepReflogExpire, StepRepack, "stats", "unlock", "record"}
+	wantCalls := []string{"lock", "stats", StepPackRefs, StepReflogExpire, StepRepack, "orphans", "stats", "unlock", "record"}
 	if !reflect.DeepEqual(repo.calls, wantCalls) {
 		t.Fatalf("calls = %v, want %v", repo.calls, wantCalls)
 	}
@@ -194,6 +205,52 @@ func TestRunServicePrunesRemainingLooseObjectsAndRecounts(t *testing.T) {
 	}
 	if result.After.LooseObjects != 12 {
 		t.Fatalf("after stats must be recounted after prune, got %+v", result.After)
+	}
+}
+
+func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
+	cases := []struct {
+		orphans    int
+		wantDetail string
+	}{
+		{0, "geometric"},
+		{1, "geometric; removed 1 orphaned pack file"},
+		{3, "geometric; removed 3 orphaned pack files"},
+	}
+	for _, tc := range cases {
+		repo := &fakeRunMaintainer{stats: []ObjectStats{{Packs: 7}, {Packs: 4}}, orphans: tc.orphans}
+		result, err := NewRunService(repo, nil, &runTestClock{}).Run(context.Background(), t.TempDir(), RunOptions{})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		repack := result.Steps[2]
+		if repack.Name != StepRepack || repack.Status != StepOK || repack.Detail != tc.wantDetail {
+			t.Fatalf("%d orphans: repack step %+v, want detail %q", tc.orphans, repack, tc.wantDetail)
+		}
+		if result.OrphanPacksRemoved != tc.orphans || result.Strategy != "geometric" {
+			t.Fatalf("%d orphans: result reports %d removed, strategy %q", tc.orphans, result.OrphanPacksRemoved, result.Strategy)
+		}
+	}
+
+	// A failed repack leaves the pack directory alone; a failed removal
+	// fails the step like the repack itself.
+	repo := &fakeRunMaintainer{stats: []ObjectStats{{}}, repackErr: errors.New("disk full")}
+	if _, err := NewRunService(repo, nil, &runTestClock{}).Run(context.Background(), t.TempDir(), RunOptions{}); err == nil {
+		t.Fatal("expected the repack failure")
+	}
+	for _, call := range repo.calls {
+		if call == "orphans" {
+			t.Fatalf("orphan packs removed after a failed repack: %v", repo.calls)
+		}
+	}
+	repo = &fakeRunMaintainer{stats: []ObjectStats{{}}, orphansErr: errors.New("read pack directory: permission denied")}
+	result, err := NewRunService(repo, nil, &runTestClock{}).Run(context.Background(), t.TempDir(), RunOptions{})
+	if err == nil || result.Status != RunFailed {
+		t.Fatalf("expected a failed run, got err=%v status=%q", err, result.Status)
+	}
+	if last := result.Steps[len(result.Steps)-1]; last.Name != StepRepack || last.Status != StepFailed ||
+		last.Detail != "read pack directory: permission denied" || result.Strategy != "geometric" {
+		t.Fatalf("unexpected repack step %+v (strategy %q)", last, result.Strategy)
 	}
 }
 
@@ -269,7 +326,8 @@ func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	wantCalls := []string{"lock", "stats", StepPackRefs, StepReflogExpire, StepRepack, "stats", StepFsck, "unlock", "sqlite", "record"}
+	wantCalls := []string{"lock", "stats", StepPackRefs, StepReflogExpire, StepRepack, "orphans", "stats", StepFsck, "unlock", "sqlite",
+		"record"}
 	if !reflect.DeepEqual(repo.calls, wantCalls) {
 		t.Fatalf("calls = %v, want %v", repo.calls, wantCalls)
 	}

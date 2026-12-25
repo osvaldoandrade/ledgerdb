@@ -124,6 +124,68 @@ func (m *Maintainer) Repack(ctx context.Context, repoPath string, full bool, unr
 	return strategy, nil
 }
 
+// RemoveOrphanPacks deletes the pack files without an index that were last
+// modified more than minAge ago; see removeOrphanPacks.
+func (m *Maintainer) RemoveOrphanPacks(ctx context.Context, repoPath string, minAge time.Duration) (int, error) {
+	gitDir, err := requireGitDir(repoPath)
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return removeOrphanPacks(filepath.Join(gitDir, "objects", "pack"), time.Now().Add(-minAge))
+}
+
+// removeOrphanPacks deletes every pack-<40 hex>.pack under packDir that has
+// no .idx and was last modified before cutoff, with the companion files of
+// its pack (see removePack), and returns how many pack files it deleted.
+//
+// No reader opens a pack file without its index (git and packread list packs
+// by their index, go-git handles skip such a file, see stableFileInfos), and
+// git repack and compaction never list it, so nothing else ever deletes it.
+// Earlier versions left such files behind when a compaction deleted the
+// index of a pack whose pack file another process had open (Windows).
+//
+// A recent one may be a pack git is still completing: git renames the pack
+// file into place before its index (ledgerdb and go-git publish the index
+// first). So may one with a .keep file, whatever its age: git creates the
+// .keep of a pack it receives (fetch, push) before it renames the pack file
+// into place, and deletes it once the refs point into the pack.
+func removeOrphanPacks(packDir string, cutoff time.Time) (int, error) {
+	entries, err := os.ReadDir(packDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read pack directory: %w", err)
+	}
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry.Name()] = true
+	}
+	removed := 0
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".pack")
+		if !ok || !isPackBaseName(name) || names[name+".idx"] || names[name+".keep"] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+			continue // removed since the listing, not a file, or recent
+		}
+		base := filepath.Join(packDir, name)
+		// git may have renamed the index into place since the listing.
+		if _, err := os.Lstat(base + ".idx"); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if removePack(base) == nil {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 // PruneLoose deletes unreachable loose objects older than expire.
 func (m *Maintainer) PruneLoose(ctx context.Context, repoPath, expire string) error {
 	_, err := runRepoGit(ctx, repoPath, "prune", "--expire="+expire)

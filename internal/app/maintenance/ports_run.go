@@ -21,6 +21,12 @@ type RepoMaintainer interface {
 	// for a single pack of everything reachable (expensive); otherwise the
 	// repack is incremental.
 	Repack(ctx context.Context, repoPath string, full bool, unreachableExpire string) (string, error)
+	// RemoveOrphanPacks deletes the pack files that have no index and were
+	// last modified more than minAge ago, with the companion files of their
+	// pack, and returns how many pack files it deleted. No reader opens a
+	// pack without its index; a deletion that removed the index but not the
+	// pack file (another process had it open) left them behind.
+	RemoveOrphanPacks(ctx context.Context, repoPath string, minAge time.Duration) (int, error)
 	PruneLoose(ctx context.Context, repoPath, expire string) error
 	CheckConnectivity(ctx context.Context, repoPath string) (FsckReport, error)
 	ReadRecord(ctx context.Context, repoPath string) (Record, bool, error)

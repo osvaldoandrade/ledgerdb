@@ -6,13 +6,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
 
+	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // packedRepoForGoGit writes three documents (three packs) and returns the
@@ -283,4 +288,108 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 			t.Fatalf("%s lost: head=%q err=%v", id, head, err)
 		}
 	}
+}
+
+// TestMaintenanceRemovesOldOrphanedPackFiles leaves pack files without an
+// index next to the packs of a repository, as compactions of earlier versions
+// did on Windows; nothing ever deleted them. Maintenance must delete the ones
+// older than an hour, with the companion files of their pack, and nothing
+// else: not a pack that has its index, a younger pack file or one with a
+// .keep (git may be completing it), a temporary file or another name.
+func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := NewStore()
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatal(err)
+	}
+	docs := maintTestWriteDocs(t, store, repoDir, "orphans", 0, 30)
+	service := maintenanceapp.NewRunService(NewMaintainer(), nil, platform.RealClock{})
+	// A first run consolidates the packs: the run under test has nothing to
+	// repack, so every file it removes is one it found without an index.
+	if result, err := service.Run(ctx, repoDir, maintenanceapp.RunOptions{}); err != nil || result.OrphanPacksRemoved != 0 {
+		t.Fatalf("first maintenance run: removed %d orphaned packs, err %v", result.OrphanPacksRemoved, err)
+	}
+
+	packDir := filepath.Join(repoDir, "objects", "pack")
+	old, recent := time.Now().Add(-2*time.Hour), time.Now().Add(-30*time.Minute)
+	// age sets the modification time of a file of packDir (retried while a
+	// scanner has a new file open on Windows).
+	age := func(name string, mtime time.Time) {
+		t.Helper()
+		if err := retrySharing(func() error { return os.Chtimes(filepath.Join(packDir, name), mtime, mtime) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only its index protects a pack, whatever its age.
+	for name := range dirNames(t, packDir) {
+		age(name, old)
+	}
+	create := func(name string, mtime time.Time) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(packDir, name), []byte("left behind"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		age(name, mtime)
+	}
+	orphan := "pack-" + strings.Repeat("1", 40)
+	var orphanFiles []string
+	for _, ext := range []string{".bitmap", ".mtimes", ".pack", ".promisor", ".rev"} {
+		create(orphan+ext, old)
+		orphanFiles = append(orphanFiles, orphan+ext)
+	}
+	create("pack-"+strings.Repeat("2", 40)+".pack", recent) // git may be completing it
+	create("pack-"+strings.Repeat("3", 40)+".pack", old)    // kept
+	create("pack-"+strings.Repeat("3", 40)+".keep", old)
+	create("pack-"+strings.Repeat("4", 40)+".rev", old) // no pack file
+	for _, name := range []string{"tmp_pack_123456", "pack-" + strings.Repeat("5", 39) + ".pack",
+		"pack-" + strings.Repeat("A", 40) + ".pack", "other.pack"} {
+		create(name, old)
+	}
+	before := dirNames(t, packDir)
+
+	result, err := service.Run(ctx, repoDir, maintenanceapp.RunOptions{Fsck: true})
+	if err != nil {
+		t.Fatalf("maintenance run: %v", err)
+	}
+	after := dirNames(t, packDir)
+	var removed, added []string
+	for name := range before {
+		if !after[name] {
+			removed = append(removed, name)
+		}
+	}
+	for name := range after {
+		if !before[name] {
+			added = append(added, name)
+		}
+	}
+	sort.Strings(removed)
+	if !reflect.DeepEqual(removed, orphanFiles) || len(added) != 0 {
+		t.Fatalf("maintenance removed %v and added %v; want it to remove exactly %v", removed, added, orphanFiles)
+	}
+	if result.OrphanPacksRemoved != 1 || result.Fsck == nil || !result.Fsck.OK {
+		t.Fatalf("reported %d orphaned packs removed (want 1), fsck %+v", result.OrphanPacksRemoved, result.Fsck)
+	}
+	if repack := result.Steps[2]; repack.Name != maintenanceapp.StepRepack ||
+		repack.Detail != result.Strategy+"; removed 1 orphaned pack file" {
+		t.Fatalf("unexpected repack step %+v", repack)
+	}
+	maintGitFsckFull(t, repoDir)
+	maintTestReadViaCache(t, repoDir, docs)
+}
+
+// dirNames returns the names of the entries of dir.
+func dirNames(t *testing.T, dir string) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry.Name()] = true
+	}
+	return names
 }

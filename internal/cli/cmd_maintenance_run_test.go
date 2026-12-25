@@ -42,6 +42,15 @@ func TestMaintenanceRunCommandPacksAndKeepsReadsWorking(t *testing.T) {
 	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "doc", "get", "notes", "n00"); code != 0 {
 		t.Fatalf("get before maintenance: %s", stderr)
 	}
+	// A pack file an earlier version left without its index, two hours ago.
+	orphan := filepath.Join(repo, "objects", "pack", "pack-"+strings.Repeat("0", 40)+".pack")
+	if err := os.WriteFile(orphan, []byte("left behind"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
 
 	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "maintenance", "run", "--db", db, "--fsck")
 	if code != 0 {
@@ -50,6 +59,12 @@ func TestMaintenanceRunCommandPacksAndKeepsReadsWorking(t *testing.T) {
 	var out maintenanceRunOutput
 	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
 		t.Fatalf("unexpected output %q: %v", stdout, err)
+	}
+	if !strings.Contains(stdout, `"orphan_packs_removed": 1`) {
+		t.Fatalf("output does not report the orphaned pack file it removed: %s", stdout)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("the orphaned pack file is still there: %v", err)
 	}
 	// Writes store their objects in small packs: maintenance consolidates
 	// them (and anything loose).
