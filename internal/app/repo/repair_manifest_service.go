@@ -2,22 +2,12 @@ package repo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-)
-
-var (
-	// ErrRepairNeedsForce: the manifest to write contradicts the documents
-	// or the existing db.yaml; it is only written when forced.
-	ErrRepairNeedsForce = errors.New("manifest repair contradicts the repository")
-	// ErrRepairNeedsFormat: the documents mix stream formats, so the layout
-	// and history mode must be chosen explicitly.
-	ErrRepairNeedsFormat = errors.New("stream format cannot be inferred")
 )
 
 // DetectedFormat is the stream format inferred from the documents.
@@ -46,6 +36,7 @@ type ManifestFile struct {
 
 // RepairManifestOptions are explicit choices; empty values are inferred.
 type RepairManifestOptions struct {
+	// StreamLayout and HistoryMode, when set, must be valid values.
 	StreamLayout domain.StreamLayout
 	HistoryMode  domain.HistoryMode
 	// Force writes the manifest even when it contradicts the documents or
@@ -53,43 +44,77 @@ type RepairManifestOptions struct {
 	Force bool
 }
 
-// RepairAction says what happened to db.yaml.
+// RepairAction says what happened to db.yaml. The JSON output of `repair
+// manifest` prints the values as they are.
 type RepairAction string
 
+// The actions of a repair that wrote db.yaml or left it alone.
 const (
-	RepairCreated   RepairAction = "created"
-	RepairUpdated   RepairAction = "updated"
-	RepairUnchanged RepairAction = "unchanged"
+	RepairCreated   RepairAction = "created"   // there was no db.yaml
+	RepairUpdated   RepairAction = "updated"   // db.yaml was rewritten
+	RepairUnchanged RepairAction = "unchanged" // db.yaml already said this
 )
 
 // RepairManifestResult reports the outcome of a repair.
 type RepairManifestResult struct {
-	Path   string
+	// Path is the absolute path of the repository.
+	Path string
+	// Action is empty when the repair was refused or the write failed.
 	Action RepairAction
-	// Manifest is what db.yaml declares after the repair.
+	// Manifest is what db.yaml declares after the repair, or would declare
+	// after a refused or failed one.
 	Manifest domain.Manifest
 	// Previous is the readable content of db.yaml before, when it existed.
 	Previous *domain.Manifest
 	Detected DetectedFormat
+	// Warnings are the contradictions accepted (forced, or left in place)
+	// followed by the unreadable fields a rewrite dropped.
 	Warnings []string
 }
 
 // RepairManifestService writes db.yaml for repositories that lack it (every
 // git clone) or whose db.yaml is damaged or wrong.
+//
+// Concurrency: the store is set by NewRepairManifestService and never
+// changes, so Repair may run from any goroutine; the store replaces db.yaml
+// atomically, so two repairs leave one manifest or the other, never a mix.
 type RepairManifestService struct {
 	store ManifestRepairStore
 }
 
+// NewRepairManifestService builds a RepairManifestService over store.
 func NewRepairManifestService(store ManifestRepairStore) *RepairManifestService {
 	return &RepairManifestService{store: store}
 }
 
 // Repair resolves each of layout and history mode from, in order: the
 // explicit option, the format detected from the documents, the existing
-// db.yaml, the current default. It refuses (ErrRepairNeedsForce) to write a
-// value that contradicts detected documents or a readable db.yaml unless
-// opts.Force is set, and requires explicit values (ErrRepairNeedsFormat)
-// when the documents mix formats and db.yaml does not settle it.
+// db.yaml, the current default; and writes db.yaml unless it already
+// declares exactly that.
+//
+// Requires: path is not blank; the options' layout and history mode are
+// empty or valid.
+// Guarantees: a rewrite keeps the name, creation time and applied migrations
+// of db.yaml (losing applied_migrations would make `migrate apply` replay
+// migrations) and raises its version to domain.ManifestVersion at least. A
+// db.yaml created from nothing is named after the directory and has no
+// creation time: the service has no clock. A refused or failed repair still
+// returns the planned result, without Action, so the caller can show what
+// would have been written.
+// Errors, in the order they are tested: paths.ErrRepoPathRequired, then
+// "invalid stream layout: <value>" and "invalid history mode: <value>"
+// (plain texts, not sentinels: the CLI validates its flags first), each
+// before the store is called and with a zero result; the store's errors as
+// they are, with a zero result when the repository could not be read;
+// ErrRepairNeedsFormat when the documents mix formats and a value fell back
+// to the default, even when forced; ErrRepairNeedsForce when the manifest
+// contradicts the documents or a readable db.yaml and opts.Force is not
+// set. A db.yaml that already declares the resolved values is left alone,
+// with the contradictions as warnings.
+// Concurrency: see RepairManifestService.
+//
+// Time: O(P), plus the store's reads and write | Space: O(P), where P is the
+// number of unreadable fields of db.yaml.
 func (s *RepairManifestService) Repair(ctx context.Context, path string, opts RepairManifestOptions) (RepairManifestResult, error) {
 	absPath, err := paths.NormalizeRepoPath(path)
 	if err != nil {
@@ -101,7 +126,6 @@ func (s *RepairManifestService) Repair(ctx context.Context, path string, opts Re
 	if opts.HistoryMode != "" && !opts.HistoryMode.IsValid() {
 		return RepairManifestResult{}, fmt.Errorf("invalid history mode: %s", opts.HistoryMode)
 	}
-
 	detected, err := s.store.DetectFormat(ctx, absPath)
 	if err != nil {
 		return RepairManifestResult{}, err
@@ -117,11 +141,8 @@ func (s *RepairManifestService) Repair(ctx context.Context, path string, opts Re
 		previous := file.Manifest
 		result.Previous = &previous
 	}
-
 	if !plan.write {
-		result.Action = RepairUnchanged
-		result.Manifest = file.Manifest
-		result.Warnings = plan.conflicts
+		result.Action, result.Manifest, result.Warnings = RepairUnchanged, file.Manifest, plan.conflicts
 		return result, nil
 	}
 	if len(plan.undecided) > 0 {
@@ -130,7 +151,6 @@ func (s *RepairManifestService) Repair(ctx context.Context, path string, opts Re
 	if len(plan.conflicts) > 0 && !opts.Force {
 		return result, fmt.Errorf("%w: %s", ErrRepairNeedsForce, strings.Join(plan.conflicts, "; "))
 	}
-
 	if err := s.store.ReplaceManifest(ctx, absPath, plan.manifest); err != nil {
 		return result, err
 	}
@@ -142,6 +162,7 @@ func (s *RepairManifestService) Repair(ctx context.Context, path string, opts Re
 	return result, nil
 }
 
+// manifestRepairPlan is what Repair decided before acting.
 type manifestRepairPlan struct {
 	manifest domain.Manifest
 	// write is false when db.yaml already declares exactly this.
@@ -155,75 +176,70 @@ type manifestRepairPlan struct {
 	dropped []string
 }
 
+// planManifestRepair decides the manifest Repair writes and what stands in
+// its way. A contradiction names the resolved values and those of the
+// documents or db.yaml; a field of db.yaml that did not parse reads
+// "unreadable", and contradicts nothing.
+//
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(P) | Space: O(P), with P as in Repair.
 func planManifestRepair(absPath string, detected DetectedFormat, file ManifestFile, opts RepairManifestOptions) manifestRepairPlan {
 	var declared domain.Manifest
 	if file.Exists {
 		declared = file.Manifest
 	}
+	layout, layoutDefault := pickFormat(opts.StreamLayout, detected.Found, detected.Layout, declared.StreamLayout, domain.DefaultStreamLayout)
+	mode, modeDefault := pickFormat(opts.HistoryMode, detected.Found, detected.HistoryMode, declared.HistoryMode, domain.DefaultHistoryMode)
 
-	plan := manifestRepairPlan{}
-	layout := pickFormatValue(string(opts.StreamLayout), detected.Found, string(detected.Layout), string(declared.StreamLayout), string(domain.DefaultStreamLayout))
-	mode := pickFormatValue(string(opts.HistoryMode), detected.Found, string(detected.HistoryMode), string(declared.HistoryMode), string(domain.DefaultHistoryMode))
-
+	var plan manifestRepairPlan
 	if detected.Ambiguous {
-		if layout.fromDefault {
+		if layoutDefault {
 			plan.undecided = append(plan.undecided, "stream layout")
 		}
-		if mode.fromDefault {
+		if modeDefault {
 			plan.undecided = append(plan.undecided, "history mode")
 		}
 		plan.conflicts = append(plan.conflicts, "the documents mix stream formats ("+detected.Detail+")")
 	}
-	if detected.Found {
-		if layout.value != string(detected.Layout) || mode.value != string(detected.HistoryMode) {
-			plan.conflicts = append(plan.conflicts, fmt.Sprintf("%s/%s contradicts the documents on %s (%s/%s)", layout.value, mode.value, detected.Ref, detected.Layout, detected.HistoryMode))
-		}
+	if detected.Found && (layout != detected.Layout || mode != detected.HistoryMode) {
+		plan.conflicts = append(plan.conflicts, fmt.Sprintf("%s/%s contradicts the documents on %s (%s/%s)", layout, mode, detected.Ref, detected.Layout, detected.HistoryMode))
 	}
-	if (declared.StreamLayout != "" && layout.value != string(declared.StreamLayout)) ||
-		(declared.HistoryMode != "" && mode.value != string(declared.HistoryMode)) {
-		plan.conflicts = append(plan.conflicts, fmt.Sprintf("%s/%s contradicts db.yaml (%s/%s)", layout.value, mode.value, orUnreadable(declared.StreamLayout), orUnreadable(declared.HistoryMode)))
+	if (declared.StreamLayout != "" && layout != declared.StreamLayout) || (declared.HistoryMode != "" && mode != declared.HistoryMode) {
+		plan.conflicts = append(plan.conflicts, fmt.Sprintf("%s/%s contradicts db.yaml (%s/%s)", layout, mode, orUnreadable(declared.StreamLayout), orUnreadable(declared.HistoryMode)))
 	}
-
-	plan.write = !file.Exists || len(file.Problems) > 0 ||
-		layout.value != string(declared.StreamLayout) || mode.value != string(declared.HistoryMode)
+	plan.write = !file.Exists || len(file.Problems) > 0 || layout != declared.StreamLayout || mode != declared.HistoryMode
 	for _, problem := range file.Problems {
 		plan.dropped = append(plan.dropped, "rewrote unreadable db.yaml field: "+problem)
 	}
 
-	manifest := domain.Manifest{Name: filepath.Base(absPath)}
-	if file.Exists {
-		// Keep identity and migration bookkeeping: losing applied_migrations
-		// would make `migrate apply` replay migrations.
-		manifest = declared
-		if strings.TrimSpace(manifest.Name) == "" {
-			manifest.Name = filepath.Base(absPath)
-		}
+	plan.manifest = declared
+	if strings.TrimSpace(plan.manifest.Name) == "" {
+		plan.manifest.Name = filepath.Base(absPath)
 	}
-	manifest.Version = max(manifest.Version, domain.ManifestVersion)
-	manifest.StreamLayout = domain.StreamLayout(layout.value)
-	manifest.HistoryMode = domain.HistoryMode(mode.value)
-	plan.manifest = manifest
+	plan.manifest.Version = max(plan.manifest.Version, domain.ManifestVersion)
+	plan.manifest.StreamLayout, plan.manifest.HistoryMode = layout, mode
 	return plan
 }
 
-type formatValue struct {
-	value       string
-	fromDefault bool
-}
-
-func pickFormatValue(explicit string, detectedFound bool, detected, declared, fallback string) formatValue {
+// pickFormat returns the first source of a format field that has a value, in
+// Repair's order of precedence: explicit, then detected when the documents
+// were found, then declared, then fallback; fromDefault reports the last
+// case.
+func pickFormat[T ~string](explicit T, found bool, detected, declared, fallback T) (value T, fromDefault bool) {
 	switch {
 	case explicit != "":
-		return formatValue{value: explicit}
-	case detectedFound:
-		return formatValue{value: detected}
+		return explicit, false
+	case found:
+		return detected, false
 	case declared != "":
-		return formatValue{value: declared}
-	default:
-		return formatValue{value: fallback, fromDefault: true}
+		return declared, false
 	}
+	return fallback, true
 }
 
+// orUnreadable prints a db.yaml field that did not parse, which is empty, as
+// "unreadable".
 func orUnreadable[T ~string](value T) string {
 	if value == "" {
 		return "unreadable"
