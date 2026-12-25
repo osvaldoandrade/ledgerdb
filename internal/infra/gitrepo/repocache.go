@@ -38,6 +38,13 @@ import (
 // acquireRepo/release. Network operations (fetch, push, clone) must not use the
 // cache; they open their own handle so they never hold the lock during network
 // I/O.
+//
+// Invariants: key and closeIdle never change once the handle is cached;
+// repo is nil until the first acquireRepo opens it and again after
+// invalidateRepo; storage is nil whenever repo is, and also when repo does
+// not use filesystem storage.
+// Concurrency: mu guards repo and storage, and everything read through
+// them.
 type repoHandle struct {
 	mu      sync.Mutex
 	key     string
@@ -52,6 +59,21 @@ type repoHandle struct {
 // acquireRepo returns the handle of rt for repoPath, locked for exclusive use
 // by the caller. release must be called exactly once when the caller no
 // longer touches the repository or any object read through it.
+//
+// Guarantees: the handle sees the packs on disk as they are now: a handle
+// opened earlier reloads its pack indexes when the set of pack files changed
+// since its last operation (refreshPacks).
+// Errors: "open git repo: empty path" for a blank path; "open git repo: ..."
+// wrapping git.ErrRepositoryNotExists when repoPath holds no repository,
+// and the cause otherwise (see openStableRepo). On error nothing is held.
+// Concurrency: takes the cache lock of rt for a map lookup, then the
+// handle's mutex until release: the operations of one runtime on one path
+// run one at a time. With the uncached hook every call gets a handle of its
+// own and holds no lock.
+//
+// Time: O(p·log p) | Space: O(p), where p is the number of files in
+// objects/pack, which refreshPacks lists on every call; the first call on a
+// path also opens the repository.
 func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error) {
 	key, err := repoCacheKey(repoPath)
 	if err != nil {
@@ -117,6 +139,14 @@ func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error)
 // wrapper. It returns nil when the repository does not use filesystem storage.
 // The storage reports to the hooks of rt, and reads every object through
 // go-git when rt's goGitOnly switch is on.
+//
+// Requires: repo was just opened and nothing else uses it yet.
+// Guarantees: the direct reader is on only for an objects directory of the
+// operating system's filesystem, and it knows whether alternates exist, so
+// that a miss in the local packs is final only without them.
+//
+// Time: O(1) | Space: O(1): two stat calls; the object cache it creates is
+// bounded by go-git's default size.
 func (rt *Runtime) installReindexingStorage(repo *git.Repository) *reindexingStorage {
 	fsStorage, ok := repo.Storer.(*filesystem.Storage)
 	if !ok {
@@ -138,6 +168,12 @@ func (rt *Runtime) installReindexingStorage(repo *git.Repository) *reindexingSto
 
 // osObjectsDir returns the objects directory of a storage backed by the
 // operating system's filesystem (not an in-memory one).
+//
+// Guarantees: false when fs is not the operating system's or objects/ is not
+// a directory there; the direct pack reader needs both.
+//
+// Time: O(w) | Space: O(1), where w is the number of wrappers around fs; one
+// stat call.
 func osObjectsDir(fs billy.Filesystem) (string, bool) {
 	if !isOSFilesystem(fs) {
 		return "", false
@@ -151,6 +187,12 @@ func osObjectsDir(fs billy.Filesystem) (string, bool) {
 
 // isOSFilesystem reports whether fs reads the operating system's filesystem
 // at fs.Root(): osfs (bound or chrooted), possibly wrapped by stableDirFS.
+//
+// Why it unwraps: go-billy and openStableRepo stack wrappers that keep the
+// root; any other filesystem may map paths elsewhere, so the direct reader
+// must not trust its root.
+//
+// Time: O(w) | Space: O(1), where w is the number of wrappers around fs.
 func isOSFilesystem(fs billy.Basic) bool {
 	for {
 		switch v := fs.(type) {
@@ -168,7 +210,11 @@ func isOSFilesystem(fs billy.Basic) bool {
 	}
 }
 
-// maxOpenPackDescriptors bounds the packfiles a cached handle keeps open.
+// maxOpenPackDescriptors bounds the packfiles go-git keeps open in a cached
+// handle: past it, go-git closes the one it opened first, and reopens a
+// closed one when a read needs it. It bounds go-git's own pack reads
+// (fallbacks, and the storer methods reindexingStorage does not override);
+// the direct reader has a bound of its own.
 const maxOpenPackDescriptors = 16
 
 // SetClosePackFilesWhenIdle makes the handles of rt close their pack files
@@ -179,11 +225,21 @@ const maxOpenPackDescriptors = 16
 // its own (compaction, maintenance) after closing them. Tests on Windows turn
 // it on: Windows cannot remove a temporary repository whose files a cached
 // handle keeps open.
+//
+// Concurrency: an atomic store; operations releasing a handle afterwards see
+// the new value.
 func (rt *Runtime) SetClosePackFilesWhenIdle(enabled bool) { rt.closeIdle.Store(enabled) }
 
 // closePackDescriptors closes the packfiles a cached handle keeps open. The
 // storage reopens them on demand. Maintenance calls it while holding the
 // handle so Windows can delete packs that repack/gc replace.
+//
+// Requires: the caller holds the handle of repo (or repo is its own).
+// Guarantees: errors closing a file are dropped: the descriptor is gone
+// either way, and the next lookup reopens what it needs.
+//
+// Time: O(f) | Space: O(1), where f is the number of files the storage and
+// the direct reader keep open.
 func closePackDescriptors(repo *git.Repository) {
 	if wrapped, ok := repo.Storer.(*reindexingStorage); ok && wrapped.packs != nil {
 		_ = wrapped.packs.Close()
@@ -212,6 +268,12 @@ func closePackDescriptors(repo *git.Repository) {
 // reloaded and the lookup is retried, for as long as the set keeps changing
 // (at most maxPackRefreshes times, like the direct reader's rescans). All
 // access to a cached handle happens under the handle mutex.
+//
+// Invariants: packs and objectsDir are set together, or neither is (go-git
+// reads every object); stamp is storagePackStamp of the pack files when
+// go-git last loaded its indexes.
+// Concurrency: every method requires the handle's mutex (see repoHandle);
+// only the counters may be read without it.
 type reindexingStorage struct {
 	*filesystem.Storage
 	stamp string
@@ -229,6 +291,16 @@ type reindexingStorage struct {
 }
 
 // EncodedObject implements storer.EncodedObjectStorer.
+//
+// Errors: plumbing.ErrObjectNotFound when no pack and no loose file holds h,
+// or when it holds h with a type other than t (t = plumbing.AnyObject takes
+// any); go-git's error when the lookup fell back to it.
+// Requires: the handle's mutex.
+//
+// Time: O(p·log n + d) | Space: O(d), where p is the number of packs, n the
+// number of objects of the largest and d the size of the object and of its
+// delta bases (see packread.Reader.Object); a fallback adds go-git's lookup
+// and at most maxPackRefreshes reloads of its indexes.
 func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
 	if s.packs != nil {
 		obj, err := s.directObject(h)
@@ -262,7 +334,10 @@ func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 // the indexes it had just reloaded deleted as well.
 const maxPackRefreshes = 8
 
-// fellBack counts a lookup the direct reader handed to go-git.
+// fellBack counts a lookup the direct reader handed to go-git and reports it
+// to the fallback hook.
+//
+// Requires: the handle's mutex, for the hook; the counter is atomic.
 func (s *reindexingStorage) fellBack(h plumbing.Hash, err error) {
 	s.fallbacks.Add(1)
 	if hook := s.hooks.fallback; hook != nil {
@@ -274,6 +349,8 @@ func (s *reindexingStorage) fellBack(h plumbing.Hash, err error) {
 // stale pack list explains: the object is in a pack added since the list was
 // loaded, or the pack the list points to was deleted by a repack, a gc or a
 // compaction (go-git reopens packs by name when it closed them).
+//
+// Time: O(d) | Space: O(1), where d is the depth of err's wrapping chain.
 func packsMayHaveChanged(err error) bool {
 	return errors.Is(err, plumbing.ErrObjectNotFound) || errors.Is(err, dotgit.ErrPackfileNotFound)
 }
@@ -283,6 +360,17 @@ func packsMayHaveChanged(err error) bool {
 // stores its objects in a pack even when a loose copy exists, so a loose copy
 // an older non-syncing writer left torn by a power loss is shadowed by the
 // intact packed one.
+//
+// Requires: s.packs is set, and the caller holds the handle's mutex.
+// Guarantees: an object read from a pack enters the object cache, so the
+// next read of it costs a map lookup.
+// Errors: plumbing.ErrObjectNotFound when neither a pack nor a loose file
+// holds h; packread's other errors as they are (unsupported or corrupt data),
+// which make the caller fall back to go-git; go-git's errors for a loose
+// object.
+//
+// Time: O(p·log n + d) | Space: O(d), as for EncodedObject; a cached object
+// costs O(1), a miss in the packs one lstat.
 func (s *reindexingStorage) directObject(h plumbing.Hash) (plumbing.EncodedObject, error) {
 	if obj, ok := s.objects.Get(h); ok {
 		return obj, nil
@@ -306,6 +394,14 @@ func (s *reindexingStorage) directObject(h plumbing.Hash) (plumbing.EncodedObjec
 // HasEncodedObject implements storer.EncodedObjectStorer. It never answers
 // from the object cache: writers use it to decide whether an object must be
 // written, so it must reflect what is on disk.
+//
+// Errors: plumbing.ErrObjectNotFound when no pack index and no loose file
+// lists h; go-git's error when the lookup fell back to it.
+// Requires: the handle's mutex.
+//
+// Time: O(p·log n) | Space: O(1), where p is the number of packs and n the
+// number of objects of the largest; a fallback adds go-git's lookup and at
+// most maxPackRefreshes reloads of its indexes.
 func (s *reindexingStorage) HasEncodedObject(h plumbing.Hash) error {
 	if s.packs != nil {
 		found, err := s.packs.Has(h)
@@ -326,7 +422,14 @@ func (s *reindexingStorage) HasEncodedObject(h plumbing.Hash) error {
 	return err
 }
 
-// EncodedObjectSize implements storer.EncodedObjectSizer.
+// EncodedObjectSize implements storer.EncodedObjectSizer. The direct reader
+// answers it by reading the whole object, which then sits in the object
+// cache for the read that usually follows.
+//
+// Errors: those of EncodedObject.
+// Requires: the handle's mutex.
+//
+// Time: O(p·log n + d) | Space: O(d), as for EncodedObject.
 func (s *reindexingStorage) EncodedObjectSize(h plumbing.Hash) (int64, error) {
 	if s.packs != nil {
 		obj, err := s.directObject(h)
@@ -345,6 +448,13 @@ func (s *reindexingStorage) EncodedObjectSize(h plumbing.Hash) (int64, error) {
 	return size, err
 }
 
+// isLoose reports whether objects/<xx>/<rest> exists for h. Any error, a
+// missing file included, counts as absent: go-git, which reads the file,
+// reports what is wrong with it.
+//
+// Requires: s.objectsDir is set.
+//
+// Time: O(1) | Space: O(1): one lstat call.
 func (s *reindexingStorage) isLoose(h plumbing.Hash) bool {
 	hex := h.String()
 	_, err := os.Lstat(filepath.Join(s.objectsDir, hex[:2], hex[2:]))
@@ -353,6 +463,14 @@ func (s *reindexingStorage) isLoose(h plumbing.Hash) bool {
 
 // refreshPacks reloads the pack indexes when the packfiles on disk changed and
 // reports whether it did.
+//
+// Guarantees: go-git and the direct reader both see the new set; the direct
+// reader keeps the packs that did not change open. An error refreshing the
+// direct reader is dropped: its next lookup lists the directory again.
+// Requires: the handle's mutex.
+//
+// Time: O(p·log p) | Space: O(p), where p is the number of files in
+// objects/pack; a reload adds the direct reader's listing.
 func (s *reindexingStorage) refreshPacks() bool {
 	stamp := storagePackStamp(s.Storage)
 	if stamp == s.stamp {
@@ -370,6 +488,10 @@ func (s *reindexingStorage) refreshPacks() bool {
 
 // fsStorageOf returns the filesystem storage behind a repository handle,
 // unwrapping the cache's reindexing wrapper.
+//
+// Guarantees: false for any other storage (an in-memory repository).
+//
+// Time: O(1) | Space: O(1).
 func fsStorageOf(repo *git.Repository) (*filesystem.Storage, bool) {
 	switch storage := repo.Storer.(type) {
 	case *reindexingStorage:
@@ -383,6 +505,16 @@ func fsStorageOf(repo *git.Repository) (*filesystem.Storage, bool) {
 
 // invalidateRepo drops the handle rt caches for repoPath. Use it after
 // replacing or deleting a repository directory (restore, re-clone).
+//
+// Guarantees: the next acquireRepo of the path opens the repository again;
+// the files the old handle kept open are closed. A path that has no cache key
+// (blank, or unresolvable) has no handle, and is ignored.
+// Concurrency: takes the cache lock of rt for the lookup, then the handle's
+// mutex, so it waits for the operation in progress on the path; never both
+// at once.
+//
+// Time: O(f) | Space: O(1), where f is the number of files the handle keeps
+// open.
 func (rt *Runtime) invalidateRepo(repoPath string) {
 	key, err := repoCacheKey(repoPath)
 	if err != nil {
@@ -403,6 +535,17 @@ func (rt *Runtime) invalidateRepo(repoPath string) {
 	handle.mu.Unlock()
 }
 
+// repoCacheKey returns the key of repoPath in the handle cache: the
+// absolute, cleaned path, trimmed of surrounding blanks.
+//
+// Guarantees: two spellings of one directory share a key when they resolve
+// to the same absolute path; symbolic links are not resolved, so a link and
+// its target are two keys, and two handles.
+// Errors: "open git repo: empty path" for a blank path; "open git repo: ..."
+// wrapping the error of filepath.Abs.
+//
+// Time: O(l) | Space: O(l), where l is len(repoPath); a relative path costs
+// one getcwd.
 func repoCacheKey(repoPath string) (string, error) {
 	repoPath = strings.TrimSpace(repoPath)
 	if repoPath == "" {
@@ -422,6 +565,12 @@ func repoCacheKey(repoPath string) (string, error) {
 // place. A reindex in between sees a missing pack or a half-written index and
 // keeps it until the next Reindex, so any later change to either file must
 // trigger one.
+//
+// Guarantees: "" when objects/pack cannot be read; a file that disappears
+// while it is listed is left out, and the next call sees the change.
+//
+// Time: O(p·log p) | Space: O(p), where p is the number of files in
+// objects/pack: one directory read, one lstat per .pack and .idx, a sort.
 func storagePackStamp(storage *filesystem.Storage) string {
 	packDir := storage.Filesystem().Join("objects", "pack")
 	root := storage.Filesystem().Root()

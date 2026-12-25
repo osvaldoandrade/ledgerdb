@@ -57,6 +57,12 @@ type packOnDisk struct {
 // listPacks returns the packs under packDir that have an index and are not
 // kept (.keep, .promisor) or cruft packs (.mtimes: unreachable objects with
 // their own expiry times, which a merge would reset), sorted by size.
+//
+// Guarantees: nil and no error when packDir does not exist; a pack removed
+// while it is listed is left out.
+// Errors: the error reading packDir, as it is.
+//
+// Time: O(e·log e) | Space: O(e), where e is the number of files in packDir.
 func listPacks(packDir string) ([]packOnDisk, error) {
 	entries, err := os.ReadDir(packDir)
 	if err != nil {
@@ -87,7 +93,9 @@ func listPacks(packDir string) ([]packOnDisk, error) {
 }
 
 // countPackFiles counts pack-*.pack names without stat calls (the per-write
-// trigger check).
+// trigger check). An unreadable directory counts as empty.
+//
+// Time: O(e) | Space: O(e), where e is the number of files in packDir.
 func countPackFiles(packDir string) int {
 	entries, err := os.ReadDir(packDir)
 	if err != nil {
@@ -105,6 +113,12 @@ func countPackFiles(packDir string) int {
 // selectGeometricRollup returns the packs (among those below
 // compactMaxPackBytes, sorted by size) to merge so the remaining ones form a
 // geometric progression with factor 2. It follows git's geometry_find_split.
+//
+// Requires: packs sorted by size, smallest first (listPacks).
+// Guarantees: a prefix of the small packs of at least two packs, or nil
+// when the small packs already form the progression.
+//
+// Time: O(n) | Space: O(n), where n is len(packs).
 func selectGeometricRollup(packs []packOnDisk) []packOnDisk {
 	var candidates []packOnDisk
 	for _, p := range packs {
@@ -145,6 +159,21 @@ func selectGeometricRollup(packs []packOnDisk) []packOnDisk {
 // compaction is running, the next write tries again. Errors are not reported
 // to the writer (its data is safe in its own pack); a failed merge leaves
 // every pack in place.
+//
+// Guarantees: it returns the number of packs it deleted; the merged pack is
+// in place (and, synced, ordered) before the first deletion. A pack it
+// cannot delete stays, whole, for a later compaction (see removePacks).
+// Errors: the errors of tryCompactionLock, listPacks and mergePacks; a
+// repository lock it cannot take, busy or not, and a busy compaction lock
+// are (0, nil).
+// Concurrency: holds the repository lock shared and the compaction lock
+// exclusively, both without waiting, so it runs beside writers and readers
+// but never beside maintenance or another compaction; on Windows it also
+// takes the handle of repoPath to close its files before deleting.
+//
+// Time: O(e·log e + M) | Space: O(e + m), where e is the number of files in
+// objects/pack, M the bytes of the packs merged and m their objects; below
+// the trigger it costs one directory read.
 func (rt *Runtime) compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool) (int, error) {
 	packDir := filepath.Join(gitDir, "objects", "pack")
 	if countPackFiles(packDir) < compactTriggerPacks {
@@ -202,6 +231,8 @@ func (rt *Runtime) compactPacksIfDue(ctx context.Context, repoPath, gitDir strin
 // its index (see removePack), until a later compaction merges it again and
 // deletes it: its objects are also in the merged pack, and an object stored
 // in two packs is harmless.
+//
+// Time: O(n) | Space: O(1), where n is len(packs).
 func (rt *Runtime) removePacks(packs []packOnDisk) int {
 	removed := 0
 	for _, p := range packs {
@@ -218,12 +249,18 @@ func (rt *Runtime) removePacks(packs []packOnDisk) int {
 // never adds to the latency of the write that triggered it; one-shot CLI
 // processes compact inline before exiting. Call WaitBackgroundCompaction
 // before the process (or a test) removes the repository.
+//
+// Concurrency: an atomic store; writes that finish afterwards see the new
+// value. Compactions already scheduled run to their end.
 func (rt *Runtime) SetBackgroundCompaction(enabled bool) {
 	rt.background.Store(enabled)
 }
 
 // WaitBackgroundCompaction blocks until the compactions rt scheduled
 // finished.
+//
+// Concurrency: safe from any goroutine; a compaction scheduled while it
+// waits is waited for too.
 func (rt *Runtime) WaitBackgroundCompaction() {
 	rt.compactions.wg.Wait()
 }
@@ -231,6 +268,18 @@ func (rt *Runtime) WaitBackgroundCompaction() {
 // scheduleCompaction runs compactPacksIfDue for repoPath on a background
 // goroutine, at most one per repository: a request while one runs makes it
 // run once more when it finishes.
+//
+// Guarantees: every request is followed by a compaction that starts after
+// it, so the write that made the last request is never left uncompacted.
+// Concurrency: takes the compaction registry's lock of rt briefly. The
+// goroutine belongs to rt: the wait group counts it, and
+// WaitBackgroundCompaction and Close await its end.
+// Why it cannot be cancelled: a compaction never waits for a lock and works
+// on a bounded set of packs, and abandoning a merge halfway would only throw
+// its work away, so the owner waits for it instead.
+//
+// Time: O(1) | Space: O(1) for the caller; the goroutine costs what
+// compactPacksIfDue costs, once per round.
 func (rt *Runtime) scheduleCompaction(repoPath, gitDir string, synced bool) {
 	rt.compactions.Lock()
 	if rt.compactions.running[repoPath] {
@@ -257,8 +306,20 @@ func (rt *Runtime) scheduleCompaction(repoPath, gitDir string, synced bool) {
 	}()
 }
 
+// compactionLock is a held compaction lock: an exclusive advisory lock on
+// ledgerdb-compact.lock in the git directory, which two compactions, in any
+// processes, never hold together. Like ledgerdb.lock, the file is never
+// removed.
 type compactionLock struct{ file *os.File }
 
+// tryCompactionLock takes the compaction lock of gitDir without waiting.
+//
+// Guarantees: (nil, false, nil) when another compaction holds it; the file
+// is created empty when missing.
+// Errors: "open compaction lock: ..." wrapping the error of the open; the
+// error of the lock call, as it is.
+//
+// Time: O(1) | Space: O(1): two or three system calls.
 func tryCompactionLock(gitDir string) (*compactionLock, bool, error) {
 	f, err := os.OpenFile(filepath.Join(gitDir, compactLockFile), os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
@@ -272,6 +333,10 @@ func tryCompactionLock(gitDir string) (*compactionLock, bool, error) {
 	return &compactionLock{file: f}, true, nil
 }
 
+// release unlocks and closes the compaction lock. Errors are dropped:
+// closing the file releases the lock either way.
+//
+// Time: O(1) | Space: O(1): two system calls.
 func (l *compactionLock) release() {
 	_ = unlockFile(l.file)
 	_ = l.file.Close()
@@ -284,33 +349,39 @@ type mergeEntry struct {
 	crc    uint32
 }
 
+// mergeSource is a pack being merged, with its index entries sorted by
+// offset: the order of its entries in the pack, in which they are copied.
+type mergeSource struct {
+	pack    packOnDisk
+	entries []packread.IndexEntry
+}
+
 // mergePacks writes one pack holding every object of packs and returns its
 // base path. The sources are not touched; the caller deletes them once the
 // merged pack is in place (in synced durability it is persisted, and its
 // renames ordered, before mergePacks returns).
+//
+// Guarantees: a failure before the renames removes the temporary files
+// (best effort: Windows refuses to delete a read-only file); a failed rename
+// of the index leaves its temporary file, and a failed rename of the pack
+// leaves the index in place, which readers skip without its pack; a failed
+// flush comes after both renames.
+// Errors: those of readMergeSources and writeMergedPack; "merged pack would
+// hold too many objects"; "create pack file: ...", "sync pack file: ...",
+// "close pack file: ...", "protect pack file: ...", "flush pack: ...",
+// "sync pack directory: ..." wrapping their cause; those of
+// writeTempPackFile and renameIntoPlace.
+// Concurrency: see compactPacksIfDue, which holds the locks it needs.
+//
+// Time: O(M + m·log m) | Space: O(m), where M is the total size of the
+// packs and m the number of their objects.
 func mergePacks(gitDir string, packs []packOnDisk, sync bool, ops durabilityOps) (string, error) {
 	packDir := filepath.Join(gitDir, "objects", "pack")
-	type source struct {
-		pack    packOnDisk
-		entries []packread.IndexEntry // sorted by offset
+	sources, objects, err := readMergeSources(packs)
+	if err != nil {
+		return "", err
 	}
-	sources := make([]source, 0, len(packs))
-	unique := make(map[plumbing.Hash]struct{})
-	for _, p := range packs {
-		entries, checksum, err := packread.ReadIndexEntries(p.base + ".idx")
-		if err != nil {
-			return "", fmt.Errorf("read %s: %w", filepath.Base(p.base), err)
-		}
-		if err := checkPackTrailer(p.base+".pack", checksum); err != nil {
-			return "", err
-		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Offset < entries[j].Offset })
-		for _, e := range entries {
-			unique[e.Hash] = struct{}{}
-		}
-		sources = append(sources, source{pack: p, entries: entries})
-	}
-	if len(unique) > 1<<32-1 {
+	if objects > 1<<32-1 {
 		return "", errors.New("merged pack would hold too many objects")
 	}
 
@@ -326,35 +397,9 @@ func mergePacks(gitDir string, packs []packOnDisk, sync bool, ops durabilityOps)
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	sum := sha1.New() //nolint:gosec // pack trailer
-	out := &countingWriter{w: bufio.NewWriterSize(io.MultiWriter(tmp, sum), 256<<10)}
-	var header [12]byte
-	copy(header[:], "PACK")
-	binary.BigEndian.PutUint32(header[4:], 2)
-	binary.BigEndian.PutUint32(header[8:], uint32(len(unique)))
-	if _, err := out.Write(header[:]); err != nil {
+	checksum, merged, err := writeMergedPack(tmp, filepath.Join(gitDir, "objects"), sources, objects)
+	if err != nil {
 		return "", err
-	}
-
-	reader := packread.NewReader(filepath.Join(gitDir, "objects"))
-	defer func() { _ = reader.Close() }()
-	written := make(map[plumbing.Hash]struct{}, len(unique))
-	merged := make([]mergeEntry, 0, len(unique))
-	for _, src := range sources {
-		if err := copyPackEntries(out, src.pack, src.entries, reader, written, &merged); err != nil {
-			return "", err
-		}
-	}
-	if len(merged) != len(unique) {
-		return "", fmt.Errorf("merged %d objects, expected %d", len(merged), len(unique))
-	}
-	if err := out.w.(*bufio.Writer).Flush(); err != nil {
-		return "", fmt.Errorf("write pack file: %w", err)
-	}
-	var checksum plumbing.Hash
-	copy(checksum[:], sum.Sum(nil))
-	if _, err := tmp.Write(checksum[:]); err != nil {
-		return "", fmt.Errorf("write pack file: %w", err)
 	}
 	if sync {
 		if err := ops.writeout(tmp); err != nil {
@@ -368,8 +413,7 @@ func mergePacks(gitDir string, packs []packOnDisk, sync bool, ops durabilityOps)
 		return "", fmt.Errorf("protect pack file: %w", err)
 	}
 
-	idx := encodePackIndex(merged, checksum)
-	tmpIdx, err := writeTempPackFile(packDir, "tmp_idx_", idx, sync, ops)
+	tmpIdx, err := writeTempPackFile(packDir, "tmp_idx_", encodePackIndex(merged, checksum), sync, ops)
 	if err != nil {
 		return "", err
 	}
@@ -399,9 +443,93 @@ func mergePacks(gitDir string, packs []packOnDisk, sync bool, ops durabilityOps)
 	return base, nil
 }
 
+// readMergeSources reads the index of every pack, checks that each pack is
+// the one its index describes, and counts the distinct objects of them all.
+//
+// Errors: "read <pack>: ..." wrapping an error reading an index; the errors
+// of checkPackTrailer.
+//
+// Time: O(m·log m) | Space: O(m), where m is the number of objects of the
+// packs.
+func readMergeSources(packs []packOnDisk) ([]mergeSource, int, error) {
+	sources := make([]mergeSource, 0, len(packs))
+	unique := make(map[plumbing.Hash]struct{})
+	for _, p := range packs {
+		entries, checksum, err := packread.ReadIndexEntries(p.base + ".idx")
+		if err != nil {
+			return nil, 0, fmt.Errorf("read %s: %w", filepath.Base(p.base), err)
+		}
+		if err := checkPackTrailer(p.base+".pack", checksum); err != nil {
+			return nil, 0, err
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Offset < entries[j].Offset })
+		for _, e := range entries {
+			unique[e.Hash] = struct{}{}
+		}
+		sources = append(sources, mergeSource{pack: p, entries: entries})
+	}
+	return sources, len(unique), nil
+}
+
+// writeMergedPack streams to tmp a version 2 pack that holds every object of
+// sources once: the header, the entries in the order of the sources, and the
+// SHA-1 trailer. It returns the trailer and the entries of the index.
+//
+// Requires: objects is the number of distinct objects of sources
+// (readMergeSources).
+// Errors: "merged <n> objects, expected <objects>" when the copies do not
+// add up; "write pack file: ..." wrapping a write error; the errors of
+// copyPackEntries.
+//
+// Time: O(M) | Space: O(m), where M is the total size of the sources and m
+// the number of objects; writes go through a 256 KiB buffer.
+func writeMergedPack(tmp *os.File, objectsDir string, sources []mergeSource, objects int) (plumbing.Hash, []mergeEntry, error) {
+	sum := sha1.New() //nolint:gosec // pack trailer
+	buf := bufio.NewWriterSize(io.MultiWriter(tmp, sum), 256<<10)
+	out := &countingWriter{w: buf}
+	header := packHeader(uint32(objects))
+	if _, err := out.Write(header[:]); err != nil {
+		return plumbing.ZeroHash, nil, err
+	}
+
+	reader := packread.NewReader(objectsDir)
+	defer func() { _ = reader.Close() }()
+	written := make(map[plumbing.Hash]struct{}, objects)
+	merged := make([]mergeEntry, 0, objects)
+	for _, src := range sources {
+		if err := copyPackEntries(out, src.pack, src.entries, reader, written, &merged); err != nil {
+			return plumbing.ZeroHash, nil, err
+		}
+	}
+	if len(merged) != objects {
+		return plumbing.ZeroHash, nil, fmt.Errorf("merged %d objects, expected %d", len(merged), objects)
+	}
+	if err := buf.Flush(); err != nil {
+		return plumbing.ZeroHash, nil, fmt.Errorf("write pack file: %w", err)
+	}
+	var checksum plumbing.Hash
+	copy(checksum[:], sum.Sum(nil))
+	if _, err := tmp.Write(checksum[:]); err != nil {
+		return plumbing.ZeroHash, nil, fmt.Errorf("write pack file: %w", err)
+	}
+	return checksum, merged, nil
+}
+
 // copyPackEntries appends the objects of one source pack that are not merged
 // yet. Whole-object entries are copied byte for byte (after checking their
 // CRC32); delta entries are resolved through reader and stored whole.
+//
+// Requires: entries are the index entries of src, sorted by offset.
+// Guarantees: each object is written once across calls (written records
+// them) and gets its entry in merged.
+// Errors: "pack <name>: entry <hash> at <offset> does not follow <pos>" when
+// the index does not tile the pack; "pack <name>: object <hash> fails its
+// CRC check"; "read pack <name>: ..." and "resolve <hash>: ..." wrapping
+// their cause; open, stat, write and compression errors as they are.
+//
+// Time: O(B + D) | Space: O(L), where B is the size of src, D the size of
+// the objects its deltas resolve to, and L the size of its largest entry or
+// resolved object.
 func copyPackEntries(out *countingWriter, src packOnDisk, entries []packread.IndexEntry, reader *packread.Reader,
 	written map[plumbing.Hash]struct{}, merged *[]mergeEntry) error {
 	f, err := os.Open(src.base + ".pack")
@@ -469,6 +597,12 @@ func copyPackEntries(out *countingWriter, src packOnDisk, entries []packread.Ind
 
 // checkPackTrailer verifies that the pack at path ends with checksum (the
 // value its index records), so an index is never paired with another pack.
+//
+// Errors: "pack <name> is truncated" below the 32 bytes of a header and a
+// trailer; "pack <name> does not match its index"; open, stat and read
+// errors as they are.
+//
+// Time: O(1) | Space: O(1): an open, a stat and one read of 20 bytes.
 func checkPackTrailer(path string, checksum plumbing.Hash) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -492,11 +626,18 @@ func checkPackTrailer(path string, checksum plumbing.Hash) error {
 	return nil
 }
 
+// countingWriter counts the bytes written through it: the offset of the next
+// entry of the pack being merged.
 type countingWriter struct {
 	w io.Writer
 	n int64
 }
 
+// Write writes p to the underlying writer and counts what it took.
+//
+// Errors: the underlying writer's, as they are.
+//
+// Time: O(len(p)) | Space: O(1).
 func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	c.n += int64(n)
@@ -505,41 +646,56 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 
 // encodePackIndex builds a version 2 index for entries of the pack whose
 // trailer is checksum.
+//
+// Layout (gitformat-pack(5)): the magic "\377tOc" and the version, 2; the
+// fan-out table, whose entry b counts the ids whose first byte is at most b;
+// the ids in ascending order; their CRC-32s; their offsets on 31 bits, or,
+// with the top bit set, the position of the offset in the table of 64-bit
+// offsets that follows; the pack's checksum; the SHA-1 of everything before.
+//
+// Requires: the hashes of entries are distinct.
+// Guarantees: entries is not modified: the index sorts a copy. Every
+// number is big endian.
+// Why one buffer: its size is known up front (offsets of 2 GiB and more,
+// rare, grow it once), so the index costs one allocation besides the copy.
+//
+// Time: O(n·log n) | Space: O(n), where n is len(entries).
 func encodePackIndex(entries []mergeEntry, checksum plumbing.Hash) []byte {
 	sorted := append([]mergeEntry(nil), entries...)
 	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i].hash[:], sorted[j].hash[:]) < 0 })
-	var idx bytes.Buffer
-	idx.WriteString("\xfftOc")
-	_ = binary.Write(&idx, binary.BigEndian, uint32(2))
 	var fanout [256]uint32
 	for _, e := range sorted {
 		fanout[e.hash[0]]++
 	}
-	for i := 1; i < 256; i++ {
-		fanout[i] += fanout[i-1]
+	idx := make([]byte, 0, 8+4*len(fanout)+28*len(sorted)+2*len(checksum))
+	idx = append(idx, "\xfftOc"...)
+	idx = binary.BigEndian.AppendUint32(idx, 2)
+	var upTo uint32
+	for _, n := range fanout {
+		upTo += n
+		idx = binary.BigEndian.AppendUint32(idx, upTo)
 	}
-	_ = binary.Write(&idx, binary.BigEndian, fanout)
 	for _, e := range sorted {
-		idx.Write(e.hash[:])
+		idx = append(idx, e.hash[:]...)
 	}
 	for _, e := range sorted {
-		_ = binary.Write(&idx, binary.BigEndian, e.crc)
+		idx = binary.BigEndian.AppendUint32(idx, e.crc)
 	}
-	var large []int64
+	var large uint32
 	for _, e := range sorted {
 		if e.offset < 1<<31 {
-			_ = binary.Write(&idx, binary.BigEndian, uint32(e.offset))
+			idx = binary.BigEndian.AppendUint32(idx, uint32(e.offset))
 			continue
 		}
-		_ = binary.Write(&idx, binary.BigEndian, uint32(1<<31|len(large)))
-		large = append(large, e.offset)
+		idx = binary.BigEndian.AppendUint32(idx, 1<<31|large)
+		large++
 	}
-	for _, off := range large {
-		_ = binary.Write(&idx, binary.BigEndian, uint64(off))
+	for _, e := range sorted {
+		if e.offset >= 1<<31 {
+			idx = binary.BigEndian.AppendUint64(idx, uint64(e.offset))
+		}
 	}
-	idx.Write(checksum[:])
-	h := sha1.New() //nolint:gosec // index trailer
-	_, _ = h.Write(idx.Bytes())
-	idx.Write(h.Sum(nil))
-	return idx.Bytes()
+	idx = append(idx, checksum[:]...)
+	sum := sha1.Sum(idx) //nolint:gosec // index trailer
+	return append(idx, sum[:]...)
 }

@@ -22,6 +22,13 @@ import (
 // gave a store made anywhere in the process the same cache; a runtime makes
 // that sharing explicit and lets each test build the process it needs.
 //
+// Invariants: a runtime comes from NewRuntime, which makes its maps and sets
+// its timeouts and flush primitives: in the zero value the first handle
+// cached would panic on a nil map, a contended lock would fail at once with
+// ErrRepoBusy, and the first synced write would call a nil flush primitive.
+// The maps of handles and of compactions are never nil. A handle, once
+// cached, stays cached for the life of the runtime (invalidateRepo empties
+// it, never removes it).
 // Concurrency: every method may be called from any goroutine. The handle
 // cache, the compaction registry, the fetch locks and the git version have
 // locks of their own, and the switches are atomic. The timeouts, the flush
@@ -76,7 +83,9 @@ type Runtime struct {
 	hooks testHooks
 }
 
-// The lock timeouts of a new runtime.
+// The lock timeouts of a new runtime (see Runtime.writeLockTimeout and
+// gcLockTimeout): what a write, and gc, wait for the repository lock before
+// they fail with domain.ErrRepoBusy.
 const (
 	defaultWriteLockTimeout = 30 * time.Second
 	defaultGCLockTimeout    = 2 * time.Minute
@@ -85,6 +94,11 @@ const (
 // testHooks are the points where a test observes or steers a runtime. In
 // production every hook is nil and every switch false, and checking one
 // costs one test of a field.
+//
+// Concurrency: a hook runs on the goroutine of the operation that reaches
+// it, often while the operation holds the handle of its repository or a ref
+// lock, so a hook must not call back into the runtime for the same
+// repository.
 type testHooks struct {
 	// goGitClone runs in place of go-git's clone in cloneMain: tests make
 	// the in-process clone fail with it.
@@ -125,6 +139,9 @@ type testHooks struct {
 // seconds for maintenance and gc up to two minutes for writes, the flush
 // primitives of the platform and no hook.
 //
+// Concurrency: the result is not shared yet; the caller hands it to the
+// values it makes.
+//
 // Time: O(1) | Space: O(1).
 func NewRuntime() *Runtime {
 	rt := &Runtime{
@@ -141,6 +158,11 @@ func NewRuntime() *Runtime {
 // Close waits for the background compactions of the runtime, then closes
 // the pack files every cached handle keeps open. The runtime stays usable:
 // a handle reopens its files on its next operation.
+//
+// Guarantees: when Close returns, no compaction the runtime scheduled before
+// the call is running, and no handle keeps a file open unless an operation
+// acquired it since. Errors closing a file are dropped: the descriptor is
+// gone either way.
 //
 // The owner of a runtime that ends before its process does calls it (the CLI
 // gives each command it executes a runtime of its own, shared by the requests

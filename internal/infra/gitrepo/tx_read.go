@@ -18,6 +18,23 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// LoadHeadTx returns the transaction the HEAD file of streamPath names on
+// main, a stream or a state entry alike, with its path in the tree.
+//
+// Errors: ctx.Err() before anything is read; the errors of acquireRepo;
+// doc.ErrDocNotFound, bare, when main, the HEAD file or the transaction it
+// names does not exist, or HEAD is blank; "read main ref: ...", "read main
+// commit: ..." or "read main tree: ..." wrapping go-git's error; the errors
+// of readTreeFile.
+// Concurrency: holds the handle of the repository for the read; main is
+// resolved once, so the result is one commit's view.
+// Why the HEAD file is read inline: its text, converted to a string that
+// does not escape, stays in a stack buffer (a state entry's HEAD is 16
+// bytes); a helper returning that string would allocate on every read.
+//
+// Time: O(p·log p + T + x) | Space: O(p + T + x), where p is the number of
+// files in objects/pack (see acquireRepo), T the size of the trees on the
+// path to the stream and x the size of the transaction.
 func (s *Store) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (doc.TxBlob, error) {
 	if err := ctx.Err(); err != nil {
 		return doc.TxBlob{}, err
@@ -31,9 +48,6 @@ func (s *Store) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (do
 
 	tree, err := loadMainTree(repo)
 	if err != nil {
-		if errors.Is(err, doc.ErrDocNotFound) {
-			return doc.TxBlob{}, doc.ErrDocNotFound
-		}
 		return doc.TxBlob{}, err
 	}
 
@@ -64,6 +78,20 @@ func (s *Store) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (do
 	return doc.TxBlob{Path: txPath, Bytes: txBytes}, nil
 }
 
+// LoadStreamTxs returns every transaction file of the stream's tx/
+// directory on main, in the tree's order (by name, as git sorts entries),
+// each with its path in the tree. Subdirectories and files without the .txpb
+// extension are skipped.
+//
+// Errors: ctx.Err(), checked before the read and between files; the errors
+// of acquireRepo; doc.ErrDocNotFound, bare, when main, the stream or its tx/
+// directory does not exist; "read main ...: ...", "read stream tree: ..."
+// or "read tx tree: ..." wrapping go-git's error; the errors of readBlob.
+// Concurrency: holds the handle of the repository for the whole read.
+//
+// Time: O(p·log p + T + X) | Space: O(T + X), where p is the number of files
+// in objects/pack, T the size of the trees on the path to tx/ and X the
+// total size of the transactions.
 func (s *Store) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -77,9 +105,6 @@ func (s *Store) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) 
 
 	tree, err := loadMainTree(repo)
 	if err != nil {
-		if errors.Is(err, doc.ErrDocNotFound) {
-			return nil, doc.ErrDocNotFound
-		}
 		return nil, err
 	}
 
@@ -129,6 +154,23 @@ func (s *Store) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) 
 // acquisition and stops as soon as fn asks to, so a reader that only needs the
 // txs after the newest snapshot never touches older blobs. The visiting order
 // is documented on doc.StreamWalker; fn must not call back into the store.
+//
+// Errors: ctx.Err(), checked before the read and before each blob; "invalid
+// walk start ..." for an opts.From that could leave tx/; the errors of
+// acquireRepo and loadMainTree (doc.ErrDocNotFound without main);
+// doc.ErrDocNotFound, bare, when the stream does not exist or, without
+// opts.From, its HEAD file is missing or blank; "read stream tree: ..." or
+// "read tx tree: ..." wrapping go-git's error; "stream tx missing at
+// <path>" when HEAD names a file that does not exist; the errors of readBlob;
+// fn's errors, as they are. A From that names no file visits nothing and
+// returns nil.
+// Concurrency: holds the handle of the repository for the whole walk, fn's
+// calls included.
+//
+// Time: O(p·log p + T + n·log n + X) | Space: O(T + n + x), where p is the
+// number of files in objects/pack, T the size of the trees on the path to
+// tx/, n the number of transaction files, X the total size of the ones
+// visited and x the largest of them.
 func (s *Store) WalkStreamTxs(ctx context.Context, repoPath, streamPath string, opts doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -203,6 +245,17 @@ func (s *Store) WalkStreamTxs(ctx context.Context, repoPath, streamPath string, 
 
 // visitHead delivers the tx HEAD points to and returns its name when it lives
 // in tx/ (so the walk does not deliver it twice).
+//
+// Guarantees: stop is true when visitHead itself fails, and fn's results
+// come back as they are; a HEAD naming a file outside tx/ is read from the
+// stream's tree, and its name comes back empty.
+// Errors: doc.ErrDocNotFound, bare, when the HEAD file is missing or blank;
+// "stream tx missing at <path>" when the file it names does not exist; the
+// errors of readTreeFile and readBlob; fn's error, as it is.
+// Requires: files is listTxFiles(streamTree); the caller holds the handle.
+//
+// Time: O(n + T + x) | Space: O(T + x), where n is len(files), T the size of
+// the trees under the stream on the way to the file and x its size.
 func visitHead(streamTree, txTree *object.Tree, streamPath string, files []txFile, fn func(doc.TxBlob) (bool, error)) (string, bool, error) {
 	headContent, err := readTreeFile(streamTree, domain.StreamHeadFile)
 	if err != nil {
@@ -239,12 +292,19 @@ func visitHead(streamTree, txTree *object.Tree, streamPath string, files []txFil
 }
 
 // txFile is a tx/ entry with its parsed sort key.
+//
+// Invariants: numeric reports whether the name begins with a decimal int64
+// followed by "_", and nanos is that number (0 otherwise).
 type txFile struct {
 	entry   object.TreeEntry
 	nanos   int64
 	numeric bool
 }
 
+// txFileOf parses the sort key of the tx file called name; the entry holds
+// only the name.
+//
+// Time: O(l) | Space: O(1), where l is len(name).
 func txFileOf(name string) txFile {
 	file := txFile{entry: object.TreeEntry{Name: name}}
 	if prefix, _, ok := strings.Cut(name, "_"); ok {
@@ -259,6 +319,11 @@ func txFileOf(name string) txFile {
 // "<nanos>_<op>.txpb", then by name. Names without a numeric prefix (the
 // amend-mode current.txpb) sort as oldest. Comparing the parsed number, not
 // the string, keeps timestamps with different digit counts in order.
+//
+// Guarantees: a strict weak order, so sort.Slice and sort.Search agree on
+// it.
+//
+// Time: O(l) | Space: O(1), where l is the length of the shorter name.
 func newerTxFile(a, b txFile) bool {
 	if a.numeric != b.numeric {
 		return a.numeric
@@ -271,6 +336,12 @@ func newerTxFile(a, b txFile) bool {
 
 // listTxFiles returns the stream's tx/ tree and its tx files, newest first.
 // A stream without tx/ yields a nil tree and no files.
+//
+// Errors: "read tx tree: ..." wrapping go-git's error.
+// Requires: the caller holds the handle the tree was read through.
+//
+// Time: O(t + n·log n) | Space: O(n), where t is the size of the tx/ tree and
+// n the number of its tx files.
 func listTxFiles(streamTree *object.Tree) (*object.Tree, []txFile, error) {
 	txTree, err := streamTree.Tree(domain.TxDirName)
 	if err != nil {
@@ -292,6 +363,13 @@ func listTxFiles(streamTree *object.Tree) (*object.Tree, []txFile, error) {
 	return txTree, files, nil
 }
 
+// findTxFile returns the index of the file called name in files, or -1 when
+// name is empty or absent.
+//
+// Why a linear search: it runs once per walk, and files is sorted by time,
+// not by name.
+//
+// Time: O(n) | Space: O(1), where n is len(files).
 func findTxFile(files []txFile, name string) int {
 	if name == "" {
 		return -1
@@ -305,12 +383,22 @@ func findTxFile(files []txFile, name string) int {
 }
 
 // isPlainTxName rejects names that could leave the stream's tx/ directory.
+//
+// Time: O(l) | Space: O(1), where l is len(name).
 func isPlainTxName(name string) bool {
 	return name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
 }
 
 // loadMainTree returns the tree of refs/heads/main. The caller must hold the
 // repository handle (acquireRepo) while it reads through the returned tree.
+//
+// Errors: doc.ErrDocNotFound, bare, when main does not exist; "read main
+// ref: ...", "read main commit: ..." or "read main tree: ..." wrapping
+// go-git's error.
+//
+// Time: O(r + t) | Space: O(t), where r is the size of packed-refs, which
+// go-git reads when the loose ref is missing, and t the size of the root
+// tree.
 func loadMainTree(repo *git.Repository) (*object.Tree, error) {
 	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
@@ -333,6 +421,12 @@ func loadMainTree(repo *git.Repository) (*object.Tree, error) {
 	return tree, nil
 }
 
+// readBlob returns the content of the blob entry names in tree.
+//
+// Errors: "read blob: ..." wrapping go-git's error.
+// Requires: the caller holds the handle the tree was read through.
+//
+// Time: O(x) | Space: O(x), where x is the size of the blob.
 func readBlob(tree *object.Tree, entry object.TreeEntry) ([]byte, error) {
 	file, err := tree.TreeEntryFile(&entry)
 	if err != nil {

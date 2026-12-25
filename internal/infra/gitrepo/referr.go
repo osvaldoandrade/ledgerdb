@@ -13,11 +13,17 @@ import (
 // and domain.ErrRefChanged, which is what drivers classify. Drivers must not
 // depend on go-git, so every error of that kind this package returns goes
 // through it.
+//
+// Invariants: err is not nil.
+// Concurrency: an immutable value; safe to share.
 type refChangedError struct{ err error }
 
+// Error returns the text of the marked error, unchanged.
 func (e refChangedError) Error() string { return e.err.Error() }
 
 // Unwrap exposes both causes to errors.Is and errors.As.
+//
+// Time: O(1) | Space: O(1): a slice of two.
 func (e refChangedError) Unwrap() []error { return []error{e.err, domain.ErrRefChanged} }
 
 // errRefChanged is the cause this package gives to the CAS failures it

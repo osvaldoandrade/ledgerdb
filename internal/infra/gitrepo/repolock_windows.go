@@ -9,8 +9,22 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// lockAllBytes is each half of the 64-bit length of the locked range: with
+// both halves at their maximum the lock covers the whole file, whatever size
+// it grows to.
 const lockAllBytes = ^uint32(0)
 
+// tryLockFile takes the lock of f, shared or exclusive, without waiting:
+// LockFileEx with LOCKFILE_FAIL_IMMEDIATELY over the whole file.
+//
+// Guarantees: false and nil when another handle holds a conflicting lock
+// (ERROR_LOCK_VIOLATION, or ERROR_IO_PENDING, which counts as not taken
+// too); nothing is taken then.
+// Errors: any other error of LockFileEx, as it is.
+// Concurrency: the lock belongs to f's handle, so two opens of one file
+// conflict even within one process.
+//
+// Time: O(1) | Space: O(1): one system call.
 func tryLockFile(f *os.File, exclusive bool) (bool, error) {
 	flags := uint32(windows.LOCKFILE_FAIL_IMMEDIATELY)
 	if exclusive {
@@ -27,6 +41,11 @@ func tryLockFile(f *os.File, exclusive bool) (bool, error) {
 	return false, err
 }
 
+// unlockFile releases the lock tryLockFile took on f, over the same range.
+//
+// Errors: the error of UnlockFileEx, as it is.
+//
+// Time: O(1) | Space: O(1): one system call.
 func unlockFile(f *os.File) error {
 	overlapped := new(windows.Overlapped)
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, lockAllBytes, lockAllBytes, overlapped)
