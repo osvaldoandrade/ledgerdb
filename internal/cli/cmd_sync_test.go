@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // syncCLIEnv prepares a bare remote standing in for the team remote. Pushes
@@ -238,5 +242,30 @@ func TestSyncCommandValidationAndNoRemote(t *testing.T) {
 	result := syncCLIDecode(t, syncCLIMust(t, "--repo", repo, "--json", "sync"))
 	if result.Remote || result.Pushed || result.Conflicts == nil {
 		t.Fatalf("sync without origin: %+v", result)
+	}
+}
+
+// TestAmendModeWithARemoteExplainsItself: amend commits have no parent, so
+// updating a document the remote already has stops the sync. doctor warns
+// about the setup before that happens, and the conflict says why it happened
+// and what to use instead.
+func TestAmendModeWithARemoteExplainsItself(t *testing.T) {
+	remote := syncCLIEnv(t)
+	a := filepath.Join(t.TempDir(), "a")
+	syncCLIMust(t, "--repo", a, "init", "--name", "team", "--layout", "sharded", "--history-mode", "amend", "--remote", remote)
+	syncCLIMust(t, "--repo", a, "doc", "put", "users", "u1", "--payload", `{"v":1}`)
+
+	_, out, _ := runDoctorForTest(t, a)
+	if check := doctorCheckForTest(t, out, "remote"); check.Status != "warn" || !strings.Contains(check.Message, "history mode amend") {
+		t.Fatalf("doctor remote check = %+v, want a warning about amend", check)
+	}
+
+	_, err := syncCLIRun(t, "--repo", a, "doc", "put", "users", "u1", "--payload", `{"v":2}`)
+	var conflict *domain.SyncConflictError
+	if !errors.As(err, &conflict) || !conflict.AmendMode {
+		t.Fatalf("second put of u1: got %v, want a SyncConflictError in amend mode", err)
+	}
+	if !strings.Contains(err.Error(), "use append mode for a repository that syncs") {
+		t.Fatalf("conflict message does not explain amend: %q", err.Error())
 	}
 }

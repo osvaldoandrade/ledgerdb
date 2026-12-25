@@ -50,6 +50,10 @@ type SyncConflictError struct {
 	Ref        string
 	LocalHead  string
 	RemoteHead string
+	// AmendMode reports a repository in the amend history mode. Its commits
+	// have no parent, so sync cannot tell which side changed a document, and
+	// every update of a document the remote already has is a conflict.
+	AmendMode bool
 }
 
 const maxConflictLabels = 5
@@ -70,7 +74,11 @@ func (e *SyncConflictError) Error() string {
 	if e.Ref != "" {
 		msg += "; local commits preserved at " + e.Ref
 	}
-	return msg + "; resolve with `ledgerdb sync --on-conflict theirs|ours`"
+	msg += "; resolve with `ledgerdb sync --on-conflict theirs|ours`"
+	if e.AmendMode {
+		msg += "; history mode amend makes commits without parent, so every update of a document the remote already has conflicts: use append mode for a repository that syncs"
+	}
+	return msg
 }
 
 // Unwrap lets errors.Is(err, ErrSyncConflict) match.
