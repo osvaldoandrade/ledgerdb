@@ -303,18 +303,28 @@ type systemGitOutput struct {
 	stderr string
 }
 
-// runSystemGit runs git against repoPath with stdin closed, terminal and GUI
+// runSystemGit runs git against repoPath (in the current directory when
+// repoPath is empty, for a clone) with stdin closed, terminal and GUI
 // credential prompts disabled, background gc off, and output captured; the
 // captured stderr is part of the returned error.
 func runSystemGit(ctx context.Context, repoPath string, args ...string) (systemGitOutput, error) {
 	if err := ctx.Err(); err != nil {
 		return systemGitOutput{}, err
 	}
-	full := append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", repoPath}, args...)
+	full := []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}
+	if repoPath != "" {
+		full = append(full, "-C", repoPath)
+	}
+	full = append(full, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GCM_INTERACTIVE=never",
+		// A repository git creates keeps its refs in files, whatever
+		// init.defaultRefFormat says: go-git cannot open one that keeps
+		// them in a reftable. Releases without this variable have no other
+		// format.
+		"GIT_DEFAULT_REF_FORMAT=files",
 	)
 	// A nil Stdin reads from the null device: git and its helpers can never
 	// consume (or block on) the caller's stdin.
