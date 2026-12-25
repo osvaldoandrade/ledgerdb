@@ -326,6 +326,16 @@ func runSystemGit(ctx context.Context, repoPath string, args ...string) (systemG
 		// format.
 		"GIT_DEFAULT_REF_FORMAT=files",
 	)
+	// ssh asks for passphrases, passwords and host key confirmations on the
+	// terminal, whatever GIT_TERMINAL_PROMPT says. SSH_ASKPASS_REQUIRE=force
+	// (OpenSSH 8.4 and later) sends these questions to SSH_ASKPASS instead,
+	// and false answers none of them: ssh skips the key or refuses the host.
+	// git asks SSH_ASKPASS for HTTPS credentials too when neither
+	// GIT_ASKPASS nor core.askPass is set, so no askpass dialog opens either.
+	// A caller that set SSH_ASKPASS_REQUIRE keeps its own setup.
+	if os.Getenv("SSH_ASKPASS_REQUIRE") == "" {
+		cmd.Env = append(cmd.Env, "SSH_ASKPASS_REQUIRE=force", "SSH_ASKPASS=false")
+	}
 	// A nil Stdin reads from the null device: git and its helpers can never
 	// consume (or block on) the caller's stdin.
 	cmd.Stdin = nil
