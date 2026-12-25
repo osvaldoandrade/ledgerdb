@@ -2,12 +2,16 @@ package gitrepo
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
 )
 
@@ -147,5 +151,136 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 	}
 	if retries != 2 {
 		t.Fatalf("lookup retried %d times, want 2", retries)
+	}
+}
+
+// errOpenElsewhere stands for Windows refusing to delete a file that another
+// process has open.
+var errOpenElsewhere = errors.New("the file is open in another process")
+
+// failRemovals makes removePack fail to delete every file fail selects, as
+// if another process had it open.
+func failRemovals(t *testing.T, fail func(path string) bool) {
+	t.Helper()
+	testHookRemovePackFile = func(path string) error {
+		if fail(path) {
+			return &os.PathError{Op: "remove", Path: path, Err: errOpenElsewhere}
+		}
+		return nil
+	}
+	t.Cleanup(func() { testHookRemovePackFile = nil })
+}
+
+// TestRemovePacksKeepsPackWhosePackFileStays deletes three packs while files
+// of two of them cannot be deleted. removePack deleted the index of a pack
+// whose .pack file it could not delete: that pack file was then hidden from
+// every reader and from compaction, and stayed on disk for good. Such a pack
+// must keep its index and not count as removed; a pack whose .pack file went
+// away counts, even when its index stays behind.
+func TestRemovePacksKeepsPackWhosePackFileStays(t *testing.T) {
+	gitDir := newBareRepo(t)
+	var packs []packOnDisk
+	for i := 0; i < 3; i++ {
+		data := []byte(fmt.Sprintf("blob %d", i))
+		files, err := encodePack([]packObject{{hash: plumbing.ComputeHash(plumbing.BlobObject, data), typ: plumbing.BlobObject, data: data}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, err := writePackFiles(gitDir, files, false, platformDurabilityOps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packs = append(packs, packOnDisk{base: base})
+	}
+	heldPack, heldIdx := packs[0].base+".pack", packs[1].base+".idx"
+	failRemovals(t, func(path string) bool { return path == heldPack || path == heldIdx })
+
+	if removed := removePacks(packs); removed != 2 {
+		t.Fatalf("removePacks = %d, want 2", removed)
+	}
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	if !exists(heldPack) || !exists(packs[0].base+".idx") {
+		t.Fatal("the pack whose .pack file could not be deleted lost a file")
+	}
+	if exists(packs[1].base+".pack") || !exists(heldIdx) {
+		t.Fatal("the pack whose index could not be deleted kept its .pack file or lost its index")
+	}
+	if exists(packs[2].base+".pack") || exists(packs[2].base+".idx") {
+		t.Fatal("the pack whose files could be deleted was not deleted")
+	}
+}
+
+// TestCompactionMergesAgainPackItCouldNotDelete makes the deletion of one
+// merged pack file fail, as Windows does while another process has it open.
+// Compaction must keep that pack complete, and a later compaction must merge
+// it again and delete it.
+func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	store := newDurabilityStore(DurabilityRelaxed)
+	if err := store.Init(ctx, repoDir); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	write := func(id string) {
+		t.Helper()
+		writeDocs(t, ctx, store, repoDir, 1, id)
+		ids = append(ids, id+"-0")
+	}
+	held := "" // the pack whose .pack file compaction cannot delete
+	failRemovals(t, func(path string) bool {
+		if held == "" && strings.HasSuffix(path, ".pack") {
+			held = strings.TrimSuffix(path, ".pack")
+		}
+		return path == held+".pack"
+	})
+	for i := 0; held == "" && i < 2*compactTriggerPacks; i++ {
+		write(fmt.Sprintf("first%d", i))
+	}
+	if held == "" {
+		t.Fatal("no compaction ran")
+	}
+	for _, ext := range []string{".pack", ".idx"} {
+		if _, err := os.Stat(held + ext); err != nil {
+			t.Fatalf("compaction deleted the %s of the pack whose .pack file it could not delete: %v", ext, err)
+		}
+	}
+	packs, err := listPacks(filepath.Join(repoDir, "objects", "pack"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := false
+	for _, p := range packs {
+		listed = listed || p.base == held
+	}
+	if !listed {
+		t.Fatalf("compaction no longer lists %s", filepath.Base(held))
+	}
+	gitFsck(t, repoDir, "--full", "--strict")
+
+	// The other process closed the file: a later compaction merges the pack
+	// again and deletes it.
+	testHookRemovePackFile = nil
+	gone := func(path string) bool {
+		_, err := os.Stat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}
+	for i := 0; !gone(held+".pack") && i < 2*compactTriggerPacks; i++ {
+		write(fmt.Sprintf("second%d", i))
+	}
+	if !gone(held+".pack") || !gone(held+".idx") {
+		t.Fatalf("no later compaction deleted %s", filepath.Base(held))
+	}
+	gitFsck(t, repoDir, "--full", "--strict")
+	invalidateRepo(repoDir)
+	for _, id := range ids {
+		stream := domain.StreamPath(domain.StreamLayoutSharded, "users", id)
+		if head, err := store.LoadStreamHead(ctx, repoDir, stream); err != nil || head == "" {
+			t.Fatalf("%s lost: head=%q err=%v", id, head, err)
+		}
 	}
 }

@@ -231,18 +231,40 @@ func removeReadOnly(path string) {
 // removePack deletes a pack and its companion files: the .pack first, so
 // go-git (which lists packs by .pack) stops seeing it before its index goes,
 // while git and packread skip an index whose pack is missing.
+//
+// When the .pack cannot be deleted (Windows refuses to delete a file that
+// another process has open), removePack returns that error and deletes
+// nothing else: the pack stays complete, so compaction keeps listing it and
+// a later one merges it again and deletes it then. Deleting its index anyway
+// left a pack file that no reader opens and no compaction lists, on disk for
+// good. Once the .pack is gone the pack counts as removed: a file of it that
+// cannot be deleted (an index another process has open) stays behind, and no
+// reader uses it.
 func removePack(base string) error {
-	var first error
 	for _, ext := range []string{".pack", ".idx", ".rev", ".bitmap", ".mtimes", ".promisor"} {
 		path := base + ext
 		if runtime.GOOS == "windows" {
 			_ = os.Chmod(path, 0o644)
 		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
-			first = err
+		if err := removePackFile(path); err != nil && ext == ".pack" && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-	return first
+	return nil
+}
+
+// testHookRemovePackFile, when set by a test, runs before removePack deletes
+// a file; an error it returns stands for the deletion's error, the way
+// Windows refuses to delete a file that another process has open.
+var testHookRemovePackFile func(path string) error
+
+func removePackFile(path string) error {
+	if testHookRemovePackFile != nil {
+		if err := testHookRemovePackFile(path); err != nil {
+			return err
+		}
+	}
+	return os.Remove(path)
 }
 
 // isPackBaseName reports whether name is pack-<40 hex>.
