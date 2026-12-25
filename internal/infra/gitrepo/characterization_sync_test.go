@@ -221,9 +221,8 @@ func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
 // objects in a pack, a replay stores the commit and the trees it rewrites as
 // loose objects.
 //
-// sync.go is the largest file of the package and is to be split: these lines
-// are how an operator reads what happened to main, and the loose objects are
-// what maintenance later packs.
+// The reflog lines are how an operator reads what happened to main, and the
+// loose objects are what maintenance later packs.
 func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	charRequireGitForSync(t)
 	started := time.Now()

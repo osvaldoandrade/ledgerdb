@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/go-git/go-git/v5"
@@ -20,19 +21,38 @@ import (
 // only when that cannot discard anything: local main is missing or is an
 // ancestor of origin's main. Unpublished or diverged local commits are left
 // untouched (Sync integrates them). A repository without origin is a no-op.
+// It is the indexapp.Fetcher of the index sync, and backs `ledgerdb fetch`.
 //
 // It used to fetch "+refs/heads/*:refs/heads/*", which force-overwrote local
 // main and silently dropped commits that had not been pushed yet.
+//
+// Errors: those of fetchAndFastForward.
+// Concurrency: as Sync.
+//
+// Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
+// transfers and d the commits relateHistories walks.
 func (s *Store) Fetch(ctx context.Context, repoPath string) error {
 	_, _, err := s.fetchAndFastForward(ctx, repoPath)
 	return err
 }
 
+// ListCommitHashes returns the hashes of the commits of main after
+// sinceHash, oldest first (indexapp.CommitSource): all of them when
+// sinceHash is empty, none when main does not exist.
+//
+// Requires: sinceHash is empty or a full lowercase hexadecimal hash; it is
+// compared as text.
+// Errors: the context's error; indexapp.ErrCommitNotFound, bare, when
+// sinceHash is not in the history of main; "read main ref: ..." and "read
+// git log: ..." wrapping go-git's errors; those of opening the repository.
+// Concurrency: holds the cached handle for the whole walk.
+//
+// Time: O(h) | Space: O(h), where h is the number of commits walked: those
+// after sinceHash, or the whole history when sinceHash is empty or missing.
 func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
@@ -46,7 +66,6 @@ func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string
 		}
 		return nil, fmt.Errorf("read main ref: %w", err)
 	}
-
 	iter, err := repo.Log(&git.LogOptions{From: ref.Hash()})
 	if err != nil {
 		return nil, fmt.Errorf("read git log: %w", err)
@@ -54,37 +73,49 @@ func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string
 	defer iter.Close()
 
 	var commits []string
-	found := sinceHash == ""
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		commit, err := iter.Next()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
+		if errors.Is(err, io.EOF) {
+			if sinceHash != "" {
+				return nil, indexapp.ErrCommitNotFound
 			}
-			return nil, fmt.Errorf("read git log: %w", err)
-		}
-		if sinceHash != "" && commit.Hash.String() == sinceHash {
-			found = true
 			break
 		}
-		commits = append(commits, commit.Hash.String())
+		if err != nil {
+			return nil, fmt.Errorf("read git log: %w", err)
+		}
+		hash := commit.Hash.String()
+		if hash == sinceHash {
+			break
+		}
+		commits = append(commits, hash)
 	}
-
-	if !found {
-		return nil, indexapp.ErrCommitNotFound
-	}
-
-	reverseStrings(commits)
+	slices.Reverse(commits)
 	return commits, nil
 }
 
+// CommitTxs returns the transaction files below documents/ that the commit
+// added or changed, all of them for a commit without parent
+// (indexapp.CommitSource).
+//
+// Errors: those of commitTxsForRoot.
+// Concurrency: holds the cached handle while it reads.
+//
+// Time: O(c + b) | Space: O(c + b), with the variables of commitTxsForRoot.
 func (s *Store) CommitTxs(ctx context.Context, repoPath, commitHash string) ([]indexapp.CommitTx, error) {
 	return s.commitTxsForRoot(ctx, repoPath, commitHash, domain.DocumentsRoot)
 }
 
+// CommitStateTxs is CommitTxs for the state entries: the transaction files
+// below state/ that the commit added or changed.
+//
+// Errors: those of commitTxsForRoot.
+// Concurrency: holds the cached handle while it reads.
+//
+// Time: O(c + b) | Space: O(c + b), with the variables of commitTxsForRoot.
 func (s *Store) CommitStateTxs(ctx context.Context, repoPath, commitHash string) ([]indexapp.CommitTx, error) {
 	return s.commitTxsForRoot(ctx, repoPath, commitHash, domain.StateRoot)
 }
@@ -98,6 +129,22 @@ func (s *Store) CommitStateTxs(ctx context.Context, repoPath, commitHash string)
 // blobs of the next batch. The repository handle is released before fn runs,
 // so neither the blob bytes of the whole state nor the repository lock are
 // held while the index applies a batch.
+//
+// Guarantees: when main exists fn is called at least once, every call with
+// the same pinned head and state tree, and the last one has Last set; when
+// main does not exist fn is not called and the zero result is returned.
+// Errors: the context's error; those of planStateDiff, returned before the
+// first call to fn (indexapp.ErrStateUnavailable, indexapp.ErrCommitNotFound
+// among them); those of readStateBatch; fn's error, which ends the stream.
+// Concurrency: holds the cached handle while it reads each batch, never
+// while fn runs; as the port requires, fn must not call back into the
+// source.
+//
+// Time: O(e + b) | Space: O(w + B), where e is the entries of the state
+// directories whose hashes differ, which the walk visits (each batch after
+// the first also descends again to its resume point), b the bytes of the
+// changed transactions, w the entries of the directories along one path and
+// B the bytes of one batch.
 func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexapp.State, limits indexapp.BatchLimits, fn indexapp.StateBatchFunc) (indexapp.StateTxsResult, error) {
 	if err := ctx.Err(); err != nil {
 		return indexapp.StateTxsResult{}, err
@@ -136,6 +183,9 @@ func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexa
 }
 
 // stateDiffPlan pins the trees a streamed state sync reads from.
+//
+// Invariants: headState is the state tree of headCommit; every batch of one
+// stream reads these same hashes.
 type stateDiffPlan struct {
 	headCommit plumbing.Hash
 	headState  plumbing.Hash
@@ -146,6 +196,15 @@ type stateDiffPlan struct {
 
 // planStateDiff resolves the head of main and the state tree the index was
 // last built from. found is false when main does not exist yet.
+//
+// Errors: indexapp.ErrStateUnavailable, bare, when the head of main has no
+// state tree; "read main ref: ...", "read main commit: ...", "read main
+// tree: ..." and "read state tree: ..." wrapping go-git's errors; those of
+// indexedStateTree and of opening the repository.
+// Concurrency: holds the cached handle while it reads.
+//
+// Time: O(n) | Space: O(n), where n is the number of entries of the root and
+// state trees it decodes.
 func (rt *Runtime) planStateDiff(repoPath string, state indexapp.State) (stateDiffPlan, bool, error) {
 	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
@@ -185,7 +244,16 @@ func (rt *Runtime) planStateDiff(repoPath string, state indexapp.State) (stateDi
 
 // indexedStateTree returns the state tree the index was built from, falling
 // back to the state tree of the indexed commit when the recorded tree object
-// is gone. ZeroHash means "index everything".
+// is gone. ZeroHash means "index everything": a new index, or an indexed
+// commit without state tree.
+//
+// Errors: indexapp.ErrCommitNotFound, bare, when the indexed commit is gone
+// too; "read state tree: ...", "read commit: ..." and "read commit tree:
+// ..." wrapping go-git's errors.
+// Concurrency: the caller holds repo.
+//
+// Time: O(n) | Space: O(n), where n is the number of entries of the trees it
+// decodes.
 func indexedStateTree(repo *git.Repository, state indexapp.State, headState plumbing.Hash) (plumbing.Hash, error) {
 	if state.LastStateTree != "" {
 		recorded := plumbing.NewHash(state.LastStateTree)
@@ -223,6 +291,9 @@ func indexedStateTree(repo *git.Repository, state indexapp.State, headState plum
 	return stateTree.Hash, nil
 }
 
+// stateBatch is one batch readStateBatch read.
+//
+// Invariants: resume is set exactly when more is.
 type stateBatch struct {
 	txs []indexapp.CommitTx
 	// more reports that at least one changed tx follows this batch; resume
@@ -231,7 +302,22 @@ type stateBatch struct {
 	resume []string
 }
 
-// readStateBatch reads the next batch of changed state txs after resume.
+// readStateBatch reads the next batch of changed state txs after resume: up
+// to limits.MaxTxs transactions, closed early once it holds limits.MaxBytes
+// bytes; a single larger transaction still forms a batch of its own.
+//
+// Requires: limits is normalized; resume is nil or the resume of the
+// previous batch of the same plan.
+// Errors: "read state tree: ..." and "read indexed state tree: ..." wrapping
+// go-git's errors; "read tx file <path>: ..." when a blob cannot be read;
+// those of the walk (changedTxWalker) and of opening the repository.
+// Concurrency: holds the cached handle for the whole batch.
+// Why it stops before the first transaction that does not fit: that blob is
+// never read, so a batch reads only what it returns.
+//
+// Time: O(e + b) | Space: O(w + b), where e is the entries of the changed
+// directories the batch walks from its resume point, b the bytes of its
+// transactions and w the entries of the directories along one path.
 func (rt *Runtime) readStateBatch(ctx context.Context, repoPath string, plan stateDiffPlan, resume []string, limits indexapp.BatchLimits) (stateBatch, error) {
 	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
@@ -278,6 +364,12 @@ func (rt *Runtime) readStateBatch(ctx context.Context, repoPath string, plan sta
 	return batch, nil
 }
 
+// readBlobBytes returns the content of the blob hash.
+//
+// Errors: go-git's, as they are.
+// Concurrency: the caller holds repo.
+//
+// Time: O(b) | Space: O(b), where b is the size of the blob.
 func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 	blob, err := repo.BlobObject(hash)
 	if err != nil {
@@ -293,11 +385,24 @@ func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 	return io.ReadAll(reader)
 }
 
+// commitTxsForRoot returns the transaction files below root that the commit
+// added or changed, from the diff with its parent, or every one of them for
+// a commit without parent; deleted files are left out.
+//
+// Errors: the context's error; indexapp.ErrMergeCommitUnsupported, bare, for
+// a commit with more than one parent; "read commit: ...", "read commit tree:
+// ...", "read commit parent: ...", "read parent tree: ...", "diff trees:
+// ..." and "read change action: ..." wrapping go-git's errors; those of
+// readTreeFile, listAllTxs and of opening the repository.
+// Concurrency: holds the cached handle while it reads.
+//
+// Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
+// trees the diff visits (of the whole tree for a commit without parent) and
+// b the bytes of the transactions returned.
 func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root string) ([]indexapp.CommitTx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
 	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
@@ -311,12 +416,10 @@ func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root
 	if commit.NumParents() > 1 {
 		return nil, indexapp.ErrMergeCommitUnsupported
 	}
-
 	tree, err := commit.Tree()
 	if err != nil {
 		return nil, fmt.Errorf("read commit tree: %w", err)
 	}
-
 	if commit.NumParents() == 0 {
 		return listAllTxs(ctx, tree, root)
 	}
@@ -329,7 +432,6 @@ func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root
 	if err != nil {
 		return nil, fmt.Errorf("read parent tree: %w", err)
 	}
-
 	changes, err := object.DiffTreeContext(ctx, parentTree, tree)
 	if err != nil {
 		return nil, fmt.Errorf("diff trees: %w", err)
@@ -347,20 +449,28 @@ func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root
 		if action == merkletrie.Delete {
 			continue
 		}
-		path := change.To.Name
-		if !isTxPathForRoot(path, root) {
+		name := change.To.Name
+		if !isTxPathForRoot(name, root) {
 			continue
 		}
-		txBytes, err := readTreeFile(tree, path)
+		txBytes, err := readTreeFile(tree, name)
 		if err != nil {
 			return nil, err
 		}
-		txs = append(txs, indexapp.CommitTx{Path: path, Bytes: txBytes})
+		txs = append(txs, indexapp.CommitTx{Path: name, Bytes: txBytes})
 	}
-
 	return txs, nil
 }
 
+// listAllTxs returns every transaction file below root in tree, in tree
+// order.
+//
+// Errors: the context's error; "read tx file <path>: ..." wrapping go-git's
+// error; those of walking the tree.
+// Concurrency: the caller holds the handle tree was read through.
+//
+// Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
+// tree and b the bytes of the transactions returned.
 func listAllTxs(ctx context.Context, tree *object.Tree, root string) ([]indexapp.CommitTx, error) {
 	iter := tree.Files()
 	var txs []indexapp.CommitTx
@@ -391,19 +501,18 @@ func listAllTxs(ctx context.Context, tree *object.Tree, root string) ([]indexapp
 	return txs, nil
 }
 
+// isTxPath reports whether filePath names a transaction file: a .txpb file
+// in a tx/ directory, at any depth.
+//
+// Time: O(n) | Space: O(1), where n is len(filePath).
 func isTxPath(filePath string) bool {
 	return strings.Contains(filePath, "/"+domain.TxDirName+"/") && strings.HasSuffix(filePath, domain.TxFileExt)
 }
 
+// isTxPathForRoot reports whether filePath names a transaction file below
+// the root directory root (documents or state).
+//
+// Time: O(n) | Space: O(1), where n is len(filePath).
 func isTxPathForRoot(filePath, root string) bool {
-	if !strings.HasPrefix(filePath, root+"/") {
-		return false
-	}
-	return isTxPath(filePath)
-}
-
-func reverseStrings(items []string) {
-	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
-		items[i], items[j] = items[j], items[i]
-	}
+	return strings.HasPrefix(filePath, root+"/") && isTxPath(filePath)
 }
