@@ -1,7 +1,6 @@
 package gitrepo
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +16,14 @@ import (
 // "never", "2.weeks.ago", a date), with the parser `git gc --prune` uses. A
 // mistyped value then fails as the caller's mistake and before gc waits for
 // the repository lock, not as a failure of git gc after it.
+//
+// Errors: one wrapping domain.ErrInvalidPrune, which quotes prune and says
+// what to write instead, when git rejects it; ctx.Err() itself when ctx
+// ended. When git does not run at all the answer is nil: gc then reports
+// that.
+// Concurrency: no shared state; git has exited when it returns.
+//
+// Time: O(1) | Space: O(1), plus one run of git config.
 func checkPruneExpiry(ctx context.Context, prune string) error {
 	cmd := exec.CommandContext(ctx, "git", "-c", "ledgerdb.prune="+prune,
 		"config", "--type=expiry-date", "--get", "ledgerdb.prune")
@@ -47,11 +54,22 @@ func checkPruneExpiry(ctx context.Context, prune string) error {
 // unreachable objects younger than that survive, which also protects writers
 // in other tools that do not take the LedgerDB lock. "now" prunes everything
 // unreachable immediately.
+//
+// Requires: prune, once trimmed, is blank or an expiry git reads; it is
+// checked before anything else (checkPruneExpiry).
+// Errors: ctx.Err() itself; checkPruneExpiry's (domain.ErrInvalidPrune);
+// requireRepository's, before any lock file is created; LockRepoExclusive's,
+// domain.ErrRepoBusy itself among them; the handle cache's; runGitInRepo's
+// "git gc: <cause>: <stderr>".
+// Concurrency: while git gc runs, blocks every LedgerDB writer of the
+// repository, in every process, and every operation of the runtime on it.
+//
+// Time: O(o) | Space: O(o), in git, where o is the number of objects it
+// repacks; plus the wait for the lock.
 func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
 	prune = strings.TrimSpace(prune)
 	if prune != "" {
 		if err := checkPruneExpiry(ctx, prune); err != nil {
@@ -77,25 +95,9 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 	defer release()
 	closePackDescriptors(repo)
 
-	args := []string{"-C", repoPath, "gc", "--quiet"}
+	args := []string{"gc", "--quiet"}
 	if prune != "" {
 		args = append(args, "--prune="+prune)
 	}
-
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	cmd.Stdout = io.Discard
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return fmt.Errorf("git gc: %w: %s", err, msg)
-		}
-		return fmt.Errorf("git gc: %w", err)
-	}
-
-	return nil
+	return runGitInRepo(ctx, repoPath, "git gc", args...)
 }

@@ -14,10 +14,15 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	formatcfg "github.com/go-git/go-git/v5/plumbing/format/config"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// The refs the doctor reads, and the bound of its history walk.
 const (
-	doctorMainRef     = plumbing.ReferenceName("refs/heads/main")
+	// doctorMainRef is refs/heads/main, the ledger, typed for the ref
+	// readers.
+	doctorMainRef = plumbing.ReferenceName(mainRefName)
+	// doctorTrackingRef is the remote-tracking branch main is compared with.
 	doctorTrackingRef = plumbing.ReferenceName(doctorapp.RemoteTrackingRef)
 	// remoteCompareTimeout bounds the history walk of the ahead/behind
 	// comparison, which is O(history) on diverged refs.
@@ -26,11 +31,16 @@ const (
 
 // rootLockFiles are git lock files kept at the top of the git directory.
 // ledgerdb.lock (RepoLockFile) is deliberately absent: it is a persistent
-// flock target, not a lock that signals an in-flight write.
+// flock target, not a lock that signals an in-flight write. Read-only.
 var rootLockFiles = []string{"packed-refs.lock", "HEAD.lock", "config.lock", "shallow.lock", "index.lock"}
 
 // Inspector implements doctor.RepoInspector. It never writes to the
 // repository (no lock file, no ref update, no object).
+//
+// Concurrency: an Inspector never changes after NewInspector and its methods
+// may be called from any goroutine. They take no repository lock, so a write
+// in flight shows in the facts as it stands on disk; the reads of objects go
+// through the runtime's handle, which they hold while they read.
 type Inspector struct {
 	// store reads through the handles of the runtime the inspector was made
 	// from.
@@ -42,7 +52,20 @@ func (rt *Runtime) NewInspector() *Inspector {
 	return &Inspector{store: rt.NewStore(StoreOptions{})}
 }
 
-// Inspect collects refs, manifest, object, lock, config and maintenance facts.
+// Inspect collects the cheap local facts of the repository at repoPath:
+// refs/heads/main, db.yaml, the object counts, the lock files, gc.auto and
+// the last maintenance record, without walking history.
+//
+// Guarantees: every problem but a git directory that cannot be read is a
+// fact, not an error: a broken main ref, an invalid db.yaml, an unreadable
+// config or maintenance record.
+// Errors: ctx.Err() itself; requireGitDir's; objectStats' and
+// findLockFiles'.
+// Concurrency: see Inspector.
+//
+// Time: O(n + f) | Space: O(d + f), where n is the number of entries below
+// objects/, d the number of entries of its largest directory and f the
+// number of entries below refs/.
 func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.RepoFacts, error) {
 	if err := ctx.Err(); err != nil {
 		return doctorapp.RepoFacts{}, err
@@ -61,7 +84,7 @@ func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.Rep
 		return doctorapp.RepoFacts{}, err
 	}
 	facts.GCAuto = readGCAuto(gitDir)
-	record, ok, err := i.store.rt.NewMaintainer().ReadRecord(ctx, repoPath)
+	record, ok, err := readRecord(gitDir)
 	switch {
 	case err != nil:
 		facts.MaintenanceError = err.Error()
@@ -71,7 +94,13 @@ func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.Rep
 	return facts, nil
 }
 
-// DetectFormat infers the stream format from the documents tree.
+// DetectFormat infers the stream format from the documents tree, as
+// Runtime.DetectStreamFormat does, in the doctor's terms.
+//
+// Errors: DetectStreamFormat's, the ambiguity of the format among them; the
+// doctor service reports them in its check.
+//
+// Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
 func (i *Inspector) DetectFormat(ctx context.Context, repoPath string) (doctorapp.FormatFacts, error) {
 	format, err := i.store.rt.DetectStreamFormat(ctx, repoPath)
 	if err != nil {
@@ -84,8 +113,20 @@ func (i *Inspector) DetectFormat(ctx context.Context, repoPath string) (doctorap
 	}, nil
 }
 
-// Remote compares main with refs/remotes/origin/main. Equal refs are answered
-// without walking history.
+// Remote compares main, at mainHash ("" when it does not exist), with
+// refs/remotes/origin/main. Equal refs are answered without walking history.
+//
+// Guarantees: TrackingRef is always set; Present is false, without error,
+// when the tracking ref does not exist, and LocalMissing is set when main
+// does not.
+// Errors: requireGitDir's; readRefValue's, for the tracking ref;
+// AheadBehind's, among them one that wraps context.DeadlineExceeded when the
+// walk outlasts remoteCompareTimeout. Each comes with the facts gathered so
+// far.
+// Concurrency: the walk holds the handle of repoPath.
+//
+// Time: O(h) | Space: O(h), where h is the number of commits reachable from
+// either ref; O(1) when the two are equal.
 func (i *Inspector) Remote(ctx context.Context, repoPath, mainHash string) (doctorapp.RemoteFacts, error) {
 	facts := doctorapp.RemoteFacts{TrackingRef: doctorapp.RemoteTrackingRef}
 	gitDir, err := requireGitDir(repoPath)
@@ -119,8 +160,23 @@ func (i *Inspector) Remote(ctx context.Context, repoPath, mainHash string) (doct
 }
 
 // CommitsBehind walks first parents from head until ancestor (LedgerDB
-// history is linear). An ancestor that is not in the repository is reported
-// without walking, since it can never be reached.
+// history is linear), counting the commits on the way, up to limit. An
+// ancestor that is not in the repository is reported without walking, since
+// it can never be reached.
+//
+// Guarantees: an ancestor that is not a full hash is unknown, with zero
+// facts and no error; Found reports that the walk reached ancestor and
+// Truncated that limit stopped it first; a walk that ends at a root commit
+// sets neither.
+// Errors: "invalid head commit <head, quoted>" for a head that is not a
+// full hash; the handle cache's; "read sidecar commit: <cause>", but for an
+// ancestor that is not in the repository; "read head commit: <cause>";
+// "read parent of <hash>: <cause>"; ctx.Err() itself, checked before each
+// step. Each comes with the facts gathered so far.
+// Concurrency: holds the handle of repoPath for the whole walk.
+//
+// Time: O(min(k, limit)) | Space: O(1), where k is the distance from head to
+// ancestor along first parents.
 func (i *Inspector) CommitsBehind(ctx context.Context, repoPath, ancestor, head string, limit int) (doctorapp.LagFacts, error) {
 	var lag doctorapp.LagFacts
 	if !plumbing.IsHash(head) {
@@ -174,7 +230,18 @@ func (i *Inspector) CommitsBehind(ctx context.Context, repoPath, ancestor, head 
 
 // ReadMainHead returns the commit refs/heads/main points to ("" when the
 // repository has no commits). It reads the ref files directly, without the
-// cached go-git handle, so it is cheap enough to call around every request.
+// cached go-git handle, so it is cheap enough to call around every request
+// (serve does).
+//
+// Guarantees: an empty loose ref reads as absent (see readRefValue): a torn
+// main reads as "" here, and Inspect is what reports it.
+// Errors: requireGitDir's; readRefValue's, "ref refs/heads/main holds an
+// invalid value" among them.
+// Concurrency: no lock and no handle, so it never waits for an operation; a
+// ref being moved reads as its old or its new value.
+//
+// Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
+// loose ref.
 func ReadMainHead(repoPath string) (string, error) {
 	gitDir, err := requireGitDir(repoPath)
 	if err != nil {
@@ -192,6 +259,14 @@ func ReadMainHead(repoPath string) (string, error) {
 
 // inspectMainRef reports refs/heads/main and whether the commit it points to
 // reads through the handle of rt.
+//
+// Guarantees: never fails: an empty loose ref, an unreadable or invalid ref,
+// a handle that cannot be opened and a commit that cannot be read are each
+// reported in Error; a missing ref is the zero facts.
+// Concurrency: holds the handle of repoPath while it reads the commit.
+//
+// Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
+// loose ref.
 func (rt *Runtime) inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
 	// readRefValue treats an empty loose ref as absent, but for git an empty
 	// refs/heads/main is a broken ref: the symptom of a torn ref write.
@@ -219,8 +294,16 @@ func (rt *Runtime) inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
 	return facts
 }
 
+// inspectManifest reports db.yaml in the doctor's terms: absent, present
+// with the first problem that keeps it from being used, or present with its
+// layout and history mode.
+//
+// Guarantees: never fails; a file that cannot be read is Present, with the
+// operating system's error text.
+//
+// Time: O(m) | Space: O(m), where m is the size of db.yaml.
 func inspectManifest(repoPath string) doctorapp.ManifestFacts {
-	data, err := os.ReadFile(filepath.Join(repoPath, "db.yaml"))
+	data, err := os.ReadFile(filepath.Join(repoPath, domain.ManifestFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return doctorapp.ManifestFacts{}
@@ -238,6 +321,17 @@ func inspectManifest(repoPath string) doctorapp.ManifestFacts {
 	}
 }
 
+// findLockFiles lists the git lock files of gitDir, fresh or stale, with
+// their modification times: the rootLockFiles at its top and every *.lock
+// below refs/. The doctor service decides which ones are stale.
+//
+// Guarantees: a non-nil list, the root files first in rootLockFiles order,
+// then those of refs/ in lexical order; each path is relative to gitDir,
+// with forward slashes. A missing refs/, and a lock removed while it is
+// listed, are passed over.
+// Errors: "scan ref locks: <cause>".
+//
+// Time: O(f) | Space: O(f), where f is the number of entries below refs/.
 func findLockFiles(gitDir string) ([]doctorapp.LockFile, error) {
 	locks := make([]doctorapp.LockFile, 0)
 	for _, name := range rootLockFiles {
@@ -279,6 +373,12 @@ func findLockFiles(gitDir string) ([]doctorapp.LockFile, error) {
 
 // readGCAuto reads gc.auto from the repository config file with the plain
 // ini decoder (go-git's full config parser rejects configs it cannot model).
+//
+// Guarantees: never fails; Set is false when the file, the section or the
+// option is missing, and Error holds the text of a file that cannot be read
+// or decoded. The value is trimmed, not interpreted.
+//
+// Time: O(s) | Space: O(s), where s is the size of the config file.
 func readGCAuto(gitDir string) doctorapp.GCAutoFacts {
 	data, err := os.ReadFile(filepath.Join(gitDir, "config"))
 	if err != nil {

@@ -25,6 +25,9 @@ type txVisitFunc func(relPath string, hash plumbing.Hash) (stop bool, err error)
 // when the repository handle was released in between, which lets callers
 // stream a large diff in batches without holding the repository lock while
 // each batch is processed.
+//
+// Concurrency: a walker belongs to one walk on one goroutine, which holds the
+// handle of repo while it walks (index sync reads its state batches so).
 type changedTxWalker struct {
 	ctx   context.Context
 	repo  *git.Repository
@@ -33,15 +36,46 @@ type changedTxWalker struct {
 
 // walk visits the changes below dir. resume holds the remaining components of
 // the last path visited by a previous walk (nil to start from the beginning).
+//
+// Requires: base and head are trees at the same path dir (base nil when that
+// path does not exist on the base side); resume names a path of head.
+// Guarantees: visit sees each tx file of head below dir whose entry is not in
+// base with the same hash and mode, in the order of head's entries, the
+// path joined below dir; an entry that is a directory in head and a file in
+// base is walked as if base had none; a resumed walk starts right after the
+// resume path. It reports whether visit stopped the walk.
+// Errors: ctx.Err() itself, checked before each entry; "resume state walk:
+// <path> not found" when resume does not name an entry of head; walkSubtree's;
+// visit's, as it is. Each error stops the walk.
+//
+// Time: O(k·e) | Space: O(e·depth), where k is the number of changed
+// directories walked, e the number of entries of the largest of them, and
+// depth that of the deepest changed path: each level keeps a map of its
+// base entries.
 func (w *changedTxWalker) walk(base, head *object.Tree, dir string, resume []string) (bool, error) {
 	start := 0
 	if len(resume) > 0 {
-		start = entryIndex(head, resume[0])
+		// Found by name, not binary search: LedgerDB trees are written with
+		// go-git's name sort, which differs from git's canonical order in
+		// corner cases.
+		start = -1
+		for i := range head.Entries {
+			if head.Entries[i].Name == resume[0] {
+				start = i
+				break
+			}
+		}
 		if start < 0 {
 			return true, fmt.Errorf("resume state walk: %s not found", path.Join(dir, resume[0]))
 		}
 	}
-	baseEntries := treeEntriesByName(base)
+	var baseEntries map[string]object.TreeEntry
+	if base != nil {
+		baseEntries = make(map[string]object.TreeEntry, len(base.Entries))
+		for _, entry := range base.Entries {
+			baseEntries[entry.Name] = entry
+		}
+	}
 
 	for i := start; i < len(head.Entries); i++ {
 		if err := w.ctx.Err(); err != nil {
@@ -81,6 +115,14 @@ func (w *changedTxWalker) walk(base, head *object.Tree, dir string, resume []str
 	return false, nil
 }
 
+// walkSubtree descends into the changed directory entry of head, at
+// entryPath, against prev, its counterpart in base when inBase, and walks it
+// from resume.
+//
+// Errors: "read tree <path>: <cause>" and "read base tree <path>: <cause>"
+// for a tree that cannot be read; walk's.
+//
+// Time: O(k·e) | Space: O(e·depth), as walk, below entryPath.
 func (w *changedTxWalker) walkSubtree(entry, prev object.TreeEntry, inBase bool, entryPath string, resume []string) (bool, error) {
 	sub, err := w.repo.TreeObject(entry.Hash)
 	if err != nil {
@@ -94,27 +136,4 @@ func (w *changedTxWalker) walkSubtree(entry, prev object.TreeEntry, inBase bool,
 		}
 	}
 	return w.walk(subBase, sub, entryPath, resume)
-}
-
-func treeEntriesByName(tree *object.Tree) map[string]object.TreeEntry {
-	if tree == nil {
-		return nil
-	}
-	entries := make(map[string]object.TreeEntry, len(tree.Entries))
-	for _, entry := range tree.Entries {
-		entries[entry.Name] = entry
-	}
-	return entries
-}
-
-// entryIndex finds an entry by exact name. LedgerDB trees are written with
-// go-git's name sort, which differs from git's canonical order in corner
-// cases, so the position is looked up instead of binary searched.
-func entryIndex(tree *object.Tree, name string) int {
-	for i, entry := range tree.Entries {
-		if entry.Name == name {
-			return i
-		}
-	}
-	return -1
 }

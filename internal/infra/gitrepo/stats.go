@@ -22,38 +22,43 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-// RepoDiskBytes returns the byte size of the on-disk git directory.
+// RepoDiskBytes returns the byte size of the git directory of the repository
+// at repoPath: repoPath/.git when it is a directory, repoPath itself
+// otherwise.
+//
+// Guarantees: 0 without error when neither is a directory, a missing path
+// included; a file removed during the walk is not counted.
+// Errors: ctx.Err() itself; "stat <path>: <cause>"; dirSize's.
+// Concurrency: no lock: a write running meanwhile may or may not be counted.
+//
+// Time: O(f) | Space: O(h), with f and h as in dirSize.
 func (s *Store) RepoDiskBytes(ctx context.Context, repoPath string) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-
-	candidates := []string{
-		filepath.Join(repoPath, ".git"),
-		repoPath,
-	}
-	var total int64
-	for _, root := range candidates {
+	for _, root := range []string{filepath.Join(repoPath, ".git"), repoPath} {
 		info, err := os.Stat(root)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return 0, fmt.Errorf("stat %s: %w", root, err)
-		}
-		if !info.IsDir() {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			continue
+		case err != nil:
+			return 0, fmt.Errorf("stat %s: %w", root, err)
+		case info.IsDir():
+			return dirSize(ctx, root)
 		}
-		size, err := dirSize(ctx, root)
-		if err != nil {
-			return 0, err
-		}
-		total = size
-		break
 	}
-	return total, nil
+	return 0, nil
 }
 
+// dirSize returns the total size of the files below root, directories not
+// counted.
+//
+// Errors: "walk <root>: <cause>", the cause being ctx.Err() when ctx ends
+// during the walk; a file removed during the walk is passed over.
+//
+// Time: O(f) | Space: O(h), where f is the number of entries below root and
+// h the number of entries of its largest directory, which the walk lists at
+// once.
 func dirSize(ctx context.Context, root string) (int64, error) {
 	var size int64
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, walkErr error) error {
@@ -82,7 +87,21 @@ func dirSize(ctx context.Context, root string) (int64, error) {
 	return size, nil
 }
 
-// CountObjects shells out to `git count-objects -v` and parses the relevant fields.
+// CountObjects runs `git count-objects -v` on the repository at repoPath and
+// reads the loose objects, their size, the packs and their size from it.
+//
+// Guarantees: SizeBytes is git's "size" (KiB) in bytes, SizePackKB git's
+// "size-pack" as git gives it, in KiB; a key git leaves out, or writes
+// without a number, reads as 0.
+// Errors: ctx.Err() itself; gitFailure's "git count-objects: <cause>:
+// <stderr>"; "parse count-objects: <cause>" for a line too long to scan.
+// Concurrency: no lock: git reads the repository as another process would.
+// Why git and not objectStats: the stats report git's own numbers, in its
+// units; its loose size is the disk space the objects take (the blocks in
+// use, where git can tell), not the sum of their lengths.
+//
+// Time: O(n) | Space: O(1), in git, where n is the number of entries below
+// objects/.
 func (s *Store) CountObjects(ctx context.Context, repoPath string) (statsapp.CountObjects, error) {
 	if err := ctx.Err(); err != nil {
 		return statsapp.CountObjects{}, err
@@ -93,51 +112,51 @@ func (s *Store) CountObjects(ctx context.Context, repoPath string) (statsapp.Cou
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return statsapp.CountObjects{}, fmt.Errorf("git count-objects: %w: %s", err, msg)
-		}
-		return statsapp.CountObjects{}, fmt.Errorf("git count-objects: %w", err)
+		return statsapp.CountObjects{}, gitFailure("git count-objects", err, stderr.String())
 	}
 
 	out := statsapp.CountObjects{}
+	// fields maps the keys of git's report that are kept to their field;
+	// the others (in-pack, prune-packable, garbage...) are skipped.
+	fields := map[string]*int64{"count": &out.LooseObjects, "size": &out.SizeBytes, "packs": &out.PackCount, "size-pack": &out.SizePackKB}
 	scanner := bufio.NewScanner(&stdout)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
+		key, value, ok := strings.Cut(scanner.Text(), ":")
+		field := fields[strings.TrimSpace(key)]
+		if !ok || field == nil {
 			continue
 		}
-		value = strings.TrimSpace(value)
-		switch strings.TrimSpace(key) {
-		case "count":
-			out.LooseObjects = parseInt64(value)
-		case "size":
-			out.SizeBytes = parseInt64(value) * 1024
-		case "in-pack":
-			// ignored: total object count inside packs.
-		case "packs":
-			out.PackCount = parseInt64(value)
-		case "size-pack":
-			out.SizePackKB = parseInt64(value)
+		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil {
+			n = 0
 		}
+		*field = n
 	}
 	if err := scanner.Err(); err != nil {
 		return statsapp.CountObjects{}, fmt.Errorf("parse count-objects: %w", err)
 	}
+	out.SizeBytes *= 1024
 	return out, nil
 }
 
-func parseInt64(value string) int64 {
-	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return parsed
-}
-
-// AheadBehind returns how many commits localRef has that remoteRef does not, and vice versa.
-// When either ref is missing this returns zeros with a nil error.
+// AheadBehind returns how many commits localRef has that remoteRef does not,
+// and how many remoteRef has that localRef does not. When either ref is
+// missing this returns zeros with a nil error.
+//
+// Both refs are any revision go-git resolves (a ref, a branch name, a hash).
+// Let L and R be the sets of commits reachable from local and from remote:
+// ahead is |L \ R| and behind |R \ L|, which is |R| - (|L| - |L \ R|), so one
+// walk of each side gives both.
+//
+// Errors: ctx.Err() itself; the handle cache's; "resolve <ref>: <cause>",
+// but for a ref that does not exist; "read local commit: <cause>" and "read
+// remote commit: <cause>"; walkHistory's "walk exclude: <cause>" for the
+// walk of remote and "walk from: <cause>" for the walk of local, the cause
+// being ctx's error when ctx ends during a walk.
+// Concurrency: holds the handle of repoPath for the whole call.
+//
+// Time: O(|L| + |R|) | Space: O(|L| + |R|): R is kept as a set while L is
+// walked, and the walk of each side remembers what it has seen.
 func (s *Store) AheadBehind(ctx context.Context, repoPath, localRef, remoteRef string) (int, int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -148,82 +167,82 @@ func (s *Store) AheadBehind(ctx context.Context, repoPath, localRef, remoteRef s
 	}
 	defer release()
 
-	localHash, err := repo.ResolveRevision(plumbing.Revision(localRef))
-	if err != nil {
-		if isMissingRef(err) {
-			return 0, 0, nil
+	var hashes [2]*plumbing.Hash
+	for i, ref := range [2]string{localRef, remoteRef} {
+		if hashes[i], err = repo.ResolveRevision(plumbing.Revision(ref)); err != nil {
+			if isMissingRef(err) {
+				return 0, 0, nil
+			}
+			return 0, 0, fmt.Errorf("resolve %s: %w", ref, err)
 		}
-		return 0, 0, fmt.Errorf("resolve %s: %w", localRef, err)
 	}
-	remoteHash, err := repo.ResolveRevision(plumbing.Revision(remoteRef))
-	if err != nil {
-		if isMissingRef(err) {
-			return 0, 0, nil
+	var commits [2]*object.Commit
+	for i, side := range [2]string{"local", "remote"} {
+		if commits[i], err = repo.CommitObject(*hashes[i]); err != nil {
+			return 0, 0, fmt.Errorf("read %s commit: %w", side, err)
 		}
-		return 0, 0, fmt.Errorf("resolve %s: %w", remoteRef, err)
 	}
 
-	localCommit, err := repo.CommitObject(*localHash)
-	if err != nil {
-		return 0, 0, fmt.Errorf("read local commit: %w", err)
+	inRemote := make(map[plumbing.Hash]struct{})
+	if err := walkHistory(ctx, commits[1], "walk exclude", func(c *object.Commit) { inRemote[c.Hash] = struct{}{} }); err != nil {
+		return 0, 0, err
 	}
-	remoteCommit, err := repo.CommitObject(*remoteHash)
-	if err != nil {
-		return 0, 0, fmt.Errorf("read remote commit: %w", err)
-	}
-
-	ahead, err := countCommitsExcluding(ctx, localCommit, remoteCommit)
+	local, ahead := 0, 0
+	err = walkHistory(ctx, commits[0], "walk from", func(c *object.Commit) {
+		local++
+		if _, ok := inRemote[c.Hash]; !ok {
+			ahead++
+		}
+	})
 	if err != nil {
 		return 0, 0, err
 	}
-	behind, err := countCommitsExcluding(ctx, remoteCommit, localCommit)
-	if err != nil {
-		return 0, 0, err
-	}
-	return ahead, behind, nil
+	return ahead, len(inRemote) - (local - ahead), nil
 }
 
-func countCommitsExcluding(ctx context.Context, from, exclude *object.Commit) (int, error) {
-	excluded := make(map[plumbing.Hash]struct{})
-	if exclude != nil {
-		iter := object.NewCommitPreorderIter(exclude, nil, nil)
-		err := iter.ForEach(func(c *object.Commit) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			excluded[c.Hash] = struct{}{}
-			return nil
-		})
-		if err != nil {
-			return 0, fmt.Errorf("walk exclude: %w", err)
-		}
-	}
-
-	count := 0
-	iter := object.NewCommitPreorderIter(from, nil, nil)
-	err := iter.ForEach(func(c *object.Commit) error {
+// walkHistory calls visit with every commit reachable from tip, tip
+// included, each once, in pre-order (newest first along each line of
+// parents).
+//
+// Errors: "<label>: <cause>", for ctx's end, checked before each commit, or
+// for a commit that cannot be read.
+// Concurrency: the caller holds the handle tip was read through.
+//
+// Time: O(c) | Space: O(c), where c is the number of commits reachable from
+// tip: the walk remembers each commit it has seen.
+func walkHistory(ctx context.Context, tip *object.Commit, label string, visit func(*object.Commit)) error {
+	err := object.NewCommitPreorderIter(tip, nil, nil).ForEach(func(c *object.Commit) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, skip := excluded[c.Hash]; skip {
-			return nil
-		}
-		count++
+		visit(c)
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("walk from: %w", err)
+		return fmt.Errorf("%s: %w", label, err)
 	}
-	return count, nil
+	return nil
 }
 
+// isMissingRef reports whether err says that a ref, the object it names or
+// the remote it belongs to does not exist: the answers go-git gives for a
+// revision that resolves to nothing.
 func isMissingRef(err error) bool {
 	return errors.Is(err, plumbing.ErrReferenceNotFound) ||
 		errors.Is(err, plumbing.ErrObjectNotFound) ||
 		errors.Is(err, git.ErrRemoteNotFound)
 }
 
-// ResolveRefHash converts a user-supplied ref (HEAD, refs/heads/main, branch name, sha) into a commit hash.
+// ResolveRefHash converts a user-supplied ref (HEAD, refs/heads/main, branch
+// name, sha or the start of one) into a commit hash.
+//
+// Errors: ctx.Err() itself; the handle cache's; "resolve <ref>: <cause>",
+// wrapping plumbing.ErrReferenceNotFound for a name that resolves to
+// nothing.
+// Concurrency: holds the handle of repoPath while it resolves.
+//
+// Time: O(r) | Space: O(1), where r is the number of refs go-git may look
+// through.
 func (s *Store) ResolveRefHash(ctx context.Context, repoPath, ref string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -243,6 +262,18 @@ func (s *Store) ResolveRefHash(ctx context.Context, repoPath, ref string) (strin
 // CommitsInRange returns commits reachable from `to` but not from `from`. When
 // `from` is empty, all ancestors of `to` are returned. Results are ordered
 // newest-first.
+//
+// Requires: from (when not empty) and to are commit hashes.
+// Guarantees: nil when the range is empty; each commit once, in the
+// pre-order of the walk from to.
+// Errors: ctx.Err() itself; the handle cache's; "read from commit: <cause>"
+// and "read to commit: <cause>", wrapping plumbing.ErrObjectNotFound for a
+// commit that is not in the repository; walkHistory's "walk from: <cause>"
+// and "walk to: <cause>".
+// Concurrency: holds the handle of repoPath for the whole call.
+//
+// Time: O(f + t) | Space: O(f + t), where f and t are the numbers of commits
+// reachable from from and from to.
 func (s *Store) CommitsInRange(ctx context.Context, repoPath, from, to string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -259,16 +290,8 @@ func (s *Store) CommitsInRange(ctx context.Context, repoPath, from, to string) (
 		if err != nil {
 			return nil, fmt.Errorf("read from commit: %w", err)
 		}
-		iter := object.NewCommitPreorderIter(fromCommit, nil, nil)
-		err = iter.ForEach(func(c *object.Commit) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			excluded[c.Hash] = struct{}{}
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("walk from: %w", err)
+		if err := walkHistory(ctx, fromCommit, "walk from", func(c *object.Commit) { excluded[c.Hash] = struct{}{} }); err != nil {
+			return nil, err
 		}
 	}
 
@@ -276,26 +299,35 @@ func (s *Store) CommitsInRange(ctx context.Context, repoPath, from, to string) (
 	if err != nil {
 		return nil, fmt.Errorf("read to commit: %w", err)
 	}
-	iter := object.NewCommitPreorderIter(toCommit, nil, nil)
 	var commits []string
-	err = iter.ForEach(func(c *object.Commit) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	err = walkHistory(ctx, toCommit, "walk to", func(c *object.Commit) {
+		if _, skip := excluded[c.Hash]; !skip {
+			commits = append(commits, c.Hash.String())
 		}
-		if _, skip := excluded[c.Hash]; skip {
-			return nil
-		}
-		commits = append(commits, c.Hash.String())
-		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("walk to: %w", err)
+		return nil, err
 	}
 	return commits, nil
 }
 
 // CollectCommitTxs decodes every tx blob touched (added/modified) by `commitHash`
 // into a TxRecord, using the txv3 decoder bundled in this package.
+//
+// Guarantees: the records of the tx files the commit added or changed
+// against its parent, below documents/ and state/ alike, in the order of the
+// tree diff; for a commit without parent, or with several (which only
+// another tool makes), the records of every tx file of its tree, in tree
+// order. Deleted files have no record.
+// Errors: ctx.Err() itself, checked before each change; the handle cache's;
+// "read commit: <cause>", wrapping plumbing.ErrObjectNotFound for a commit
+// that is not in the repository; "read commit tree: ", "read commit parent:
+// ", "read parent tree: ", "diff trees: " and "read change action: ", each
+// with its cause; readTreeFile's and decodeTxRecord's for a tx file.
+// Concurrency: holds the handle of repoPath for the whole call.
+//
+// Time: O(t + b) | Space: O(t + b), where t is the size of the trees the
+// diff compares and b the bytes of the tx files read.
 func (s *Store) CollectCommitTxs(ctx context.Context, repoPath, commitHash string) ([]statsapp.TxRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -314,15 +346,9 @@ func (s *Store) CollectCommitTxs(ctx context.Context, repoPath, commitHash strin
 	if err != nil {
 		return nil, fmt.Errorf("read commit tree: %w", err)
 	}
-
-	if commit.NumParents() == 0 {
+	if commit.NumParents() != 1 {
 		return collectTxsFromTree(ctx, tree)
 	}
-	if commit.NumParents() > 1 {
-		// For merge commits, treat as new state across all files reachable from this tree.
-		return collectTxsFromTree(ctx, tree)
-	}
-
 	parent, err := commit.Parent(0)
 	if err != nil {
 		return nil, fmt.Errorf("read commit parent: %w", err)
@@ -331,7 +357,6 @@ func (s *Store) CollectCommitTxs(ctx context.Context, repoPath, commitHash strin
 	if err != nil {
 		return nil, fmt.Errorf("read parent tree: %w", err)
 	}
-
 	changes, err := object.DiffTreeContext(ctx, parentTree, tree)
 	if err != nil {
 		return nil, fmt.Errorf("diff trees: %w", err)
@@ -346,18 +371,14 @@ func (s *Store) CollectCommitTxs(ctx context.Context, repoPath, commitHash strin
 		if err != nil {
 			return nil, fmt.Errorf("read change action: %w", err)
 		}
-		if action == merkletrie.Delete {
+		if action == merkletrie.Delete || !isTxPath(change.To.Name) {
 			continue
 		}
-		filePath := change.To.Name
-		if !isTxPath(filePath) {
-			continue
-		}
-		data, err := readTreeFile(tree, filePath)
+		data, err := readTreeFile(tree, change.To.Name)
 		if err != nil {
 			return nil, err
 		}
-		rec, err := decodeTxRecord(filePath, data)
+		rec, err := decodeTxRecord(change.To.Name, data)
 		if err != nil {
 			return nil, err
 		}
@@ -366,10 +387,17 @@ func (s *Store) CollectCommitTxs(ctx context.Context, repoPath, commitHash strin
 	return records, nil
 }
 
+// collectTxsFromTree decodes every tx file of tree, below documents/ and
+// state/ alike, in tree order.
+//
+// Errors: ctx.Err() itself, checked before each file; "read tx file <path>:
+// <cause>"; decodeTxRecord's.
+//
+// Time: O(t + b) | Space: O(t + b), where t is the size of the trees walked
+// and b the bytes of the tx files.
 func collectTxsFromTree(ctx context.Context, tree *object.Tree) ([]statsapp.TxRecord, error) {
 	var records []statsapp.TxRecord
-	iter := tree.Files()
-	err := iter.ForEach(func(file *object.File) error {
+	err := tree.Files().ForEach(func(file *object.File) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -380,9 +408,7 @@ func collectTxsFromTree(ctx context.Context, tree *object.Tree) ([]statsapp.TxRe
 		if err != nil {
 			return fmt.Errorf("read tx file %s: %w", file.Name, err)
 		}
-		defer func() {
-			_ = reader.Close()
-		}()
+		defer func() { _ = reader.Close() }()
 		data, err := io.ReadAll(reader)
 		if err != nil {
 			return fmt.Errorf("read tx file %s: %w", file.Name, err)
@@ -402,6 +428,13 @@ func collectTxsFromTree(ctx context.Context, tree *object.Tree) ([]statsapp.TxRe
 
 // decodeTxRecord wraps the package-local txv3 decoder + sha256 hash so the
 // stats layer doesn't need to know the on-disk format.
+//
+// Guarantees: the collection is the transaction's, or, when it names none,
+// the one of its path (collectionFromTxPath); TxHash is the hex SHA-256 of
+// data.
+// Errors: "decode tx <path>: <cause>".
+//
+// Time: O(b) | Space: O(b), where b is len(data).
 func decodeTxRecord(filePath string, data []byte) (statsapp.TxRecord, error) {
 	tx, err := txv3.Decode(data)
 	if err != nil {
@@ -420,13 +453,16 @@ func decodeTxRecord(filePath string, data []byte) (statsapp.TxRecord, error) {
 	}, nil
 }
 
+// collectionFromTxPath returns the collection a path below documents/ or
+// state/ belongs to, its second component, or "" for any other path or one
+// with fewer than three components.
+//
+// Time: O(n) | Space: O(1), where n is len(filePath).
 func collectionFromTxPath(filePath string) string {
-	parts := strings.Split(filePath, "/")
-	if len(parts) < 3 {
+	root, rest, _ := strings.Cut(filePath, "/")
+	collection, _, ok := strings.Cut(rest, "/")
+	if !ok || (root != domain.DocumentsRoot && root != domain.StateRoot) {
 		return ""
 	}
-	if parts[0] != domain.DocumentsRoot && parts[0] != domain.StateRoot {
-		return ""
-	}
-	return parts[1]
+	return collection
 }
