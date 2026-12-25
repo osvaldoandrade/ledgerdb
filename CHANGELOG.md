@@ -130,7 +130,9 @@ is called out under **Storage contract**.
   `maintenance snapshot`, `migrate apply` and `migrate status`. An empty
   argument is still accepted, by every command that takes none: a shell
   passes one for an empty array, as `"${flags[@]:-}"` does in bash 3.2
-  under `set -u`.
+  under `set -u`. `doc put` and `doc patch` given neither their JSON
+  (`--payload`, `--ops`) nor `--file`, or both, exited 1 (`internal`) and
+  exit 2 as well.
 
 ### Storage contract
 
@@ -145,7 +147,8 @@ is called out under **Storage contract**.
 - A command given an argument it does not take, or a command group given a
   subcommand that does not exist, exits 2 with kind `validation` (#159).
   The command used to run without the argument, and the group to print its
-  help and exit 0. An empty argument is still accepted.
+  help and exit 0. An empty argument is still accepted. `doc put` and
+  `doc patch` without their JSON or with it twice exit 2 instead of 1.
 
 ## v0.3.1 — 2026-12-24
 

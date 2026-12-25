@@ -37,6 +37,10 @@ func TestUsageErrorsAreValidationErrors(t *testing.T) {
 		{name: "too many arguments", args: []string{"doc", "get", "tasks", "t1", "extra"}, want: "accepts 2 arg(s), received 3"},
 		{name: "arguments out of range", args: []string{"clone", "a", "b", "c"}, want: "accepts between 1 and 2 arg(s), received 3"},
 		{name: "required flag", args: []string{"index", "sync"}, want: `required flag(s) "db" not set`},
+		{name: "payload missing", args: []string{"doc", "put", "tasks", "t1"}, want: "payload is required (use --payload or --file)"},
+		{name: "empty payload", args: []string{"doc", "put", "tasks", "t1", "--payload", ""}, want: "payload is required (use --payload or --file)"},
+		{name: "payload given twice", args: []string{"doc", "put", "tasks", "t1", "--payload", "{}", "--file", "doc.json"}, want: "use either --payload or --file, not both"},
+		{name: "patch missing", args: []string{"doc", "patch", "tasks", "t1"}, want: "ops is required (use --ops or --file)"},
 		{name: "flags required together", args: []string{"backup", "-o", filepath.Join(t.TempDir(), "backup.tar"), "--include-sidecar"}, want: "are set they must all be set"},
 	}
 	for _, tc := range cases {

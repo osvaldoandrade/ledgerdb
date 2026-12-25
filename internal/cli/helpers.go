@@ -38,14 +38,17 @@ func rawJSON(data []byte) json.RawMessage {
 	return json.RawMessage(data)
 }
 
+// readJSONInput returns the JSON a command was given inline (--payload, --ops)
+// or in --file. Giving both, or neither, is a usage error (exit 2), like a
+// missing required flag.
 func readJSONInput(label, inline, filePath string) ([]byte, error) {
 	inline = strings.TrimSpace(inline)
 	filePath = strings.TrimSpace(filePath)
 	if inline != "" && filePath != "" {
-		return nil, fmt.Errorf("use either --%s or --file, not both", label)
+		return nil, usageError{err: fmt.Errorf("use either --%s or --file, not both", label)}
 	}
 	if inline == "" && filePath == "" {
-		return nil, fmt.Errorf("%s is required (use --%s or --file)", label, label)
+		return nil, usageError{err: fmt.Errorf("%s is required (use --%s or --file)", label, label)}
 	}
 	if inline != "" {
 		return []byte(inline), nil
