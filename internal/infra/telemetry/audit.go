@@ -71,8 +71,8 @@ type AuditOptions struct {
 	// FlushInterval is accepted and ignored: the flusher runs at the
 	// interval given to Start (one second when that is zero), and a logger
 	// that is never started flushes only on Flush, Close and a full buffer.
-	// The watch command passes the same value to both; a characterization
-	// test pins that the field is not read.
+	// No caller of this module sets it; it stays because the type is
+	// exported and a characterization test pins that the field is not read.
 	FlushInterval time.Duration
 }
 
