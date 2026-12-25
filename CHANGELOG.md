@@ -27,6 +27,12 @@ is called out under **Storage contract**.
 
 ### Added
 
+- **TypeScript SDK: log entries have `timestamp_ns`** (#165). A
+  transaction's timestamp is in nanoseconds since the Unix epoch, more than
+  a JavaScript number holds, so the `timestamp` of an entry is rounded to a
+  multiple of 256 ns. `log()` and `logPage()` now also return
+  `timestamp_ns`, the same value as a string with every digit the binary
+  printed.
 - `gh workflow run npm-publish.yml --ref main -f tag=vX.Y.Z` publishes a
   release with main's copy of the workflow, for a release whose own copy
   cannot publish. It refuses unless `npm/ledgerdb` on main is the one at the

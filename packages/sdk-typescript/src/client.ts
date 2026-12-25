@@ -64,7 +64,20 @@ export interface LogEntry {
   tx_hash: string;
   tx_id: string;
   parent_hash?: string;
+  /**
+   * When the transaction was written, in nanoseconds since the Unix epoch.
+   * A JavaScript number cannot hold every such value, so this one is rounded
+   * to the nearest it can hold, a multiple of 256 ns for dates before 2043.
+   * That is fine for showing a time (`new Date(timestamp / 1e6)`), not for
+   * comparing two transactions: for that use `timestamp_ns`, and identify a
+   * transaction by `tx_id` or `tx_hash`.
+   */
   timestamp: number;
+  /**
+   * `timestamp` with every digit the binary printed, for `BigInt()`. Absent
+   * only if the binary's output did not have one timestamp per entry.
+   */
+  timestamp_ns?: string;
   op: string;
 }
 
@@ -191,6 +204,18 @@ export interface CommandResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+}
+
+/** A "timestamp" member of the binary's JSON, with its digits as printed. */
+const TIMESTAMP_DIGITS = /"timestamp"\s*:\s*(-?\d+)/g;
+
+function parseJsonOutput<T>(result: CommandResult): T {
+  try {
+    return JSON.parse(result.stdout) as T;
+  } catch (err) {
+    const details = result.stderr.trim();
+    throw new Error(`ledgerdb json parse failed: ${String(err)}${details ? `: ${details}` : ""}`);
+  }
 }
 
 /**
@@ -334,10 +359,20 @@ export class LedgerDBClient {
     if (opts?.cursor) {
       args.push("--cursor", opts.cursor);
     }
-    const result = await this.execJson<{ entries?: LogEntry[]; next_cursor?: string }>(args, false);
+    const output = await this.run([...this.baseArgs(false, true), ...args]);
+    const result = parseJsonOutput<{ entries?: LogEntry[]; next_cursor?: string }>(output);
     const page: LogPage = { entries: result.entries || [] };
     if (result.next_cursor) {
       page.nextCursor = result.next_cursor;
+    }
+    // JSON.parse rounded each nanosecond timestamp to a number: keep the
+    // digits too. Every entry has one "timestamp" member and no other member
+    // can hold that text, so the n-th match belongs to the n-th entry.
+    const digits = Array.from(output.stdout.matchAll(TIMESTAMP_DIGITS), (match) => match[1]);
+    if (digits.length === page.entries.length) {
+      page.entries.forEach((entry, i) => {
+        entry.timestamp_ns = digits[i];
+      });
     }
     return page;
   }
@@ -428,13 +463,7 @@ export class LedgerDBClient {
 
   private async execJson<T>(args: string[], writeOperation: boolean): Promise<T> {
     const fullArgs = [...this.baseArgs(writeOperation, true), ...args];
-    const result = await this.run(fullArgs);
-    try {
-      return JSON.parse(result.stdout) as T;
-    } catch (err) {
-      const details = result.stderr.trim();
-      throw new Error(`ledgerdb json parse failed: ${String(err)}${details ? `: ${details}` : ""}`);
-    }
+    return parseJsonOutput<T>(await this.run(fullArgs));
   }
 
   private async execPlain(args: string[], writeOperation: boolean): Promise<string> {

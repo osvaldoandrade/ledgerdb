@@ -59,6 +59,11 @@ do {
 } while (cursor);
 ```
 
+An entry's `timestamp` is in nanoseconds since the Unix epoch, which a
+JavaScript number cannot hold exactly: it is rounded to a multiple of 256 ns.
+`timestamp_ns` is the same value as a string with every digit, for
+`BigInt(entry.timestamp_ns)`.
+
 ## Resident mode
 
 By default the client starts one `ledgerdb serve --stdio` process on first use
