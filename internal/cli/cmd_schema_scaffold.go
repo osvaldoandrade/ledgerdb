@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,26 +14,39 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// ErrScaffoldFileExists is returned when the scaffold target file already
-// exists and --force was not supplied.
-var ErrScaffoldFileExists = errors.New("scaffold file already exists")
+// The errors of `schema scaffold` a caller can match with errors.Is. Both
+// are validation errors (exit 2, see errorClasses), returned wrapped with
+// what was refused; their texts never change.
+var (
+	// ErrScaffoldFileExists: the target file exists and --force was not
+	// given.
+	ErrScaffoldFileExists = errors.New("scaffold file already exists")
+	// ErrInvalidScaffoldName: the collection name is blank or not one a
+	// collection may have (domain.IsValidCollectionName).
+	ErrInvalidScaffoldName = errors.New("invalid scaffold collection name")
+)
 
-// ErrInvalidScaffoldName is returned when the collection name is invalid.
-var ErrInvalidScaffoldName = errors.New("invalid scaffold collection name")
-
+// newSchemaCmd builds `schema`, the group of the commands on JSON Schema
+// files.
 func newSchemaCmd(*RootOptions) *cobra.Command {
-	return &cobra.Command{
-		Use:   "schema",
-		Short: "Manage JSON Schema files",
-		Args:  groupArgs,
-		RunE:  runHelp,
-	}
+	return groupCmd("schema", "Manage JSON Schema files")
 }
 
+// newSchemaScaffoldCmd builds `schema scaffold`, which writes a starter JSON
+// Schema for a collection (scaffoldSchema) to schemas/<name>.json, to
+// --output, or to stdout with --output -. It touches no repository.
+//
+// Errors: ErrInvalidScaffoldName, wrapped with the name, for a blank or
+// invalid name, exit 2; those of writeScaffoldFile (ErrScaffoldFileExists,
+// exit 2); the writer's for stdout.
+// Concurrency: see RootOptions.
+//
+// Time: O(n) | Space: O(n), where n is the length of the name.
 func newSchemaScaffoldCmd(_ *RootOptions) *cobra.Command {
-	var output string
-	var force bool
-	var minimal bool
+	var f struct {
+		output         string
+		force, minimal bool
+	}
 	cmd := &cobra.Command{
 		Use:   "scaffold <name>",
 		Short: "Emit a starter JSON Schema for a collection",
@@ -51,29 +65,40 @@ collection apply --schema".`,
 			if !domain.IsValidCollectionName(name) {
 				return fmt.Errorf("%w: %q", ErrInvalidScaffoldName, name)
 			}
-
-			body := scaffoldSchema(name, minimal)
-
-			target := strings.TrimSpace(output)
-			if target == "" {
-				target = filepath.Join("schemas", name+".json")
-			}
-
-			if target == "-" {
+			body := scaffoldSchema(name, f.minimal)
+			target := strings.TrimSpace(f.output)
+			switch target {
+			case "-":
 				_, err := io.WriteString(cmd.OutOrStdout(), body)
 				return err
+			case "":
+				target = filepath.Join("schemas", name+".json")
 			}
-
-			return writeScaffoldFile(target, body, force)
+			return writeScaffoldFile(cmd.Context(), target, body, f.force)
 		},
 	}
-	cmd.Flags().StringVarP(&output, "output", "o", "", "Output path (use '-' for stdout; default schemas/<name>.json)")
-	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing file")
-	cmd.Flags().BoolVar(&minimal, "minimal", false, "Emit a minimal schema (just type: object)")
+	flags := cmd.Flags()
+	flags.StringVarP(&f.output, "output", "o", "", "Output path (use '-' for stdout; default schemas/<name>.json)")
+	flags.BoolVar(&f.force, "force", false, "Overwrite existing file")
+	flags.BoolVar(&f.minimal, "minimal", false, "Emit a minimal schema (just type: object)")
 	return cmd
 }
 
-func writeScaffoldFile(path, body string, force bool) error {
+// writeScaffoldFile writes body to the file at path, creating its missing
+// directories (0755) and the file (0644), and replacing an existing file
+// only when force is set.
+//
+// Errors: ErrScaffoldFileExists, wrapped with the path and the remedy, when
+// the file exists without force; "stat output: <cause>",
+// "create output dir: <cause>" and "write schema: <cause>", each with the
+// error of the file system wrapped.
+// Concurrency: no shared state; two calls for one path race on the file.
+// Why ctx is not consulted: the file system calls take none, and checking it
+// between them would let a cancelled command leave a directory without its
+// file.
+//
+// Time: O(b) | Space: O(b), where b is the size of body.
+func writeScaffoldFile(_ context.Context, path, body string, force bool) error {
 	if !force {
 		if _, err := os.Stat(path); err == nil {
 			return fmt.Errorf("%w: %s (use --force to overwrite)", ErrScaffoldFileExists, path)
@@ -81,21 +106,31 @@ func writeScaffoldFile(path, body string, force bool) error {
 			return fmt.Errorf("stat output: %w", err)
 		}
 	}
-
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create output dir: %w", err)
 		}
 	}
-
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		return fmt.Errorf("write schema: %w", err)
 	}
 	return nil
 }
 
+// scaffoldSchema returns the starter JSON Schema (draft 2020-12) of the
+// collection name, indented by two spaces and ending with a newline: with
+// minimal only "type": "object", else an object that requires id,
+// created_at and updated_at and allows no other properties than the ones it
+// lists.
+//
+// Requires: name is a valid collection name.
+// Concurrency: pure; safe from any goroutine.
+// Why the name goes through json.Marshal: it lands inside JSON strings, so
+// a character JSON reserves would break the document; Marshal of a string
+// cannot fail.
+//
+// Time: O(n) | Space: O(n), where n is the length of name.
 func scaffoldSchema(name string, minimal bool) string {
-	// json.Marshal escapes the name to prevent injection if it contains quotes.
 	titleJSON, _ := json.Marshal(name)
 	idJSON, _ := json.Marshal("https://ledgerdb.local/schemas/" + name + ".json")
 

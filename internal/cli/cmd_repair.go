@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -12,22 +11,37 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// newRepairCmd builds `repair`, the group of the commands that fix
+// repository metadata.
+//
+// Why its own pre-run (configure), which its subcommands inherit: the root's
+// loads db.yaml and fails when it is damaged, or missing while the documents
+// mix formats, which is exactly what these commands fix.
 func newRepairCmd(opts *RootOptions) *cobra.Command {
-	return &cobra.Command{
-		Use:   "repair",
-		Short: "Repair repository metadata",
-		Args:  groupArgs,
-		RunE:  runHelp,
-		// The root hook loads db.yaml and fails when it is damaged, or missing
-		// while the documents mix formats: exactly what these commands fix.
-		PersistentPreRunE: opts.configure,
-	}
+	cmd := groupCmd("repair", "Repair repository metadata")
+	cmd.PersistentPreRunE = opts.configure
+	return cmd
 }
 
+// newRepairManifestCmd builds `repair manifest`, which writes db.yaml from
+// the format of the documents, the flags and the existing file
+// (repoapp.RepairManifestService.Repair), and prints what it wrote
+// (writeRepairManifestResult).
+//
+// Errors: a validation error (exit 2) for a --layout or --history-mode that
+// does not exist, before the repository is read; repoapp.ErrRepairNeedsFormat,
+// exit 2, and repoapp.ErrRepairNeedsForce, exit 4, each with the flags that
+// would resolve it appended to the message (repairManifestError);
+// paths.ErrRepoPathRequired, exit 2; the store's errors, exit 1.
+// Concurrency: see RootOptions.
+//
+// Time: O(w) | Space: O(w) for the command, where w is the number of
+// warnings, plus the repair.
 func newRepairManifestCmd(opts *RootOptions) *cobra.Command {
-	var layout string
-	var historyMode string
-	var force bool
+	var f struct {
+		layout, historyMode string
+		force               bool
+	}
 	cmd := &cobra.Command{
 		Use:   "manifest",
 		Short: "Write db.yaml from the repository's documents",
@@ -42,9 +56,17 @@ written with --force; when collections disagree on the format, pass both
 --layout and --history-mode together with --force.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			repairOpts, err := parseRepairManifestFlags(cmd, layout, historyMode, force)
-			if err != nil {
-				return err
+			repairOpts := repoapp.RepairManifestOptions{Force: f.force}
+			var err error
+			if cmd.Flags().Changed("layout") {
+				if repairOpts.StreamLayout, err = domain.ParseStreamLayout(f.layout); err != nil {
+					return validationError(err)
+				}
+			}
+			if cmd.Flags().Changed("history-mode") {
+				if repairOpts.HistoryMode, err = domain.ParseHistoryMode(f.historyMode); err != nil {
+					return validationError(err)
+				}
 			}
 			result, err := opts.deps.Repo.RepairManifestService().Repair(cmd.Context(), opts.RepoPath, repairOpts)
 			if err != nil {
@@ -53,32 +75,22 @@ written with --force; when collections disagree on the format, pass both
 			return writeRepairManifestResult(cmd, result, opts.JSONOutput)
 		},
 	}
-	cmd.Flags().StringVar(&layout, "layout", "", "Stream layout to record (flat, sharded); detected when omitted")
-	cmd.Flags().StringVar(&historyMode, "history-mode", "", "History mode to record (append, amend); detected when omitted")
-	cmd.Flags().BoolVar(&force, "force", false, "Write even when it contradicts the documents or the existing db.yaml")
+	flags := cmd.Flags()
+	flags.StringVar(&f.layout, "layout", "", "Stream layout to record (flat, sharded); detected when omitted")
+	flags.StringVar(&f.historyMode, "history-mode", "", "History mode to record (append, amend); detected when omitted")
+	flags.BoolVar(&f.force, "force", false, "Write even when it contradicts the documents or the existing db.yaml")
 	return cmd
 }
 
-func parseRepairManifestFlags(cmd *cobra.Command, layout, historyMode string, force bool) (repoapp.RepairManifestOptions, error) {
-	repairOpts := repoapp.RepairManifestOptions{Force: force}
-	if cmd.Flags().Changed("layout") {
-		parsed, err := domain.ParseStreamLayout(layout)
-		if err != nil {
-			return repairOpts, ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
-		}
-		repairOpts.StreamLayout = parsed
-	}
-	if cmd.Flags().Changed("history-mode") {
-		parsed, err := domain.ParseHistoryMode(historyMode)
-		if err != nil {
-			return repairOpts, ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
-		}
-		repairOpts.HistoryMode = parsed
-	}
-	return repairOpts, nil
-}
-
-// repairManifestError adds the flag-level remedy to the service's refusals.
+// repairManifestError adds the flags that resolve them to the two refusals
+// of the repair: ErrRepairNeedsFormat becomes a validation error (exit 2)
+// asking for --layout and --history-mode (plus --force), ErrRepairNeedsForce
+// a conflict (exit 4) asking for --force. Any other error is returned as it
+// is.
+//
+// Guarantees: the message is err's text followed by the remedy, and the
+// ExitError keeps err as its cause.
+// Concurrency: pure; safe from any goroutine.
 func repairManifestError(err error) error {
 	switch {
 	case errors.Is(err, repoapp.ErrRepairNeedsFormat):
@@ -87,11 +99,16 @@ func repairManifestError(err error) error {
 	case errors.Is(err, repoapp.ErrRepairNeedsForce):
 		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err,
 			Message: err.Error() + "; rerun with --force to write it anyway"}
-	default:
-		return err
 	}
+	return err
 }
 
+// repairManifestOutput is the JSON of `repair manifest`: where db.yaml is,
+// what was done to it, its content after (and before, when it existed),
+// the format detected in the documents and the contradictions accepted.
+//
+// Invariants: Warnings is never nil, so it prints [] when empty; Action is
+// one of the repoapp.RepairAction values.
 type repairManifestOutput struct {
 	Path         string                `json:"path"`
 	ManifestPath string                `json:"manifest_path"`
@@ -102,6 +119,8 @@ type repairManifestOutput struct {
 	Warnings     []string              `json:"warnings"`
 }
 
+// repairManifestFields is a manifest in the JSON of `repair manifest`, its
+// creation time in UTC, RFC 3339 with nanoseconds, absent when unknown.
 type repairManifestFields struct {
 	Version      int    `json:"version"`
 	Name         string `json:"name"`
@@ -110,6 +129,9 @@ type repairManifestFields struct {
 	CreatedAt    string `json:"created_at,omitempty"`
 }
 
+// repairDetectedFormat is the format the repair detected in the documents:
+// whether it found any, the format, on which ref and over how many
+// collections, or that they disagree, with why.
 type repairDetectedFormat struct {
 	Found        bool   `json:"found"`
 	StreamLayout string `json:"stream_layout,omitempty"`
@@ -120,6 +142,9 @@ type repairDetectedFormat struct {
 	Detail       string `json:"detail,omitempty"`
 }
 
+// toRepairManifestFields returns the JSON form of manifest.
+//
+// Concurrency: pure; safe from any goroutine.
 func toRepairManifestFields(manifest domain.Manifest) repairManifestFields {
 	fields := repairManifestFields{
 		Version:      manifest.Version,
@@ -133,6 +158,15 @@ func toRepairManifestFields(manifest domain.Manifest) repairManifestFields {
 	return fields
 }
 
+// writeRepairManifestResult prints the outcome of a repair on the stdout of
+// cmd: repairManifestOutput with asJSON, else the lines Manifest (the action
+// and the path), Stream Layout, History Mode and Detected, then one Warning
+// line per contradiction accepted.
+//
+// Errors: the writer's.
+// Concurrency: see RootOptions.
+//
+// Time: O(w) | Space: O(w), where w is the number of warnings.
 func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifestResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	manifestPath := filepath.Join(result.Path, domain.ManifestFileName)
@@ -151,28 +185,24 @@ func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifest
 				Ambiguous:    result.Detected.Ambiguous,
 				Detail:       result.Detected.Detail,
 			},
-			Warnings: append([]string{}, result.Warnings...),
+			Warnings: orEmpty(result.Warnings),
 		}
 		if result.Previous != nil {
 			previous := toRepairManifestFields(*result.Previous)
 			output.Previous = &previous
 		}
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(output)
+		return writeJSON(out, output)
 	}
 
 	ui := newRenderer(out, false)
-	lines := [][2]string{
+	err := writeRows(out, ui, [][2]string{
 		{"Manifest", fmt.Sprintf("%s %s", result.Action, manifestPath)},
 		{"Stream Layout", string(result.Manifest.StreamLayout)},
 		{"History Mode", string(result.Manifest.HistoryMode)},
 		{"Detected", describeDetectedFormat(result.Detected)},
-	}
-	for _, line := range lines {
-		if err := writeKV(out, ui, line[0], line[1]); err != nil {
-			return err
-		}
+	})
+	if err != nil {
+		return err
 	}
 	for _, warning := range result.Warnings {
 		if err := writeKV(out, ui, "Warning", ui.warn(warning)); err != nil {
@@ -182,13 +212,17 @@ func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifest
 	return nil
 }
 
+// describeDetectedFormat returns the Detected line of the text output: the
+// disagreement, the absence of documents, or "<layout>/<mode> on <ref> (<n>
+// collections)".
+//
+// Concurrency: pure; safe from any goroutine.
 func describeDetectedFormat(detected repoapp.DetectedFormat) string {
 	switch {
 	case detected.Ambiguous:
 		return "ambiguous (" + detected.Detail + ")"
 	case !detected.Found:
 		return "no documents to sample"
-	default:
-		return fmt.Sprintf("%s/%s on %s (%d collections)", detected.Layout, detected.HistoryMode, detected.Ref, detected.Collections)
 	}
+	return fmt.Sprintf("%s/%s on %s (%d collections)", detected.Layout, detected.HistoryMode, detected.Ref, detected.Collections)
 }

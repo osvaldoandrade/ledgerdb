@@ -2,21 +2,28 @@ package cli
 
 import (
 	"encoding/json"
-	"fmt"
+	"strconv"
 
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
 	"github.com/spf13/cobra"
 )
 
+// newInspectCmd builds `inspect`, the group of the commands that decode
+// what LedgerDB stores in git.
 func newInspectCmd(*RootOptions) *cobra.Command {
-	return &cobra.Command{
-		Use:   "inspect",
-		Short: "Decode internal blobs",
-		Args:  groupArgs,
-		RunE:  runHelp,
-	}
+	return groupCmd("inspect", "Decode internal blobs")
 }
 
+// newInspectBlobCmd builds `inspect blob`, which decodes the TxV3
+// transaction stored in a git blob (inspectapp.Service.InspectBlob) and
+// prints its fields (writeInspectResult).
+//
+// Errors: inspectapp.ErrHashRequired and ErrInvalidHash (not a full SHA-1
+// object id), exit 2; inspectapp.ErrBlobNotFound, exit 3; a blob that does
+// not decode ("decode tx: ..."), exit 1.
+// Concurrency: see RootOptions.
+//
+// Time: O(b) | Space: O(b), where b is the size of the blob, plus the read.
 func newInspectBlobCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "blob <hash>",
@@ -36,6 +43,9 @@ snapshot or the patch.`,
 	}
 }
 
+// inspectOutput is the JSON of `inspect blob`: the object and transaction
+// hashes and every field of the transaction, the snapshot and the patch
+// embedded as the JSON they hold, each absent when the transaction has none.
 type inspectOutput struct {
 	ObjectHash    string          `json:"object_hash"`
 	TxHash        string          `json:"tx_hash"`
@@ -50,68 +60,54 @@ type inspectOutput struct {
 	Patch         json.RawMessage `json:"patch,omitempty"`
 }
 
+// writeInspectResult prints a decoded blob on the stdout of cmd:
+// inspectOutput with asJSON, else one "key: value" line per field, the
+// operation styled (colorOp), and Parent, Schema Version, Snapshot and Patch
+// only when the transaction has them.
+//
+// Errors: the writer's.
+// Concurrency: see RootOptions.
+//
+// Time: O(b) | Space: O(b), where b is the size of the transaction.
 func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
+	tx := result.Tx
 	if asJSON {
-		payload := inspectOutput{
+		return writeJSON(out, inspectOutput{
 			ObjectHash:    result.ObjectHash,
 			TxHash:        result.TxHash,
-			TxID:          result.Tx.TxID,
-			Timestamp:     result.Tx.Timestamp,
-			Collection:    result.Tx.Collection,
-			DocID:         result.Tx.DocID,
-			Op:            result.Tx.Op.String(),
-			ParentHash:    result.Tx.ParentHash,
-			SchemaVersion: result.Tx.SchemaVersion,
-			Snapshot:      rawJSON(result.Tx.Snapshot),
-			Patch:         rawJSON(result.Tx.Patch),
-		}
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+			TxID:          tx.TxID,
+			Timestamp:     tx.Timestamp,
+			Collection:    tx.Collection,
+			DocID:         tx.DocID,
+			Op:            tx.Op.String(),
+			ParentHash:    tx.ParentHash,
+			SchemaVersion: tx.SchemaVersion,
+			Snapshot:      rawJSON(tx.Snapshot),
+			Patch:         rawJSON(tx.Patch),
+		})
 	}
 
-	ui := newRenderer(out, asJSON)
-	if err := writeKV(out, ui, "Object Hash", result.ObjectHash); err != nil {
-		return err
+	ui := newRenderer(out, false)
+	rows := make([][2]string, 0, 11)
+	rows = append(rows,
+		[2]string{"Object Hash", result.ObjectHash},
+		[2]string{"Tx Hash", result.TxHash},
+		[2]string{"Tx ID", tx.TxID},
+		[2]string{"Timestamp", strconv.FormatInt(tx.Timestamp, 10)},
+		[2]string{"Collection", tx.Collection},
+		[2]string{"Doc ID", tx.DocID},
+		[2]string{"Op", colorOp(ui, tx.Op.String())})
+	optional := [...][2]string{
+		{"Parent", tx.ParentHash},
+		{"Schema Version", tx.SchemaVersion},
+		{"Snapshot", string(tx.Snapshot)},
+		{"Patch", string(tx.Patch)},
 	}
-	if err := writeKV(out, ui, "Tx Hash", result.TxHash); err != nil {
-		return err
-	}
-	if err := writeKV(out, ui, "Tx ID", result.Tx.TxID); err != nil {
-		return err
-	}
-	if err := writeKV(out, ui, "Timestamp", fmt.Sprintf("%d", result.Tx.Timestamp)); err != nil {
-		return err
-	}
-	if err := writeKV(out, ui, "Collection", result.Tx.Collection); err != nil {
-		return err
-	}
-	if err := writeKV(out, ui, "Doc ID", result.Tx.DocID); err != nil {
-		return err
-	}
-	if err := writeKV(out, ui, "Op", colorOp(ui, result.Tx.Op.String())); err != nil {
-		return err
-	}
-	if result.Tx.ParentHash != "" {
-		if err := writeKV(out, ui, "Parent", result.Tx.ParentHash); err != nil {
-			return err
+	for _, row := range optional {
+		if row[1] != "" {
+			rows = append(rows, row)
 		}
 	}
-	if result.Tx.SchemaVersion != "" {
-		if err := writeKV(out, ui, "Schema Version", result.Tx.SchemaVersion); err != nil {
-			return err
-		}
-	}
-	if len(result.Tx.Snapshot) > 0 {
-		if err := writeKV(out, ui, "Snapshot", string(result.Tx.Snapshot)); err != nil {
-			return err
-		}
-	}
-	if len(result.Tx.Patch) > 0 {
-		if err := writeKV(out, ui, "Patch", string(result.Tx.Patch)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return writeRows(out, ui, rows)
 }

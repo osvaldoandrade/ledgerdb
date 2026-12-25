@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,21 +10,36 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// newIntegrityCmd builds `integrity`, the group of the commands that check
+// the hash chains.
 func newIntegrityCmd(*RootOptions) *cobra.Command {
-	return &cobra.Command{
-		Use:   "integrity",
-		Short: "Verify ledger integrity",
-		Args:  groupArgs,
-		RunE:  runHelp,
-	}
+	return groupCmd("integrity", "Verify ledger integrity")
 }
 
+// newIntegrityVerifyCmd builds `integrity verify`, which checks the streams
+// of the repository (integrityapp.VerifyService.Verify) behind the spinner,
+// prints the report (writeIntegrityResult) and, with --fail-on-issues,
+// fails when it found any issue.
+//
+// Errors: a validation error for --incremental together with --since, or
+// for negative --workers, before the repository is touched, and for a
+// --since commit that does not resolve (the verify's error wraps
+// integrityapp.ErrBaseCommitNotFound), all exit 2; with --fail-on-issues, a
+// conflict (exit 4) counting the issues and the streams that have them,
+// after the report is printed; the other errors of the verify, exit 1.
+// Issues alone are no error.
+// Concurrency: see RootOptions; the verify runs its own workers, which have
+// ended when it returns.
+// Why the flags write into integrityapp.VerifyOptions: they are its fields,
+// beside --fail-on-issues, which only the command reads.
+//
+// Time: O(i) | Space: O(i) for the command, where i is the number of issues,
+// plus the verify.
 func newIntegrityVerifyCmd(opts *RootOptions) *cobra.Command {
-	var deep bool
-	var incremental bool
-	var since string
-	var workers int
-	var failOnIssues bool
+	var f struct {
+		integrityapp.VerifyOptions
+		failOnIssues bool
+	}
 	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Verify hash chains and report corruption",
@@ -49,24 +63,16 @@ By default the command exits 0 and reports issues in its output. With
 and alerting can act on the exit code.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if incremental && strings.TrimSpace(since) != "" {
+			if f.Incremental && strings.TrimSpace(f.Since) != "" {
 				return validationError(errors.New("--incremental and --since cannot be used together"))
 			}
-			if workers < 0 {
+			if f.Workers < 0 {
 				return validationError(errors.New("--workers must be zero or greater"))
 			}
 			service := opts.deps.Inspect.VerifyService(opts.Config)
 			var result integrityapp.VerifyResult
-			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
-			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Verifying integrity")
-			err := withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
-				var err error
-				result, err = service.Verify(cmd.Context(), opts.RepoPath, integrityapp.VerifyOptions{
-					Deep:        deep,
-					Incremental: incremental,
-					Since:       since,
-					Workers:     workers,
-				})
+			err := spin(cmd, opts.JSONOutput, "Verifying integrity", func() (err error) {
+				result, err = service.Verify(cmd.Context(), opts.RepoPath, f.VerifyOptions)
 				return err
 			})
 			if errors.Is(err, integrityapp.ErrBaseCommitNotFound) {
@@ -78,80 +84,67 @@ and alerting can act on the exit code.`,
 			if err := writeIntegrityResult(cmd, result, opts.JSONOutput); err != nil {
 				return err
 			}
-			if failOnIssues && len(result.Issues) > 0 {
-				return ExitError{
-					Code: ExitConflict,
-					Kind: KindConflict,
-					Err:  fmt.Errorf("integrity verify found %d issue(s) in %d stream(s)", len(result.Issues), result.Streams-result.Valid),
-				}
+			if !f.failOnIssues || len(result.Issues) == 0 {
+				return nil
 			}
-			return nil
+			return ExitError{
+				Code: ExitConflict,
+				Kind: KindConflict,
+				Err:  fmt.Errorf("integrity verify found %d issue(s) in %d stream(s)", len(result.Issues), result.Streams-result.Valid),
+			}
 		},
 	}
-	cmd.Flags().BoolVar(&deep, "deep", false, "Rebuild documents by applying patches and compare them with state/")
-	cmd.Flags().BoolVar(&incremental, "incremental", false, "Verify only streams changed since the last incremental run (refs/ledgerdb/verified) and advance it")
-	cmd.Flags().StringVar(&since, "since", "", "Verify only streams changed since this commit (records nothing)")
-	cmd.Flags().IntVar(&workers, "workers", 0, "Parallel verification workers (0 = number of CPUs)")
-	cmd.Flags().BoolVar(&failOnIssues, "fail-on-issues", false, "Exit with code 4 when any issue is found (default: report and exit 0)")
+	flags := cmd.Flags()
+	flags.BoolVar(&f.Deep, "deep", false, "Rebuild documents by applying patches and compare them with state/")
+	flags.BoolVar(&f.Incremental, "incremental", false, "Verify only streams changed since the last incremental run (refs/ledgerdb/verified) and advance it")
+	flags.StringVar(&f.Since, "since", "", "Verify only streams changed since this commit (records nothing)")
+	flags.IntVar(&f.Workers, "workers", 0, "Parallel verification workers (0 = number of CPUs)")
+	flags.BoolVar(&f.failOnIssues, "fail-on-issues", false, "Exit with code 4 when any issue is found (default: report and exit 0)")
 	return cmd
 }
 
-// validationError reports a usage problem with the validation kind and exit
-// code (2) without adding a sentinel to the shared error table.
-func validationError(err error) error {
-	return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
-}
-
+// integrityOutput is the JSON of `integrity verify`: the streams verified,
+// the valid ones and the issues of the others.
+//
+// Invariants: Issues is absent when there is none; the scope fields are set
+// only by --incremental and --since, and the ref fields only by
+// --incremental, so the default (full) output keeps its historical shape.
 type integrityOutput struct {
-	Streams int                    `json:"streams"`
-	Valid   int                    `json:"valid"`
-	Issues  []integrityIssueOutput `json:"issues,omitempty"`
-	// Set only by --incremental and --since, so the default (full) output
-	// keeps its historical shape.
-	Mode        string `json:"mode,omitempty"`
-	BaseCommit  string `json:"base_commit,omitempty"`
-	Commit      string `json:"commit,omitempty"`
-	VerifiedRef string `json:"verified_ref,omitempty"`
-	RefUpdated  *bool  `json:"ref_updated,omitempty"`
+	Streams     int           `json:"streams"`
+	Valid       int           `json:"valid"`
+	Issues      []issueOutput `json:"issues,omitempty"`
+	Mode        string        `json:"mode,omitempty"`
+	BaseCommit  string        `json:"base_commit,omitempty"`
+	Commit      string        `json:"commit,omitempty"`
+	VerifiedRef string        `json:"verified_ref,omitempty"`
+	RefUpdated  *bool         `json:"ref_updated,omitempty"`
 }
 
-type integrityIssueOutput struct {
-	StreamPath string `json:"stream_path"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-}
-
+// writeIntegrityResult prints the report of a verify on the stdout of cmd:
+// integrityOutput with asJSON, else the scope of a partial verify
+// (writeIntegrityScope), a bar of the valid share of the streams, and "OK"
+// or the issues, one line each.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(i) | Space: O(i) with asJSON, O(1) without, where i is the number
+// of issues.
 func writeIntegrityResult(cmd *cobra.Command, result integrityapp.VerifyResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		payload := integrityOutput{
-			Streams: result.Streams,
-			Valid:   result.Valid,
-			Issues:  make([]integrityIssueOutput, 0, len(result.Issues)),
-		}
+		payload := integrityOutput{Streams: result.Streams, Valid: result.Valid, Issues: issueOutputs(result.Issues)}
 		if result.Mode != "" && result.Mode != integrityapp.ModeFull {
-			payload.Mode = result.Mode
-			payload.BaseCommit = result.BaseCommit
-			payload.Commit = result.Commit
+			payload.Mode, payload.BaseCommit, payload.Commit = result.Mode, result.BaseCommit, result.Commit
 		}
 		if result.Mode == integrityapp.ModeIncremental {
 			updated := result.RefUpdated
-			payload.VerifiedRef = result.VerifiedRef
-			payload.RefUpdated = &updated
+			payload.VerifiedRef, payload.RefUpdated = result.VerifiedRef, &updated
 		}
-		for _, issue := range result.Issues {
-			payload.Issues = append(payload.Issues, integrityIssueOutput{
-				StreamPath: issue.StreamPath,
-				Code:       issue.Code,
-				Message:    issue.Message,
-			})
-		}
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		return writeJSON(out, payload)
 	}
 
-	ui := newRenderer(out, asJSON)
+	ui := newRenderer(out, false)
 	if err := writeIntegrityScope(out, ui, result); err != nil {
 		return err
 	}
@@ -161,38 +154,33 @@ func writeIntegrityResult(cmd *cobra.Command, result integrityapp.VerifyResult, 
 			return err
 		}
 	}
-
 	if len(result.Issues) == 0 {
 		_, err := fmt.Fprintf(out, "%s: %d stream(s) verified\n", ui.ok("OK"), result.Streams)
 		return err
 	}
-
 	if _, err := fmt.Fprintf(out, "%s %d stream(s): %d ok, %d issue(s)\n", ui.warn("Issues"), result.Streams, result.Valid, len(result.Issues)); err != nil {
 		return err
 	}
-	for _, issue := range result.Issues {
-		code := issue.Code
-		if ui.color {
-			code = ui.err(code)
-		}
-		if _, err := fmt.Fprintf(out, "- %s [%s] %s\n", issue.StreamPath, code, issue.Message); err != nil {
-			return err
-		}
-	}
-	return nil
+	return writeIssues(out, ui, result.Issues)
 }
 
-// writeIntegrityScope prints what an incremental or --since run covered; a
-// full verify prints nothing extra.
+// writeIntegrityScope writes what a partial verify covered: for
+// --incremental and --since, the line Mode with the commit the changes were
+// computed from (all streams on a first incremental run), and for
+// --incremental the line Verified with the ref and whether it advanced. A
+// full verify writes nothing.
+//
+// Errors: the writer's.
+// Concurrency: as safe as out.
+//
+// Time: O(1) | Space: O(1).
 func writeIntegrityScope(out io.Writer, ui renderer, result integrityapp.VerifyResult) error {
-	switch result.Mode {
-	case integrityapp.ModeIncremental, integrityapp.ModeSince:
-	default:
+	if result.Mode != integrityapp.ModeIncremental && result.Mode != integrityapp.ModeSince {
 		return nil
 	}
 	scope := "all streams (no previous verification)"
 	if result.BaseCommit != "" {
-		scope = "streams changed since " + shortCommit(result.BaseCommit)
+		scope = "streams changed since " + shortHash(result.BaseCommit)
 	}
 	if _, err := fmt.Fprintf(out, "%s: %s, %s\n", ui.key("Mode"), result.Mode, scope); err != nil {
 		return err
@@ -202,15 +190,8 @@ func writeIntegrityScope(out io.Writer, ui renderer, result integrityapp.VerifyR
 	}
 	state := "unchanged"
 	if result.RefUpdated {
-		state = "advanced to " + shortCommit(result.Commit)
+		state = "advanced to " + shortHash(result.Commit)
 	}
 	_, err := fmt.Fprintf(out, "%s: %s %s\n", ui.key("Verified"), result.VerifiedRef, state)
 	return err
-}
-
-func shortCommit(hash string) string {
-	if len(hash) > 12 {
-		return hash[:12]
-	}
-	return hash
 }

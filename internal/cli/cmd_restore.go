@@ -1,17 +1,33 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
+	"strconv"
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/spf13/cobra"
 )
 
+// newRestoreCmd builds `restore`, which restores a repository from a backup
+// archive into --target (drapp.RestoreService.Restore) behind the spinner
+// and prints what it restored (writeRestoreResult).
+//
+// Guarantees: with --skip-verify a warning goes to stderr before anything
+// else.
+// Errors: a usage error (exit 2) without --input; drapp.ErrInvalidBackup for
+// an archive that fails a check, exit 2, before the target is touched;
+// drapp.ErrIntegrityFailed when the restored repository fails the deep
+// verify, exit 4; the other errors of the restore, exit 1. On a failure
+// after the checks the restore removes what it created.
+// Concurrency: see RootOptions.
+// Why restore runs without the manifest (skipsManifest): it creates the
+// repository.
+// Why the flags write into drapp.RestoreOptions: they are its fields.
+//
+// Time: O(f) | Space: O(f) for the command, where f is the number of files
+// restored, plus the restore.
 func newRestoreCmd(opts *RootOptions) *cobra.Command {
-	var input string
-	var target string
-	var skipVerify bool
+	var f drapp.RestoreOptions
 	cmd := &cobra.Command{
 		Use:   "restore",
 		Short: "Restore a repository from a sealed tar.gz backup",
@@ -27,20 +43,12 @@ rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Recovery.RestoreService(opts.Config)
-			if skipVerify {
+			if f.SkipVerify {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --skip-verify disables post-restore integrity verification")
 			}
-
 			var result drapp.RestoreResult
-			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
-			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Restoring backup")
-			err := withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
-				var err error
-				result, err = service.Restore(cmd.Context(), drapp.RestoreOptions{
-					InputPath:  input,
-					TargetPath: target,
-					SkipVerify: skipVerify,
-				})
+			err := spin(cmd, opts.JSONOutput, "Restoring backup", func() (err error) {
+				result, err = service.Restore(cmd.Context(), f)
 				return err
 			})
 			if err != nil {
@@ -49,15 +57,17 @@ rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 			return writeRestoreResult(cmd, result, opts.JSONOutput)
 		},
 	}
-	cmd.Flags().StringVarP(&input, "input", "i", "", "Backup tarball path")
-	cmd.Flags().StringVar(&target, "target", "", "Target directory (default: ./restored-<utc>)")
-	cmd.Flags().BoolVar(&skipVerify, "skip-verify", false, "Skip post-restore integrity verification (not recommended)")
-	if err := cmd.MarkFlagRequired("input"); err != nil {
-		return cmd
-	}
+	flags := cmd.Flags()
+	flags.StringVarP(&f.InputPath, "input", "i", "", "Backup tarball path")
+	flags.StringVar(&f.TargetPath, "target", "", "Target directory (default: ./restored-<utc>)")
+	flags.BoolVar(&f.SkipVerify, "skip-verify", false, "Skip post-restore integrity verification (not recommended)")
+	// It fails only for a flag that does not exist.
+	_ = cmd.MarkFlagRequired("input")
 	return cmd
 }
 
+// restoreOutput is the JSON of `restore`: where the repository is, what was
+// checked, restored and verified, and the notes on what remains to do.
 type restoreOutput struct {
 	TargetPath       string `json:"target_path"`
 	BundleHash       string `json:"bundle_hash"`
@@ -75,6 +85,13 @@ type restoreOutput struct {
 	Notes           []string `json:"notes"`
 }
 
+// restoreNotes returns what remains to do after a restore: always rebuilding
+// the sidecar, worded for an archive with or without one, and for a format
+// v1 archive what it did not protect or include.
+//
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(p) | Space: O(p), where p is the length of the target path.
 func restoreNotes(result drapp.RestoreResult) []string {
 	rebuild := fmt.Sprintf("ledgerdb index sync --repo %s --db <path>", result.TargetPath)
 	note := "SQLite sidecar not restored (it is rebuildable): run " + rebuild
@@ -88,10 +105,19 @@ func restoreNotes(result drapp.RestoreResult) []string {
 	return notes
 }
 
+// writeRestoreResult prints the outcome of a restore on the stdout of cmd:
+// restoreOutput with asJSON, else one "key: value" line per fact, then one
+// "note:" line per note (restoreNotes).
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(p) | Space: O(p), where p is the length of the target path; the
+// JSON also lists the f restored files, in O(f).
 func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		payload := restoreOutput{
+		return writeJSON(out, restoreOutput{
 			TargetPath:       result.TargetPath,
 			BundleHash:       result.BundleHash,
 			Streams:          result.Streams,
@@ -99,29 +125,26 @@ func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON b
 			IntegritySkipped: result.IntegritySkipped,
 			FormatVersion:    result.FormatVersion,
 			VerifiedFiles:    result.VerifiedFiles,
-			RestoredFiles:    append([]string{}, result.RestoredFiles...),
+			RestoredFiles:    orEmpty(result.RestoredFiles),
 			SidecarInBackup:  result.SidecarInBackup,
 			Notes:            restoreNotes(result),
-		}
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		})
 	}
 
-	ui := newRenderer(out, asJSON)
+	ui := newRenderer(out, false)
 	integrity := fmt.Sprintf("%d/%d valid", result.IntegrityValid, result.Streams)
 	if result.IntegritySkipped {
 		integrity = ui.warn("skipped")
 	}
-	rows := [][2]string{
+	err := writeRows(out, ui, [][2]string{
 		{"Target", result.TargetPath},
 		{"Bundle Hash", result.BundleHash},
 		{"Format", fmt.Sprintf("v%d (%d files hashed)", result.FormatVersion, result.VerifiedFiles)},
-		{"Restored Files", fmt.Sprintf("%d", len(result.RestoredFiles))},
+		{"Restored Files", strconv.Itoa(len(result.RestoredFiles))},
 		{"Integrity", integrity},
 		{"Sidecar", ui.warn("not restored")},
-	}
-	if err := writeBackupRows(out, ui, rows); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	for _, note := range restoreNotes(result) {
