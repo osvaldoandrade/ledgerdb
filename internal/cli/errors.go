@@ -126,9 +126,13 @@ func NormalizeError(err error) ExitError {
 		errors.Is(err, drapp.ErrInvalidThreshold),
 		errors.Is(err, domain.ErrInvalidConflictPolicy),
 		errors.Is(err, docapp.ErrSchemaViolation),
+		errors.Is(err, docapp.ErrInvalidJSON),
+		errors.Is(err, docapp.ErrInvalidPatch),
 		errors.Is(err, gitrepo.ErrInvalidDurability),
 		errors.Is(err, gitrepo.ErrFormatAmbiguous),
 		errors.Is(err, drapp.ErrSidecarPathRequired):
+		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
+	case isUsageError(err):
 		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 	default:
 		return ExitError{Code: ExitInternal, Kind: KindInternal, Err: err}

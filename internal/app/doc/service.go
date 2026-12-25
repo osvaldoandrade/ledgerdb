@@ -78,7 +78,7 @@ func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string
 
 	canonical, err := s.canonicalizer.Canonicalize(ctx, payload)
 	if err != nil {
-		return PutResult{}, err
+		return PutResult{}, invalidInput(ErrInvalidJSON, err)
 	}
 
 	schemaVersion, err := validateDocument(ctx, s.schema, absRepoPath, collection, canonical)

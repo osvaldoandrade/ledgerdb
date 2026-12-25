@@ -70,14 +70,14 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 
 	cmd, err := root.ExecuteContextC(ctx)
 	return invocationResult{
-		Code:     exitCodeFor(root, err),
+		Code:     exitCodeFor(root, cmd, args, err),
 		Command:  commandPathBelowRoot(root, cmd),
 		RepoPath: flagString(root, "repo"),
 	}
 }
 
 // exitCodeFor renders err like the CLI does and returns the exit code.
-func exitCodeFor(root *cobra.Command, err error) int {
+func exitCodeFor(root, cmd *cobra.Command, args []string, err error) int {
 	if err == nil || errors.Is(err, pflag.ErrHelp) {
 		return 0
 	}
@@ -86,6 +86,11 @@ func exitCodeFor(root *cobra.Command, err error) int {
 		return status.code
 	}
 	asJSON := flagBool(root, "json")
+	if !asJSON && (cmd == nil || !cmd.Flags().Parsed() || isUsageError(err)) {
+		// cobra stopped before it could set --json (an unknown command, or a
+		// flag error ahead of --json): read it from the arguments.
+		asJSON = argsRequestJSON(args)
+	}
 	exitErr := NormalizeError(err)
 	_ = writeCLIError(root.ErrOrStderr(), exitErr, asJSON)
 	return exitErr.Code
