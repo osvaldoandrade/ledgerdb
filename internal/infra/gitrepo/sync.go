@@ -636,6 +636,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath,
 				Ref:        ref,
 				LocalHead:  step.localBefore.String(),
 				RemoteHead: remoteTip.String(),
+				AmendMode:  s.historyMode() == domain.HistoryModeAmend,
 			}
 		}
 		step.resolution = policy

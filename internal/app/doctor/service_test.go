@@ -151,6 +151,18 @@ func TestDiagnoseThresholdsAndSeverities(t *testing.T) {
 		{"no tracking ref", func(f *fakeInspector) { f.remote = RemoteFacts{} }, CheckRemote, StatusOK, "no remote tracking ref"},
 		{"diverged", func(f *fakeInspector) { f.remote = RemoteFacts{Present: true, Ahead: 2, Behind: 3} }, CheckRemote, StatusWarn, "2 commit(s) ahead and 3 behind"},
 		{"local missing", func(f *fakeInspector) { f.remote = RemoteFacts{Present: true, LocalMissing: true} }, CheckRemote, StatusWarn, "ledgerdb sync"},
+		{"amend in step with the remote", func(f *fakeInspector) {
+			f.facts.Manifest.HistoryMode, f.format.HistoryMode = "amend", "amend"
+			f.remote = RemoteFacts{Present: true}
+		}, CheckRemote, StatusWarn, "history mode amend"},
+		{"amend diverged", func(f *fakeInspector) {
+			f.facts.Manifest.HistoryMode, f.format.HistoryMode = "amend", "amend"
+			f.remote = RemoteFacts{Present: true, Ahead: 1, Behind: 3}
+		}, CheckRemote, StatusWarn, "1 commit(s) ahead and 3 behind: resolve with `ledgerdb sync --on-conflict theirs|ours`"},
+		{"amend without a remote", func(f *fakeInspector) {
+			f.facts.Manifest.HistoryMode, f.format.HistoryMode = "amend", "amend"
+			f.remote = RemoteFacts{}
+		}, CheckRemote, StatusOK, "no remote tracking ref"},
 		{"maintenance failed", func(f *fakeInspector) {
 			f.facts.Maintenance = &maintenance.Record{Status: maintenance.RunFailed, Error: "disk full", FinishedAt: testNow}
 		}, CheckMaintenance, StatusWarn, "disk full"},

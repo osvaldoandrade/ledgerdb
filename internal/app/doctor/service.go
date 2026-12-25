@@ -49,10 +49,10 @@ const (
 )
 
 // Thresholds. Loose objects: the default auto-maintenance threshold of
-// `ledgerdb serve` is the warning level. Packs: go-git probes every pack
-// index on each object lookup, so the count is a latency factor (geometric
-// repacking keeps it near log2(objects)). Pack index bytes approximate the
-// memory every CLI process spends before its first packed read.
+// `ledgerdb serve` is the warning level. Packs: an object lookup searches the
+// index of each pack in turn (LedgerDB's pack reader reads the indexes from
+// disk on demand, go-git's fallback path the same way), so the count is a
+// latency factor; compaction and geometric repacking keep it low.
 const (
 	LooseObjectsWarn     = 5000
 	LooseObjectsCritical = 50000
@@ -223,7 +223,7 @@ func (s *Service) Diagnose(ctx context.Context, repoPath string, opts Options) (
 		checkPacks(report.Objects),
 		checkStaleLocks(report.StaleLocks),
 		checkGCAuto(report.GCAuto),
-		checkRemote(report.Remote),
+		checkRemote(report.Remote, effectiveHistoryMode(report)),
 	}
 	if dbPath := strings.TrimSpace(opts.DBPath); dbPath != "" {
 		sidecar, check := s.diagnoseSidecar(ctx, absRepoPath, dbPath, report)
@@ -371,7 +371,7 @@ func checkGCAuto(gcAuto GCAutoFacts) Check {
 	return check
 }
 
-func checkRemote(remote RemoteFacts) Check {
+func checkRemote(remote RemoteFacts, historyMode string) Check {
 	check := Check{Name: CheckRemote, Status: StatusOK}
 	switch {
 	case remote.Error != "":
@@ -382,6 +382,14 @@ func checkRemote(remote RemoteFacts) Check {
 	case remote.LocalMissing:
 		check.Status = StatusWarn
 		check.Message = "refs/heads/main is missing but " + remote.TrackingRef + " exists: run `ledgerdb sync`"
+	case historyMode == "amend":
+		// Amend commits have no parent: sync stops on every update of a
+		// document the remote already has, even when main is in step now.
+		check.Status = StatusWarn
+		check.Message = "history mode amend with " + remote.TrackingRef + ": amend commits have no parent, so sync stops on every update of a document the remote already has; use append mode for a repository that syncs"
+		if remote.Ahead > 0 || remote.Behind > 0 {
+			check.Message += fmt.Sprintf(" (%d commit(s) ahead and %d behind: resolve with `ledgerdb sync --on-conflict theirs|ours`)", remote.Ahead, remote.Behind)
+		}
 	case remote.Ahead == 0 && remote.Behind == 0:
 		check.Message = "in sync with " + remote.TrackingRef
 	default:
