@@ -30,10 +30,15 @@ const (
 // tests start from.
 const charSeedHash = "6dca2270a5aaa23e414cde5bfeac0fd4efc09ed181e8c2f1f7549d3c5508e269"
 
+// charSeedTx returns the PUT of {"a":1} as users/u1 that the write tests
+// start from; its content hash is charSeedHash. A function and not a
+// variable, so that no test can change the transaction another one reads.
 func charSeedTx() domain.Transaction {
 	return domain.Transaction{TxID: "01HSEED", Timestamp: 1, Collection: "users", DocID: "u1", Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`)}
 }
 
+// charEncode encodes tx with the production encoder; it fails the test t
+// when tx does not encode.
 func charEncode(t *testing.T, tx domain.Transaction) []byte {
 	t.Helper()
 	data, err := realEncoder.Encode(tx)
@@ -46,6 +51,10 @@ func charEncode(t *testing.T, tx domain.Transaction) []byte {
 // charStore answers every port call from a field, records the calls in
 // order and keeps what was written. It cannot walk a stream, so services
 // read through the full-load path.
+//
+// A call is logged as "<method> <path>" ("PutTx" alone), the form the tests
+// compare with their want lists.
+// Concurrency: no lock; one goroutine per store.
 type charStore struct {
 	calls []string
 
@@ -64,11 +73,14 @@ type charStore struct {
 	written []TxWrite
 }
 
+// LoadStreamHead logs the call and returns the scripted head and error.
 func (s *charStore) LoadStreamHead(_ context.Context, _, streamPath string) (string, error) {
 	s.calls = append(s.calls, "LoadStreamHead "+streamPath)
 	return s.head, s.headErr
 }
 
+// LoadHeadTx logs the call and returns the scripted state entry and error
+// for a path under state/, the scripted stream head tx and error otherwise.
 func (s *charStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob, error) {
 	s.calls = append(s.calls, "LoadHeadTx "+streamPath)
 	if strings.HasPrefix(streamPath, domain.StateRoot+"/") {
@@ -77,37 +89,46 @@ func (s *charStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob,
 	return s.stream, s.streamErr
 }
 
+// LoadStreamTxs logs the call and returns the scripted tx files and error.
 func (s *charStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]TxBlob, error) {
 	s.calls = append(s.calls, "LoadStreamTxs "+streamPath)
 	return s.txs, s.txsErr
 }
 
+// PutTx logs the call, keeps write (also when it then fails) and returns
+// the scripted result and error.
 func (s *charStore) PutTx(_ context.Context, write TxWrite) (PutResult, error) {
 	s.calls = append(s.calls, "PutTx")
 	s.written = append(s.written, write)
 	return s.putResult, s.putErr
 }
 
-// charUntouchedStore fails the test when a service reaches the store.
+// charUntouchedStore fails the test when a service reaches the store. It
+// reports with t.Error and answers zero values, so the test goes on and
+// shows every call that should not have happened.
 type charUntouchedStore struct {
 	t *testing.T
 }
 
+// LoadStreamHead fails the test t.
 func (s charUntouchedStore) LoadStreamHead(context.Context, string, string) (string, error) {
 	s.t.Error("the store was asked for a stream head")
 	return "", nil
 }
 
+// LoadHeadTx fails the test t.
 func (s charUntouchedStore) LoadHeadTx(context.Context, string, string) (TxBlob, error) {
 	s.t.Error("the store was asked for a head tx")
 	return TxBlob{}, nil
 }
 
+// LoadStreamTxs fails the test t.
 func (s charUntouchedStore) LoadStreamTxs(context.Context, string, string) ([]TxBlob, error) {
 	s.t.Error("the store was asked for the txs of a stream")
 	return nil, nil
 }
 
+// PutTx fails the test t.
 func (s charUntouchedStore) PutTx(context.Context, TxWrite) (PutResult, error) {
 	s.t.Error("the store was asked to write")
 	return PutResult{}, nil
@@ -120,18 +141,23 @@ type charSchema struct {
 	calls   []string
 }
 
+// ValidateDocument logs "<repo> <collection> <document>" and returns the
+// scripted version and error.
 func (s *charSchema) ValidateDocument(_ context.Context, repoPath, collection string, document []byte) (string, error) {
 	s.calls = append(s.calls, repoPath+" "+collection+" "+string(document))
 	return s.version, s.err
 }
 
-// charCanonAt is the real canonicalizer that fails on its failAt-th call.
+// charCanonAt is the real canonicalizer that fails on its failAt-th call
+// (never when failAt is 0).
 type charCanonAt struct {
 	failAt int
 	err    error
 	calls  int
 }
 
+// Canonicalize counts the call and returns err on the failAt-th one; the
+// others go to the production canonicalizer.
 func (c *charCanonAt) Canonicalize(ctx context.Context, input []byte) ([]byte, error) {
 	c.calls++
 	if c.calls == c.failAt {
@@ -140,13 +166,16 @@ func (c *charCanonAt) Canonicalize(ctx context.Context, input []byte) ([]byte, e
 	return realCanon.Canonicalize(ctx, input)
 }
 
-// charEncoderAt is the real encoder that fails on its failAt-th call.
+// charEncoderAt is the real encoder that fails on its failAt-th call (never
+// when failAt is 0).
 type charEncoderAt struct {
 	failAt int
 	err    error
 	calls  int
 }
 
+// Encode counts the call and returns err on the failAt-th one; the others go
+// to the production encoder.
 func (e *charEncoderAt) Encode(tx domain.Transaction) ([]byte, error) {
 	e.calls++
 	if e.calls == e.failAt {
@@ -155,6 +184,12 @@ func (e *charEncoderAt) Encode(tx domain.Transaction) ([]byte, error) {
 	return realEncoder.Encode(tx)
 }
 
+// charAbs returns path made absolute against the working directory, as the
+// services resolve a relative repository path; it fails the test t when the
+// working directory cannot be named.
+//
+// Time: O(n) | Space: O(n), where n is len(path), plus the system call that
+// names the working directory.
 func charAbs(t *testing.T, path string) string {
 	t.Helper()
 	abs, err := filepath.Abs(path)
@@ -164,6 +199,8 @@ func charAbs(t *testing.T, path string) string {
 	return abs
 }
 
+// charHex decodes the hex form of pinned transaction bytes; it fails the
+// test t on a malformed literal.
 func charHex(t *testing.T, s string) []byte {
 	t.Helper()
 	data, err := hex.DecodeString(s)
@@ -173,6 +210,8 @@ func charHex(t *testing.T, s string) []byte {
 	return data
 }
 
+// charEqualWrite fails the test t when got and want differ, printing both
+// with their tx bytes in hex, which %+v would print as decimal numbers.
 func charEqualWrite(t *testing.T, got, want TxWrite) {
 	t.Helper()
 	if reflect.DeepEqual(got, want) {
@@ -868,7 +907,7 @@ func TestCharDeleteErrorPrecedence(t *testing.T) {
 		store := &charStore{stream: tc.stream, streamErr: tc.streamErr, putErr: tc.putErr}
 		var decoder Decoder = realDecoder
 		if tc.decodeErr != nil {
-			decoder = stubDecoder{err: tc.decodeErr}
+			decoder = fakeDecoder{err: tc.decodeErr}
 		}
 		service := NewDeleteService(store, store, &charEncoderAt{failAt: tc.encodeAt, err: errEncode}, decoder, realHasher, guardClock{}, fakeIDGen{id: "01H", err: tc.idErr}, "", "")
 		result, err := service.Delete(context.Background(), "repo", "users", "u1")
@@ -885,8 +924,9 @@ func TestCharDeleteErrorPrecedence(t *testing.T) {
 	}
 }
 
-// charRevertStream writes PUT {"n":0}, two PATCHes (n=1, n=2) and returns
-// the store, the writer and the three hashes, oldest first.
+// charRevertStream writes a PUT of {"n":0} and two PATCH txs (n=1, then
+// n=2), and returns the store, the writer and the three hashes, oldest
+// first. It fails the test t when a transaction does not encode.
 func charRevertStream(t *testing.T) (*memStore, *streamWriter, []string) {
 	t.Helper()
 	store := newMemStore()

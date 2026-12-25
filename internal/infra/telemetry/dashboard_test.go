@@ -77,7 +77,12 @@ func TestGrafanaDashboardMatchesTheMetrics(t *testing.T) {
 	}
 }
 
-// walkDashboard calls visit for every string value in v, with its key.
+// walkDashboard calls visit for every string value in v, with its key; a
+// string in an array gets the key of the array. v is what encoding/json
+// decodes into an any.
+//
+// Time: O(n) | Space: O(h), where n is the number of values in v and h the
+// depth of its nesting (the recursion).
 func walkDashboard(v any, key string, visit func(key, value string)) {
 	switch v := v.(type) {
 	case map[string]any:

@@ -14,10 +14,20 @@ import (
 // testCache is the schema cache of the test process: the validators of
 // these tests share it, as the validators of a CLI or SDK process share the
 // one its composition root creates.
+//
+// Shared on purpose: one cache per test binary, as one per process in
+// production, so these tests validate against a cache that already holds
+// what earlier tests compiled; the tests that count compilations use
+// schemas new to the process (charSchemaSeq). Nothing reassigns it, and a
+// Cache is safe for concurrent use.
 var testCache = NewCache()
 
 // fakeSource is a CollectionSource with a scripted policy and schema; an
-// empty schema reads as a missing file.
+// empty schema reads as a missing file. Unlike charSource it never fails
+// otherwise and records nothing, which is all the tests of this file need.
+//
+// Concurrency: safe to share while nothing changes its fields; the tests
+// change them between validations, from the test's goroutine.
 type fakeSource struct {
 	policy domain.CollectionPolicy
 	schema string
@@ -28,8 +38,10 @@ func (f *fakeSource) ReadCollectionPolicy(context.Context, string, string) (doma
 	return f.policy, nil
 }
 
-// ReadCollectionSchema returns the scripted schema, or os.ErrNotExist when
-// there is none.
+// ReadCollectionSchema returns the scripted schema, as a new slice, or
+// os.ErrNotExist when there is none.
+//
+// Time: O(n) | Space: O(n), where n is len(f.schema).
 func (f *fakeSource) ReadCollectionSchema(context.Context, string, string) ([]byte, error) {
 	if f.schema == "" {
 		return nil, os.ErrNotExist
@@ -82,7 +94,8 @@ func TestDocumentValidatorRespectsPolicy(t *testing.T) {
 }
 
 // TestDocumentValidatorEnforcedWithoutSchemaFails checks that an enforcing
-// collection without a schema refuses the write.
+// collection without a schema refuses the write, so a missing schema file
+// cannot turn enforcement into accepting anything.
 func TestDocumentValidatorEnforcedWithoutSchemaFails(t *testing.T) {
 	v := NewDocumentValidator(&fakeSource{policy: domain.CollectionPolicy{EnforceSchema: true}}, testCache)
 	if _, err := v.ValidateDocument(context.Background(), "/repo", "tasks", []byte(`{}`)); err == nil {

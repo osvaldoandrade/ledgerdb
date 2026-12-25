@@ -13,7 +13,10 @@ import (
 )
 
 // explainTestDB creates a SQLite file with one table and one index on it,
-// standing in for a sidecar.
+// standing in for a sidecar, in a temporary directory of the test, and
+// returns its path. A statement SQLite refuses fails the test.
+//
+// Time: O(1) | Space: O(1): two statements on a new file.
 func explainTestDB(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "index.db")

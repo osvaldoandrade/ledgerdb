@@ -7,6 +7,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestConfigDurabilityValidated checks that New accepts the empty durability
+// and the three levels, even on a directory that is not a repository yet,
+// and rejects any other value with an error wrapping
+// domain.ErrInvalidDurability: a misspelt setting fails when the client is
+// made, not at its first write.
 func TestConfigDurabilityValidated(t *testing.T) {
 	dir := t.TempDir()
 	for _, value := range []Durability{"", DurabilityFull, DurabilityOrdered, DurabilityRelaxed} {
@@ -19,6 +24,10 @@ func TestConfigDurabilityValidated(t *testing.T) {
 	}
 }
 
+// TestDefaultDurabilityIsOrdered checks that sdkDurability gives an empty
+// or blank setting the SDK default, ordered, which domain.ParseDurability
+// accepts, and leaves an explicit level as it is. The git adapter would
+// take full for an empty setting, at the cost of a device flush per write.
 func TestDefaultDurabilityIsOrdered(t *testing.T) {
 	if got := sdkDurability(""); got != DurabilityOrdered {
 		t.Fatalf("default durability = %q, want ordered", got)

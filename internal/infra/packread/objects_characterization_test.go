@@ -90,11 +90,12 @@ func charTypedPack() (*charPack, []charObject) {
 }
 
 // TestCharSentinelsAndClassification pins the text of the two exported
-// errors and what IsCorrupt answers. The git adapter chooses between "not
-// found", "let go-git read it" and "report corruption" with errors.Is and
-// IsCorrupt, and the texts reach users through wrapped errors: a refactor
-// that renames a sentinel, wraps ErrNotFound or classifies by text changes
-// what callers do.
+// errors and what IsCorrupt answers. The git adapter (repocache.go) takes
+// an error that errors.Is matches to ErrNotFound for "not stored" and lets
+// go-git read the object on any other; IsCorrupt is how a caller tells
+// damaged data from unsupported data. The texts reach users through wrapped
+// errors: a refactor that renames a sentinel, wraps ErrNotFound or
+// classifies by text changes what callers do.
 func TestCharSentinelsAndClassification(t *testing.T) {
 	if got := ErrNotFound.Error(); got != "packread: object not found" {
 		t.Fatalf("ErrNotFound = %q", got)
@@ -325,7 +326,11 @@ type charVerifiedEntry struct {
 }
 
 // charVerifyPack returns what git verify-pack -v says about every entry of
-// the pack whose index is at idxPath.
+// the pack whose index is at idxPath, skipping git's summary lines. It
+// fails the test on a delta line whose depth does not parse.
+//
+// Time: O(n) | Space: O(n), plus git verify-pack's walk of the pack, where
+// n is the number of entries.
 func charVerifyPack(t testing.TB, dir, idxPath string) []charVerifiedEntry {
 	t.Helper()
 	var entries []charVerifiedEntry
@@ -347,7 +352,13 @@ func charVerifyPack(t testing.TB, dir, idxPath string) []charVerifiedEntry {
 	return entries
 }
 
-// charGitShowIndex returns the entries git show-index prints for an index.
+// charGitShowIndex returns the entries git show-index prints for an index,
+// to compare with ReadIndexEntries. Unlike runGitShowIndex, which keeps the
+// offsets alone, it parses the whole line and fails the test on one without
+// the three fields of a version 2 index (offset, id, CRC-32).
+//
+// Time: O(n) | Space: O(n), plus git show-index, where n is the number of
+// entries.
 func charGitShowIndex(t testing.TB, dir string, idx []byte) []IndexEntry {
 	t.Helper()
 	var entries []IndexEntry
@@ -371,7 +382,13 @@ func charGitShowIndex(t testing.TB, dir string, idx []byte) []IndexEntry {
 
 // charGitTypedRepo returns a bare repository whose single pack, written by
 // git repack with the given configuration, holds commits, trees, blobs and
-// annotated tags, most of them as deltas.
+// annotated tags, most of them as deltas. config goes before the repack
+// command (for example "-c", "repack.useDeltaBaseOffset=false"); packBase
+// is the pack's path without extension. It skips the test without git and
+// fails it unless git wrote exactly one pack.
+//
+// Time: O(1) | Space: O(1), plus the git commands, which import and repack
+// a fixed history: 40 commits of 9 documents and three tags.
 func charGitTypedRepo(t *testing.T, config ...string) (dir, packBase string) {
 	t.Helper()
 	dir = newRepo(t)
@@ -473,7 +490,7 @@ func TestCharGitPacksEveryTypeAndDeltaKind(t *testing.T) {
 
 			r := charReader(t, objectsDir)
 			charWantObject(t, r, charObject{id: deepest.id, typ: want[deepest.id].typ, content: want[deepest.id].data})
-			checkAllObjects(t, dir, r, want)
+			checkAllObjects(t, r, want)
 
 			entries, checksum, err := ReadIndexEntries(idxPath)
 			if err != nil {
@@ -492,8 +509,9 @@ func TestCharGitPacksEveryTypeAndDeltaKind(t *testing.T) {
 // TestCharGitIndexVersion1IsUnsupported pins what a version 1 index, as git
 // index-pack --index-version=1 writes it, gives: ErrUnsupported itself, with
 // no pack name around it, from Object, Has and ReadIndexEntries. The git
-// adapter then lets go-git read the object; an error of another kind would
-// make the repository unreadable instead.
+// adapter then lets go-git read the object, as it does for any error but
+// ErrNotFound; taken for ErrNotFound, every object of the pack would read
+// as missing.
 func TestCharGitIndexVersion1IsUnsupported(t *testing.T) {
 	dir, packBase := charGitTypedRepo(t)
 	objectsDir, packDir := charObjectsDir(t)

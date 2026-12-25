@@ -7,7 +7,7 @@ package maintenance
 // maintenance` prints these values, `doctor` reads the record, and the SDK
 // builds the same services, so a refactor of the package or of its wiring
 // must keep them. New helpers carry the prefix "char"; the single-stream
-// fakes come from snapshot_service_test.go.
+// fakes and the clock (fakeClock) come from snapshot_service_test.go.
 
 import (
 	"context"
@@ -31,37 +31,45 @@ import (
 // Maintenance run
 // ---------------------------------------------------------------------------
 
+// charStart is the instant every maintenance run of these tests starts at:
+// the clock of newCharMaintainer begins there, and the expected timestamps
+// are offsets from it. A fixed time.Time, shared so that they all name one
+// origin; nothing writes it.
 var charStart = time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 
-// charClock stands still unless a port works: reading it any number of times
-// gives the same instant, so the timestamps and durations of a result say
-// which port calls happened between two readings and nothing else.
-type charClock struct{ now time.Time }
-
-func (c *charClock) Now() time.Time { return c.now }
-
-// charCosts is the time each port call takes on charClock. The values are
-// distinct powers of two, so every sum of them names its terms.
-var charCosts = map[string]time.Duration{
-	"lock":          1 * time.Second,
-	"stats":         2 * time.Second,
-	"pack-refs":     4 * time.Second,
-	"reflog-expire": 8 * time.Second,
-	"repack":        16 * time.Second,
-	"orphans":       32 * time.Second,
-	"prune":         64 * time.Second,
-	"fsck":          128 * time.Second,
-	"unlock":        256 * time.Second,
-	"sqlite":        512 * time.Second,
-	"read-record":   1024 * time.Second,
-	"write-record":  2048 * time.Second,
+// charCosts returns the time each port call of a charMaintainer takes on its
+// clock, keyed by the call's name ("lock", "stats", ...). The values are
+// distinct powers of two, so every sum of them names its terms. A function,
+// so that a test that changes the cost of a call changes it for its own
+// maintainer only.
+func charCosts() map[string]time.Duration {
+	return map[string]time.Duration{
+		"lock":          1 * time.Second,
+		"stats":         2 * time.Second,
+		"pack-refs":     4 * time.Second,
+		"reflog-expire": 8 * time.Second,
+		"repack":        16 * time.Second,
+		"orphans":       32 * time.Second,
+		"prune":         64 * time.Second,
+		"fsck":          128 * time.Second,
+		"unlock":        256 * time.Second,
+		"sqlite":        512 * time.Second,
+		"read-record":   1024 * time.Second,
+		"write-record":  2048 * time.Second,
+	}
 }
 
 // charMaintainer is a RepoMaintainer that records every call with its
-// arguments, moves the clock, and fails where the test says.
+// arguments, moves the clock, and fails where the test says. Not safe for
+// concurrent use; RunService calls it from one goroutine.
 type charMaintainer struct {
-	clock *charClock
-	// costs overrides charCosts for some calls.
+	// clock stands still unless a port works: reading it any number of
+	// times gives the same instant, so the timestamps and durations of a
+	// result say which port calls happened between two readings and
+	// nothing else.
+	clock *fakeClock
+	// costs is the time each call takes on clock: charCosts, with the
+	// entries a test changed.
 	costs map[string]time.Duration
 	// fail maps a call ("lock", "stats#2", "pack-refs", ...) to its error.
 	fail     map[string]error
@@ -80,10 +88,18 @@ type charMaintainer struct {
 	recordCtxErrs []error
 }
 
+// newCharMaintainer returns a maintainer whose clock starts at charStart,
+// whose calls cost charCosts, whose ObjectStats calls return stats in turn
+// (the last one again once they run out, zero counts when there are none),
+// whose repack chooses "geometric", and that fails nowhere until a test
+// fills fail.
 func newCharMaintainer(stats ...ObjectStats) *charMaintainer {
-	return &charMaintainer{clock: &charClock{now: charStart}, stats: stats, strategy: "geometric", fail: map[string]error{}}
+	return &charMaintainer{clock: &fakeClock{now: charStart}, costs: charCosts(), stats: stats, strategy: "geometric", fail: map[string]error{}}
 }
 
+// work is the body of every port call: it logs call, notes repoPath (blank
+// for a call that takes none), moves the clock by the cost of key, and
+// returns the error fail scripts for key.
 func (m *charMaintainer) work(key, call, repoPath string) error {
 	m.calls = append(m.calls, call)
 	if m.repoPaths == nil {
@@ -92,21 +108,23 @@ func (m *charMaintainer) work(key, call, repoPath string) error {
 	if repoPath != "" {
 		m.repoPaths[repoPath] = true
 	}
-	cost, ok := m.costs[key]
-	if !ok {
-		cost = charCosts[key]
-	}
-	m.clock.now = m.clock.now.Add(cost)
+	m.clock.now = m.clock.now.Add(m.costs[key])
 	return m.fail[key]
 }
 
+// charUnlocker is the Unlocker of a charMaintainer: unlocking is a port call
+// like the others (key "unlock"), so it is logged, takes time and can fail.
 type charUnlocker struct{ m *charMaintainer }
 
+// Unlock clears the lock flag, even when the call then fails, and goes
+// through work.
 func (u charUnlocker) Unlock() error {
 	u.m.locked = false
 	return u.m.work("unlock", "unlock", "")
 }
 
+// LockExclusive logs the timeout it was given and, unless "lock" fails,
+// marks the repository locked.
 func (m *charMaintainer) LockExclusive(_ context.Context, repoPath string, timeout time.Duration) (Unlocker, error) {
 	if err := m.work("lock", "lock "+timeout.String(), repoPath); err != nil {
 		return nil, err
@@ -115,6 +133,8 @@ func (m *charMaintainer) LockExclusive(_ context.Context, repoPath string, timeo
 	return charUnlocker{m: m}, nil
 }
 
+// ObjectStats returns the next scripted count. "stats" in fail fails every
+// count, "stats#n" only the n-th.
 func (m *charMaintainer) ObjectStats(_ context.Context, repoPath string) (ObjectStats, error) {
 	m.statsCalls++
 	if err := m.work("stats", "stats", repoPath); err != nil {
@@ -129,14 +149,19 @@ func (m *charMaintainer) ObjectStats(_ context.Context, repoPath string) (Object
 	return m.stats[min(m.statsCalls, len(m.stats))-1], nil
 }
 
+// PackRefs is a port call without arguments to log or result to return.
 func (m *charMaintainer) PackRefs(_ context.Context, repoPath string) error {
 	return m.work("pack-refs", "pack-refs", repoPath)
 }
 
+// ExpireReflogs logs the expiry it was given.
 func (m *charMaintainer) ExpireReflogs(_ context.Context, repoPath, expire string) error {
 	return m.work("reflog-expire", "reflog-expire "+expire, repoPath)
 }
 
+// Repack logs whether the repack is full and the expiry of unreachable
+// objects, runs onRepack (a test cancels its context there), and returns
+// the scripted strategy.
 func (m *charMaintainer) Repack(_ context.Context, repoPath string, full bool, unreachableExpire string) (string, error) {
 	err := m.work("repack", fmt.Sprintf("repack full=%v expire=%s", full, unreachableExpire), repoPath)
 	if m.onRepack != nil {
@@ -146,18 +171,25 @@ func (m *charMaintainer) Repack(_ context.Context, repoPath string, full bool, u
 	return m.strategy, err
 }
 
+// RemoveOrphanPacks logs the minimum age and returns the scripted count,
+// also together with its error: the service keeps the count either way.
 func (m *charMaintainer) RemoveOrphanPacks(_ context.Context, repoPath string, minAge time.Duration) (int, error) {
 	return m.orphans, m.work("orphans", "orphans "+minAge.String(), repoPath)
 }
 
+// PruneLoose logs the expiry it was given.
 func (m *charMaintainer) PruneLoose(_ context.Context, repoPath, expire string) error {
 	return m.work("prune", "prune "+expire, repoPath)
 }
 
+// CheckConnectivity returns the scripted report, also together with its
+// error.
 func (m *charMaintainer) CheckConnectivity(_ context.Context, repoPath string) (FsckReport, error) {
 	return m.fsck, m.work("fsck", "fsck", repoPath)
 }
 
+// ReadRecord notes whether its context was already cancelled and returns
+// the previous record, when a test set one.
 func (m *charMaintainer) ReadRecord(ctx context.Context, repoPath string) (Record, bool, error) {
 	m.recordCtxErrs = append(m.recordCtxErrs, ctx.Err())
 	if err := m.work("read-record", "read-record", repoPath); err != nil {
@@ -169,6 +201,8 @@ func (m *charMaintainer) ReadRecord(ctx context.Context, repoPath string) (Recor
 	return *m.previous, true, nil
 }
 
+// WriteRecord notes whether its context was already cancelled and keeps
+// record, unless "write-record" fails.
 func (m *charMaintainer) WriteRecord(ctx context.Context, repoPath string, record Record) error {
 	m.recordCtxErrs = append(m.recordCtxErrs, ctx.Err())
 	if err := m.work("write-record", "write-record", repoPath); err != nil {
@@ -186,6 +220,9 @@ type charSidecar struct {
 	lockedDuring bool
 }
 
+// Maintain notes whether the repository lock is still held, logs the
+// database path, and returns the scripted report and err. Its error comes
+// from err alone: an entry "sqlite" in fail is ignored.
 func (s *charSidecar) Maintain(_ context.Context, dbPath string) (SidecarReport, error) {
 	s.lockedDuring = s.m.locked
 	_ = s.m.work("sqlite", "sqlite "+dbPath, "")
@@ -193,6 +230,10 @@ func (s *charSidecar) Maintain(_ context.Context, dbPath string) (SidecarReport,
 }
 
 // charSteps renders steps as "name=status[detail]" for readable tables.
+// Unlike runStepNames it keeps the detail, which these tests pin.
+//
+// Time: O(n·d) | Space: O(n·d), where n is len(steps) and d the length of
+// the longest detail.
 func charSteps(steps []StepResult) []string {
 	out := make([]string, 0, len(steps))
 	for _, step := range steps {
@@ -201,6 +242,11 @@ func charSteps(steps []StepResult) []string {
 	return out
 }
 
+// charAbs returns the absolute form of path, the one the services hand to
+// their ports, and fails the test when there is none.
+//
+// Time: O(p) | Space: O(p), where p is the length of the absolute path; a
+// relative path costs one os.Getwd as well.
 func charAbs(t *testing.T, path string) string {
 	t.Helper()
 	abs, err := filepath.Abs(path)
@@ -793,7 +839,7 @@ func TestCharRunRejectsBadSetup(t *testing.T) {
 // finish (zero for a run that never finished).
 func TestCharRunDurations(t *testing.T) {
 	repo := newCharMaintainer(ObjectStats{})
-	repo.costs = map[string]time.Duration{"pack-refs": -10 * time.Second}
+	repo.costs["pack-refs"] = -10 * time.Second
 	result, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -849,35 +895,49 @@ func TestCharGCErrors(t *testing.T) {
 // Snapshot
 // ---------------------------------------------------------------------------
 
+// The id and the time (Unix nanoseconds) of every snapshot that
+// charRealSnapshotService writes: its id generator and clock are fixed to
+// them, so the snapshot transaction, its bytes and its hash are known in
+// advance.
 const (
 	charSnapshotID    = "01HSNAPSHOT000000000000000"
 	charSnapshotNanos = 1_800_000_000_000_000_001
 )
 
-// charStream is one stream of a charStore.
+// charStream is one stream of a charStore: the hash its HEAD names and its
+// transaction files, oldest first.
 type charStream struct {
-	head    string
-	headErr error
-	blobs   []doc.TxBlob
-	txErr   error
+	head  string
+	blobs []doc.TxBlob
 }
 
 // charStore is a plain (not walking) read and write store over several
-// streams of real TxV3 transactions. It records the writes it receives.
+// streams of real TxV3 transactions: a snapshot run loads each of its
+// streams whole, chain.Load's fallback for a store that cannot walk. It
+// records the writes it receives and runs onWrite after each one (a test
+// cancels its context there). Not safe for concurrent use; the service
+// visits the streams one at a time.
 type charStore struct {
-	t        *testing.T
-	streams  map[string]*charStream
-	ts       int64
-	writes   []doc.TxWrite
-	writeErr error
-	onWrite  func()
+	t       *testing.T
+	streams map[string]*charStream
+	ts      int64
+	writes  []doc.TxWrite
+	onWrite func()
 }
 
+// newCharStore returns an empty store whose transaction times start after
+// 1.7e18 ns (November 2023) and grow by 1000 ns per transaction.
 func newCharStore(t *testing.T) *charStore {
 	return &charStore{t: t, streams: map[string]*charStream{}, ts: 1_700_000_000_000_000_000}
 }
 
-// add appends tx to the stream, filling in id, time, document and parent.
+// add appends tx to the stream, filling in id, time, document and parent:
+// an id and a time from the store's sequence, the document users/doc1, and
+// the stream's head. The id format and the sequence feed the bytes of every
+// transaction, and so the hash TestCharSnapshotWritesExactTransaction pins.
+// It fails the test when tx does not encode.
+//
+// Time: O(s) | Space: O(s), where s is the encoded size of tx.
 func (s *charStore) add(streamPath string, tx domain.Transaction) {
 	s.t.Helper()
 	stream := s.streams[streamPath]
@@ -898,7 +958,12 @@ func (s *charStore) add(streamPath string, tx domain.Transaction) {
 	stream.head = hash.SHA256{}.SumHex(data)
 }
 
-// fill writes a put followed by patches patches to the stream.
+// fill writes a put followed by patches patches to the stream: the put sets
+// {"n":0} and the patches set n to 1, 2, ..., so a read of the stream
+// replays patches+1 transactions.
+//
+// Time: O(k·s) | Space: O(k·s), where k is patches and s the encoded size
+// of one transaction.
 func (s *charStore) fill(streamPath string, patches int) {
 	s.t.Helper()
 	s.add(streamPath, domain.Transaction{Op: domain.TxOpPut, Snapshot: []byte(`{"n":0}`)})
@@ -907,26 +972,30 @@ func (s *charStore) fill(streamPath string, patches int) {
 	}
 }
 
+// LoadStreamHead returns the stream's head, or "" for a stream the store
+// does not hold, which the service reports as head_missing.
 func (s *charStore) LoadStreamHead(_ context.Context, _, streamPath string) (string, error) {
 	stream := s.streams[streamPath]
 	if stream == nil {
 		return "", nil
 	}
-	return stream.head, stream.headErr
+	return stream.head, nil
 }
 
+// LoadStreamTxs returns the stream's files, oldest first, or none for a
+// stream the store does not hold.
 func (s *charStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]doc.TxBlob, error) {
 	stream := s.streams[streamPath]
 	if stream == nil {
 		return nil, nil
 	}
-	return stream.blobs, stream.txErr
+	return stream.blobs, nil
 }
 
+// PutTx records write, runs onWrite, and answers with the hash and id of
+// the written transaction. It never fails and changes no stream: a run
+// visits each stream once.
 func (s *charStore) PutTx(_ context.Context, write doc.TxWrite) (doc.PutResult, error) {
-	if s.writeErr != nil {
-		return doc.PutResult{}, s.writeErr
-	}
 	s.writes = append(s.writes, write)
 	if s.onWrite != nil {
 		s.onWrite()
@@ -935,7 +1004,8 @@ func (s *charStore) PutTx(_ context.Context, write doc.TxWrite) (doc.PutResult, 
 }
 
 // charRealSnapshotService wires the production codecs around store, with a
-// fixed clock and id generator.
+// fixed clock and id generator (charSnapshotNanos, charSnapshotID); its
+// lister lists streams in the given order.
 func charRealSnapshotService(store *charStore, streams []string, mode domain.HistoryMode) *SnapshotService {
 	return NewSnapshotService(
 		fakeStreamLister{streams: streams},
@@ -1123,11 +1193,15 @@ func TestCharSnapshotCounts(t *testing.T) {
 }
 
 // charWalkerStore is a single-stream store whose lazy walk always fails.
+// It is a doc.StreamWalker, so the service walks it instead of loading the
+// stream, and walkErr alone decides the issue; the embedded, empty
+// fakeSnapshotStore only completes the ReadStore.
 type charWalkerStore struct {
 	fakeSnapshotStore
 	walkErr error
 }
 
+// WalkStreamTxs fails with walkErr without visiting anything.
 func (s *charWalkerStore) WalkStreamTxs(context.Context, string, string, doc.WalkOptions, func(doc.TxBlob) (bool, error)) error {
 	return s.walkErr
 }

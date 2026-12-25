@@ -9,19 +9,28 @@ import (
 	"time"
 )
 
+// runTestClock is a Clock that moves one second forward on every reading,
+// from the zero time, so every step and every run lasts a positive time.
+// These tests check only that durations are positive; the
+// characterization tests, which pin their values, use fakeClock, moved by
+// the cost of each port call instead. Not safe for concurrent use.
 type runTestClock struct {
 	now time.Time
 }
 
+// Now advances the clock by one second and returns the new time.
 func (c *runTestClock) Now() time.Time {
 	c.now = c.now.Add(time.Second)
 	return c.now
 }
 
+// fakeRunUnlocker is the Unlocker of a fakeRunMaintainer: it logs "unlock"
+// and clears the lock flag; it never fails.
 type fakeRunUnlocker struct {
 	m *fakeRunMaintainer
 }
 
+// Unlock logs the call and releases the maintainer's lock.
 func (u fakeRunUnlocker) Unlock() error {
 	u.m.calls = append(u.m.calls, "unlock")
 	u.m.locked = false
@@ -29,6 +38,12 @@ func (u fakeRunUnlocker) Unlock() error {
 }
 
 // fakeRunMaintainer records the order of calls and serves scripted stats.
+// It differs from charMaintainer in what it checks rather than what it
+// records: a git call made without the lock adds "UNLOCKED:<call>" to the
+// log, and a call given an expiry other than the package's constant fails,
+// so a test that compares the log also proves the lock discipline and the
+// expiries. Not safe for concurrent use; RunService calls it from one
+// goroutine.
 type fakeRunMaintainer struct {
 	calls      []string
 	locked     bool
@@ -44,6 +59,8 @@ type fakeRunMaintainer struct {
 	orphansErr error
 }
 
+// requireLock logs name and, when the repository is not locked, the marker
+// "UNLOCKED:"+name, which makes every comparison of the log fail.
 func (f *fakeRunMaintainer) requireLock(name string) {
 	f.calls = append(f.calls, name)
 	if !f.locked {
@@ -51,6 +68,8 @@ func (f *fakeRunMaintainer) requireLock(name string) {
 	}
 }
 
+// LockExclusive logs "lock" and locks the repository, unless lockErr fails
+// it.
 func (f *fakeRunMaintainer) LockExclusive(context.Context, string, time.Duration) (Unlocker, error) {
 	f.calls = append(f.calls, "lock")
 	if f.lockErr != nil {
@@ -60,6 +79,11 @@ func (f *fakeRunMaintainer) LockExclusive(context.Context, string, time.Duration
 	return fakeRunUnlocker{m: f}, nil
 }
 
+// ObjectStats checks the lock and returns the scripted counts in turn, the
+// last one again once they run out.
+//
+// Requires: stats is not empty; a count without one panics, and only a run
+// that stops before counting may leave it empty.
 func (f *fakeRunMaintainer) ObjectStats(context.Context, string) (ObjectStats, error) {
 	f.requireLock("stats")
 	idx := f.statsCalls
@@ -70,11 +94,13 @@ func (f *fakeRunMaintainer) ObjectStats(context.Context, string) (ObjectStats, e
 	return f.stats[idx], nil
 }
 
+// PackRefs checks the lock and succeeds.
 func (f *fakeRunMaintainer) PackRefs(context.Context, string) error {
 	f.requireLock(StepPackRefs)
 	return nil
 }
 
+// ExpireReflogs checks the lock and fails unless expire is ReflogExpire.
 func (f *fakeRunMaintainer) ExpireReflogs(_ context.Context, _ string, expire string) error {
 	f.requireLock(StepReflogExpire)
 	if expire != ReflogExpire {
@@ -83,6 +109,11 @@ func (f *fakeRunMaintainer) ExpireReflogs(_ context.Context, _ string, expire st
 	return nil
 }
 
+// Repack checks the lock, records whether the repack is full, fails unless
+// unreachable is UnreachableExpire, and then fails with repackErr or names
+// the strategy git would choose: "full-cruft" for a full repack,
+// "geometric" otherwise. Unlike the git adapter it names no strategy when it
+// fails; no test here reads one after a failure.
 func (f *fakeRunMaintainer) Repack(_ context.Context, _ string, full bool, unreachable string) (string, error) {
 	f.requireLock(StepRepack)
 	f.full = full
@@ -98,6 +129,10 @@ func (f *fakeRunMaintainer) Repack(_ context.Context, _ string, full bool, unrea
 	return "geometric", nil
 }
 
+// RemoveOrphanPacks checks the lock under the name "orphans" (the removal
+// belongs to the repack step and has no step name of its own), fails unless
+// minAge is OrphanPackExpire, and returns the scripted count with
+// orphansErr.
 func (f *fakeRunMaintainer) RemoveOrphanPacks(_ context.Context, _ string, minAge time.Duration) (int, error) {
 	f.requireLock("orphans")
 	if minAge != OrphanPackExpire {
@@ -106,6 +141,7 @@ func (f *fakeRunMaintainer) RemoveOrphanPacks(_ context.Context, _ string, minAg
 	return f.orphans, f.orphansErr
 }
 
+// PruneLoose checks the lock and fails unless expire is UnreachableExpire.
 func (f *fakeRunMaintainer) PruneLoose(_ context.Context, _ string, expire string) error {
 	f.requireLock(StepPrune)
 	if expire != UnreachableExpire {
@@ -114,11 +150,14 @@ func (f *fakeRunMaintainer) PruneLoose(_ context.Context, _ string, expire strin
 	return nil
 }
 
+// CheckConnectivity checks the lock and returns the scripted report.
 func (f *fakeRunMaintainer) CheckConnectivity(context.Context, string) (FsckReport, error) {
 	f.requireLock(StepFsck)
 	return f.fsck, nil
 }
 
+// ReadRecord returns the previous record, when a test set one. It is not
+// logged: these tests do not order it.
 func (f *fakeRunMaintainer) ReadRecord(context.Context, string) (Record, bool, error) {
 	if f.previous == nil {
 		return Record{}, false, nil
@@ -126,19 +165,25 @@ func (f *fakeRunMaintainer) ReadRecord(context.Context, string) (Record, bool, e
 	return *f.previous, true, nil
 }
 
+// WriteRecord logs "record" and keeps a copy of record; it never fails.
 func (f *fakeRunMaintainer) WriteRecord(_ context.Context, _ string, record Record) error {
 	f.calls = append(f.calls, "record")
 	f.written = &record
 	return nil
 }
 
+// fakeRunSidecar is a SidecarMaintainer that records the database path it
+// was given and returns the scripted report, without an error. With m set
+// it also logs "sqlite" in the maintainer's log, followed by
+// "LOCKED:sqlite" while the repository lock is still held.
 type fakeRunSidecar struct {
 	m      *fakeRunMaintainer
 	report SidecarReport
-	err    error
 	path   string
 }
 
+// Maintain records dbPath, logs the call when it shares a log, and returns
+// the scripted report.
 func (f *fakeRunSidecar) Maintain(_ context.Context, dbPath string) (SidecarReport, error) {
 	f.path = dbPath
 	if f.m != nil {
@@ -147,9 +192,14 @@ func (f *fakeRunSidecar) Maintain(_ context.Context, dbPath string) (SidecarRepo
 			f.m.calls = append(f.m.calls, "LOCKED:sqlite")
 		}
 	}
-	return f.report, f.err
+	return f.report, nil
 }
 
+// runStepNames renders steps as "name=status". It leaves the detail out,
+// unlike charSteps: these tests pin the order and the outcome of the steps
+// and leave their texts to the characterization tests.
+//
+// Time: O(n) | Space: O(n), where n is len(steps).
 func runStepNames(steps []StepResult) []string {
 	names := make([]string, 0, len(steps))
 	for _, step := range steps {
@@ -158,6 +208,11 @@ func runStepNames(steps []StepResult) []string {
 	return names
 }
 
+// TestRunServiceHappyPathSkipsPruneWhenNothingLoose checks a default run on
+// a repository that the repack leaves without loose objects: every git call
+// runs under the lock and in order, prune and fsck are skipped, the strategy
+// is incremental, the counts before and after are kept, the record of the
+// success carries the end of the run, and the run lasts a positive time.
 func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 6000}, {LooseObjects: 0, Packs: 1}}}
 	service := NewRunService(repo, nil, &runTestClock{})
@@ -188,6 +243,9 @@ func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
 	}
 }
 
+// TestRunServicePrunesRemainingLooseObjectsAndRecounts checks that Full asks
+// git for a full repack, and that loose objects left after it are pruned
+// and counted again, so After describes the repository after the prune.
 func TestRunServicePrunesRemainingLooseObjectsAndRecounts(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 900}, {LooseObjects: 500}, {LooseObjects: 12}}}
 	service := NewRunService(repo, nil, &runTestClock{})
@@ -208,6 +266,10 @@ func TestRunServicePrunesRemainingLooseObjectsAndRecounts(t *testing.T) {
 	}
 }
 
+// TestRunServiceRepackReportsRemovedOrphanPacks checks the detail of the
+// repack step for no, one and several removed orphan packs; that orphans
+// are not removed after a failed repack; and that a failed removal fails
+// the repack step with its error as detail and the strategy kept.
 func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 	cases := []struct {
 		orphans    int
@@ -254,6 +316,10 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 	}
 }
 
+// TestRunServiceLockBusyRunsNothing checks that a lock that cannot be taken
+// runs nothing and writes no record, and that the error still matches the
+// adapter's cause, through which the CLI maps a busy repository to its exit
+// code.
 func TestRunServiceLockBusyRunsNothing(t *testing.T) {
 	busy := errors.New("repository is busy")
 	repo := &fakeRunMaintainer{lockErr: busy, stats: []ObjectStats{{}}}
@@ -268,6 +334,10 @@ func TestRunServiceLockBusyRunsNothing(t *testing.T) {
 	}
 }
 
+// TestRunServiceFailureReleasesLockAndKeepsLastSuccess checks that a failed
+// step releases the lock and ends the steps, and that the failure is
+// recorded with the last success of the previous record, which is how
+// doctor still knows when maintenance last succeeded.
 func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
 	lastSuccess := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	repo := &fakeRunMaintainer{
@@ -295,6 +365,9 @@ func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
 	}
 }
 
+// TestRunServiceFsckFailureIsReported checks that an fsck that finds
+// problems fails the run with ErrFsckFailed, keeps its report in the
+// result, marks its step failed, and is recorded as run and failed.
 func TestRunServiceFsckFailureIsReported(t *testing.T) {
 	repo := &fakeRunMaintainer{
 		stats: []ObjectStats{{LooseObjects: 1}, {}},
@@ -317,6 +390,10 @@ func TestRunServiceFsckFailureIsReported(t *testing.T) {
 	}
 }
 
+// TestRunServiceSidecarRunsAfterUnlock checks that the sidecar is
+// maintained after the repository lock is released, so writers wait only
+// for git, with the trimmed database path, and that its report and the
+// fsck report reach the result.
 func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}, fsck: FsckReport{OK: true}}
 	sidecar := &fakeRunSidecar{m: repo, report: SidecarReport{Path: "/x/index.db", LogFrames: 3, CheckpointedFrames: 3, Optimized: true}}
@@ -339,6 +416,9 @@ func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
 	}
 }
 
+// TestRunServiceSidecarSkippedIsNotAnError checks that a sidecar the
+// maintainer skips (no database) is a skipped step with the reason as
+// detail, not an error, and that its report carries the requested path.
 func TestRunServiceSidecarSkippedIsNotAnError(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}}
 	sidecar := &fakeRunSidecar{report: SidecarReport{Skipped: true, Reason: "database not found"}}
@@ -357,6 +437,8 @@ func TestRunServiceSidecarSkippedIsNotAnError(t *testing.T) {
 	}
 }
 
+// TestRunServiceRequiresRepoPath checks that a blank repository path is
+// refused.
 func TestRunServiceRequiresRepoPath(t *testing.T) {
 	service := NewRunService(&fakeRunMaintainer{}, nil, &runTestClock{})
 	if _, err := service.Run(context.Background(), "  ", RunOptions{}); err == nil {

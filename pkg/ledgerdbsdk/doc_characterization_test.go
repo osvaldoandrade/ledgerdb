@@ -17,6 +17,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
+// charCommitHashPattern, charTxHashPattern and charTxIDPattern match a git
+// commit hash (40 hex digits), a transaction hash (the 64 hex digits of a
+// SHA-256) and a transaction id (a ULID: 26 characters of Crockford's
+// base32). Compiled once for charWrite and the tests of this file, and
+// read-only: nothing writes them after initialisation.
 var (
 	charCommitHashPattern = regexp.MustCompile(`\A[0-9a-f]{40}\z`)
 	charTxHashPattern     = regexp.MustCompile(`\A[0-9a-f]{64}\z`)
@@ -39,7 +44,12 @@ func charWrite(t *testing.T, what string, result PutResult, err error) PutResult
 	return result
 }
 
-// charMainHead returns the commit refs/heads/main points to.
+// charMainHead returns the commit refs/heads/main points to, read from the
+// ref files as gitrepo.ReadMainHead reads them, and fails the test when it
+// cannot be read.
+//
+// Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
+// loose ref.
 func charMainHead(t *testing.T, repoPath string) string {
 	t.Helper()
 	head, err := gitrepo.ReadMainHead(repoPath)
@@ -50,18 +60,18 @@ func charMainHead(t *testing.T, repoPath string) string {
 }
 
 // charLog returns the log of a document with the timestamps checked (set by
-// the clock, so only required to be positive) and cleared.
+// the clock, so only required to be positive) and cleared, so that it
+// compares with expected entries. It fails the test when Log fails or an
+// entry has no timestamp.
+//
+// Time: O(b) | Space: O(b), as Client.Log, where b is the size of the
+// transactions it reads.
 func charLog(t *testing.T, client *Client, collection, docID string) []LogEntry {
 	t.Helper()
 	entries, err := client.Log(context.Background(), collection, docID)
 	if err != nil {
 		t.Fatalf("Log %s/%s: %v", collection, docID, err)
 	}
-	return charClearTimestamps(t, entries)
-}
-
-func charClearTimestamps(t *testing.T, entries []LogEntry) []LogEntry {
-	t.Helper()
 	out := make([]LogEntry, 0, len(entries))
 	for _, entry := range entries {
 		if entry.Timestamp <= 0 {
@@ -73,6 +83,11 @@ func charClearTimestamps(t *testing.T, entries []LogEntry) []LogEntry {
 	return out
 }
 
+// charGet returns the current version of a document and fails the test when
+// Get fails.
+//
+// Time: O(s) | Space: O(s), as Client.Get, where s is the size of the
+// document.
 func charGet(t *testing.T, client *Client, collection, docID string) Doc {
 	t.Helper()
 	doc, err := client.Get(context.Background(), collection, docID)
@@ -82,6 +97,12 @@ func charGet(t *testing.T, client *Client, collection, docID string) Doc {
 	return doc
 }
 
+// charOfflineClient returns a client of a new repository with db.yaml of
+// layout and mode (newFormatTestRepo), with everything that needs a remote
+// turned off (offlineTestConfig), and the path of the repository. The
+// client is closed when the test ends.
+//
+// Time: O(1) | Space: O(1): a fixed set of files to create and read.
 func charOfflineClient(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode) (*Client, string) {
 	t.Helper()
 	repoPath := newFormatTestRepo(t, layout, mode)
@@ -105,10 +126,10 @@ func charOfflineClient(t *testing.T, layout domain.StreamLayout, mode domain.His
 //   - Log lists every transaction newest first, each one's ParentHash being
 //     the hash of the next, with ops put, patch and delete.
 //
-// The client builds a use case with a store, codecs, a clock and an id
-// generator for each call; the refactor replaces that with a graph built
-// once. A wrong adapter in one slot (a hasher, the layout, the history mode,
-// the patcher) changes these results.
+// The client builds the use case of each call from its core.Repo, which
+// wires a store, codecs, a clock and an id generator into it
+// (internal/wire/core). A wrong adapter in one slot (a hasher, the layout,
+// the history mode, the patcher) changes these results.
 func TestDocumentLifecycleResults(t *testing.T) {
 	ctx := context.Background()
 	client, repoPath := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
@@ -224,9 +245,9 @@ func TestDocumentLifecycleResults(t *testing.T) {
 // characters themselves; an empty patch is a valid write; the collection and
 // the document id are trimmed of surrounding spaces.
 //
-// The canonicalizer is one of the adapters the client wires into each write;
-// the stored bytes are hashed, so a different canonical form would change
-// every transaction hash from then on.
+// The canonicalizer is one of the adapters core.Repo wires into the write
+// use cases; the stored bytes are hashed, so a different canonical form
+// would change every transaction hash from then on.
 func TestPayloadsAreStoredAsCanonicalJSON(t *testing.T) {
 	ctx := context.Background()
 	client, _ := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
@@ -375,8 +396,10 @@ func TestMissingAndDeletedDocumentErrors(t *testing.T) {
 // and tx hash cannot be used together"). None of them matches an exported
 // sentinel, so callers can only show the text.
 //
-// The same checks exist in seven use cases; the refactor shortens and shares
-// code in that package, which is where an order or a text can change.
+// The seven calls share these checks: each use case runs locate
+// (internal/app/doc), which checks the collection, the document id, then
+// the use case's own check (the payload, or the reference of Revert). A
+// change there changes an order or a text for every call at once.
 func TestDocumentInputErrors(t *testing.T) {
 	ctx := context.Background()
 	client, _ := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
@@ -469,8 +492,11 @@ func TestDocumentInputErrors(t *testing.T) {
 // the encoding/json error of the Go value as it is.
 //
 // The remainder of each message comes from the JSON libraries and is not
-// pinned. The prefixes are added by two layers (the use case and its
-// adapter), which the refactor both rewrites.
+// pinned. Two layers add the prefixes: the use case the first part
+// ("invalid JSON: ", "invalid patch: "), its adapter the second
+// ("canonicalize json: " from canonicaljson; "decode patch: " and
+// "apply patch: " from jsonpatch). A change to either changes what a
+// caller reads.
 func TestInvalidJSONAndPatchErrors(t *testing.T) {
 	ctx := context.Background()
 	client, repoPath := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
@@ -543,7 +569,11 @@ func TestInvalidJSONAndPatchErrors(t *testing.T) {
 }
 
 // charLogCursor encodes a document log cursor the way the client emits it:
-// unpadded URL-safe base64 of the JSON object {"v","ts","h","n"}.
+// unpadded URL-safe base64 of the JSON object {"v","ts","h","n"}, here
+// formatted from format and args, so a test can also build cursors the
+// client never emits.
+//
+// Time: O(n) | Space: O(n), where n is the length of the formatted JSON.
 func charLogCursor(format string, args ...any) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(format, args...)))
 }
@@ -560,8 +590,9 @@ func charLogCursor(format string, args ...any) string {
 // the document does not have is ErrInvalidCursor itself, with no detail; a
 // missing document is reported before a bad cursor.
 //
-// The refactor rewrites the pagination code and the client's error
-// translation. A cursor issued before an upgrade must keep working after it.
+// A cursor issued before an upgrade must keep working after it, whatever
+// changes in the pagination code (docapp.LogService.LogPaginated) or in the
+// client's error translation (mapDocErr).
 func TestLogPaginationAndCursorFormat(t *testing.T) {
 	ctx := context.Background()
 	client, _ := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
@@ -662,9 +693,10 @@ func TestLogPaginationAndCursorFormat(t *testing.T) {
 // be reverted to ("transaction not found"); main keeps one commit however
 // many writes were made.
 //
-// The history mode reaches each write through the client's wiring twice (the
-// use case and the store options); wiring only one of them gives an append
-// chain inside a single-commit history or the reverse.
+// The history mode reaches each write through the client's wiring twice
+// (the mode the client asks core.Repo to build each write use case with,
+// and the store options New gives core.Process.Repo); wiring only one of
+// them gives an append chain inside a single-commit history or the reverse.
 func TestAmendModeDocumentResults(t *testing.T) {
 	ctx := context.Background()
 	client, repoPath := charOfflineClient(t, domain.StreamLayoutFlat, domain.HistoryModeAmend)
@@ -724,9 +756,9 @@ func TestAmendModeDocumentResults(t *testing.T) {
 // hex digits of the schema's SHA-256, visible in the index; a collection that
 // does not enforce accepts anything and records no version.
 //
-// The validator is attached to three of the four write use cases in the
-// client by hand; a graph built elsewhere can leave one of them without it,
-// and then documents that violate the schema are written silently.
+// core.Repo attaches the validator by hand to three of the four write use
+// cases (put, patch and revert; a delete writes no document): one left
+// without it writes documents that violate the schema silently.
 func TestSchemaEnforcementThroughTheClient(t *testing.T) {
 	ctx := context.Background()
 	client, repoPath := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
@@ -796,9 +828,9 @@ func TestSchemaEnforcementThroughTheClient(t *testing.T) {
 // objects: " from Maintain and "ping sqlite: " from OpenIndex, which leaves
 // the index closed.
 //
-// The refactor requires every I/O function to take a context; these are the
-// places where the client already stops, and where the cause must stay
-// reachable with errors.Is.
+// Every I/O function takes a context (docs/refactor/PLAN.md, section 5);
+// these are the places where the client stops on a canceled one, and where
+// the cause must stay reachable with errors.Is.
 func TestCanceledContextErrors(t *testing.T) {
 	client, _ := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	putFormatTestDocs(t, client, "users", "u1")

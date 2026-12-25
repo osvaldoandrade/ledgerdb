@@ -14,7 +14,8 @@ import (
 	"time"
 )
 
-// charMetricsPort hides the port the metrics endpoint was given.
+// charMetricsPort hides the port the metrics endpoint was given. Read-only,
+// shared by the two tests of the endpoint.
 var charMetricsPort = charRule{regexp.MustCompile(`(metrics: serving /metrics on 127\.0\.0\.1:)[0-9]+`), "${1}<port>"}
 
 // TestCharacterizationIndexWatch pins what "index watch --once" prints: the
@@ -23,10 +24,11 @@ var charMetricsPort = charRule{regexp.MustCompile(`(metrics: serving /metrics on
 // (to stdout with "-", after the summary; to a file otherwise) and the line
 // on stderr that announces the metrics endpoint.
 //
-// The command builds the metrics collectors, their HTTP server and the audit
-// logger and hands them to the sync as observers. The refactor moves all
-// three out of the use case package: a watcher wired without them would sync
-// as before and stay silent.
+// The command asks its Index dependencies for the metrics endpoint
+// (ServeMetrics) and the audit log (OpenAuditLog), which the telemetry
+// adapter (internal/infra/telemetry) provides, and hands their observers to
+// the sync: a watcher wired without them would sync as before and stay
+// silent.
 func TestCharacterizationIndexWatch(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()
@@ -85,9 +87,11 @@ func TestCharacterizationIndexWatch(t *testing.T) {
 // (here the sidecar of another repository): the sync fails with a conflict
 // (exit 4), and --auto-rebuild resets the sidecar and says "Reset: true".
 //
-// The sync learns the indexes of a collection through a reader the command
-// attaches (WithIndexSpecReader), and whether it may reset from a flag and
-// from the history mode of the manifest: three inputs the refactor rewires.
+// The sync learns the indexes of a collection through the reader the
+// composition root attaches (SyncService.WithIndexSpecReader, in
+// Index.IndexSync), and whether it may reset from a flag and from the
+// history mode of the manifest: three inputs that travel through the
+// wiring.
 func TestCharacterizationIndexSyncRebuild(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()
@@ -129,7 +133,10 @@ func TestCharacterizationIndexSyncRebuild(t *testing.T) {
 }
 
 // charWaitFor polls until probe returns a value, and fails the test when it
-// takes more than a minute.
+// takes more than a minute. what names the awaited event in the failure.
+//
+// Time: O(w) | Space: O(1), plus what probe costs, where w is the time until
+// probe succeeds, polled every 10 ms.
 func charWaitFor(t *testing.T, what string, probe func() (string, bool)) string {
 	t.Helper()
 	deadline := time.Now().Add(time.Minute)
@@ -151,9 +158,9 @@ func charWaitFor(t *testing.T, what string, probe func() (string, bool)) string 
 // code 0 when its context is cancelled, as it does on SIGINT and SIGTERM.
 //
 // The dashboards and alerts of an installation name these metrics. They are
-// produced by collectors that live in the use case package today and move to
-// an adapter of their own; the test reads them through the CLI, so it also
-// proves that the command still attaches them to the sync.
+// produced by the collectors of the telemetry adapter
+// (internal/infra/telemetry); the test reads them through the CLI, so it
+// also proves that the command still attaches them to the sync.
 func TestCharacterizationIndexWatchMetrics(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()
@@ -241,6 +248,9 @@ func TestCharacterizationIndexWatchMetrics(t *testing.T) {
 	charCompareGolden(t, "index_watch_metrics.golden", b.String())
 }
 
+// charMetricsHeader opens the golden file of the metrics endpoint. It is
+// part of that file, so a change to it fails the test until the file is
+// regenerated.
 const charMetricsHeader = `# What "ledgerdb index watch --metrics-addr" serves on /metrics after its first
 # sync of a repository with two documents, and what it printed, written by
 # TestCharacterizationIndexWatchMetrics. Do not edit it by hand. <n> stands for
@@ -252,14 +262,22 @@ const charMetricsHeader = `# What "ledgerdb index watch --metrics-addr" serves o
 `
 
 // charFailingWriter accepts a number of writes and fails every one after.
+//
+// Concurrency: not safe for concurrent use; one invocation writes to it.
 type charFailingWriter struct {
-	accept int
-	failed bool
-	out    bytes.Buffer
+	accept int          // the writes still to accept
+	failed bool         // a write failed
+	out    bytes.Buffer // what the accepted writes wrote
 }
 
+// errCharStdoutClosed is the error of every write charFailingWriter
+// refuses; its text is what the tests expect on stderr. Read-only.
 var errCharStdoutClosed = errors.New("stdout is closed")
 
+// Write appends p while writes remain to accept, and fails with
+// errCharStdoutClosed after.
+//
+// Time: O(n) | Space: O(n), where n is len(p).
 func (w *charFailingWriter) Write(p []byte) (int, error) {
 	if w.accept == 0 {
 		w.failed = true
@@ -273,7 +291,11 @@ func (w *charFailingWriter) Write(p []byte) (int, error) {
 // failing that write, and checks the outcome: exit 1 and the error of the
 // write on stderr, as text or as JSON. With stable set, what reached stdout
 // before the failure must be the beginning of the normal output; commands
-// whose output changes from run to run are checked without it.
+// whose output changes from run to run are checked without it. It fails the
+// test when the command makes more than 200 writes.
+//
+// Time: O(w·c) | Space: O(o), where w is the number of writes the command
+// makes to stdout, c the cost of one run of it and o the size of its output.
 func charFailEveryWrite(t *testing.T, stable bool, args ...string) {
 	t.Helper()
 	name := strings.Join(args, " ")
@@ -320,10 +342,9 @@ func charFailEveryWrite(t *testing.T, stable bool, args ...string) {
 // Pinned as is: a write command has committed by then. The document is
 // stored, and the command still exits 1.
 //
-// Every text writer checks every write today (if err := writeKV(...); err !=
-// nil { return err }). That repetition is what a rewrite of the output
-// helpers removes first; an error dropped on the way would turn a closed pipe
-// into a silent success.
+// Every text writer stops at its first failed write and returns its error
+// (writeKV, writeRows, writeJSON): a refactor of the output helpers that
+// dropped one would turn a closed pipe into a silent success.
 func TestCharacterizationStdoutFailure(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()

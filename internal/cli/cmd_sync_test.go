@@ -2,73 +2,53 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// syncCLIEnv prepares a bare remote standing in for the team remote. Pushes
-// to a local path use the system git-receive-pack.
+// syncCLIEnv prepares a test that talks to origin: it skips the test without
+// git, and returns a new bare repository standing in for the team remote
+// (charRemote). Pushes to, and fetches from, a local path run the system
+// git-receive-pack and git-upload-pack.
+//
+// For the rest of the test (t.Setenv, so the test must not be parallel) git
+// never prompts for credentials, output carries no colour, and every write
+// syncs with origin (LEDGERDB_AUTO_SYNC=true) unless it says --sync=false,
+// whatever the developer's shell says.
+//
+// Time: O(p) | Space: O(1), where p is the number of directories of PATH
+// (requireGitForCLITest), plus the few files of an empty bare repository.
 func syncCLIEnv(t *testing.T) string {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git CLI not available")
-	}
+	requireGitForCLITest(t)
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 	t.Setenv("NO_COLOR", "1")
 	t.Setenv("LEDGERDB_AUTO_SYNC", "true")
 	remote := filepath.Join(t.TempDir(), "remote.git")
-	_, err := git.PlainInitWithOptions(remote, &git.PlainInitOptions{
-		Bare:        true,
-		InitOptions: git.InitOptions{DefaultBranch: plumbing.ReferenceName("refs/heads/main")},
-	})
-	if err != nil {
-		t.Fatalf("init remote: %v", err)
-	}
+	charRemote(t, remote)
 	return remote
 }
 
-// syncCLIRun executes the real command tree in-process and returns stdout.
-func syncCLIRun(t *testing.T, args ...string) (string, error) {
-	t.Helper()
-	cmd := newTestRootCmd()
-	var stdout, stderr bytes.Buffer
-	cmd.SetOut(&stdout)
-	cmd.SetErr(&stderr)
-	cmd.SetArgs(args)
-	err := cmd.ExecuteContext(context.Background())
-	return stdout.String(), err
-}
-
-func syncCLIMust(t *testing.T, args ...string) string {
-	t.Helper()
-	out, err := syncCLIRun(t, args...)
-	if err != nil {
-		t.Fatalf("ledgerdb %v: %v", args, err)
-	}
-	return out
-}
-
 // syncCLIPair returns a repository initialized with origin (holding one
-// published document) and a clone of it with the same manifest.
+// published document) and a clone of it with the same manifest. db.yaml is
+// not part of git, so the clone gets a copy of the first one's.
+//
+// Time: O(s) | Space: O(m), where s is the cost of its three invocations
+// (init, a put that publishes itself, clone) and m the size of db.yaml.
 func syncCLIPair(t *testing.T, remote string) (string, string) {
 	t.Helper()
 	a := filepath.Join(t.TempDir(), "a")
-	syncCLIMust(t, "--repo", a, "init", "--name", "team", "--layout", "sharded", "--history-mode", "append", "--remote", remote)
-	syncCLIMust(t, "--repo", a, "doc", "put", "users", "seed", "--payload", `{"v":0}`)
+	mustRunCLI(t, "--repo", a, "init", "--name", "team", "--layout", "sharded", "--history-mode", "append", "--remote", remote)
+	mustRunCLI(t, "--repo", a, "doc", "put", "users", "seed", "--payload", `{"v":0}`)
 
 	b := filepath.Join(t.TempDir(), "b")
-	syncCLIMust(t, "clone", remote, b)
+	mustRunCLI(t, "clone", remote, b)
 	manifest, err := os.ReadFile(filepath.Join(a, "db.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -79,13 +59,18 @@ func syncCLIPair(t *testing.T, remote string) (string, string) {
 	return a, b
 }
 
-// syncCLIDoc returns users/<docID> from `doc get --json`, compacted.
+// syncCLIDoc returns users/<docID> from `doc get --json`, compacted, read
+// without the automatic sync so that it shows what repo holds. It fails the
+// test when the document cannot be read.
+//
+// Time: O(r + d) | Space: O(d), where r is the cost of one read and d the
+// size of the document.
 func syncCLIDoc(t *testing.T, repo, docID string) string {
 	t.Helper()
 	var got struct {
 		Doc json.RawMessage `json:"doc"`
 	}
-	if err := json.Unmarshal([]byte(syncCLIMust(t, "--repo", repo, "--sync=false", "--json", "doc", "get", "users", docID)), &got); err != nil {
+	if err := json.Unmarshal([]byte(mustRunCLI(t, "--repo", repo, "--sync=false", "--json", "doc", "get", "users", docID)), &got); err != nil {
 		t.Fatal(err)
 	}
 	var compact bytes.Buffer
@@ -95,31 +80,26 @@ func syncCLIDoc(t *testing.T, repo, docID string) string {
 	return compact.String()
 }
 
-func syncCLIDecode(t *testing.T, out string) syncOutput {
-	t.Helper()
-	var result syncOutput
-	if err := json.Unmarshal([]byte(out), &result); err != nil {
-		t.Fatalf("decode sync output %q: %v", out, err)
-	}
-	return result
-}
-
+// TestSyncCommandIntegratesBothWays checks sync between two clones of one
+// origin, each with a local commit: the first pushes, the second replays its
+// commit on top of origin's and pushes, the first then fast-forwards, and
+// both end up with every document. The text output says what was pushed.
 func TestSyncCommandIntegratesBothWays(t *testing.T) {
 	remote := syncCLIEnv(t)
 	a, b := syncCLIPair(t, remote)
 
-	syncCLIMust(t, "--repo", a, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"v":1}`)
-	syncCLIMust(t, "--repo", b, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", a, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", b, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"v":1}`)
 
-	first := syncCLIDecode(t, syncCLIMust(t, "--repo", b, "--json", "sync"))
+	first := decodeJSON[syncOutput](t, mustRunCLI(t, "--repo", b, "--json", "sync"))
 	if !first.Remote || !first.Pushed || first.Replayed != 0 || len(first.Conflicts) != 0 {
 		t.Fatalf("b sync: %+v", first)
 	}
-	second := syncCLIDecode(t, syncCLIMust(t, "--repo", a, "--json", "sync"))
+	second := decodeJSON[syncOutput](t, mustRunCLI(t, "--repo", a, "--json", "sync"))
 	if !second.Fetched || second.Replayed != 1 || !second.Pushed || second.OnConflict != "fail" {
 		t.Fatalf("a sync: %+v", second)
 	}
-	third := syncCLIDecode(t, syncCLIMust(t, "--repo", b, "--json", "sync"))
+	third := decodeJSON[syncOutput](t, mustRunCLI(t, "--repo", b, "--json", "sync"))
 	if !third.FastForwarded || third.Pushed || third.LocalHead != second.LocalHead {
 		t.Fatalf("b catch-up sync: %+v", third)
 	}
@@ -128,21 +108,26 @@ func TestSyncCommandIntegratesBothWays(t *testing.T) {
 		t.Fatalf("alice on b = %s", got)
 	}
 
-	text := syncCLIMust(t, "--repo", b, "sync")
+	text := mustRunCLI(t, "--repo", b, "sync")
 	if !bytes.Contains([]byte(text), []byte("Pushed: false")) {
 		t.Fatalf("unexpected text output:\n%s", text)
 	}
 }
 
+// TestSyncCommandConflictReportsAndResolves checks a document changed on
+// both sides: sync fails with a conflict (exit 4, not retryable) whose JSON
+// details name the document and the ref that preserves the local commits,
+// and --on-conflict ours resolves it, keeps the local version, reports the
+// same ref and publishes the result.
 func TestSyncCommandConflictReportsAndResolves(t *testing.T) {
 	remote := syncCLIEnv(t)
 	a, b := syncCLIPair(t, remote)
 
-	syncCLIMust(t, "--repo", b, "--sync=false", "doc", "put", "users", "seed", "--payload", `{"v":"remote"}`)
-	syncCLIMust(t, "--repo", b, "sync")
-	syncCLIMust(t, "--repo", a, "--sync=false", "doc", "put", "users", "seed", "--payload", `{"v":"local"}`)
+	mustRunCLI(t, "--repo", b, "--sync=false", "doc", "put", "users", "seed", "--payload", `{"v":"remote"}`)
+	mustRunCLI(t, "--repo", b, "sync")
+	mustRunCLI(t, "--repo", a, "--sync=false", "doc", "put", "users", "seed", "--payload", `{"v":"local"}`)
 
-	_, err := syncCLIRun(t, "--repo", a, "--json", "sync")
+	_, err := runCLI(t, "--repo", a, "--json", "sync")
 	exitErr := NormalizeError(err)
 	if exitErr.Code != ExitConflict || exitErr.Kind != KindConflict || exitErr.Retryable {
 		t.Fatalf("conflict error = %+v", exitErr)
@@ -171,33 +156,38 @@ func TestSyncCommandConflictReportsAndResolves(t *testing.T) {
 		t.Fatalf("conflict details = %s", buf.String())
 	}
 
-	resolved := syncCLIDecode(t, syncCLIMust(t, "--repo", a, "--json", "sync", "--on-conflict", "ours"))
+	resolved := decodeJSON[syncOutput](t, mustRunCLI(t, "--repo", a, "--json", "sync", "--on-conflict", "ours"))
 	if resolved.Resolution != "ours" || len(resolved.Conflicts) != 1 || !resolved.Pushed ||
 		resolved.ConflictsRef != payload.Details.ConflictsRef {
 		t.Fatalf("ours sync: %+v", resolved)
 	}
-	syncCLIMust(t, "--repo", b, "sync")
+	mustRunCLI(t, "--repo", b, "sync")
 	if got := syncCLIDoc(t, b, "seed"); got != `{"v":"local"}` {
 		t.Fatalf("seed on b = %s, want the local version kept by ours", got)
 	}
 }
 
+// TestAutoSyncWritesPublishOverRemoteChanges checks the automatic sync of
+// writes: each write fetches (fast-forward only), commits and publishes,
+// interleaved writes of two clones all reach origin, and a commit made with
+// --sync=false survives the other side's writes and is replayed by the next
+// synced write. Every stream of the result verifies.
 func TestAutoSyncWritesPublishOverRemoteChanges(t *testing.T) {
 	remote := syncCLIEnv(t)
 	a, b := syncCLIPair(t, remote)
 
 	// Each write fetches (fast-forward only), commits and publishes.
-	syncCLIMust(t, "--repo", b, "doc", "put", "users", "bob", "--payload", `{"v":1}`)
-	syncCLIMust(t, "--repo", a, "doc", "put", "users", "alice", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", b, "doc", "put", "users", "bob", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", a, "doc", "put", "users", "alice", "--payload", `{"v":1}`)
 	// a's unpublished commit must survive b's autosync fetches and be
 	// replayed by a's next autosync write.
-	syncCLIMust(t, "--repo", a, "--sync=false", "doc", "put", "users", "carol", "--payload", `{"v":1}`)
-	syncCLIMust(t, "--repo", b, "doc", "put", "users", "bob", "--payload", `{"v":2}`)
-	syncCLIMust(t, "--repo", a, "doc", "put", "users", "dave", "--payload", `{"v":1}`)
-	syncCLIMust(t, "--repo", b, "sync")
+	mustRunCLI(t, "--repo", a, "--sync=false", "doc", "put", "users", "carol", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", b, "doc", "put", "users", "bob", "--payload", `{"v":2}`)
+	mustRunCLI(t, "--repo", a, "doc", "put", "users", "dave", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", b, "sync")
 
 	for _, doc := range []string{"alice", "bob", "carol", "dave", "seed"} {
-		if _, err := syncCLIRun(t, "--repo", b, "--sync=false", "--json", "doc", "get", "users", doc); err != nil {
+		if _, err := runCLI(t, "--repo", b, "--sync=false", "--json", "doc", "get", "users", doc); err != nil {
 			t.Fatalf("doc %s missing on b: %v", doc, err)
 		}
 	}
@@ -206,7 +196,7 @@ func TestAutoSyncWritesPublishOverRemoteChanges(t *testing.T) {
 		Valid   int               `json:"valid"`
 		Issues  []json.RawMessage `json:"issues"`
 	}
-	if err := json.Unmarshal([]byte(syncCLIMust(t, "--repo", b, "--json", "integrity", "verify")), &verify); err != nil {
+	if err := json.Unmarshal([]byte(mustRunCLI(t, "--repo", b, "--json", "integrity", "verify")), &verify); err != nil {
 		t.Fatal(err)
 	}
 	if verify.Streams != 5 || verify.Valid != 5 || len(verify.Issues) != 0 {
@@ -214,32 +204,38 @@ func TestAutoSyncWritesPublishOverRemoteChanges(t *testing.T) {
 	}
 }
 
+// TestPushCommandStillPublishesAndRejectsStale checks push beside sync: it
+// publishes local commits, and a push from a clone that is behind origin
+// fails with a conflict that is not retryable (pushing again cannot
+// succeed without a sync).
 func TestPushCommandStillPublishesAndRejectsStale(t *testing.T) {
 	remote := syncCLIEnv(t)
 	a, b := syncCLIPair(t, remote)
 
-	syncCLIMust(t, "--repo", a, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"v":1}`)
-	syncCLIMust(t, "--repo", a, "push")
-	syncCLIMust(t, "--repo", b, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"v":1}`)
-	_, err := syncCLIRun(t, "--repo", b, "push")
+	mustRunCLI(t, "--repo", a, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", a, "push")
+	mustRunCLI(t, "--repo", b, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"v":1}`)
+	_, err := runCLI(t, "--repo", b, "push")
 	if exitErr := NormalizeError(err); exitErr.Code != ExitConflict || exitErr.Retryable {
 		t.Fatalf("stale push error = %+v (%v)", exitErr, err)
 	}
 }
 
+// TestSyncCommandValidationAndNoRemote checks that an unknown
+// --on-conflict is a validation error (exit 2), and that sync of a
+// repository without origin succeeds and says there is no remote, with an
+// empty (not null) list of conflicts.
 func TestSyncCommandValidationAndNoRemote(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git CLI not available")
-	}
+	requireGitForCLITest(t)
 	repo := filepath.Join(t.TempDir(), "solo")
-	syncCLIMust(t, "--repo", repo, "init", "--name", "solo")
+	mustRunCLI(t, "--repo", repo, "init", "--name", "solo")
 
-	_, err := syncCLIRun(t, "--repo", repo, "sync", "--on-conflict", "mine")
+	_, err := runCLI(t, "--repo", repo, "sync", "--on-conflict", "mine")
 	if exitErr := NormalizeError(err); exitErr.Code != ExitInvalid || exitErr.Kind != KindValidation {
 		t.Fatalf("invalid policy error = %+v", exitErr)
 	}
 
-	result := syncCLIDecode(t, syncCLIMust(t, "--repo", repo, "--json", "sync"))
+	result := decodeJSON[syncOutput](t, mustRunCLI(t, "--repo", repo, "--json", "sync"))
 	if result.Remote || result.Pushed || result.Conflicts == nil {
 		t.Fatalf("sync without origin: %+v", result)
 	}
@@ -252,15 +248,15 @@ func TestSyncCommandValidationAndNoRemote(t *testing.T) {
 func TestAmendModeWithARemoteExplainsItself(t *testing.T) {
 	remote := syncCLIEnv(t)
 	a := filepath.Join(t.TempDir(), "a")
-	syncCLIMust(t, "--repo", a, "init", "--name", "team", "--layout", "sharded", "--history-mode", "amend", "--remote", remote)
-	syncCLIMust(t, "--repo", a, "doc", "put", "users", "u1", "--payload", `{"v":1}`)
+	mustRunCLI(t, "--repo", a, "init", "--name", "team", "--layout", "sharded", "--history-mode", "amend", "--remote", remote)
+	mustRunCLI(t, "--repo", a, "doc", "put", "users", "u1", "--payload", `{"v":1}`)
 
 	_, out, _ := runDoctorForTest(t, a)
 	if check := doctorCheckForTest(t, out, "remote"); check.Status != "warn" || !strings.Contains(check.Message, "history mode amend") {
 		t.Fatalf("doctor remote check = %+v, want a warning about amend", check)
 	}
 
-	_, err := syncCLIRun(t, "--repo", a, "doc", "put", "users", "u1", "--payload", `{"v":2}`)
+	_, err := runCLI(t, "--repo", a, "doc", "put", "users", "u1", "--payload", `{"v":2}`)
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !conflict.AmendMode {
 		t.Fatalf("second put of u1: got %v, want a SyncConflictError in amend mode", err)

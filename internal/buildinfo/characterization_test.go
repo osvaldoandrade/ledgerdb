@@ -8,7 +8,8 @@ import (
 
 // setLinkerValues gives the three package variables the values a release
 // build would set with -ldflags -X, and puts the previous ones back when the
-// test ends.
+// test ends. The variables belong to the whole test binary, so a test that
+// calls it must not run in parallel with another that reads them.
 func setLinkerValues(t *testing.T, version, commit, date string) {
 	t.Helper()
 	prevVersion, prevCommit, prevDate := Version, Commit, Date
@@ -20,7 +21,12 @@ func setLinkerValues(t *testing.T, version, commit, date string) {
 // form Get falls back to: the version of the main module unless it is empty
 // or "(devel)", and the vcs.revision and vcs.time settings. A plain `go test`
 // records none of them, so the result is {Version: "dev"}; a binary built
-// with -buildvcs=true carries all three.
+// with -buildvcs=true carries all three. It reads the toolchain's record
+// itself, not through Get, so the expected values of the tests do not come
+// from the code under test.
+//
+// Time: O(s) | Space: O(s), where s is the size of the build information
+// embedded in the binary, which debug.ReadBuildInfo parses on every call.
 func toolchainInfo() Info {
 	info := Info{Version: "dev"}
 	build, ok := debug.ReadBuildInfo()

@@ -17,9 +17,13 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-// Reproduces B2 end to end: db.yaml is not part of git, so a clone of a
-// sharded repository used to come up without it, be read as the legacy flat
-// layout and miss every document.
+// TestCloneOfShardedRepositoryReadsDocuments reproduces end to end the bug
+// fixed in #129 (missing db.yaml): db.yaml is not part of git, so a clone of
+// a sharded repository used to come up without it, be read as the legacy
+// flat layout and miss every document. The clone must write a db.yaml with
+// the detected layout and history mode (sharded, append), named after the
+// clone's directory, and the document must read through the manifest the
+// clone then loads, with the source's head.
 func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	ctx := context.Background()
 	src := initFormatTestRepo(t)
@@ -58,6 +62,11 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	}
 }
 
+// TestCloneOfFlatAmendRepositoryWritesDetectedManifest checks that the
+// db.yaml a clone writes comes from detection, not from the defaults: a
+// flat, amend-mode source gives a flat, amend-mode db.yaml. The defaults
+// (sharded, append) would make the clone read the wrong paths and write in
+// the wrong mode.
 func TestCloneOfFlatAmendRepositoryWritesDetectedManifest(t *testing.T) {
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutFlat, domain.HistoryModeAmend, "users", "u1")
@@ -121,6 +130,10 @@ func TestCloneOfRemoteWithoutMainFallsBackToItsHead(t *testing.T) {
 	}
 }
 
+// TestCloneOfMissingRemoteLeavesNothingBehind checks that a clone that
+// fails, here because the remote does not exist, leaves no directory at the
+// destination, so the same command can be run again without first deleting
+// a half-made clone.
 func TestCloneOfMissingRemoteLeavesNothingBehind(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "clone")
 	if err := NewStore().Clone(context.Background(), filepath.Join(t.TempDir(), "missing"), dst); err == nil {
@@ -131,6 +144,11 @@ func TestCloneOfMissingRemoteLeavesNothingBehind(t *testing.T) {
 	}
 }
 
+// TestCloneOfAmbiguousRepositoryKeepsCloneAndExplains checks a clone of a
+// repository with documents in both layouts: Clone fails with
+// domain.ErrFormatAmbiguous and a hint that names `repair manifest` and the
+// clone's path, keeps the cloned repository for that repair, and writes no
+// db.yaml, since a guess would hide the documents of the other layout.
 func TestCloneOfAmbiguousRepositoryKeepsCloneAndExplains(t *testing.T) {
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
@@ -319,6 +337,8 @@ func TestCloneFallbackFailureLeavesNothingBehind(t *testing.T) {
 // cloneTestFileURL is the file:// URL of a local repository, which git and
 // go-git both clone through the git transport; a Windows path C:\x becomes
 // file:///C:/x.
+//
+// Time: O(l) | Space: O(l), where l is len(path).
 func cloneTestFileURL(path string) string {
 	slashed := filepath.ToSlash(path)
 	if !strings.HasPrefix(slashed, "/") {
@@ -329,6 +349,15 @@ func cloneTestFileURL(path string) string {
 
 // cloneTestLayout describes a clone: HEAD and every other ref, its remotes,
 // branches and LedgerDB settings, whether it is bare, and its db.yaml.
+//
+// Keys are ref names, "core.bare", "remote <name>", "branch <name>", the
+// three settings Init writes and db.yaml; a symbolic ref maps to "-> " and
+// its target. It reads with a go-git handle opened for the occasion. Fails
+// the test with t.Fatalf when the repository, its refs, its configuration
+// or its db.yaml cannot be read.
+//
+// Time: O(r + c + m) | Space: O(r + c + m), where r is the number of refs,
+// c the size of the configuration and m the size of db.yaml.
 func cloneTestLayout(t *testing.T, path string) map[string]string {
 	t.Helper()
 	repo, err := git.PlainOpen(path)
@@ -374,6 +403,13 @@ func cloneTestLayout(t *testing.T, path string) map[string]string {
 	return layout
 }
 
+// setCloneTestHead points HEAD of the repository at repoPath at target,
+// through the handle testRuntime caches, as on a hosted remote whose default
+// branch is target. Fails the test with t.Fatalf when the repository does
+// not open or HEAD cannot be written.
+//
+// Time: O(p·log p) | Space: O(p), where p is the number of files in
+// objects/pack (acquireRepo lists them); one ref is written.
 func setCloneTestHead(t *testing.T, repoPath string, target plumbing.ReferenceName) {
 	t.Helper()
 	repo, release, err := testRuntime.acquireRepo(repoPath)
@@ -386,6 +422,13 @@ func setCloneTestHead(t *testing.T, repoPath string, target plumbing.ReferenceNa
 	}
 }
 
+// cloneTestRefHash returns the commit the ref name of the repository at
+// repoPath resolves to, symbolic refs followed, read through the handle
+// testRuntime caches. Fails the test with t.Fatalf when the repository does
+// not open or the ref does not exist.
+//
+// Time: O(p·log p + r) | Space: O(p), where p is the number of files in
+// objects/pack (acquireRepo lists them) and r the size of packed-refs.
 func cloneTestRefHash(t *testing.T, repoPath string, name plumbing.ReferenceName) plumbing.Hash {
 	t.Helper()
 	repo, release, err := testRuntime.acquireRepo(repoPath)

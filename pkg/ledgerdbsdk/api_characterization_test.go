@@ -7,40 +7,64 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/apirender"
 )
 
 // updateAPIGolden rewrites testdata/exported_api.golden from the sources:
 //
 //	go test ./pkg/ledgerdbsdk -run TestExportedAPIMatchesGolden -update
+//
+// It is a package variable because the flag package registers flags before
+// the tests run; nothing but the flag package writes it.
 var updateAPIGolden = flag.Bool("update", false, "rewrite testdata/exported_api.golden from the package sources")
 
+// charAPIGoldenPath is the golden copy of this package's exported API,
+// relative to the package directory the test runs in.
 const charAPIGoldenPath = "testdata/exported_api.golden"
 
-// charAPIVariables lists every exported variable of the package by address.
-// It gives the API text the static type of variables declared without one
-// (reflection on the pointer keeps the interface type, which a value would
-// lose), and a variable that is removed or renamed stops this file compiling.
-var charAPIVariables = map[string]any{
-	"ErrFormatAmbiguous":       &ErrFormatAmbiguous,
-	"ErrFsckFailed":            &ErrFsckFailed,
-	"ErrHeadChanged":           &ErrHeadChanged,
-	"ErrIndexNotOpen":          &ErrIndexNotOpen,
-	"ErrInvalidConflictPolicy": &ErrInvalidConflictPolicy,
-	"ErrInvalidCursor":         &ErrInvalidCursor,
-	"ErrInvalidJSON":           &ErrInvalidJSON,
-	"ErrInvalidPatch":          &ErrInvalidPatch,
-	"ErrManifestMismatch":      &ErrManifestMismatch,
-	"ErrMissingOrderBy":        &ErrMissingOrderBy,
-	"ErrNotFound":              &ErrNotFound,
-	"ErrRemoteChanged":         &ErrRemoteChanged,
-	"ErrRepoPathRequired":      &ErrRepoPathRequired,
-	"ErrSchemaViolation":       &ErrSchemaViolation,
-	"ErrSyncConflict":          &ErrSyncConflict,
-	"ErrWatchRunning":          &ErrWatchRunning,
+// charAPIVariables returns every exported variable of the package by name
+// and address. charAPIVariableType reads the static type of a variable
+// declared without one from it (reflection on the pointer keeps the
+// interface type, which a value would lose), and
+// TestExportedErrorsHaveTheseTexts reads every error's text through it. A
+// variable that is removed or renamed stops this file compiling; one that is
+// added and missing here fails both tests.
+//
+// Why a function: each caller gets its own table, so no test can change
+// what another one reads.
+//
+// Time: O(v) | Space: O(v), where v is the number of exported variables.
+func charAPIVariables() map[string]any {
+	return map[string]any{
+		"ErrFormatAmbiguous":       &ErrFormatAmbiguous,
+		"ErrFsckFailed":            &ErrFsckFailed,
+		"ErrHeadChanged":           &ErrHeadChanged,
+		"ErrIndexNotOpen":          &ErrIndexNotOpen,
+		"ErrInvalidConflictPolicy": &ErrInvalidConflictPolicy,
+		"ErrInvalidCursor":         &ErrInvalidCursor,
+		"ErrInvalidJSON":           &ErrInvalidJSON,
+		"ErrInvalidPatch":          &ErrInvalidPatch,
+		"ErrManifestMismatch":      &ErrManifestMismatch,
+		"ErrMissingOrderBy":        &ErrMissingOrderBy,
+		"ErrNotFound":              &ErrNotFound,
+		"ErrRemoteChanged":         &ErrRemoteChanged,
+		"ErrRepoPathRequired":      &ErrRepoPathRequired,
+		"ErrSchemaViolation":       &ErrSchemaViolation,
+		"ErrSyncConflict":          &ErrSyncConflict,
+		"ErrWatchRunning":          &ErrWatchRunning,
+	}
 }
 
+// charAPIVariableType gives the API text the static type of an exported
+// variable declared without one, from charAPIVariables; a variable missing
+// from that table makes the golden test fail with its name.
+//
+// Time: O(v) | Space: O(v), where v is the number of exported variables:
+// the table is built on each call, once per variable declared without a
+// type.
 func charAPIVariableType(name string) (string, bool) {
-	pointer, ok := charAPIVariables[name]
+	pointer, ok := charAPIVariables()[name]
 	if !ok {
 		return "", false
 	}
@@ -50,7 +74,10 @@ func charAPIVariableType(name string) (string, bool) {
 // TestExportedAPIMatchesGolden pins the exported API of pkg/ledgerdbsdk as
 // text: every exported constant with its value, variable with its static
 // type, function and method signature, and type with its exported fields in
-// declaration order and their tags (testdata/exported_api.golden).
+// declaration order and their tags (testdata/exported_api.golden). The text
+// comes from the renderer shared with pkg/ledgerdb
+// (internal/testutil/apirender), whose own test checks that it sees every
+// kind of declaration.
 //
 // Programs that embed LedgerDB compile against this surface, and the result
 // structs are marshalled to JSON by their field names. The refactor rebuilds
@@ -59,7 +86,7 @@ func charAPIVariableType(name string) (string, bool) {
 // test noticing. Any difference fails here; run the test with -update only
 // when the API change is intended.
 func TestExportedAPIMatchesGolden(t *testing.T) {
-	got, err := charRenderAPI(".", charAPIVariableType)
+	got, err := apirender.Render(".", charAPIVariableType)
 	if err != nil {
 		t.Fatalf("render the exported API: %v", err)
 	}
@@ -79,88 +106,6 @@ func TestExportedAPIMatchesGolden(t *testing.T) {
 	// A Windows checkout may convert the golden file to CRLF line endings.
 	want := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	if got != want {
-		t.Fatalf("the exported API of pkg/ledgerdbsdk changed (%s):\n%s", charAPIGoldenPath, charDiffAPI(want, got))
-	}
-}
-
-// TestExportedAPIRendererSeesEveryDeclarationKind pins that the renderer
-// behind the golden file reports each kind of declaration, so the golden test
-// cannot pass because the renderer went blind: constants keep their value,
-// variables their static type, structs their fields, tags and field order,
-// methods their receiver kind, and unexported names stay out.
-func TestExportedAPIRendererSeesEveryDeclarationKind(t *testing.T) {
-	dir := t.TempDir()
-	source := "package sample\n\n" +
-		"import (\n\t\"context\"\n\tstdsql \"database/sql\"\n\t\"errors\"\n)\n\n" +
-		"const (\n\tA Kind = iota\n\tB\n\thidden\n)\n\n" +
-		"const Limit = 2 * 5\n\n" +
-		"type Kind int\n\n" +
-		"var ErrTyped error = errors.New(\"typed\")\n\n" +
-		"var ErrPlain = errors.New(\"plain\")\n\n" +
-		"var internal = 1\n\n" +
-		"type Record struct {\n\tID string `json:\"id\"`\n\tRows, Cols int\n\tsecret bool\n\t*stdsql.DB\n}\n\n" +
-		"type Opener interface {\n\tOpen(ctx context.Context, name string) (*Record, error)\n\tClose() error\n}\n\n" +
-		"type Alias = Record\n\n" +
-		"type hiddenType struct{ Field int }\n\n" +
-		"func New(ctx context.Context, names ...string) (*Record, error) { return nil, nil }\n\n" +
-		"func helper() {}\n\n" +
-		"func (r *Record) Save(ctx context.Context) error { return nil }\n\n" +
-		"func (r Record) Size() (rows, cols int) { return r.Rows, r.Cols }\n\n" +
-		"func (r Record) reset() {}\n\n" +
-		"func (h hiddenType) Exported() {}\n"
-	if err := os.WriteFile(filepath.Join(dir, "sample.go"), []byte(source), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "sample_test.go"), []byte("package sample\n\nfunc OnlyInTests() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	varType := func(name string) (string, bool) {
-		if name == "ErrPlain" {
-			return "error", true
-		}
-		return "", false
-	}
-	got, err := charRenderAPI(dir, varType)
-	if err != nil {
-		t.Fatalf("render: %v", err)
-	}
-	want := "package sample\n" +
-		"\n" +
-		"const A Kind = iota // iota == 0\n" +
-		"const B Kind = iota // iota == 1\n" +
-		"const Limit = 2 * 5\n" +
-		"\n" +
-		"var ErrPlain error\n" +
-		"var ErrTyped error\n" +
-		"\n" +
-		"func New(context.Context, ...string) (*Record, error)\n" +
-		"\n" +
-		"type Alias = Record\n" +
-		"\n" +
-		"type Kind int\n" +
-		"\n" +
-		"type Opener interface {\n" +
-		"\tClose() error\n" +
-		"\tOpen(context.Context, string) (*Record, error)\n" +
-		"}\n" +
-		"\n" +
-		"type Record struct {\n" +
-		"\tID string `json:\"id\"`\n" +
-		"\tRows int\n" +
-		"\tCols int\n" +
-		"\t*database/sql.DB\n" +
-		"\t// has unexported fields\n" +
-		"}\n" +
-		"func (*Record) Save(context.Context) error\n" +
-		"func (Record) Size() (int, int)\n"
-	if got != want {
-		t.Fatalf("rendered API differs:\n%s\ngot:\n%s", charDiffAPI(want, got), got)
-	}
-
-	// A variable without a declared type and without an entry in the table
-	// is an error, not a silent gap in the golden file.
-	if _, err := charRenderAPI(dir, func(string) (string, bool) { return "", false }); err == nil || !strings.Contains(err.Error(), "ErrPlain") {
-		t.Fatalf("expected an error naming ErrPlain, got %v", err)
+		t.Fatalf("the exported API of pkg/ledgerdbsdk changed (%s):\n%s", charAPIGoldenPath, apirender.Diff(want, got))
 	}
 }

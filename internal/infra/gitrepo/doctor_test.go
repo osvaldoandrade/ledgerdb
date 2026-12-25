@@ -10,15 +10,17 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
 // doctorTestCommits writes count single-document commits and returns their
-// commit hashes, oldest first.
+// commit hashes, oldest first. Each is a put of a new document doctor/d<i>
+// (sharded layout) without a state entry, at timestamp i+1; a failed write
+// fails the test.
+//
+// Time: O(n·w) | Space: O(n), where n is count and w the cost of one write
+// through the store (PutTx).
 func doctorTestCommits(t *testing.T, store *Store, repoPath string, count int) []string {
 	t.Helper()
 	commits := make([]string, 0, count)
@@ -31,17 +33,8 @@ func doctorTestCommits(t *testing.T, store *Store, repoPath string, count int) [
 			Op:         domain.TxOpPut,
 			Snapshot:   []byte(fmt.Sprintf(`{"i":%d}`, i)),
 		}
-		txBytes, err := txv3.Encode(tx)
-		if err != nil {
-			t.Fatalf("encode: %v", err)
-		}
-		result, err := store.PutTx(context.Background(), doc.TxWrite{
-			RepoPath:   repoPath,
-			StreamPath: domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
-			TxBytes:    txBytes,
-			TxHash:     hash.SHA256{}.SumHex(txBytes),
-			Tx:         tx,
-		})
+		stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
+		result, err := store.PutTx(context.Background(), buildTxWrite(t, repoPath, stream, tx))
 		if err != nil {
 			t.Fatalf("PutTx: %v", err)
 		}
@@ -50,19 +43,14 @@ func doctorTestCommits(t *testing.T, store *Store, repoPath string, count int) [
 	return commits
 }
 
-func doctorTestRepo(t *testing.T) (string, *Store) {
-	t.Helper()
-	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(context.Background(), repoDir); err != nil {
-		t.Fatalf("Init: %v", err)
-	}
-	return repoDir, store
-}
-
+// TestInspectorCollectsLocalFacts checks the facts Inspect gathers on a
+// repository with two writes, a manifest, gc.auto set and three lock files
+// an hour old: main, the format of the manifest, one pack per write and
+// nothing loose, gc.auto, the git lock files with their times (ledgerdb.lock
+// is left out: it is always there), and no maintenance record.
 func TestInspectorCollectsLocalFacts(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := doctorTestRepo(t)
+	repoDir, store := initFormatTestRepo(t), NewStore()
 	commits := doctorTestCommits(t, store, repoDir, 2)
 	if err := store.WriteManifest(ctx, repoDir, domain.Manifest{Version: 2, Name: "doc", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
@@ -117,9 +105,12 @@ func TestInspectorCollectsLocalFacts(t *testing.T) {
 	}
 }
 
+// TestInspectorReportsBrokenMainRef checks that Inspect reports, rather than
+// fails on, a main ref that is empty or that names a commit the repository
+// does not have.
 func TestInspectorReportsBrokenMainRef(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := doctorTestRepo(t)
+	repoDir, store := initFormatTestRepo(t), NewStore()
 	doctorTestCommits(t, store, repoDir, 1)
 	mainPath := filepath.Join(repoDir, "refs", "heads", "main")
 
@@ -146,6 +137,10 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 	}
 }
 
+// TestInspectorEmptyRepositoryWithoutManifest checks the facts of a bare
+// repository fresh from git init (newBareRepo): no main and no error about
+// it, no manifest, and gc.auto not set, since LedgerDB's Init is what sets
+// it; and that a directory that is not a repository is an error.
 func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
 	repoDir := newBareRepo(t)
 	facts, err := testRuntime.NewInspector().Inspect(context.Background(), repoDir)
@@ -160,9 +155,14 @@ func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
 	}
 }
 
+// TestInspectorRemoteAndSidecarLag checks the comparisons the doctor makes:
+// main against the remote-tracking ref (absent, ahead, equal without a walk,
+// local main missing), the commit an index stopped at against main
+// (CommitsBehind: found, cut short by the limit, unknown ancestor), and
+// ReadMainHead with and without main.
 func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := doctorTestRepo(t)
+	repoDir, store := initFormatTestRepo(t), NewStore()
 	commits := doctorTestCommits(t, store, repoDir, 3)
 	inspector := testRuntime.NewInspector()
 
@@ -209,9 +209,14 @@ func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 	}
 }
 
+// TestDoctorServiceOnCraftedRepository runs the doctor use case over this
+// adapter on a repository with one write, enough loose objects to warn, a
+// main.lock ten minutes old and no manifest: the report warns, the manifest,
+// loose objects and stale locks checks warn, and main, the remote and
+// maintenance are ok.
 func TestDoctorServiceOnCraftedRepository(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := doctorTestRepo(t)
+	repoDir, store := initFormatTestRepo(t), NewStore()
 	doctorTestCommits(t, store, repoDir, 1)
 	maintTestGarbage(t, repoDir, doctorapp.LooseObjectsWarn)
 	lock := filepath.Join(repoDir, "refs", "heads", "main.lock")
@@ -246,6 +251,10 @@ func TestDoctorServiceOnCraftedRepository(t *testing.T) {
 	}
 }
 
+// doctorTestClock is the wall clock, in the local zone, for the doctor use
+// case, which measures the age of lock files with it. It holds nothing and is
+// safe for concurrent use.
 type doctorTestClock struct{}
 
+// Now returns the current local time.
 func (doctorTestClock) Now() time.Time { return time.Now() }

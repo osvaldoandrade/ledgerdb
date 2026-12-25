@@ -10,17 +10,22 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// fakeStatusStore is a StatusStore that keeps the path it was asked about
+// and returns the scripted status and err.
 type fakeStatusStore struct {
 	calledPath string
 	status     domain.RepoStatus
 	err        error
 }
 
+// LoadStatus keeps path and returns the scripted status and err.
 func (f *fakeStatusStore) LoadStatus(ctx context.Context, path string) (domain.RepoStatus, error) {
 	f.calledPath = path
 	return f.status, f.err
 }
 
+// TestStatusRequiresPath checks that a blank path is refused with
+// paths.ErrRepoPathRequired.
 func TestStatusRequiresPath(t *testing.T) {
 	svc := NewStatusService(&fakeStatusStore{})
 	_, err := svc.Status(context.Background(), " ")
@@ -29,6 +34,8 @@ func TestStatusRequiresPath(t *testing.T) {
 	}
 }
 
+// TestStatusNormalizesPath checks that the store is asked about the
+// absolute path.
 func TestStatusNormalizesPath(t *testing.T) {
 	store := &fakeStatusStore{}
 	svc := NewStatusService(store)

@@ -12,6 +12,12 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestInitConfiguresMaintenanceDefaults checks the git configuration Init
+// writes: gc.auto 0 and receive.autogc false (git must not gc on its own,
+// outside the repository lock), core.logAllRefUpdates true (a reflog to
+// recover from) and core.bare true, all kept when a later write of the
+// configuration through go-git adds a remote; and, when git is installed,
+// that git reads the same values.
 func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -60,6 +66,9 @@ func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 	}
 }
 
+// TestInitPointsHEADAtMain checks that the HEAD of a new repository names
+// refs/heads/main, the only branch LedgerDB writes, so that plain git tools
+// (log, clone) show the ledger rather than an empty master.
 func TestInitPointsHEADAtMain(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -76,10 +85,11 @@ func TestInitPointsHEADAtMain(t *testing.T) {
 	}
 }
 
+// TestCloneAppliesRepoDefaults checks that a clone gets the maintenance
+// settings of a new repository (gc.auto 0, as git reads it), so that git
+// does not gc a cloned replica on its own either.
 func TestCloneAppliesRepoDefaults(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	requireGitOnPath(t)
 	ctx := context.Background()
 	src := t.TempDir()
 	store := NewStore()
@@ -100,6 +110,10 @@ func TestCloneAppliesRepoDefaults(t *testing.T) {
 	}
 }
 
+// TestStatusReportsMainWhenLegacyHEADPointsAtMaster checks that LoadStatus
+// reports main as the head even when HEAD names refs/heads/master, as in
+// repositories made by older releases: status must show the ledger's branch
+// rather than a repository without commits.
 func TestStatusReportsMainWhenLegacyHEADPointsAtMaster(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

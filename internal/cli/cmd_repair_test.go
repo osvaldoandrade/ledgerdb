@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,25 +8,34 @@ import (
 	"testing"
 )
 
+// repairCLIResult is the outcome of runRepairTestCLI: stdout, the error the
+// command returned, and how the CLI classifies that error (the zero
+// ExitError when there is none).
 type repairCLIResult struct {
 	stdout string
 	err    error
 	exit   ExitError
 }
 
-// runRepairTestCLI runs the real command tree in-process, like the binary
-// would, with auto-sync disabled (no remote).
+// runRepairTestCLI runs args through runCLI (a process of its own, no
+// executor) with --sync=false, so that no write fetches from or pushes to
+// an origin whatever LEDGERDB_AUTO_SYNC says, and classifies the error with
+// NormalizeError.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
 func runRepairTestCLI(t *testing.T, args ...string) repairCLIResult {
 	t.Helper()
-	root := newTestRootCmd()
-	var stdout, stderr bytes.Buffer
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-	root.SetArgs(append([]string{"--sync=false"}, args...))
-	err := root.ExecuteContext(context.Background())
-	return repairCLIResult{stdout: stdout.String(), err: err, exit: NormalizeError(err)}
+	stdout, err := runCLI(t, append([]string{"--sync=false"}, args...)...)
+	return repairCLIResult{stdout: stdout, err: err, exit: NormalizeError(err)}
 }
 
+// mustRunRepairTestCLI is runRepairTestCLI for an invocation that must
+// succeed: it fails the test when the command returns an error, and returns
+// stdout.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
 func mustRunRepairTestCLI(t *testing.T, args ...string) string {
 	t.Helper()
 	result := runRepairTestCLI(t, args...)
@@ -38,8 +45,13 @@ func mustRunRepairTestCLI(t *testing.T, args ...string) string {
 	return result.stdout
 }
 
-// initRepairTestRepo creates a repository with `ledgerdb init` and one
-// document per collection given.
+// initRepairTestRepo creates a repository named "src" with `ledgerdb init`,
+// in the given layout and append mode, and one document d1 per collection
+// given, whose payload holds a number above 2^53 that a reader must keep
+// exactly.
+//
+// Time: O(k·w) | Space: O(1), where k is len(collections) and w the cost of
+// one write.
 func initRepairTestRepo(t *testing.T, layout string, collections ...string) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "src")
@@ -50,6 +62,10 @@ func initRepairTestRepo(t *testing.T, layout string, collections ...string) stri
 	return repo
 }
 
+// removeRepairTestManifest deletes db.yaml of repo, as a plain git clone
+// lacks it, and fails the test when it cannot.
+//
+// Time: O(1) | Space: O(1).
 func removeRepairTestManifest(t *testing.T, repo string) {
 	t.Helper()
 	if err := os.Remove(filepath.Join(repo, "db.yaml")); err != nil {
@@ -57,18 +73,13 @@ func removeRepairTestManifest(t *testing.T, repo string) {
 	}
 }
 
-func decodeRepairOutput(t *testing.T, raw string) repairManifestOutput {
-	t.Helper()
-	var output repairManifestOutput
-	if err := json.Unmarshal([]byte(raw), &output); err != nil {
-		t.Fatalf("decode repair output %q: %v", raw, err)
-	}
-	return output
-}
-
-// Reproduces B2 through the CLI: `ledgerdb clone` of a sharded repository
-// (created by `ledgerdb init`, whose HEAD names the unborn master branch)
-// must succeed and serve the documents.
+// TestCLICloneOfShardedRepositoryServesDocuments reproduces through the CLI
+// the bug fixed in #129 (missing db.yaml): db.yaml is not part of git, so a
+// clone of a sharded repository used to be read as the flat layout and miss
+// its documents. `ledgerdb clone` of a sharded repository (created by
+// `ledgerdb init`, whose HEAD names the unborn master branch) must succeed,
+// serve the documents with their exact numbers, and record the sharded
+// layout in the db.yaml it writes.
 func TestCLICloneOfShardedRepositoryServesDocuments(t *testing.T) {
 	src := initRepairTestRepo(t, "sharded", "users")
 	dst := filepath.Join(t.TempDir(), "dst")
@@ -91,11 +102,16 @@ func TestCLICloneOfShardedRepositoryServesDocuments(t *testing.T) {
 	}
 }
 
+// TestCLIRepairManifestWritesDetectedFormat checks repair manifest on a
+// repository without db.yaml: it writes the layout and history mode it
+// detects from the documents and says what it found, its JSON keeps
+// warnings an array, and a second run changes nothing and says so, in JSON
+// and in text.
 func TestCLIRepairManifestWritesDetectedFormat(t *testing.T) {
 	repo := initRepairTestRepo(t, "sharded", "users", "orders")
 	removeRepairTestManifest(t, repo)
 
-	output := decodeRepairOutput(t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest"))
+	output := decodeJSON[repairManifestOutput](t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest"))
 	if output.Action != "created" || output.Manifest.StreamLayout != "sharded" || output.Manifest.HistoryMode != "append" {
 		t.Fatalf("unexpected repair output %+v", output)
 	}
@@ -106,7 +122,7 @@ func TestCLIRepairManifestWritesDetectedFormat(t *testing.T) {
 		t.Fatal("warnings must be an array, not null")
 	}
 
-	again := decodeRepairOutput(t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest"))
+	again := decodeJSON[repairManifestOutput](t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest"))
 	if again.Action != "unchanged" || again.Previous == nil {
 		t.Fatalf("expected a second repair to be a no-op, got %+v", again)
 	}
@@ -117,6 +133,10 @@ func TestCLIRepairManifestWritesDetectedFormat(t *testing.T) {
 	}
 }
 
+// TestCLIRepairManifestRefusesToContradictDocuments checks that repair
+// manifest asked for a layout the documents contradict refuses with a
+// conflict (exit 4) that points to --force and writes nothing, and that a
+// layout that does not exist is a validation error (exit 2).
 func TestCLIRepairManifestRefusesToContradictDocuments(t *testing.T) {
 	repo := initRepairTestRepo(t, "sharded", "users")
 	removeRepairTestManifest(t, repo)
@@ -135,9 +155,10 @@ func TestCLIRepairManifestRefusesToContradictDocuments(t *testing.T) {
 	}
 }
 
-// A repository whose documents mix layouts (written by a client that fell
-// back to flat) cannot be opened without db.yaml; `repair manifest` must
-// still run, explain the choice and write it when forced.
+// TestCLIRepairManifestResolvesAmbiguousRepository: a repository whose
+// documents mix layouts (written by a client that fell back to flat) cannot
+// be opened without db.yaml; `repair manifest` must still run, explain the
+// choice and write it when forced.
 func TestCLIRepairManifestResolvesAmbiguousRepository(t *testing.T) {
 	repo := initRepairTestRepo(t, "sharded", "users")
 	mustRunRepairTestCLI(t, "--repo", repo, "repair", "manifest", "--layout", "flat", "--force")
@@ -158,7 +179,7 @@ func TestCLIRepairManifestResolvesAmbiguousRepository(t *testing.T) {
 		t.Fatalf("expected a conflict without --force, got %d: %v", unforced.exit.Code, unforced.err)
 	}
 
-	output := decodeRepairOutput(t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest", "--layout", "sharded", "--history-mode", "append", "--force"))
+	output := decodeJSON[repairManifestOutput](t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest", "--layout", "sharded", "--history-mode", "append", "--force"))
 	if output.Action != "created" || !output.Detected.Ambiguous || len(output.Warnings) == 0 {
 		t.Fatalf("unexpected forced repair %+v", output)
 	}
@@ -167,6 +188,9 @@ func TestCLIRepairManifestResolvesAmbiguousRepository(t *testing.T) {
 	}
 }
 
+// TestCLIRepairManifestRequiresRepository checks that repair manifest of a
+// directory that holds no repository fails with an error that says the
+// repository does not exist.
 func TestCLIRepairManifestRequiresRepository(t *testing.T) {
 	result := runRepairTestCLI(t, "--repo", t.TempDir(), "repair", "manifest")
 	if result.err == nil || !strings.Contains(result.err.Error(), "repository does not exist") {
@@ -174,8 +198,9 @@ func TestCLIRepairManifestRequiresRepository(t *testing.T) {
 	}
 }
 
-// A damaged db.yaml blocks every command in the root hook; `repair manifest`
-// must still run and rewrite it, keeping the fields that are still readable.
+// TestCLIRepairManifestRewritesDamagedManifest: a damaged db.yaml blocks
+// every command in the pre-run of the root; `repair manifest` must still
+// run and rewrite it, keeping the fields that are still readable.
 func TestCLIRepairManifestRewritesDamagedManifest(t *testing.T) {
 	repo := initRepairTestRepo(t, "sharded", "users")
 	damaged := "version: 2\nname: shop\nstream_layout: shardd\nhistory_mode: append\napplied_migrations: 0001_init\n"
@@ -188,7 +213,7 @@ func TestCLIRepairManifestRewritesDamagedManifest(t *testing.T) {
 		t.Fatalf("expected the parse error to point to `repair manifest`, got %v", blocked.err)
 	}
 
-	output := decodeRepairOutput(t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest"))
+	output := decodeJSON[repairManifestOutput](t, mustRunRepairTestCLI(t, "--repo", repo, "--json", "repair", "manifest"))
 	if output.Action != "updated" || output.Manifest.StreamLayout != "sharded" || output.Manifest.Name != "shop" || len(output.Warnings) != 1 {
 		t.Fatalf("unexpected repair of a damaged db.yaml: %+v", output)
 	}

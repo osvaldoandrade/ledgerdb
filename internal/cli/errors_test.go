@@ -15,6 +15,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestNormalizeError checks the exit code and the kind NormalizeError gives
+// a sentinel of each class of the table (not found, conflict, validation)
+// and an error of none (internal). Clients branch on both.
 func TestNormalizeError(t *testing.T) {
 	tests := []struct {
 		err      error
@@ -49,6 +52,8 @@ func TestNormalizeError(t *testing.T) {
 	}
 }
 
+// TestExitCode checks that ExitCode is 0 for no error and the code of an
+// ExitError a command chose itself.
 func TestExitCode(t *testing.T) {
 	if ExitCode(nil) != 0 {
 		t.Fatalf("expected ExitCode(nil) == 0")
@@ -60,6 +65,12 @@ func TestExitCode(t *testing.T) {
 	}
 }
 
+// TestNormalizeErrorRetryable checks which conflicts are retryable, also
+// when wrapped: a stream head, origin or a ref that moved under a
+// concurrent writer, and a busy repository, are; a rejected push, a sync
+// conflict (the one that carries details), a commit the sidecar does not
+// know and failed integrity are not, and neither are a validation and an
+// internal error. A client retries on that flag alone.
 func TestNormalizeErrorRetryable(t *testing.T) {
 	conflict := &domain.SyncConflictError{
 		Conflicts: []domain.SyncConflict{{Collection: "users", DocID: "u1", Stream: "users/ab/cd/DOC_x"}},
@@ -100,6 +111,10 @@ func TestNormalizeErrorRetryable(t *testing.T) {
 	}
 }
 
+// TestWriteCLIErrorJSONIncludesRetryableAndDetails checks the error JSON of
+// a sync conflict: retryable false, and details with the conflicts ref, the
+// local head and every conflicting document (one without a collection
+// too); and that an error without details leaves the key out.
 func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
 	conflict := &domain.SyncConflictError{
 		Conflicts:  []domain.SyncConflict{{Collection: "users", DocID: "u1", Stream: "users/ab/cd/DOC_x"}, {Stream: "README.md"}},
@@ -147,6 +162,10 @@ func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
 	}
 }
 
+// TestNormalizeErrorValidationForNewSentinels checks that four sentinels of
+// caller mistakes (a schema violation, an invalid durability, an ambiguous
+// format, a missing sidecar path) are validation errors (exit 2), not
+// retryable, also when wrapped.
 func TestNormalizeErrorValidationForNewSentinels(t *testing.T) {
 	for _, sentinel := range []error{
 		docapp.ErrSchemaViolation,

@@ -28,7 +28,11 @@ import (
 // charSchemaDump renders sqlite_master, one object per line, as
 // type|name|table|"statement". The statement is quoted so that its
 // whitespace shows: SQLite keeps the text of a CREATE statement exactly as it
-// was sent, line breaks and indentation included.
+// was sent, line breaks and indentation included. Tables come before
+// indexes, each by name; an automatic index shows as "(automatic)". A
+// failed read fails the test.
+//
+// Time: O(m) | Space: O(m), where m is the size of sqlite_master.
 func charSchemaDump(t *testing.T, db *sql.DB) string {
 	t.Helper()
 	rows, err := db.Query(`SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type DESC, name`)
@@ -55,7 +59,11 @@ func charSchemaDump(t *testing.T, db *sql.DB) string {
 	return out.String()
 }
 
-// charColumns renders the columns of a table as cid|name|type|notnull|default|pk.
+// charColumns renders the columns of a table as
+// cid|name|type|notnull|default|pk, one per line, "-" for no default. A
+// failed read fails the test.
+//
+// Time: O(c) | Space: O(c), where c is the number of columns of table.
 func charColumns(t *testing.T, db *sql.DB, table string) string {
 	t.Helper()
 	rows, err := db.Query(`SELECT cid, name, type, "notnull", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid`, table)
@@ -84,7 +92,10 @@ func charColumns(t *testing.T, db *sql.DB, table string) string {
 }
 
 // charRows renders the rows of a query, one per line, columns joined by "|".
-// NULL shows as NULL and a blob as its text.
+// NULL shows as NULL and a blob as its text. A failed query fails the test.
+//
+// Time: O(v) | Space: O(v), plus the cost of the query, where v is the size
+// of the values it returns.
 func charRows(t *testing.T, db *sql.DB, query string, args ...any) string {
 	t.Helper()
 	rows, err := db.Query(query, args...)
@@ -127,6 +138,11 @@ func charRows(t *testing.T, db *sql.DB, query string, args ...any) string {
 	return out.String()
 }
 
+// charEqualText compares two texts, got and want, of what and fails the
+// test with the first line that differs, and then the whole text got, which
+// reads better than two long texts side by side.
+//
+// Time: O(n) | Space: O(n), where n is the length of the texts.
 func charEqualText(t *testing.T, what, got, want string) {
 	t.Helper()
 	if got == want {
@@ -150,6 +166,9 @@ func charEqualText(t *testing.T, what, got, want string) {
 
 // charMergeDumps puts the lines of several schema dumps in the order
 // charSchemaDump lists them: tables before indexes, each by name.
+//
+// Time: O(n·log l) | Space: O(n), where l is the number of lines and n the
+// total length of the dumps.
 func charMergeDumps(dumps ...string) string {
 	var lines []string
 	for _, dump := range dumps {
@@ -169,13 +188,23 @@ func charMergeDumps(dumps ...string) string {
 	return strings.Join(lines, "")
 }
 
+// charOpen opens a new sidecar with the default, durable settings in a
+// temporary directory of the test, and returns it, closed when the test
+// ends, with its path.
+//
+// Time: O(1) | Space: O(1): a new sidecar takes a fixed number of
+// statements.
 func charOpen(t *testing.T) (*Store, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "index.db")
 	return openTestStore(t, path, OpenOptions{}), path
 }
 
-// charTx runs fn in one committed transaction.
+// charTx runs fn in one committed transaction. When fn reported a failure
+// through t, the transaction is rolled back and the test stops; a failure to
+// begin or to commit fails the test too.
+//
+// Time: O(1) | Space: O(1), plus what fn costs: one SQLite transaction.
 func charTx(t *testing.T, store *Store, fn func(ctx context.Context, tx indexapp.StoreTx)) {
 	t.Helper()
 	ctx := context.Background()
@@ -811,7 +840,7 @@ func TestCharDamagedSidecarErrors(t *testing.T) {
 	inTx(noViolations, func(tx indexapp.StoreTx) {
 		_, err := tx.EnsureCollection(ctx, "users")
 		expect("EnsureCollection without violations table", err, "")
-		expect("full refresh without violations table", tx.RefreshUniqueViolations(ctx, "users", []domain.IndexSpec{emailUnique}, indexapp.ViolationScope{Full: true}), "prune unique violations: ")
+		expect("full refresh without violations table", tx.RefreshUniqueViolations(ctx, "users", []domain.IndexSpec{emailUnique()}, indexapp.ViolationScope{Full: true}), "prune unique violations: ")
 	})
 
 	noState := damaged("ledger_index_state")
@@ -1110,7 +1139,7 @@ func TestCharNullSchemaVersionCannotBeRead(t *testing.T) {
 func TestCharResetReturnsToAFreshSchema(t *testing.T) {
 	store, _ := charOpen(t)
 	ctx := context.Background()
-	unique := []domain.IndexSpec{emailUnique, {Name: "by_org", Fields: []string{"org"}}}
+	unique := []domain.IndexSpec{emailUnique(), {Name: "by_org", Fields: []string{"org"}}}
 	for _, collection := range []string{"users", `odd "name"`, "Empty"} {
 		writeDocs(t, store, collection, unique, map[string]string{"d1": `{"email":"a"}`, "d2": `{"email":"a"}`}, &indexapp.ViolationScope{Full: true})
 	}
@@ -1155,14 +1184,15 @@ func TestCharResetReturnsToAFreshSchema(t *testing.T) {
 }
 
 // TestCharUniqueViolationRows pins the rows of ledger_index_violations,
-// which `doctor` and external tools read. A key collides by its SQL value,
-// like a UNIQUE index would see it: 1, 1.0 and 1e0 are one key, text is
-// compared exactly, arrays by their compact JSON. The recorded key_json is
-// the smallest JSON spelling among the colliding documents, the document
-// ids are a sorted JSON array, and detected_at is the time of the refresh
-// in Unix nanoseconds. One consequence looks like a bug and is pinned as it
-// is: SQLite reads JSON true as 1 and false as 0, so a boolean collides
-// with that number.
+// which external tools read (`index sync` and `collection apply` point
+// users to the table) and the incremental refresh reads back. A key
+// collides by its SQL value, like a UNIQUE index would see it: 1, 1.0 and
+// 1e0 are one key, text is compared exactly, arrays by their compact JSON.
+// The recorded key_json is the smallest JSON spelling among the colliding
+// documents, the document ids are a sorted JSON array, and detected_at is
+// the time of the refresh in Unix nanoseconds. One consequence looks like a
+// bug and is pinned as it is: SQLite reads JSON true as 1 and false as 0, so
+// a boolean collides with that number.
 func TestCharUniqueViolationRows(t *testing.T) {
 	store, _ := charOpen(t)
 	spec := domain.IndexSpec{Name: "by_n", Fields: []string{"n"}, Unique: true}
@@ -1322,7 +1352,7 @@ func TestCharStoreAfterCloseAndCancel(t *testing.T) {
 func TestCharSnapshotOfALiveSidecar(t *testing.T) {
 	store, path := charOpen(t)
 	ctx := context.Background()
-	specs := []domain.IndexSpec{emailUnique}
+	specs := []domain.IndexSpec{emailUnique()}
 	writeDocs(t, store, "users", specs, map[string]string{"u1": `{"email":"a@x"}`, "u2": `{"email":"a@x"}`, "u3": ""}, &indexapp.ViolationScope{Full: true})
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
 		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {

@@ -2,6 +2,8 @@ package domain
 
 import "testing"
 
+// TestTransactionValidatePut checks that a put with every required field and
+// a snapshot passes Validate, the check the encoder runs before every write.
 func TestTransactionValidatePut(t *testing.T) {
 	tx := Transaction{
 		TxID:       "01H123",
@@ -17,6 +19,9 @@ func TestTransactionValidatePut(t *testing.T) {
 	}
 }
 
+// TestTransactionValidatePatchMissingPayload checks that a patch without a
+// patch payload gets ErrMissingPayload itself, unwrapped: the CLI prints its
+// text as it is and maps it to its invalid-input exit code.
 func TestTransactionValidatePatchMissingPayload(t *testing.T) {
 	tx := Transaction{
 		TxID:       "01H123",
@@ -31,6 +36,8 @@ func TestTransactionValidatePatchMissingPayload(t *testing.T) {
 	}
 }
 
+// TestTransactionValidateDeleteRejectsPayload checks that a delete carrying a
+// snapshot gets ErrUnexpectedPayload: a tombstone holds no document.
 func TestTransactionValidateDeleteRejectsPayload(t *testing.T) {
 	tx := Transaction{
 		TxID:       "01H123",
@@ -46,6 +53,8 @@ func TestTransactionValidateDeleteRejectsPayload(t *testing.T) {
 	}
 }
 
+// TestTransactionValidateMergeRequiresPayload checks that a merge with
+// neither a snapshot nor a patch gets ErrMissingPayload.
 func TestTransactionValidateMergeRequiresPayload(t *testing.T) {
 	tx := Transaction{
 		TxID:       "01H123",
@@ -60,6 +69,9 @@ func TestTransactionValidateMergeRequiresPayload(t *testing.T) {
 	}
 }
 
+// TestTransactionValidateOp checks that an unknown operation gets
+// ErrInvalidOp even with a valid payload: the operation is checked before
+// the payload rules that depend on it.
 func TestTransactionValidateOp(t *testing.T) {
 	tx := Transaction{
 		TxID:       "01H123",

@@ -10,6 +10,13 @@ import (
 // and the document must be rebuilt from its stream: 1000 patches without a
 // snapshot replay the whole history, while a `maintenance snapshot` at patch
 // 990 bounds the read to the 10 txs after it (plus the snapshot).
+//
+// The timed loop is the use case over a memStore, walk and replay included;
+// blobs-read/op reports how many tx files the last read visited (1001 and
+// 11). bench/gate.conf compares it, by name, with the same benchmark on main,
+// so its names, the stream it builds and the timed work stay as they are;
+// BenchmarkGetFallbackGit in internal/infra/gitrepo measures the same read
+// through the git store.
 func BenchmarkGetFallback(b *testing.B) {
 	for _, tc := range []struct {
 		name       string

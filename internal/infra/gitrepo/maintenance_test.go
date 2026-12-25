@@ -23,15 +23,16 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
-func maintRequireGit(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
-}
-
 // maintTestWriteDocs writes count documents through PutTx and returns the
 // tx bytes keyed by stream path.
+//
+// The documents are doc-<from> to doc-<from+count-1> of collection, in the
+// sharded layout, each a single put of {"n":i,"pad":"..."} (i%50 bytes of
+// padding, so objects differ in size) without a state entry. Fails the test
+// with t.Fatalf on an encoding or write error.
+//
+// Time: O(c·w) | Space: O(c·x), where c is count, w the cost of one write
+// through the store (PutTx) and x the size of one transaction.
 func maintTestWriteDocs(t *testing.T, store *Store, repoPath, collection string, from, count int) map[string][]byte {
 	t.Helper()
 	written := make(map[string][]byte, count)
@@ -65,6 +66,12 @@ func maintTestWriteDocs(t *testing.T, store *Store, repoPath, collection string,
 
 // maintTestGarbage writes unreachable loose blobs with an independent handle,
 // like an aborted write would leave behind.
+//
+// The blobs are "garbage 0" to "garbage <count-1>", each a loose object file
+// that no tree references. Fails the test with t.Fatalf when the repository
+// does not open or an object cannot be stored.
+//
+// Time: O(c) | Space: O(1), where c is count: one loose object file each.
 func maintTestGarbage(t *testing.T, repoPath string, count int) {
 	t.Helper()
 	repo, err := git.PlainOpen(repoPath)
@@ -88,6 +95,15 @@ func maintTestGarbage(t *testing.T, repoPath string, count int) {
 
 // maintTestReadViaCache reads every stream's head tx through the handle the
 // test runtime caches, the way a long-lived process (serve, SDK) does.
+//
+// want maps a stream path to the bytes its HEAD transaction must have (what
+// maintTestWriteDocs returns). Fails the test with t.Fatalf when main, a
+// HEAD or a transaction cannot be read, or when the bytes differ.
+// Concurrency: holds the handle of repoPath for the whole read.
+//
+// Time: O(p·log p + n·(T + x)) | Space: O(p + T + x), where p is the number
+// of files in objects/pack (acquireRepo lists them), n is len(want), T the
+// size of the trees on the path to a stream and x the size of a transaction.
 func maintTestReadViaCache(t *testing.T, repoPath string, want map[string][]byte) {
 	t.Helper()
 	repo, release, err := testRuntime.acquireRepo(repoPath)
@@ -130,16 +146,19 @@ func maintTestReadViaCache(t *testing.T, repoPath string, want map[string][]byte
 	}
 }
 
-func maintGitFsckFull(t *testing.T, repoPath string) {
-	t.Helper()
-	out, err := exec.Command("git", "-C", repoPath, "fsck", "--full", "--no-dangling").CombinedOutput()
-	if err != nil {
-		t.Fatalf("git fsck --full: %v: %s", err, out)
-	}
-}
-
+// TestMaintenanceRunPacksLooseObjectsWithWarmHandle checks a maintenance run
+// on a repository with 600 loose garbage objects while testRuntime holds a
+// warm handle on it: the run packs the loose objects (none left after a
+// geometric repack), fsck passes, and the cached handle still reads every
+// document after the repack replaced the packs it had indexed. A full run
+// (cruft or full repack) then keeps every document readable, writes keep
+// working on packed refs and objects, and the maintenance record reports the
+// success.
+//
+// A long-lived process (serve, the SDK) keeps its handle while maintenance
+// runs; a handle that kept stale pack indexes would fail every read after it.
 func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
-	maintRequireGit(t)
+	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore()
@@ -167,7 +186,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	if result.After.LooseObjects >= result.Before.LooseObjects || result.After.Packs == 0 || result.After.IdxBytes == 0 {
 		t.Fatalf("expected loose objects to be packed: before %+v after %+v", result.Before, result.After)
 	}
-	maintGitFsckFull(t, repoDir)
+	gitFsck(t, repoDir, "--full")
 
 	// The cached handle now has the pack index loaded; a full repack replaces
 	// that pack, so stale indexes must be detected (pack dir stamp).
@@ -187,7 +206,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 		t.Fatalf("cruft repack must leave no loose objects, got %+v", full.After)
 	}
 	maintTestReadViaCache(t, repoDir, docs)
-	maintGitFsckFull(t, repoDir)
+	gitFsck(t, repoDir, "--full")
 
 	// Writes keep working on top of packed refs and packed objects.
 	after := maintTestWriteDocs(t, store, repoDir, "maint", 50, 3)
@@ -195,7 +214,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 		docs[k] = v
 	}
 	maintTestReadViaCache(t, repoDir, docs)
-	maintGitFsckFull(t, repoDir)
+	gitFsck(t, repoDir, "--full")
 
 	record, ok, err := testRuntime.NewMaintainer().ReadRecord(ctx, repoDir)
 	if err != nil || !ok {
@@ -206,6 +225,11 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	}
 }
 
+// TestMaintainerLockExclusiveBlocksWriters checks the maintainer's exclusive
+// lock: while it is held a writer's shared lock times out with
+// domain.ErrRepoBusy; Unlock releases it and a second Unlock is a no-op;
+// a shared lock can then be taken. Maintenance must never repack under a
+// write in flight, and a cleanup that unlocks twice must not fail a run.
 func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 	ctx := context.Background()
 	repoDir := newBareRepo(t)
@@ -231,8 +255,13 @@ func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 	_ = shared.Unlock()
 }
 
+// TestMaintainerRejectsNonRepositoryWithoutSideEffects checks that the
+// maintainer refuses a directory that is not a repository even when it lies
+// inside one: LockExclusive and PackRefs fail, and no lock file is created
+// there. git's discovery would otherwise find the enclosing repository and
+// maintain that one instead.
 func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
-	maintRequireGit(t)
+	requireGitOnPath(t)
 	// A plain directory inside another repository must not be resolved to the
 	// enclosing repository by git's discovery.
 	outer := t.TempDir()
@@ -255,8 +284,14 @@ func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
 	}
 }
 
+// TestMaintenanceGitIgnoresRedirectingEnvironment checks that the git the
+// maintainer runs works on the repository it was given, whatever GIT_DIR and
+// GIT_OBJECT_DIRECTORY say: pack-refs packs the target's refs and leaves the
+// repository GIT_DIR names untouched. A shell or a git hook that runs
+// ledgerdb may have them exported; obeying them would maintain the wrong
+// repository.
 func TestMaintenanceGitIgnoresRedirectingEnvironment(t *testing.T) {
-	maintRequireGit(t)
+	requireGitOnPath(t)
 	target := t.TempDir()
 	store := NewStore()
 	if err := store.Init(context.Background(), target); err != nil {
@@ -279,6 +314,15 @@ func TestMaintenanceGitIgnoresRedirectingEnvironment(t *testing.T) {
 	}
 }
 
+// TestObjectStatsCountsLooseObjectsAndPacks pins how objectStats counts a
+// git directory: a loose object is a file of objects/<2 hex>/ named with
+// the 38 or 62 remaining hex digits of a SHA-1 or SHA-256 id (not a
+// temporary file, nothing in objects/info); a pack is a pack-*.pack of
+// objects/pack (not a temporary .tmp-*), whose bytes add to PackBytes and
+// whose .idx bytes add to IdxBytes (a .rev does not). With indexes it cannot
+// read, only the loose objects count as pending. `maintenance run` reports
+// these numbers before and after, and serve's automatic maintenance acts on
+// them.
 func TestObjectStatsCountsLooseObjectsAndPacks(t *testing.T) {
 	gitDir := t.TempDir()
 	write := func(rel string, size int) {
@@ -314,6 +358,11 @@ func TestObjectStatsCountsLooseObjectsAndPacks(t *testing.T) {
 	}
 }
 
+// TestObjectStatsPendingObjectsExcludeTheLargestPack checks that the pending
+// objects are the ones outside the largest pack: with packs of 50, 7 and 3
+// objects, 10. serve's automatic maintenance compares the count with its
+// threshold; counting the largest pack, which a repack keeps whole, would
+// make it run again after every run.
 func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 	gitDir := newBareRepo(t)
 	blobs := func(prefix string, n int) []packObject {
@@ -342,6 +391,12 @@ func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 	}
 }
 
+// TestMaintenanceRecordRoundTrip checks the maintenance record file: there
+// is none at first; WriteRecord and ReadRecord then round-trip every field;
+// the JSON carries duration_ms (1500, from the start and finish times); and
+// no temporary file is left next to it. `ledgerdb doctor` reports it and the
+// next failed run carries its LastSuccessAt over: a field lost on the way
+// would misreport the state of maintenance.
 func TestMaintenanceRecordRoundTrip(t *testing.T) {
 	repoDir := newBareRepo(t)
 	m := testRuntime.NewMaintainer()
@@ -384,6 +439,14 @@ func TestMaintenanceRecordRoundTrip(t *testing.T) {
 	}
 }
 
+// TestParseGitVersionAndRepackPlan pins how the installed git picks the
+// repack: the major and minor numbers read from `git version` output (with
+// Apple's and Windows' suffixes); then, for a full run, a cruft repack from
+// git 2.37 and a full repack keeping unreachable objects loose for the
+// expiry below it; otherwise a geometric repack from git 2.33 and a plain
+// incremental one below; and an error for output that is not git's.
+// Machines run a wide range of git versions: a wrong plan would pass a flag
+// their git does not have.
 func TestParseGitVersionAndRepackPlan(t *testing.T) {
 	cases := []struct {
 		output     string

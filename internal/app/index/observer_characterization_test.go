@@ -7,29 +7,36 @@ import (
 )
 
 // Characterization tests of the observer fan-out (observer.go). They pin the
-// order in which the watch command's observers hear each callback and what
-// the constructor returns for small inputs, so that moving the observers'
-// adapters out of this package cannot change how they are combined.
+// order in which the observers of `index watch` (the metrics and the audit
+// log, adapters of internal/infra/telemetry) hear each callback, and what the
+// constructor returns for small inputs, so that the way they are combined
+// does not change.
 
 // charLoggedObserver appends every callback, with its arguments, to a log
-// shared with other observers.
+// shared with other observers, so the log shows the order in which the
+// fan-out reached them. A value of it is stateless; the log is not safe for
+// concurrent use, which the fan-out never needs: it calls in turn.
 type charLoggedObserver struct {
 	name string
 	log  *[]string
 }
 
+// OnTxApplied logs "<name> tx <event>".
 func (o charLoggedObserver) OnTxApplied(event TxEvent) {
 	*o.log = append(*o.log, fmt.Sprintf("%s tx %+v", o.name, event))
 }
 
+// OnSyncError logs "<name> error <collection> <reason>", both quoted.
 func (o charLoggedObserver) OnSyncError(collection, reason string) {
 	*o.log = append(*o.log, fmt.Sprintf("%s error %q %q", o.name, collection, reason))
 }
 
+// OnSyncDuration logs "<name> duration <seconds>".
 func (o charLoggedObserver) OnSyncDuration(seconds float64) {
 	*o.log = append(*o.log, fmt.Sprintf("%s duration %v", o.name, seconds))
 }
 
+// OnSyncSuccess logs "<name> success <result>".
 func (o charLoggedObserver) OnSyncSuccess(result SyncResult) {
 	*o.log = append(*o.log, fmt.Sprintf("%s success %+v", o.name, result))
 }
@@ -80,10 +87,13 @@ func TestCharCombinedObserverNotifiesInOrder(t *testing.T) {
 // skips SetObserver), and the observer itself, not a wrapper, when exactly
 // one is left after dropping nils. It also pins the trap the watch command
 // documents: only untyped nils are dropped, so a nil pointer stored in the
-// interface, such as the command's *telemetry.AuditLogger, is kept and
-// returned; *countingObserver stands in for it, since a test of this package
-// cannot import the adapter. A refactor that "simplifies" the filter would
-// either wrap single observers or hide that trap differently.
+// interface, such as a nil *telemetry.AuditLogger, is kept and returned; for
+// that reason the CLI's Deps (internal/wire) hand back a plain nil, never a
+// typed one, and the command adds an observer only once it exists.
+// *countingObserver stands in for the adapter, which a test of this package
+// cannot import: the adapter imports this package. A refactor that
+// "simplifies" the filter would either wrap single observers or hide that
+// trap differently.
 func TestCharNewCombinedObserverSmallInputs(t *testing.T) {
 	if observer := NewCombinedObserver(); observer != nil {
 		t.Fatalf("no observers = %T, want nil", observer)

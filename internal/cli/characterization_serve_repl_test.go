@@ -12,15 +12,24 @@ import (
 // charServeSession drives "ledgerdb serve --stdio" and records its protocol
 // lines as they are on the wire: "> " is a request line written to its stdin,
 // "< " the response line read from its stdout.
+//
+// Concurrency: used from the goroutine of its test; serve runs on the
+// goroutine of the harness.
 type charServeSession struct {
 	t     *testing.T
 	h     *serveHarness
 	scrub *charScrubber
-	lines []string
-	rules []charRule
+	lines []string   // the recorded lines, in order
+	rules []charRule // applied to every response and to stderr
 }
 
-// exchange sends one request line and records it with the response line.
+// exchange sends one request line and records it with the response line,
+// once the clock has moved past the previous request (charNextTick). It
+// fails the test, with what serve logged, when no response comes.
+//
+// Time: O(g + c + n) | Space: O(n), where g is the step of the wall clock, c
+// the cost of the command and n the length of the two lines, plus their
+// scrubbing (charScrubber.scrubJSONLine).
 func (s *charServeSession) exchange(request string) {
 	s.t.Helper()
 	charNextTick()
@@ -35,6 +44,8 @@ func (s *charServeSession) exchange(request string) {
 }
 
 // skipped sends a line serve does not answer, and records what it was.
+//
+// Time: O(n) | Space: O(n), where n is len(line).
 func (s *charServeSession) skipped(line, description string) {
 	s.t.Helper()
 	s.h.send([]byte(line))
@@ -42,7 +53,11 @@ func (s *charServeSession) skipped(line, description string) {
 }
 
 // finish closes stdin, which ends serve, and returns the session: its lines,
-// the exit code of serve and what it logged on stderr.
+// the exit code of serve and what it logged on stderr. It fails the test
+// when serve has not exited 30 seconds later (serveHarness.close).
+//
+// Time: O(l + e) | Space: O(l + e), where l is the size of the recorded lines
+// and e that of stderr.
 func (s *charServeSession) finish() string {
 	s.t.Helper()
 	code := s.h.close()
@@ -53,6 +68,8 @@ func (s *charServeSession) finish() string {
 	return b.String()
 }
 
+// charServeHeader opens the transcripts of serve. It is part of their golden
+// files, so a change to it fails them until they are regenerated.
 const charServeHeader = `# Characterization transcript of "ledgerdb serve --stdio", written by the
 # tests in internal/cli/characterization_serve_repl_test.go. Do not edit it by
 # hand.
@@ -78,11 +95,11 @@ const charServeHeader = `# Characterization transcript of "ledgerdb serve --stdi
 // request at all. A blank line gets no answer, and the end of stdin ends
 // serve with exit code 0.
 //
-// The existing serve tests decode the responses and check fields; none
-// compares a whole line. serve is where the refactor changes the most (it
-// runs every other command in-process on a fresh command tree, and it is the
-// start-up path the SDKs keep open), so the wire format is pinned here in
-// full.
+// The serve tests of cmd_serve_test.go decode the responses and check
+// fields; none compares a whole line. serve runs every other command
+// in-process, each on a fresh command tree on the Deps of its process, and
+// it is the process the SDKs keep open: a refactor of any part of that path
+// could change the wire format, which is therefore pinned here in full.
 func TestCharacterizationServeProtocol(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()
@@ -130,25 +147,25 @@ func TestCharacterizationServeProtocol(t *testing.T) {
 	charCompareGolden(t, "serve_stdio.golden", charServeHeader+s.finish())
 }
 
-// charLogRecord hides the time of a log record, which slog writes in local
-// time, and the quotes its text format puts around a path with a space in it
-// (the temporary directory of some machines).
-var charLogRecord = []charRule{
-	{regexp.MustCompile(`time=\S+`), "time=<time>"},
-	{regexp.MustCompile(`"time":"[^"]*"`), `"time":"<time>"`},
-	{regexp.MustCompile(`db="<db>"`), "db=<db>"},
-}
-
 // TestCharacterizationServeLogs pins what serve writes to stderr, the only
 // place the CLI logs: the record of a failed index write-through in the text
 // format, in the JSON format (--log-format, LEDGERDB_LOG_FORMAT), and its
 // absence above the level (--log-level, LEDGERDB_LOG_LEVEL). The response
 // reports the failure in index_sync and the command still succeeds.
 //
-// The logger is configured by the root hook of each command and handed to
-// serve, which restores it after every request; that hand-over is part of
-// what the refactor rewires.
+// The logger is configured by the pre-run of serve (RootOptions.configure)
+// and handed to the server (newServer), which makes it the default again
+// after every request, whose own pre-run configures another: a refactor of
+// that hand-over changes what this test reads.
 func TestCharacterizationServeLogs(t *testing.T) {
+	// logRecord hides the time of a log record, which slog writes in local
+	// time, and the quotes its text format puts around a path with a space
+	// in it (the temporary directory of some machines).
+	logRecord := []charRule{
+		{regexp.MustCompile(`time=\S+`), "time=<time>"},
+		{regexp.MustCompile(`"time":"[^"]*"`), `"time":"<time>"`},
+		{regexp.MustCompile(`db="<db>"`), "db=<db>"},
+	}
 	work := t.TempDir()
 	// A file that is not a SQLite database makes every write-through fail.
 	db := charWriteFile(t, filepath.Join(work, "not-a-database.db"), strings.Repeat("this is not a SQLite database\n", 40))
@@ -175,7 +192,7 @@ func TestCharacterizationServeLogs(t *testing.T) {
 			if code, _, stderr := charInvoke(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
 				t.Fatalf("init: exit %d: %s", code, stderr)
 			}
-			s := &charServeSession{t: t, scrub: newCharScrubber(), rules: charLogRecord}
+			s := &charServeSession{t: t, scrub: newCharScrubber(), rules: logRecord}
 			s.scrub.path("<repo>", repo)
 			s.scrub.path("<db>", db)
 			s.h = startServe(t, append([]string{"--repo", repo, "--index-db", db, "--auto-maintenance=false"}, tc.args...)...)
@@ -197,8 +214,8 @@ func TestCharacterizationServeLogs(t *testing.T) {
 // starts with "#" is not a comment: it runs as a command and fails.
 //
 // The REPL builds a fresh command tree for every line (dispatchReplCommand)
-// and renders errors itself, apart from the executor: two places the
-// refactor has to keep in step with the rest.
+// and renders errors itself, apart from the executor: two places a refactor
+// of the executor has to keep in step with it.
 func TestCharacterizationRepl(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()
@@ -260,7 +277,13 @@ func TestCharacterizationRepl(t *testing.T) {
 }
 
 // charStdin makes content the standard input of the process for the rest of
-// the test.
+// the test, through a file, and restores the previous one when the test
+// ends. It fails the test when the file cannot be written or opened.
+//
+// Requires: a test that does not run in parallel with others, since
+// os.Stdin belongs to the process.
+//
+// Time: O(n) | Space: O(n), where n is len(content).
 func charStdin(t *testing.T, content string) {
 	t.Helper()
 	path := charWriteFile(t, filepath.Join(t.TempDir(), "stdin"), content)

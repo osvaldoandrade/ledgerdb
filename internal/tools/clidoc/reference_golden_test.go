@@ -13,8 +13,13 @@ import (
 // updateGolden rewrites the golden copy of the CLI reference:
 //
 //	go test ./internal/tools/clidoc -run TestReferencePageGolden -update
+//
+// It is a package variable because the flag package registers flags before
+// the tests run; nothing but the flag package writes it.
 var updateGolden = flag.Bool("update", false, "rewrite testdata/SDK-CLI-Reference.golden.md")
 
+// referenceGolden is the golden copy of the CLI reference, relative to the
+// package directory the test runs in.
 const referenceGolden = "testdata/SDK-CLI-Reference.golden.md"
 
 // TestReferencePageGolden compares the whole generated CLI reference, for a
@@ -28,11 +33,12 @@ const referenceGolden = "testdata/SDK-CLI-Reference.golden.md"
 // is complete and well formed; none would notice a default that changed, a
 // flag that moved to another command or a help text that lost a sentence.
 //
-// The refactor moves how commands are registered and built (an explicit table
-// instead of init functions, dependencies handed in instead of constructed).
-// It must not change what the CLI offers: any difference here is a change a
-// user sees in "ledgerdb --help". After an intentional change of the CLI or
-// of the page template, regenerate the copy with -update and review the diff.
+// The CLI builds its tree from one table of commands (newRootCmd) with its
+// dependencies handed in (cli.Deps); a change to how commands are registered
+// or built must not change what the CLI offers: any difference here is a
+// change a user sees in "ledgerdb --help". After an intentional change of
+// the CLI or of the page template, regenerate the copy with -update and
+// review the diff.
 func TestReferencePageGolden(t *testing.T) {
 	page, _ := renderPage(t)
 
@@ -72,7 +78,11 @@ func TestReferencePageGolden(t *testing.T) {
 }
 
 // firstDifference shows the lines where two pages differ, without the lines
-// they share at the start and at the end.
+// they share at the start and at the end, under the heading of the section
+// the first difference is in; each side shows at most 30 lines.
+//
+// Time: O(w + g) | Space: O(w + g), where w and g are the lengths of want
+// and got.
 func firstDifference(want, got string) string {
 	wantLines := strings.Split(want, "\n")
 	gotLines := strings.Split(got, "\n")

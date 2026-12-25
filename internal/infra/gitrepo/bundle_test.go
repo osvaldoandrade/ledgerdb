@@ -3,7 +3,6 @@ package gitrepo
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -12,13 +11,20 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-func requireGitForBundle(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
-}
-
+// newBundleTestRepo creates a repository with store in a temporary
+// directory and puts one document of the users collection per id of docs,
+// in order: a single put transaction each, {"id":"<id>"}, with the
+// timestamps 1, 2, ... It returns the path of the repository.
+//
+// It differs from newRepoWithDoc (gc_test.go) in the transactions it writes
+// and in taking the caller's store: the bundle and truncate tests compare
+// named documents across repositories, the gc tests need one document and
+// the store that wrote it.
+// Requires: a store of testRuntime; the test fails with t.Fatalf when Init
+// or a write fails.
+//
+// Time: O(n·w) | Space: O(n) on disk, where n is len(docs) and w the cost of
+// one write through the store (PutTx).
 func newBundleTestRepo(t *testing.T, store *Store, docs ...string) string {
 	t.Helper()
 	ctx := context.Background()
@@ -39,8 +45,14 @@ func newBundleTestRepo(t *testing.T, store *Store, docs ...string) string {
 	return repoDir
 }
 
+// TestBundleRestoreRoundTrip checks that a repository written to a bundle
+// and restored from it is the same ledger: the same document streams, each
+// with the same head, and a HEAD that names refs/heads/main. Backups are
+// bundles (`ledgerdb backup`, restored by `ledgerdb restore`): a stream lost
+// on the way, or a HEAD left on another branch, would hide documents after a
+// restore.
 func TestBundleRestoreRoundTrip(t *testing.T) {
-	requireGitForBundle(t)
+	requireGitOnPath(t)
 	ctx := context.Background()
 	store := NewStore()
 	src := newBundleTestRepo(t, store, "alice", "bob")
@@ -81,7 +93,7 @@ func TestBundleRestoreRoundTrip(t *testing.T) {
 // git resolves a relative bundle path against -C; Bundle must not drop the
 // bundle inside the repository when the caller passes a relative path.
 func TestBundleResolvesRelativePathAgainstWorkingDirectory(t *testing.T) {
-	requireGitForBundle(t)
+	requireGitOnPath(t)
 	store := NewStore()
 	src := newBundleTestRepo(t, store, "alice")
 	wd := t.TempDir()
@@ -101,7 +113,7 @@ func TestBundleResolvesRelativePathAgainstWorkingDirectory(t *testing.T) {
 // A long-lived process may hold a cached handle for the restore target (for
 // example a repository that lived there before). RestoreBundle must drop it.
 func TestRestoreBundleDropsCachedHandle(t *testing.T) {
-	requireGitForBundle(t)
+	requireGitOnPath(t)
 	ctx := context.Background()
 	store := NewStore()
 	src := newBundleTestRepo(t, store, "alice", "bob")
@@ -145,6 +157,16 @@ func TestRestoreBundleDropsCachedHandle(t *testing.T) {
 	}
 }
 
+// bundleTestHandleOpen reports whether testRuntime holds an open handle for
+// repoPath: a cache entry whose repository is open. invalidateRepo (behind
+// ForgetRepo and RestoreBundle) closes a handle but keeps its entry, so an
+// entry alone does not count.
+//
+// Concurrency: takes the cache lock, then the handle's mutex, never both at
+// once, like the runtime does; it waits for an operation that holds the
+// handle. Fails the test when repoPath has no cache key.
+//
+// Time: O(l) | Space: O(l), where l is len(repoPath) (repoCacheKey).
 func bundleTestHandleOpen(t *testing.T, repoPath string) bool {
 	t.Helper()
 	key, err := repoCacheKey(repoPath)
@@ -162,8 +184,12 @@ func bundleTestHandleOpen(t *testing.T, repoPath string) bool {
 	return handle.repo != nil
 }
 
+// TestRestoreBundleRejectsCorruptBundle checks that RestoreBundle fails on a
+// file that has a bundle's header but no valid content (git bundle verify
+// refuses it), instead of restoring an empty or partial repository that
+// would look like a successful restore.
 func TestRestoreBundleRejectsCorruptBundle(t *testing.T) {
-	requireGitForBundle(t)
+	requireGitOnPath(t)
 	bundle := filepath.Join(t.TempDir(), "repo.bundle")
 	if err := os.WriteFile(bundle, []byte("# v2 git bundle\nnot really\n"), 0o644); err != nil {
 		t.Fatal(err)

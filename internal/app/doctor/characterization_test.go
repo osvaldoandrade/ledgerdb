@@ -7,7 +7,8 @@ package doctor
 // Operators read these messages and scripts read the JSON made from them, so
 // a refactor of the package (or of how the CLI and the SDK build the service)
 // must not change one of them. New helpers carry the prefix "char"; the
-// clock, the probe and the healthy repository come from service_test.go.
+// clock, testNow, mainHash, the healthy repository and checkByName come from
+// service_test.go, whose tests use charProbe in turn.
 
 import (
 	"context"
@@ -23,12 +24,22 @@ import (
 )
 
 const (
+	// charStaleCommit is the commit a stale sidecar says it indexed: any
+	// commit but mainHash.
 	charStaleCommit = "2222222222222222222222222222222222222222"
-	charDBPath      = "/x/index.db"
+	// charDBPath is the sidecar path the tests pass; the probe is a fake,
+	// so nothing exists there.
+	charDBPath = "/x/index.db"
 )
 
 // charInspector is a RepoInspector that can fail on every port and records
-// the arguments of each call.
+// the arguments of each call, which the characterization tests compare.
+// Unlike fakeInspector of service_test.go it accepts a history walk from any
+// head.
+//
+// Concurrency: the record of calls is not guarded. Service calls the ports
+// from the goroutine of Diagnose, one at a time, and each test owns its
+// inspector.
 type charInspector struct {
 	facts      RepoFacts
 	inspectErr error
@@ -41,46 +52,62 @@ type charInspector struct {
 	calls      []string
 }
 
+// Inspect records the call and returns the scripted facts and their error.
 func (f *charInspector) Inspect(_ context.Context, repoPath string) (RepoFacts, error) {
 	f.calls = append(f.calls, "inspect "+repoPath)
 	return f.facts, f.inspectErr
 }
 
+// DetectFormat records the call and returns the scripted format facts and
+// their error.
 func (f *charInspector) DetectFormat(_ context.Context, repoPath string) (FormatFacts, error) {
 	f.calls = append(f.calls, "format "+repoPath)
 	return f.format, f.formatErr
 }
 
+// Remote records the call with the hash of main it was given and returns
+// the scripted remote facts and their error.
 func (f *charInspector) Remote(_ context.Context, repoPath, mainHash string) (RemoteFacts, error) {
 	f.calls = append(f.calls, "remote "+repoPath+" main="+mainHash)
 	return f.remote, f.remoteErr
 }
 
+// CommitsBehind records the call with all its arguments and returns the
+// scripted lag and its error.
 func (f *charInspector) CommitsBehind(_ context.Context, repoPath, ancestor, head string, limit int) (LagFacts, error) {
 	f.calls = append(f.calls, fmt.Sprintf("lag %s ancestor=%s head=%s limit=%d", repoPath, ancestor, head, limit))
 	return f.lag, f.lagErr
 }
 
-// charProbe is a SidecarProbe that records the path it was asked about.
+// charProbe is a SidecarProbe that returns a scripted head and error and
+// records the path it was asked about. The tests of service_test.go use it
+// too, and ignore the record. Concurrency: as charInspector.
 type charProbe struct {
 	head  SidecarHead
 	err   error
 	paths []string
 }
 
+// IndexHead records dbPath and returns the scripted head and its error.
 func (p *charProbe) IndexHead(_ context.Context, dbPath string) (SidecarHead, error) {
 	p.paths = append(p.paths, dbPath)
 	return p.head, p.err
 }
 
-// charHealthy describes the well-maintained repository of healthy().
+// charHealthy describes the well-maintained repository of healthy(), as a
+// new charInspector on each call.
 func charHealthy() *charInspector {
 	h := healthy()
 	return &charInspector{facts: h.facts, format: h.format, remote: h.remote}
 }
 
-// charDiagnose runs a diagnosis with the fixed clock and returns the report
-// and the absolute repository path the ports must have received.
+// charDiagnose runs a diagnosis with the fixed clock over a new temporary
+// directory and returns the report and the absolute repository path the
+// ports must have received. It fails the test when Diagnose returns an
+// error.
+//
+// Time: O(L·log L), plus one temporary directory | Space: O(L), where L is
+// the number of lock files the inspector reports.
 func charDiagnose(t *testing.T, inspector RepoInspector, probe SidecarProbe, opts Options) (Report, string) {
 	t.Helper()
 	repo := t.TempDir()

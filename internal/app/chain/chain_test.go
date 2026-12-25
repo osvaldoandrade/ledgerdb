@@ -1,3 +1,11 @@
+// Package chain_test tests package chain through its exported API alone, the
+// way the doc, maintenance, integrity and dr use cases call it: chains linked
+// by Index and Follow, loaded by Load (lazily, and through its fallback to a
+// full read) and replayed by Rehydrate and Replay. The streams are real TxV3
+// transactions linked by SHA-256 (testStream), or fake blobs whose links a
+// test chooses (mapCodec), to build what real hashes cannot, such as a
+// cycle. The tests live outside the package so that they can only do what a
+// caller can.
 package chain_test
 
 import (
@@ -14,11 +22,24 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
+// The values every test of the package shares. dec and sha are the
+// production TxV3 decoder and SHA-256 hasher that the chains of testStream
+// are linked with, shared by the tests and BenchmarkRehydrate so that both
+// decode and hash as a release does. errBoom is the failure a fake returns
+// where a test only checks that it comes back unchanged (errors.Is, ==, its
+// text "boom"). They are stateless and nothing writes them after
+// initialisation.
 var (
-	dec = txv3.Decoder{}
-	sha = hash.SHA256{}
+	dec     = txv3.Decoder{}
+	sha     = hash.SHA256{}
+	errBoom = errors.New("boom")
 )
 
+// indexOf adds every blob of s, in write order, to a new index with opts; it
+// fails the test t at the first Add that fails.
+//
+// Time: O(n·b) | Space: O(n·b), where n is the number of blobs of s and b
+// their size.
 func indexOf(t *testing.T, s *testStream, opts chain.IndexOptions) *chain.Index {
 	t.Helper()
 	index := chain.NewIndex(dec, sha, opts)
@@ -30,6 +51,9 @@ func indexOf(t *testing.T, s *testStream, opts chain.IndexOptions) *chain.Index 
 	return index
 }
 
+// TestIndexChainLinksNewestFirst checks that Index.Chain links a put and two
+// patches from the head down to the root, newest first, and keeps the path
+// of each entry's file.
 func TestIndexChainLinksNewestFirst(t *testing.T) {
 	s := newTestStream(t)
 	b1 := s.put(`{"a":1}`)
@@ -49,6 +73,9 @@ func TestIndexChainLinksNewestFirst(t *testing.T) {
 	}
 }
 
+// TestIndexRejectsDuplicateContent checks that a second file with the
+// content of an indexed one is ErrDuplicateHash, a structural error that
+// names the hash: two files cannot be one link of a chain.
 func TestIndexRejectsDuplicateContent(t *testing.T) {
 	s := newTestStream(t)
 	b := s.put(`{"a":1}`)
@@ -65,6 +92,8 @@ func TestIndexRejectsDuplicateContent(t *testing.T) {
 	}
 }
 
+// TestIndexChainMissingParent checks that a chain whose parent was never
+// indexed fails with ErrMissingTx naming the parent's hash.
 func TestIndexChainMissingParent(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":1}`)
@@ -79,6 +108,9 @@ func TestIndexChainMissingParent(t *testing.T) {
 	}
 }
 
+// TestIndexChainDetectsCycle checks that two transactions naming each other
+// as parent fail with ErrCycle instead of looping forever. Only forged data
+// can link that way, so the links come from mapCodec.
 func TestIndexChainDetectsCycle(t *testing.T) {
 	codec := mapCodec{
 		txs: map[string]domain.Transaction{
@@ -98,6 +130,10 @@ func TestIndexChainDetectsCycle(t *testing.T) {
 	}
 }
 
+// TestIndexDecodeAndValidateErrors checks that a blob that does not decode
+// is ErrDecode naming its file, and that with Validate a transaction that
+// decodes but fails domain validation (no timestamp) is ErrInvalidTx,
+// wrapping the validation error.
 func TestIndexDecodeAndValidateErrors(t *testing.T) {
 	index := chain.NewIndex(dec, sha, chain.IndexOptions{Validate: true})
 	_, err := index.Add("tx/garbage.txpb", []byte{0xff, 0xff, 0xff})
@@ -120,6 +156,9 @@ func TestIndexDecodeAndValidateErrors(t *testing.T) {
 	}
 }
 
+// TestRehydrateStartsAtNewestSnapshot checks that Rehydrate applies only the
+// patches after the newest snapshot (2 of 22) while Replay applies them all,
+// and that both reach the same document.
 func TestRehydrateStartsAtNewestSnapshot(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"n":0}`)
@@ -162,6 +201,9 @@ func TestRehydrateStartsAtNewestSnapshot(t *testing.T) {
 	}
 }
 
+// TestRehydrateTombstones checks the tombstone rules of Rehydrate: a deleted
+// head is Deleted with no document, a put after a delete reads again, and a
+// patch on a tombstone is ErrPatchAfterDelete.
 func TestRehydrateTombstones(t *testing.T) {
 	ctx := context.Background()
 
@@ -192,6 +234,10 @@ func TestRehydrateTombstones(t *testing.T) {
 	}
 }
 
+// TestRehydrateErrors checks which error errors.Is matches for each chain
+// Rehydrate cannot turn into a document: a patch or a merge patch without a
+// base, no patcher, a merge without payload, an unknown operation, a failing
+// patcher, an empty chain.
 func TestRehydrateErrors(t *testing.T) {
 	ctx := context.Background()
 	entry := func(hash string, tx domain.Transaction) chain.Entry { return chain.Entry{Hash: hash, Tx: tx} }
@@ -222,8 +268,9 @@ func TestRehydrateErrors(t *testing.T) {
 	}
 }
 
-var errBoom = errors.New("boom")
-
+// TestReplayDetectsFailureHiddenBySnapshot checks that a patch that cannot
+// apply but lies under a snapshot is ignored by Rehydrate and reported by
+// Replay: reads stay available, and a deep verify still finds the damage.
 func TestReplayDetectsFailureHiddenBySnapshot(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":1}`)
@@ -239,6 +286,11 @@ func TestReplayDetectsFailureHiddenBySnapshot(t *testing.T) {
 	}
 }
 
+// mustChain returns the whole chain of s from its head, linked by a full
+// index; it fails the test t when the chain does not link.
+//
+// Time: O(n·b) | Space: O(n·b), where n is the number of blobs of s and b
+// their size.
 func mustChain(t *testing.T, s *testStream) []chain.Entry {
 	t.Helper()
 	full, err := indexOf(t, s, chain.IndexOptions{}).Chain(s.head)
@@ -248,6 +300,9 @@ func mustChain(t *testing.T, s *testStream) []chain.Entry {
 	return full
 }
 
+// TestFollowStopsAtNewestSnapshot checks that a lazy Load reads only the
+// chain down to the newest snapshot (3 of 54 blobs), and reads neither HEAD
+// nor the whole stream.
 func TestFollowStopsAtNewestSnapshot(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":0}`)
@@ -271,6 +326,9 @@ func TestFollowStopsAtNewestSnapshot(t *testing.T) {
 	}
 }
 
+// TestFollowLinksOutOfOrderNames checks that a walk that delivers a parent
+// before its child (names out of order, as clock skew between writers can
+// make them) still links the chain lazily, without a full load.
 func TestFollowLinksOutOfOrderNames(t *testing.T) {
 	s := newTestStream(t)
 	b1 := s.put(`{"a":0}`)
@@ -292,6 +350,9 @@ func TestFollowLinksOutOfOrderNames(t *testing.T) {
 	}
 }
 
+// TestFollowSkipsOrphans checks that blobs the walk delivers off the chain
+// (a transaction of another stream, junk that would not decode) are passed
+// over without an error and without a full load.
 func TestFollowSkipsOrphans(t *testing.T) {
 	s := newTestStream(t)
 	b1 := s.put(`{"a":0}`)
@@ -309,6 +370,9 @@ func TestFollowSkipsOrphans(t *testing.T) {
 	}
 }
 
+// TestLoadFallsBackWhenParentIsNeverVisited checks that a walk that never
+// delivers a parent ends unresolved, and that Load then reads HEAD and the
+// whole stream once and returns the full chain.
 func TestLoadFallsBackWhenParentIsNeverVisited(t *testing.T) {
 	s := newTestStream(t)
 	b1 := s.put(`{"a":0}`)
@@ -330,6 +394,9 @@ func TestLoadFallsBackWhenParentIsNeverVisited(t *testing.T) {
 	}
 }
 
+// TestLoadWithExpectedHead checks that LoadOptions.Head loads the chain of
+// that head, not of the newer one the walk starts at: a writer reads the
+// chain of the head it is about to replace.
 func TestLoadWithExpectedHead(t *testing.T) {
 	s := newTestStream(t)
 	b1 := s.put(`{"a":0}`)
@@ -347,6 +414,8 @@ func TestLoadWithExpectedHead(t *testing.T) {
 	}
 }
 
+// TestLoadUnsupportedWalkReadsEverything checks that a source that cannot
+// walk is read in full, once.
 func TestLoadUnsupportedWalkReadsEverything(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":0}`)
@@ -360,6 +429,9 @@ func TestLoadUnsupportedWalkReadsEverything(t *testing.T) {
 	}
 }
 
+// TestLoadErrors checks the errors of Load: no HEAD is ErrStreamNotFound, a
+// HEAD without files is ErrNoTxs, a walk error comes back as it is, and a
+// linked blob that does not decode is ErrDecode.
 func TestLoadErrors(t *testing.T) {
 	ctx := context.Background()
 	if _, err := chain.Load(ctx, &memSource{noWalk: true}, dec, sha, chain.LoadOptions{}); !errors.Is(err, chain.ErrStreamNotFound) {
@@ -383,6 +455,9 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
+// TestLoadUntilLimitsTheChain checks that LoadOptions.Until ends the chain at
+// its fourth entry on both paths, and that the lazy one stops reading there
+// (4 visits).
 func TestLoadUntilLimitsTheChain(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":0}`)
@@ -407,7 +482,8 @@ func TestLoadUntilLimitsTheChain(t *testing.T) {
 
 // TestLoadAgreesWithFullIndexUnderAnyOrder delivers the blobs of random
 // streams (with orphans) in random orders and checks the lazy result always
-// equals the chain the full index builds, trimmed at the newest base.
+// equals the chain the full index builds, trimmed at the newest base. The
+// generator has a fixed seed, so every run draws the same 200 rounds.
 func TestLoadAgreesWithFullIndexUnderAnyOrder(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 11))
 	for round := 0; round < 200; round++ {
@@ -446,6 +522,9 @@ func TestLoadAgreesWithFullIndexUnderAnyOrder(t *testing.T) {
 	}
 }
 
+// TestIsSelfContained checks which transactions end a replay
+// (IsSelfContained: a PUT or a MERGE with a snapshot, a DELETE) and which
+// carry a whole document (IsSnapshot).
 func TestIsSelfContained(t *testing.T) {
 	cases := []struct {
 		tx   domain.Transaction

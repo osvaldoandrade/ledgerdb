@@ -6,7 +6,8 @@ package repo
 // complete result, the manifest written and the exact error. The CLI prints
 // these results and maps the errors to exit codes, and the SDK builds the
 // same services, so a refactor of the package or of its wiring must keep
-// them. New helpers carry the prefix "char".
+// them. New helpers carry the prefix "char"; the fakes of the ports come
+// from the tests of each service.
 
 import (
 	"context"
@@ -20,7 +21,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// charAbs is the absolute form the services must hand to their ports.
+// charAbs is the absolute form the services must hand to their ports. It
+// fails the test when path has none.
+//
+// Time: O(p) | Space: O(p), where p is the length of the absolute path; a
+// relative path costs one os.Getwd as well.
 func charAbs(t *testing.T, path string) string {
 	t.Helper()
 	abs, err := filepath.Abs(path)
@@ -28,37 +33,6 @@ func charAbs(t *testing.T, path string) string {
 		t.Fatalf("Abs(%q): %v", path, err)
 	}
 	return abs
-}
-
-// charRepairStore is a ManifestRepairStore that records the path of every
-// call and the manifest it was asked to write.
-type charRepairStore struct {
-	detected  DetectedFormat
-	detectErr error
-	file      ManifestFile
-	readErr   error
-	writeErr  error
-	calls     []string
-	written   *domain.Manifest
-}
-
-func (f *charRepairStore) DetectFormat(_ context.Context, path string) (DetectedFormat, error) {
-	f.calls = append(f.calls, "detect "+path)
-	return f.detected, f.detectErr
-}
-
-func (f *charRepairStore) ReadManifestFile(_ context.Context, path string) (ManifestFile, error) {
-	f.calls = append(f.calls, "read "+path)
-	return f.file, f.readErr
-}
-
-func (f *charRepairStore) ReplaceManifest(_ context.Context, path string, manifest domain.Manifest) error {
-	f.calls = append(f.calls, "replace "+path)
-	if f.writeErr != nil {
-		return f.writeErr
-	}
-	f.written = &manifest
-	return nil
 }
 
 // TestCharErrorTextsAndActions pins the words of the package's errors and
@@ -276,8 +250,9 @@ func TestCharCloneDefaultDirectory(t *testing.T) {
 // TestCharCloneArguments pins what reaches the cloner and what stops before
 // it: the URL and the explicit path are trimmed and the path made absolute;
 // a blank URL is ErrRepoURLRequired whatever the path; the cloner's error is
-// returned as it is. S4 rewires this service; a cloner that got the raw
-// arguments would create a directory named with spaces.
+// returned as it is. The composition root (internal/wire) hands this
+// service the git adapter's cloner; a cloner that got the raw arguments
+// would create a directory named with spaces.
 func TestCharCloneArguments(t *testing.T) {
 	ctx := context.Background()
 	target := filepath.Join(t.TempDir(), "copy")
@@ -341,25 +316,30 @@ func TestCharStatusResult(t *testing.T) {
 	}
 }
 
+// The texts of the repair scenarios: the reference charDetected samples,
+// the detail the adapter gives for documents that mix formats, and the
+// contradiction a repair reports for them.
 const (
 	charRef       = "refs/heads/main"
 	charMixDetail = "collections disagree: flat/append (a); sharded/append (b)"
 	charMixed     = "the documents mix stream formats (" + charMixDetail + ")"
 )
 
-var charCreated = time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
-
+// charDetected is a detection that found documents in layout and mode on
+// charRef, in three collections. Three, not one as in detectedAs: the
+// scenarios compare the detection in the result with this input, and a
+// count that no default gives shows a detection the service rebuilt.
 func charDetected(layout domain.StreamLayout, mode domain.HistoryMode) DetectedFormat {
 	return DetectedFormat{Found: true, Layout: layout, HistoryMode: mode, Ref: charRef, Collections: 3}
 }
 
 // charDeclared is a complete db.yaml: identity and migration bookkeeping that
-// every rewrite must keep.
+// every rewrite must keep, with the version and format given.
 func charDeclared(version int, layout domain.StreamLayout, mode domain.HistoryMode) domain.Manifest {
 	return domain.Manifest{
 		Version:           version,
 		Name:              "shop",
-		CreatedAt:         charCreated,
+		CreatedAt:         time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC),
 		StreamLayout:      layout,
 		HistoryMode:       mode,
 		AppliedMigrations: []string{"0001_init", "0002_prices"},
@@ -568,7 +548,7 @@ func TestCharRepairScenarios(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &charRepairStore{detected: tc.detected, file: tc.file}
+			store := &fakeManifestRepairStore{detected: tc.detected, file: tc.file}
 			target := filepath.Join(t.TempDir(), "ledger-repo")
 			abs := charAbs(t, target)
 
@@ -604,7 +584,7 @@ func TestCharRepairScenarios(t *testing.T) {
 // like an omission; a refactor that injects a clock here changes the file
 // `repair manifest` writes.
 func TestCharRepairCreatedManifestHasNoCreationTime(t *testing.T) {
-	store := &charRepairStore{detected: charDetected(domain.StreamLayoutSharded, domain.HistoryModeAppend)}
+	store := &fakeManifestRepairStore{detected: charDetected(domain.StreamLayoutSharded, domain.HistoryModeAppend)}
 	result, err := NewRepairManifestService(store).Repair(context.Background(), t.TempDir(), RepairManifestOptions{})
 	if err != nil || store.written == nil {
 		t.Fatalf("Repair: %v (written %v)", err, store.written)
@@ -633,7 +613,7 @@ func TestCharRepairInputValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &charRepairStore{}
+			store := &fakeManifestRepairStore{}
 			result, err := NewRepairManifestService(store).Repair(context.Background(), tc.path, tc.opts)
 			if err == nil || err.Error() != tc.errText || (tc.same != nil && err != tc.same) {
 				t.Fatalf("error %q, want %q", err, tc.errText)
@@ -658,19 +638,19 @@ func TestCharRepairStoreErrors(t *testing.T) {
 	abs := charAbs(t, target)
 	detected := charDetected(domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	store := &charRepairStore{detected: detected, detectErr: boom}
+	store := &fakeManifestRepairStore{detected: detected, detectErr: boom}
 	result, err := NewRepairManifestService(store).Repair(context.Background(), target, RepairManifestOptions{})
 	if err != boom || !reflect.DeepEqual(result, RepairManifestResult{}) || !reflect.DeepEqual(store.calls, []string{"detect " + abs}) {
 		t.Fatalf("detect: result %+v, err %v, calls %q", result, err, store.calls)
 	}
 
-	store = &charRepairStore{detected: detected, readErr: boom}
+	store = &fakeManifestRepairStore{detected: detected, readErr: boom}
 	result, err = NewRepairManifestService(store).Repair(context.Background(), target, RepairManifestOptions{})
 	if err != boom || !reflect.DeepEqual(result, RepairManifestResult{}) || !reflect.DeepEqual(store.calls, []string{"detect " + abs, "read " + abs}) {
 		t.Fatalf("read: result %+v, err %v, calls %q", result, err, store.calls)
 	}
 
-	store = &charRepairStore{detected: detected, writeErr: boom}
+	store = &fakeManifestRepairStore{detected: detected, writeErr: boom}
 	result, err = NewRepairManifestService(store).Repair(context.Background(), target, RepairManifestOptions{})
 	want := RepairManifestResult{
 		Path:     abs,

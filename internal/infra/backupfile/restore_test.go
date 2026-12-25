@@ -30,7 +30,11 @@ type testEntry struct {
 }
 
 // writeTestArchive writes entries as a gzip-compressed tar at a new path and
-// returns it.
+// returns it; an entry that is not a regular file gets the link target
+// "elsewhere" and no content. It fails the test on any write error.
+//
+// Time: O(n) | Space: O(n), where n is the total size of the entries (the
+// archive is built in memory, then written).
 func writeTestArchive(t *testing.T, entries ...testEntry) string {
 	t.Helper()
 	var buf bytes.Buffer
@@ -63,6 +67,8 @@ func writeTestArchive(t *testing.T, entries ...testEntry) string {
 
 // digest returns the SHA-256 of data in hex, the form Extract reports for an
 // entry it hashed.
+//
+// Time: O(n) | Space: O(n), where n is len(data) (it is copied to bytes).
 func digest(data string) string {
 	sum := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(sum[:])
@@ -74,15 +80,6 @@ func digest(data string) string {
 // nothing for the states a restore refuses.
 func TestTargetStatesAndUndo(t *testing.T) {
 	base := t.TempDir()
-	write := func(path string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	absent := filepath.Join(base, "absent")
 	empty := filepath.Join(base, "empty")
 	full := filepath.Join(base, "full")
@@ -90,8 +87,8 @@ func TestTargetStatesAndUndo(t *testing.T) {
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(filepath.Join(full, "keep"))
-	write(file)
+	charWriteFile(t, filepath.Join(full, "keep"), "x")
+	charWriteFile(t, file, "x")
 
 	cases := []struct {
 		path      string
@@ -107,7 +104,7 @@ func TestTargetStatesAndUndo(t *testing.T) {
 		if err != nil || state != tc.state {
 			t.Fatalf("Target(%s) = %v, %v; want %v", tc.path, state, err, tc.state)
 		}
-		write(filepath.Join(tc.path, "restored"))
+		charWriteFile(t, filepath.Join(tc.path, "restored"), "x")
 		undo()
 		entries, err := os.ReadDir(tc.path)
 		if tc.afterUndo == nil {

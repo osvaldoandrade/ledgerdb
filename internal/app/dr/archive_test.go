@@ -7,6 +7,12 @@ import (
 	"testing"
 )
 
+// TestCheckEntryName checks that checkEntryName accepts the names a backup
+// writes and refuses every name that could escape the extraction directory
+// or read differently on another system: empty, ".", "..", absolute, with
+// empty, "." or ".." elements, a trailing slash, a backslash or a NUL.
+// Restore extracts entries under these names, so a name let through is a
+// path traversal.
 func TestCheckEntryName(t *testing.T) {
 	valid := []string{"backup.json", "repo/db.yaml", "repo/collections/users/schema.json", "sidecar/index.db"}
 	for _, name := range valid {
@@ -22,6 +28,10 @@ func TestCheckEntryName(t *testing.T) {
 	}
 }
 
+// TestCheckEntryNameWindowsSpecific checks, on Windows only, that names the
+// system cannot hold as a local path (a reserved device name, a colon) are
+// refused too, so a restore cannot write to a device or an alternate data
+// stream.
 func TestCheckEntryNameWindowsSpecific(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("reserved names are only invalid on windows")

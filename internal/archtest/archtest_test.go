@@ -18,8 +18,11 @@ const module = "github.com/osvaldoandrade/ledgerdb/"
 // ring is the layer a first-party package belongs to.
 type ring int
 
+// The rings, from outside the layering through the domain to the
+// composition roots, and the leaves that import nothing of the module;
+// violation gives each one its import rule.
 const (
-	unchecked ring = iota // benchmarks, examples, tools: outside the layering
+	unchecked ring = iota // benchmarks, examples, tools, test helpers: outside the layering
 	domain                // internal/domain
 	usecase               // internal/app/*
 	adapter               // internal/infra/* and internal/platform
@@ -243,12 +246,21 @@ func TestImportsPointInwards(t *testing.T) {
 	}
 }
 
+// unlayered are the directories of internal/ whose packages belong to no
+// ring on purpose, so TestRingsCoverEveryProductionPackage leaves them out:
+// each holds its own package and the packages below it. Read-only.
+var unlayered = []string{
+	"internal/tools",    // tools run by hand or by the release workflow; nothing links them
+	"internal/archtest", // this test; its doc.go only documents it
+	"internal/testutil", // helpers only tests import (apirender renders the exported API for the golden tests of pkg/ledgerdb and pkg/ledgerdbsdk)
+}
+
 // TestRingsCoverEveryProductionPackage fails when a package of internal/ or
-// pkg/ belongs to no ring: a new package must be placed in the layering
-// before it can be checked.
+// pkg/ belongs to no ring and is not one of unlayered: a new package must be
+// placed in the layering before it can be checked.
 //
-// Time: O(p·r) | Space: O(p), where p is the number of packages and r is
-// len(rings).
+// Time: O(p·(r+u)) | Space: O(p), where p is the number of packages, r is
+// len(rings) and u is len(unlayered).
 func TestRingsCoverEveryProductionPackage(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -267,7 +279,7 @@ func TestRingsCoverEveryProductionPackage(t *testing.T) {
 				return err
 			}
 			pkg := filepath.ToSlash(rel)
-			if ringOf(pkg) == unchecked && !strings.HasPrefix(pkg, "internal/tools/") && pkg != "internal/archtest" {
+			if ringOf(pkg) == unchecked && !hasPrefixIn(pkg, unlayered) {
 				t.Errorf("%s belongs to no ring of the layering", pkg)
 			}
 			return nil

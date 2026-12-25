@@ -27,7 +27,14 @@ import (
 // it), the schema version recorded in a transaction, and how often a schema
 // is compiled.
 
-// charSource is a CollectionSource that counts its calls and can fail.
+// charSource is a CollectionSource that records each call ("policy" or
+// "schema", with the repository path and the collection, in calls) and
+// returns scripted values and errors. Unlike fakeSource it can fail either
+// read, and an empty schema comes back as it is, without an error: these
+// tests pin the order of the reads and the errors of each.
+//
+// Concurrency: not safe for concurrent use (calls is appended without a
+// lock); TestCharConcurrentValidationsAgree gives every goroutine its own.
 type charSource struct {
 	policy    domain.CollectionPolicy
 	policyErr error
@@ -44,8 +51,10 @@ func (s *charSource) ReadCollectionPolicy(_ context.Context, repoPath, collectio
 	return s.policy, s.policyErr
 }
 
-// ReadCollectionSchema logs the call and returns the scripted schema and
-// error.
+// ReadCollectionSchema logs the call and returns the scripted schema, as a
+// new slice, and error.
+//
+// Time: O(n) | Space: O(n), where n is len(s.schema).
 func (s *charSource) ReadCollectionSchema(_ context.Context, repoPath, collection string) ([]byte, error) {
 	s.calls = append(s.calls, "schema "+repoPath+" "+collection)
 	return []byte(s.schema), s.schemaErr
@@ -60,19 +69,33 @@ func charEnforcing(schema string) *charSource {
 // "$ref" with the scheme chartest. A compile resolves each reference once,
 // so the count is the number of compilations of a schema that has one such
 // reference.
+//
+// Concurrency: count is guarded by mu, because concurrent validations
+// compile from several goroutines; fail is set by the test between
+// validations, never while one runs.
 type charLoads struct {
 	mu    sync.Mutex
 	count int
 	fail  error
 }
 
-// total returns the number of loads so far.
+// total returns the number of loads so far, under mu.
 func (l *charLoads) total() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.count
 }
 
+// charCountLoads registers, for the calling test, a loader for the scheme
+// chartest that counts every load into the charLoads it returns and serves
+// the schema {"type":"string"}, or fails with charLoads.fail once that is
+// set. The loader is removed when the test ends.
+//
+// Requires: no other loader for chartest (the test fails with t.Fatalf),
+// and no parallel test: jsonschema.Loaders is a plain map of the process,
+// written here and read by every compile.
+//
+// Time: O(1) | Space: O(1), and O(1) for each load served.
 func charCountLoads(t *testing.T) *charLoads {
 	t.Helper()
 	const scheme = "chartest"
@@ -97,6 +120,10 @@ func charCountLoads(t *testing.T) *charLoads {
 // kept as long as their cache lives, and these tests share one (testCache),
 // so a schema text seen by an earlier test, or by an earlier run of the same
 // test under -count, would not be compiled again.
+//
+// Shared on purpose: the numbers must be unique in the whole process,
+// because testCache is. It is an atomic counter, so tests that ran at the
+// same time would still each get numbers of their own.
 var charSchemaSeq atomic.Int64
 
 // charCountedSchema returns a schema, new to this process, whose compilation
@@ -114,6 +141,9 @@ const charRichSchema = `{"type":"object","required":["title","tags"],"additional
 	`"tags":{"type":"array","items":{"type":"string"},"maxItems":8},` +
 	`"nested":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}`
 
+// charRichVersion is the schema version of charRichSchema, the one
+// TestCharSchemaVersion derives, which every document the schema accepts
+// comes back with.
 const charRichVersion = "sha256:78ff2d6347fe043e"
 
 // TestCharDocumentValidationResults pins, for one schema, which documents
@@ -290,6 +320,15 @@ func TestCharPolicyDecidesWhetherTheSchemaIsRead(t *testing.T) {
 // charWorkDir moves the test to an empty working directory and returns the
 // URL the schema library gives a schema there: it names every schema
 // "schema.json" and resolves that name against the working directory.
+//
+// Requires: a test that is not parallel. t.Chdir changes the working
+// directory of the whole process (and panics in a parallel test); the
+// directory is restored, and the temporary one removed, when the test ends.
+// It fails the test with t.Fatalf when the directory or its URL cannot be
+// read.
+//
+// Time: O(p) | Space: O(p), where p is the length of the directory's path,
+// plus the creation of the directory and the change into it.
 func charWorkDir(t *testing.T) (dir, schemaURL string) {
 	t.Helper()
 	dir = t.TempDir()

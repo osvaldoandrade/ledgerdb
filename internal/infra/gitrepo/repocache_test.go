@@ -17,6 +17,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
+// TestAcquireRepoReusesHandleAndSerializes checks the handle cache: two
+// spellings of one path (with and without a trailing separator) get the same
+// handle, and 16 writers that write through one store at once all succeed,
+// because the handle puts them in line instead of letting them race on main
+// until they run out of compare-and-swap attempts.
 func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -87,10 +92,14 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 	}
 }
 
+// TestAcquireRepoSeesExternalRepack checks that a warm cached handle sees a
+// repack another process made: once `git repack -a -d` and `git
+// prune-packed` moved the loose objects into a pack the handle has not
+// indexed, the next read still returns the transaction, because acquireRepo
+// reloads the pack indexes when the pack files changed. Long-lived processes
+// keep their handles across a user's git gc.
 func TestAcquireRepoSeesExternalRepack(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore()
@@ -125,9 +134,7 @@ func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 // cannot see: the handle is already acquired (pack indexes loaded) when
 // another process repacks and deletes the loose copies.
 func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore()

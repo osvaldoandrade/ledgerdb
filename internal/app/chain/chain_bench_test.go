@@ -11,7 +11,15 @@ import (
 
 // BenchmarkRehydrate shows that the cost of reading a document is bounded by
 // the distance to its newest snapshot: a 1000-patch stream with a snapshot at
-// position 990 walks and replays 10 transactions instead of 1001.
+// position 990 walks and loads 11 transactions (the snapshot and the 10
+// patches after it) instead of 1001, and applies 10 patches instead of 1000.
+//
+// The timed loop builds the source (sourceFor), loads the chain lazily and
+// rehydrates it with the production patcher; blobs-read/op and
+// txs-replayed/op report the blobs walked and the entries loaded by the last
+// iteration. bench/gate.conf compares it, by name, with the same benchmark
+// on main, so its names, the stream it builds and the timed work stay as
+// they are.
 func BenchmarkRehydrate(b *testing.B) {
 	for _, tc := range []struct {
 		name       string
@@ -44,7 +52,10 @@ func BenchmarkRehydrate(b *testing.B) {
 }
 
 // buildPatchStream writes a PUT followed by n patches, replacing patch number
-// snapshotAt (1-based) by a MERGE snapshot when snapshotAt > 0.
+// snapshotAt (1-based) by a MERGE snapshot when snapshotAt > 0. It fails tb
+// when a transaction does not encode.
+//
+// Time: O(n) | Space: O(n), where n is the number of patches.
 func buildPatchStream(tb testing.TB, n, snapshotAt int) *testStream {
 	s := newTestStream(tb)
 	s.put(`{"n":0,"title":"benchmark document","tags":["a","b","c"]}`)

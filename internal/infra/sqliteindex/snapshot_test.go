@@ -12,7 +12,13 @@ import (
 )
 
 // openSnapshotTestDB opens (creating) a database through a URI so paths with
-// special characters work, pinned to one connection so pragmas stick.
+// special characters work, pinned to one connection so pragmas stick. Unlike
+// openReader of store_test.go, which opens a plain path the way an external
+// reader does, it needs the URI for the paths of
+// TestSnapshotToCapturesLiveWALDatabase. The database closes when the test
+// ends; a failure to open fails the test.
+//
+// Time: O(1) | Space: O(1): sql.Open connects lazily.
 func openSnapshotTestDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", snapshotURI(path, url.Values{"mode": {"rwc"}}))
@@ -24,6 +30,11 @@ func openSnapshotTestDB(t *testing.T, path string) *sql.DB {
 	return db
 }
 
+// snapshotTestExec runs stmts in order on db, a database, a connection or a
+// transaction, and fails the test at the first one SQLite refuses.
+//
+// Time: O(k) | Space: O(1), plus what each statement costs, where k is
+// len(stmts).
 func snapshotTestExec(t *testing.T, db interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, stmts ...string) {
@@ -35,6 +46,11 @@ func snapshotTestExec(t *testing.T, db interface {
 	}
 }
 
+// snapshotTestCount opens the database at path read-only, on a connection
+// of its own that it closes, and returns the number of rows of table; it
+// fails the test when it cannot.
+//
+// Time: O(r) | Space: O(1), where r is the number of rows of table.
 func snapshotTestCount(t *testing.T, path, table string) int {
 	t.Helper()
 	db, err := sql.Open("sqlite", snapshotURI(path, url.Values{"mode": {"ro"}}))
@@ -49,6 +65,11 @@ func snapshotTestCount(t *testing.T, path, table string) int {
 	return n
 }
 
+// snapshotTestCopy copies the file src to dst byte for byte, the way the old
+// backup copied a sidecar, and fails the test on any error.
+//
+// Time: O(d) | Space: O(1), where d is the size of the file, which io.Copy
+// streams.
 func snapshotTestCopy(t *testing.T, src, dst string) {
 	t.Helper()
 	in, err := os.Open(src)
@@ -68,6 +89,7 @@ func snapshotTestCopy(t *testing.T, src, dst string) {
 	}
 }
 
+// TestSnapshotToCapturesLiveWALDatabase checks the reason SnapshotTo exists.
 // A live WAL database keeps its newest commits in the -wal file. The old
 // backup copied only the main file and archived a database that was missing
 // them; SnapshotTo must capture every committed row and nothing uncommitted.
@@ -129,6 +151,11 @@ func TestSnapshotToCapturesLiveWALDatabase(t *testing.T) {
 	}
 }
 
+// TestSnapshotToClosedWALDatabaseLeavesNoCompanionFiles checks that a
+// snapshot of a WAL database nobody has open removes the -wal and -shm files
+// its connection had to create, so that a backup run as another user leaves
+// nothing behind that breaks the next index sync, and that the copy holds
+// the rows.
 func TestSnapshotToClosedWALDatabaseLeavesNoCompanionFiles(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "index.db")
@@ -156,6 +183,9 @@ func TestSnapshotToClosedWALDatabaseLeavesNoCompanionFiles(t *testing.T) {
 	}
 }
 
+// TestSnapshotToMissingSourceFailsWithoutCreatingIt checks that a missing
+// source fails the snapshot, which then creates neither the source, as an
+// opening with mode=rwc would, nor a destination.
 func TestSnapshotToMissingSourceFailsWithoutCreatingIt(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "missing.db")
 	dst := filepath.Join(t.TempDir(), "snapshot.db")
@@ -170,6 +200,8 @@ func TestSnapshotToMissingSourceFailsWithoutCreatingIt(t *testing.T) {
 	}
 }
 
+// TestSnapshotToRejectsDirectorySource checks that a directory is refused as
+// a source.
 func TestSnapshotToRejectsDirectorySource(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "snapshot.db")
 	if err := SnapshotTo(context.Background(), t.TempDir(), dst); err == nil {
@@ -177,6 +209,9 @@ func TestSnapshotToRejectsDirectorySource(t *testing.T) {
 	}
 }
 
+// TestSnapshotToRefusesExistingDestination checks that an existing
+// destination is refused and left as it was: a failed snapshot removes its
+// destination, so that must never be a file the caller had.
 func TestSnapshotToRefusesExistingDestination(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "index.db")
 	snapshotTestExec(t, openSnapshotTestDB(t, src), "CREATE TABLE t (x)")
@@ -193,6 +228,9 @@ func TestSnapshotToRefusesExistingDestination(t *testing.T) {
 	}
 }
 
+// TestSnapshotToRemovesPartialOutputOnFailure checks that a snapshot that
+// fails while it copies (the source is not a database) leaves no
+// destination file for the caller to archive.
 func TestSnapshotToRemovesPartialOutputOnFailure(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "garbage.db")
 	if err := os.WriteFile(src, []byte("this is definitely not a sqlite database file"), 0o644); err != nil {
@@ -207,6 +245,8 @@ func TestSnapshotToRemovesPartialOutputOnFailure(t *testing.T) {
 	}
 }
 
+// TestSnapshotToHonorsCanceledContext checks that a cancelled context fails
+// the snapshot before it writes anything.
 func TestSnapshotToHonorsCanceledContext(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "index.db")
 	snapshotTestExec(t, openSnapshotTestDB(t, src), "CREATE TABLE t (x)")

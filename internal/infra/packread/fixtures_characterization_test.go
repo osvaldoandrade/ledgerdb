@@ -30,6 +30,10 @@ const charNoLimit = 0x7fffffff
 
 // charEntryHeader returns the bytes that start a pack entry: its type and the
 // size of its inflated data.
+//
+// Time: O(k) | Space: O(k), where k is the length of the encoding: four
+// bits of the size in the first byte, seven in each other, ten bytes at
+// most.
 func charEntryHeader(typ int, size uint64) []byte {
 	b := byte(typ)<<4 | byte(size&0x0f)
 	size >>= 4
@@ -44,6 +48,9 @@ func charEntryHeader(typ int, size uint64) []byte {
 
 // charOfsBase returns the second field of an OFS_DELTA entry: how many bytes
 // before the entry its base starts.
+//
+// Time: O(k²) | Space: O(k), where k is the length of the encoding, ten
+// bytes at most: each byte is prepended.
 func charOfsBase(rel uint64) []byte {
 	out := []byte{byte(rel & 0x7f)}
 	for rel >>= 7; rel != 0; rel >>= 7 {
@@ -54,6 +61,8 @@ func charOfsBase(rel uint64) []byte {
 }
 
 // charZlib compresses data the way git stores an object or a delta.
+//
+// Time: O(n) | Space: O(n), where n is len(data).
 func charZlib(data []byte) []byte {
 	var buf bytes.Buffer
 	w := zlib.NewWriter(&buf)
@@ -65,7 +74,10 @@ func charZlib(data []byte) []byte {
 // charStored returns a zlib stream that holds data in one stored block. Its
 // bytes do not depend on a compressor, so a test can damage a chosen field:
 // two header bytes, the block header, the length and its complement, the
-// data, and the Adler-32 of the data.
+// data, and the Adler-32 of the data. data must be shorter than 64 KiB, the
+// most one stored block holds.
+//
+// Time: O(n) | Space: O(n), where n is len(data).
 func charStored(data []byte) []byte {
 	out := []byte{0x78, 0x01, 0x01}
 	out = binary.LittleEndian.AppendUint16(out, uint16(len(data)))
@@ -75,6 +87,9 @@ func charStored(data []byte) []byte {
 }
 
 // charDeltaSize returns a size as the header of a delta stores it.
+//
+// Time: O(k) | Space: O(k), where k is the length of the encoding: seven
+// bits a byte, ten bytes at most.
 func charDeltaSize(v uint64) []byte {
 	var out []byte
 	for ; v >= 0x80; v >>= 7 {
@@ -85,6 +100,8 @@ func charDeltaSize(v uint64) []byte {
 
 // charDelta returns delta instructions: the size of the base, the size of the
 // target, and the operations that build the target.
+//
+// Time: O(n) | Space: O(n), where n is the total length of ops.
 func charDelta(baseSize, targetSize int, ops ...[]byte) []byte {
 	out := append(charDeltaSize(uint64(baseSize)), charDeltaSize(uint64(targetSize))...)
 	for _, op := range ops {
@@ -95,6 +112,8 @@ func charDelta(baseSize, targetSize int, ops ...[]byte) []byte {
 
 // charCopy returns the operation that copies size bytes of the base, from
 // off, with the shortest encoding (the one git writes).
+//
+// Time: O(1) | Space: O(1): one command byte and at most seven arguments.
 func charCopy(off, size int) []byte {
 	cmd := byte(0x80)
 	var args []byte
@@ -117,6 +136,8 @@ func charCopy(off, size int) []byte {
 
 // charInsert returns the operations that add data to the target, at most 127
 // bytes each.
+//
+// Time: O(n) | Space: O(n), where n is len(data).
 func charInsert(data []byte) []byte {
 	var out []byte
 	for len(data) > 0 {
@@ -129,7 +150,7 @@ func charInsert(data []byte) []byte {
 }
 
 // charPack assembles a version 2 pack, and the entries of its index, one
-// entry after the other.
+// entry after the other. Not safe for concurrent use.
 type charPack struct {
 	body    bytes.Buffer // the entries, without the 12-byte header
 	entries []IndexEntry // in the order they were added
@@ -140,6 +161,9 @@ func (p *charPack) next() int64 { return int64(packHeaderLen + p.body.Len()) }
 
 // add appends an entry made of the given parts and records it under id. It
 // returns the offset of the entry.
+//
+// Time: O(s) | Space: O(s), where s is the total length of parts, copied
+// into the body and summed into the entry's CRC-32.
 func (p *charPack) add(id plumbing.Hash, parts ...[]byte) int64 {
 	offset := p.next()
 	crc := crc32.NewIEEE()
@@ -153,6 +177,8 @@ func (p *charPack) add(id plumbing.Hash, parts ...[]byte) int64 {
 
 // whole stores content as a whole object of the given pack type, under the id
 // git gives it.
+//
+// Time: O(n) | Space: O(n), where n is len(content), hashed and compressed.
 func (p *charPack) whole(typ int, content []byte) (plumbing.Hash, int64) {
 	id := plumbing.ComputeHash(objectType(typ), content)
 	return id, p.add(id, charEntryHeader(typ, uint64(len(content))), charZlib(content))
@@ -160,17 +186,24 @@ func (p *charPack) whole(typ int, content []byte) (plumbing.Hash, int64) {
 
 // ofsDelta stores delta as an OFS_DELTA entry whose base is the entry at
 // base, under id, the id of the object it builds.
+//
+// Time: O(n) | Space: O(n), where n is len(delta), compressed.
 func (p *charPack) ofsDelta(id plumbing.Hash, base int64, delta []byte) int64 {
 	return p.add(id, charEntryHeader(objOfsDelta, uint64(len(delta))), charOfsBase(uint64(p.next()-base)), charZlib(delta))
 }
 
 // refDelta stores delta as a REF_DELTA entry whose base is the object base,
 // under id, the id of the object it builds.
+//
+// Time: O(n) | Space: O(n), where n is len(delta), compressed.
 func (p *charPack) refDelta(id, base plumbing.Hash, delta []byte) int64 {
 	return p.add(id, charEntryHeader(objRefDelta, uint64(len(delta))), base[:], charZlib(delta))
 }
 
 // pack returns the pack file: the header, the entries, and the SHA-1 of both.
+//
+// Time: O(b) | Space: O(b), where b is the size of the body, copied and
+// hashed.
 func (p *charPack) pack() []byte {
 	out := make([]byte, 0, packHeaderLen+p.body.Len()+packTrailerLen)
 	out = append(out, "PACK"...)
@@ -182,6 +215,8 @@ func (p *charPack) pack() []byte {
 }
 
 // index returns the index of pack, the bytes p.pack returned (see charIndex).
+//
+// Time: O(n·log n) | Space: O(n), as charIndex.
 func (p *charPack) index(pack []byte, off32Limit int64) []byte {
 	return charIndex(p.entries, pack[len(pack)-packTrailerLen:], off32Limit)
 }
@@ -189,7 +224,10 @@ func (p *charPack) index(pack []byte, off32Limit int64) []byte {
 // charIndex returns a version 2 index of entries for a pack that ends with
 // packSum. Like git, it stores an offset in the 64-bit table when the offset
 // does not fit 31 bits or is above off32Limit, and it ends the file with the
-// SHA-1 of everything before.
+// SHA-1 of everything before. The result is byte for byte what git
+// index-pack writes (charGitAgrees checks it), unlike buildIndex.
+//
+// Time: O(n·log n) | Space: O(n), where n is len(entries), sorted by id.
 func charIndex(entries []IndexEntry, packSum []byte, off32Limit int64) []byte {
 	sorted := append([]IndexEntry(nil), entries...)
 	sort.SliceStable(sorted, func(i, j int) bool { return bytes.Compare(sorted[i].Hash[:], sorted[j].Hash[:]) < 0 })
@@ -226,7 +264,11 @@ func charIndex(entries []IndexEntry, packSum []byte, off32Limit int64) []byte {
 	return append(out, sum[:]...)
 }
 
-// charObjectsDir returns an empty objects directory and its pack directory.
+// charObjectsDir returns an empty objects directory and its pack directory,
+// under a directory the test removes when it ends. It fails the test when
+// they cannot be created.
+//
+// Time: O(1) | Space: O(1): two directories.
 func charObjectsDir(t testing.TB) (objectsDir, packDir string) {
 	t.Helper()
 	objectsDir = filepath.Join(t.TempDir(), "objects")
@@ -238,7 +280,11 @@ func charObjectsDir(t testing.TB) (objectsDir, packDir string) {
 }
 
 // charInstall writes a pack and its index under packDir as pack-<name>.pack
-// and pack-<name>.idx, and returns the name the reader gives the pack.
+// and pack-<name>.idx, and returns the name the reader gives the pack. It
+// fails the test when a file cannot be written.
+//
+// Time: O(p + x) | Space: O(1), where p and x are the sizes of the pack and
+// of the index.
 func charInstall(t testing.TB, packDir, name string, pack, idx []byte) string {
 	t.Helper()
 	base := "pack-" + name
@@ -247,7 +293,11 @@ func charInstall(t testing.TB, packDir, name string, pack, idx []byte) string {
 	return base
 }
 
-// charWriteFile writes a file a test may write again or truncate later.
+// charWriteFile writes a file a test may write again or truncate later: its
+// mode is 0644, where git writes its packs read-only. It fails the test
+// when the file cannot be written.
+//
+// Time: O(n) | Space: O(1), where n is len(data).
 func charWriteFile(t testing.TB, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o644); err != nil {
@@ -274,6 +324,9 @@ type charObject struct {
 
 // charWantObject reads want.id through Object and Has and fails the test
 // unless the reader returns exactly the wanted object.
+//
+// Time: O(m) | Space: O(1), plus the two lookups, where m is the size of
+// the object.
 func charWantObject(t testing.TB, r *Reader, want charObject) {
 	t.Helper()
 	got, err := r.Object(want.id)
@@ -290,7 +343,10 @@ func charWantObject(t testing.TB, r *Reader, want charObject) {
 	}
 }
 
-// charShort keeps a failure message readable when an object is large.
+// charShort keeps a failure message readable when an object is large: it
+// returns b, or a copy of its first 80 bytes followed by "...".
+//
+// Time: O(1) | Space: O(1): at most 83 bytes are copied.
 func charShort(b []byte) []byte {
 	if len(b) > 80 {
 		return append(append([]byte(nil), b[:80]...), "..."...)
@@ -322,6 +378,9 @@ func charWantError(t testing.TB, what string, err error, text string, corrupt, u
 // charGitAgrees installs pack in a bare repository and checks that git
 // writes the index idx for it, byte for byte, and that the reader returns
 // every object as git cat-file prints it. It skips when git is not installed.
+//
+// Time: O(B) | Space: O(B), plus git index-pack and cat-file, where B is the
+// total size of the objects of pack.
 func charGitAgrees(t *testing.T, pack, idx []byte, off32Limit int64) {
 	t.Helper()
 	dir := newRepo(t)
@@ -340,5 +399,5 @@ func charGitAgrees(t *testing.T, pack, idx []byte, off32Limit int64) {
 	if entries, _, err := ReadIndexEntries(base + ".idx"); err != nil || len(entries) != len(want) {
 		t.Fatalf("the index has %d entries (%v), git lists %d objects", len(entries), err, len(want))
 	}
-	checkAllObjects(t, dir, charReader(t, filepath.Join(dir, "objects")), want)
+	checkAllObjects(t, charReader(t, filepath.Join(dir, "objects")), want)
 }

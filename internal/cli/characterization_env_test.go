@@ -22,8 +22,8 @@ import (
 // value is not checked here either: an unknown level, format or durability
 // only fails when a command uses it (TestCharacterizationEnvironmentEffects).
 //
-// The defaults are read when the command tree is built (newRootCmd). The
-// refactor builds that tree from an explicit table and a set of dependencies:
+// The defaults are read when the command tree is built (newRootCmd, which
+// builds it from its table of commands on the Deps of the invocation):
 // reading the environment later, or once per process, would change what
 // "ledgerdb --help" and every command see.
 func TestCharacterizationEnvironmentDefaults(t *testing.T) {
@@ -103,8 +103,10 @@ func TestCharacterizationEnvironmentDefaults(t *testing.T) {
 //   - LEDGERDB_LOG_LEVEL and LEDGERDB_LOG_FORMAT are checked by every command
 //     that configures the logger, which "version" does not.
 //
-// The values travel from the root options into the git store and the logger
-// through the wiring the refactor replaces.
+// The values travel from the root options to the logger (configure) and, in
+// the Config of the invocation, to the store of the use case a command asks
+// Deps for, which checks the durability when it writes: a command that
+// asked for its use case without that Config would ignore them.
 func TestCharacterizationEnvironmentEffects(t *testing.T) {
 	charIsolate(t)
 	repo := filepath.Join(t.TempDir(), "ledger")
@@ -201,8 +203,10 @@ func TestCharacterizationAutoSyncVariable(t *testing.T) {
 	}
 }
 
-// charFakeGPG is what git runs instead of gpg: it records its arguments and
-// answers like a successful signature.
+// charFakeGPG is what git runs instead of gpg: it records its arguments in
+// the file $CHARACTERIZATION_GPG_LOG names and answers like a successful
+// signature. It is a POSIX shell script, so TestCharacterizationSigning
+// does not run on Windows.
 const charFakeGPG = `#!/bin/sh
 echo "$@" >> "$CHARACTERIZATION_GPG_LOG"
 cat > /dev/null
@@ -218,9 +222,10 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nZmFrZQ==\n-----END PGP SIGNATURE----
 // Pinned as is: a key also turns signing on against an explicit --sign=false.
 //
 // git signs through a stand-in for gpg (gpg.program, set for this test with
-// charGitConfig), which records the key git asked for. Every command
-// that writes builds its git store from the root options (newGitStore); a
-// command wired without them would silently write unsigned commits.
+// charGitConfig), which records the key git asked for. Every command that
+// writes asks Deps for its use case with the Config of the root options,
+// which carries --sign and --sign-key to the store; a command that asked
+// without it would silently write unsigned commits.
 func TestCharacterizationSigning(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in for gpg is a shell script, which git for Windows cannot be relied on to run")

@@ -1,3 +1,12 @@
+// Package dr_test tests the backup and restore use cases of package dr from
+// the outside, built the way the CLI builds them: over the real archive and
+// file adapter, internal/infra/backupfile. They cannot be tests of package
+// dr: backupfile imports dr, whose ports it implements, so a test inside dr
+// that imported it would close an import cycle. backup_test.go and
+// restore_test.go check what Backup, Restore and VerifyBackup guarantee;
+// archive_characterization_test.go pins the archives they write and read,
+// byte for byte. The tests that need no adapter (entry names, truncate) are
+// tests of package dr itself.
 package dr_test
 
 import (
@@ -22,44 +31,18 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
 )
 
+// fakeClock is a dr.Clock stopped at now. No call changes it, so it may be
+// shared. The bundler and the snapshotter of these tests are charBundler and
+// charSnapshotter of archive_characterization_test.go.
 type fakeClock struct{ now time.Time }
 
+// Now returns the stopped time.
 func (f fakeClock) Now() time.Time { return f.now }
 
-type fakeBundler struct {
-	payload []byte
-	err     error
-	log     *[]string
-}
-
-func (f *fakeBundler) Bundle(_ context.Context, _, bundlePath string) error {
-	if f.log != nil {
-		*f.log = append(*f.log, "bundle")
-	}
-	if f.err != nil {
-		return f.err
-	}
-	return os.WriteFile(bundlePath, f.payload, 0o644)
-}
-
-type fakeSnapshotter struct {
-	payload []byte
-	err     error
-	src     string
-	log     *[]string
-}
-
-func (f *fakeSnapshotter) SnapshotTo(_ context.Context, srcPath, dstPath string) error {
-	f.src = srcPath
-	if f.log != nil {
-		*f.log = append(*f.log, "snapshot")
-	}
-	if f.err != nil {
-		return f.err
-	}
-	return os.WriteFile(dstPath, f.payload, 0o644)
-}
-
+// backupTestTime is the time of the clock of newTestBackupService and the
+// created_at of the archives writeV2Archive builds; restore_test.go compares
+// what a restore reports with it. A fixed instant, shared because both files
+// must agree on it; nothing writes it.
 var backupTestTime = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 // newBackupService builds a BackupService the way the CLI does: over the real
@@ -69,11 +52,20 @@ func newBackupService(bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clo
 	return dr.NewBackupService(bundler, snapshotter, backupfile.Files{}, clock, buildinfo.ResolvedVersion())
 }
 
+// newTestBackupService builds a BackupService over a bundler that writes
+// bundle, a snapshotter that writes "snapshot" and a clock stopped at
+// backupTestTime, recording the version of the running binary.
 func newTestBackupService(bundle []byte) *dr.BackupService {
-	return newBackupService(&fakeBundler{payload: bundle}, &fakeSnapshotter{payload: []byte("snapshot")}, fakeClock{now: backupTestTime})
+	return newBackupService(&charBundler{payload: bundle}, &charSnapshotter{payload: []byte("snapshot")}, fakeClock{now: backupTestTime})
 }
 
-// writeRepoFixture creates the untracked repository files a backup must carry.
+// writeRepoFixture creates, in a new temporary directory, the untracked
+// repository files a backup must carry (db.yaml and files of collections/
+// and migrations/), and returns the directory and the content of each file
+// by slash-separated path. Unlike charWriteRepo it holds no file a backup
+// must leave out. It fails the test when a file cannot be written.
+//
+// Time: O(1), five small files | Space: O(1).
 func writeRepoFixture(t *testing.T) (string, map[string]string) {
 	t.Helper()
 	repoDir := t.TempDir()
@@ -85,22 +77,25 @@ func writeRepoFixture(t *testing.T) (string, map[string]string) {
 		"migrations/0001_add_status.json": `{"collection":"users"}`,
 	}
 	for rel, content := range files {
-		path := filepath.Join(repoDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		charWriteFile(t, filepath.Join(repoDir, filepath.FromSlash(rel)), content)
 	}
 	return repoDir, files
 }
 
+// archivedEntry is one entry read back from an archive: its name and its
+// content.
 type archivedEntry struct {
 	name string
 	data []byte
 }
 
+// readArchivedEntries returns the name and content of every entry of the
+// gzip-compressed tar at path, in archive order, and fails the test when it
+// cannot be read. Unlike charReadArchive it does not require exactly one
+// gzip member with nothing after it, and drops the headers: these tests
+// check what an archive holds, not how it is framed.
+//
+// Time: O(A) | Space: O(A), where A is the uncompressed size of the archive.
 func readArchivedEntries(t *testing.T, path string) []archivedEntry {
 	t.Helper()
 	f, err := os.Open(path)
@@ -132,6 +127,10 @@ func readArchivedEntries(t *testing.T, path string) []archivedEntry {
 	return entries
 }
 
+// readTarball returns the content of every entry of the archive at path by
+// entry name; of two entries with one name, the later wins.
+//
+// Time: O(A) | Space: O(A), with A as in readArchivedEntries.
 func readTarball(t *testing.T, path string) map[string][]byte {
 	t.Helper()
 	out := map[string][]byte{}
@@ -141,6 +140,11 @@ func readTarball(t *testing.T, path string) map[string][]byte {
 	return out
 }
 
+// readBackupManifest decodes backup.json from the entries of an archive, as
+// readTarball returns them, and fails the test when there is none or it is
+// not JSON.
+//
+// Time: O(m) | Space: O(m), where m is the size of backup.json.
 func readBackupManifest(t *testing.T, files map[string][]byte) dr.BackupManifest {
 	t.Helper()
 	data, ok := files[dr.BackupManifestName]
@@ -154,13 +158,20 @@ func readBackupManifest(t *testing.T, files map[string][]byte) dr.BackupManifest
 	return manifest
 }
 
+// backupDigest returns the SHA-256 of data in hex, the form backup.json
+// records.
+//
+// Time: O(n) | Space: O(1), where n is len(data).
 func backupDigest(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
 
-// backupDirEntries lists a directory so tests can prove no temp or partial file was
-// left behind.
+// backupDirEntries returns the names of the entries of dir, sorted, so tests
+// can prove that no temporary or partial file was left behind. It fails the
+// test when dir cannot be read.
+//
+// Time: O(e·log e) | Space: O(e), where e is the number of entries of dir.
 func backupDirEntries(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -175,6 +186,11 @@ func backupDirEntries(t *testing.T, dir string) []string {
 	return names
 }
 
+// TestBackupWritesManifestAndBundle checks a backup of a repository that
+// holds only db.yaml: the result (output path, bundle hash, format version,
+// two files), the bundle and db.yaml archived as they are, and backup.json
+// with the bundle's hash and size, the version the options give and the
+// clock's time. These are what restore and an operator rely on.
 func TestBackupWritesManifestAndBundle(t *testing.T) {
 	repoDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repoDir, "db.yaml"), []byte("version: 2\nname: test\n"), 0o644); err != nil {
@@ -219,6 +235,10 @@ func TestBackupWritesManifestAndBundle(t *testing.T) {
 	}
 }
 
+// TestBackupRecordsRunningBinaryVersion checks that a backup whose options
+// give no version records the one the service was built with, which the
+// CLI takes from the running binary (buildinfo), and not a fixed string such
+// as the "0.2.3" the first releases of backup wrote whatever their version.
 func TestBackupRecordsRunningBinaryVersion(t *testing.T) {
 	repoDir := t.TempDir()
 	out := filepath.Join(t.TempDir(), "b.tgz")
@@ -231,6 +251,10 @@ func TestBackupRecordsRunningBinaryVersion(t *testing.T) {
 	}
 }
 
+// TestBackupV2ArchivesRepositoryFilesWithHashes checks that a backup
+// archives every repository file under repo/ with its content, puts
+// backup.json last, and lists in it every other entry with the size and
+// sha256 of the bytes archived: restore checks each entry against that list.
 func TestBackupV2ArchivesRepositoryFilesWithHashes(t *testing.T) {
 	repoDir, fixture := writeRepoFixture(t)
 	out := filepath.Join(t.TempDir(), "b.tgz")
@@ -273,6 +297,11 @@ func TestBackupV2ArchivesRepositoryFilesWithHashes(t *testing.T) {
 	}
 }
 
+// TestBackupArchivesSidecarSnapshotNotTheLiveFile checks that with the
+// sidecar included the archive holds what the snapshotter made of the
+// sidecar path, not the bytes of the live file (a copy of a live SQLite file
+// can be torn), that the snapshot comes before the bundle, and that the
+// result and backup.json say the sidecar is included.
 func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 	repoDir := t.TempDir()
 	sidecar := filepath.Join(t.TempDir(), "index.db")
@@ -280,8 +309,8 @@ func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var log []string
-	snapshotter := &fakeSnapshotter{payload: []byte("consistent snapshot"), log: &log}
-	svc := newBackupService(&fakeBundler{payload: []byte("bundle"), log: &log}, snapshotter, fakeClock{now: backupTestTime})
+	snapshotter := &charSnapshotter{payload: []byte("consistent snapshot"), log: &log}
+	svc := newBackupService(&charBundler{payload: []byte("bundle"), log: &log}, snapshotter, fakeClock{now: backupTestTime})
 
 	out := filepath.Join(t.TempDir(), "b.tgz")
 	result, err := svc.Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: sidecar})
@@ -291,8 +320,8 @@ func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 	if !result.IncludesSidecar {
 		t.Fatal("expected includes_sidecar")
 	}
-	if snapshotter.src != sidecar {
-		t.Fatalf("snapshot source = %q, want %q", snapshotter.src, sidecar)
+	if snapshotter.srcPath != sidecar {
+		t.Fatalf("snapshot source = %q, want %q", snapshotter.srcPath, sidecar)
 	}
 	// Snapshot first: everything it indexed is then guaranteed to be in the
 	// bundle taken right after.
@@ -308,6 +337,9 @@ func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 	}
 }
 
+// TestBackupSidecarRequiresPath checks that including the sidecar without
+// its path fails with ErrSidecarPathRequired, which the CLI reports as a
+// usage error, and writes no archive.
 func TestBackupSidecarRequiresPath(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "b.tgz")
 	_, err := newTestBackupService([]byte("b")).Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true})
@@ -319,8 +351,11 @@ func TestBackupSidecarRequiresPath(t *testing.T) {
 	}
 }
 
+// TestBackupSidecarWithoutSnapshotterFails checks that including the
+// sidecar fails when the service was built without a snapshotter, instead
+// of writing an archive without it.
 func TestBackupSidecarWithoutSnapshotterFails(t *testing.T) {
-	svc := newBackupService(&fakeBundler{payload: []byte("b")}, nil, fakeClock{now: backupTestTime})
+	svc := newBackupService(&charBundler{payload: []byte("b")}, nil, fakeClock{now: backupTestTime})
 	out := filepath.Join(t.TempDir(), "b.tgz")
 	_, err := svc.Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: "x.db"})
 	if err == nil {
@@ -328,6 +363,9 @@ func TestBackupSidecarWithoutSnapshotterFails(t *testing.T) {
 	}
 }
 
+// TestBackupFailsWhenOutputIsADirectory checks that an output path taken by
+// a directory fails the backup when the archive is moved into place, and
+// that the temporary file written beside it is removed.
 func TestBackupFailsWhenOutputIsADirectory(t *testing.T) {
 	outDir := t.TempDir()
 	out := filepath.Join(outDir, "taken")
@@ -343,6 +381,9 @@ func TestBackupFailsWhenOutputIsADirectory(t *testing.T) {
 	}
 }
 
+// TestBackupUnwritableOutputDirectory checks that an output directory the
+// user cannot write fails the backup and is left empty. Skipped on Windows
+// and for root, where the permission does not stop the write.
 func TestBackupUnwritableOutputDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("directory permissions are not enforced the same way on windows")
@@ -366,6 +407,9 @@ func TestBackupUnwritableOutputDirectory(t *testing.T) {
 	}
 }
 
+// TestBackupHonorsCanceledContext checks that a canceled context fails the
+// backup with an error matching context.Canceled and leaves the output
+// directory empty, so Ctrl-C stops a long backup cleanly.
 func TestBackupHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -381,6 +425,10 @@ func TestBackupHonorsCanceledContext(t *testing.T) {
 	}
 }
 
+// TestBackupRejectsRepositoryFileNamesRestoreWouldRefuse checks that a
+// repository file whose name restore refuses (a backslash) fails the
+// backup: a backup must never write an archive its own restore refuses.
+// Skipped on Windows, where a backslash is a separator.
 func TestBackupRejectsRepositoryFileNamesRestoreWouldRefuse(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("backslash is a separator on windows")

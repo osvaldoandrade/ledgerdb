@@ -20,6 +20,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
+// putTxDoc returns a put of users/<id> at timestamp ts, with the id "01H"+id,
+// the snapshot {"id":"<id>"} and no parent: the transaction the write tests
+// of this package start from (charPut chains it and renames it).
 func putTxDoc(id string, ts int64) domain.Transaction {
 	return domain.Transaction{
 		TxID: "01H" + id, Timestamp: ts, Collection: "users", DocID: id,
@@ -27,6 +30,10 @@ func putTxDoc(id string, ts int64) domain.Transaction {
 	}
 }
 
+// TestPutTxWaitsForMaintenanceLock checks that a write waits for the lock
+// maintenance holds only as long as the runtime's write timeout (shortened
+// to 100 ms here), then fails with domain.ErrRepoBusy, and that the same
+// write goes through once the lock is released.
 func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
 	shortenLockTimeout(t, &testRuntime.writeLockTimeout)
 	ctx := context.Background()
@@ -53,6 +60,10 @@ func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
 	}
 }
 
+// TestPutTxOutsideRepositoryCreatesNoLockFile checks that a write into a
+// directory that is not a repository fails before it takes the repository
+// lock, so it leaves no ledgerdb.lock there (Truncate does, see
+// TestCharacterizationTruncateOutsideRepository).
 func TestPutTxOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -66,6 +77,11 @@ func TestPutTxOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	}
 }
 
+// TestPutTxExpectedStreamHead checks write.ExpectedStreamHead in both
+// history modes: doc.ExpectNoStream creates a stream and refuses an existing
+// one, a stale head is refused, the current head is accepted, and a write
+// without an expectation goes through. A refusal is domain.ErrHeadChanged,
+// which PutTx returns at once instead of retrying.
 func TestPutTxExpectedStreamHead(t *testing.T) {
 	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, domain.HistoryModeAmend} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -115,9 +131,17 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 }
 
 // consumerRetryPattern is the message pattern existing desktop consumers retry on
-// (src/main/ipc.ts isLedgerDbRefConcurrencyError).
+// (src/main/ipc.ts isLedgerDbRefConcurrencyError, in the desktop client's
+// repository): a contention error must keep matching it. It is compiled once
+// and only read (a Regexp is safe for concurrent use).
 var consumerRetryPattern = regexp.MustCompile(`(?i)reference has changed concurrently|cannot lock ref .* but expected `)
 
+// TestPutTxRetriesWhileGitHoldsTheRefLock checks a write against a git
+// process that holds refs/heads/main.lock: a lock never released exhausts
+// the casMaxRetries attempts and fails with an error that matches both
+// domain.ErrHeadChanged and storage.ErrReferenceHasChanged and the pattern
+// existing consumers retry on; a lock released during the backoff costs only
+// a retry.
 func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -158,6 +182,12 @@ func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 	}
 }
 
+// mainTreeEntryHash returns the id of the entry at entryPath in the tree of
+// main, read through the runtime's cached handle (acquired and released
+// here); a missing entry or a read error fails the test.
+//
+// Time: O(T) | Space: O(T), where T is the size of the trees on the path to
+// the entry.
 func mainTreeEntryHash(t *testing.T, repoDir, entryPath string) string {
 	t.Helper()
 	repo, release, err := testRuntime.acquireRepo(repoDir)
@@ -179,6 +209,12 @@ func mainTreeEntryHash(t *testing.T, repoDir, entryPath string) string {
 	return entry.Hash.String()
 }
 
+// streamHeadPath returns the tree path of the transaction file the HEAD of
+// stream names, as store reads it (LoadHeadTx); a read error fails the test.
+// Unlike charHead, which gives that transaction's hash, it gives where the
+// blob is, so a test can compare it with the state entry.
+//
+// Time: O(r) | Space: O(r), where r is the cost of one LoadHeadTx.
 func streamHeadPath(t *testing.T, store *Store, repoDir, stream string) string {
 	t.Helper()
 	head, err := store.LoadHeadTx(context.Background(), repoDir, stream)

@@ -31,9 +31,12 @@ func TestCanonicalizeSortsKeys(t *testing.T) {
 	}
 }
 
-// Reproduces B6: RFC 8785 number canonicalization treats every number as an
-// IEEE 754 double, silently corrupting integers beyond 2^53 and long
-// decimals. Documents must keep the exact number text the client sent.
+// TestCanonicalizePreservesNumbersVerbatim checks that numbers keep the exact
+// text the client sent, the one deliberate deviation from RFC 8785. It
+// reproduces the bug fixed in #129: RFC 8785 number canonicalization treats
+// every number as an IEEE 754 double, silently corrupting integers beyond
+// 2^53 and long decimals, so a ledger would store another value than the one
+// it was given.
 func TestCanonicalizePreservesNumbersVerbatim(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -69,8 +72,10 @@ func TestCanonicalizePreservesNumbersVerbatim(t *testing.T) {
 	}
 }
 
-// Everything except number formatting is still canonicalized, so equal
-// documents keep producing equal bytes (and equal tx hashes).
+// TestCanonicalizeStillNormalizesStructure checks that everything except
+// number formatting is still canonicalized (white space, member order by
+// UTF-16 code units, string escapes), so equal documents keep producing
+// equal bytes (and equal tx hashes).
 func TestCanonicalizeStillNormalizesStructure(t *testing.T) {
 	cases := []struct {
 		name  string

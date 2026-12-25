@@ -14,8 +14,18 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-var emailUnique = domain.IndexSpec{Name: "by_email", Fields: []string{"email"}, Unique: true}
+// emailUnique returns the unique spec by_email over the field email, which
+// most tests of the package index. A new value per call: no test can change
+// the spec, or its fields, under another.
+func emailUnique() domain.IndexSpec {
+	return domain.IndexSpec{Name: "by_email", Fields: []string{"email"}, Unique: true}
+}
 
+// openTestStore opens the sidecar at path with opts, closes it when the test
+// ends, and fails the test when it does not open.
+//
+// Time: O(1) | Space: O(1) for a new or current sidecar, which takes a fixed
+// number of statements; an older one adds its migration.
 func openTestStore(t *testing.T, path string, opts OpenOptions) *Store {
 	t.Helper()
 	store, err := OpenWithOptions(path, opts)
@@ -26,6 +36,12 @@ func openTestStore(t *testing.T, path string, opts OpenOptions) *Store {
 	return store
 }
 
+// queryString returns the single value query yields, scanned into a string,
+// and fails the test when the query fails or yields no row. queryInt is the
+// same for a number. Two helpers rather than one generic: Go cannot infer a
+// type parameter from a result, and the call sites read better without one.
+//
+// Time: O(q) | Space: O(1), where q is the cost of the query.
 func queryString(t *testing.T, db *sql.DB, query string, args ...any) string {
 	t.Helper()
 	var value string
@@ -35,6 +51,10 @@ func queryString(t *testing.T, db *sql.DB, query string, args ...any) string {
 	return value
 }
 
+// queryInt is queryString for a value scanned into an int, such as a
+// COUNT(*).
+//
+// Time: O(q) | Space: O(1), where q is the cost of the query.
 func queryInt(t *testing.T, db *sql.DB, query string, args ...any) int {
 	t.Helper()
 	var value int
@@ -44,7 +64,13 @@ func queryInt(t *testing.T, db *sql.DB, query string, args ...any) int {
 	return value
 }
 
-// writeDocs upserts docs (id -> payload, "" deletes) in one transaction.
+// writeDocs upserts docs (id -> payload, "" deletes) in one transaction,
+// after ensuring the collection and its specs, and then, when refresh is
+// not nil, refreshes the violations of the unique specs in that scope, as a
+// sync does. It fails the test at the first error, rolling back.
+//
+// Time: O(n·log r) | Space: O(1), plus what EnsureIndexes and the refresh
+// cost, where n is len(docs) and r the number of rows of the collection.
 func writeDocs(t *testing.T, store *Store, collection string, specs []domain.IndexSpec, docs map[string]string, refresh *indexapp.ViolationScope) {
 	t.Helper()
 	ctx := context.Background()
@@ -82,6 +108,10 @@ func writeDocs(t *testing.T, store *Store, collection string, specs []domain.Ind
 	}
 }
 
+// uniqueOnly returns the unique specs among specs, in order, nil when there
+// is none: what the sync hands to RefreshUniqueViolations.
+//
+// Time: O(s) | Space: O(s), where s is len(specs).
 func uniqueOnly(specs []domain.IndexSpec) []domain.IndexSpec {
 	var unique []domain.IndexSpec
 	for _, spec := range specs {
@@ -92,6 +122,8 @@ func uniqueOnly(specs []domain.IndexSpec) []domain.IndexSpec {
 	return unique
 }
 
+// violationRow is one row of ledger_index_violations as violations reads
+// it: the index name, key_json, doc_ids_json and detected_at.
 type violationRow struct {
 	index      string
 	key        string
@@ -99,6 +131,11 @@ type violationRow struct {
 	detectedAt int64
 }
 
+// violations returns the recorded violations of collection, by index name
+// and then key, and fails the test when the query fails.
+//
+// Time: O(log t + v) | Space: O(v), where v is the number of violations of
+// the collection and t of the table, whose primary key gives the order.
 func violations(t *testing.T, store *Store, collection string) []violationRow {
 	t.Helper()
 	rows, err := store.DB().Query(`SELECT index_name, key_json, doc_ids_json, detected_at FROM ledger_index_violations WHERE collection = ? ORDER BY index_name, key_json`, collection)
@@ -117,6 +154,9 @@ func violations(t *testing.T, store *Store, collection string) []violationRow {
 	return out
 }
 
+// TestOpenAlwaysUsesWALAndBusyTimeout checks that both modes open in WAL
+// mode with a five-second busy timeout and foreign keys, the durable mode
+// with synchronous=FULL (2) and the fast one with NORMAL (1).
 func TestOpenAlwaysUsesWALAndBusyTimeout(t *testing.T) {
 	dir := t.TempDir()
 	cases := []struct {
@@ -147,6 +187,9 @@ func TestOpenAlwaysUsesWALAndBusyTimeout(t *testing.T) {
 	}
 }
 
+// TestOpenCreatesContractTablesAndSchemaVersion checks that a new sidecar has
+// the columns external readers depend on, records schema version 2 and
+// starts with the empty state row.
 func TestOpenCreatesContractTablesAndSchemaVersion(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{})
 	db := store.DB()
@@ -172,6 +215,10 @@ func TestOpenCreatesContractTablesAndSchemaVersion(t *testing.T) {
 	}
 }
 
+// TestOpenUpgradesLegacySidecarWithoutMeta checks that a sidecar of
+// ledgerdb 0.2.x or older (rollback journal, no meta table, no state tree
+// column) opens: its state survives, it switches to WAL and it is stamped
+// with the current version.
 func TestOpenUpgradesLegacySidecarWithoutMeta(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
 	legacy, err := sql.Open("sqlite", path)
@@ -203,6 +250,9 @@ func TestOpenUpgradesLegacySidecarWithoutMeta(t *testing.T) {
 	}
 }
 
+// TestOpenRefusesNewerSchema checks that a sidecar written by a newer
+// release is refused with ErrSchemaTooNew, so this binary never writes into
+// a layout it does not know.
 func TestOpenRefusesNewerSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
 	store, err := Open(path)
@@ -219,6 +269,10 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 	}
 }
 
+// TestDataSourceName checks the data source name: a plain path with a "?" is
+// refused, a "file:" URI keeps its own parameters and gets the settings
+// after them, and a plain path asks for immediate write locks and
+// synchronous=FULL.
 func TestDataSourceName(t *testing.T) {
 	if _, err := dataSourceName("/tmp/a?b/index.db", OpenOptions{}); err == nil {
 		t.Fatal("a '?' in a plain path would open another file; expected an error")
@@ -234,7 +288,10 @@ func TestDataSourceName(t *testing.T) {
 }
 
 // createLegacyUniqueIndex reproduces what ledgerdb <= 0.2.x materialized for
-// a unique spec.
+// a unique spec: it writes u1 to users and creates the UNIQUE index by_email
+// on its table, failing the test when SQLite refuses.
+//
+// Time: O(1) | Space: O(1): one document and one index.
 func createLegacyUniqueIndex(t *testing.T, store *Store) {
 	t.Helper()
 	writeDocs(t, store, "users", nil, map[string]string{"u1": `{"email":"a@x"}`}, nil)
@@ -243,6 +300,10 @@ func createLegacyUniqueIndex(t *testing.T, store *Store) {
 	}
 }
 
+// TestLegacyUniqueIndexBlocksUpsertsUntilMigrated checks the bug the
+// migration fixes: a legacy UNIQUE index makes a duplicate fail the upsert,
+// and so every sync; reopening recreates it as a plain index with the same
+// expression, after which the duplicate is recorded as a violation instead.
 func TestLegacyUniqueIndexBlocksUpsertsUntilMigrated(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
 	store, err := Open(path)
@@ -273,14 +334,18 @@ func TestLegacyUniqueIndexBlocksUpsertsUntilMigrated(t *testing.T) {
 	if def := queryString(t, store.DB(), `SELECT sql FROM sqlite_master WHERE name = 'idx_collection_users_by_email'`); def != `CREATE INDEX "idx_collection_users_by_email" ON "collection_users" (json_extract(payload, '$.email'))` {
 		t.Fatalf("unexpected migrated definition %q", def)
 	}
-	full := indexapp.ViolationScope{DocIDs: []string{"u2"}}
-	writeDocs(t, store, "users", []domain.IndexSpec{emailUnique}, map[string]string{"u2": `{"email":"a@x"}`}, &full)
+	incremental := indexapp.ViolationScope{DocIDs: []string{"u2"}}
+	writeDocs(t, store, "users", []domain.IndexSpec{emailUnique()}, map[string]string{"u2": `{"email":"a@x"}`}, &incremental)
 	got := violations(t, store, "users")
 	if len(got) != 1 || got[0].key != `["a@x"]` || got[0].docs != `["u1","u2"]` {
 		t.Fatalf("expected the duplicate to be recorded, got %+v", got)
 	}
 }
 
+// TestOpenRemigratesUniqueIndexesCreatedByOlderBinaries checks that a
+// sidecar already at the current version is migrated again when an older
+// binary sharing it created a UNIQUE index for a spec, and that a UNIQUE
+// index the user created stays unique.
 func TestOpenRemigratesUniqueIndexesCreatedByOlderBinaries(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
 	store, err := Open(path)
@@ -302,6 +367,10 @@ func TestOpenRemigratesUniqueIndexesCreatedByOlderBinaries(t *testing.T) {
 	}
 }
 
+// TestEnsureIndexesRebuildsOnlyChangedDefinitions checks that an index is
+// rebuilt only when its statement changes: the same fields, unique or not,
+// keep the index (same root page), and edited fields rebuild it. A rebuild
+// on every sync would sort the whole table each time.
 func TestEnsureIndexesRebuildsOnlyChangedDefinitions(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{})
 	spec := domain.IndexSpec{Name: "by_org", Fields: []string{"org"}}
@@ -325,9 +394,14 @@ func TestEnsureIndexesRebuildsOnlyChangedDefinitions(t *testing.T) {
 	}
 }
 
+// TestUniqueViolationsAreTrackedIncrementally checks that incremental
+// refreshes, which name only the documents that changed, keep the recorded
+// violations exact: a key that gains a document keeps its detected_at, a
+// key whose documents move away or are deleted is resolved, and missing or
+// null keys never collide.
 func TestUniqueViolationsAreTrackedIncrementally(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{})
-	specs := []domain.IndexSpec{emailUnique}
+	specs := []domain.IndexSpec{emailUnique()}
 	full := indexapp.ViolationScope{Full: true}
 	ctx := context.Background()
 
@@ -374,6 +448,9 @@ func TestUniqueViolationsAreTrackedIncrementally(t *testing.T) {
 	}
 }
 
+// TestUniqueViolationsCompositeKeysAndSpecChanges checks that a composite
+// key collides only when every field matches and none is missing, and that
+// a full refresh prunes the violations of a spec that is no longer unique.
 func TestUniqueViolationsCompositeKeysAndSpecChanges(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{})
 	composite := domain.IndexSpec{Name: "by_org_slug", Fields: []string{"org", "slug"}, Unique: true}
@@ -400,10 +477,13 @@ func TestUniqueViolationsCompositeKeysAndSpecChanges(t *testing.T) {
 	}
 }
 
+// TestResetClearsUniqueViolations checks that a reset empties
+// ledger_index_violations along with the rest, so a rebuild starts from no
+// recorded duplicate.
 func TestResetClearsUniqueViolations(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{})
 	full := indexapp.ViolationScope{Full: true}
-	writeDocs(t, store, "users", []domain.IndexSpec{emailUnique}, map[string]string{"u1": `{"email":"a"}`, "u2": `{"email":"a"}`}, &full)
+	writeDocs(t, store, "users", []domain.IndexSpec{emailUnique()}, map[string]string{"u1": `{"email":"a"}`, "u2": `{"email":"a"}`}, &full)
 	if err := store.Reset(context.Background()); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
@@ -412,11 +492,15 @@ func TestResetClearsUniqueViolations(t *testing.T) {
 	}
 }
 
+// TestDuplicateDetectionUsesTheExpressionIndex checks, through EXPLAIN QUERY
+// PLAN, that the duplicate detection of both scopes reads the expression
+// index of the spec and never scans the table, which keeps a refresh cheap
+// on a large collection.
 func TestDuplicateDetectionUsesTheExpressionIndex(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{})
-	writeDocs(t, store, "users", []domain.IndexSpec{emailUnique}, map[string]string{"u1": `{"email":"a"}`}, nil)
+	writeDocs(t, store, "users", []domain.IndexSpec{emailUnique()}, map[string]string{"u1": `{"email":"a"}`}, nil)
 	for _, scope := range []indexapp.ViolationScope{{Full: true}, {DocIDs: []string{"u1"}}} {
-		query, args, err := duplicateKeysQuery("users", "collection_users", emailUnique, scope)
+		query, args, err := duplicateKeysQuery("users", "collection_users", emailUnique(), scope)
 		if err != nil {
 			t.Fatalf("build query: %v", err)
 		}
@@ -506,8 +590,13 @@ func TestSyncCommitsWhileAReaderHoldsASnapshot(t *testing.T) {
 	})
 }
 
-// openReader opens the database like an external reader (a desktop app, sqlite3):
-// a separate connection without busy_timeout.
+// openReader opens the database like an external reader (a desktop app,
+// sqlite3): a separate connection without busy_timeout. Unlike
+// openSnapshotTestDB of snapshot_test.go it opens the plain path, as such a
+// reader does. The database closes when the test ends; a failure to open
+// fails the test.
+//
+// Time: O(1) | Space: O(1): sql.Open connects lazily.
 func openReader(t *testing.T, path string) *sql.DB {
 	t.Helper()
 	reader, err := sql.Open("sqlite", path)
@@ -519,6 +608,12 @@ func openReader(t *testing.T, path string) *sql.DB {
 	return reader
 }
 
+// holdReadSnapshot begins a read transaction on a connection of reader and
+// runs query in it, so that the connection holds a read snapshot (WAL) or a
+// shared lock (rollback journal) until the test commits or closes it. The
+// connection closes when the test ends; any error fails the test.
+//
+// Time: O(q) | Space: O(1), where q is the cost of query.
 func holdReadSnapshot(t *testing.T, reader *sql.DB, query string) *sql.Conn {
 	t.Helper()
 	ctx := context.Background()
@@ -537,6 +632,10 @@ func holdReadSnapshot(t *testing.T, reader *sql.DB, query string) *sql.Conn {
 	return conn
 }
 
+// TestWriterWaitsForAConcurrentWriter checks that Begin waits for another
+// connection that holds the write lock, thanks to the busy timeout and the
+// immediate lock, instead of failing at once with SQLITE_BUSY: two syncs, or
+// a sync and a checkpoint, queue instead of failing.
 func TestWriterWaitsForAConcurrentWriter(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "index.db")

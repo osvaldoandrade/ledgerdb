@@ -23,13 +23,18 @@ const snapshotDocID = "doc-snapshot"
 
 // BenchmarkSnapshotCompaction measures end-to-end snapshot compaction across
 // varying patch-chain depths. Each subtest pre-populates a fresh repo with a
-// single doc patched N times and then times the maintenance snapshot service.
-// Seeding and the snapshot write use relaxed durability, so the benchmark
-// times the chain walk and the snapshot, not device flushes.
+// single doc patched depth times and then times the maintenance snapshot
+// service. Seeding and the snapshot write use relaxed durability, so the
+// benchmark times the chain walk and the snapshot, not device flushes. It
+// reports the median latency of the snapshots (p50-ms); the performance
+// gate compares depth=5 and depth=50 (bench/gate.conf), and depth=500 is
+// for local runs.
 //
-// Note: ledgerdbsdk does not currently expose a Snapshot method
-// (TODO(#27): promote maintenanceapp.SnapshotService to the SDK). The bench
-// wires the same in-module service the CLI uses so it can still run today.
+// Note: ledgerdbsdk does not currently expose a Snapshot method (TODO:
+// promote maintenanceapp.SnapshotService to the SDK). The bench wires the
+// same in-module service the CLI uses (newSnapshotService) so it can still
+// run today. The benchmark answers issue #27, which asked for the varying
+// chain depths.
 func BenchmarkSnapshotCompaction(b *testing.B) {
 	for _, depth := range []int{5, 50, 500} {
 		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {
@@ -72,6 +77,13 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 	}
 }
 
+// newSnapshotService builds `maintenance snapshot` as the CLI's composition
+// root does (wire.Process.SnapshotService), for repositories of the given
+// history mode, on a store of gitRuntime with relaxed durability, so the
+// benchmark times the chain walk and the snapshot write, not a device
+// flush.
+//
+// Time: O(1) | Space: O(1).
 func newSnapshotService(history domain.HistoryMode) *maintenanceapp.SnapshotService {
 	store := gitRuntime.NewStore(gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
 	return maintenanceapp.NewSnapshotService(

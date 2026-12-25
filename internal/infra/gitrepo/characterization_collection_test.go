@@ -14,7 +14,9 @@ import (
 )
 
 // charFileMode returns the permission bits of the slash separated path rel
-// below root.
+// below root, and fails the test when it cannot stat it.
+//
+// Time: O(1) | Space: O(1): one stat call.
 func charFileMode(t *testing.T, root, rel string) os.FileMode {
 	t.Helper()
 	info, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
@@ -25,7 +27,11 @@ func charFileMode(t *testing.T, root, rel string) os.FileMode {
 }
 
 // charModeOf returns the permission bits a new file gets in this process when
-// it is created with mode, that is, mode without the bits of the umask.
+// it is created with mode, that is, mode without the bits of the umask. It
+// probes by creating an empty file in a temporary directory of t, so the
+// expected modes follow the umask of the machine that runs the tests.
+//
+// Time: O(1) | Space: O(1): one file created and one stat call.
 func charModeOf(t *testing.T, mode os.FileMode) os.FileMode {
 	t.Helper()
 	dir := t.TempDir()

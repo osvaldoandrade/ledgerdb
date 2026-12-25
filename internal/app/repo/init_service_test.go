@@ -11,14 +11,20 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// fakeClock is a Clock that reports now, the creation time of the manifest
+// init writes.
 type fakeClock struct {
 	now time.Time
 }
 
+// Now returns the clock's instant.
 func (f fakeClock) Now() time.Time {
 	return f.now
 }
 
+// fakeRepoStore is a Store that logs the order of its calls ("init",
+// "manifest", "remote"), keeps the arguments of each, and fails a call
+// whose error a test sets. Not safe for concurrent use.
 type fakeRepoStore struct {
 	initPath     string
 	manifestPath string
@@ -32,12 +38,15 @@ type fakeRepoStore struct {
 	calls        []string
 }
 
+// Init logs the call, keeps path and returns initErr.
 func (f *fakeRepoStore) Init(ctx context.Context, path string) error {
 	f.calls = append(f.calls, "init")
 	f.initPath = path
 	return f.initErr
 }
 
+// WriteManifest logs the call, keeps path and manifest (also when it fails)
+// and returns manifestErr.
 func (f *fakeRepoStore) WriteManifest(ctx context.Context, path string, manifest domain.Manifest) error {
 	f.calls = append(f.calls, "manifest")
 	f.manifestPath = path
@@ -45,6 +54,7 @@ func (f *fakeRepoStore) WriteManifest(ctx context.Context, path string, manifest
 	return f.manifestErr
 }
 
+// SetRemote logs the call, keeps its arguments and returns remoteErr.
 func (f *fakeRepoStore) SetRemote(ctx context.Context, path, name, url string) error {
 	f.calls = append(f.calls, "remote")
 	f.remotePath = path
@@ -53,6 +63,8 @@ func (f *fakeRepoStore) SetRemote(ctx context.Context, path, name, url string) e
 	return f.remoteErr
 }
 
+// TestInitDefaultsName checks that a repository created without a name is
+// named after its directory, and that the manifest is dated by the clock.
 func TestInitDefaultsName(t *testing.T) {
 	store := &fakeRepoStore{}
 	now := time.Date(2026, 1, 11, 9, 0, 0, 0, time.UTC)
@@ -71,6 +83,8 @@ func TestInitDefaultsName(t *testing.T) {
 	}
 }
 
+// TestInitUsesProvidedName checks that a name given in the options becomes
+// the name in the manifest.
 func TestInitUsesProvidedName(t *testing.T) {
 	store := &fakeRepoStore{}
 	now := time.Date(2026, 1, 11, 9, 0, 0, 0, time.UTC)
@@ -85,6 +99,8 @@ func TestInitUsesProvidedName(t *testing.T) {
 	}
 }
 
+// TestInitRequiresPath checks that a blank path is refused with
+// paths.ErrRepoPathRequired.
 func TestInitRequiresPath(t *testing.T) {
 	store := &fakeRepoStore{}
 	svc := NewInitService(store, fakeClock{now: time.Now().UTC()})
@@ -95,6 +111,8 @@ func TestInitRequiresPath(t *testing.T) {
 	}
 }
 
+// TestInitStopsOnInitError checks that a repository that cannot be created
+// gets no manifest, and that the store's error reaches the caller.
 func TestInitStopsOnInitError(t *testing.T) {
 	initErr := errors.New("init failed")
 	store := &fakeRepoStore{initErr: initErr}
@@ -109,6 +127,8 @@ func TestInitStopsOnInitError(t *testing.T) {
 	}
 }
 
+// TestInitSetsRemote checks that a remote URL in the options is added, after
+// the manifest, as the remote "origin".
 func TestInitSetsRemote(t *testing.T) {
 	store := &fakeRepoStore{}
 	svc := NewInitService(store, fakeClock{now: time.Now().UTC()})

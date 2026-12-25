@@ -126,8 +126,9 @@ func charGitDirCalls() []charCall {
 //
 //   - the store, format detection and the doctor's history walks say
 //     "open git repo: repository does not exist", which matches
-//     git.ErrRepositoryNotExists (LoadManifest tests for it to fall back to
-//     the defaults outside a repository);
+//     git.ErrRepositoryNotExists (the manifest resolution behind LoadManifest
+//     and ResolveManifest tests for it to fall back to the defaults outside a
+//     repository);
 //   - maintenance, the doctor's inspection and ReadMainHead say
 //     "<path> is not a git repository", which matches nothing.
 //
@@ -241,8 +242,9 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 // sentinel and text.
 //
 // Callers tell "no such document" from a failure by these: the put service
-// creates the document on an empty head hash, get maps ErrDocNotFound to an
-// exit code. A refactor must not wrap, reword or swap them.
+// creates the document on an empty head hash, and the CLI maps
+// doc.ErrDocNotFound to an exit code of its own. A refactor must not wrap,
+// reword or swap them.
 func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 	ctx := context.Background()
 	const absent = "documents/users/DOC_absent"
@@ -524,7 +526,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	if moves := charReflog(t, repo, "refs/heads/main", started); len(moves) != 1 {
 		t.Errorf("a write that lost wrote to the reflog of main: %+v", moves)
 	}
-	charEqualStrings(t, "repository directory after the lost writes", charListing(t, repo), charWrittenListing)
+	charEqualStrings(t, "repository directory after the lost writes", charListing(t, repo), charWrittenListing())
 
 	// The same write goes through once nothing is in its way.
 	if _, err := store.PutTx(ctx, update(head)); err != nil {
@@ -533,9 +535,10 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 }
 
 // TestCharacterizationBusyRepositoryErrors pins the error of an operation
-// that could not get the repository lock in time: ErrRepoBusy itself for a
-// write, for gc and for the maintenance lock, and a wrapped one, with its
-// text, for a maintenance run, which also leaves the previous record alone.
+// that could not get the repository lock in time: domain.ErrRepoBusy itself
+// for a write, for gc and for the maintenance lock, and a wrapped one, with
+// its text, for a maintenance run, which also leaves the previous record
+// alone.
 //
 // The lock timeouts are fields of the runtime that the tests shorten; a
 // refactor that moves them again must keep the error and that a write
@@ -543,7 +546,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	const busy = "repository is busy (maintenance or another writer holds the lock)"
 	if domain.ErrRepoBusy.Error() != busy {
-		t.Fatalf("ErrRepoBusy says %q", domain.ErrRepoBusy.Error())
+		t.Fatalf("domain.ErrRepoBusy says %q", domain.ErrRepoBusy.Error())
 	}
 	shortenLockTimeout(t, &testRuntime.writeLockTimeout)
 	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
@@ -558,7 +561,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	}
 	tx := putTxDoc("b", 2)
 	if _, err := store.PutTx(ctx, buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)); err != domain.ErrRepoBusy {
-		t.Errorf("PutTx during maintenance: %v; want ErrRepoBusy itself", err)
+		t.Errorf("PutTx during maintenance: %v; want domain.ErrRepoBusy itself", err)
 	}
 	if now := charPacks(t, repo); len(now) != len(packs) {
 		t.Errorf("a write refused as busy left a pack")
@@ -577,10 +580,10 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	}
 	// Without a prune expiry gc asks for the lock before it runs git.
 	if err := store.RunGC(ctx, repo, ""); err != domain.ErrRepoBusy {
-		t.Errorf("RunGC during a write: %v; want ErrRepoBusy itself", err)
+		t.Errorf("RunGC during a write: %v; want domain.ErrRepoBusy itself", err)
 	}
 	if _, err := maintainer.LockExclusive(ctx, repo, 20*time.Millisecond); err != domain.ErrRepoBusy {
-		t.Errorf("Maintainer.LockExclusive during a write: %v; want ErrRepoBusy itself", err)
+		t.Errorf("Maintainer.LockExclusive during a write: %v; want domain.ErrRepoBusy itself", err)
 	}
 	service := maintenanceapp.NewRunService(maintainer, nil, &charTickingClock{step: time.Second})
 	_, err = service.Run(ctx, repo, maintenanceapp.RunOptions{LockTimeout: 20 * time.Millisecond})
@@ -601,9 +604,11 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 // up to two minutes for the writers; when the lock is released in time the
 // write simply goes through.
 //
-// The two timeouts are fields of the runtime that every test shortens, so no
-// other test would notice a runtime that leaves them at zero, which turns
-// every wait into an immediate "repository is busy".
+// The two timeouts are fields of the runtime, which the tests that need a
+// busy error shorten (shortenLockTimeout): this test and
+// TestNewRuntimeBehavesAsThePackageDid are what notice a runtime that leaves
+// them at zero, which turns every wait into an immediate "repository is
+// busy".
 func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 	if testRuntime.writeLockTimeout != 30*time.Second || testRuntime.gcLockTimeout != 2*time.Minute {
 		t.Fatalf("lock timeouts are %v for a write and %v for gc, want 30s and 2m", testRuntime.writeLockTimeout, testRuntime.gcLockTimeout)
@@ -648,8 +653,9 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 // adapter rejects, with the values named in the text, and the one it does not
 // reject.
 //
-//   - An unknown durability fails every write with ErrInvalidDurability,
-//     before the repository is looked at; reads through the same store work.
+//   - An unknown durability fails every write with
+//     domain.ErrInvalidDurability, before the repository is looked at; reads
+//     through the same store work.
 //   - An unknown conflict policy fails a sync with
 //     domain.ErrInvalidConflictPolicy, before the repository is looked at.
 //   - A name outside refs/ledgerdb/, or an id that is not one, is refused by
@@ -722,8 +728,8 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 }
 
 // TestCharacterizationPruneExpiryError pins the error of a gc whose prune
-// expiry git cannot read as a date: ErrInvalidPrune, with the value and what
-// to write instead. It is found before the lock is asked for.
+// expiry git cannot read as a date: domain.ErrInvalidPrune, with the value
+// and what to write instead. It is found before the lock is asked for.
 func TestCharacterizationPruneExpiryError(t *testing.T) {
 	requireGit(t)
 	store, repo := charRepoWithDocs(t, "a")

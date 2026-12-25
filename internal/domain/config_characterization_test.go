@@ -159,8 +159,10 @@ func TestParseHistoryModeValuesAndErrors(t *testing.T) {
 // valid layout is returned as it is and everything else, the empty value and
 // a valid word with a space or in another case included, becomes the default
 // "sharded" without an error. Unlike ParseStreamLayout it does not trim. The
-// path functions rely on it, so a refactor that made it trim, or fall back to
-// flat, would change the path of documents.
+// constructors of the document use cases (doc.NewGetService, NewLogService,
+// and the write services through newWriter) and the SDK run the layout they
+// are given through it before any path is computed, so a refactor that made
+// it trim, or fall back to flat, would change the path of documents.
 func TestNormalizeStreamLayout(t *testing.T) {
 	tests := []struct{ in, want StreamLayout }{
 		{"flat", "flat"},

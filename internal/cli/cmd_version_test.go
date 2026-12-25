@@ -12,7 +12,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// setBuildInfo stands in for the -X linker flags release builds pass.
+// setBuildInfo stands in for the -X linker flags release builds pass: it
+// sets the version, commit and date of buildinfo for the rest of the test
+// and restores the previous values when the test ends.
+//
+// Requires: a test that does not run in parallel with others, since the
+// values are package variables every command reads.
 func setBuildInfo(t *testing.T, version, commit, date string) {
 	t.Helper()
 	savedVersion, savedCommit, savedDate := buildinfo.Version, buildinfo.Commit, buildinfo.Date
@@ -22,6 +27,10 @@ func setBuildInfo(t *testing.T, version, commit, date string) {
 	buildinfo.Version, buildinfo.Commit, buildinfo.Date = version, commit, date
 }
 
+// TestVersionCommandReportsLinkerValues checks that version prints the
+// values stamped at link time, as a JSON object with exactly the keys
+// version, commit and date, and as three "Key: value" lines: the build that
+// a bug report names.
 func TestVersionCommandReportsLinkerValues(t *testing.T) {
 	isolateCLIEnv(t)
 	const commit = "0123456789abcdef0123456789abcdef01234567"
@@ -47,6 +56,8 @@ func TestVersionCommandReportsLinkerValues(t *testing.T) {
 	}
 }
 
+// TestVersionFlagMatchesVersionCommand checks that --version prints the
+// version alone, the same value the version command reports.
 func TestVersionFlagMatchesVersionCommand(t *testing.T) {
 	isolateCLIEnv(t)
 	setBuildInfo(t, "v1.2.3", "abc", "2026-12-20T10:00:00Z")
@@ -57,6 +68,9 @@ func TestVersionFlagMatchesVersionCommand(t *testing.T) {
 	}
 }
 
+// TestWriteVersionKeepsUnknownFields checks the output of a build whose
+// commit and date are unknown: the JSON keeps both keys with empty values,
+// so callers never probe for them, and the text says "(unknown)".
 func TestWriteVersionKeepsUnknownFields(t *testing.T) {
 	info := buildinfo.Info{Version: "dev"}
 
@@ -77,6 +91,9 @@ func TestWriteVersionKeepsUnknownFields(t *testing.T) {
 	}
 }
 
+// TestVersionCommandIgnoresRepository checks that version runs where the
+// manifest of --repo cannot be read, where status fails: it reads no
+// repository, so it answers wherever it is run.
 func TestVersionCommandIgnoresRepository(t *testing.T) {
 	isolateCLIEnv(t)
 	setBuildInfo(t, "v1.2.3", "abc", "2026-12-20T10:00:00Z")
@@ -96,6 +113,8 @@ func TestVersionCommandIgnoresRepository(t *testing.T) {
 	}
 }
 
+// runWriteVersion returns what writeVersion prints for info, as JSON or as
+// text, and fails the test when it returns an error.
 func runWriteVersion(t *testing.T, info buildinfo.Info, asJSON bool) string {
 	t.Helper()
 	var out bytes.Buffer

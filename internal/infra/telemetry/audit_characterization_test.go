@@ -19,17 +19,21 @@ import (
 
 // Characterization tests of the audit log (audit.go). They pin the bytes
 // `index watch --audit-log` writes, when they reach the file, and how the log
-// is opened and closed, so that moving the file handling to an adapter cannot
-// change what a consumer of the log reads.
+// is opened and closed, so that a refactor of the file handling cannot change
+// what a consumer of the log reads.
 
 // charAuditClock starts in a zone that is not UTC, on an instant with
-// nanoseconds, so the conversion and the precision of "ts" both show.
+// nanoseconds, so the conversion and the precision of "ts" both show. Each
+// call returns a clock of its own.
 func charAuditClock() *fakeClock {
 	return &fakeClock{now: time.Date(2023, 11, 14, 22, 13, 20, 123456789, time.FixedZone("UTC+3", 3*60*60))}
 }
 
 // charAuditFile opens an audit logger on a new file under t.TempDir and
-// closes it when the test ends, whatever the test did with it.
+// closes it when the test ends, whatever the test did with it. It fails the
+// test when the logger cannot be created.
+//
+// Time: O(1) | Space: O(1): one file is created, and closed at the end.
 func charAuditFile(t *testing.T) (*AuditLogger, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -43,6 +47,8 @@ func charAuditFile(t *testing.T) (*AuditLogger, string) {
 
 // charReadFile returns the content of the file at path and fails the test
 // when it cannot be read.
+//
+// Time: O(n) | Space: O(n), where n is the size of the file.
 func charReadFile(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -57,6 +63,10 @@ func charReadFile(t *testing.T, path string) string {
 // and when the time is up it looks once more after a pause, in case the
 // whole process was stalled and the goroutine it waits for is only now
 // getting to run.
+//
+// Time: O(w/δ · c) | Space: O(1), where w is the time until done reports
+// true (ten seconds and a pause at most), δ the polling interval of 2 ms
+// and c the cost of one call of done.
 func charWaitFor(t *testing.T, what string, done func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

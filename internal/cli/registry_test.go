@@ -7,8 +7,12 @@ import (
 )
 
 // The command table of newRootCmd replaced the registry that commands filled
-// from init functions; these tests keep pinning what the registry promised.
+// from init functions; these tests keep pinning what the registry promised,
+// now through attachCommands, which builds the tree from the table.
 
+// TestRegisteredCommandsAttachUnderParent checks that a subcommand of the
+// table is attached under its parent: maintenance run in the tree of
+// newRootCmd, and an entry of a table of the test's own.
 func TestRegisteredCommandsAttachUnderParent(t *testing.T) {
 	root := newRootCmd(Deps{})
 	if found, _, err := root.Find([]string{"maintenance", "run"}); err != nil || found == nil || found.Name() != "run" {
@@ -27,6 +31,9 @@ func TestRegisteredCommandsAttachUnderParent(t *testing.T) {
 	}
 }
 
+// TestRegisteredCommandUnknownParentPanics checks that an entry whose parent
+// is not a top-level command panics when the tree is built: a programming
+// error every test that builds the tree then catches.
 func TestRegisteredCommandUnknownParentPanics(t *testing.T) {
 	defer func() {
 		if recover() == nil {

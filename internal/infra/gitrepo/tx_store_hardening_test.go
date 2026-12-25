@@ -25,6 +25,18 @@ import (
 
 // requireGit skips tests that shell out to the git CLI and isolates them from
 // the developer's global/system git configuration.
+//
+// Guarantees: for the rest of the test, every git the test runs, directly or
+// through the store, reads neither ~/.gitconfig nor the system file
+// (GIT_CONFIG_GLOBAL is the null device, GIT_CONFIG_NOSYSTEM is set), so a
+// developer's init.defaultRefFormat, signing or template settings cannot
+// change what git writes. t.Setenv restores both at the end of the test.
+// Requires: a test that does not call t.Parallel (t.Setenv panics there).
+// Why apart from requireGitOnPath: folding the two together would change
+// the environment of the tests that use the other one.
+//
+// Time: O(p) | Space: O(1), where p is the number of directories on PATH,
+// which exec.LookPath searches.
 func requireGit(tb testing.TB) {
 	tb.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -34,7 +46,31 @@ func requireGit(tb testing.TB) {
 	tb.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 }
 
+// requireGitOnPath skips the test when the git binary is not on PATH, and
+// changes nothing else: unlike requireGit it leaves the environment alone,
+// so the git these tests run reads the developer's configuration as it
+// always did.
+//
+// Time: O(p) | Space: O(1), where p is the number of directories on PATH,
+// which exec.LookPath searches.
+func requireGitOnPath(tb testing.TB) {
+	tb.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		tb.Skip("git binary not available")
+	}
+}
+
 // gitFsck fails the test when git reports a broken or corrupt repository.
+//
+// It runs `git -C repoDir fsck --no-dangling` followed by args (--full,
+// --strict, --connectivity-only, ...): dangling objects, which writes and
+// compactions leave until gc prunes them, are not reported.
+// Requires: git on PATH (the caller ran requireGit or requireGitOnPath).
+// Fails the test with t.Fatalf, showing git's output, when git exits with an
+// error.
+//
+// Time: O(R) | Space: O(1), plus git's, where R is the size of the objects
+// git checks: every object with --full, the reachable ones otherwise.
 func gitFsck(tb testing.TB, repoDir string, args ...string) {
 	tb.Helper()
 	cmdArgs := append([]string{"-C", repoDir, "fsck", "--no-dangling"}, args...)
@@ -44,7 +80,16 @@ func gitFsck(tb testing.TB, repoDir string, args ...string) {
 	}
 }
 
-// countMainCommits walks first parents from refs/heads/main.
+// countMainCommits returns the number of commits on the first-parent chain
+// of refs/heads/main, read through the handle testRuntime caches, so it sees
+// what every store of testRuntime wrote. Each write of the ledger adds one
+// commit there, so it counts writes.
+//
+// Requires: main exists; the test fails with t.Fatalf otherwise, or when a
+// commit cannot be read.
+//
+// Time: O(p·log p + c) | Space: O(p), where p is the number of files in
+// objects/pack (acquireRepo lists them) and c the number of commits.
 func countMainCommits(tb testing.TB, repoDir string) int {
 	tb.Helper()
 	repo, release, err := testRuntime.acquireRepo(repoDir)
@@ -74,6 +119,11 @@ func countMainCommits(tb testing.TB, repoDir string) int {
 // TestPutTxConcurrentFirstWritesLoseNothing reproduces the first-write race:
 // with no refs/heads/main every writer used to set the ref without any
 // compare-and-swap, so concurrent first writes silently replaced each other.
+//
+// Eight writers, each as a process of its own (simulateIndependentProcesses),
+// write a new document each into a repository without main: a writer may
+// lose with domain.ErrHeadChanged, but every acknowledged write must stay
+// readable, and main must hold exactly one commit per acknowledged write.
 func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
@@ -144,6 +194,11 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 // TestPutTxGCDuringWriteKeepsObjects reproduces the gc race: `git gc
 // --prune=now` used to run without coordination, deleting the loose objects of
 // an in-flight write right before the write pointed refs/heads/main at them.
+//
+// The write is parked right before it moves main (the beforeRefUpdate hook)
+// while gc starts: gc must wait for the writer's shared lock, and once the
+// write resumes both succeed, the repository is connected and the new
+// document reads back.
 func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
@@ -214,6 +269,10 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 
 // TestPutTxGCStressNeverBreaksConnectivity runs gc with --prune=now in a loop
 // while writers commit, then checks that nothing reachable is missing.
+//
+// Three writers, each as a process of its own, make 15 writes each; a write
+// may lose with domain.ErrHeadChanged, but no write and no gc may fail
+// otherwise. Skipped under -short.
 func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("gc stress skipped under -short")
@@ -281,6 +340,13 @@ func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 
 // barrierWriteStore parks every PutTx until `parties` writers arrived, so
 // concurrent read-modify-write cycles are forced to interleave.
+//
+// It stands for the doc.WriteStore of the use cases; every other method is
+// the wrapped store's. Each writer has read the document before it reaches
+// the barrier, so all of them write on the same head.
+// Concurrency: safe for concurrent use: mu guards arrived, and release is
+// closed once, by the writer that arrives last. Fewer than parties writers
+// wait until their context ends.
 type barrierWriteStore struct {
 	*Store
 	mu      sync.Mutex
@@ -289,10 +355,19 @@ type barrierWriteStore struct {
 	release chan struct{}
 }
 
+// newBarrierWriteStore returns a barrierWriteStore over store that lets its
+// writers through once parties of them called PutTx.
 func newBarrierWriteStore(store *Store, parties int) *barrierWriteStore {
 	return &barrierWriteStore{Store: store, parties: parties, release: make(chan struct{})}
 }
 
+// PutTx waits at the barrier, then writes through the wrapped store.
+//
+// Errors: ctx.Err() when ctx ends before the barrier opens; the store's
+// errors otherwise.
+// Concurrency: takes b.mu to count the arrival, never while it waits.
+//
+// Time: O(1) | Space: O(1), plus the wait and the cost of Store.PutTx.
 func (b *barrierWriteStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, error) {
 	b.mu.Lock()
 	b.arrived++
@@ -308,17 +383,29 @@ func (b *barrierWriteStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.P
 	return b.Store.PutTx(ctx, write)
 }
 
+// newTestPatchService returns the patch use case wired with the real codecs
+// (canonical JSON, TxV3, JSON Patch, SHA-256), the wall clock and a ULID
+// generator, in the sharded layout and the given history mode, over the
+// given stores: what the CLI runs, with stores a test may wrap.
+//
+// Concurrency: the service serves one goroutine at a time (its ULID
+// generator does); concurrent writers each make one.
 func newTestPatchService(write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.PatchService {
 	return doc.NewPatchService(write, read, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
 		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(),
 		domain.StreamLayoutSharded, mode)
 }
 
+// newTestPutService returns the put use case wired like newTestPatchService,
+// over write. It serves one goroutine at a time, like newTestPatchService.
 func newTestPutService(write doc.WriteStore, mode domain.HistoryMode) *doc.PutService {
 	return doc.NewPutService(write, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{},
 		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, mode)
 }
 
+// newTestGetService returns the get use case with the real decoders over
+// read, in the sharded layout. Its codecs keep no state, so it is safe for
+// concurrent use whenever read is (a Store is).
 func newTestGetService(read doc.ReadStore) *doc.GetService {
 	return doc.NewGetService(read, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
 }

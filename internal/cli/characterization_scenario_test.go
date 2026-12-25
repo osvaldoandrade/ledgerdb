@@ -17,6 +17,9 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
+// charTaskSchema is the JSON Schema the scenarios apply to the collection
+// tasks: it requires a title, which is what an enforced schema rejects in
+// TestCharacterizationLocalScenario.
 const charTaskSchema = `{
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
@@ -28,18 +31,8 @@ const charTaskSchema = `{
 }
 `
 
-// charEitherAdded hides which of the two added documents "diff --limit 1"
-// lists.
-var charEitherAdded = charRule{regexp.MustCompile(`(?m)^    - t[34]$`), "    - <t3 or t4>"}
-
-// charEitherHash hides the hash "diff --json" reports for t3, whose last
-// transaction is a patch.
-var charEitherHash = charRule{
-	regexp.MustCompile(`("doc_id": "t3",\s+"to_hash": ")[0-9a-f]{64}"`),
-	`${1}<the patch or the state entry>"`,
-}
-
 // charManifestFraction matches a created_at with a fraction of a second.
+// Read-only; compiled once for every charInit.
 var charManifestFraction = regexp.MustCompile(`(?m)^created_at: .*\.[0-9]+Z$`)
 
 // charInit records "ledgerdb init" and the db.yaml it writes.
@@ -49,6 +42,9 @@ var charManifestFraction = regexp.MustCompile(`(?m)^created_at: .*\.[0-9]+Z$`)
 // files pin it as <rfc3339nano>. Once in a million runs the clock reads a
 // whole second and the fraction disappears; the repository is then created
 // again, so that the tests do not depend on that coincidence.
+//
+// Time: O(k·i) | Space: O(m), where k ≤ 5 is the number of attempts (almost
+// always one), i the cost of one init and m the size of db.yaml.
 func charInit(t *testing.T, tr *charTranscript, repo string, args ...string) {
 	t.Helper()
 	tr.attempt(func() bool {
@@ -70,7 +66,12 @@ func charInit(t *testing.T, tr *charTranscript, repo string, args ...string) {
 
 // charTxBlobs returns the git blob hash of each transaction file of a
 // document on refs/heads/main of a sharded repository, oldest first. These
-// are the hashes "git ls-tree" shows and "inspect blob" takes.
+// are the hashes "git ls-tree" shows and "inspect blob" takes. It fails the
+// test when the document has no transaction directory.
+//
+// Time: O(d + x) | Space: O(x), where d is the depth of the directory of the
+// document, one tree read per level, and x the number of its transaction
+// files.
 func charTxBlobs(t *testing.T, repo, collection, docID string) []string {
 	t.Helper()
 	tree, _ := contractMainTree(t, repo)
@@ -89,7 +90,11 @@ func charTxBlobs(t *testing.T, repo, collection, docID string) []string {
 	return hashes
 }
 
-// charMainFiles lists the files of the tree of refs/heads/main.
+// charMainFiles lists the files of the tree of refs/heads/main, one path a
+// line, sorted, and fails the test when the tree cannot be walked.
+//
+// Time: O(f·log f) | Space: O(f), where f is the number of files of the tree,
+// which it walks and sorts.
 func charMainFiles(t *testing.T, repo string) string {
 	t.Helper()
 	tree, _ := contractMainTree(t, repo)
@@ -113,10 +118,11 @@ func charMainFiles(t *testing.T, repo string) string {
 // version. Where the JSON output of a command is not part of the contract
 // tests, the step is repeated with --json.
 //
-// None of these needs the git binary. The refactor moves the construction of
-// every use case out of internal/cli: a service built with the wrong layout,
-// history mode, clock or store, or a result rendered by a different writer,
-// changes a line of this transcript.
+// None of these needs the git binary. Every use case comes from the
+// composition root (internal/wire, through Deps), configured with the
+// Config of the invocation: a service built with the wrong layout, history
+// mode, clock or store, or a result rendered by a different writer, changes
+// a line of this transcript.
 func TestCharacterizationLocalScenario(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()
@@ -211,13 +217,18 @@ func TestCharacterizationLocalScenario(t *testing.T) {
 	// the files of documents/ and of state/, and breaks a tie on the time by
 	// the larger hash. After a patch the two files differ and share their
 	// time, so to_hash of t3 is the hash of the patch in one run and the hash
-	// of the state entry in another.
-	tr.step("diff between a commit and main, --json", 0, []charRule{charEitherHash},
+	// of the state entry in another. eitherHash hides which.
+	eitherHash := charRule{
+		regexp.MustCompile(`("doc_id": "t3",\s+"to_hash": ")[0-9a-f]{64}"`),
+		`${1}<the patch or the state entry>"`,
+	}
+	tr.step("diff between a commit and main, --json", 0, []charRule{eitherHash},
 		"--repo", repo, "--json", "diff", base, "main")
 	// Pinned as is: --limit keeps the documents the diff happens to visit
 	// first, not the first by id, so which of t3 and t4 is listed changes from
-	// run to run. Only the counts are stable.
-	tr.step("diff --limit caps the documents listed", 0, []charRule{charEitherAdded},
+	// run to run. Only the counts are stable. eitherAdded hides which.
+	eitherAdded := charRule{regexp.MustCompile(`(?m)^    - t[34]$`), "    - <t3 or t4>"}
+	tr.step("diff --limit caps the documents listed", 0, []charRule{eitherAdded},
 		"--repo", repo, "diff", base, "main", "--limit", "1")
 	run("diff --collection without changes", "diff", base, "main", "--collection", "other")
 	run("diff of a ref with itself", "diff", "main", "main")
@@ -327,10 +338,10 @@ func TestCharacterizationLocalScenario(t *testing.T) {
 // one; repair: 2 when it needs a format, 4 when it needs --force) and the
 // remedy each message names.
 //
-// These are the commands that must work on a repository the root hook cannot
-// open, each through a pre-run of its own (RootOptions.configure), and repair
-// reaches the git adapter through the composition root (the manifest repair
-// store of internal/wire).
+// These are the commands that must work on a repository the pre-run of the
+// root cannot open, each through a pre-run of its own
+// (RootOptions.configure), and repair reaches the git adapter through the
+// composition root (the manifest repair store of internal/wire).
 func TestCharacterizationRepairManifest(t *testing.T) {
 	charIsolate(t)
 	repo := filepath.Join(t.TempDir(), "ledger")
@@ -396,12 +407,16 @@ func TestCharacterizationRepairManifest(t *testing.T) {
 }
 
 // charBackupFraction matches the created_at of a backup.json that has a
-// fraction of a second.
+// fraction of a second. Read-only; compiled once for every
+// charBackupHasFraction.
 var charBackupFraction = regexp.MustCompile(`"created_at": "[^"]*\.[0-9]+Z"`)
 
 // charBackupHasFraction reports whether the archive records its creation time
 // with a fraction of a second. "backup verify" prints that time, pinned as
 // <rfc3339nano>; see charInit for the one run in a million where it has none.
+//
+// Time: O(a) | Space: O(m), where a is the size of the archive, read up to
+// backup.json (extractBackupEntry), and m the size of backup.json.
 func charBackupHasFraction(t *testing.T, archive string) bool {
 	t.Helper()
 	manifest, err := os.ReadFile(extractBackupEntry(t, archive, "backup.json"))
@@ -411,7 +426,10 @@ func charBackupHasFraction(t *testing.T, archive string) bool {
 	return charBackupFraction.Match(manifest)
 }
 
-// charOnlyFile returns the one entry of dir whose name matches pattern.
+// charOnlyFile returns the one entry of dir whose name matches pattern, and
+// fails the test when there is none or more than one.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries of dir.
 func charOnlyFile(t *testing.T, dir, pattern string) string {
 	t.Helper()
 	matches, err := filepath.Glob(filepath.Join(dir, pattern))
@@ -431,9 +449,9 @@ func charOnlyFile(t *testing.T, dir, pattern string) string {
 //
 // These commands are built from the most adapters (the git store, the
 // maintainer, the SQLite probe, the bundle writer, the clock, the build
-// version): the wiring the refactor moves into a composition root. A missing
-// or swapped dependency shows up here as a different number, strategy, note
-// or version line.
+// version), all wired by the composition root (internal/wire). A missing or
+// swapped dependency shows up here as a different number, strategy, note or
+// version line.
 func TestCharacterizationMaintenanceAndBackupScenario(t *testing.T) {
 	// full-cruft, the strategy of "maintenance run --full", needs git 2.37.
 	charRequireGit(t, 2, 37)
@@ -501,7 +519,13 @@ func TestCharacterizationMaintenanceAndBackupScenario(t *testing.T) {
 	run("maintenance gc --prune", "maintenance", "gc", "--prune", "now")
 	asJSON("maintenance gc --prune, --json", "maintenance", "gc", "--prune", "now")
 	asJSON("maintenance gc, --json", "maintenance", "gc")
-	durations := []charRule{charSizes, charMaintenanceTotal, charMaintenanceStep}
+	// The durations of "maintenance run": "in 81ms" on the first line, and
+	// the third column of each step line.
+	durations := []charRule{
+		charSizes,
+		{regexp.MustCompile(`(?m)^(Maintenance \S+ \(\S+\) in )\S+$`), "${1}<duration>"},
+		{regexp.MustCompile(`(?m)^(  \S+ +(?:ok|skipped|failed) +)[0-9][0-9a-zµ.]*`), "${1}<duration>"},
+	}
 	tr.step("maintenance run", 0, durations, "--repo", repo, "maintenance", "run")
 	asJSON("maintenance run, --json", "maintenance", "run")
 	// The plan commit of truncate is one loose object for the next run.
@@ -516,9 +540,11 @@ func TestCharacterizationMaintenanceAndBackupScenario(t *testing.T) {
 	// backup and restore with their default paths, which are relative to the
 	// current directory and named after the time.
 	stamp := regexp.MustCompile(`[0-9]{8}T[0-9]{6}Z`)
+	// bundleSize replaces the byte count of the git bundle in a backup.
+	bundleSize := []charRule{{regexp.MustCompile(`(?m)^(Bundle Size: )[0-9]+$`), "${1}<bytes>"}}
 	var defaultArchive string
 	tr.attempt(func() bool {
-		tr.step("backup to its default path", 0, []charRule{charBundleSize}, "--repo", repo, "backup")
+		tr.step("backup to its default path", 0, bundleSize, "--repo", repo, "backup")
 		defaultArchive = charOnlyFile(t, cwd, "ledgerdb-backup-*.tar.gz")
 		if !charBackupHasFraction(t, defaultArchive) {
 			if err := os.Remove(defaultArchive); err != nil {
@@ -542,7 +568,7 @@ func TestCharacterizationMaintenanceAndBackupScenario(t *testing.T) {
 	tr.setup("--repo", repo, "doc", "put", "tasks", "t3", "--payload", `{"title": "three"}`)
 	tr.setup("--repo", repo, "index", "sync", "--db", db, "--fetch=false")
 	tr.attempt(func() bool {
-		tr.step("backup --output --include-sidecar", 0, []charRule{charBundleSize},
+		tr.step("backup --output --include-sidecar", 0, bundleSize,
 			"--repo", repo, "backup", "--output", archive, "--include-sidecar", "--sidecar-path", db)
 		return charBackupHasFraction(t, archive)
 	})
@@ -577,8 +603,12 @@ func TestCharacterizationMaintenanceAndBackupScenario(t *testing.T) {
 	tr.finish()
 }
 
-// charRemote creates the bare repository that stands in for origin. A fetch
-// from, or a push to, a local path runs git-upload-pack and git-receive-pack.
+// charRemote creates at path the empty bare repository, with main as its
+// default branch, that stands in for origin. A fetch from, or a push to, a
+// local path runs git-upload-pack and git-receive-pack. It fails the test
+// when the repository cannot be created.
+//
+// Time: O(1) | Space: O(1): the few files of an empty bare repository.
 func charRemote(t *testing.T, path string) {
 	t.Helper()
 	if _, err := git.PlainInitWithOptions(path, &git.PlainInitOptions{
@@ -587,17 +617,6 @@ func charRemote(t *testing.T, path string) {
 	}); err != nil {
 		t.Fatalf("init remote: %v", err)
 	}
-}
-
-// charObjectCounts hides how many loose objects and packs a repository holds
-// once it has fetched: a fetch stores what the transport hands over, which is
-// not LedgerDB's to decide.
-var charObjectCounts = []charRule{
-	charSizes,
-	{regexp.MustCompile(`[0-9]+ loose objects`), "<n> loose objects"},
-	{regexp.MustCompile(`[0-9]+ packs`), "<n> packs"},
-	{regexp.MustCompile(`(?m)^(  Loose Objects: )[0-9]+$`), "${1}<n>"},
-	{regexp.MustCompile(`(?m)^(  Pack Count: )[0-9]+$`), "${1}<n>"},
 }
 
 // TestCharacterizationRemoteScenario pins the text output and the exit code
@@ -609,10 +628,12 @@ var charObjectCounts = []charRule{
 // and its resolution with theirs and with ours. stats and doctor report the
 // replication state along the way.
 //
-// sync, push and the automatic sync of writes use adapter types today
-// (gitrepo.SyncOptions, SyncResult, ConflictPolicy), which the refactor turns
-// into domain types, and the conflict is classified by naming a domain error:
-// a mapping slip changes a line, a field or the exit code pinned here.
+// sync, push and the automatic sync of writes reach origin through the
+// Remote port of the CLI, whose vocabulary is the domain's
+// (domain.SyncOptions, domain.SyncResult, domain.ConflictPolicy), and the
+// conflict is classified by the domain error it matches
+// (domain.ErrSyncConflict): a mapping slip changes a line, a field or the
+// exit code pinned here.
 //
 // The path of the clone is given here; TestCharacterizationCloneDefaultPath
 // pins the one clone derives from the URL.
@@ -624,6 +645,17 @@ func TestCharacterizationRemoteScenario(t *testing.T) {
 	a := filepath.Join(work, "a")
 	b := filepath.Join(work, "b")
 	charRemote(t, remote)
+
+	// objectCounts hides how many loose objects and packs a repository holds
+	// once it has fetched: a fetch stores what the transport hands over,
+	// which is not LedgerDB's to decide.
+	objectCounts := []charRule{
+		charSizes,
+		{regexp.MustCompile(`[0-9]+ loose objects`), "<n> loose objects"},
+		{regexp.MustCompile(`[0-9]+ packs`), "<n> packs"},
+		{regexp.MustCompile(`(?m)^(  Loose Objects: )[0-9]+$`), "${1}<n>"},
+		{regexp.MustCompile(`(?m)^(  Pack Count: )[0-9]+$`), "${1}<n>"},
+	}
 
 	tr := newCharTranscript(t, "remote_scenario")
 	tr.scrub.path("<origin>", remote)
@@ -646,8 +678,8 @@ func TestCharacterizationRemoteScenario(t *testing.T) {
 	onA("sync when origin already has everything", "sync")
 	tr.json("sync when origin already has everything, --json", "--repo", a, "--json", "sync")
 	onA("doc put --sync=false stays local", "--sync=false", "doc", "put", "users", "alice", "--payload", `{"v": 1}`)
-	tr.step("stats with a commit origin lacks", 0, charObjectCounts, "--repo", a, "stats")
-	tr.step("doctor with a commit origin lacks exits 1", doctorExitWarn, charObjectCounts, "--repo", a, "doctor")
+	tr.step("stats with a commit origin lacks", 0, objectCounts, "--repo", a, "stats")
+	tr.step("doctor with a commit origin lacks exits 1", doctorExitWarn, objectCounts, "--repo", a, "doctor")
 	onA("push publishes local commits", "push")
 	tr.json("push, --json", "--repo", a, "--json", "push")
 	tr.setup("--repo", a, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"v": 1}`)
@@ -680,7 +712,7 @@ func TestCharacterizationRemoteScenario(t *testing.T) {
 	// before the sync fails, so it exits 4 with the document stored locally.
 	tr.fails("doc put of another document while the conflict stands", ExitConflict, "--repo", a, "doc", "put", "users", "frank", "--payload", `{"v": 1}`)
 	onA("doc get of the document that put wrote", "--sync=false", "doc", "get", "users", "frank")
-	tr.step("doctor with diverged histories exits 1", doctorExitWarn, charObjectCounts, "--repo", a, "doctor")
+	tr.step("doctor with diverged histories exits 1", doctorExitWarn, objectCounts, "--repo", a, "doctor")
 	tr.fails("sync with an unknown policy", ExitInvalid, "--repo", a, "sync", "--on-conflict", "mine")
 	onA("sync --on-conflict theirs", "sync", "--on-conflict", "theirs")
 	onA("doc get after theirs", "doc", "get", "users", "seed")
@@ -694,8 +726,8 @@ func TestCharacterizationRemoteScenario(t *testing.T) {
 	tr.setup("--repo", b, "doc", "put", "users", "seed", "--payload", `{"v": "theirs once more"}`)
 	tr.setup("--repo", a, "--sync=false", "doc", "put", "users", "seed", "--payload", `{"v": "ours once more"}`)
 	tr.json("sync --on-conflict theirs, --json", "--repo", a, "--json", "sync", "--on-conflict", "theirs")
-	tr.step("stats in sync with origin", 0, charObjectCounts, "--repo", a, "stats")
-	tr.step("doctor in sync with origin", 0, charObjectCounts, "--repo", a, "doctor")
+	tr.step("stats in sync with origin", 0, objectCounts, "--repo", a, "stats")
+	tr.step("doctor in sync with origin", 0, objectCounts, "--repo", a, "doctor")
 	tr.finish()
 }
 
@@ -707,9 +739,10 @@ func TestCharacterizationRemoteScenario(t *testing.T) {
 //
 // It does not run on Windows: the name is what follows the last "/" or ":"
 // of the URL, so for a local path written with backslashes clone finds no
-// usable name (clone_service.go, defaultCloneDir), and the transcript would
-// differ. The clone service gets its cloner from the wiring the refactor
-// moves, and the path it derives is relative to the working directory.
+// usable name (internal/app/repo/clone_service.go, defaultCloneDir), and the
+// transcript would differ. The clone service gets its cloner from the
+// composition root, and the path it derives is relative to the working
+// directory.
 func TestCharacterizationCloneDefaultPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("clone derives no directory name from a local path written with backslashes")
@@ -749,12 +782,13 @@ func TestCharacterizationCloneDefaultPath(t *testing.T) {
 
 // TestCharacterizationFlatAmendScenario pins what the commands print on a
 // repository created with --layout flat --history-mode amend: the layout and
-// the history mode are read from db.yaml by the root command and handed to
-// every use case, so a command that received the defaults instead would write
-// to another path or keep history it must not keep. In amend mode a write
-// replaces the document's transaction and its commit has no parent: the log
-// has one entry, a patch is stored as the whole document (op merge), and the
-// tree of main holds one transaction file per document.
+// the history mode are read from db.yaml by the pre-run of the root and
+// reach every use case in the Config of the invocation, so a command that
+// received the defaults instead would write to another path or keep history
+// it must not keep. In amend mode a write replaces the document's
+// transaction and its commit has no parent: the log has one entry, a patch
+// is stored as the whole document (op merge), and the tree of main holds one
+// transaction file per document.
 func TestCharacterizationFlatAmendScenario(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()

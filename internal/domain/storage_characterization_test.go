@@ -6,12 +6,14 @@ import (
 	"testing"
 )
 
-// TestStorageFileNames pins the constants of storage.go: the names inside the
-// directory of a document. They are the format on disk: HEAD holds the path
-// of the newest transaction, tx/ holds the transactions, each a .txpb file,
-// and tx/current.txpb is the single transaction of a state directory and of
-// a stream in the amend mode. A refactor that renamed one would stop reading
-// every document already written.
+// TestStorageFileNames pins the names inside the directory of a document,
+// one of the constant blocks of storage.go. They are the format on disk:
+// HEAD holds the path of the newest transaction, tx/ holds the transactions,
+// each a .txpb file, and tx/current.txpb is the single transaction of a
+// state directory and of a stream in the amend mode. A refactor that renamed
+// one would stop reading every document already written. StreamDirPrefix,
+// also in storage.go, is pinned by the paths hds_characterization_test.go
+// expects.
 func TestStorageFileNames(t *testing.T) {
 	tests := []struct{ name, got, want string }{
 		{"StreamHeadFile", StreamHeadFile, "HEAD"},

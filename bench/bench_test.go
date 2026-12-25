@@ -3,7 +3,9 @@
 //
 // The SDK benchmarks drive pkg/ledgerdbsdk end to end against real
 // repositories; cli_test.go runs the ledgerdb binary as separate processes,
-// the way most clients call it. Run them with:
+// the way most clients call it; BenchmarkSnapshotCompaction runs the
+// snapshot use case of the CLI directly, since the SDK has no snapshot
+// call. Run them with:
 //
 //	go test -run '^$' -bench . ./bench/
 //
@@ -32,6 +34,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/pkg/ledgerdbsdk"
 )
 
+// benchCollection is the collection every benchmark writes and reads its
+// documents in.
 const benchCollection = "bench"
 
 // fixtures holds the repositories that benchmarks share within one process.
@@ -43,6 +47,14 @@ const benchCollection = "bench"
 // repeated runs (the gate runs each benchmark once per round) seed the shared
 // repositories once. A repository there is reused only after it was seeded
 // completely, which its ".ready" marker records.
+//
+// Fields: dir is the fixture directory, made on first use; persistent says
+// it is LEDGERDB_BENCH_FIXTURES's, which TestMain keeps; repos maps a
+// "<layout>-<docs>" key to a seeded repository; bin is the ledgerdb binary
+// cliBinary built.
+// Concurrency: mu guards every field (sharedRepo, cliBinary and TestMain
+// take it; fixturePathLocked and remember expect it held), so benchmarks
+// that run at once seed each fixture once.
 var fixtures struct {
 	mu         sync.Mutex
 	dir        string
@@ -51,6 +63,9 @@ var fixtures struct {
 	bin        string
 }
 
+// TestMain runs the benchmarks, then removes the fixture directory unless it
+// is the persistent one of LEDGERDB_BENCH_FIXTURES, which the next run
+// reuses.
 func TestMain(m *testing.M) {
 	code := m.Run()
 	fixtures.mu.Lock()
@@ -61,8 +76,12 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fixturePathLocked returns name inside the fixture directory. The caller
-// holds fixtures.mu.
+// fixturePathLocked returns name inside the fixture directory, which it
+// makes on first use: LEDGERDB_BENCH_FIXTURES when set, else a new
+// temporary directory. The caller holds fixtures.mu. It fails the benchmark
+// with tb.Fatalf when the directory cannot be made.
+//
+// Time: O(1) | Space: O(1).
 func fixturePathLocked(tb testing.TB, name string) string {
 	tb.Helper()
 	if fixtures.dir == "" {
@@ -84,7 +103,12 @@ func fixturePathLocked(tb testing.TB, name string) string {
 
 // sharedRepo returns a repository holding docs documents, docKey(0) to
 // docKey(docs-1) with samplePayload, in append history mode. It is written
-// once per process and must only be read.
+// once per process and must only be read. It takes fixtures.mu for the
+// whole call, and fails the benchmark with tb.Fatalf when seeding fails.
+//
+// Time: O(d·w) | Space: O(1) on the first call of the process for a layout
+// and size whose fixture is not ready on disk, where d is docs and w the
+// cost of one relaxed Put; O(1) otherwise.
 func sharedRepo(tb testing.TB, layout ledgerdbsdk.StreamLayout, docs int) string {
 	tb.Helper()
 	fixtures.mu.Lock()
@@ -134,6 +158,8 @@ func remember(key, repo string) string {
 // setupRepo initializes a fresh repository in b.TempDir() and returns an SDK
 // client on it, closed when the benchmark ends. AutoSync is off: the
 // benchmark repositories have no remote.
+//
+// Time: O(1) | Space: O(1): a fixed set of directories and files.
 func setupRepo(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode, durability ledgerdbsdk.Durability) (*ledgerdbsdk.Client, string) {
 	b.Helper()
 	repoPath := b.TempDir()
@@ -146,8 +172,19 @@ func setupRepo(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsd
 // gitRuntime is the git runtime of the stores the benchmarks build
 // themselves (repository creation, snapshot compaction). The SDK clients use
 // the runtime of the SDK.
+//
+// Why package-level: one runtime per test binary, as a composition root
+// makes one per process, so the stores of every benchmark share its handle
+// cache as the stores of one process do. It is made at initialisation and
+// never replaced, and a runtime may be used from any goroutine.
 var gitRuntime = gitrepo.NewRuntime()
 
+// initRepo creates a LedgerDB repository at repoPath with layout and history
+// mode, as `ledgerdb init` does (repoapp.InitService), through a store of
+// gitRuntime. It fails the benchmark with tb.Fatalf when init fails or the
+// layout or mode is unknown.
+//
+// Time: O(1) | Space: O(1): a fixed set of directories and files.
 func initRepo(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode) {
 	tb.Helper()
 	domainHistory := toDomainHistory(tb, history)
@@ -163,7 +200,10 @@ func initRepo(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, h
 }
 
 // newClient opens an SDK client on repoPath without opening its sidecar
-// index. The caller closes it.
+// index. The caller closes it. It fails the benchmark with tb.Fatalf when
+// New fails.
+//
+// Time: O(1) | Space: O(1): New reads db.yaml.
 func newClient(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode, durability ledgerdbsdk.Durability) *ledgerdbsdk.Client {
 	tb.Helper()
 	client, err := ledgerdbsdk.New(ledgerdbsdk.Config{
@@ -180,6 +220,9 @@ func newClient(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, 
 	return client
 }
 
+// docKey names the i-th document of a benchmark corpus: sharedRepo seeds
+// docKey(0) to docKey(docs-1), and the read benchmarks draw their keys from
+// that range.
 func docKey(i int) string { return fmt.Sprintf("doc-%05d", i) }
 
 // samplePayload returns a small, fixed-shape JSON document.
@@ -187,6 +230,9 @@ func samplePayload(i int) []byte {
 	return []byte(fmt.Sprintf(`{"i":%d,"name":"bench","tags":["a","b"]}`, i))
 }
 
+// toDomainLayout returns the domain's value of an SDK stream layout, for the
+// stores the benchmarks build without the SDK, and fails the benchmark with
+// tb.Fatalf for a layout it does not know.
 func toDomainLayout(tb testing.TB, layout ledgerdbsdk.StreamLayout) domain.StreamLayout {
 	tb.Helper()
 	switch layout {
@@ -200,6 +246,9 @@ func toDomainLayout(tb testing.TB, layout ledgerdbsdk.StreamLayout) domain.Strea
 	}
 }
 
+// toDomainHistory returns the domain's value of an SDK history mode, as
+// toDomainLayout does for a layout, and fails the benchmark with tb.Fatalf
+// for a mode it does not know.
 func toDomainHistory(tb testing.TB, mode ledgerdbsdk.HistoryMode) domain.HistoryMode {
 	tb.Helper()
 	switch mode {
@@ -218,23 +267,32 @@ func toDomainHistory(tb testing.TB, mode ledgerdbsdk.HistoryMode) domain.History
 // few writes stall for tens of milliseconds behind write-back: the stalls
 // swing the mean of a write benchmark by ±50% from run to run but barely move
 // its median, which is what the gate judges when a benchmark reports it.
+//
+// Concurrency: one benchmark goroutine; not safe for concurrent use.
 type latency struct {
 	samples []time.Duration
 }
 
 // newLatency allocates room for n samples up front, outside the timed loop.
+//
+// Time: O(n) | Space: O(n).
 func newLatency(n int) *latency {
 	return &latency{samples: make([]time.Duration, 0, n)}
 }
 
-// time runs op and records its duration.
+// time runs op and records its duration. Within the room newLatency made,
+// recording never grows the slice, so no copy lands inside the timed loop.
 func (l *latency) time(op func()) {
 	start := time.Now()
 	op()
 	l.samples = append(l.samples, time.Since(start))
 }
 
-// report adds the median of the recorded durations as p50-ms.
+// report adds the median of the recorded durations as p50-ms; it reports
+// nothing when no sample was recorded. Call it after b.StopTimer: it sorts
+// a copy of the samples.
+//
+// Time: O(n log n) | Space: O(n), where n is the number of samples.
 func (l *latency) report(b *testing.B) {
 	if len(l.samples) == 0 {
 		return

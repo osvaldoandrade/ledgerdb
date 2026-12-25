@@ -13,6 +13,15 @@ import (
 // share it to model one process, as they shared the package variables it
 // replaces; a test that flips one of its switches or sets one of its hooks
 // restores it with t.Cleanup.
+//
+// Sharing is the point: production has one runtime per process, and tests
+// such as TestCharacterizationStoresShareOneRepository check what stores of
+// one runtime share. The variable is never reassigned. The tests of this
+// package do not call t.Parallel, so a hook, a timeout or the flush
+// primitives (plain fields) set by one test are seen by that test alone;
+// the handle cache has its own locks and the switches are atomic, for the
+// goroutines a test starts. On Windows, idle_close_windows_test.go turns on
+// closing pack files when idle before any test runs.
 var testRuntime = NewRuntime()
 
 // NewStore returns a store of testRuntime with the default options, so that

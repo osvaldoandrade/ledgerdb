@@ -9,76 +9,42 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-type fakeDeleteStore struct {
-	head      TxBlob
-	headErr   error
-	putErr    error
-	putResult PutResult
-	received  TxWrite
-}
-
-func (f *fakeDeleteStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
-	return "", nil
-}
-
-func (f *fakeDeleteStore) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (TxBlob, error) {
-	if f.headErr != nil {
-		return TxBlob{}, f.headErr
-	}
-	return f.head, nil
-}
-
-func (f *fakeDeleteStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]TxBlob, error) {
-	return nil, nil
-}
-
-func (f *fakeDeleteStore) PutTx(ctx context.Context, write TxWrite) (PutResult, error) {
-	f.received = write
-	if f.putErr != nil {
-		return PutResult{}, f.putErr
-	}
-	return f.putResult, nil
-}
-
-type stubDecoder struct {
-	tx  domain.Transaction
-	err error
-}
-
-func (s stubDecoder) Decode(data []byte) (domain.Transaction, error) {
-	if s.err != nil {
-		return domain.Transaction{}, s.err
-	}
-	return s.tx, nil
-}
-
+// TestDeleteRequiresCollection checks that a delete with a blank collection
+// fails with ErrCollectionRequired.
 func TestDeleteRequiresCollection(t *testing.T) {
-	service := NewDeleteService(&fakeDeleteStore{}, &fakeDeleteStore{}, &fakeEncoder{}, stubDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewDeleteService(&fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 	_, err := service.Delete(context.Background(), "repo", " ", "doc")
 	if !errors.Is(err, ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
 }
 
+// TestDeleteRejectsInvalidCollection checks that a collection name that is
+// not one portable path component fails with ErrInvalidCollection.
 func TestDeleteRejectsInvalidCollection(t *testing.T) {
-	service := NewDeleteService(&fakeDeleteStore{}, &fakeDeleteStore{}, &fakeEncoder{}, stubDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewDeleteService(&fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 	_, err := service.Delete(context.Background(), "repo", "users/..", "doc")
 	if !errors.Is(err, ErrInvalidCollection) {
 		t.Fatalf("expected ErrInvalidCollection, got %v", err)
 	}
 }
 
+// TestDeleteRequiresDocID checks that a delete with a blank document id fails
+// with ErrDocIDRequired.
 func TestDeleteRequiresDocID(t *testing.T) {
-	service := NewDeleteService(&fakeDeleteStore{}, &fakeDeleteStore{}, &fakeEncoder{}, stubDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewDeleteService(&fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 	_, err := service.Delete(context.Background(), "repo", "users", " ")
 	if !errors.Is(err, ErrDocIDRequired) {
 		t.Fatalf("expected ErrDocIDRequired, got %v", err)
 	}
 }
 
+// TestDeleteReturnsErrDocDeleted checks that deleting a document whose head
+// is a tombstone already fails with ErrDocDeleted instead of writing a second
+// tombstone.
 func TestDeleteReturnsErrDocDeleted(t *testing.T) {
-	store := &fakeDeleteStore{head: TxBlob{Bytes: []byte("head")}}
-	decoder := stubDecoder{tx: domain.Transaction{Op: domain.TxOpDelete}}
+	store := &fakeStore{headTx: TxBlob{Bytes: []byte("head")}}
+	decoder := fakeDecoder{tx: domain.Transaction{Op: domain.TxOpDelete}}
 	service := NewDeleteService(store, store, &fakeEncoder{}, decoder, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
 	_, err := service.Delete(context.Background(), "repo", "users", "doc")
@@ -87,9 +53,12 @@ func TestDeleteReturnsErrDocDeleted(t *testing.T) {
 	}
 }
 
+// TestDeleteWritesTx checks that a delete hands the store a DELETE
+// transaction and reports the hash and id the service computed, since the
+// store returned none.
 func TestDeleteWritesTx(t *testing.T) {
-	store := &fakeDeleteStore{head: TxBlob{Bytes: []byte("head")}}
-	decoder := stubDecoder{tx: domain.Transaction{Op: domain.TxOpPut}}
+	store := &fakeStore{headTx: TxBlob{Bytes: []byte("head")}}
+	decoder := fakeDecoder{tx: domain.Transaction{Op: domain.TxOpPut}}
 	encoder := &fakeEncoder{out: []byte("encoded")}
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 0).UTC()}
@@ -109,9 +78,11 @@ func TestDeleteWritesTx(t *testing.T) {
 	}
 }
 
+// TestDeleteAmendSkipsParentHash checks that in amend mode the tombstone
+// names no parent.
 func TestDeleteAmendSkipsParentHash(t *testing.T) {
-	store := &fakeDeleteStore{head: TxBlob{Bytes: []byte("head")}}
-	decoder := stubDecoder{tx: domain.Transaction{Op: domain.TxOpPut}}
+	store := &fakeStore{headTx: TxBlob{Bytes: []byte("head")}}
+	decoder := fakeDecoder{tx: domain.Transaction{Op: domain.TxOpPut}}
 	encoder := &fakeEncoder{out: []byte("encoded")}
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 0).UTC()}

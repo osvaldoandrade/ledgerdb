@@ -19,10 +19,11 @@ import (
 //
 // Each case runs twice, without and with --json. The errors come from
 // different layers: cobra (arguments and flags), the CLI itself, the use
-// cases and the git adapter. Today internal/cli names the errors of all of
-// them in one table (NormalizeError); the refactor replaces that table by
-// errors each layer classifies, so a sentinel that loses its mapping would
-// change an exit code or a kind here.
+// cases and the git adapter. NormalizeError classifies them by the
+// sentinels of the domain, the use cases and the CLI (errorClasses), and an
+// adapter wraps its errors so that they match a domain sentinel: a sentinel
+// that loses its class, or an adapter error that stops matching its domain
+// error, changes an exit code or a kind here.
 func TestCharacterizationErrorRendering(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()
@@ -127,15 +128,17 @@ func TestCharacterizationErrorRendering(t *testing.T) {
 }
 
 // TestCharacterizationDamagedManifest pins which commands run when the db.yaml
-// of --repo cannot be parsed. The root command loads the manifest before every
-// command but a fixed list (init, clone, restore, version, doctor, repair,
-// serve, and the ones that install their own hook).
+// of --repo cannot be parsed. The pre-run of the root (preRun) loads the
+// manifest before every command but those that declare a pre-run of their
+// own: init, clone and restore, which create a repository; doctor,
+// maintenance run, repair and serve, which must run on one whose manifest
+// may be damaged; version and backup verify, which need none.
 //
 // Pinned as is: commands that never read a repository (help, completion,
 // schema scaffold, query explain, the help a command group prints) are not on
 // that list, and fail in a directory that holds a damaged db.yaml, since
-// --repo defaults to the current directory. The refactor replaces how
-// commands are registered and which hook they get: this list must stay.
+// --repo defaults to the current directory. A command that loses its own
+// pre-run, or gains one, changes this list.
 func TestCharacterizationDamagedManifest(t *testing.T) {
 	charIsolate(t)
 	dir := t.TempDir()
@@ -165,7 +168,7 @@ func TestCharacterizationDamagedManifest(t *testing.T) {
 	}
 	tr.fails("schema scaffold needs a manifest it never uses", ExitInternal, "schema", "scaffold", "tasks", "--minimal", "--output", "-")
 
-	// These run: they skip the manifest, or cobra answers before any hook.
+	// These run: they skip the manifest, or cobra answers before any pre-run.
 	for _, args := range [][]string{
 		{"version"},
 		{"--version"},
@@ -183,10 +186,19 @@ func TestCharacterizationDamagedManifest(t *testing.T) {
 	tr.finish()
 }
 
-// charCorruptStream adds a document stream whose HEAD names a transaction
-// file that does not exist, the way a damaged or hand-edited repository
-// would. It uses git plumbing on a private index file.
-func charCorruptStream(t *testing.T, repo string) {
+// charCorruptStream commits to refs/heads/main of repo a document stream
+// whose HEAD names a transaction file that does not exist, the way a
+// damaged or hand-edited repository would. stream is the directory of the
+// stream in the tree (documents/<collection>/<shard>/DOC_<hash>), which the
+// reports of the verifiers print. It uses git plumbing on a private index
+// file, and fails the test when a git command fails.
+//
+// Requires: git on PATH, and a repository whose main has a commit.
+//
+// Time: O(m) | Space: O(m), where m is the size of the tree of main, which
+// read-tree and write-tree go through, plus the start of seven git
+// processes.
+func charCorruptStream(t *testing.T, repo, stream string) {
 	t.Helper()
 	index := filepath.Join(t.TempDir(), "index")
 	git := func(stdin string, args ...string) string {
@@ -204,7 +216,7 @@ func charCorruptStream(t *testing.T, repo string) {
 	}
 	git("", "read-tree", "refs/heads/main")
 	blob := git("tx/missing.txpb\n", "hash-object", "-w", "--stdin")
-	head := "documents/tasks/ab/ab/DOC_" + strings.Repeat("ab", 32) + "/HEAD"
+	head := stream + "/HEAD"
 	git("", "update-index", "--add", "--cacheinfo", "100644,"+blob+","+head)
 	tree := git("", "write-tree")
 	commit := git("", "commit-tree", tree, "-p", "refs/heads/main", "-m", "corrupt")
@@ -219,9 +231,10 @@ func charCorruptStream(t *testing.T, repo string) {
 // and restore refuses it unless --skip-verify is given.
 //
 // --fail-on-issues writes its result and then fails: the order (report first,
-// error after), the two streams and the exit code must survive the move of
-// the command's wiring. The verifier is also what backup verify and restore
-// run, built a second and a third time in those commands.
+// error after), the two streams and the exit code are what a refactor of
+// the command must keep. The verifier is also what backup verify and
+// restore run on what they restored: the composition root gives the restore
+// use case the same integrity verifier (Recovery.RestoreService).
 func TestCharacterizationIntegrityIssues(t *testing.T) {
 	charRequireGit(t, 2, 0)
 	charIsolate(t)
@@ -237,7 +250,7 @@ func TestCharacterizationIntegrityIssues(t *testing.T) {
 	tr.setup("--repo", repo, "init", "--name", "demo")
 	tr.setup("--repo", repo, "doc", "put", "tasks", "t1", "--payload", `{"title": "one"}`)
 	tr.ok("integrity verify --fail-on-issues on a healthy repository", "--repo", repo, "integrity", "verify", "--fail-on-issues")
-	charCorruptStream(t, repo)
+	charCorruptStream(t, repo, "documents/tasks/ab/ab/DOC_"+strings.Repeat("ab", 32))
 
 	tr.ok("integrity verify reports issues and exits 0", "--repo", repo, "integrity", "verify")
 	tr.ok("integrity verify --json", "--repo", repo, "--json", "integrity", "verify")
@@ -267,9 +280,9 @@ func TestCharacterizationIntegrityIssues(t *testing.T) {
 // maintenance cannot take the repository lock while a writer holds it. The
 // JSON error says "retryable": true, the text does not show it.
 //
-// The CLI recognises the busy error by naming a variable of the git adapter
-// (gitrepo.ErrRepoBusy); the refactor makes it a domain error. Losing the
-// match would turn exit 4 with retryable into exit 1.
+// The git adapter fails with an error that matches the domain sentinel
+// domain.ErrRepoBusy, which errorClasses lists among the retryable
+// conflicts. Losing the match would turn exit 4 with retryable into exit 1.
 func TestCharacterizationBusyRepository(t *testing.T) {
 	charRequireGit(t, 2, 0)
 	charIsolate(t)
@@ -307,8 +320,9 @@ func TestCharacterizationBusyRepository(t *testing.T) {
 // the command reports a perfectly good "now" as an invalid expiry (exit 2).
 // Without --prune nothing is checked and gc runs.
 //
-// The check is made by the git adapter on behalf of the command; whoever
-// moves it must know that its answer depends on the working directory.
+// The git adapter makes the check for the gc use case, and fails with an
+// error that wraps domain.ErrInvalidPrune; whoever moves it must know that
+// its answer depends on the working directory.
 func TestCharacterizationGCPruneWorkingDirectory(t *testing.T) {
 	charRequireGit(t, 2, 0)
 	charIsolate(t)

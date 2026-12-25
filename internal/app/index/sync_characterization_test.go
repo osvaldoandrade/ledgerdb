@@ -17,27 +17,36 @@ import (
 // errors it produces, so that a rewrite of the service keeps the sidecar and
 // the output of `index sync` as they are.
 
-// charLog is the ordered record of what one sync asked of its ports.
+// charLog is the ordered record of what one sync asked of its ports. Not
+// safe for concurrent use: the sync calls its ports, and so the log, from
+// one goroutine.
 type charLog struct {
 	entries []string
 }
 
+// add appends one entry, formatted as by fmt.Sprintf.
 func (l *charLog) add(format string, args ...any) {
 	l.entries = append(l.entries, fmt.Sprintf(format, args...))
 }
 
 // charFailures makes the named calls of the fakes fail. A call fails when
 // its name is listed: every time when at is 0, otherwise only the at-th time.
+// counts holds how many times each listed call ran.
 type charFailures struct {
 	errs   map[string]error
 	at     map[string]int
 	counts map[string]int
 }
 
+// charFailOn returns failures that make call fail with err every time; set
+// at[call] to fail only its at-th run.
 func charFailOn(call string, err error) *charFailures {
 	return &charFailures{errs: map[string]error{call: err}, at: map[string]int{}, counts: map[string]int{}}
 }
 
+// check returns the error scripted for this run of call, or nil. A nil
+// receiver fails nothing, so a fake needs no failures to work. Every run of
+// a listed call is counted, whether it fails or not.
 func (f *charFailures) check(call string) error {
 	if f == nil || f.errs[call] == nil {
 		return nil
@@ -50,7 +59,8 @@ func (f *charFailures) check(call string) error {
 }
 
 // charStore is the package's memStore with every call logged and failures
-// injected by name.
+// injected by name. rollbacks and commits count the transactions that ended
+// each way; a commit failed by injection counts as neither.
 type charStore struct {
 	*memStore
 	log       *charLog
@@ -59,10 +69,14 @@ type charStore struct {
 	commits   int
 }
 
+// newCharStore returns a charStore over an empty memStore that logs to log
+// and fails nothing.
 func newCharStore(log *charLog) *charStore {
 	return &charStore{memStore: newMemStore(), log: log}
 }
 
+// GetState logs the call, fails it when GetState is scripted to, and
+// returns the committed state.
 func (s *charStore) GetState(ctx context.Context) (State, error) {
 	s.log.add("store.GetState")
 	if err := s.failures.check("GetState"); err != nil {
@@ -71,6 +85,8 @@ func (s *charStore) GetState(ctx context.Context) (State, error) {
 	return s.memStore.GetState(ctx)
 }
 
+// Begin logs the call, fails it when Begin is scripted to, and wraps the
+// memStore transaction so that its calls are logged and failed too.
 func (s *charStore) Begin(ctx context.Context) (StoreTx, error) {
 	s.log.add("store.Begin")
 	if err := s.failures.check("Begin"); err != nil {
@@ -83,6 +99,8 @@ func (s *charStore) Begin(ctx context.Context) (StoreTx, error) {
 	return &charStoreTx{StoreTx: tx, store: s}, nil
 }
 
+// Reset logs the call, fails it when Reset is scripted to, and empties the
+// memStore.
 func (s *charStore) Reset(ctx context.Context) error {
 	s.log.add("store.Reset")
 	if err := s.failures.check("Reset"); err != nil {
@@ -91,6 +109,8 @@ func (s *charStore) Reset(ctx context.Context) error {
 	return s.memStore.Reset(ctx)
 }
 
+// UniqueViolationCount logs the call, fails it when UniqueViolationCount is
+// scripted to, and returns the memStore's count.
 func (s *charStore) UniqueViolationCount(ctx context.Context) (int, error) {
 	s.log.add("store.UniqueViolationCount")
 	if err := s.failures.check("UniqueViolationCount"); err != nil {
@@ -99,11 +119,17 @@ func (s *charStore) UniqueViolationCount(ctx context.Context) (int, error) {
 	return s.memStore.UniqueViolationCount(ctx)
 }
 
+// charStoreTx is a memStore transaction whose calls are logged, and failed
+// by name, through the charStore that opened it.
 type charStoreTx struct {
 	StoreTx
 	store *charStore
 }
 
+// charSpecNames renders specs for the log as "[name name(unique) ...]", in
+// their order.
+//
+// Time: O(n) | Space: O(n), where n is the total length of the names.
 func charSpecNames(specs []domain.IndexSpec) string {
 	names := make([]string, 0, len(specs))
 	for _, spec := range specs {
@@ -116,6 +142,8 @@ func charSpecNames(specs []domain.IndexSpec) string {
 	return "[" + strings.Join(names, " ") + "]"
 }
 
+// EnsureCollection logs the call and fails it when EnsureCollection is
+// scripted to.
 func (t *charStoreTx) EnsureCollection(ctx context.Context, collection string) (string, error) {
 	t.store.log.add("tx.EnsureCollection %s", collection)
 	if err := t.store.failures.check("EnsureCollection"); err != nil {
@@ -124,6 +152,8 @@ func (t *charStoreTx) EnsureCollection(ctx context.Context, collection string) (
 	return t.StoreTx.EnsureCollection(ctx, collection)
 }
 
+// EnsureIndexes logs the call with the names of the specs and fails it when
+// EnsureIndexes is scripted to.
 func (t *charStoreTx) EnsureIndexes(ctx context.Context, collection string, specs []domain.IndexSpec) error {
 	t.store.log.add("tx.EnsureIndexes %s %s", collection, charSpecNames(specs))
 	if err := t.store.failures.check("EnsureIndexes"); err != nil {
@@ -132,6 +162,7 @@ func (t *charStoreTx) EnsureIndexes(ctx context.Context, collection string, spec
 	return t.StoreTx.EnsureIndexes(ctx, collection, specs)
 }
 
+// GetDoc logs the call and fails it when GetDoc is scripted to.
 func (t *charStoreTx) GetDoc(ctx context.Context, collection, docID string) (DocRecord, bool, error) {
 	t.store.log.add("tx.GetDoc %s/%s", collection, docID)
 	if err := t.store.failures.check("GetDoc"); err != nil {
@@ -140,6 +171,8 @@ func (t *charStoreTx) GetDoc(ctx context.Context, collection, docID string) (Doc
 	return t.StoreTx.GetDoc(ctx, collection, docID)
 }
 
+// UpsertDoc logs the call with the document and its operation, and fails it
+// when UpsertDoc is scripted to.
 func (t *charStoreTx) UpsertDoc(ctx context.Context, collection string, record DocRecord) error {
 	t.store.log.add("tx.UpsertDoc %s/%s %s", collection, record.DocID, record.Op)
 	if err := t.store.failures.check("UpsertDoc"); err != nil {
@@ -148,6 +181,10 @@ func (t *charStoreTx) UpsertDoc(ctx context.Context, collection string, record D
 	return t.StoreTx.UpsertDoc(ctx, collection, record)
 }
 
+// RefreshUniqueViolations logs the call with the specs and the scope, and
+// fails it when RefreshFull (a full scope) or RefreshDocs (an incremental
+// one) is scripted to: two names, because the service makes the two calls
+// at different steps and a test fails one without the other.
 func (t *charStoreTx) RefreshUniqueViolations(ctx context.Context, collection string, specs []domain.IndexSpec, scope ViolationScope) error {
 	call := "RefreshDocs"
 	if scope.Full {
@@ -162,6 +199,8 @@ func (t *charStoreTx) RefreshUniqueViolations(ctx context.Context, collection st
 	return t.StoreTx.RefreshUniqueViolations(ctx, collection, specs, scope)
 }
 
+// SetState logs the state written and fails it when SetState is scripted
+// to.
 func (t *charStoreTx) SetState(ctx context.Context, state State) error {
 	t.store.log.add("tx.SetState %q %q", state.LastCommit, state.LastStateTree)
 	if err := t.store.failures.check("SetState"); err != nil {
@@ -170,6 +209,9 @@ func (t *charStoreTx) SetState(ctx context.Context, state State) error {
 	return t.StoreTx.SetState(ctx, state)
 }
 
+// Commit logs the call and fails it, committing nothing, when Commit is
+// scripted to; otherwise it counts the commit and commits the memStore
+// transaction.
 func (t *charStoreTx) Commit() error {
 	t.store.log.add("tx.Commit")
 	if err := t.store.failures.check("Commit"); err != nil {
@@ -179,6 +221,7 @@ func (t *charStoreTx) Commit() error {
 	return t.StoreTx.Commit()
 }
 
+// Rollback logs and counts the rollback; it never fails.
 func (t *charStoreTx) Rollback() error {
 	t.store.log.add("tx.Rollback")
 	t.store.rollbacks++
@@ -187,7 +230,8 @@ func (t *charStoreTx) Rollback() error {
 
 // charSource is a scripted CommitSource. list answers ListCommitHashes and
 // state answers StateTxsSince; either may be nil when a test does not reach
-// it.
+// it. Of its calls only CommitTxs fails by name (failures); the other two
+// fail through list and state.
 type charSource struct {
 	log      *charLog
 	failures *charFailures
@@ -198,11 +242,14 @@ type charSource struct {
 	stateCalls int
 }
 
+// ListCommitHashes logs the call and answers with list.
 func (s *charSource) ListCommitHashes(_ context.Context, repoPath, sinceHash string) ([]string, error) {
 	s.log.add("source.ListCommitHashes %s since=%q", repoPath, sinceHash)
 	return s.list(sinceHash)
 }
 
+// CommitTxs logs the call, fails it when CommitTxs is scripted to, and
+// returns the commit's files, none for an unknown commit.
 func (s *charSource) CommitTxs(_ context.Context, repoPath, commitHash string) ([]CommitTx, error) {
 	s.log.add("source.CommitTxs %s %s", repoPath, commitHash)
 	if err := s.failures.check("CommitTxs"); err != nil {
@@ -211,11 +258,9 @@ func (s *charSource) CommitTxs(_ context.Context, repoPath, commitHash string) (
 	return s.txs[commitHash], nil
 }
 
-func (s *charSource) CommitStateTxs(context.Context, string, string) ([]CommitTx, error) {
-	s.log.add("source.CommitStateTxs")
-	return nil, errors.New("the sync service does not read state txs commit by commit")
-}
-
+// StateTxsSince counts and logs the call, with the indexed state and the
+// limits it was given, and answers with state, which also gets the number
+// of the call, 1 for the first, so that a reset's second stream can differ.
 func (s *charSource) StateTxsSince(_ context.Context, repoPath string, indexed State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error) {
 	s.stateCalls++
 	s.log.add("source.StateTxsSince %s indexed=%q/%q limits=%d/%d", repoPath, indexed.LastCommit, indexed.LastStateTree, limits.MaxTxs, limits.MaxBytes)
@@ -227,22 +272,29 @@ func charCommits(hashes ...string) func(string) ([]string, error) {
 	return func(string) ([]string, error) { return hashes, nil }
 }
 
+// charSpecs is an IndexSpecReader that serves the specs of each collection
+// from a map and logs every call; err, when set, comes with them.
 type charSpecs struct {
 	log   *charLog
 	specs map[string][]domain.IndexSpec
 	err   error
 }
 
+// ReadCollectionIndexes logs the call and returns the specs of collection
+// with err.
 func (r *charSpecs) ReadCollectionIndexes(_ context.Context, repoPath, collection string) ([]domain.IndexSpec, error) {
 	r.log.add("specs.ReadCollectionIndexes %s %s", repoPath, collection)
 	return r.specs[collection], r.err
 }
 
+// charFetcher is a Fetcher that logs every fetch and fails it with err when
+// err is set.
 type charFetcher struct {
 	log *charLog
 	err error
 }
 
+// Fetch logs the call and returns err.
 func (f *charFetcher) Fetch(_ context.Context, repoPath string) error {
 	f.log.add("fetcher.Fetch %s", repoPath)
 	return f.err
@@ -255,14 +307,18 @@ type charSyncObserver struct {
 	log *charLog
 }
 
+// OnTxApplied logs the event.
 func (o *charSyncObserver) OnTxApplied(event TxEvent) {
 	o.log.add("observer.OnTxApplied %s %s/%s %s", event.TxID, event.Collection, event.DocID, event.Op)
 }
 
+// OnSyncError logs the collection and the reason.
 func (o *charSyncObserver) OnSyncError(collection, reason string) {
 	o.log.add("observer.OnSyncError %q %q", collection, reason)
 }
 
+// OnSyncDuration fails the test (t.Errorf) for a negative duration and logs
+// the call without its value.
 func (o *charSyncObserver) OnSyncDuration(seconds float64) {
 	if seconds < 0 {
 		o.t.Errorf("negative sync duration %v", seconds)
@@ -270,15 +326,18 @@ func (o *charSyncObserver) OnSyncDuration(seconds float64) {
 	o.log.add("observer.OnSyncDuration")
 }
 
+// OnSyncSuccess logs the result.
 func (o *charSyncObserver) OnSyncSuccess(result SyncResult) {
 	o.log.add("observer.OnSyncSuccess %+v", result)
 }
 
-// charCanon marks what went through the canonicalizer.
+// charCanon marks what went through the canonicalizer: "canon(<input>)", or
+// err when it is set.
 type charCanon struct {
 	err error
 }
 
+// Canonicalize returns "canon(<input>)", or err when it is set.
 func (c charCanon) Canonicalize(_ context.Context, input []byte) ([]byte, error) {
 	if c.err != nil {
 		return nil, c.err
@@ -292,6 +351,8 @@ type charPatcher struct {
 	err   error
 }
 
+// Apply records "<doc> + <patch>" and returns "patched(<doc>,<patch>)", or
+// err when it is set.
 func (p *charPatcher) Apply(_ context.Context, doc, patch []byte) ([]byte, error) {
 	p.calls = append(p.calls, string(doc)+" + "+string(patch))
 	if p.err != nil {
@@ -300,20 +361,27 @@ func (p *charPatcher) Apply(_ context.Context, doc, patch []byte) ([]byte, error
 	return []byte("patched(" + string(doc) + "," + string(patch) + ")"), nil
 }
 
+// charPut returns the put id, at timestamp ts, of docID in collection, with
+// snapshot as the document.
 func charPut(id string, ts int64, collection, docID, snapshot string) domain.Transaction {
 	return domain.Transaction{TxID: id, Timestamp: ts, Collection: collection, DocID: docID, Op: domain.TxOpPut, Snapshot: []byte(snapshot)}
 }
 
+// charPatch returns the patch id, at timestamp ts, of docID in collection.
 func charPatch(id string, ts int64, collection, docID, patch string) domain.Transaction {
 	return domain.Transaction{TxID: id, Timestamp: ts, Collection: collection, DocID: docID, Op: domain.TxOpPatch, Patch: []byte(patch)}
 }
 
+// charDelete returns the delete id, at timestamp ts, of docID in collection.
 func charDelete(id string, ts int64, collection, docID string) domain.Transaction {
 	return domain.Transaction{TxID: id, Timestamp: ts, Collection: collection, DocID: docID, Op: domain.TxOpDelete}
 }
 
 // charBlobs encodes txs the way the fakes understand: the blob of a tx is
-// "blob:<tx id>", and the decoder maps it back.
+// "blob:<tx id>", and the decoder maps it back. It writes into decoder's
+// map, which the service of the fixture shares.
+//
+// Time: O(n) | Space: O(n), where n is len(txs).
 func charBlobs(decoder mapDecoder, txs ...domain.Transaction) []CommitTx {
 	blobs := make([]CommitTx, 0, len(txs))
 	for _, tx := range txs {
@@ -324,7 +392,7 @@ func charBlobs(decoder mapDecoder, txs ...domain.Transaction) []CommitTx {
 	return blobs
 }
 
-// charFixture is one sync service on logged fakes.
+// charFixture is one sync service on logged fakes, for one test or sub-test.
 type charFixture struct {
 	log      *charLog
 	store    *charStore
@@ -337,6 +405,10 @@ type charFixture struct {
 	observer *charSyncObserver
 }
 
+// newCharFixture builds the fixture: every fake logs to one charLog, and
+// the service has every port and the observer, which reports a negative
+// duration through t, but no spec reader: a test that wants one adds
+// f.specs with WithIndexSpecReader.
 func newCharFixture(t *testing.T) *charFixture {
 	t.Helper()
 	log := &charLog{}
@@ -361,7 +433,11 @@ func (f *charFixture) commit(hash string, txs ...domain.Transaction) {
 }
 
 // charEqualLog fails with the first call that differs, which reads better
-// than two long lists side by side.
+// than two long lists side by side; the message also lists every call got.
+// It fails the test with t.Fatalf.
+//
+// Time: O(n) | Space: O(1), where n is the length of the longer log (O(n)
+// for the message of a failure).
 func charEqualLog(t *testing.T, got, want []string) {
 	t.Helper()
 	for i := 0; i < len(got) || i < len(want); i++ {
@@ -1505,12 +1581,13 @@ func TestCharSyncObserverProtocol(t *testing.T) {
 	}
 }
 
-// TestCharClassifyErrTable extends the existing table of metric reasons with
-// what it leaves open: a deadline counts as "canceled", wrapped errors are
-// classified by what they wrap, a cancellation wins over every other cause
-// in the same chain, and the errors the service builds itself, like those of
-// the domain, are "other". The reason is a label value of
-// ledgerdb_sync_errors_total; alerts match on it.
+// TestCharClassifyErrTable extends the table of metric reasons of
+// TestClassifyErr with what it leaves open: a deadline counts as
+// "canceled", wrapped errors are classified by what they wrap, a
+// cancellation wins over every other cause in the same chain, and the
+// errors the service builds itself, like those of the domain, are "other".
+// The reason is a label value of ledgerdb_sync_errors_total; alerts match on
+// it.
 func TestCharClassifyErrTable(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -1542,9 +1619,10 @@ func TestCharClassifyErrTable(t *testing.T) {
 }
 
 // TestCharIndexErrorTexts pins the text of the exported errors of the sync
-// service and of the watch loop (the error of the metrics endpoint is pinned
-// with the endpoint). The CLI prints them and maps them to exit codes; their
-// text is part of what a caller sees.
+// service and of the watch loop (the error of the metrics endpoint,
+// telemetry.ErrPublicBindRefused, is pinned with the endpoint in
+// internal/infra/telemetry). The CLI prints them and maps them to exit
+// codes; their text is part of what a caller sees.
 func TestCharIndexErrorTexts(t *testing.T) {
 	for err, want := range map[error]string{
 		ErrCommitNotFound:         "last indexed commit not found in repo",
@@ -1567,8 +1645,8 @@ func TestCharIndexErrorTexts(t *testing.T) {
 // TestCharIndexModesAndLimits pins the small value types of the package:
 // the two mode names, how a mode is parsed (trimmed, with the two errors and
 // the untrimmed value in the message), what an unknown mode falls back to,
-// and the batch limits with their defaults. `--mode` and the batch size
-// option of the CLI go through these.
+// and the batch limits with their defaults. The CLI's `--mode` and
+// `--batch-docs` go through these.
 func TestCharIndexModesAndLimits(t *testing.T) {
 	if ModeHistory != "history" || ModeState != "state" {
 		t.Fatalf("mode names: %q, %q", ModeHistory, ModeState)

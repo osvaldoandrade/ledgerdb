@@ -39,8 +39,14 @@ type charHistory struct {
 	txPaths, statePaths []string
 }
 
-// newCharHistory writes, in the sharded layout: a put of users/u1, a put of
-// orders/o1, a patch of users/u1 and a delete of orders/o1.
+// newCharHistory writes, in the sharded layout and the given history mode, a
+// put of users/u1, a put of orders/o1, a patch of users/u1 and a delete of
+// orders/o1, as the transactions 1 to 4 of a charWriter (relaxed
+// durability), and records what each commit added. A failed write fails the
+// test.
+//
+// Time: O(w) | Space: O(w), where w is the cost of the four writes through
+// the use cases.
 func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 	t.Helper()
 	w := newCharWriter(t, domain.StreamLayoutSharded, mode, domain.DurabilityRelaxed)
@@ -81,6 +87,8 @@ func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 }
 
 // charTxPaths returns the paths of commit transactions, in the order given.
+//
+// Time: O(n) | Space: O(n), where n is len(txs).
 func charTxPaths(txs []indexapp.CommitTx) []string {
 	paths := make([]string, 0, len(txs))
 	for _, tx := range txs {
@@ -318,7 +326,13 @@ func TestCharacterizationStatsRecordsOfUnusualTransactions(t *testing.T) {
 	}
 }
 
-// charReadCommitFile returns the content of path in the tree of commit.
+// charReadCommitFile returns the content of path in the tree of commit, read
+// through a go-git handle opened for the occasion, and false when the tree
+// has no such file. A commit that cannot be read, or a blob that cannot be
+// read, fails the test.
+//
+// Time: O(T + s) | Space: O(T + s), where T is the size of the trees on the
+// path to the file and s the size of the file.
 func charReadCommitFile(t *testing.T, repoDir, commit, path string) (string, bool) {
 	t.Helper()
 	repo, err := git.PlainOpen(repoDir)
@@ -342,7 +356,9 @@ func charReadCommitFile(t *testing.T, repoDir, commit, path string) (string, boo
 
 // charCommitWithParents stores a commit of tree with the given parents,
 // through a go-git handle of its own, and returns its id. No ref points to
-// it.
+// it. It stands for what only another tool writes, such as a merge commit.
+//
+// Time: O(p) | Space: O(p), where p is len(parents): one object written.
 func charCommitWithParents(t *testing.T, repoDir string, tree plumbing.Hash, parents ...plumbing.Hash) string {
 	t.Helper()
 	repo, err := git.PlainOpen(repoDir)
@@ -363,7 +379,12 @@ func charCommitWithParents(t *testing.T, repoDir string, tree plumbing.Hash, par
 }
 
 // charDirBytes adds up the sizes of the files below root whose slash
-// separated path, relative to root, keep accepts.
+// separated path, relative to root, keep accepts. A directory that cannot be
+// walked fails the test.
+//
+// Time: O(e) | Space: O(d), where e is the number of entries below root and
+// d the largest number of entries of one directory (filepath.WalkDir reads
+// each directory whole).
 func charDirBytes(t *testing.T, root string, keep func(rel string) bool) int64 {
 	t.Helper()
 	var total int64
@@ -762,7 +783,7 @@ func TestCharacterizationWithoutGitProgram(t *testing.T) {
 	}
 	charEqualStrings(t, "what Bundle and RestoreBundle left behind", charListing(t, out), []string{"backups/", "backups/today/"})
 	// The repository itself is as it was, and still readable without git.
-	charEqualStrings(t, "repository directory after the failed calls", charListing(t, repo), charWrittenListing)
+	charEqualStrings(t, "repository directory after the failed calls", charListing(t, repo), charWrittenListing())
 	if streams, err := store.ListDocStreams(ctx, repo); err != nil || len(streams) != 1 {
 		t.Fatalf("ListDocStreams without git = %v, %v", streams, err)
 	}

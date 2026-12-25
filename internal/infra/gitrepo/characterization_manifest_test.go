@@ -14,8 +14,10 @@ import (
 )
 
 // charSameManifest compares two manifests field by field. Dates must be the
-// same instant, and a date that is set must be in UTC; a nil list of
+// same instant, and a date of got that is set must be in UTC; a nil list of
 // migrations differs from an empty one.
+//
+// Time: O(m) | Space: O(1), where m is the number of migrations.
 func charSameManifest(got, want domain.Manifest) bool {
 	if _, offset := got.CreatedAt.Zone(); !got.CreatedAt.IsZero() && offset != 0 {
 		return false
@@ -28,6 +30,10 @@ func charSameManifest(got, want domain.Manifest) bool {
 // charProblems checks the problems of a manifest file: one per wanted text,
 // in order, each starting with it. Texts of this package are given whole;
 // those that end with an error of the standard library are given up to it.
+// A missing, extra or different problem fails the test.
+//
+// Time: O(n·l) | Space: O(n·l), where n is len(got) and l the length of
+// the longest text.
 func charProblems(t *testing.T, got []error, want []string) {
 	t.Helper()
 	texts := make([]string, 0, len(got))

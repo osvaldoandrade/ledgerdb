@@ -15,7 +15,11 @@ import (
 // TestMigrationFilesList pins what List returns: <repo>/migrations and the
 // name of every entry of it that is not a directory, in the order of the
 // names, no names for a repository without the directory, and the operating
-// system's error, unwrapped, for a directory that cannot be listed.
+// system's error, unwrapped, for a directory that cannot be listed. The
+// migration use case picks the migrations among these names, orders them
+// itself and says what it was reading, so a refactor that returned paths,
+// listed subdirectories, failed on a missing directory or wrapped the error
+// would change which files it sees or the message it prints.
 func TestMigrationFilesList(t *testing.T) {
 	repo := t.TempDir()
 	dir := filepath.Join(repo, "migrations")
@@ -60,7 +64,9 @@ func TestMigrationFilesList(t *testing.T) {
 }
 
 // TestMigrationFilesRead pins that Read returns the file as it is, and the
-// operating system's error, unwrapped, for a file that is gone.
+// operating system's error, unwrapped, for a file that is gone. A migration
+// is applied from these bytes, so a refactor that trimmed or re-encoded
+// them would change what is applied.
 func TestMigrationFilesRead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "0001_a.json")
 	content := " {\"collection\": \"a\"}\r\n"
@@ -82,7 +88,11 @@ func TestMigrationFilesRead(t *testing.T) {
 // ledgerdb-migrate-*.json in the system's temporary directory, holding the
 // schema byte for byte while use runs, removed when use returns, also when
 // it fails, use's error returned as it is; and the error when the file
-// cannot be created.
+// cannot be created. The collection applier reads a migration's schema from
+// this file, so a refactor that left it behind or swallowed use's error
+// would litter the temporary directory or hide a failed migration. The test
+// points TMPDIR, TMP and TEMP at a directory of its own with t.Setenv (so it
+// cannot run in parallel), and is skipped where os.TempDir ignores them.
 func TestMigrationFilesWithSchemaFile(t *testing.T) {
 	tmp := t.TempDir()
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {

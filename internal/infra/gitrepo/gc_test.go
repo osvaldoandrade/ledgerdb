@@ -13,6 +13,13 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// shortenLockTimeout sets the lock timeout at target, a field of testRuntime
+// (gcLockTimeout, writeLockTimeout), to 100 ms for the rest of the test and
+// restores it at cleanup, so a test that holds the repository lock sees
+// domain.ErrRepoBusy at once instead of after minutes.
+//
+// Requires: no operation of testRuntime runs while it changes the field (a
+// plain field: the tests of this package do not run in parallel).
 func shortenLockTimeout(tb testing.TB, target *time.Duration) {
 	tb.Helper()
 	previous := *target
@@ -20,6 +27,13 @@ func shortenLockTimeout(tb testing.TB, target *time.Duration) {
 	tb.Cleanup(func() { *target = previous })
 }
 
+// newRepoWithDoc creates a repository in a temporary directory with a store
+// of testRuntime and puts one document, users/u ({"a":1}); it returns the
+// store and the path. It differs from newBundleTestRepo (bundle_test.go) in
+// the transaction it writes and in making the store itself. Fails the test
+// with t.Fatalf when Init or the write fails.
+//
+// Time: O(w) | Space: O(1), where w is the cost of one write (PutTx).
 func newRepoWithDoc(t *testing.T) (*Store, string) {
 	t.Helper()
 	ctx := context.Background()
@@ -34,6 +48,11 @@ func newRepoWithDoc(t *testing.T) (*Store, string) {
 	return store, repoDir
 }
 
+// TestRunGCWaitsForInFlightWriters checks that gc does not run while a
+// writer holds the repository lock shared: it fails with domain.ErrRepoBusy
+// once its (shortened) wait runs out, and after the writer unlocks it runs
+// and leaves the repository connected. A gc with --prune=now running beside
+// a write could delete the objects the write is about to reference.
 func TestRunGCWaitsForInFlightWriters(t *testing.T) {
 	requireGit(t)
 	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
@@ -56,6 +75,10 @@ func TestRunGCWaitsForInFlightWriters(t *testing.T) {
 	gitFsck(t, repoDir, "--connectivity-only")
 }
 
+// TestRunGCDefaultPruneKeepsRecentUnreachableObjects checks the prune policy
+// of RunGC: with no prune value git's own expiry (two weeks) applies and
+// keeps a recent unreachable object, which a writer in another process may
+// be about to reference, while "now" prunes it at once.
 func TestRunGCDefaultPruneKeepsRecentUnreachableObjects(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
@@ -90,6 +113,10 @@ func TestRunGCDefaultPruneKeepsRecentUnreachableObjects(t *testing.T) {
 	gitFsck(t, repoDir, "--connectivity-only")
 }
 
+// TestRunGCOutsideRepositoryCreatesNoLockFile checks that gc on a directory
+// that is not a repository fails without creating the repository lock file
+// (domain.RepoLockFile) there: taking the lock first would leave a stray
+// lock file in whatever directory a mistyped --repo names.
 func TestRunGCOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	dir := t.TempDir()
 	if err := NewStore().RunGC(context.Background(), dir, ""); err == nil {
@@ -104,9 +131,7 @@ func TestRunGCOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 // gc, which failed with exit status 128 after gc had waited for the lock. It
 // is now the caller's mistake, found before the lock is taken.
 func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	requireGitOnPath(t)
 	store, repoDir := newRepoWithDoc(t)
 	ctx := context.Background()
 

@@ -25,20 +25,24 @@ import (
 // from internal/app/dr/backup_test.go with the code they test. They drive the
 // backup use case through Files, with failures injected through createTemp.
 
-// fakeClock is a dr.Clock stopped at now.
+// fakeClock is a dr.Clock stopped at now. No call changes it, so it may be
+// shared.
 type fakeClock struct{ now time.Time }
 
 // Now returns the stopped time.
 func (f fakeClock) Now() time.Time { return f.now }
 
 // fakeBundler is a dr.Bundler that writes payload as the bundle, or fails
-// with err when it is set.
+// with err when it is set. The characterization tests build their backups
+// with it too (charBackupService). No call changes it.
 type fakeBundler struct {
 	payload []byte
 	err     error
 }
 
 // Bundle writes payload at bundlePath, or returns err when it is set.
+//
+// Time: O(b) | Space: O(1), where b is len(payload).
 func (f *fakeBundler) Bundle(_ context.Context, _, bundlePath string) error {
 	if f.err != nil {
 		return f.err
@@ -47,13 +51,15 @@ func (f *fakeBundler) Bundle(_ context.Context, _, bundlePath string) error {
 }
 
 // fakeSnapshotter is a dr.SidecarSnapshotter that writes payload as the
-// sidecar snapshot, or fails with err when it is set.
+// sidecar snapshot, or fails with err when it is set. No call changes it.
 type fakeSnapshotter struct {
 	payload []byte
 	err     error
 }
 
 // SnapshotTo writes payload at dstPath, or returns err when it is set.
+//
+// Time: O(p) | Space: O(1), where p is len(payload).
 func (f *fakeSnapshotter) SnapshotTo(_ context.Context, _, dstPath string) error {
 	if f.err != nil {
 		return f.err
@@ -61,10 +67,17 @@ func (f *fakeSnapshotter) SnapshotTo(_ context.Context, _, dstPath string) error
 	return os.WriteFile(dstPath, f.payload, 0o644)
 }
 
-// backupTestTime is the modification time the tests give archive entries.
+// backupTestTime is the time of the clock of the backups of this file and
+// the modification time the tests give archive entries. A fixed instant,
+// shared by the tests that need any time at all; nothing writes it.
 var backupTestTime = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-// writeRepoFixture creates the untracked repository files a backup must carry.
+// writeRepoFixture creates, in a new temporary directory, the untracked
+// repository files a backup must carry, and returns the directory and the
+// content of each file by slash-separated path. It fails the test when a
+// file cannot be written.
+//
+// Time: O(1), five small files | Space: O(1).
 func writeRepoFixture(t *testing.T) (string, map[string]string) {
 	t.Helper()
 	repoDir := t.TempDir()
@@ -76,19 +89,16 @@ func writeRepoFixture(t *testing.T) (string, map[string]string) {
 		"migrations/0001_add_status.json": `{"collection":"users"}`,
 	}
 	for rel, content := range files {
-		path := filepath.Join(repoDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		charWriteFile(t, filepath.Join(repoDir, filepath.FromSlash(rel)), content)
 	}
 	return repoDir, files
 }
 
-// backupDirEntries lists a directory so tests can prove no temp or partial file was
-// left behind.
+// backupDirEntries returns the names of the entries of dir, sorted, so tests
+// can prove that no temporary or partial file was left behind. It fails the
+// test when dir cannot be read.
+//
+// Time: O(e·log e) | Space: O(e), where e is the number of entries of dir.
 func backupDirEntries(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -105,7 +115,8 @@ func backupDirEntries(t *testing.T, dir string) []string {
 
 // faultyFile wraps the real temp file and injects failures, the way a full
 // disk (write), an I/O error on flush (sync) or a network filesystem that
-// reports deferred write errors (close) would.
+// reports deferred write errors (close) would. One WriteArchive call owns
+// it, as it owns the file it wraps.
 type faultyFile struct {
 	*os.File
 	failWriteAfter int64 // fail once more than this many bytes were written; <0 disables
@@ -116,6 +127,8 @@ type faultyFile struct {
 
 // Write fails, writing nothing, once the bytes written would pass
 // failWriteAfter; otherwise it writes to the real file.
+//
+// Time: O(n) | Space: O(1), where n is len(p).
 func (f *faultyFile) Write(p []byte) (int, error) {
 	if f.failWriteAfter >= 0 && f.written+int64(len(p)) > f.failWriteAfter {
 		return 0, errors.New("injected write failure: no space left on device")
@@ -126,6 +139,8 @@ func (f *faultyFile) Write(p []byte) (int, error) {
 }
 
 // Sync returns syncErr when it is set, else syncs the real file.
+//
+// Time: O(1), plus the fsync | Space: O(1).
 func (f *faultyFile) Sync() error {
 	if f.syncErr != nil {
 		return f.syncErr
@@ -135,6 +150,8 @@ func (f *faultyFile) Sync() error {
 
 // Close closes the real file, then returns closeErr when it is set, as a
 // file system that reports a deferred write error on close would.
+//
+// Time: O(1), plus the close | Space: O(1).
 func (f *faultyFile) Close() error {
 	err := f.File.Close()
 	if f.closeErr != nil {
@@ -151,9 +168,12 @@ type backupParts struct {
 	files       Files
 }
 
-// Every failure must return an error, leave no temporary or partial file in
-// the output directory, and keep a previous archive at the output path intact.
-// The old implementation truncated the previous archive and left a partial one
+// TestBackupFailureLeavesNoPartialArchive checks that every failure of a
+// backup (a write mid-stream or while finishing it, the sync, the close,
+// the sidecar snapshot, the bundle, a repository file that is not regular)
+// returns an error, leaves no temporary or partial file in the output
+// directory, and keeps a previous archive at the output path intact. The
+// old implementation truncated the previous archive and left a partial one
 // behind when, for example, the sidecar could not be read.
 func TestBackupFailureLeavesNoPartialArchive(t *testing.T) {
 	cases := []struct {
@@ -264,6 +284,8 @@ func TestBackupFailureLeavesNoPartialArchive(t *testing.T) {
 // faultyCreateTemp returns a createTemp seam that creates the real temporary
 // file and wraps it in a faultyFile, which configure arms with the failures
 // of one case.
+//
+// Time: O(1) per file created | Space: O(1).
 func faultyCreateTemp(configure func(*faultyFile)) func(dir, pattern string) (archiveFile, error) {
 	return func(dir, pattern string) (archiveFile, error) {
 		f, err := os.CreateTemp(dir, pattern)
@@ -277,7 +299,11 @@ func faultyCreateTemp(configure func(*faultyFile)) func(dir, pattern string) (ar
 }
 
 // manifestTrailer is the trailer the backup use case gives WriteArchive:
-// backup.json, describing the files archived before it.
+// backup.json, describing the files archived before it. It stands in for
+// BackupManifest.seal of internal/app/dr, which is unexported, and leaves
+// out what these tests do not read (time, source, version).
+//
+// Time: O(f) | Space: O(f), where f is len(files).
 func manifestTrailer(files []dr.BackupFile) (string, []byte, error) {
 	manifest := dr.BackupManifest{FormatVersion: dr.BackupFormatVersion, Files: files}
 	for _, file := range files {
@@ -289,8 +315,10 @@ func manifestTrailer(files []dr.BackupFile) (string, []byte, error) {
 	return dr.BackupManifestName, data, err
 }
 
-// A failure that only surfaces when the gzip footer is flushed must fail the
-// backup. The old writer ignored the errors of its deferred Close calls.
+// TestWriteArchiveReportsFailureWhileFinishingStream checks that a failure
+// that only surfaces when the gzip footer is flushed fails the archive:
+// the writer is cut one byte short of the complete stream. The old writer
+// ignored the errors of its deferred Close calls.
 func TestWriteArchiveReportsFailureWhileFinishingStream(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "bundle")
 	if err := os.WriteFile(src, bytes.Repeat([]byte("x"), 10_000), 0o644); err != nil {

@@ -19,6 +19,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
+// scanAll runs ScanStreams over repo with opts and returns its result and
+// every stream it reported, by stream path; an error fails the test.
+//
+// Time: O(S) | Space: O(S), where S is the size of the streams scanned:
+// their trees, their transactions and, with IncludeState, their state.
 func scanAll(t *testing.T, store *Store, repo string, opts integrityapp.ScanOptions) (integrityapp.ScanResult, map[string]integrityapp.StreamData) {
 	t.Helper()
 	got := map[string]integrityapp.StreamData{}
@@ -32,19 +37,20 @@ func scanAll(t *testing.T, store *Store, repo string, opts integrityapp.ScanOpti
 	return result, got
 }
 
+// mainCommit returns the commit refs/heads/main of repo points to, in hex
+// (plumbing.ZeroHash's when there is none), as syncTestMain reads it from
+// disk: the scan tests compare it with the commit ScanStreams reports and
+// use it as a base.
+//
+// Time: O(r) | Space: O(1), as for syncTestRef.
 func mainCommit(t *testing.T, repo string) string {
 	t.Helper()
-	gitDir, err := testRuntime.gitDirForPath(repo)
-	if err != nil {
-		t.Fatalf("git dir: %v", err)
-	}
-	value, err := readRefValue(gitDir, plumbing.ReferenceName(mainRefName))
-	if err != nil {
-		t.Fatalf("read main: %v", err)
-	}
-	return value.String()
+	return syncTestMain(t, repo).String()
 }
 
+// sortedKeys returns the stream paths of a scanAll result, sorted.
+//
+// Time: O(n·log n) | Space: O(n), where n is len(m).
 func sortedKeys(m map[string]integrityapp.StreamData) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -54,6 +60,11 @@ func sortedKeys(m map[string]integrityapp.StreamData) []string {
 	return keys
 }
 
+// TestScanStreamsReadsEveryStreamInOnePass checks that one ScanStreams pass
+// reports what the per-stream reads return: every stream ListDocStreams
+// lists, each with its head, all its transactions and, with IncludeState,
+// its state entry, under the commit of main; and that without IncludeState
+// nothing under state/ is read.
 func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
 	a := newWalkFixture(t, "a")
 	a.state = true
@@ -99,6 +110,10 @@ func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
 	}
 }
 
+// TestScanStreamsSinceVisitsOnlyChangedStreams checks the incremental scan:
+// since a base commit only the streams whose tree changed are visited, none
+// when nothing changed, and a change confined to state/ counts only when
+// IncludeState asks for the state.
 func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	a := newWalkFixture(t, "a")
 	a.state = true
@@ -152,6 +167,10 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	}
 }
 
+// TestScanStreamsUnknownBaseAndEmptyRepo checks the edges of ScanStreams: a
+// repository without commits reports no stream and no commit, a base that
+// names no commit fails with integrity.ErrBaseCommitNotFound, and a ref
+// name is accepted as a base.
 func TestScanStreamsUnknownBaseAndEmptyRepo(t *testing.T) {
 	f := newWalkFixture(t, "a")
 	if result, got := scanAll(t, f.store, f.repo, integrityapp.ScanOptions{}); len(got) != 0 || result.Commit != "" {
@@ -170,6 +189,11 @@ func TestScanStreamsUnknownBaseAndEmptyRepo(t *testing.T) {
 	}
 }
 
+// TestScanStreamsReportsDanglingHead checks that a scan reports damaged
+// streams in their StreamData instead of failing: a HEAD that names a
+// missing tx file sets HeadErr (the tx files are still read), a stream
+// without tx/ sets TxsErr to doc.ErrDocNotFound, and a collection named
+// DOC_* is not taken for a stream, while the streams inside it are found.
 func TestScanStreamsReportsDanglingHead(t *testing.T) {
 	f := newWalkFixture(t, "a")
 	stream := "documents/users/DOC_" + strings.Repeat("0", 64)
@@ -203,7 +227,15 @@ func TestScanStreamsReportsDanglingHead(t *testing.T) {
 
 // commitFiles points main at a new root commit holding exactly files (a nil
 // content creates an empty directory). It builds trees with go-git
-// primitives so tests can describe states PutTx never writes.
+// primitives so tests can describe states PutTx never writes. The objects go
+// through the runtime's cached handle, the commit is by test@local at
+// 1970-01-01T00:00:01Z with the message "test", and main moves through
+// go-git without a reflog line, so the history it had is no longer reachable
+// from main. Any error fails the test. commitFormatTestFiles is the same for
+// any ref, with string contents and another commit.
+//
+// Time: O(n·d + F) | Space: O(n·d + F), where n is len(files), d the depth
+// of the deepest path and F the total size of the contents.
 func commitFiles(t testing.TB, repoPath string, files map[string][]byte) {
 	t.Helper()
 	repo, release, err := testRuntime.acquireRepo(repoPath)
@@ -228,6 +260,17 @@ func commitFiles(t testing.TB, repoPath string, files map[string][]byte) {
 	}
 }
 
+// buildTestTree stores in s the tree of the files whose path starts with
+// prefix ("" for the root, otherwise a directory path ending in "/"), with
+// every blob and subtree it needs, and returns its id. files maps full slash
+// paths to contents; a nil content makes an empty directory instead of a
+// file. Entries are files (0100644) and directories (040000), sorted as git
+// sorts them, so equal files give equal ids. Requires: a path with nil
+// content is no directory of another path. Any error fails the test.
+//
+// Time: O(n·d + F) | Space: O(n·d + F), where n is the number of files below
+// prefix, d the depth of the deepest path and F the total size of their
+// contents.
 func buildTestTree(t testing.TB, s storer.EncodedObjectStorer, files map[string][]byte, prefix string) plumbing.Hash {
 	t.Helper()
 	children := map[string]map[string][]byte{}
@@ -280,6 +323,11 @@ func buildTestTree(t testing.TB, s storer.EncodedObjectStorer, files map[string]
 	return hash
 }
 
+// TestLedgerRefCompareAndSwap checks the refs integrity verification keeps
+// under refs/ledgerdb/: an absent ref reads "", UpdateLedgerRef creates a ref
+// only when it is expected absent and moves it only from the expected commit
+// (a stale expectation returns false, not an error), and a name outside
+// refs/ledgerdb/ or a commit that is not an id is refused.
 func TestLedgerRefCompareAndSwap(t *testing.T) {
 	f := newWalkFixture(t, "a")
 	f.put(`{"v":1}`)

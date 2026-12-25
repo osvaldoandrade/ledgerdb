@@ -23,7 +23,12 @@ import (
 // side of the comparison). Without it the benchmarks build ./cmd/ledgerdb once
 // per test process.
 
-// cliBinary returns the ledgerdb binary the CLI benchmarks run.
+// cliBinary returns the ledgerdb binary the CLI benchmarks run:
+// LEDGERDB_BENCH_BIN when set, else ./cmd/ledgerdb built into the fixture
+// directory once per process, under fixtures.mu. It needs the go command on
+// PATH for the build, and fails the benchmark with b.Fatalf when it fails.
+//
+// Time: O(1) | Space: O(1), besides one go build per process.
 func cliBinary(b *testing.B) string {
 	b.Helper()
 	if bin := os.Getenv("LEDGERDB_BENCH_BIN"); bin != "" {
@@ -53,7 +58,11 @@ func cliBinary(b *testing.B) string {
 
 // runCLI runs one ledgerdb command to completion and returns the peak
 // resident memory of the process in bytes (0 where the platform does not
-// report it).
+// report it). It fails the benchmark with b.Fatalf, quoting the command's
+// stderr, when the command fails; its stdout is discarded.
+//
+// Time: O(1) | Space: O(e), besides the process, where e is the size of
+// its stderr.
 func runCLI(b *testing.B, bin string, args ...string) float64 {
 	cmd := exec.Command(bin, args...)
 	var stderr bytes.Buffer
@@ -65,7 +74,10 @@ func runCLI(b *testing.B, bin string, args ...string) float64 {
 }
 
 // BenchmarkCLIDocGet runs `ledgerdb doc get` once per read on the shared
-// 1,000-document repository.
+// 1,000-document repository, and reports the peak resident memory of those
+// processes (peak-rss-B/op). The performance gate compares its time and its
+// memory (bench/gate.conf, 20 iterations): a one-shot read must not get
+// slower, nor pay for the size of the repository.
 func BenchmarkCLIDocGet(b *testing.B) {
 	bin := cliBinary(b)
 	repo := sharedRepo(b, ledgerdbsdk.StreamLayoutSharded, readCorpusSize)
@@ -82,6 +94,10 @@ func BenchmarkCLIDocGet(b *testing.B) {
 
 // BenchmarkCLIDocPut runs `ledgerdb doc put` once per write into a fresh
 // repository, with relaxed durability: BenchmarkPutDurable covers flushes.
+// It reports the median latency of the writes (p50-ms) and the peak
+// resident memory (peak-rss-B/op), which the performance gate compares
+// (bench/gate.conf, 20 iterations, since a write costs more as the
+// repository grows).
 func BenchmarkCLIDocPut(b *testing.B) {
 	bin := cliBinary(b)
 	repo := b.TempDir()
@@ -106,7 +122,11 @@ func BenchmarkCLIDocPut(b *testing.B) {
 }
 
 // BenchmarkServeDocGet sends `doc get` requests to one resident
-// `ledgerdb serve --stdio` process on the shared 1,000-document repository.
+// `ledgerdb serve --stdio` process on the shared 1,000-document repository:
+// the cost of a read once process start and the opening of the repository
+// are paid. A first request outside the timed loop opens the repository
+// handle. It is skipped for a binary without serve; the performance gate
+// compares it (bench/gate.conf).
 func BenchmarkServeDocGet(b *testing.B) {
 	bin := cliBinary(b)
 	if err := exec.Command(bin, "serve", "--help").Run(); err != nil {

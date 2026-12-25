@@ -7,18 +7,23 @@ import (
 	"testing"
 )
 
+// fakeCloner is a Cloner that keeps the URL and the path of the last call
+// and returns err; empty fields mean it was not called.
 type fakeCloner struct {
 	calledURL  string
 	calledPath string
 	err        error
 }
 
+// Clone keeps its arguments and returns err.
 func (f *fakeCloner) Clone(ctx context.Context, url, path string) error {
 	f.calledURL = url
 	f.calledPath = path
 	return f.err
 }
 
+// TestCloneRequiresURL checks that a blank URL is refused with
+// ErrRepoURLRequired.
 func TestCloneRequiresURL(t *testing.T) {
 	svc := NewCloneService(&fakeCloner{})
 	err := svc.Clone(context.Background(), " ", "")
@@ -27,6 +32,8 @@ func TestCloneRequiresURL(t *testing.T) {
 	}
 }
 
+// TestCloneUsesProvidedPath checks that an explicit path reaches the cloner
+// made absolute.
 func TestCloneUsesProvidedPath(t *testing.T) {
 	cloner := &fakeCloner{}
 	svc := NewCloneService(cloner)
@@ -45,6 +52,8 @@ func TestCloneUsesProvidedPath(t *testing.T) {
 	}
 }
 
+// TestCloneDefaultsPathFromURL checks that, without a path, the clone goes
+// into the directory named after the URL without its ".git".
 func TestCloneDefaultsPathFromURL(t *testing.T) {
 	cloner := &fakeCloner{}
 	svc := NewCloneService(cloner)

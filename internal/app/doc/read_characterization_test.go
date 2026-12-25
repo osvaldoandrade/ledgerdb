@@ -78,7 +78,7 @@ func TestCharGetReadsTheStateEntryFirst(t *testing.T) {
 	// A state entry that is there but does not decode is the decoder's error.
 	errDecode := errors.New("decode failed")
 	store := &charStore{head: secondHash, state: statePut, txs: stream}
-	got, err := NewGetService(store, stubDecoder{err: errDecode}, realHasher, realPatcher, "").Get(context.Background(), "repo", "users", "u1")
+	got, err := NewGetService(store, fakeDecoder{err: errDecode}, realHasher, realPatcher, "").Get(context.Background(), "repo", "users", "u1")
 	if err != errDecode || !reflect.DeepEqual(got, GetResult{}) || !reflect.DeepEqual(store.calls, replay[:1]) {
 		t.Fatalf("Get with an undecodable state entry = %+v, %v (calls %q)", got, err, store.calls)
 	}
@@ -211,6 +211,8 @@ func TestCharGetAfterEachWrite(t *testing.T) {
 // written before state trees existed.
 type streamOnly struct{ *memStore }
 
+// LoadHeadTx answers ErrDocNotFound for every path under state/ and reads
+// any other from the memStore.
 func (s streamOnly) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (TxBlob, error) {
 	if strings.HasPrefix(streamPath, domain.StateRoot+"/") {
 		return TxBlob{}, ErrDocNotFound
@@ -219,7 +221,8 @@ func (s streamOnly) LoadHeadTx(ctx context.Context, repoPath, streamPath string)
 }
 
 // charLogStream writes PUT, PATCH, MERGE snapshot, DELETE and PUT again,
-// and returns the store and the entries a log must list, newest first.
+// and returns the store and the entries a log must list, newest first. It
+// fails the test t when a transaction does not encode.
 func charLogStream(t *testing.T) (*memStore, []LogEntry) {
 	t.Helper()
 	store := newMemStore()
@@ -400,7 +403,7 @@ func TestCharLogCursorResolution(t *testing.T) {
 // walk and the stream cannot be linked: the store's own failures and the
 // structural errors of the chain come back as they are, for the whole log
 // and for a page alike. `doc log` on a damaged stream reports these, and
-// the integrity commands match on the same sentinels.
+// verify and snapshot sort the same sentinels into their issue codes.
 func TestCharLogFullChainErrors(t *testing.T) {
 	seedBytes := charEncode(t, charSeedTx())
 	seed := TxBlob{Path: "tx/1_put.txpb", Bytes: seedBytes}
@@ -435,7 +438,7 @@ func TestCharLogFullChainErrors(t *testing.T) {
 	// error in the chain.
 	errDecode := errors.New("not a tx")
 	broken := &charStore{head: charSeedHash, txs: []TxBlob{seed}}
-	_, err := NewLogService(broken, stubDecoder{err: errDecode}, realHasher, "").LogPaginated(context.Background(), "repo", "users", "u1", LogOptions{})
+	_, err := NewLogService(broken, fakeDecoder{err: errDecode}, realHasher, "").LogPaginated(context.Background(), "repo", "users", "u1", LogOptions{})
 	if !errors.Is(err, chain.ErrDecode) || !errors.Is(err, errDecode) || err.Error() != "decode tx tx/1_put.txpb: not a tx" {
 		t.Fatalf("LogPaginated over an undecodable tx = %v", err)
 	}
@@ -446,7 +449,7 @@ func TestCharLogFullChainErrors(t *testing.T) {
 // reads as ErrDocNotFound, not as an empty document and not as an error of
 // its own. The state entry of such a tx is skipped the same way.
 func TestCharGetOfAPutWithoutSnapshot(t *testing.T) {
-	hollow := stubDecoder{tx: domain.Transaction{TxID: "01HHOLLOW", Timestamp: 1, Collection: "users", DocID: "u1", Op: domain.TxOpPut}}
+	hollow := fakeDecoder{tx: domain.Transaction{TxID: "01HHOLLOW", Timestamp: 1, Collection: "users", DocID: "u1", Op: domain.TxOpPut}}
 	blob := TxBlob{Path: "tx/1_put.txpb", Bytes: []byte("hollow")}
 	store := &charStore{head: realHasher.SumHex(blob.Bytes), state: blob, txs: []TxBlob{blob}}
 	got, err := NewGetService(store, hollow, realHasher, realPatcher, "").Get(context.Background(), "repo", "users", "u1")
@@ -464,6 +467,7 @@ type charBrokenWalker struct {
 	err error
 }
 
+// WalkStreamTxs fails with err before visiting anything.
 func (w charBrokenWalker) WalkStreamTxs(context.Context, string, string, WalkOptions, func(TxBlob) (bool, error)) error {
 	return w.err
 }
@@ -520,12 +524,12 @@ func TestCharWalkFailuresAreNotRetriedThroughTheFullStream(t *testing.T) {
 	}
 }
 
-// TestCharChainSource pins the adapter other use cases (maintenance,
-// integrity, backup) build on a doc store: Walk answers
-// chain.ErrWalkUnsupported for a store that cannot walk and otherwise
-// starts at the head with no options; Head is the store's stream head; All
-// visits every tx in the store's order and stops at the first error, the
-// visitor's or the store's, returning it as it is.
+// TestCharChainSource pins NewChainSource, the adapter through which the doc
+// reads and the snapshot service of maintenance hand a doc store to
+// chain.Load: Walk answers chain.ErrWalkUnsupported for a store that cannot
+// walk and otherwise starts at the head with no options; Head is the store's
+// stream head; All visits every tx in the store's order and stops at the
+// first error, the visitor's or the store's, returning it as it is.
 func TestCharChainSource(t *testing.T) {
 	ctx := context.Background()
 	boom := errors.New("boom")

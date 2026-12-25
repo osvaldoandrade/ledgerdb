@@ -6,10 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,14 +18,26 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// backupCLIResult is the outcome of runBackupCLI: what the command wrote to
+// stdout and stderr, and its exit code.
 type backupCLIResult struct {
 	stdout string
 	stderr string
 	code   int
 }
 
-// runBackupCLI executes the real command tree in-process the way Execute
-// does, without reading os.Args or exiting.
+// runBackupCLI runs one invocation on a fresh command tree of a process of
+// its own (newTestRootCmd) and renders a failure itself: NormalizeError's
+// exit code, and the error on stderr, as JSON when "--json" is one of args.
+// stdin is cobra's default, the process stdin.
+//
+// How it differs from the executor (cliInvokeForTest) and from invokeCLI:
+// it decides on JSON from the literal argument, so "--json=true" renders
+// text, and it knows no exitStatusError; the commands these tests run reach
+// neither case.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
 func runBackupCLI(t *testing.T, args ...string) backupCLIResult {
 	t.Helper()
 	cmd := newTestRootCmd()
@@ -44,6 +54,11 @@ func runBackupCLI(t *testing.T, args ...string) backupCLIResult {
 	return backupCLIResult{stdout: stdout.String(), stderr: stderr.String(), code: code}
 }
 
+// mustRunBackupCLI is runBackupCLI for an invocation that must succeed: it
+// fails the test, with both streams, when the exit code is not 0.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
 func mustRunBackupCLI(t *testing.T, args ...string) backupCLIResult {
 	t.Helper()
 	res := runBackupCLI(t, args...)
@@ -53,24 +68,12 @@ func mustRunBackupCLI(t *testing.T, args ...string) backupCLIResult {
 	return res
 }
 
-func decodeBackupJSON[T any](t *testing.T, data string) T {
-	t.Helper()
-	var out T
-	if err := json.Unmarshal([]byte(data), &out); err != nil {
-		t.Fatalf("decode %q: %v", data, err)
-	}
-	return out
-}
-
-func requireGitForBackupCLI(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
-}
-
 // newBackupTestRepo creates a sharded repository with a collection (schema +
-// index), two documents and a migration file.
+// index), two documents and a migration file, so that a backup of it holds
+// a file of each kind it archives besides the bundle: the schema and the
+// indexes of a collection, db.yaml and a migration.
+//
+// Time: O(1) | Space: O(1): four invocations and two small files.
 func newBackupTestRepo(t *testing.T) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "repo")
@@ -92,23 +95,28 @@ func newBackupTestRepo(t *testing.T) string {
 	return repo
 }
 
+// TestBackupVerifyRestoreEndToEnd checks the round trip of a backup: the
+// archive records its format version, its files and the LedgerDB version
+// that wrote it; backup verify finds every stream valid and every file
+// intact; restore writes the same collection, manifest and migration files,
+// byte for byte, and a repository whose documents read and verify.
 func TestBackupVerifyRestoreEndToEnd(t *testing.T) {
-	requireGitForBackupCLI(t)
+	requireGitForCLITest(t)
 	repo := newBackupTestRepo(t)
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
 
-	backup := decodeBackupJSON[backupOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "backup", "-o", archive).stdout)
+	backup := decodeJSON[backupOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "backup", "-o", archive).stdout)
 	if backup.FormatVersion != 2 || backup.Files != 5 || backup.LedgerDBVersion == "" {
 		t.Fatalf("unexpected backup output %+v", backup)
 	}
 
-	verify := decodeBackupJSON[backupVerifyOutput](t, mustRunBackupCLI(t, "--json", "backup", "verify", archive).stdout)
+	verify := decodeJSON[backupVerifyOutput](t, mustRunBackupCLI(t, "--json", "backup", "verify", archive).stdout)
 	if !verify.Valid || verify.Streams != 2 || verify.IntegrityValid != 2 || verify.VerifiedFiles != 5 || verify.RestoredFiles != 4 {
 		t.Fatalf("unexpected verify output %+v", verify)
 	}
 
 	target := filepath.Join(t.TempDir(), "restored")
-	restore := decodeBackupJSON[restoreOutput](t, mustRunBackupCLI(t, "--json", "restore", "-i", archive, "--target", target).stdout)
+	restore := decodeJSON[restoreOutput](t, mustRunBackupCLI(t, "--json", "restore", "-i", archive, "--target", target).stdout)
 	wantFiles := []string{"collections/users/indexes.json", "collections/users/schema.json", "db.yaml", "migrations/0001_add_status.json"}
 	if !slices.Equal(restore.RestoredFiles, wantFiles) {
 		t.Fatalf("restored files = %v, want %v", restore.RestoredFiles, wantFiles)
@@ -137,8 +145,12 @@ func TestBackupVerifyRestoreEndToEnd(t *testing.T) {
 	}
 }
 
+// TestBackupVerifyRejectsDamagedArchives checks that backup verify rejects
+// an archive whose entry no longer matches the sha256 its manifest records,
+// without printing a report, and a truncated archive, both as validation
+// errors (exit 2).
 func TestBackupVerifyRejectsDamagedArchives(t *testing.T) {
-	requireGitForBackupCLI(t)
+	requireGitForCLITest(t)
 	repo := newBackupTestRepo(t)
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
 	mustRunBackupCLI(t, "--repo", repo, "backup", "-o", archive)
@@ -168,7 +180,12 @@ func TestBackupVerifyRejectsDamagedArchives(t *testing.T) {
 }
 
 // rewriteBackupEntry copies an archive, transforming one entry and keeping
-// backup.json as it was, which is what tampering or bit rot looks like.
+// backup.json as it was, which is what tampering or bit rot looks like. It
+// returns the path of the copy, in a new temporary directory of t, and
+// fails the test when the archive cannot be read or written.
+//
+// Time: O(a) | Space: O(a), where a is the size of the archive, which it
+// decompresses and compresses again in memory.
 func rewriteBackupEntry(t *testing.T, archive, name string, transform func([]byte) []byte) string {
 	t.Helper()
 	in, err := os.Open(archive)
@@ -220,11 +237,12 @@ func rewriteBackupEntry(t *testing.T, archive, name string, transform func([]byt
 	return out
 }
 
-// Backups are verified where they are stored, outside any repository. The
-// root hook loads db.yaml from --repo (default "."), so a stray or broken
-// db.yaml in the working directory must not affect `backup verify`.
+// TestBackupVerifyDoesNotNeedARepository: backups are verified where they
+// are stored, outside any repository. The pre-run of the root loads db.yaml
+// from --repo (default "."), so a stray or broken db.yaml in the working
+// directory must not affect `backup verify`.
 func TestBackupVerifyDoesNotNeedARepository(t *testing.T) {
-	requireGitForBackupCLI(t)
+	requireGitForCLITest(t)
 	repo := newBackupTestRepo(t)
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
 	mustRunBackupCLI(t, "--repo", repo, "backup", "-o", archive)
@@ -240,11 +258,12 @@ func TestBackupVerifyDoesNotNeedARepository(t *testing.T) {
 	}
 }
 
-// The old backup copied the live SQLite file byte by byte; with WAL the
-// newest commits were missing (or torn). The archived sidecar must be a
-// consistent snapshot that opens and contains every committed row.
+// TestBackupSnapshotsLiveWALSidecar: the old backup copied the live SQLite
+// file byte by byte; with WAL the newest commits were missing (or torn). The
+// archived sidecar must be a consistent snapshot that opens and contains
+// every committed row, and restore says it did not restore it.
 func TestBackupSnapshotsLiveWALSidecar(t *testing.T) {
-	requireGitForBackupCLI(t)
+	requireGitForCLITest(t)
 	repo := newBackupTestRepo(t)
 	sidecar := filepath.Join(t.TempDir(), "index.db")
 	mustRunBackupCLI(t, "--repo", repo, "index", "sync", "--db", sidecar, "--mode", "state", "--fast", "--fetch=false")
@@ -270,7 +289,7 @@ func TestBackupSnapshotsLiveWALSidecar(t *testing.T) {
 	}
 
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
-	out := decodeBackupJSON[backupOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "backup", "-o", archive,
+	out := decodeJSON[backupOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "backup", "-o", archive,
 		"--include-sidecar", "--sidecar-path", sidecar).stdout)
 	if !out.IncludesSidecar {
 		t.Fatal("expected includes_sidecar")
@@ -305,17 +324,23 @@ func TestBackupSnapshotsLiveWALSidecar(t *testing.T) {
 		t.Fatalf("snapshot integrity_check = %q (%v)", check, err)
 	}
 
-	verify := decodeBackupJSON[backupVerifyOutput](t, mustRunBackupCLI(t, "--json", "backup", "verify", archive).stdout)
+	verify := decodeJSON[backupVerifyOutput](t, mustRunBackupCLI(t, "--json", "backup", "verify", archive).stdout)
 	if !verify.Valid || !verify.IncludesSidecar {
 		t.Fatalf("unexpected verify output %+v", verify)
 	}
 	target := filepath.Join(t.TempDir(), "restored")
-	restore := decodeBackupJSON[restoreOutput](t, mustRunBackupCLI(t, "--json", "restore", "-i", archive, "--target", target).stdout)
+	restore := decodeJSON[restoreOutput](t, mustRunBackupCLI(t, "--json", "restore", "-i", archive, "--target", target).stdout)
 	if restore.SidecarRestored || !restore.SidecarInBackup || !strings.Contains(strings.Join(restore.Notes, " "), "index sync") {
 		t.Fatalf("restore must say the sidecar was not restored: %+v", restore)
 	}
 }
 
+// extractBackupEntry writes the entry name of archive to a file of a new
+// temporary directory of t and returns its path. It fails the test when the
+// archive has no such entry or cannot be read.
+//
+// Time: O(a) | Space: O(e), where a is the size of the archive, read up to
+// the entry, and e the size of the entry.
 func extractBackupEntry(t *testing.T, archive, name string) string {
 	t.Helper()
 	f, err := os.Open(archive)
@@ -351,8 +376,11 @@ func extractBackupEntry(t *testing.T, archive, name string) string {
 	}
 }
 
+// TestBackupSidecarFlagsMustBeUsedTogether checks that --include-sidecar
+// and --sidecar-path fail without each other, and write no archive, instead
+// of a backup that silently leaves the sidecar out.
 func TestBackupSidecarFlagsMustBeUsedTogether(t *testing.T) {
-	requireGitForBackupCLI(t)
+	requireGitForCLITest(t)
 	repo := newBackupTestRepo(t)
 	dir := t.TempDir()
 	cases := [][]string{
@@ -369,8 +397,11 @@ func TestBackupSidecarFlagsMustBeUsedTogether(t *testing.T) {
 	}
 }
 
+// TestBackupRejectsUnknownArguments checks that a mistyped subcommand of
+// backup ("verfy") fails instead of creating a backup in the working
+// directory.
 func TestBackupRejectsUnknownArguments(t *testing.T) {
-	requireGitForBackupCLI(t)
+	requireGitForCLITest(t)
 	repo := newBackupTestRepo(t)
 	t.Chdir(t.TempDir())
 	// A mistyped subcommand must not silently create a backup.
@@ -382,18 +413,23 @@ func TestBackupRejectsUnknownArguments(t *testing.T) {
 	}
 }
 
+// TestTruncateSaysNoDataIsRemoved checks that truncate only plans and
+// records: --dry-run and --yes both report that no data was removed, --yes
+// records its plan (one dropped transaction) without moving main, history
+// still verifies, and the text output and the help say so. A user must not
+// believe history was dropped when it was not.
 func TestTruncateSaysNoDataIsRemoved(t *testing.T) {
-	requireGitForBackupCLI(t)
+	requireGitForCLITest(t)
 	repo := newBackupTestRepo(t)
 	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"kind":"person","name":"Alice v2"}`)
 	mainBefore := backupTestMainHash(t, repo)
 
-	dry := decodeBackupJSON[truncateOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--dry-run").stdout)
+	dry := decodeJSON[truncateOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--dry-run").stdout)
 	if dry.Status != truncateStatusDryRun || dry.DataRemoved || dry.Execution != nil {
 		t.Fatalf("unexpected dry-run output %+v", dry)
 	}
 
-	res := decodeBackupJSON[truncateOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--yes").stdout)
+	res := decodeJSON[truncateOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--yes").stdout)
 	if res.Status != truncateStatusRecorded || res.DataRemoved {
 		t.Fatalf("unexpected status %+v", res)
 	}
@@ -418,6 +454,12 @@ func TestTruncateSaysNoDataIsRemoved(t *testing.T) {
 	}
 }
 
+// backupTestMainHash returns the commit refs/heads/main of the repository at
+// repoPath points to, read with go-git (loose or packed), and fails the test
+// when it cannot be resolved.
+//
+// Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
+// loose ref.
 func backupTestMainHash(t *testing.T, repoPath string) plumbing.Hash {
 	t.Helper()
 	repo, err := git.PlainOpen(repoPath)

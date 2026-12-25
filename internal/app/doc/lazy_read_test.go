@@ -12,12 +12,23 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// Tests of the lazy reads: a get, a patch, a revert and a log page over a
+// store that walks read only the transactions they need, fall back to the
+// whole stream when the walk cannot link the chain, and answer as the full
+// read does. The memStore counts what each one reads.
+
+// newGet returns a GetService over store with the production codecs, in the
+// sharded layout.
 func newGet(store ReadStore) *GetService {
 	return NewGetService(store, realDecoder, realHasher, realPatcher, domain.StreamLayoutSharded)
 }
 
 // seedLongStream writes a PUT, `before` patches, a MERGE snapshot and `after`
 // patches. There is no state entry, so reads must rebuild from the stream.
+// It fails the test t when a transaction does not encode.
+//
+// Time: O(n) | Space: O(n), where n is before+after, the number of
+// transactions written.
 func seedLongStream(t *testing.T, store *memStore, docID string, before, after int) *streamWriter {
 	t.Helper()
 	w := newStreamWriter(t, store, docID)
@@ -32,6 +43,11 @@ func seedLongStream(t *testing.T, store *memStore, docID string, before, after i
 	return w
 }
 
+// TestGetLazyReadsOnlyUpToNewestSnapshot checks that a get without a state
+// entry reads only the stream down to its newest snapshot (6 of 47 blobs,
+// through the walk, no full load), and that a store that cannot walk returns
+// the same document, hash and id. This is what lets `maintenance snapshot`
+// bound the cost of a read.
 func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 	store := newMemStore()
 	seedLongStream(t, store, "doc", 40, 5)
@@ -60,6 +76,10 @@ func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 	}
 }
 
+// TestGetFallsBackWhenWalkCannotLinkTheChain checks that a walk that never
+// delivers a parent (hidden here, as a file whose name sorts out of place
+// would be) is not an error: the get reads the whole stream once and
+// returns the right document.
 func TestGetFallsBackWhenWalkCannotLinkTheChain(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -77,6 +97,9 @@ func TestGetFallsBackWhenWalkCannotLinkTheChain(t *testing.T) {
 	}
 }
 
+// TestGetReadsDocumentRecreatedAfterDelete checks that a document put again
+// after a delete reads as the new document, lazily and fully: a tombstone
+// ends the history a replay needs, it does not hide what came after it.
 func TestGetReadsDocumentRecreatedAfterDelete(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -95,6 +118,10 @@ func TestGetReadsDocumentRecreatedAfterDelete(t *testing.T) {
 	}
 }
 
+// TestGetDeletedAndCorruptChains checks the errors of a replay: a tombstone
+// at the head, and a patch on top of one, are ErrDocDeleted; a chain that
+// starts with a patch is ErrPatchUnsupported; a document without a stream is
+// ErrDocNotFound on both read paths.
 func TestGetDeletedAndCorruptChains(t *testing.T) {
 	deleted := newMemStore()
 	w := newStreamWriter(t, deleted, "doc")
@@ -130,11 +157,19 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 	}
 }
 
+// newPatch returns a PatchService that reads and writes store, with the
+// production codecs, a tickClock and seqIDs, in the sharded layout and
+// append mode.
 func newPatch(store *memStore) *PatchService {
 	return NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 }
 
-func TestPatchLoadCurrentDocIsBoundedBySnapshot(t *testing.T) {
+// TestPatchCurrentDocIsBoundedBySnapshot checks that a patch of a document
+// without a state entry rebuilds its base (PatchService.currentDoc) from the
+// stream down to the newest snapshot only (4 of 35 blobs, through the walk),
+// stores the patched document as the state entry, and chains the new
+// transaction to the head it read.
+func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
 	store := newMemStore()
 	w := seedLongStream(t, store, "doc", 30, 3)
 	head, err := store.LoadStreamHead(context.Background(), "", w.stream)
@@ -163,10 +198,16 @@ func TestPatchLoadCurrentDocIsBoundedBySnapshot(t *testing.T) {
 	}
 }
 
+// newRevert returns a RevertService that reads through store and writes
+// through write, with the production codecs, a tickClock and seqIDs, in the
+// sharded layout and append mode. Two stores, so a test can read through a
+// plainStore and still write to the memStore under it.
 func newRevert(store ReadStore, write WriteStore) *RevertService {
 	return NewRevertService(store, write, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 }
 
+// revertedSnapshot decodes the head transaction of stream, the one a revert
+// has just written; it fails the test t when that does not decode.
 func revertedSnapshot(t *testing.T, store *memStore, stream string) domain.Transaction {
 	t.Helper()
 	s := store.streams[stream]
@@ -177,6 +218,9 @@ func revertedSnapshot(t *testing.T, store *memStore, stream string) domain.Trans
 	return tx
 }
 
+// TestRevertLazyReadsFromHeadToTargetBase checks that a revert to a patch
+// reads only from the head down to the snapshot under its target (6 blobs,
+// through the walk) and writes a PUT of the document as of the target.
 func TestRevertLazyReadsFromHeadToTargetBase(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -202,6 +246,8 @@ func TestRevertLazyReadsFromHeadToTargetBase(t *testing.T) {
 	}
 }
 
+// TestRevertByTxIDMatchesFullPath checks that a revert named by tx id
+// restores the same document whether the store walks or not.
 func TestRevertByTxIDMatchesFullPath(t *testing.T) {
 	for _, mode := range []string{"lazy", "full"} {
 		store := newMemStore()
@@ -223,6 +269,9 @@ func TestRevertByTxIDMatchesFullPath(t *testing.T) {
 	}
 }
 
+// TestRevertOrphanTargetUsesFullLoad checks that a target off the head chain
+// (an orphan tx file, as a git merge can leave) is found by one read of the
+// whole stream, and that an unknown hash is ErrTxNotFound.
 func TestRevertOrphanTargetUsesFullLoad(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -250,6 +299,8 @@ func TestRevertOrphanTargetUsesFullLoad(t *testing.T) {
 	}
 }
 
+// TestRevertToDeleteTargetDeletes checks that a revert to a tombstone
+// deletes the document again instead of putting a document.
 func TestRevertToDeleteTargetDeletes(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -265,6 +316,9 @@ func TestRevertToDeleteTargetDeletes(t *testing.T) {
 	}
 }
 
+// TestRevertAmbiguousTxIDOnTheWalkedChain checks that a tx id two
+// transactions of the walked chain carry is ErrTxReferenceAmbiguous: the
+// walk must not settle for the first match.
 func TestRevertAmbiguousTxIDOnTheWalkedChain(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -278,10 +332,16 @@ func TestRevertAmbiguousTxIDOnTheWalkedChain(t *testing.T) {
 	}
 }
 
+// newLog returns a LogService over store with the production codecs, in the
+// sharded layout.
 func newLog(store ReadStore) *LogService {
 	return NewLogService(store, realDecoder, realHasher, domain.StreamLayoutSharded)
 }
 
+// TestLogPaginatedReadsOnePagePerCall checks that paging a log of 95
+// transactions 10 at a time through a store that walks reads at most a page
+// and its anchor per call (11 blobs) and never the whole stream, and that
+// the pages together are the whole log.
 func TestLogPaginatedReadsOnePagePerCall(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -323,6 +383,10 @@ func TestLogPaginatedReadsOnePagePerCall(t *testing.T) {
 	}
 }
 
+// TestLogPaginatedAcceptsV1Cursor checks that a version 1 cursor, as earlier
+// releases emitted it (no file name), resumes at the same entry as the
+// version 2 cursor of the same page, and that both pages emit the same next
+// cursor.
 func TestLogPaginatedAcceptsV1Cursor(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -353,6 +417,10 @@ func TestLogPaginatedAcceptsV1Cursor(t *testing.T) {
 	}
 }
 
+// TestLogPaginatedRejectsCursorForRewrittenHistory checks that a cursor
+// whose file now holds another transaction is ErrInvalidCursor: a page
+// trusts the file name of its cursor only after the content hash matches,
+// and the anchored hash is no longer on the head chain.
 func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")
@@ -382,6 +450,9 @@ func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 	}
 }
 
+// TestLogPaginatedReportsMissingDocBeforeBadCursor checks the precedence of
+// a malformed cursor: for a document that does not exist the error is
+// ErrDocNotFound, and only an existing one gets ErrInvalidCursor.
 func TestLogPaginatedReportsMissingDocBeforeBadCursor(t *testing.T) {
 	_, err := newLog(newMemStore()).LogPaginated(context.Background(), "repo", "users", "missing", LogOptions{Cursor: "!!"})
 	if !errors.Is(err, ErrDocNotFound) {
@@ -396,6 +467,9 @@ func TestLogPaginatedReportsMissingDocBeforeBadCursor(t *testing.T) {
 	}
 }
 
+// TestLogPaginatedHugeLimit checks that a page of limit math.MaxInt resumed
+// from a cursor returns the rest of the log and no cursor: a resumed walk
+// links one entry more than the limit, which must not overflow.
 func TestLogPaginatedHugeLimit(t *testing.T) {
 	store := newMemStore()
 	w := newStreamWriter(t, store, "doc")

@@ -10,13 +10,17 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// testStream is the stream path of the single-stream tests of the package.
 const testStream = "documents/users/DOC_deadbeef"
 
+// fakeStreamLister is a StreamLister that lists streams, in their order, or
+// fails with err.
 type fakeStreamLister struct {
 	streams []string
 	err     error
 }
 
+// ListDocStreams returns the scripted streams, or err when it is set.
 func (f fakeStreamLister) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
 	if f.err != nil {
 		return nil, f.err
@@ -24,6 +28,11 @@ func (f fakeStreamLister) ListDocStreams(ctx context.Context, repoPath string) (
 	return f.streams, nil
 }
 
+// fakeSnapshotStore is a ReadStore and a WriteStore of one scripted stream:
+// whatever stream it is asked for, it answers with head and blobs, keeps the
+// last write, and fails where a test sets an error. It cannot walk, so the
+// snapshot service loads the stream whole. Not safe for concurrent use; the
+// service visits the streams one at a time.
 type fakeSnapshotStore struct {
 	head     string
 	blobs    []doc.TxBlob
@@ -33,6 +42,7 @@ type fakeSnapshotStore struct {
 	writeErr error
 }
 
+// LoadStreamHead returns head, or headErr when it is set.
 func (f *fakeSnapshotStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
 	if f.headErr != nil {
 		return "", f.headErr
@@ -40,6 +50,7 @@ func (f *fakeSnapshotStore) LoadStreamHead(ctx context.Context, repoPath, stream
 	return f.head, nil
 }
 
+// LoadStreamTxs returns blobs, or blobErr when it is set.
 func (f *fakeSnapshotStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
 	if f.blobErr != nil {
 		return nil, f.blobErr
@@ -47,6 +58,8 @@ func (f *fakeSnapshotStore) LoadStreamTxs(ctx context.Context, repoPath, streamP
 	return f.blobs, nil
 }
 
+// PutTx keeps write, also when it then fails with writeErr, and returns an
+// empty result.
 func (f *fakeSnapshotStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, error) {
 	f.write = write
 	if f.writeErr != nil {
@@ -55,11 +68,16 @@ func (f *fakeSnapshotStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.P
 	return doc.PutResult{}, nil
 }
 
+// mapDecoder is a Decoder that maps the bytes of a blob to a scripted
+// transaction, so a test chains transactions without encoding them; err,
+// when set, fails every call.
 type mapDecoder struct {
 	txs map[string]domain.Transaction
 	err error
 }
 
+// Decode returns the transaction scripted for data, err when it is set, or
+// the error "missing tx" for bytes it does not know.
 func (d mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 	if d.err != nil {
 		return domain.Transaction{}, d.err
@@ -71,19 +89,25 @@ func (d mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 	return tx, nil
 }
 
+// mapHasher is a Hasher that maps bytes to a scripted hash, so the parent
+// links of mapDecoder's transactions are short names such as "h1".
 type mapHasher struct {
 	values map[string]string
 }
 
+// SumHex returns the hash scripted for data, "" for bytes it does not know.
 func (h mapHasher) SumHex(data []byte) string {
 	return h.values[string(data)]
 }
 
+// fakeCanonicalizer is a Canonicalizer that returns out whatever its input,
+// or fails with err.
 type fakeCanonicalizer struct {
 	out []byte
 	err error
 }
 
+// Canonicalize returns out, or err when it is set.
 func (f fakeCanonicalizer) Canonicalize(ctx context.Context, input []byte) ([]byte, error) {
 	if f.err != nil {
 		return nil, f.err
@@ -91,25 +115,29 @@ func (f fakeCanonicalizer) Canonicalize(ctx context.Context, input []byte) ([]by
 	return f.out, nil
 }
 
+// fakeEncoder is an Encoder that returns out whatever the transaction, or
+// fails with err.
 type fakeEncoder struct {
 	out []byte
 	err error
-	tx  domain.Transaction
 }
 
+// Encode returns out, or err when it is set.
 func (f *fakeEncoder) Encode(tx domain.Transaction) ([]byte, error) {
-	f.tx = tx
 	if f.err != nil {
 		return nil, f.err
 	}
 	return f.out, nil
 }
 
+// fakePatcher is a Patcher that returns out whatever the document and the
+// patch, or fails with err.
 type fakePatcher struct {
 	out []byte
 	err error
 }
 
+// Apply returns out, or err when it is set.
 func (f fakePatcher) Apply(ctx context.Context, docBytes, patch []byte) ([]byte, error) {
 	if f.err != nil {
 		return nil, f.err
@@ -117,23 +145,34 @@ func (f fakePatcher) Apply(ctx context.Context, docBytes, patch []byte) ([]byte,
 	return f.out, nil
 }
 
+// fakeClock is a Clock that reports now however often it is read. A value
+// gives a service one fixed instant; through a pointer a fake moves it
+// between two readings, as charMaintainer does by the cost of each port
+// call. A clock that is moved is not safe for concurrent use; the services
+// read their clock from the goroutine of the call.
 type fakeClock struct {
 	now time.Time
 }
 
+// Now returns the clock's instant.
 func (f fakeClock) Now() time.Time {
 	return f.now
 }
 
+// fakeIDGen is an IDGenerator that returns id and err on every call.
 type fakeIDGen struct {
 	id  string
 	err error
 }
 
+// NewID returns the scripted id and error.
 func (f fakeIDGen) NewID() (string, error) {
 	return f.id, f.err
 }
 
+// TestSnapshotInvalidThreshold checks that a threshold of zero is refused
+// with ErrInvalidThreshold: every read replays at least the head, so such a
+// threshold would snapshot every stream again on every run.
 func TestSnapshotInvalidThreshold(t *testing.T) {
 	service := NewSnapshotService(fakeStreamLister{}, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
 	_, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 0})
@@ -142,6 +181,8 @@ func TestSnapshotInvalidThreshold(t *testing.T) {
 	}
 }
 
+// TestSnapshotInvalidMax checks that a negative Max is refused with
+// ErrInvalidMax; zero means no limit.
 func TestSnapshotInvalidMax(t *testing.T) {
 	service := NewSnapshotService(fakeStreamLister{}, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
 	_, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 1, Max: -1})
@@ -150,6 +191,9 @@ func TestSnapshotInvalidMax(t *testing.T) {
 	}
 }
 
+// TestSnapshotCreatesMergeTx checks the snapshot of a stream of two
+// transactions over a threshold of 1: one MERGE written to the stream, with
+// the head as its parent, the head's schema version and the generated id.
 func TestSnapshotCreatesMergeTx(t *testing.T) {
 	store := &fakeSnapshotStore{
 		head: "h2",
@@ -223,6 +267,8 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 	}
 }
 
+// TestSnapshotSkipsShortChain checks that a stream whose read replays no
+// more transactions than the threshold is counted as skipped.
 func TestSnapshotSkipsShortChain(t *testing.T) {
 	store := &fakeSnapshotStore{
 		head: "h1",
@@ -267,6 +313,8 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 	}
 }
 
+// TestSnapshotSkipsDeletedHead checks that a stream whose head deletes the
+// document is skipped, however long it is: there is no document to carry.
 func TestSnapshotSkipsDeletedHead(t *testing.T) {
 	store := &fakeSnapshotStore{
 		head: "h2",
@@ -321,6 +369,8 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 	}
 }
 
+// TestSnapshotDryRunPlansOnly checks that a dry run counts the snapshot it
+// would write as planned and writes nothing.
 func TestSnapshotDryRunPlansOnly(t *testing.T) {
 	store := &fakeSnapshotStore{
 		head: "h2",
@@ -380,6 +430,9 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 	}
 }
 
+// TestSnapshotMaxLimitsProcessing checks that Max stops the run once that
+// many snapshots are written, with the second stream unexamined and the run
+// reported as truncated.
 func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 	store := &fakeSnapshotStore{
 		head: "h2",

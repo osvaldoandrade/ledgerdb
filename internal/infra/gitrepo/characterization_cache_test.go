@@ -328,10 +328,11 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 	}
 }
 
-// TestCharacterizationClosePackFilesWhenIdle pins that the switch a process
-// on Windows turns on changes no result: with pack files closed every time
-// an operation ends, reads and writes of one store, and of another, return
-// what they return with the files kept open.
+// TestCharacterizationClosePackFilesWhenIdle pins that the switch the test
+// processes on Windows turn on (idle_close_windows_test.go, so that t.TempDir
+// can remove repositories) changes no result: with pack files closed every
+// time an operation ends, reads and writes of one store, and of another,
+// return what they return with the files kept open.
 //
 // What the switch does to file descriptors cannot be observed from a test
 // without a hook in the production code; this only keeps a refactor of the

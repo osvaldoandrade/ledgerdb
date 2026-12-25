@@ -26,38 +26,44 @@ import (
 // below the first two bytes of that hash, bf/fe/.
 const charDocDir = "DOC_bffe964c6e7645a5d25261ce1f5215e691e19d592abf0db1193d93f7fc7b75db"
 
-// charInitListing is what Init leaves in a new repository directory.
-var charInitListing = []string{
-	"HEAD",
-	"config",
-	"objects/",
-	"objects/info/",
-	"objects/pack/",
-	"refs/",
-	"refs/heads/",
-	"refs/tags/",
+// charInitListing returns what Init leaves in a new repository directory,
+// as charListing lists it. Each call returns a new slice, so a test may
+// extend or sort it.
+func charInitListing() []string {
+	return []string{
+		"HEAD",
+		"config",
+		"objects/",
+		"objects/info/",
+		"objects/pack/",
+		"refs/",
+		"refs/heads/",
+		"refs/tags/",
+	}
 }
 
-// charWrittenListing is the repository directory once it has been written
-// to, whatever the number of writes: the lock file, the reflog of main and
-// main itself joined what Init created. Objects are in objects/pack only (no
-// objects/<xx>/ directory of loose objects), there is no packed-refs and no
-// other ref.
-var charWrittenListing = []string{
-	"HEAD",
-	"config",
-	"ledgerdb.lock",
-	"logs/",
-	"logs/refs/",
-	"logs/refs/heads/",
-	"logs/refs/heads/main",
-	"objects/",
-	"objects/info/",
-	"objects/pack/",
-	"refs/",
-	"refs/heads/",
-	"refs/heads/main",
-	"refs/tags/",
+// charWrittenListing returns the repository directory once it has been
+// written to, whatever the number of writes: the lock file, the reflog of
+// main and main itself joined what Init created. Objects are in objects/pack
+// only (no objects/<xx>/ directory of loose objects), there is no packed-refs
+// and no other ref. Each call returns a new slice, as for charInitListing.
+func charWrittenListing() []string {
+	return []string{
+		"HEAD",
+		"config",
+		"ledgerdb.lock",
+		"logs/",
+		"logs/refs/",
+		"logs/refs/heads/",
+		"logs/refs/heads/main",
+		"objects/",
+		"objects/info/",
+		"objects/pack/",
+		"refs/",
+		"refs/heads/",
+		"refs/heads/main",
+		"refs/tags/",
+	}
 }
 
 // charWriteStep is one use case run on document users/u1, and what the
@@ -102,6 +108,10 @@ const (
 	charCurrentTx = "current.txpb"
 )
 
+// charAppendSteps returns the four steps (put, patch, snapshot, delete) of
+// document users/u1 in append history mode, where each step adds a tx file of
+// its own named after its transaction; trees and packObjects are the root
+// tree id and the pack size each step must leave.
 func charAppendSteps(trees [4]string, packObjects [4]int) []charWriteStep {
 	return []charWriteStep{
 		{op: "put", headTx: charPutTx, txFiles: []string{charPutTx},
@@ -119,6 +129,10 @@ func charAppendSteps(trees [4]string, packObjects [4]int) []charWriteStep {
 	}
 }
 
+// charAmendSteps returns the same four steps in amend history mode, where
+// the stream only ever holds current.txpb. The snapshot writes nothing, so it
+// takes three trees (put, patch, delete) and one pack size for the three
+// steps that write.
 func charAmendSteps(trees [3]string, packObjects int) []charWriteStep {
 	current := []string{charCurrentTx}
 	return []charWriteStep{
@@ -137,47 +151,14 @@ func charAmendSteps(trees [3]string, packObjects int) []charWriteStep {
 	}
 }
 
-var charWriteCases = []charWriteCase{
-	{
-		layout: domain.StreamLayoutFlat, mode: domain.HistoryModeAppend, shard: "",
-		steps: charAppendSteps([4]string{
-			"0c3d9e0e669b62395178cc5a91ad6877c9b0b3aa",
-			"bd388304ef1daadca40cf1ca75c57bd1a8faafec",
-			"c401d307bbe01737458ea96723b2c557ea6ae2a3",
-			"02edd4c7d9266382bc756099b9ebc1dc4fbb85b3",
-		}, [4]int{13, 14, 8, 13}),
-	},
-	{
-		layout: domain.StreamLayoutSharded, mode: domain.HistoryModeAppend, shard: "bf/fe/",
-		steps: charAppendSteps([4]string{
-			"ddb296105d7f5662d62af2aa7cf796092786ad0e",
-			"06f6d749c33294b145f1cc0b591c6b2a9856fc6e",
-			"f83f1101854792430b9897968bdbac648261baa8",
-			"36799eb635c26722d4a0147b70e374482eaf6695",
-		}, [4]int{17, 18, 10, 17}),
-	},
-	{
-		layout: domain.StreamLayoutFlat, mode: domain.HistoryModeAmend, shard: "",
-		steps: charAmendSteps([3]string{
-			"6a28719a4855d2e9a7d933ddab0bfd3ea88db588",
-			"f63acb8b08b09037e4cd33001e0d4171157b8c7b",
-			"6b90641f5f87fd3fec1bc7945f834c220719dfd7",
-		}, 8),
-	},
-	{
-		layout: domain.StreamLayoutSharded, mode: domain.HistoryModeAmend, shard: "bf/fe/",
-		steps: charAmendSteps([3]string{
-			"4d023bbd6eedcef72216e15c42b686a75ebdeae3",
-			"1d3144d313915b441733653b3d4f330fc872f1c3",
-			"b843c2f45c8a0fe58b6005699c53cf3d1176a3c6",
-		}, 10),
-	},
-}
-
 // run executes one step on document users/u1, which writes the n-th
 // transaction of the repository if it writes one. It returns what the use
 // case reported (the zero value for a snapshot, which reports no
-// transaction).
+// transaction). An unknown op, an error, or issues reported by the snapshot
+// fail the test.
+//
+// Time: O(u) | Space: O(u), where u is the cost of the use case: one write
+// through the store, or for a snapshot a pass over every stream.
 func (w *charWriter) run(t *testing.T, op string, n int) doc.PutResult {
 	t.Helper()
 	w.at(n)
@@ -229,7 +210,43 @@ func (w *charWriter) run(t *testing.T, op string, n int) doc.PutResult {
 // the paths match, the bytes of a blob changed: a transaction encoding or a
 // HEAD file.
 func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
-	for _, tc := range charWriteCases {
+	cases := []charWriteCase{
+		{
+			layout: domain.StreamLayoutFlat, mode: domain.HistoryModeAppend, shard: "",
+			steps: charAppendSteps([4]string{
+				"0c3d9e0e669b62395178cc5a91ad6877c9b0b3aa",
+				"bd388304ef1daadca40cf1ca75c57bd1a8faafec",
+				"c401d307bbe01737458ea96723b2c557ea6ae2a3",
+				"02edd4c7d9266382bc756099b9ebc1dc4fbb85b3",
+			}, [4]int{13, 14, 8, 13}),
+		},
+		{
+			layout: domain.StreamLayoutSharded, mode: domain.HistoryModeAppend, shard: "bf/fe/",
+			steps: charAppendSteps([4]string{
+				"ddb296105d7f5662d62af2aa7cf796092786ad0e",
+				"06f6d749c33294b145f1cc0b591c6b2a9856fc6e",
+				"f83f1101854792430b9897968bdbac648261baa8",
+				"36799eb635c26722d4a0147b70e374482eaf6695",
+			}, [4]int{17, 18, 10, 17}),
+		},
+		{
+			layout: domain.StreamLayoutFlat, mode: domain.HistoryModeAmend, shard: "",
+			steps: charAmendSteps([3]string{
+				"6a28719a4855d2e9a7d933ddab0bfd3ea88db588",
+				"f63acb8b08b09037e4cd33001e0d4171157b8c7b",
+				"6b90641f5f87fd3fec1bc7945f834c220719dfd7",
+			}, 8),
+		},
+		{
+			layout: domain.StreamLayoutSharded, mode: domain.HistoryModeAmend, shard: "bf/fe/",
+			steps: charAmendSteps([3]string{
+				"4d023bbd6eedcef72216e15c42b686a75ebdeae3",
+				"1d3144d313915b441733653b3d4f330fc872f1c3",
+				"b843c2f45c8a0fe58b6005699c53cf3d1176a3c6",
+			}, 10),
+		},
+	}
+	for _, tc := range cases {
 		t.Run(string(tc.layout)+"_"+string(tc.mode), func(t *testing.T) {
 			started := time.Now()
 			// The default durability: what a store writes unless told otherwise.
@@ -243,7 +260,7 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 				tip:     charZeroHash,
 				packs:   map[string]int{},
 			}
-			charEqualStrings(t, "repository directory after Init", charListing(t, w.repo), charInitListing)
+			charEqualStrings(t, "repository directory after Init", charListing(t, w.repo), charInitListing())
 			if packs := charPacks(t, w.repo); len(packs) != 0 {
 				t.Fatalf("Init wrote packs: %v", packs)
 			}
@@ -285,7 +302,10 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 	}
 }
 
-// charWriteRun follows one charWriteCase while its steps run.
+// charWriteRun follows one charWriteCase while its steps run. Its check
+// methods fail the test on the first difference; their costs name B and b as
+// charPacks does, T as charReadMain does, and l for the size of the reflog
+// of main.
 type charWriteRun struct {
 	mode    domain.HistoryMode
 	w       *charWriter
@@ -302,7 +322,10 @@ type charWriteRun struct {
 	txs   int
 }
 
-// checkNothingWritten: the step left main, its reflog and the packs alone.
+// checkNothingWritten checks that the step left main, its reflog and the
+// packs alone.
+//
+// Time: O(B + T + l) | Space: O(b + T + l).
 func (r *charWriteRun) checkNothingWritten(t *testing.T, step charWriteStep) {
 	t.Helper()
 	if packs := charPacks(t, r.w.repo); len(packs) != len(r.packs) {
@@ -316,9 +339,13 @@ func (r *charWriteRun) checkNothingWritten(t *testing.T, step charWriteStep) {
 	}
 }
 
-// checkObjectsAndFiles: the step added one pack holding exactly its objects,
-// and the repository directory holds the files of charWrittenListing only
-// (so nothing loose). It returns main as read from disk.
+// checkObjectsAndFiles checks that the step added one pack holding exactly
+// its objects, and that the repository directory holds the files of
+// charWrittenListing only (so nothing loose). It records the packs and
+// returns main as read from disk.
+//
+// Time: O(B + T + e·log e) | Space: O(b + T + e), where e is the number of
+// entries of the repository directory.
 func (r *charWriteRun) checkObjectsAndFiles(t *testing.T, step charWriteStep) charMain {
 	t.Helper()
 	packs := charPacks(t, r.w.repo)
@@ -326,14 +353,17 @@ func (r *charWriteRun) checkObjectsAndFiles(t *testing.T, step charWriteStep) ch
 		t.Fatalf("%s: %s holds %d objects, want %d", step.op, name, objects, step.packObjects)
 	}
 	r.packs = packs
-	charEqualStrings(t, "repository directory after "+step.op, charListing(t, r.w.repo), charWrittenListing)
+	charEqualStrings(t, "repository directory after "+step.op, charListing(t, r.w.repo), charWrittenListing())
 	if got := charReadFile(t, r.w.repo, "ledgerdb.lock"); got != "" {
 		t.Fatalf("%s: ledgerdb.lock holds %q, want an empty file", step.op, got)
 	}
 	return charReadMain(t, r.w.repo)
 }
 
-// txPaths are the tree paths of the stream's transaction files after step.
+// txPaths returns the tree paths of the stream's transaction files after
+// step.
+//
+// Time: O(n) | Space: O(n), where n is len(step.txFiles).
 func (r *charWriteRun) txPaths(step charWriteStep) []string {
 	paths := make([]string, 0, len(step.txFiles))
 	for _, name := range step.txFiles {
@@ -342,9 +372,13 @@ func (r *charWriteRun) txPaths(step charWriteStep) []string {
 	return paths
 }
 
-// checkTree: roots, paths, HEAD files, shared state blob, root tree id and
-// the transaction the stream HEAD names. It returns the hash of that
+// checkTree checks the tree of main after step: its roots, its paths, the
+// HEAD files, whether the state blob is the stream blob, the root tree id
+// and the transaction the stream HEAD names. It returns the hash of that
 // transaction (the SHA-256 of its bytes).
+//
+// Time: O(f + x) | Space: O(f + x), where f is the number of files in the
+// tree and x the size of the transaction.
 func (r *charWriteRun) checkTree(t *testing.T, step charWriteStep, main charMain) string {
 	t.Helper()
 	headPath, statePath := r.stream+"/tx/"+step.headTx, r.state+"/tx/"+charCurrentTx
@@ -379,7 +413,11 @@ func (r *charWriteRun) checkTree(t *testing.T, step charWriteStep, main charMain
 	return hex.EncodeToString(sum[:])
 }
 
-// checkCommit: message, identities and parents of the commit of the step.
+// checkCommit checks the message, the identities and the parents of the
+// commit of the step: the previous main in append mode (none for the first
+// commit), none in amend mode.
+//
+// Time: O(p) | Space: O(p), where p is the number of parents of the commit.
 func (r *charWriteRun) checkCommit(t *testing.T, step charWriteStep, main charMain) {
 	t.Helper()
 	commit := main.commit
@@ -405,9 +443,11 @@ func (r *charWriteRun) checkCommit(t *testing.T, step charWriteStep, main charMa
 	charEqualStrings(t, "parents of the commit of "+step.op, parents, want)
 }
 
-// checkRefs: HEAD and main are the only refs, and the reflog of main gained
-// one line. The reflog links every value of main, also in amend mode, where
-// the commits themselves have no parent.
+// checkRefs checks that HEAD and main are the only refs and that the reflog
+// of main gained one line, which it records. The reflog links every value of
+// main, also in amend mode, where the commits themselves have no parent.
+//
+// Time: O(n·log n + l) | Space: O(n + l), where n is the number of refs.
 func (r *charWriteRun) checkRefs(t *testing.T, step charWriteStep, main charMain) {
 	t.Helper()
 	tip := main.hash.String()
@@ -424,7 +464,13 @@ func (r *charWriteRun) checkRefs(t *testing.T, step charWriteStep, main charMain
 	}
 }
 
-// checkReadBack: the store returns the paths and bytes the tree holds.
+// checkReadBack checks that the store reads back the paths and bytes the
+// tree holds: the stream head, the head transactions of stream and state,
+// and every transaction of the stream.
+//
+// Time: O(R + X) | Space: O(X), where R is the cost of the store's lookups
+// (four reads through its cached handle) and X the total size of the
+// stream's transactions, which LoadStreamTxs reads.
 func (r *charWriteRun) checkReadBack(t *testing.T, step charWriteStep, main charMain, txHash string) {
 	t.Helper()
 	w := r.w
@@ -506,7 +552,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 					t.Fatalf("%d packs after %d writes, want one per write", len(packs), n)
 				}
 			}
-			charEqualStrings(t, "repository directory before the 24th write", charListing(t, w.repo), charWrittenListing)
+			charEqualStrings(t, "repository directory before the 24th write", charListing(t, w.repo), charWrittenListing())
 
 			// The pack of the 24th write exists from the moment its objects
 			// are published until the merge: list all 24 then.
@@ -549,7 +595,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 					t.Fatalf("object %s is missing from the merged pack", id)
 				}
 			}
-			want := append(append([]string{}, charWrittenListing...), "ledgerdb-compact.lock")
+			want := append(charWrittenListing(), "ledgerdb-compact.lock")
 			sort.Strings(want)
 			charEqualStrings(t, "repository directory after the 24th write", charListing(t, w.repo), want)
 			if got := charReadFile(t, w.repo, "ledgerdb-compact.lock"); got != "" {
@@ -590,7 +636,7 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 	if err := store.Init(ctx, repo); err != nil {
 		t.Fatalf("Init below missing directories: %v", err)
 	}
-	charEqualStrings(t, "repository directory after Init", charListing(t, repo), charInitListing)
+	charEqualStrings(t, "repository directory after Init", charListing(t, repo), charInitListing())
 	if got := charReadFile(t, repo, "HEAD"); got != "ref: refs/heads/main\n" {
 		t.Fatalf("HEAD holds %q", got)
 	}
@@ -606,7 +652,7 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 	if !errors.Is(err, git.ErrRepositoryAlreadyExists) {
 		t.Fatalf("Init of an existing repository must wrap git.ErrRepositoryAlreadyExists, got %v", err)
 	}
-	charEqualStrings(t, "repository directory after a refused Init", charListing(t, repo), charInitListing)
+	charEqualStrings(t, "repository directory after a refused Init", charListing(t, repo), charInitListing())
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()

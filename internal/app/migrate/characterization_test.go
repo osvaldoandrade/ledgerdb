@@ -23,9 +23,10 @@ import (
 // Characterization tests of the migration use case. They pin which files
 // under migrations/ count as migrations and in which order, how applied and
 // pending are computed, what one migration asks of the collection applier,
-// what is written to the manifest and when, and the exact errors. The
-// refactor moves the file reading behind a port; `migrate apply` and
-// `migrate status` must keep doing all of this.
+// what is written to the manifest and when, and the exact errors. The file
+// reading is behind the MigrationFiles port, filled here with the real
+// adapter as the CLI fills it; `migrate apply` and `migrate status` must
+// keep doing all of this whatever the port's implementation.
 
 // charManifest is a ManifestStore that records what it is asked.
 type charManifest struct {
@@ -40,11 +41,17 @@ type charManifest struct {
 	repos  []string
 }
 
+// LoadManifest records repoPath and returns the manifest held and loadErr.
 func (m *charManifest) LoadManifest(repoPath string) (domain.Manifest, error) {
 	m.loads = append(m.loads, repoPath)
 	return m.manifest, m.loadErr
 }
 
+// WriteManifest records the call, with a copy of the applied list, and
+// fails the writeErrAt-th write with writeErr, which then leaves the
+// manifest held as it was; any other write replaces it.
+//
+// Time: O(a) | Space: O(a), where a is the number of applied migrations.
 func (m *charManifest) WriteManifest(_ context.Context, repoPath string, manifest domain.Manifest) error {
 	m.repos = append(m.repos, repoPath)
 	// Keep a copy: the service reuses the slice it passes.
@@ -69,7 +76,8 @@ type charApply struct {
 }
 
 // charApplier is a CollectionApplier that reads the schema file it is given
-// and records the call.
+// and records the call. It needs t, through which it reports a schema file
+// it cannot read.
 type charApplier struct {
 	t     *testing.T
 	calls []charApply
@@ -81,6 +89,11 @@ type charApplier struct {
 	before func(call int)
 }
 
+// Apply runs before with the number of this call, reads the schema file
+// while the call runs (failing the test with t.Errorf when it cannot),
+// records the call, and returns err when this is the errAt-th call.
+//
+// Time: O(s) | Space: O(s), where s is the size of the schema file.
 func (a *charApplier) Apply(_ context.Context, repoPath, collection, schemaPath string, indexes []domain.IndexSpec) error {
 	if a.before != nil {
 		a.before(len(a.calls) + 1)
@@ -103,6 +116,11 @@ func (a *charApplier) Apply(_ context.Context, repoPath, collection, schemaPath 
 
 // charTempDir points the process' temporary directory at a directory of the
 // test, because applying a migration writes its schema to a temporary file.
+// It sets TMPDIR, TMP and TEMP with t.Setenv, so its test must not run in
+// parallel, and skips the test where the system ignores them. It returns
+// the directory as the system spells it.
+//
+// Time: O(1) | Space: O(1): one directory and two stats.
 func charTempDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -120,7 +138,12 @@ func charTempDir(t *testing.T) string {
 	return filepath.Clean(got)
 }
 
-// charRepo creates a repository directory with the given migration files.
+// charRepo creates a repository directory with the given migration files
+// (name -> body) in its migrations/, and fails the test when one cannot be
+// written.
+//
+// Time: O(f + b) | Space: O(m), where f is len(files), b the total size of
+// the bodies and m the size of the largest.
 func charRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
 	repo := t.TempDir()
@@ -130,6 +153,8 @@ func charRepo(t *testing.T, files map[string]string) string {
 	return repo
 }
 
+// charMigration returns the body of a valid migration of collection, with
+// the schema {"type":"object"}.
 func charMigration(collection string) string {
 	return fmt.Sprintf(`{"collection":%q,"schema":{"type":"object"}}`, collection)
 }
@@ -153,8 +178,10 @@ func TestCharMigrateErrorTexts(t *testing.T) {
 // sorted by the number as a number (so 10000 comes after 9999 and 00002
 // equals 0002), then by name. Directories are skipped whatever they are
 // called, and so is every file that does not end in ".json", in that exact
-// case. A refactor that lists the directory through a port could sort by
-// name, or start to choke on a README.
+// case. The directory is listed through the MigrationFiles port, which
+// returns the names in name order; a refactor that kept that order instead
+// of sorting by number, or that started to choke on a README, would break
+// this.
 func TestCharDiscoveryOrderAndIgnoredEntries(t *testing.T) {
 	repo := charRepo(t, map[string]string{
 		"0010_b.json":     charMigration("b"),

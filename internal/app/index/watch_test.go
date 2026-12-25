@@ -9,13 +9,18 @@ import (
 )
 
 // scriptedSync returns the scripted outcomes in order and cancels the
-// context once the script is exhausted, which ends the loop cleanly.
+// context once the script is exhausted, which ends the loop cleanly. calls
+// counts the scripted outcomes returned. Not safe for concurrent use; the
+// loop calls it from its own goroutine.
 type scriptedSync struct {
 	outcomes []error
 	calls    int
 	cancel   context.CancelFunc
 }
 
+// sync is a WatchLoop.Sync: it returns the next scripted outcome, a success
+// carrying the number of its call in TxsApplied; past the end of the script
+// it cancels the context and returns context.Canceled.
 func (s *scriptedSync) sync(ctx context.Context) (SyncResult, error) {
 	if s.calls >= len(s.outcomes) {
 		s.cancel()
@@ -29,7 +34,9 @@ func (s *scriptedSync) sync(ctx context.Context) (SyncResult, error) {
 	return SyncResult{TxsApplied: s.calls}, nil
 }
 
-// newTestLoop records waits instead of sleeping.
+// newTestLoop returns a loop with interval whose waits are appended to waits
+// instead of slept; a wait lets the loop go on while its context is not
+// cancelled. The caller sets Sync and the other fields.
 func newTestLoop(interval time.Duration, waits *[]time.Duration) *WatchLoop {
 	return &WatchLoop{
 		Interval: interval,
@@ -40,6 +47,10 @@ func newTestLoop(interval time.Duration, waits *[]time.Duration) *WatchLoop {
 	}
 }
 
+// TestWatchLoopKeepsRunningAfterErrorsWithBackoff checks that failures never
+// stop the watcher: it retries after a delay that starts at the interval and
+// doubles per consecutive failure, a success resets it, and each failure is
+// reported with its count and the delay actually waited.
 func TestWatchLoopKeepsRunningAfterErrorsWithBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -83,6 +94,9 @@ func TestWatchLoopKeepsRunningAfterErrorsWithBackoff(t *testing.T) {
 	}
 }
 
+// TestWatchLoopBackoffIsCapped checks that the delay stops doubling at the
+// default cap of one minute, and that the cap never shortens it below the
+// interval.
 func TestWatchLoopBackoffIsCapped(t *testing.T) {
 	loop := &WatchLoop{Interval: 5 * time.Second}
 	got := []time.Duration{}
@@ -101,6 +115,10 @@ func TestWatchLoopBackoffIsCapped(t *testing.T) {
 	}
 }
 
+// TestWatchLoopExitsAfterConsecutiveErrors checks ExitAfterErrors: the loop
+// gives up at the third failure in a row with an error that matches both
+// ErrWatchGaveUp and the last failure, and a success in between resets the
+// count, so a supervisor restarts only a watcher that keeps failing.
 func TestWatchLoopExitsAfterConsecutiveErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -119,6 +137,10 @@ func TestWatchLoopExitsAfterConsecutiveErrors(t *testing.T) {
 	}
 }
 
+// TestWatchLoopContextCancelExitsCleanly checks that a cancellation ends the
+// loop with nil, during the real wait after a success (within five seconds
+// of an hour-long interval) as well as during a sync, and is never reported
+// as a failure.
 func TestWatchLoopContextCancelExitsCleanly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	loop := &WatchLoop{
@@ -157,6 +179,9 @@ func TestWatchLoopContextCancelExitsCleanly(t *testing.T) {
 	}
 }
 
+// TestWatchLoopOnceReturnsTheSyncOutcome checks Once: the failure of the
+// single iteration is returned, not reported as a retry, and a success is
+// passed to OnResult once.
 func TestWatchLoopOnceReturnsTheSyncOutcome(t *testing.T) {
 	boom := errors.New("boom")
 	failing := &WatchLoop{
@@ -184,6 +209,8 @@ func TestWatchLoopOnceReturnsTheSyncOutcome(t *testing.T) {
 	}
 }
 
+// TestWatchLoopStopsWhenOutputFails checks that an error of OnResult, such
+// as a broken pipe on stdout, stops the loop and is returned.
 func TestWatchLoopStopsWhenOutputFails(t *testing.T) {
 	broken := errors.New("broken pipe")
 	loop := &WatchLoop{
@@ -196,6 +223,8 @@ func TestWatchLoopStopsWhenOutputFails(t *testing.T) {
 	}
 }
 
+// TestWatchLoopAddsJitter checks that Jitter adds the random delay to the
+// wait after a success and to the backoff after a failure alike.
 func TestWatchLoopAddsJitter(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

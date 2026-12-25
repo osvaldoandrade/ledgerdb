@@ -19,6 +19,8 @@ import (
 
 // charSource is a chain.Source whose three methods are scripted, so a test
 // can make Head and All fail (memSource cannot) and count the calls.
+//
+// Concurrency: no lock; one goroutine per source.
 type charSource struct {
 	walk      func(visit func(string, []byte) (bool, error)) error
 	head      string
@@ -29,6 +31,8 @@ type charSource struct {
 	allCalls  int
 }
 
+// Walk runs the scripted walk, or answers chain.ErrWalkUnsupported when
+// there is none.
 func (c *charSource) Walk(_ context.Context, visit func(string, []byte) (bool, error)) error {
 	if c.walk == nil {
 		return chain.ErrWalkUnsupported
@@ -36,11 +40,18 @@ func (c *charSource) Walk(_ context.Context, visit func(string, []byte) (bool, e
 	return c.walk(visit)
 }
 
+// Head counts the call and returns the scripted head and error.
 func (c *charSource) Head(context.Context) (string, error) {
 	c.headCalls++
 	return c.head, c.headErr
 }
 
+// All counts the call and visits all in order, stopping at visit's first
+// error; after the last blob it returns allErr, so a read can fail after it
+// delivered everything.
+//
+// Time: O(n·c) | Space: O(1), where n is len(all) and c the cost of one call
+// of visit.
 func (c *charSource) All(_ context.Context, visit func(string, []byte) error) error {
 	c.allCalls++
 	for _, b := range c.all {
@@ -52,7 +63,10 @@ func (c *charSource) All(_ context.Context, visit func(string, []byte) error) er
 }
 
 // charWalkOf returns a walk function that delivers blobs in the given order
-// and stops when the visitor asks to.
+// and stops when the visitor asks to, or with the visitor's error.
+//
+// Time: O(v·c) | Space: O(1) per walk, where v is the number of blobs
+// delivered and c the cost of one call of the visitor.
 func charWalkOf(blobs ...testBlob) func(func(string, []byte) (bool, error)) error {
 	return func(visit func(string, []byte) (bool, error)) error {
 		for _, b := range blobs {
@@ -346,7 +360,8 @@ func TestCharIndexChainErrors(t *testing.T) {
 // first with default options (nil Until, no expected head): what each Visit
 // returns, and Entries, Complete and Visited after each step. It stops at the
 // newest self-contained tx, and once resolved it answers stop without
-// counting further blobs. The read path of every document goes through this.
+// counting further blobs. Every rebuild of a document from its stream (a get
+// or a patch without a usable state entry, a snapshot) goes through this.
 func TestCharFollowResultsOnAFixedChain(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":0}`)
@@ -479,8 +494,8 @@ func TestCharFollowExpectedHead(t *testing.T) {
 
 // TestCharFollowUntilSeesNewestFirstPrefixes pins the contract of a custom
 // Until: it is asked after each linked entry with the entries linked so far,
-// newest first, and the walk ends at the first true. `ledgerdb log` and
-// truncate planning pass their own limit here.
+// newest first, and the walk ends at the first true. `doc log` and revert
+// pass their own limit here.
 func TestCharFollowUntilSeesNewestFirstPrefixes(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":0}`)

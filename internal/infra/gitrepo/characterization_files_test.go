@@ -46,9 +46,9 @@ func charSameRecord(got, want maintenanceapp.Record) bool {
 //   - The file is created owner-only (0600), through a temporary file that is
 //     not left behind.
 //
-// Other tools read this file (its comment promises fields are only ever
-// added): a refactor of the record breaks them by renaming or reordering a
-// key, or by changing the time format.
+// Other tools read this file (maintenanceRecordJSON, its format, promises
+// that fields are only ever added): a refactor of the record breaks them by
+// renaming or reordering a key, or by changing the time format.
 func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 	ctx := context.Background()
 	maintainer := testRuntime.NewMaintainer()
@@ -520,21 +520,28 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 }
 
 // charTruncateBranches matches the two branches of a truncate; the second
-// group is the UTC time, to the second, that both carry.
+// group is the UTC time, to the second, that both carry. It is compiled once
+// and only read (a Regexp is safe for concurrent use).
 var charTruncateBranches = regexp.MustCompile(`^refs/heads/ledgerdb-(backup-pretruncate|truncated)-([0-9]{8}T[0-9]{6}Z)$`)
 
-// charTruncatePlan and charTruncateMessage are a plan and the message of the
-// commit that records it.
-var charTruncatePlan = dr.TruncatePlan{
-	ThresholdTimestamp: 1_700_000_000_000_002_000,
-	ThresholdTxID:      "01CHARTX000000000000000002",
-	Collection:         "users",
-	Streams: []dr.TruncateStreamPlan{
-		{StreamPath: "documents/users/DOC_a", KeptTx: 1, DroppedTx: 2},
-		{StreamPath: "documents/users/DOC_b", KeptTx: 3, DroppedTx: 0},
-	},
+// charTruncatePlan returns a plan with every optional part set (a threshold
+// and a collection) over two streams, the one charTruncateMessage records.
+// It returns a new value on every call, so no test sees what another did to
+// its streams.
+func charTruncatePlan() dr.TruncatePlan {
+	return dr.TruncatePlan{
+		ThresholdTimestamp: 1_700_000_000_000_002_000,
+		ThresholdTxID:      "01CHARTX000000000000000002",
+		Collection:         "users",
+		Streams: []dr.TruncateStreamPlan{
+			{StreamPath: "documents/users/DOC_a", KeptTx: 1, DroppedTx: 2},
+			{StreamPath: "documents/users/DOC_b", KeptTx: 3, DroppedTx: 0},
+		},
+	}
 }
 
+// charTruncateMessage is the message of the commit that records
+// charTruncatePlan, word for word.
 const charTruncateMessage = `ledgerdb truncate plan (no data removed)
 
 This commit only records the plan below. History on main is unchanged
@@ -578,7 +585,7 @@ func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
 		t.Setenv("TZ", "LDB5")
 	}
 
-	execution, err := store.Truncate(ctx, repo, charTruncatePlan, dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, repo, charTruncatePlan(), dr.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
@@ -663,7 +670,7 @@ func TestCharacterizationTruncateWithoutGit(t *testing.T) {
 	listing := charListing(t, repo)
 	t.Setenv("PATH", "")
 
-	execution, err := store.Truncate(ctx, repo, charTruncatePlan, dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, repo, charTruncatePlan(), dr.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate without git: %v", err)
 	}
@@ -697,7 +704,7 @@ kept tx: 0, tx a future compaction would drop: 0
 	if got := buildTruncateMessage(dr.TruncatePlan{}); got != want {
 		t.Fatalf("message of an empty plan:\n%q\nwant:\n%q", got, want)
 	}
-	if got := buildTruncateMessage(charTruncatePlan); got != charTruncateMessage {
+	if got := buildTruncateMessage(charTruncatePlan()); got != charTruncateMessage {
 		t.Fatalf("message of a full plan:\n%q\nwant:\n%q", got, charTruncateMessage)
 	}
 }

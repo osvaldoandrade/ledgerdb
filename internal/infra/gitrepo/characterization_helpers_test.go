@@ -1,19 +1,22 @@
 package gitrepo
 
 // Characterization tests (files characterization_*_test.go) pin what this
-// package writes to disk and returns today, exactly, so that a refactor that
-// moves its process-wide state into an explicit value, or rewrites its
-// structure and comments, cannot change either without a test failing. Where
-// the behaviour they pin looks like a bug, the test says so: it is pinned
-// because callers and data on disk already depend on it, not because it is
-// right.
+// package writes to disk and returns today, exactly, so that a refactor (such
+// as the one that moved its process-wide state into Runtime) or a rewrite of
+// its structure and comments cannot change either without a test failing.
+// Where the behaviour they pin looks like a bug, the test says so: it is
+// pinned because callers and data on disk already depend on it, not because
+// it is right.
 //
 // What is on disk is read with a go-git handle opened for the occasion
 // (git.PlainOpen) or with plain file reads, not through the cached handle of
 // the store under test: "on disk" means what any other reader finds. What the
 // store itself returns is checked next to it.
 //
-// The helpers below are shared by those files; their names start with char.
+// The helpers below are shared by those files, and charHead, charPut and
+// charRepoWithDocs by other tests of the package too; their names start with
+// char. They fail the test with t.Fatal, so they run on the test's goroutine
+// only.
 
 import (
 	"context"
@@ -44,14 +47,17 @@ import (
 )
 
 // charClock is a clock that shows the time it was set to, however often it
-// is read.
+// is read. Not safe for concurrent use: charWriter.at sets it between writes.
 type charClock struct{ now time.Time }
 
+// Now returns the time the test set last.
 func (c *charClock) Now() time.Time { return c.now }
 
 // charIDs is a transaction id generator that returns the id it was set to.
+// Not safe for concurrent use, like charClock.
 type charIDs struct{ next string }
 
+// NewID returns the id the test set last, and never an error.
 func (g *charIDs) NewID() (string, error) { return g.next, nil }
 
 // charTxNanos is the timestamp of the n-th transaction of a charWriter:
@@ -66,12 +72,15 @@ func charTxID(n int) string {
 }
 
 // charTickingClock advances by step every time it is read, starting one step
-// after 2023-11-14T22:13:20Z.
+// after 2023-11-14T22:13:20Z; calls counts the readings, so a test can bound
+// a time the service derived from them. Not safe for concurrent use: the
+// maintenance run reads its clock from one goroutine.
 type charTickingClock struct {
 	step  time.Duration
 	calls int
 }
 
+// Now counts one more reading and returns the time it stands for, in UTC.
 func (c *charTickingClock) Now() time.Time {
 	c.calls++
 	return time.Unix(1_700_000_000, 0).Add(time.Duration(c.calls) * c.step).UTC()
@@ -80,7 +89,8 @@ func (c *charTickingClock) Now() time.Time {
 // charWriter writes one repository through the real use cases (put, patch,
 // delete, snapshot) with a clock and an id generator the test sets before
 // each write (at), so every byte the store receives is the same on every run,
-// however often a use case reads the clock.
+// however often a use case reads the clock. One goroutine at a time: at and
+// the write after it share the clock and the ids.
 type charWriter struct {
 	ctx      context.Context
 	store    *Store
@@ -93,10 +103,13 @@ type charWriter struct {
 	snapshot *maintenanceapp.SnapshotService
 }
 
-// newCharWriter creates a repository in a temporary directory and a writer
-// for it. An empty durability is the default one; tests that only need a
-// repository to work on pass DurabilityRelaxed, which writes the same bytes
-// without waiting for the disk.
+// newCharWriter creates a repository in a temporary directory of t, with a
+// store of testRuntime, and a writer for it; it fails the test when Init
+// fails. An empty durability is the default one; tests that only need a
+// repository to work on pass domain.DurabilityRelaxed, which writes the same
+// bytes without waiting for the disk.
+//
+// Time: O(1) | Space: O(1): Init writes a fixed set of files.
 func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode, durability domain.Durability) *charWriter {
 	t.Helper()
 	ctx := context.Background()
@@ -128,7 +141,10 @@ func (w *charWriter) at(n int) {
 	w.ids.next = charTxID(n)
 }
 
-// charEqualStrings fails the test when got and want differ, showing both.
+// charEqualStrings fails the test when got and want differ, showing both one
+// item per line under what. A nil list equals an empty one.
+//
+// Time: O(n) | Space: O(1) when they match, where n is len(want).
 func charEqualStrings(t *testing.T, what string, got, want []string) {
 	t.Helper()
 	if len(got) == len(want) {
@@ -148,7 +164,11 @@ func charEqualStrings(t *testing.T, what string, got, want []string) {
 
 // charListing returns every directory and file below root, slash separated
 // and sorted; directories end with "/". The files of objects/pack are left
-// out: their names carry a checksum, and charPacks checks them.
+// out: their names carry a checksum, and charPacks checks them. A directory
+// that cannot be walked fails the test.
+//
+// Time: O(e·log e) | Space: O(e), where e is the number of entries below
+// root.
 func charListing(t *testing.T, root string) []string {
 	t.Helper()
 	var names []string
@@ -178,7 +198,9 @@ func charListing(t *testing.T, root string) []string {
 }
 
 // charReadFile returns the content of the file at the slash separated path
-// rel below root.
+// rel below root, and fails the test when it cannot be read.
+//
+// Time: O(s) | Space: O(s), where s is the size of the file.
 func charReadFile(t *testing.T, root, rel string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
@@ -188,6 +210,9 @@ func charReadFile(t *testing.T, root, rel string) string {
 	return string(data)
 }
 
+// charPackFileName matches the two names a pack may have in objects/pack:
+// pack-<sha1>.pack and its index pack-<sha1>.idx. It is compiled once and
+// only read (a Regexp is safe for concurrent use).
 var charPackFileName = regexp.MustCompile(`^pack-[0-9a-f]{40}\.(pack|idx)$`)
 
 // charPacks checks objects/pack of gitDir and returns the number of objects
@@ -198,7 +223,11 @@ var charPackFileName = regexp.MustCompile(`^pack-[0-9a-f]{40}\.(pack|idx)$`)
 // be the SHA-1 of the pack content, which is also the trailer of the pack
 // file and the pack checksum its index records. Both files must be version 2,
 // agree on the number of objects and, where the file system has permission
-// bits, be read only.
+// bits, be read only. Any other finding fails the test.
+//
+// Time: O(B + f) | Space: O(b + f), where f is the number of files in
+// objects/pack, B their total size and b the size of the largest pack with
+// its index: each pack is read whole to hash it.
 func charPacks(t *testing.T, gitDir string) map[string]int {
 	t.Helper()
 	packDir := filepath.Join(gitDir, "objects", "pack")
@@ -272,7 +301,11 @@ func charPacks(t *testing.T, gitDir string) map[string]int {
 }
 
 // charPackedObjectIDs returns the ids of the objects every pack index of
-// gitDir lists, without duplicates.
+// gitDir lists, without duplicates. An index too short for what it claims
+// fails the test.
+//
+// Time: O(I) | Space: O(i + n), where I is the total size of the pack
+// indexes, i the size of the largest one and n the number of distinct ids.
 func charPackedObjectIDs(t *testing.T, gitDir string) map[string]bool {
 	t.Helper()
 	indexes, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", "pack-*.idx"))
@@ -304,6 +337,9 @@ func charPackedObjectIDs(t *testing.T, gitDir string) map[string]bool {
 
 // charLooseObjects lists the loose objects of the git directory by id,
 // sorted.
+//
+// Time: O(e·log e) | Space: O(e), where e is the number of entries below
+// gitDir (see charListing).
 func charLooseObjects(t *testing.T, gitDir string) []string {
 	t.Helper()
 	var ids []string
@@ -319,7 +355,10 @@ func charLooseObjects(t *testing.T, gitDir string) []string {
 }
 
 // charNewPack returns the name and object count of the one pack of after
-// that before does not have.
+// that before does not have. before and after are charPacks results; any
+// other difference than one added pack fails the test.
+//
+// Time: O(p) | Space: O(p), where p is len(after).
 func charNewPack(t *testing.T, before, after map[string]int) (string, int) {
 	t.Helper()
 	var added []string
@@ -348,6 +387,13 @@ type charMain struct {
 	contents map[string]string
 }
 
+// charReadMain reads refs/heads/main of repoDir, its commit and its whole
+// tree, through a go-git handle opened for the occasion. Every file of the
+// tree must be a regular file (mode 0100644): another mode fails the test,
+// as does a missing main or any read error.
+//
+// Time: O(T + f·log f) | Space: O(T), where f is the number of files in the
+// tree of main and T the total size of the tree and its blobs, all read.
 func charReadMain(t *testing.T, repoDir string) charMain {
 	t.Helper()
 	repo, err := git.PlainOpen(repoDir)
@@ -398,6 +444,9 @@ func charReadMain(t *testing.T, repoDir string) charMain {
 // charRefs returns every reference of the repository as a go-git handle
 // opened for the occasion lists them, "<name> <target>", sorted. A symbolic
 // reference shows as "<name> -> <target>".
+//
+// Time: O(r·log r) | Space: O(r), where r is the number of references,
+// loose and packed.
 func charRefs(t *testing.T, repoDir string) []string {
 	t.Helper()
 	repo, err := git.PlainOpen(repoDir)
@@ -426,6 +475,7 @@ func charRefs(t *testing.T, repoDir string) []string {
 
 // charReflogLine matches one line of a reflog written by this package:
 // "<old> <new> ledgerdb <ledgerdb@local> <unix seconds> +0000<TAB><message>".
+// It is compiled once and only read (a Regexp is safe for concurrent use).
 var charReflogLine = regexp.MustCompile(`^([0-9a-f]{40}) ([0-9a-f]{40}) ledgerdb <ledgerdb@local> ([0-9]+) \+0000\t(.*)$`)
 
 // charRefMove is one line of a reflog.
@@ -436,7 +486,9 @@ type charRefMove struct {
 
 // charReflog parses logs/<ref> of gitDir. Every line must have the format of
 // charReflogLine and end with a newline, and carry a time between started
-// and now.
+// and now, give or take a second; anything else fails the test.
+//
+// Time: O(s) | Space: O(s), where s is the size of the reflog.
 func charReflog(t *testing.T, gitDir, ref string, started time.Time) []charRefMove {
 	t.Helper()
 	content := charReadFile(t, gitDir, "logs/"+ref)
@@ -466,7 +518,13 @@ const charZeroHash = "0000000000000000000000000000000000000000"
 
 // charRepoWithDocs creates a repository holding one put per document id, in
 // the default format (sharded layout, append history), and returns the store
-// that wrote it (relaxed durability) and the repository path.
+// that wrote it (relaxed durability) and the repository path. The puts go
+// through the put use case into collection users, as the transactions 1, 2,
+// ... of a charWriter, so their bytes are the same on every run. With no id
+// the repository has no commit.
+//
+// Time: O(n·w) | Space: O(w), where n is len(docIDs) and w the cost of one
+// put through the use case (one commit and one pack).
 func charRepoWithDocs(t *testing.T, docIDs ...string) (*Store, string) {
 	t.Helper()
 	w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
@@ -479,8 +537,14 @@ func charRepoWithDocs(t *testing.T, docIDs ...string) (*Store, string) {
 	return w.store, w.repo
 }
 
-// charPut writes a put of document users/<id> through store, chained to the
-// head the same store reads, and returns the transaction hash.
+// charPut writes a put of document users/<id> (sharded layout) through
+// store, chained to the head the same store reads, and returns the
+// transaction hash. The transaction is putTxDoc's with the id
+// "01CHAR<id><timestamp>", written without a state entry; a failed read or
+// write fails the test.
+//
+// Time: O(w) | Space: O(w), where w is the cost of one write through the
+// store (PutTx) and of the stream head it reads first.
 func charPut(t *testing.T, store *Store, repo, id string, timestamp int64) string {
 	t.Helper()
 	ctx := context.Background()
@@ -499,7 +563,11 @@ func charPut(t *testing.T, store *Store, repo, id string, timestamp int64) strin
 	return write.TxHash
 }
 
-// charHead is the head hash of document users/<id> as store reads it.
+// charHead is the head hash of document users/<id> (sharded layout) as store
+// reads it: "" when the document has no stream. A read error fails the test.
+// The sync tests use it too: every document they check is in users.
+//
+// Time: O(r) | Space: O(r), where r is the cost of one LoadStreamHead.
 func charHead(t *testing.T, store *Store, repo, id string) string {
 	t.Helper()
 	head, err := store.LoadStreamHead(context.Background(), repo, domain.StreamPath(domain.StreamLayoutSharded, "users", id))

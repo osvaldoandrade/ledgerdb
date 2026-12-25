@@ -179,11 +179,13 @@ func TestNewIDIsUniqueAcrossConcurrentGenerators(t *testing.T) {
 // what a failure looks like: the generator reads crypto/rand.Reader, and when
 // that fails NewID returns "" and the cause wrapped as "generate ulid:
 // <cause>". The test replaces crypto/rand.Reader, the only seam there is, for
-// the life of one generator. A refactor that took the entropy from math/rand
-// or from the ULID library's default source (seeded from the clock) would
-// make IDs guessable and would pass every other test here; this one would
-// fail because the broken reader would no longer be asked. One that dropped
-// the prefix or flattened the cause would change the error callers see.
+// the life of one generator; the variable belongs to the whole process, so
+// this test must never run in parallel with another. A refactor that took
+// the entropy from math/rand or from the ULID library's default source
+// (seeded from the clock) would make IDs guessable and would pass every
+// other test here; this one would fail because the broken reader would no
+// longer be asked. One that dropped the prefix or flattened the cause would
+// change the error callers see.
 func TestNewIDWrapsAFailureOfCryptoRand(t *testing.T) {
 	cause := errors.New("entropy source is gone")
 	original := rand.Reader

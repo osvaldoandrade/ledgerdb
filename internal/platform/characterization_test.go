@@ -14,7 +14,9 @@ import (
 
 // keepGlobalLoggers puts back, when the test ends, the three pieces of
 // process state ConfigureLogger replaces: slog's default logger and the
-// writer and flags of the standard log package.
+// writer and flags of the standard log package. The state is the process's,
+// so a test that calls it must not run in parallel with another that logs or
+// configures logging.
 func keepGlobalLoggers(t *testing.T) {
 	t.Helper()
 	logger, writer, flags := slog.Default(), log.Writer(), log.Flags()
@@ -41,7 +43,8 @@ func logSample(logger *slog.Logger) {
 // checkLogTime checks the time of a log line: it parses as RFC 3339, lies
 // between the two readings taken around the call (the text format keeps
 // milliseconds only), and carries the UTC offset of the local time zone, not
-// UTC.
+// UTC. A time that does not parse fails the test with t.Fatalf; the other
+// checks report with t.Errorf.
 func checkLogTime(t *testing.T, text string, before, after time.Time) {
 	t.Helper()
 	logged, err := time.Parse(time.RFC3339Nano, text)
@@ -282,12 +285,13 @@ func TestConfigureLoggerLevelFilter(t *testing.T) {
 // package, write through it, to the same writer, in the same format and
 // under the same level. The log package's lines arrive at level info without
 // its own timestamp (its flags are set to 0), and are dropped when the level
-// is above info. A second call replaces the first. The CLI relies on exactly
-// this: it throws the returned logger away, and `serve` later takes its
-// logger from slog.Default(). A refactor that returned the logger without
-// installing it (to get rid of the global state) would leave the CLI on Go's
-// default logger, with --log-level and --log-format ignored, unless the
-// callers are changed to pass the logger on in the same step.
+// is above info. A second call replaces the first. The CLI keeps the logger
+// it gets for the commands that log (serve), but the default is still read:
+// the standard log package writes through it, net/http and
+// golang.org/x/crypto/ssh log there (see ConfigureLogger), and serve puts
+// its logger back as the default after every request. A refactor that
+// returned the logger without installing it (to get rid of the global state)
+// would let those lines bypass --log-level and --log-format.
 func TestConfigureLoggerBecomesTheProcessDefault(t *testing.T) {
 	keepGlobalLoggers(t)
 	jsonLine := func(rest string) *regexp.Regexp {

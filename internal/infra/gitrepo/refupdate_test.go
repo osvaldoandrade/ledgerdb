@@ -16,6 +16,13 @@ import (
 	"github.com/go-git/go-git/v5/storage"
 )
 
+// newBareRepo creates an empty bare repository with go-git in a temporary
+// directory and returns its path: a git directory and nothing else (no
+// LedgerDB configuration, no db.yaml, no commit), for tests of refs, locks,
+// packs and records. Fails the test with t.Fatalf when go-git cannot create
+// it.
+//
+// Time: O(1) | Space: O(1): one git init on disk.
 func newBareRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -25,10 +32,20 @@ func newBareRepo(t *testing.T) string {
 	return dir
 }
 
+// hashOf returns a made-up object id, 39 zeros and the digit n+1: distinct
+// ids for n from 0 to 8, which no object stands behind (the ref tests only
+// compare and store them).
 func hashOf(n int) plumbing.Hash {
 	return plumbing.NewHash(strings.Repeat("0", 39) + string(rune('1'+n)))
 }
 
+// TestUpdateRefCASCreateOnlyAndCompare checks the two modes of updateRefCAS:
+// with a zero expected value it creates the ref, and fails with
+// storage.ErrReferenceHasChanged once the ref exists; with an expected value
+// it fails when the ref holds another one and moves it when it matches. The
+// lock file is gone afterwards and the reflog has one line per update that
+// succeeded, with its message. Every write moves main through it: a
+// mismatch it missed would let two writers both win.
 func TestUpdateRefCASCreateOnlyAndCompare(t *testing.T) {
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
@@ -61,6 +78,13 @@ func TestUpdateRefCASCreateOnlyAndCompare(t *testing.T) {
 	}
 }
 
+// TestUpdateRefCASHonoursGitLockAndPackedRefs checks updateRefCAS beside
+// git: a ref only packed-refs knows (after `git pack-refs --prune`) is
+// compared and moved; a ref lock another process holds fails the update with
+// errRefLocked, which writers retry, instead of being broken; and a lock
+// older than staleRefLockAge, left by a writer that crashed, is recovered.
+// git maintenance packs refs and git takes the same locks, so LedgerDB must
+// honour both.
 func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
@@ -92,6 +116,10 @@ func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
 	}
 }
 
+// TestUpdateRefCASConcurrentWritersExactlyOneWins checks that of eight
+// goroutines that move the ref from the same expected value at once,
+// exactly one wins. Concurrent writes rest on it, here without the handle
+// that puts the writers of one process in line.
 func TestUpdateRefCASConcurrentWritersExactlyOneWins(t *testing.T) {
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
@@ -115,10 +143,12 @@ func TestUpdateRefCASConcurrentWritersExactlyOneWins(t *testing.T) {
 	}
 }
 
+// TestUpdateRefCASInteroperatesWithGitCLI checks that a ref updateRefCAS
+// writes is what git reads (rev-parse), and that readRefValue still finds it
+// in packed-refs once git packed and pruned the loose ref. A ledger is a
+// plain git repository: git's tools and LedgerDB must agree on every ref.
 func TestUpdateRefCASInteroperatesWithGitCLI(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	requireGitOnPath(t)
 	dir := newBareRepo(t)
 	empty, err := exec.Command("git", "-C", dir, "hash-object", "-t", "tree", "-w", "--stdin").Output()
 	if err != nil {

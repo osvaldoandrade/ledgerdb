@@ -6,8 +6,13 @@ import (
 	"testing"
 )
 
-// TestInvalidInputErrorsAreExported: callers can tell a payload or patch they
-// got wrong from a storage failure with errors.Is.
+// TestInvalidInputErrorsAreExported checks that callers can tell a payload
+// or patch they got wrong from a storage failure with errors.Is: a payload
+// or a patch that is not JSON matches ErrInvalidJSON, a patch that does not
+// apply ErrInvalidPatch, and a write whose context is canceled matches
+// context.Canceled and not ErrInvalidJSON. Retrying a bad input never
+// helps, so a caller must be able to tell it from a failure that retrying
+// can fix.
 func TestInvalidInputErrorsAreExported(t *testing.T) {
 	ctx := context.Background()
 	client := newMaintenanceTestClient(t)

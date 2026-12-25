@@ -1,3 +1,11 @@
+// Package migrate_test tests the migration use case from outside, the way
+// the CLI uses it: the service is built with the real file adapter,
+// internal/infra/filesystem.MigrationFiles, so the migration files, the
+// migrations directory and the temporary schema files are real, while the
+// manifest store and the collection applier are fakes that record what they
+// are asked. Being outside, the tests see only the exported API, as a
+// caller does; discoverMigrations, the one unexported function they check,
+// reaches them through export_test.go.
 package migrate_test
 
 import (
@@ -12,36 +20,49 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
 )
 
+// fakeApplier is a CollectionApplier that records the collection and a copy
+// of the index specs of every call and returns err. Unlike charApplier of
+// characterization_test.go, it never reads the schema file.
 type fakeApplier struct {
 	calls []applyCall
 	err   error
 }
 
+// applyCall is one fakeApplier.Apply call: the collection and the specs.
 type applyCall struct {
 	collection string
 	indexes    []domain.IndexSpec
 }
 
+// Apply records the call and returns err.
 func (f *fakeApplier) Apply(_ context.Context, _, collection, _ string, indexes []domain.IndexSpec) error {
 	f.calls = append(f.calls, applyCall{collection: collection, indexes: append([]domain.IndexSpec(nil), indexes...)})
 	return f.err
 }
 
+// fakeManifest is a ManifestStore that holds one manifest in memory and
+// counts the writes; it never fails.
 type fakeManifest struct {
 	manifest domain.Manifest
 	writes   int
 }
 
+// LoadManifest returns the manifest held.
 func (f *fakeManifest) LoadManifest(_ string) (domain.Manifest, error) {
 	return f.manifest, nil
 }
 
+// WriteManifest replaces the manifest held and counts the write.
 func (f *fakeManifest) WriteManifest(_ context.Context, _ string, manifest domain.Manifest) error {
 	f.manifest = manifest
 	f.writes++
 	return nil
 }
 
+// writeMigration writes the file name, holding body, into dir, creating dir
+// when it is missing, and fails the test when it cannot.
+//
+// Time: O(b) | Space: O(b), where b is len(body).
 func writeMigration(t *testing.T, dir, name, body string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -52,6 +73,8 @@ func writeMigration(t *testing.T, dir, name, body string) {
 	}
 }
 
+// TestStatusReportsApplyAndPending checks Status: the names the manifest
+// lists are applied, and the migration on disk it does not name is pending.
 func TestStatusReportsApplyAndPending(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_users.json", `{"collection":"users","schema":{"type":"object"}}`)
@@ -72,6 +95,10 @@ func TestStatusReportsApplyAndPending(t *testing.T) {
 	}
 }
 
+// TestApplyRunsInOrderAndUpdatesManifest checks that Apply runs the pending
+// migrations in the order of their numbers, whatever the order the files
+// were written in, passes each one's collection and single-field indexes to
+// the applier, and writes the manifest after each one.
 func TestApplyRunsInOrderAndUpdatesManifest(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0002_orders.json", `{"collection":"orders","schema":{"type":"object"}}`)
@@ -103,6 +130,8 @@ func TestApplyRunsInOrderAndUpdatesManifest(t *testing.T) {
 	}
 }
 
+// TestApplyIdempotent checks that an apply with every migration already in
+// the manifest runs nothing.
 func TestApplyIdempotent(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_users.json", `{"collection":"users","schema":{"type":"object"}}`)
@@ -123,6 +152,8 @@ func TestApplyIdempotent(t *testing.T) {
 	}
 }
 
+// TestApplyDryRunDoesNotMutate checks that a dry run reports the pending
+// plan and neither applies nor writes the manifest.
 func TestApplyDryRunDoesNotMutate(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_users.json", `{"collection":"users","schema":{"type":"object"}}`)
@@ -146,6 +177,8 @@ func TestApplyDryRunDoesNotMutate(t *testing.T) {
 	}
 }
 
+// TestApplyTargetTruncates checks that a target stops the apply after the
+// migration of that number.
 func TestApplyTargetTruncates(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_a.json", `{"collection":"a","schema":{"type":"object"}}`)
@@ -168,6 +201,8 @@ func TestApplyTargetTruncates(t *testing.T) {
 	}
 }
 
+// TestApplyRejectsUnknownTarget checks that a target that is no migration's
+// number is ErrTargetNotFound.
 func TestApplyRejectsUnknownTarget(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_a.json", `{"collection":"a","schema":{"type":"object"}}`)
@@ -179,6 +214,9 @@ func TestApplyRejectsUnknownTarget(t *testing.T) {
 	}
 }
 
+// TestDiscoverRejectsInvalidFilenames checks that a .json file whose name is
+// not NNNN_slug.json is ErrInvalidMigrationName rather than skipped, so a
+// misnamed migration cannot go unnoticed.
 func TestDiscoverRejectsInvalidFilenames(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "bogus.json", `{}`)
@@ -190,6 +228,8 @@ func TestDiscoverRejectsInvalidFilenames(t *testing.T) {
 	}
 }
 
+// TestStatusOnMissingMigrationsDir checks that a repository without
+// migrations/ has nothing applied and nothing pending, rather than an error.
 func TestStatusOnMissingMigrationsDir(t *testing.T) {
 	repo := t.TempDir()
 	svc := migrate.NewService(&fakeApplier{}, &fakeManifest{}, filesystem.MigrationFiles{})

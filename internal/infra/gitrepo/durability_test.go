@@ -27,6 +27,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
+// TestParseDurability pins how a durability setting is read: blank means
+// full, case and surrounding blanks are ignored, and any other word fails
+// with domain.ErrInvalidDurability. The value comes from --durability,
+// LEDGERDB_DURABILITY and the SDK options: reading a blank or a typo as
+// relaxed would silently stop syncing writes.
 func TestParseDurability(t *testing.T) {
 	cases := map[string]domain.Durability{
 		"":          domain.DurabilityFull,
@@ -51,6 +56,14 @@ func TestParseDurability(t *testing.T) {
 }
 
 // syncCounter replaces the flush primitives to observe the protocol.
+//
+// It counts the calls of each primitive; with packDir and lockPath set it
+// also records, at each barrier, whether a pack was already visible and
+// whether the ref lock already held a 40-hex value, and at each full flush
+// whether the lock was gone (the ref had moved). Nothing is flushed, so a
+// test with it proves the order and the number of flushes, not durability.
+// Concurrency: the counters and flags are atomic, so concurrent writes may
+// share one; packDir and lockPath are set before the writes start.
 type syncCounter struct {
 	writeouts, barriers, dirs, externals, fullDirs atomic.Int64
 	// packDir, when set, is checked at every barrier: no published pack may
@@ -63,6 +76,12 @@ type syncCounter struct {
 	fullDirAfterRef  atomic.Bool
 }
 
+// ops returns flush primitives that count their calls into c instead of
+// flushing. They read c's fields when they run, so fields set after the
+// table was installed still apply.
+//
+// Time: O(1) | Space: O(1) to build the table; a barrier lists packDir and
+// reads lockPath when they are set, a full flush stats lockPath.
 func (c *syncCounter) ops() durabilityOps {
 	return durabilityOps{
 		writeout: func(*os.File) error { c.writeouts.Add(1); return nil },
@@ -96,6 +115,12 @@ func (c *syncCounter) ops() durabilityOps {
 
 // installSyncCounter makes every batch created by PutTx (through a store of
 // testRuntime) use counting ops.
+//
+// The counting table replaces testRuntime's flush primitives (those of
+// batches, compactions and ref updates alike) until the test ends, when the
+// previous ones come back. It returns the counter, with no field set.
+// Requires: no write of testRuntime runs while it swaps the table (a plain
+// field).
 func installSyncCounter(tb testing.TB) *syncCounter {
 	tb.Helper()
 	counter := &syncCounter{}
@@ -105,6 +130,13 @@ func installSyncCounter(tb testing.TB) *syncCounter {
 	return counter
 }
 
+// newTestBatch returns an object batch at durability over a new, empty bare
+// repository (newBareRepo) opened with go-git, with that repository and its
+// git directory. The batch uses testRuntime's flush primitives; tests that
+// count flushes replace batch.ops. Fails the test when the repository does
+// not open.
+//
+// Time: O(1) | Space: O(1): one git init and one open on disk.
 func newTestBatch(t *testing.T, durability domain.Durability) (*objectBatch, *git.Repository, string) {
 	t.Helper()
 	dir := newBareRepo(t)
@@ -115,6 +147,12 @@ func newTestBatch(t *testing.T, durability domain.Durability) (*objectBatch, *gi
 	return newObjectBatch(repo.Storer, dir, durability, testRuntime.durability), repo, dir
 }
 
+// packFilesIn returns the paths of the files of objects/pack under gitDir
+// whose names match pattern, a filepath.Match pattern such as "pack-*.pack"
+// or "tmp_*". Fails the test on a malformed pattern.
+//
+// Time: O(e) | Space: O(m), where e is the number of entries in objects/pack
+// and m the number that match.
 func packFilesIn(t *testing.T, gitDir, pattern string) []string {
 	t.Helper()
 	matches, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", pattern))
@@ -125,6 +163,13 @@ func packFilesIn(t *testing.T, gitDir, pattern string) []string {
 }
 
 // stagedTempFiles lists temporary files a batch may leave behind.
+//
+// They are the temporary loose objects (objects/??/tmp_obj_*) and the
+// temporary pack files (objects/pack/tmp_*); a write that ended, well or
+// not, leaves none.
+//
+// Time: O(e) | Space: O(m), where e is the number of entries of objects/ and
+// its subdirectories and m the number of temporary files.
 func stagedTempFiles(t *testing.T, gitDir string) []string {
 	t.Helper()
 	loose, err := filepath.Glob(filepath.Join(gitDir, "objects", "*", "tmp_obj_*"))
@@ -134,6 +179,15 @@ func stagedTempFiles(t *testing.T, gitDir string) []string {
 	return append(loose, packFilesIn(t, gitDir, "tmp_*")...)
 }
 
+// TestObjectBatchPublishesOnePack checks the publish protocol of a batch in
+// full durability: staged objects stay in memory (a duplicate is staged
+// once) until publish, which writes exactly one pack and its index, read
+// only, with two writeouts, one barrier while no pack is visible yet and one
+// directory sync; no temporary file stays; the objects read back through a
+// fresh go-git handle and through git; and a publish with nothing staged
+// does nothing. A batch that let objects reach the disk early, or made the
+// pack visible before the barrier, could expose a torn pack after a power
+// loss.
 func TestObjectBatchPublishesOnePack(t *testing.T) {
 	batch, _, gitDir := newTestBatch(t, domain.DurabilityFull)
 	counter := &syncCounter{packDir: filepath.Join(gitDir, "objects", "pack")}
@@ -209,6 +263,13 @@ func TestObjectBatchPublishesOnePack(t *testing.T) {
 	}
 }
 
+// TestEncodePackIndexMatchesGitIndexPack checks that encodePack writes a
+// pack git accepts (git index-pack --strict), under the name git gives it,
+// and an index identical byte for byte to the one git writes for it; the
+// objects include an empty blob, blobs at the size where an entry header
+// grows (15 and 16 bytes), a large one and 300 more. An index git would not
+// write could still read through go-git and yet break git's own tools on a
+// ledger.
 func TestEncodePackIndexMatchesGitIndexPack(t *testing.T) {
 	requireGit(t)
 	var objects []packObject
@@ -247,6 +308,12 @@ func TestEncodePackIndexMatchesGitIndexPack(t *testing.T) {
 	}
 }
 
+// TestEncodeEntryHeaderSizes checks the variable-length header of a pack
+// entry at every boundary of its encoding (4 bits of size in the first
+// byte, 7 in each next one, up to sizes beyond 32 bits): the type comes back
+// from bits 4 to 6 of the first byte, every byte but the last has its
+// continuation bit, and the size decodes back. A wrong header corrupts every
+// entry after it in the pack.
 func TestEncodeEntryHeaderSizes(t *testing.T) {
 	for _, size := range []uint64{0, 1, 15, 16, 127, 128, 2047, 2048, 1 << 20, 1<<32 + 5} {
 		var buf [16]byte
@@ -269,6 +336,10 @@ func TestEncodeEntryHeaderSizes(t *testing.T) {
 	}
 }
 
+// TestObjectBatchRelaxedNeverSyncs checks that a batch in relaxed
+// durability publishes without a single flush: no writeout, barrier,
+// directory sync or flush of an external object. Relaxed is the opt-out of
+// durability; a flush there would cost what the setting exists to avoid.
 func TestObjectBatchRelaxedNeverSyncs(t *testing.T) {
 	batch, _, _ := newTestBatch(t, domain.DurabilityRelaxed)
 	counter := &syncCounter{}
@@ -388,6 +459,11 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	}
 }
 
+// TestObjectBatchDiscardAndRollback checks the two ways a batch drops staged
+// objects: rollback(mark) drops what was staged after the mark, which can
+// then be staged again (a retried compare-and-swap builds its trees and
+// commit anew), and discard drops everything, so that a publish after it
+// writes no pack (a failed write leaves nothing behind).
 func TestObjectBatchDiscardAndRollback(t *testing.T) {
 	batch, _, gitDir := newTestBatch(t, domain.DurabilityFull)
 	if _, err := writeBlob(batch, []byte("kept")); err != nil {
@@ -416,10 +492,19 @@ func TestObjectBatchDiscardAndRollback(t *testing.T) {
 	_ = dropped
 }
 
+// newDurabilityStore returns a store of testRuntime in the append history
+// mode with durability mode. An invalid mode is kept as it is: the store
+// fails at its first write (see TestPutTxRejectsInvalidDurability).
 func newDurabilityStore(mode domain.Durability) *Store {
 	return testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: mode})
 }
 
+// runDocLifecycle writes seven transactions through the real use cases, in
+// the append mode: a put and a patch of each of doc-0, doc-1 and doc-2 of
+// users, then a delete of doc-0. Fails the test with t.Fatalf on any error.
+//
+// Time: O(k·w) | Space: O(1), where k is the seven writes and w the cost of
+// one write through store (PutTx).
 func runDocLifecycle(t *testing.T, ctx context.Context, store *Store, repoDir string) {
 	t.Helper()
 	put := newTestPutService(store, domain.HistoryModeAppend)
@@ -440,6 +525,14 @@ func runDocLifecycle(t *testing.T, ctx context.Context, store *Store, repoDir st
 	}
 }
 
+// TestPutTxDurabilityModesKeepRepositoryConsistent runs the same document
+// lifecycle (seven writes) in full and in relaxed durability. Both must
+// leave a repository git fsck --full --strict accepts, no temporary objects,
+// one reflog entry per write and readable documents. Then the flushes: full
+// durability makes, per write, three writeouts (pack, index, ref lock), one
+// barrier, one pack directory sync, one full flush and one pack; relaxed
+// makes none. The counts are the cost of the protocol: one more flush per
+// write is a slower write path, one less a hole in durability.
 func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 	requireGit(t)
 	for _, mode := range []domain.Durability{domain.DurabilityFull, domain.DurabilityRelaxed} {
@@ -553,6 +646,10 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 	gitFsck(t, repoDir, "--full", "--strict")
 }
 
+// TestPutTxRejectsInvalidDurability checks that a store with a durability
+// it does not know refuses to write: PutTx fails with
+// domain.ErrInvalidDurability, naming the value. Writing with a default
+// instead would give guarantees the caller did not ask for.
 func TestPutTxRejectsInvalidDurability(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -614,6 +711,11 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 
 // BenchmarkPutTxDurability measures one document put (stream + state, sharded
 // layout) per op with each durability level and payload size.
+//
+// It reports allocations, the payload's throughput (b.SetBytes) and the p50
+// and p90 latency of a write. bench/gate.conf runs it (50x): the
+// performance gate compares it with main, so a slower write path at either
+// durability shows up there.
 func BenchmarkPutTxDurability(b *testing.B) {
 	sizes := []int{1 << 10, 256 << 10}
 	for _, mode := range []domain.Durability{domain.DurabilityRelaxed, domain.DurabilityFull} {
@@ -625,6 +727,14 @@ func BenchmarkPutTxDurability(b *testing.B) {
 	}
 }
 
+// benchmarkPutTx times b.N puts of distinct documents at durability mode
+// with a payload of about size bytes, each with its state entry and
+// ExpectNoStream, like the first put of a document by the put service. The
+// writes are encoded before the timer starts, so the timed loop is PutTx
+// alone; latencies feed reportLatencyPercentiles.
+//
+// Time: O(N·w) | Space: O(N·x), where N is b.N, w the cost of one write and
+// x the size of one encoded transaction (every write is built up front).
 func benchmarkPutTx(b *testing.B, mode domain.Durability, size int) {
 	ctx := context.Background()
 	repoDir := b.TempDir()
@@ -670,6 +780,10 @@ func benchmarkPutTx(b *testing.B, mode domain.Durability, size int) {
 // reportLatencyPercentiles adds p50/p90 per-op latency: medians are far more
 // stable than means when other processes share the disk (fsync latency
 // depends on everything queued on the device).
+//
+// It sorts a copy of latencies and reports nothing when there are none.
+//
+// Time: O(n·log n) | Space: O(n), where n is len(latencies).
 func reportLatencyPercentiles(b *testing.B, latencies []time.Duration) {
 	if len(latencies) == 0 {
 		return
@@ -683,6 +797,11 @@ func reportLatencyPercentiles(b *testing.B, latencies []time.Duration) {
 	b.ReportMetric(at(0.9), "p90-ms")
 }
 
+// benchmarkPayload returns a JSON object with one string field of repeated
+// lorem ipsum, from size to size+26 bytes long for the sizes the benchmark
+// uses: a payload whose size the benchmark controls.
+//
+// Time: O(s) | Space: O(s), where s is size.
 func benchmarkPayload(size int) []byte {
 	var sb strings.Builder
 	sb.WriteString(`{"content":"`)

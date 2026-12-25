@@ -10,7 +10,8 @@ package dr_test
 //
 // Every identifier of the characterization files starts with "char" so they
 // merge without duplicate declarations with any other test file of the
-// package.
+// package. The tests of backup_test.go use charBundler and charSnapshotter
+// too.
 
 import (
 	"archive/tar"
@@ -38,16 +39,26 @@ import (
 )
 
 const (
-	charBundlePayload  = "char bundle payload\n"
-	charBundleSHA256   = "d26a8f190bb449e61fde09642febad5ef1a188a903c2bc6101b35c2f9d2d34fb"
+	// charBundlePayload is the bundle the bundler of the fixed scenario
+	// writes.
+	charBundlePayload = "char bundle payload\n"
+	// charBundleSHA256 is the sha256 of charBundlePayload, as backup.json
+	// and the result record it.
+	charBundleSHA256 = "d26a8f190bb449e61fde09642febad5ef1a188a903c2bc6101b35c2f9d2d34fb"
+	// charSidecarPayload is the sidecar snapshot the snapshotter writes.
 	charSidecarPayload = "char sidecar snapshot\n"
-	charVersion        = "v9.9.9-char"
+	// charVersion is the version the options of the fixed scenario give,
+	// which backup.json records instead of the binary's.
+	charVersion = "v9.9.9-char"
 
 	// charSourcePlaceholder stands, in the golden manifests, for the JSON
 	// string of the repository path, the only part that changes per run.
 	charSourcePlaceholder = `"@SOURCE_REPO_PATH@"`
 )
 
+// The instants of the fixed scenario. They are package-level because the
+// clock of every test and the bytes the tests expect must agree on them;
+// nothing writes them.
 var (
 	// charClockTime is what the injected clock returns. It is neither UTC nor
 	// a whole second, so the conversion to UTC and the precision of every
@@ -179,60 +190,52 @@ type charFile struct {
 	content string
 }
 
-// charRepoArchived are the repository files a backup carries, in the order
-// the archive lists them.
-var charRepoArchived = []charFile{
-	{"db.yaml", "version: 2\nname: char\nstream_layout: sharded\nhistory_mode: append\n"},
-	{"collections/orders/schema.json", `{"type":"object","required":["id"]}`},
-	{"collections/users/indexes.json", `[{"name":"kind","fields":["kind"]}]`},
-	{"collections/users/schema.json", `{"type":"object"}`},
-	{"collections/users.bak", "stray file next to the users directory\n"},
-	{"migrations/0001_add_status.json", `{"collection":"users"}`},
-	{"migrations/0002_empty.json", ""},
-}
-
-// charRepoIgnored are files of the repository directory that stay out of the
-// archive: the git data travels inside the bundle, and nothing outside
-// db.yaml, collections/ and migrations/ is copied.
-var charRepoIgnored = []charFile{
-	{"HEAD", "ref: refs/heads/main\n"},
-	{"config", "[core]\n\tbare = true\n"},
-	{"hooks/pre-receive", "#!/bin/sh\nexit 0\n"},
-	{"objects/info/packs", "\n"},
-	{"refs/heads/main", "0000000000000000000000000000000000000000\n"},
-	{"db.yaml.bak", "version: 1\n"},
-	{"collections.txt", "not inside collections/\n"},
-	{"migrations.d/0003.json", "{}"},
-}
-
-// charSentinels lists every error identity a caller can test with errors.Is
-// on an error of this package. The CLI maps them to exit codes, so which of
-// them a failure matches is behaviour, not only its text.
-var charSentinels = []struct {
-	name string
-	err  error
-}{
-	{"ErrInvalidBackup", dr.ErrInvalidBackup},
-	{"ErrIntegrityFailed", dr.ErrIntegrityFailed},
-	{"ErrSidecarPathRequired", dr.ErrSidecarPathRequired},
-	{"ErrTruncateThresholdRequired", dr.ErrTruncateThresholdRequired},
-	{"ErrTruncateConfirmation", dr.ErrTruncateConfirmation},
-	{"ErrInvalidThreshold", dr.ErrInvalidThreshold},
-	{"paths.ErrRepoPathRequired", paths.ErrRepoPathRequired},
-	{"chain.ErrDecode", chain.ErrDecode},
-	{"chain.ErrDuplicateHash", chain.ErrDuplicateHash},
-	{"chain.ErrCycle", chain.ErrCycle},
-	{"chain.ErrMissingTx", chain.ErrMissingTx},
-	{"context.Canceled", context.Canceled},
-	{"fs.ErrNotExist", fs.ErrNotExist},
-	{"fs.ErrExist", fs.ErrExist},
-	{"fs.ErrPermission", fs.ErrPermission},
+// charRepoArchived returns the repository files a backup carries, in the
+// order the archive lists them; the golden manifests above hold their sizes
+// and hashes. Each call returns a new slice, so no test can change what
+// another one sees.
+func charRepoArchived() []charFile {
+	return []charFile{
+		{"db.yaml", "version: 2\nname: char\nstream_layout: sharded\nhistory_mode: append\n"},
+		{"collections/orders/schema.json", `{"type":"object","required":["id"]}`},
+		{"collections/users/indexes.json", `[{"name":"kind","fields":["kind"]}]`},
+		{"collections/users/schema.json", `{"type":"object"}`},
+		{"collections/users.bak", "stray file next to the users directory\n"},
+		{"migrations/0001_add_status.json", `{"collection":"users"}`},
+		{"migrations/0002_empty.json", ""},
+	}
 }
 
 // charAssertErrIs fails unless err matches every error of is and, among
-// charSentinels, no other.
+// the sentinels listed below, no other.
+//
+// Time: O((i + s)·c + s·i) | Space: O(s), where i is len(is), s the number
+// of sentinels and c the length of err's chain of wrapped errors.
 func charAssertErrIs(t *testing.T, err error, is ...error) {
 	t.Helper()
+	// Every error identity a caller can test with errors.Is on an error of
+	// this package. The CLI maps them to exit codes, so which of them a
+	// failure matches is behaviour, not only its text.
+	sentinels := []struct {
+		name string
+		err  error
+	}{
+		{"ErrInvalidBackup", dr.ErrInvalidBackup},
+		{"ErrIntegrityFailed", dr.ErrIntegrityFailed},
+		{"ErrSidecarPathRequired", dr.ErrSidecarPathRequired},
+		{"ErrTruncateThresholdRequired", dr.ErrTruncateThresholdRequired},
+		{"ErrTruncateConfirmation", dr.ErrTruncateConfirmation},
+		{"ErrInvalidThreshold", dr.ErrInvalidThreshold},
+		{"paths.ErrRepoPathRequired", paths.ErrRepoPathRequired},
+		{"chain.ErrDecode", chain.ErrDecode},
+		{"chain.ErrDuplicateHash", chain.ErrDuplicateHash},
+		{"chain.ErrCycle", chain.ErrCycle},
+		{"chain.ErrMissingTx", chain.ErrMissingTx},
+		{"context.Canceled", context.Canceled},
+		{"fs.ErrNotExist", fs.ErrNotExist},
+		{"fs.ErrExist", fs.ErrExist},
+		{"fs.ErrPermission", fs.ErrPermission},
+	}
 	if err == nil {
 		t.Fatal("expected an error, got nil")
 	}
@@ -241,7 +244,7 @@ func charAssertErrIs(t *testing.T, err error, is ...error) {
 			t.Fatalf("errors.Is(%q, %q) = false, want true", err, target)
 		}
 	}
-	for _, sentinel := range charSentinels {
+	for _, sentinel := range sentinels {
 		want := slices.Contains(is, sentinel.err)
 		if got := errors.Is(err, sentinel.err); got != want {
 			t.Fatalf("errors.Is(%q, %s) = %v, want %v", err, sentinel.name, got, want)
@@ -264,10 +267,14 @@ func charAssertErr(t *testing.T, err error, want string, is ...error) {
 
 // charIsolateTemp points the temporary directory of the process at a new
 // directory of the test and returns it. Backup and restore stage their work
-// with os.MkdirTemp("", ...): this keeps every write under t.TempDir and lets
-// a test prove that nothing is left behind. Call it on the test that runs the
+// in Files.Scratch of internal/infra/backupfile, which calls
+// os.MkdirTemp("", ...): this keeps every write under t.TempDir and lets a
+// test prove that nothing is left behind. Call it on the test that runs the
 // operation; a subtest started afterwards would create its own temporary root
-// inside the returned directory.
+// inside the returned directory. It sets environment variables with
+// t.Setenv, so the test must not be parallel.
+//
+// Time: O(1), one temporary directory | Space: O(1).
 func charIsolateTemp(t *testing.T) string {
 	t.Helper()
 	base := t.TempDir()
@@ -278,6 +285,8 @@ func charIsolateTemp(t *testing.T) string {
 }
 
 // charAssertDir fails unless dir holds exactly the entries want (sorted).
+//
+// Time: O(e·log e) | Space: O(e), where e is the number of entries of dir.
 func charAssertDir(t *testing.T, dir string, want ...string) {
 	t.Helper()
 	got := backupDirEntries(t, dir)
@@ -289,7 +298,12 @@ func charAssertDir(t *testing.T, dir string, want ...string) {
 	}
 }
 
-// charWriteFile writes content at path, creating its directories.
+// charWriteFile writes content at path, mode 0644, creating its missing
+// directories with mode 0755; it fails the test on any error.
+// writeRepoFixture of backup_test.go writes its files with it too.
+//
+// Time: O(n + d) | Space: O(n), where n is len(content) and d the number of
+// directories created.
 func charWriteFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -301,14 +315,30 @@ func charWriteFile(t *testing.T, path, content string) {
 }
 
 // charWriteRepo creates the repository directory of the fixed scenario: the
-// files a backup carries, files it must leave out and an empty directory.
+// files a backup carries (charRepoArchived), files it must leave out and an
+// empty directory.
+//
+// Time: O(1), fifteen small files | Space: O(1).
 func charWriteRepo(t *testing.T) string {
 	t.Helper()
+	// Files of the repository directory that stay out of the archive: the
+	// git data travels inside the bundle, and nothing outside db.yaml,
+	// collections/ and migrations/ is copied.
+	ignored := []charFile{
+		{"HEAD", "ref: refs/heads/main\n"},
+		{"config", "[core]\n\tbare = true\n"},
+		{"hooks/pre-receive", "#!/bin/sh\nexit 0\n"},
+		{"objects/info/packs", "\n"},
+		{"refs/heads/main", "0000000000000000000000000000000000000000\n"},
+		{"db.yaml.bak", "version: 1\n"},
+		{"collections.txt", "not inside collections/\n"},
+		{"migrations.d/0003.json", "{}"},
+	}
 	repoDir := t.TempDir()
-	for _, file := range charRepoArchived {
+	for _, file := range charRepoArchived() {
 		charWriteFile(t, filepath.Join(repoDir, filepath.FromSlash(file.name)), file.content)
 	}
-	for _, file := range charRepoIgnored {
+	for _, file := range ignored {
 		charWriteFile(t, filepath.Join(repoDir, filepath.FromSlash(file.name)), file.content)
 	}
 	if err := os.MkdirAll(filepath.Join(repoDir, "collections", "empty"), 0o755); err != nil {
@@ -318,6 +348,8 @@ func charWriteRepo(t *testing.T) string {
 }
 
 // charJSONString returns s as encoding/json writes it inside a document.
+//
+// Time: O(n) | Space: O(n), where n is len(s).
 func charJSONString(t *testing.T, s string) string {
 	t.Helper()
 	data, err := json.Marshal(s)
@@ -328,7 +360,13 @@ func charJSONString(t *testing.T, s string) string {
 }
 
 // charBundler is a Bundler that records how it was called. It writes payload
-// at the bundle path unless stage replaces that step.
+// at the bundle path unless stage replaces that step, or fails with err; log,
+// when set, receives "bundle" on each call, so a test can see the order of
+// the ports. The tests of backup_test.go use it as their bundler too.
+//
+// Concurrency: the record is not guarded; a backup calls its ports from its
+// own goroutine, and a test shares a bundler only between backups it runs
+// one after the other.
 type charBundler struct {
 	payload []byte
 	err     error
@@ -341,6 +379,11 @@ type charBundler struct {
 	stagingPerm fs.FileMode
 }
 
+// Bundle records the call, the repository, the bundle path and the mode of
+// the directory it is in, then fails with err, runs stage or writes payload
+// at bundlePath.
+//
+// Time: O(b) | Space: O(1), where b is len(payload), plus what stage costs.
 func (b *charBundler) Bundle(_ context.Context, repoPath, bundlePath string) error {
 	b.calls++
 	b.repoPath, b.bundlePath = repoPath, bundlePath
@@ -359,7 +402,10 @@ func (b *charBundler) Bundle(_ context.Context, repoPath, bundlePath string) err
 	return os.WriteFile(bundlePath, b.payload, 0o644)
 }
 
-// charSnapshotter is a SidecarSnapshotter that records how it was called.
+// charSnapshotter is a SidecarSnapshotter that records how it was called and
+// writes payload as the snapshot, or fails with err; log, when set, receives
+// "snapshot" on each call. The tests of backup_test.go use it too.
+// Concurrency: as charBundler.
 type charSnapshotter struct {
 	payload []byte
 	err     error
@@ -370,6 +416,10 @@ type charSnapshotter struct {
 	dstPath string
 }
 
+// SnapshotTo records the call and both paths, then fails with err or writes
+// payload at dstPath; it never reads srcPath.
+//
+// Time: O(p) | Space: O(1), where p is len(payload).
 func (s *charSnapshotter) SnapshotTo(_ context.Context, srcPath, dstPath string) error {
 	s.calls++
 	s.srcPath, s.dstPath = srcPath, dstPath
@@ -383,11 +433,13 @@ func (s *charSnapshotter) SnapshotTo(_ context.Context, srcPath, dstPath string)
 }
 
 // charTickingClock returns a later time on every call, so a second reading of
-// the clock would show in the output.
+// the clock would show in the output. Not safe for concurrent use: a backup
+// reads its clock once, from its own goroutine.
 type charTickingClock struct {
 	now time.Time
 }
 
+// Now returns the current time of the clock and moves it an hour forward.
 func (c *charTickingClock) Now() time.Time {
 	now := c.now
 	c.now = c.now.Add(time.Hour)
@@ -408,6 +460,9 @@ type charArchive struct {
 	entries    []charEntry
 }
 
+// names returns the entry names of the archive, in archive order.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries.
 func (a charArchive) names() []string {
 	names := make([]string, 0, len(a.entries))
 	for _, entry := range a.entries {
@@ -416,6 +471,10 @@ func (a charArchive) names() []string {
 	return names
 }
 
+// data returns the content of the first entry called name, and fails the
+// test when the archive has none.
+//
+// Time: O(e) | Space: O(1), where e is the number of entries.
 func (a charArchive) data(t *testing.T, name string) []byte {
 	t.Helper()
 	for _, entry := range a.entries {
@@ -428,7 +487,12 @@ func (a charArchive) data(t *testing.T, name string) []byte {
 }
 
 // charReadArchive reads the archive with compress/gzip and archive/tar. It
-// fails when the file is not exactly one gzip member holding one tar stream.
+// fails when the file is not exactly one gzip member holding one tar stream;
+// readArchivedEntries of backup_test.go reads more leniently, for the tests
+// that only look at what an archive holds.
+//
+// Time: O(A) | Space: O(A), where A is the size of the archive, compressed
+// and uncompressed (the file, the tar stream and every entry are kept).
 func charReadArchive(t *testing.T, archivePath string) charArchive {
 	t.Helper()
 	raw, err := os.ReadFile(archivePath)
@@ -493,6 +557,9 @@ func charPlainHeaderLine(name string, size int, modTime string) string {
 
 // charTarStream writes files as a tar stream of plain regular entries. It is
 // the reference the stream of a backup is compared with, byte for byte.
+//
+// Time: O(n) | Space: O(n), where n is the size of the stream: 512 bytes per
+// header, plus each content padded to 512 bytes.
 func charTarStream(t *testing.T, modTime time.Time, files []charFile) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -512,8 +579,13 @@ func charTarStream(t *testing.T, modTime time.Time, files []charFile) []byte {
 	return buf.Bytes()
 }
 
-// charAssertStagingDir fails unless path is a directory created by os.MkdirTemp in
-// the temporary directory of the process with the given name prefix.
+// charAssertStagingDir fails unless path is named like a directory
+// os.MkdirTemp creates with the given name prefix, directly in the
+// temporary directory of the process. It looks at the name only: by the
+// time a test calls it, Backup has removed the directory.
+//
+// Time: O(n) | Space: O(n), where n is the length of path and prefix (the
+// pattern is compiled on each call).
 func charAssertStagingDir(t *testing.T, path, prefix string) {
 	t.Helper()
 	if filepath.Dir(path) != filepath.Clean(os.TempDir()) {
@@ -783,7 +855,7 @@ func TestCharBackupArchiveLayout(t *testing.T) {
 				"sidecar/index.db": charSidecarPayload,
 				"backup.json":      wantManifest,
 			}
-			for _, file := range charRepoArchived {
+			for _, file := range charRepoArchived() {
 				content["repo/"+file.name] = file.content
 			}
 			archive := charReadArchive(t, out)
@@ -1183,6 +1255,11 @@ func TestCharBackupValidationErrors(t *testing.T) {
 // charFailedBackup runs a backup that must fail over a previous archive and
 // checks what every failure guarantees: the zero result, the previous archive
 // untouched, no temporary file next to it and no staging directory left.
+// build makes the service from the repository and output directories of the
+// case; the error is returned for the caller to check. It isolates the
+// temporary directory (charIsolateTemp), so the test must not be parallel.
+//
+// Time: O(1), plus the backup of the fixed repository | Space: O(1).
 func charFailedBackup(t *testing.T, ctx context.Context, opts dr.BackupOptions, build func(repoDir, outDir string) *dr.BackupService) error {
 	t.Helper()
 	tmp := charIsolateTemp(t)

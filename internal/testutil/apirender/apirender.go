@@ -1,11 +1,19 @@
-package ledgerdbsdk
-
-// This file renders the exported API of a package as text, for the golden
-// test in api_characterization_test.go. It uses go/parser and go/ast only (no
-// type checking), so it needs no build of the package's dependencies.
+// Package apirender renders the exported API of a Go package as text, for
+// the golden tests that pin the public API of pkg/ledgerdb and
+// pkg/ledgerdbsdk (their api_characterization_test.go and
+// testdata/exported_api.golden).
 //
-// pkg/ledgerdb holds a copy of this file: a test helper cannot be shared
-// between two packages without a non-test package.
+// It exists for tests only: no production package imports it, which is why
+// internal/archtest leaves internal/testutil out of the layering.
+//
+// Concurrency: Render and Diff share no state; any goroutine may call them.
+// Why a package and not a _test.go file: Go shares no test helper between
+// the tests of two packages, and the two golden tests carried identical
+// copies of this renderer. Why syntax and not types: go/parser and go/ast
+// need no build of the package's dependencies, so the golden tests stay fast;
+// the price is that an exported variable declared without a type must get
+// its type from the caller (Render's varType).
+package apirender
 
 import (
 	"fmt"
@@ -16,67 +24,80 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// charAPIFile is one parsed source file and the packages it imports, keyed by
-// the name the file uses for them.
-type charAPIFile struct {
+// file is one parsed source file and the packages it imports, keyed by the
+// name the file uses for them, so that expr can print a qualifier as the
+// import path.
+type file struct {
 	syntax  *ast.File
 	imports map[string]string
 }
 
-// charAPIType is one exported type: its declaration and its exported methods.
-type charAPIType struct {
+// apiType is one exported type: its rendered declaration and its rendered
+// exported methods, in the order they were found (Render sorts them).
+type apiType struct {
 	decl    string
 	methods []string
 }
 
-var charAPIMajorVersion = regexp.MustCompile(`^v[0-9]+$`)
-
-// charRenderAPI renders the exported API declared by the non-test Go files of
-// dir: constants with their values, variables with their static types,
+// Render renders the exported API declared by the non-test Go files of dir:
+// constants with their values, variables with their static types,
 // functions, and types with their exported fields (declaration order, tags
 // included) and exported methods. Comments, parameter names, file names and
-// the order of declarations are left out, so only a change of the API changes
-// the text.
+// the order of declarations are left out, so only a change of the API
+// changes the text.
 //
 // varType returns the static type of an exported variable declared without
 // one (`var ErrX = errors.New(...)`), which the syntax alone does not give.
-func charRenderAPI(dir string, varType func(name string) (string, bool)) (string, error) {
-	files, pkgName, err := charParseAPIFiles(dir)
+//
+// Requires: dir holds the Go files of one package.
+// Guarantees: the text starts with "package <name>", then the sorted
+// constants, variables and functions, each group after a blank line, then
+// every exported type in name order with its sorted methods; methods of a
+// type the package does not export are left out.
+// Errors: the error of reading dir or parsing a file; "no Go files in
+// <dir>"; "<file> declares package <p>, want <q>" for files of two
+// packages; and an error naming every exported variable whose type is
+// neither declared nor known to varType, so that a gap in the golden file
+// cannot go unnoticed.
+//
+// Time: O(s + d·log d) | Space: O(s), where s is the size of the package's
+// sources and d the number of exported declarations.
+func Render(dir string, varType func(name string) (string, bool)) (string, error) {
+	files, pkgName, err := parse(dir)
 	if err != nil {
 		return "", err
 	}
 
 	var consts, vars, funcs, problems []string
-	typesByName := map[string]*charAPIType{}
-	typeOf := func(name string) *charAPIType {
+	typesByName := map[string]*apiType{}
+	typeOf := func(name string) *apiType {
 		if typesByName[name] == nil {
-			typesByName[name] = &charAPIType{}
+			typesByName[name] = &apiType{}
 		}
 		return typesByName[name]
 	}
 
-	for _, file := range files {
-		for _, decl := range file.syntax.Decls {
+	for _, src := range files {
+		for _, decl := range src.syntax.Decls {
 			switch d := decl.(type) {
 			case *ast.GenDecl:
 				switch d.Tok {
 				case token.CONST:
-					consts = append(consts, file.constLines(d)...)
+					consts = append(consts, src.constLines(d)...)
 				case token.VAR:
-					lines, missing := file.varLines(d, varType)
+					lines, missing := src.varLines(d, varType)
 					vars = append(vars, lines...)
 					problems = append(problems, missing...)
 				case token.TYPE:
 					for _, spec := range d.Specs {
 						ts := spec.(*ast.TypeSpec)
 						if ts.Name.IsExported() {
-							typeOf(ts.Name.Name).decl = file.typeDecl(ts)
+							typeOf(ts.Name.Name).decl = src.typeDecl(ts)
 						}
 					}
 				}
@@ -85,13 +106,13 @@ func charRenderAPI(dir string, varType func(name string) (string, bool)) (string
 					continue
 				}
 				if d.Recv == nil {
-					funcs = append(funcs, "func "+d.Name.Name+file.typeParams(d.Type.TypeParams)+file.signature(d.Type))
+					funcs = append(funcs, "func "+d.Name.Name+src.typeParams(d.Type.TypeParams)+src.signature(d.Type))
 					continue
 				}
-				recv, base := file.receiver(d.Recv)
+				recv, base := src.receiver(d.Recv)
 				if ast.IsExported(base) {
 					t := typeOf(base)
-					t.methods = append(t.methods, "func ("+recv+") "+d.Name.Name+file.signature(d.Type))
+					t.methods = append(t.methods, "func ("+recv+") "+d.Name.Name+src.signature(d.Type))
 				}
 			}
 		}
@@ -130,8 +151,16 @@ func charRenderAPI(dir string, varType func(name string) (string, bool)) (string
 	return out.String(), nil
 }
 
-// charParseAPIFiles parses the non-test Go files of dir in name order.
-func charParseAPIFiles(dir string) ([]*charAPIFile, string, error) {
+// parse parses the non-test Go files of dir in name order and returns them
+// with the name of their package.
+//
+// Errors: the error of reading dir or parsing a file; "no Go files in
+// <dir>"; "<file> declares package <p>, want <q>" when the files declare
+// two packages.
+//
+// Time: O(s + f·log f) | Space: O(s), where s is the size of the files and
+// f their number.
+func parse(dir string) ([]*file, string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, "", err
@@ -147,7 +176,7 @@ func charParseAPIFiles(dir string) ([]*charAPIFile, string, error) {
 	sort.Strings(names)
 
 	fset := token.NewFileSet()
-	var files []*charAPIFile
+	var files []*file
 	pkgName := ""
 	for _, name := range names {
 		syntax, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.SkipObjectResolution)
@@ -160,7 +189,7 @@ func charParseAPIFiles(dir string) ([]*charAPIFile, string, error) {
 		if syntax.Name.Name != pkgName {
 			return nil, "", fmt.Errorf("%s declares package %s, want %s", name, syntax.Name.Name, pkgName)
 		}
-		files = append(files, &charAPIFile{syntax: syntax, imports: charAPIImports(syntax)})
+		files = append(files, &file{syntax: syntax, imports: importNames(syntax)})
 	}
 	if len(files) == 0 {
 		return nil, "", fmt.Errorf("no Go files in %s", dir)
@@ -168,18 +197,21 @@ func charParseAPIFiles(dir string) ([]*charAPIFile, string, error) {
 	return files, pkgName, nil
 }
 
-// charAPIImports maps the name a file uses for each import to its path. An
-// import without a name is assumed to be named after the last element of its
-// path (the element before a major version suffix).
-func charAPIImports(file *ast.File) map[string]string {
+// importNames maps the name a file uses for each import to its path. An
+// import without a name is assumed to be named after the last element of
+// its path, or the element before it when the last is a major version
+// suffix ("v2"). Blank and dot imports name nothing and are left out.
+//
+// Time: O(i) | Space: O(i), where i is the number of imports of the file.
+func importNames(syntax *ast.File) map[string]string {
 	imports := map[string]string{}
-	for _, spec := range file.Imports {
+	for _, spec := range syntax.Imports {
 		importPath, err := strconv.Unquote(spec.Path.Value)
 		if err != nil {
 			continue
 		}
 		name := path.Base(importPath)
-		if charAPIMajorVersion.MatchString(name) {
+		if len(name) > 1 && name[0] == 'v' && strings.Trim(name[1:], "0123456789") == "" {
 			name = path.Base(path.Dir(importPath))
 		}
 		if spec.Name != nil {
@@ -194,8 +226,12 @@ func charAPIImports(file *ast.File) map[string]string {
 
 // constLines renders the exported constants of one declaration. A constant
 // that repeats the previous expression (`B` after `A = iota`) is rendered
-// with that expression and its own iota.
-func (f *charAPIFile) constLines(decl *ast.GenDecl) []string {
+// with that expression and its own iota, so that inserting a constant
+// before it shows as a change of its value.
+//
+// Time: O(c·n) | Space: O(c·n), where c is the number of constants of the
+// declaration and n the size of the longest expression.
+func (f *file) constLines(decl *ast.GenDecl) []string {
 	var lines []string
 	var lastType ast.Expr
 	var lastValues []ast.Expr
@@ -214,7 +250,7 @@ func (f *charAPIFile) constLines(decl *ast.GenDecl) []string {
 			}
 			if i < len(lastValues) {
 				line += " = " + f.expr(lastValues[i])
-				if charAPIUsesIota(lastValues[i]) {
+				if usesIota(lastValues[i]) {
 					line += " // iota == " + strconv.Itoa(index)
 				}
 			}
@@ -224,7 +260,12 @@ func (f *charAPIFile) constLines(decl *ast.GenDecl) []string {
 	return lines
 }
 
-func charAPIUsesIota(e ast.Expr) bool {
+// usesIota reports whether e mentions iota, whose value depends on the
+// constant's position in its declaration.
+//
+// Time: O(n) | Space: O(h), where n is the number of nodes of e and h its
+// depth.
+func usesIota(e ast.Expr) bool {
 	found := false
 	ast.Inspect(e, func(n ast.Node) bool {
 		if id, ok := n.(*ast.Ident); ok && id.Name == "iota" {
@@ -236,9 +277,12 @@ func charAPIUsesIota(e ast.Expr) bool {
 }
 
 // varLines renders the exported variables of one declaration with their
-// static types. It returns the names whose type is neither declared nor known
-// to varType.
-func (f *charAPIFile) varLines(decl *ast.GenDecl, varType func(string) (string, bool)) (lines, missing []string) {
+// static types: the declared type, or else varType's. It returns, as
+// missing, the names whose type is neither declared nor known to varType.
+//
+// Time: O(v·n) | Space: O(v·n), where v is the number of variables of the
+// declaration and n the size of the longest type.
+func (f *file) varLines(decl *ast.GenDecl, varType func(string) (string, bool)) (lines, missing []string) {
 	for _, spec := range decl.Specs {
 		vs := spec.(*ast.ValueSpec)
 		for _, name := range vs.Names {
@@ -260,9 +304,13 @@ func (f *charAPIFile) varLines(decl *ast.GenDecl, varType func(string) (string, 
 }
 
 // typeDecl renders one exported type. A struct lists its exported fields in
-// declaration order, one per line with its tag, and says whether it also has
-// unexported fields; an interface lists its methods sorted.
-func (f *charAPIFile) typeDecl(ts *ast.TypeSpec) string {
+// declaration order, one per line with its tag, and says whether it also
+// has unexported fields; an interface lists its methods sorted; an alias
+// keeps its "=".
+//
+// Time: O(n·log n) | Space: O(n), where n is the size of the type's
+// declaration.
+func (f *file) typeDecl(ts *ast.TypeSpec) string {
 	head := "type " + ts.Name.Name + f.typeParams(ts.TypeParams) + " "
 	if ts.Assign.IsValid() {
 		head += "= "
@@ -273,17 +321,21 @@ func (f *charAPIFile) typeDecl(ts *ast.TypeSpec) string {
 		if unexported {
 			lines = append(lines, "// has unexported fields")
 		}
-		return head + "struct " + charAPIBlock(lines)
+		return head + "struct " + block(lines)
 	case *ast.InterfaceType:
 		lines := f.interfaceMembers(t)
 		sort.Strings(lines)
-		return head + "interface " + charAPIBlock(lines)
+		return head + "interface " + block(lines)
 	default:
 		return head + f.expr(ts.Type)
 	}
 }
 
-func charAPIBlock(lines []string) string {
+// block renders lines as the body of a struct or an interface: "{}" when
+// there are none, else one indented line each between braces.
+//
+// Time: O(l) | Space: O(l), where l is the total length of lines.
+func block(lines []string) string {
 	if len(lines) == 0 {
 		return "{}"
 	}
@@ -291,8 +343,11 @@ func charAPIBlock(lines []string) string {
 }
 
 // structFields returns one line per exported field (embedded fields
-// included) and whether the struct has unexported fields.
-func (f *charAPIFile) structFields(t *ast.StructType) (lines []string, unexported bool) {
+// included, one line per name of a field list "Rows, Cols int") and whether
+// the struct has unexported fields.
+//
+// Time: O(n) | Space: O(n), where n is the size of the struct's fields.
+func (f *file) structFields(t *ast.StructType) (lines []string, unexported bool) {
 	for _, field := range t.Fields.List {
 		typ := f.expr(field.Type)
 		tag := ""
@@ -300,7 +355,7 @@ func (f *charAPIFile) structFields(t *ast.StructType) (lines []string, unexporte
 			tag = " " + field.Tag.Value
 		}
 		if len(field.Names) == 0 {
-			if ast.IsExported(charAPIBaseName(field.Type)) {
+			if ast.IsExported(baseName(field.Type)) {
 				lines = append(lines, typ+tag)
 			} else {
 				unexported = true
@@ -318,7 +373,11 @@ func (f *charAPIFile) structFields(t *ast.StructType) (lines []string, unexporte
 	return lines, unexported
 }
 
-func (f *charAPIFile) interfaceMembers(t *ast.InterfaceType) []string {
+// interfaceMembers returns one line per method of an interface, with its
+// signature, and one per embedded interface or type constraint, unsorted.
+//
+// Time: O(n) | Space: O(n), where n is the size of the interface's members.
+func (f *file) interfaceMembers(t *ast.InterfaceType) []string {
 	var lines []string
 	for _, member := range t.Methods.List {
 		if fn, ok := member.Type.(*ast.FuncType); ok && len(member.Names) > 0 {
@@ -332,37 +391,46 @@ func (f *charAPIFile) interfaceMembers(t *ast.InterfaceType) []string {
 	return lines
 }
 
-// charAPIBaseName is the type name of an embedded field or of a receiver:
-// T for T, *T, pkg.T and T[P].
-func charAPIBaseName(e ast.Expr) string {
+// baseName is the type name of an embedded field or of a receiver: T for
+// T, *T, pkg.T and T[P]; "" for any other expression.
+//
+// Time: O(h) | Space: O(h), where h is the depth of e.
+func baseName(e ast.Expr) string {
 	switch x := e.(type) {
 	case *ast.Ident:
 		return x.Name
 	case *ast.StarExpr:
-		return charAPIBaseName(x.X)
+		return baseName(x.X)
 	case *ast.ParenExpr:
-		return charAPIBaseName(x.X)
+		return baseName(x.X)
 	case *ast.SelectorExpr:
 		return x.Sel.Name
 	case *ast.IndexExpr:
-		return charAPIBaseName(x.X)
+		return baseName(x.X)
 	case *ast.IndexListExpr:
-		return charAPIBaseName(x.X)
+		return baseName(x.X)
 	}
 	return ""
 }
 
-// receiver renders a method receiver without its name ("*Client", "Report")
-// and returns the name of its base type.
-func (f *charAPIFile) receiver(recv *ast.FieldList) (string, string) {
+// receiver renders a method receiver without its name ("*Client",
+// "Report") and returns the name of its base type, so that Render can file
+// the method under that type.
+//
+// Time: O(n) | Space: O(n), where n is the size of the receiver's type.
+func (f *file) receiver(recv *ast.FieldList) (string, string) {
 	if len(recv.List) == 0 {
 		return "", ""
 	}
 	typ := recv.List[0].Type
-	return f.expr(typ), charAPIBaseName(typ)
+	return f.expr(typ), baseName(typ)
 }
 
-func (f *charAPIFile) typeParams(list *ast.FieldList) string {
+// typeParams renders a list of type parameters with their constraints
+// ("[K comparable, V any]"), or "" when there is none.
+//
+// Time: O(n) | Space: O(n), where n is the size of the list.
+func (f *file) typeParams(list *ast.FieldList) string {
 	if list == nil || len(list.List) == 0 {
 		return ""
 	}
@@ -376,8 +444,11 @@ func (f *charAPIFile) typeParams(list *ast.FieldList) string {
 }
 
 // signature renders parameters and results by type only: renaming a
-// parameter does not change the API.
-func (f *charAPIFile) signature(fn *ast.FuncType) string {
+// parameter does not change the API. One result is written bare, several
+// in parentheses.
+//
+// Time: O(n) | Space: O(n), where n is the size of the function type.
+func (f *file) signature(fn *ast.FuncType) string {
 	out := "(" + strings.Join(f.fieldTypes(fn.Params), ", ") + ")"
 	results := f.fieldTypes(fn.Results)
 	switch len(results) {
@@ -390,7 +461,11 @@ func (f *charAPIFile) signature(fn *ast.FuncType) string {
 	}
 }
 
-func (f *charAPIFile) fieldTypes(list *ast.FieldList) []string {
+// fieldTypes renders the type of each parameter or result of list, once
+// per name ("a, b int" gives two), or nil when list is nil.
+//
+// Time: O(n) | Space: O(n), where n is the size of list.
+func (f *file) fieldTypes(list *ast.FieldList) []string {
 	if list == nil {
 		return nil
 	}
@@ -404,10 +479,14 @@ func (f *charAPIFile) fieldTypes(list *ast.FieldList) []string {
 	return out
 }
 
-// expr renders a type or constant expression. A package qualifier is replaced
-// by the import path, so the text does not depend on the name a file gives to
-// an import.
-func (f *charAPIFile) expr(e ast.Expr) string {
+// expr renders a type or constant expression. A package qualifier is
+// replaced by the import path, so the text does not depend on the name a
+// file gives to an import. An expression of a kind this switch does not
+// list is rendered by go/types.
+//
+// Time: O(n·l) | Space: O(n·l), where n is the number of nodes of e and l
+// the length of its text: each level copies the text of the levels below.
+func (f *file) expr(e ast.Expr) string {
 	switch x := e.(type) {
 	case *ast.Ident:
 		return x.Name
@@ -480,9 +559,14 @@ func (f *charAPIFile) expr(e ast.Expr) string {
 	}
 }
 
-// charDiffAPI describes how got differs from want: the first line that
-// differs, then the lines only one of them has.
-func charDiffAPI(want, got string) string {
+// Diff describes how got differs from want, for a failure message: the
+// first line that differs, then each line only want has ("- ") and each
+// line only got has ("+ "), counted with multiplicity, in their order.
+//
+// Guarantees: "" when want and got are equal.
+//
+// Time: O(L) | Space: O(L), where L is the total length of want and got.
+func Diff(want, got string) string {
 	wantLines := strings.Split(want, "\n")
 	gotLines := strings.Split(got, "\n")
 	var out strings.Builder

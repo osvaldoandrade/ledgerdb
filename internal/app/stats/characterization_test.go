@@ -21,7 +21,11 @@ import (
 // makes, and the exact errors, so that a rewrite reports the same figures.
 
 // charStatsStore is a StatsStore that logs every call and can fail any of
-// them by name.
+// them by name: the characterization tests pin the calls and their order,
+// which fakeStatsStore of service_test.go does not record.
+//
+// Concurrency: the log is not guarded. Service calls the store from the
+// caller's goroutine, one call at a time, and each test owns its store.
 type charStatsStore struct {
 	status  domain.RepoStatus
 	streams []string
@@ -50,12 +54,6 @@ func (s *charStatsStore) LoadStatus(_ context.Context, repoPath string) (domain.
 // ListDocStreams logs the call and returns the scripted streams.
 func (s *charStatsStore) ListDocStreams(_ context.Context, repoPath string) ([]string, error) {
 	return s.streams, s.call("ListDocStreams", repoPath)
-}
-
-// LoadStreamHead logs the call, so a test can see that stats never makes
-// it, and returns no head.
-func (s *charStatsStore) LoadStreamHead(_ context.Context, repoPath, streamPath string) (string, error) {
-	return "", s.call("LoadStreamHead", streamPath)
 }
 
 // LoadStreamTxs logs the call and returns the scripted tx files of
@@ -94,6 +92,8 @@ func (charTimestamps) Decode(data []byte) (domain.Transaction, error) {
 }
 
 // charBlobs returns one tx file per content, without paths.
+//
+// Time: O(n) | Space: O(n), where n is the total length of contents.
 func charBlobs(contents ...string) []doc.TxBlob {
 	blobs := make([]doc.TxBlob, 0, len(contents))
 	for _, content := range contents {
@@ -103,7 +103,11 @@ func charBlobs(contents ...string) []doc.TxBlob {
 }
 
 // charAbs returns path made absolute the way the services resolve a
-// repository path.
+// repository path; it fails the test when the working directory cannot be
+// read.
+//
+// Time: O(n) | Space: O(n), where n is the length of path (a relative path
+// also costs a system call for the working directory).
 func charAbs(t *testing.T, path string) string {
 	t.Helper()
 	abs, err := filepath.Abs(path)
@@ -340,6 +344,10 @@ func TestCharStatsStreamRules(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(result.Collections, tc.want) {
 			t.Errorf("%s: collections = %+v, %v; want %+v", tc.name, result.Collections, err, tc.want)
 		}
+		// StatsStore no longer declares LoadStreamHead and charStatsStore no
+		// longer logs it, so this check can fire only if the port regains the
+		// method and the fake logs it again. It stays as it was written: it
+		// pins that stats reads no stream head.
 		for _, entry := range s.log {
 			if entry == "LoadStreamHead documents/users/DOC_2" {
 				t.Errorf("%s: stats read a stream head", tc.name)
@@ -365,7 +373,10 @@ func TestCharStatsStreamRules(t *testing.T) {
 
 // charDiffStore is a DiffStore over a scripted history: refs resolve to
 // commits, a commit lists the commits reachable from it, and each commit
-// holds tx records.
+// holds tx records. Unlike fakeDiffStore of diff_service_test.go it logs
+// every call, and a ref it does not know resolves to "", an empty side.
+//
+// Concurrency: as charStatsStore, for DiffService.
 type charDiffStore struct {
 	refs     map[string]string
 	history  map[string][]string
@@ -411,7 +422,8 @@ func charTx(collection, docID string, op domain.TxOp, hash string, ts int64) TxR
 }
 
 // charDiffHistory is two commits: "old" is reachable from both refs, "new"
-// only from the second. Each document's name says what happens to it.
+// only from the second. Each document's name says what happens to it. Every
+// call returns a new store, so a test may script failures on it.
 func charDiffHistory() *charDiffStore {
 	put, patch, del := domain.TxOpPut, domain.TxOpPatch, domain.TxOpDelete
 	return &charDiffStore{

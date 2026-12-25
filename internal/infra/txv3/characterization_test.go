@@ -21,7 +21,8 @@ func plainSpaces(s string) string {
 	return strings.ReplaceAll(s, "\u00a0", " ")
 }
 
-// fromHex decodes the hex form of a TxV3 message.
+// fromHex decodes the hex form of a TxV3 message, written by hand in a
+// test; it fails the test with t.Fatalf when the text is not hex.
 func fromHex(t *testing.T, s string) []byte {
 	t.Helper()
 	data, err := hex.DecodeString(s)
@@ -31,88 +32,101 @@ func fromHex(t *testing.T, s string) []byte {
 	return data
 }
 
-// minimalPut is the smallest transaction Encode accepts, and minimalPutHex
-// its TxV3 bytes: tx_id "t", timestamp 1, collection "c", doc_id "d", op PUT,
-// snapshot "s".
-var minimalPut = domain.Transaction{TxID: "t", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte("s")}
+// minimalPut returns the smallest transaction Encode accepts, whose TxV3
+// bytes are minimalPutHex: tx_id "t", timestamp 1, collection "c", doc_id
+// "d", op PUT, snapshot "s". Every call returns a new value with its own
+// snapshot, so a test may change it freely.
+func minimalPut() domain.Transaction {
+	return domain.Transaction{TxID: "t", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte("s")}
+}
 
 // minimalPutHex is the TxV3 encoding of minimalPut, in hex.
 const minimalPutHex = "0a017410011a01632201642801320173"
 
-// domainSentinels are the validation errors of domain.Transaction. The CLI
-// reports an error that matches one of them as a mistake of the caller.
-var domainSentinels = []error{
-	domain.ErrTxIDRequired,
-	domain.ErrTimestampRequired,
-	domain.ErrCollectionRequired,
-	domain.ErrDocIDRequired,
-	domain.ErrInvalidOp,
-	domain.ErrMissingPayload,
-	domain.ErrUnexpectedPayload,
-	domain.ErrMultiplePayloads,
+// domainSentinels returns the validation errors of domain.Transaction, a new
+// slice on every call. The CLI reports an error that matches one of them as
+// a mistake of the caller, so the tests check that the codec's own errors
+// match none.
+func domainSentinels() []error {
+	return []error{
+		domain.ErrTxIDRequired,
+		domain.ErrTimestampRequired,
+		domain.ErrCollectionRequired,
+		domain.ErrDocIDRequired,
+		domain.ErrInvalidOp,
+		domain.ErrMissingPayload,
+		domain.ErrUnexpectedPayload,
+		domain.ErrMultiplePayloads,
+	}
 }
 
-// shapes are transactions golden_test.go does not hold, with the bytes Encode
-// gives them today: every operation with every field it can carry at once
-// (the golden put has no parent hash, the golden delete no schema version,
-// and the golden merge neither, nor a patch), the ends of the timestamp
-// range, strings that are not ASCII, a payload that is not text, and the
-// smallest messages.
-var shapes = []struct {
+// shape is a transaction and the hex of the TxV3 bytes Encode gives it
+// today, under the name of its sub-test.
+type shape struct {
 	name string
 	tx   domain.Transaction
 	hex  string
-}{
-	{
-		name: "put with every field",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1X", Timestamp: 1767225600623456789, Collection: "users", DocID: "user_6", Op: domain.TxOpPut, Snapshot: []byte(`{"n":6}`), ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d31581095e48c99a1ca9cc3181a0575736572732206757365725f3628014240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a02763232077b226e223a367d",
-	},
-	{
-		name: "patch with every field",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1Y", Timestamp: 1767225600723456789, Collection: "users", DocID: "user_6", Op: domain.TxOpPatch, Patch: []byte(`[{"op":"remove","path":"/n"}]`), ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d31591095a6e4c8a1ca9cc3181a0575736572732206757365725f3628024240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a0276323a1d5b7b226f70223a2272656d6f7665222c2270617468223a222f6e227d5d",
-	},
-	{
-		name: "delete with every field",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1Z", Timestamp: 1767225600823456789, Collection: "users", DocID: "user_6", Op: domain.TxOpDelete, ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315a1095e8bbf8a1ca9cc3181a0575736572732206757365725f3628034240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a027632",
-	},
-	{
-		name: "merge with a snapshot and every field",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M20", Timestamp: 1767225600923456789, Collection: "users", DocID: "user_6", Op: domain.TxOpMerge, Snapshot: []byte(`{"n":7}`), ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d32301095aa93a8a2ca9cc3181a0575736572732206757365725f3628044240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a02763232077b226e223a377d",
-	},
-	{
-		name: "merge with a patch and every field",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1S", Timestamp: 1767225600523456789, Collection: "users", DocID: "user_3", Op: domain.TxOpMerge, Patch: []byte(`[{"op":"add","path":"/n","value":3}]`), ParentHash: "feedface00feedface00feedface00feedface00feedface00feedface00feed", SchemaVersion: "v2"},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d31531095a2b5e9a0ca9cc3181a0575736572732206757365725f3328044240666565646661636530306665656466616365303066656564666163653030666565646661636530306665656466616365303066656564666163653030666565644a0276323a245b7b226f70223a22616464222c2270617468223a222f6e222c2276616c7565223a337d5d",
-	},
-	{
-		name: "negative timestamp",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1T", Timestamp: -1, Collection: "users", DocID: "user_4", Op: domain.TxOpPut, Snapshot: []byte(`{}`)},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315410ffffffffffffffffff011a0575736572732206757365725f34280132027b7d",
-	},
-	{
-		name: "largest timestamp, delete with a schema version",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1V", Timestamp: math.MaxInt64, Collection: "users", DocID: "user_5", Op: domain.TxOpDelete, SchemaVersion: "v3"},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315610ffffffffffffffff7f1a0575736572732206757365725f3528034a027633",
-	},
-	{
-		name: "smallest timestamp, strings that are not ASCII, payload that is not text",
-		tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1W", Timestamp: math.MinInt64, Collection: "caf\u00e9 \u65e5\u672c", DocID: "id/with/slash \U0001F600", Op: domain.TxOpPut, Snapshot: []byte{0x00, 0xff, 0x80, 0x0a}},
-		hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315710808080808080808080011a0c636166c3a920e697a5e69cac221269642f776974682f736c61736820f09f98802801320400ff800a",
-	},
-	{
-		name: "smallest put",
-		tx:   minimalPut,
-		hex:  minimalPutHex,
-	},
-	{
-		name: "smallest delete",
-		tx:   domain.Transaction{TxID: "t", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpDelete},
-		hex:  "0a017410011a01632201642803",
-	},
+}
+
+// shapes returns, as a new slice on every call, the transactions
+// golden_test.go does not hold, with the bytes Encode gives them today:
+// every operation with every field it can carry at once (the golden put has
+// no parent hash, the golden delete no schema version, and the golden merge
+// neither, nor a patch), the ends of the timestamp range, strings that are
+// not ASCII, a payload that is not text, and the smallest messages.
+func shapes() []shape {
+	return []shape{
+		{
+			name: "put with every field",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1X", Timestamp: 1767225600623456789, Collection: "users", DocID: "user_6", Op: domain.TxOpPut, Snapshot: []byte(`{"n":6}`), ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d31581095e48c99a1ca9cc3181a0575736572732206757365725f3628014240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a02763232077b226e223a367d",
+		},
+		{
+			name: "patch with every field",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1Y", Timestamp: 1767225600723456789, Collection: "users", DocID: "user_6", Op: domain.TxOpPatch, Patch: []byte(`[{"op":"remove","path":"/n"}]`), ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d31591095a6e4c8a1ca9cc3181a0575736572732206757365725f3628024240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a0276323a1d5b7b226f70223a2272656d6f7665222c2270617468223a222f6e227d5d",
+		},
+		{
+			name: "delete with every field",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1Z", Timestamp: 1767225600823456789, Collection: "users", DocID: "user_6", Op: domain.TxOpDelete, ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315a1095e8bbf8a1ca9cc3181a0575736572732206757365725f3628034240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a027632",
+		},
+		{
+			name: "merge with a snapshot and every field",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M20", Timestamp: 1767225600923456789, Collection: "users", DocID: "user_6", Op: domain.TxOpMerge, Snapshot: []byte(`{"n":7}`), ParentHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", SchemaVersion: "v2"},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d32301095aa93a8a2ca9cc3181a0575736572732206757365725f3628044240303132333435363738396162636465663031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465664a02763232077b226e223a377d",
+		},
+		{
+			name: "merge with a patch and every field",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1S", Timestamp: 1767225600523456789, Collection: "users", DocID: "user_3", Op: domain.TxOpMerge, Patch: []byte(`[{"op":"add","path":"/n","value":3}]`), ParentHash: "feedface00feedface00feedface00feedface00feedface00feedface00feed", SchemaVersion: "v2"},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d31531095a2b5e9a0ca9cc3181a0575736572732206757365725f3328044240666565646661636530306665656466616365303066656564666163653030666565646661636530306665656466616365303066656564666163653030666565644a0276323a245b7b226f70223a22616464222c2270617468223a222f6e222c2276616c7565223a337d5d",
+		},
+		{
+			name: "negative timestamp",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1T", Timestamp: -1, Collection: "users", DocID: "user_4", Op: domain.TxOpPut, Snapshot: []byte(`{}`)},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315410ffffffffffffffffff011a0575736572732206757365725f34280132027b7d",
+		},
+		{
+			name: "largest timestamp, delete with a schema version",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1V", Timestamp: math.MaxInt64, Collection: "users", DocID: "user_5", Op: domain.TxOpDelete, SchemaVersion: "v3"},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315610ffffffffffffffff7f1a0575736572732206757365725f3528034a027633",
+		},
+		{
+			name: "smallest timestamp, strings that are not ASCII, payload that is not text",
+			tx:   domain.Transaction{TxID: "01JBX7Q8ZJ5V6Q0E9Y3W2K4M1W", Timestamp: math.MinInt64, Collection: "caf\u00e9 \u65e5\u672c", DocID: "id/with/slash \U0001F600", Op: domain.TxOpPut, Snapshot: []byte{0x00, 0xff, 0x80, 0x0a}},
+			hex:  "0a1a30314a42583751385a4a35563651304539593357324b344d315710808080808080808080011a0c636166c3a920e697a5e69cac221269642f776974682f736c61736820f09f98802801320400ff800a",
+		},
+		{
+			name: "smallest put",
+			tx:   minimalPut(),
+			hex:  minimalPutHex,
+		},
+		{
+			name: "smallest delete",
+			tx:   domain.Transaction{TxID: "t", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpDelete},
+			hex:  "0a017410011a01632201642803",
+		},
+	}
 }
 
 // TestWireSchema pins the protobuf schema the generated code carries: the
@@ -201,7 +215,7 @@ func TestWireSchema(t *testing.T) {
 // the wrong enum value, or made the types diverge from the functions would
 // lose data on every write or read.
 func TestRoundTripEveryOperationWithEveryField(t *testing.T) {
-	for _, tc := range shapes {
+	for _, tc := range shapes() {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := Encode(tc.tx)
 			if err != nil {
@@ -241,7 +255,7 @@ func TestRoundTripEveryOperationWithEveryField(t *testing.T) {
 // these bytes, so a refactor that changed the field types, the order or the
 // encoder options would give new hashes to transactions of these shapes.
 func TestEncodeBytesBeyondTheGoldenFile(t *testing.T) {
-	for _, tc := range shapes {
+	for _, tc := range shapes() {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := Encode(tc.tx)
 			if err != nil {
@@ -287,7 +301,7 @@ func TestEncodeTreatsEmptyPayloadsAsAbsent(t *testing.T) {
 		t.Fatalf("Decode = %#v, want nil payloads as in %#v", got, plain)
 	}
 
-	put := minimalPut
+	put := minimalPut()
 	put.Snapshot = []byte{}
 	if data, err := Encode(put); data != nil || err != domain.ErrMissingPayload {
 		t.Fatalf("Encode of a put with an empty snapshot = %x, %v; want nil, ErrMissingPayload", data, err)
@@ -306,7 +320,7 @@ func TestEncodeTreatsEmptyPayloadsAsAbsent(t *testing.T) {
 // transaction without id or payload reach the store.
 func TestEncodeRunsTheDomainValidationFirst(t *testing.T) {
 	with := func(change func(*domain.Transaction)) domain.Transaction {
-		tx := minimalPut
+		tx := minimalPut()
 		change(&tx)
 		return tx
 	}
@@ -379,7 +393,7 @@ func TestEncodeRejectsStringsThatAreNotUTF8(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := minimalPut
+			tx := minimalPut()
 			tc.change(&tx)
 			if err := tx.Validate(); err != nil {
 				t.Fatalf("the domain validation refused it first: %v", err)
@@ -394,7 +408,7 @@ func TestEncodeRejectsStringsThatAreNotUTF8(t *testing.T) {
 			if !errors.Is(err, proto.Error) {
 				t.Errorf("errors.Is(err, proto.Error) = false for %#v", err)
 			}
-			for _, sentinel := range domainSentinels {
+			for _, sentinel := range domainSentinels() {
 				if errors.Is(err, sentinel) {
 					t.Errorf("the error matches the domain error %q; today it matches none", sentinel)
 				}
@@ -444,7 +458,7 @@ func TestDecodeRejectsBytesThatAreNotAMessage(t *testing.T) {
 				if !errors.Is(err, proto.Error) {
 					t.Errorf("errors.Is(err, proto.Error) = false for %#v", err)
 				}
-				for _, sentinel := range domainSentinels {
+				for _, sentinel := range domainSentinels() {
 					if errors.Is(err, sentinel) {
 						t.Errorf("the error matches the domain error %q; today it matches none", sentinel)
 					}
@@ -493,7 +507,7 @@ func TestDecodeRejectsAMissingOrUnknownOperation(t *testing.T) {
 				if err.Error() != tc.want {
 					t.Errorf("error = %q, want %q", err, tc.want)
 				}
-				for _, sentinel := range domainSentinels {
+				for _, sentinel := range domainSentinels() {
 					if errors.Is(err, sentinel) {
 						t.Errorf("the error matches the domain error %q; today it matches none", sentinel)
 					}
@@ -533,8 +547,8 @@ func TestDecodeIgnoresUnknownFields(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Decode error = %v", err)
 			}
-			if !reflect.DeepEqual(got, minimalPut) {
-				t.Fatalf("Decode = %+v, want %+v", got, minimalPut)
+			if !reflect.DeepEqual(got, minimalPut()) {
+				t.Fatalf("Decode = %+v, want %+v", got, minimalPut())
 			}
 			again, err := Encode(got)
 			if err != nil {

@@ -10,14 +10,29 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 )
 
+// testNow is the time of fixedClock. The tests of both files of the package
+// compute from it the lock ages and maintenance times they expect, so they
+// share it with the clock; nothing writes it.
 var testNow = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
+// fixedClock is a Clock stopped at testNow, so the staleness of a lock and
+// the printed times do not depend on when the tests run.
 type fixedClock struct{}
 
+// Now returns testNow.
 func (fixedClock) Now() time.Time { return testNow }
 
+// mainHash is the commit refs/heads/main points to in healthy(), the only
+// head fakeInspector.CommitsBehind accepts.
 const mainHash = "1111111111111111111111111111111111111111"
 
+// fakeInspector is a RepoInspector with scripted facts and errors. It
+// differs from charInspector of the characterization tests in two ways:
+// CommitsBehind fails for any head but mainHash, so a test notices a
+// sidecar lag measured from the wrong commit, and it records no call.
+//
+// Concurrency: Service calls it from the goroutine of Diagnose; each test
+// owns its inspector.
 type fakeInspector struct {
 	facts      RepoFacts
 	inspectErr error
@@ -25,40 +40,36 @@ type fakeInspector struct {
 	formatErr  error
 	remote     RemoteFacts
 	lag        LagFacts
-	lagErr     error
-	lagCalls   int
 }
 
+// Inspect returns the scripted facts and their error.
 func (f *fakeInspector) Inspect(context.Context, string) (RepoFacts, error) {
 	return f.facts, f.inspectErr
 }
 
+// DetectFormat returns the scripted format facts and their error.
 func (f *fakeInspector) DetectFormat(context.Context, string) (FormatFacts, error) {
 	return f.format, f.formatErr
 }
 
+// Remote returns the scripted remote facts; it never fails.
 func (f *fakeInspector) Remote(context.Context, string, string) (RemoteFacts, error) {
 	return f.remote, nil
 }
 
+// CommitsBehind returns the scripted lag for a walk from mainHash, and an
+// error naming head for a walk from any other commit. A failed walk is
+// pinned by charInspector of the characterization tests.
 func (f *fakeInspector) CommitsBehind(_ context.Context, _ string, _ string, head string, _ int) (LagFacts, error) {
-	f.lagCalls++
 	if head != mainHash {
 		return LagFacts{}, errors.New("unexpected head " + head)
 	}
-	return f.lag, f.lagErr
+	return f.lag, nil
 }
 
-type fakeProbe struct {
-	head SidecarHead
-	err  error
-}
-
-func (f fakeProbe) IndexHead(context.Context, string) (SidecarHead, error) {
-	return f.head, f.err
-}
-
-// healthy returns an inspector describing a well-maintained repository.
+// healthy returns an inspector describing a well-maintained repository:
+// every check its facts drive is ok. Each call returns a new inspector, so
+// a test may change its facts.
 func healthy() *fakeInspector {
 	return &fakeInspector{
 		facts: RepoFacts{
@@ -75,6 +86,10 @@ func healthy() *fakeInspector {
 	}
 }
 
+// checkByName returns the check of report called name, and fails the test
+// when the report has none.
+//
+// Time: O(c) | Space: O(1), where c is the number of checks of report.
 func checkByName(t *testing.T, report Report, name string) Check {
 	t.Helper()
 	for _, check := range report.Checks {
@@ -86,6 +101,12 @@ func checkByName(t *testing.T, report Report, name string) Check {
 	return Check{}
 }
 
+// diagnose runs a diagnosis with the fixed clock over a new temporary
+// directory, which the fakes never read, and fails the test when Diagnose
+// returns an error.
+//
+// Time: O(L·log L), plus one temporary directory | Space: O(L), where L is
+// the number of lock files the inspector reports.
 func diagnose(t *testing.T, inspector *fakeInspector, probe SidecarProbe, opts Options) Report {
 	t.Helper()
 	report, err := NewService(inspector, probe, fixedClock{}).Diagnose(context.Background(), t.TempDir(), opts)
@@ -95,6 +116,10 @@ func diagnose(t *testing.T, inspector *fakeInspector, probe SidecarProbe, opts O
 	return report
 }
 
+// TestDiagnoseHealthyRepositoryIsOK checks that a well-maintained repository
+// without a sidecar gets an ok report with the eight checks in their order,
+// all ok, no sidecar facts, and the clock's time and the default tracking
+// ref filled in: a healthy repository must not make `doctor` exit non-zero.
 func TestDiagnoseHealthyRepositoryIsOK(t *testing.T) {
 	report := diagnose(t, healthy(), nil, Options{})
 	if report.Status != StatusOK {
@@ -115,6 +140,10 @@ func TestDiagnoseHealthyRepositoryIsOK(t *testing.T) {
 	}
 }
 
+// TestDiagnoseThresholdsAndSeverities checks, one problem at a time, the
+// status of the check the problem drives, a key part of its message, and
+// that the overall status is at least as bad: each problem must reach the
+// operator under the right check and move the exit code.
 func TestDiagnoseThresholdsAndSeverities(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -184,6 +213,12 @@ func TestDiagnoseThresholdsAndSeverities(t *testing.T) {
 	}
 }
 
+// TestDiagnoseSidecarLag checks the sidecar check in each state the probe
+// and the history walk can report (at main, missing, never synced, behind,
+// far behind, unknown commit, not an ancestor, amend mode, unreadable): its
+// status, its message, the lag recorded in the report and its place right
+// before the maintenance check. A sidecar that silently lags main serves
+// stale queries.
 func TestDiagnoseSidecarLag(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -211,7 +246,7 @@ func TestDiagnoseSidecarLag(t *testing.T) {
 			inspector.facts.Manifest.HistoryMode = tc.mode
 			inspector.format.HistoryMode = tc.mode
 			inspector.lag = tc.lag
-			report := diagnose(t, inspector, fakeProbe{head: tc.head, err: tc.probeErr}, Options{DBPath: "/x/index.db"})
+			report := diagnose(t, inspector, &charProbe{head: tc.head, err: tc.probeErr}, Options{DBPath: "/x/index.db"})
 			check := checkByName(t, report, CheckSidecar)
 			if check.Status != tc.status || !strings.Contains(check.Message, tc.text) {
 				t.Fatalf("sidecar = %+v, want %s containing %q", check, tc.status, tc.text)
@@ -227,6 +262,10 @@ func TestDiagnoseSidecarLag(t *testing.T) {
 	}
 }
 
+// TestDiagnoseFailsOnlyWhenRepositoryCannotBeInspected checks the two ways
+// Diagnose itself fails: a repository the inspector cannot inspect and an
+// empty path. Every other problem must become a check, so that `doctor`
+// still prints a report for a damaged repository.
 func TestDiagnoseFailsOnlyWhenRepositoryCannotBeInspected(t *testing.T) {
 	inspector := healthy()
 	inspector.inspectErr = errors.New("not a git repository")

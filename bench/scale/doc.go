@@ -8,5 +8,9 @@
 //
 //	go test -tags scale -run TestScale -timeout 60m -v ./bench/scale/
 //
+// Without the tag the package holds only this file, so `go test ./...` leaves
+// the harness out; the nightly workflow runs it on the month profile
+// (.github/workflows/bench.yml, job scale).
+//
 // See README.md in this directory for profiles, budgets and outputs.
 package scale

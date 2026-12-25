@@ -26,7 +26,14 @@ import (
 )
 
 // syncTestRequireGit skips tests that push to a local bare remote: go-git's file
-// transport runs git-upload-pack/git-receive-pack from the system git.
+// transport runs git-upload-pack/git-receive-pack from the system git. It also
+// gives git a fixed author and committer and turns its terminal prompt off.
+// Unlike requireGit it leaves the machine's git configuration in place
+// (syncTestSSHSigning relies on a global configuration of its own). It sets
+// the variables with tb.Setenv, so the test must not be parallel.
+//
+// Time: O(d) | Space: O(1), where d is the number of directories in PATH
+// (exec.LookPath).
 func syncTestRequireGit(tb testing.TB) {
 	tb.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -40,7 +47,10 @@ func syncTestRequireGit(tb testing.TB) {
 }
 
 // syncTestRemote creates an empty bare repository whose HEAD points at main,
-// standing in for the team remote (GitHub in production).
+// standing in for the team remote (GitHub in production), in a temporary
+// directory of tb; it fails the test when git init fails.
+//
+// Time: O(1) | Space: O(1): one repository initialized.
 func syncTestRemote(tb testing.TB) string {
 	tb.Helper()
 	dir := filepath.Join(tb.TempDir(), "remote.git")
@@ -54,7 +64,12 @@ func syncTestRemote(tb testing.TB) string {
 	return dir
 }
 
-// syncTestRepo initializes a LedgerDB repository with origin set to remote.
+// syncTestRepo initializes a LedgerDB repository with origin set to remote,
+// in a temporary directory of tb; an empty remote leaves it without origin.
+// It fails the test when Init or SetRemote fails.
+//
+// Time: O(1) | Space: O(1): Init and the config write touch a fixed set of
+// files.
 func syncTestRepo(tb testing.TB, store *Store, remote string) string {
 	tb.Helper()
 	ctx := context.Background()
@@ -70,6 +85,11 @@ func syncTestRepo(tb testing.TB, store *Store, remote string) string {
 	return dir
 }
 
+// syncTestClone clones remote with store into a temporary directory of tb
+// (Clone also writes the db.yaml of the format it finds) and fails the test
+// when the clone fails.
+//
+// Time: O(R) | Space: O(R), where R is the size of what the remote holds.
 func syncTestClone(tb testing.TB, store *Store, remote string) string {
 	tb.Helper()
 	dir := filepath.Join(tb.TempDir(), "clone")
@@ -81,6 +101,10 @@ func syncTestClone(tb testing.TB, store *Store, remote string) string {
 
 // syncTestSeededPair returns a remote holding one document plus two repositories
 // (a: initialized with origin, b: cloned) that both start at the remote tip.
+// The document is users/seed, {"v":0}, written and pushed by a through store.
+//
+// Time: O(1) | Space: O(1): three repositories, one write, one push and the
+// clone of a one-document history.
 func syncTestSeededPair(tb testing.TB, store *Store) (remote, a, b string) {
 	tb.Helper()
 	remote = syncTestRemote(tb)
@@ -94,7 +118,10 @@ func syncTestSeededPair(tb testing.TB, store *Store) (remote, a, b string) {
 }
 
 // syncTestPut writes a PUT transaction the way doc.PutService does (stream tx plus
-// state entry) and returns the stream tx hash.
+// state entry) and returns the stream tx hash. It is syncTestWriteTx with a
+// payload, failing the test on error, so it runs on the test's goroutine.
+//
+// Time: O(w) | Space: O(w), where w is the cost of one syncTestWriteTx.
 func syncTestPut(tb testing.TB, store *Store, repoPath, collection, docID, payload string) string {
 	tb.Helper()
 	txHash, err := syncTestWriteTx(store, repoPath, domain.Transaction{
@@ -109,6 +136,12 @@ func syncTestPut(tb testing.TB, store *Store, repoPath, collection, docID, paylo
 	return txHash
 }
 
+// syncTestDelete writes a DELETE transaction of collection/docID the same
+// way and returns the stream tx hash. It stays apart from syncTestPut because
+// the two differ in the operation and in the payload a put carries and a
+// delete has not.
+//
+// Time: O(w) | Space: O(w), where w is the cost of one syncTestWriteTx.
 func syncTestDelete(tb testing.TB, store *Store, repoPath, collection, docID string) string {
 	tb.Helper()
 	txHash, err := syncTestWriteTx(store, repoPath, domain.Transaction{
@@ -122,9 +155,28 @@ func syncTestDelete(tb testing.TB, store *Store, repoPath, collection, docID str
 	return txHash
 }
 
+// syncTestTxSeq numbers what the sync tests make up: the ids of the
+// transactions of syncTestWriteTx and the offset that keeps their
+// timestamps, and so their tx file names, apart; and the commits of
+// TestRelateHistories. It is shared by the whole test binary on purpose:
+// ids and file names must not collide between the repositories of one test,
+// whose histories meet on the remote, nor between goroutines writing at
+// once. It is only ever changed with Add, so concurrent writers use it
+// safely.
 var syncTestTxSeq atomic.Int64
 
-// syncTestWriteTx is safe to call from any goroutine.
+// syncTestWriteTx writes tx to its stream (sharded layout) and its state
+// entry, the way doc.PutService and doc.DeleteService do, and returns the
+// stream tx hash. It fills a missing TxID and Timestamp from syncTestTxSeq,
+// chains tx to the stream head in append mode (in amend mode the stream holds
+// only its current tx), and gives the state entry the same transaction
+// without its parent, so the two differ once the stream has a history.
+//
+// Errors: those of LoadStreamHead, Encode and PutTx, as they are; it returns
+// them instead of failing the test, so it is safe to call from any goroutine.
+//
+// Time: O(w) | Space: O(w), where w is the cost of one write through the
+// store (PutTx) and of the stream head it reads first.
 func syncTestWriteTx(store *Store, repoPath string, tx domain.Transaction) (string, error) {
 	ctx := context.Background()
 	seq := syncTestTxSeq.Add(1)
@@ -170,6 +222,15 @@ func syncTestWriteTx(store *Store, repoPath string, tx domain.Transaction) (stri
 	return txHash, nil
 }
 
+// syncTestRef reads the ref name of repoPath from disk the way updateRefCAS
+// compares it (the loose ref, else packed-refs), and returns
+// plumbing.ZeroHash when the ref does not exist. It resolves the git
+// directory from the path alone, without a handle of the runtime's cache, so
+// reading a ref does not change which handles are open. A read error fails
+// the test.
+//
+// Time: O(r) | Space: O(1), where r is the size of packed-refs, read only
+// when the loose ref is missing or empty (see readRefValue).
 func syncTestRef(tb testing.TB, repoPath, name string) plumbing.Hash {
 	tb.Helper()
 	gitDir, err := resolveGitDir(repoPath)
@@ -183,22 +244,20 @@ func syncTestRef(tb testing.TB, repoPath, name string) plumbing.Hash {
 	return value
 }
 
+// syncTestMain is syncTestRef of refs/heads/main.
+//
+// Time: O(r) | Space: O(1), as for syncTestRef.
 func syncTestMain(tb testing.TB, repoPath string) plumbing.Hash {
 	tb.Helper()
 	return syncTestRef(tb, repoPath, mainRefName)
 }
 
-func syncTestDocHead(tb testing.TB, store *Store, repoPath, collection, docID string) string {
-	tb.Helper()
-	head, err := store.LoadStreamHead(context.Background(), repoPath, domain.StreamPath(domain.StreamLayoutSharded, collection, docID))
-	if err != nil {
-		tb.Fatalf("LoadStreamHead %s/%s: %v", collection, docID, err)
-	}
-	return head
-}
-
 // syncTestSnapshot returns the state/ snapshot of a document on main (nil when
-// deleted).
+// deleted), and fails the test when the state entry cannot be read or
+// decoded.
+//
+// Time: O(r + x) | Space: O(x), where r is the cost of locating the state
+// entry through the store (LoadHeadTx) and x the size of its transaction.
 func syncTestSnapshot(tb testing.TB, store *Store, repoPath, collection, docID string) []byte {
 	tb.Helper()
 	blob, err := store.LoadHeadTx(context.Background(), repoPath, domain.StatePath(domain.StreamLayoutSharded, collection, docID))
@@ -215,6 +274,7 @@ func syncTestSnapshot(tb testing.TB, store *Store, repoPath, collection, docID s
 	return tx.Snapshot
 }
 
+// syncChainReport is what syncTestVerifyChains found on main.
 type syncChainReport struct {
 	// chains maps "collection/doc_id" to the stream's tx hashes, head first.
 	chains map[string][]string
@@ -225,7 +285,12 @@ type syncChainReport struct {
 // syncTestVerifyChains walks every document stream on main of repoPath (a ledger or
 // the bare remote): every tx decodes, the chain from HEAD follows ParentHash
 // to a root without gaps, and no tx file is orphaned. In amend mode a stream
-// holds only its current tx.
+// holds only its current tx. It reads through a go-git handle opened for the
+// occasion, returns an empty report when main has no documents/ tree, and
+// fails the test on anything else that is wrong.
+//
+// Time: O(T + X) | Space: O(T + X), where T is the size of the trees below
+// documents/ and X the total size of the transactions, each read and decoded.
 func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 	tb.Helper()
 	repo, err := git.PlainOpen(repoPath)
@@ -274,6 +339,14 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 	return report
 }
 
+// syncTestVerifyStream checks one stream, the tree of a DOC_ directory at
+// dir: HEAD names a tx file, every tx file decodes, and the chain from HEAD
+// follows ParentHash to a root through every tx file and no other. It
+// returns the stream's "collection/doc_id" and its tx hashes, head first; a
+// missing file, a broken link, a cycle or an orphaned tx fails the test.
+//
+// Time: O(X) | Space: O(X), where X is the total size of the stream's tx
+// files.
 func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (string, []string) {
 	tb.Helper()
 	headFile, err := stream.File(domain.StreamHeadFile)
@@ -328,6 +401,9 @@ func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (strin
 	return key, chain
 }
 
+// syncTestRequireConflict returns the *domain.SyncConflictError behind err,
+// and fails the test unless there is one and err also matches
+// domain.ErrSyncConflict.
 func syncTestRequireConflict(tb testing.TB, err error) *domain.SyncConflictError {
 	tb.Helper()
 	var conflict *domain.SyncConflictError
@@ -340,6 +416,10 @@ func syncTestRequireConflict(tb testing.TB, err error) *domain.SyncConflictError
 	return conflict
 }
 
+// syncTestConflictLabels returns the labels of conflicts ("collection/doc_id",
+// or the path of a conflict outside documents/), sorted.
+//
+// Time: O(n·log n) | Space: O(n), where n is len(conflicts).
 func syncTestConflictLabels(conflicts []domain.SyncConflict) []string {
 	labels := make([]string, 0, len(conflicts))
 	for _, c := range conflicts {
@@ -349,9 +429,11 @@ func syncTestConflictLabels(conflicts []domain.SyncConflict) []string {
 	return labels
 }
 
-// TestFetchKeepsUnpublishedLocalCommits reproduces finding B1: Fetch used
-// "+refs/heads/*:refs/heads/*", so fetching while a local commit was not yet
-// pushed force-overwrote refs/heads/main and silently dropped the commit.
+// TestFetchKeepsUnpublishedLocalCommits reproduces a data loss Fetch once
+// caused: it used "+refs/heads/*:refs/heads/*", so fetching while a local
+// commit was not yet pushed force-overwrote refs/heads/main and silently
+// dropped the commit. Now a fetch moves only refs/remotes/origin/main when
+// the histories diverged, and the local commit and its document stay.
 func TestFetchKeepsUnpublishedLocalCommits(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -374,7 +456,7 @@ func TestFetchKeepsUnpublishedLocalCommits(t *testing.T) {
 	if got := syncTestMain(t, a); got != localTip {
 		t.Fatalf("Fetch moved local main from %s to %s: the unpublished local commit was discarded", localTip, got)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "from-a"); got != localTx {
+	if got := charHead(t, store, a, "from-a"); got != localTx {
 		t.Fatalf("local document head = %q, want %q", got, localTx)
 	}
 	if got := syncTestRef(t, a, remoteMainRefName); got != remoteTip {
@@ -382,6 +464,9 @@ func TestFetchKeepsUnpublishedLocalCommits(t *testing.T) {
 	}
 }
 
+// TestFetchFastForwardsWhenLocalIsBehind checks that Fetch moves main to the
+// remote tip when the local repository has nothing of its own, so a document
+// another clone published reads locally.
 func TestFetchFastForwardsWhenLocalIsBehind(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -399,11 +484,13 @@ func TestFetchFastForwardsWhenLocalIsBehind(t *testing.T) {
 	if got, want := syncTestMain(t, a), syncTestMain(t, b); got != want {
 		t.Fatalf("local main = %s, want fast-forward to %s", got, want)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "from-b"); got != bTx {
+	if got := charHead(t, store, a, "from-b"); got != bTx {
 		t.Fatalf("fetched document head = %q, want %q", got, bTx)
 	}
 }
 
+// TestFetchCreatesMissingMain checks that Fetch into a repository that has
+// origin but no main yet (never written) creates main at the remote tip.
 func TestFetchCreatesMissingMain(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -419,6 +506,9 @@ func TestFetchCreatesMissingMain(t *testing.T) {
 	}
 }
 
+// TestFetchLeavesLocalAheadUntouched checks that Fetch leaves main alone when
+// the local repository is ahead of the remote: only a sync or a push
+// publishes local commits.
 func TestFetchLeavesLocalAheadUntouched(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -435,6 +525,9 @@ func TestFetchLeavesLocalAheadUntouched(t *testing.T) {
 	}
 }
 
+// TestFetchWithoutOriginOrRemoteMain checks that Fetch does nothing, without
+// error, for a repository without origin and for one whose origin has no
+// main yet (an empty remote): main stays where it was in both.
 func TestFetchWithoutOriginOrRemoteMain(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -459,6 +552,9 @@ func TestFetchWithoutOriginOrRemoteMain(t *testing.T) {
 	}
 }
 
+// TestSyncWithoutOrigin checks that Sync of a repository without origin
+// succeeds and reports that it found no remote, fetched nothing and pushed
+// nothing. It needs no git program.
 func TestSyncWithoutOrigin(t *testing.T) {
 	ctx := context.Background()
 	store := NewStore()
@@ -472,6 +568,9 @@ func TestSyncWithoutOrigin(t *testing.T) {
 	}
 }
 
+// TestSyncRejectsUnknownConflictPolicy checks that an unknown conflict
+// policy fails with domain.ErrInvalidConflictPolicy before the path is
+// looked at: the directory here is not even a repository.
 func TestSyncRejectsUnknownConflictPolicy(t *testing.T) {
 	_, err := NewStore().Sync(context.Background(), t.TempDir(), domain.SyncOptions{OnConflict: "mine"})
 	if !errors.Is(err, domain.ErrInvalidConflictPolicy) {
@@ -479,6 +578,9 @@ func TestSyncRejectsUnknownConflictPolicy(t *testing.T) {
 	}
 }
 
+// TestSyncPublishesToEmptyRemote checks the first sync of a repository whose
+// remote is empty: it pushes main, the remote then holds the transaction in
+// an intact chain, and refs/remotes/origin/main records the push.
 func TestSyncPublishesToEmptyRemote(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -505,9 +607,11 @@ func TestSyncPublishesToEmptyRemote(t *testing.T) {
 	}
 }
 
-// TestSyncTwoWritersOnDifferentDocs is scenario (b): two clones write
-// different documents; both syncs succeed, every tx reaches the remote, the
-// replayed txs keep their bytes (same hashes) and all chains stay valid.
+// TestSyncTwoWritersOnDifferentDocs has two clones write different documents
+// (one of them also deletes the seed): both syncs succeed, every tx reaches
+// the remote, the replayed txs keep their bytes (same hashes), the clones
+// converge on the remote tip, and the chains and the remote's objects (git
+// fsck) stay valid.
 func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -553,7 +657,7 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	if got := report.chains["users/alice"]; len(got) != 2 || got[0] != aSecond || got[1] != aFirst {
 		t.Fatalf("alice chain = %v, want [%s %s]", got, aSecond, aFirst)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "alice"); got != aSecond {
+	if got := charHead(t, store, a, "alice"); got != aSecond {
 		t.Fatalf("replayed head changed bytes: %s != %s", got, aSecond)
 	}
 	if syncTestSnapshot(t, store, a, "users", "seed") != nil {
@@ -564,9 +668,10 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	}
 }
 
-// TestSyncConflictFailPreservesLocal is scenario (c): the same document was
-// written on both sides. The default policy fails, keeps local main and
-// saves its tip under refs/ledgerdb/conflicts/.
+// TestSyncConflictFailPreservesLocal writes the same document on both sides.
+// The default policy fails with a conflict that names it, moves neither
+// local main nor the remote, and saves the local tip under
+// refs/ledgerdb/conflicts/; a retried sync reuses that ref.
 func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -607,6 +712,10 @@ func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	}
 }
 
+// TestSyncConflictTheirs checks the "theirs" resolution: the conflicting
+// document takes the remote version, a local document nobody else touched
+// survives, the local tip is kept under the conflicts ref, and local and
+// remote end on one commit with valid chains.
 func TestSyncConflictTheirs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -631,10 +740,10 @@ func TestSyncConflictTheirs(t *testing.T) {
 	if syncTestMain(t, remote) != syncTestMain(t, a) {
 		t.Fatal("local and remote main differ after sync")
 	}
-	if got := syncTestDocHead(t, store, a, "users", "seed"); got != remoteSeed {
+	if got := charHead(t, store, a, "seed"); got != remoteSeed {
 		t.Fatalf("seed head = %s, want remote version %s", got, remoteSeed)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "only-local"); got != onlyLocal {
+	if got := charHead(t, store, a, "only-local"); got != onlyLocal {
 		t.Fatalf("non-conflicting local doc lost: head %q", got)
 	}
 	if syncTestRef(t, a, result.ConflictsRef) != localTip {
@@ -643,6 +752,12 @@ func TestSyncConflictTheirs(t *testing.T) {
 	syncTestVerifyChains(t, remote)
 }
 
+// TestSyncConflictOurs checks the "ours" resolution with two conflicts, a
+// document updated on both sides and one the local side deleted while the
+// remote updated it: the local final versions win (the delete included), a
+// local document nobody else touched survives, the local history is kept
+// under the conflicts ref, and the remote chain of the document is extended
+// by one local transaction, not rewritten.
 func TestSyncConflictOurs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -659,7 +774,7 @@ func TestSyncConflictOurs(t *testing.T) {
 	}
 	syncTestPut(t, store, b, "users", "gone", `{"v":"remote-2"}`)
 	syncTestPut(t, store, b, "users", "seed", `{"v":"remote-2"}`)
-	remoteSeed2 := syncTestDocHead(t, store, b, "users", "seed")
+	remoteSeed2 := charHead(t, store, b, "seed")
 	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
@@ -689,7 +804,7 @@ func TestSyncConflictOurs(t *testing.T) {
 	if syncTestSnapshot(t, store, a, "users", "gone") != nil {
 		t.Fatal("local delete of gone was not kept")
 	}
-	if got := syncTestDocHead(t, store, a, "users", "only-local"); got != onlyLocal {
+	if got := charHead(t, store, a, "only-local"); got != onlyLocal {
 		t.Fatalf("non-conflicting local doc lost: head %q", got)
 	}
 	if syncTestRef(t, a, result.ConflictsRef) != localTip {
@@ -703,9 +818,10 @@ func TestSyncConflictOurs(t *testing.T) {
 	}
 }
 
-// TestSyncAmendModeDivergenceConflicts is scenario (e): amend-mode commits
-// have no parent, so diverged clones share no merge base. Sync reports the
-// conflict and discards nothing.
+// TestSyncAmendModeDivergenceConflicts covers amend history mode, whose
+// commits have no parent, so diverged clones share no merge base: sync
+// reports the conflict and discards nothing, and "ours" publishes the local
+// version on top of the remote tip.
 func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -751,8 +867,9 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 }
 
 // TestSyncRetriesWhenRemoteMovesBeforePush moves the remote between a's
-// integrate and push: the first push is rejected and the next cycle replays
-// on top of the new remote tip.
+// integrate and push (the runtime's beforePush hook, reset by t.Cleanup): the
+// first push is rejected and the next cycle replays on top of the new remote
+// tip.
 func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -785,6 +902,10 @@ func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 	}
 }
 
+// TestSyncGivesUpWhenRemoteKeepsMoving checks that a sync whose push loses,
+// on every attempt, to a remote that moved in between gives up after
+// MaxAttempts with domain.ErrRemoteChanged, and that the local commit stays
+// on local main, replayed.
 func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -809,7 +930,7 @@ func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 		t.Fatalf("attempts = %d, want 2", result.Attempts)
 	}
 	// The local commit is still on local main (replayed, same tx bytes).
-	if got := syncTestDocHead(t, store, a, "users", "alice"); got == "" {
+	if got := charHead(t, store, a, "alice"); got == "" {
 		t.Fatal("local commit lost after giving up")
 	}
 	if syncTestMain(t, a) == localTip {
@@ -817,6 +938,11 @@ func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	}
 }
 
+// TestSyncPushFirst checks the PushFirst option, which auto-sync uses after
+// a write: when the remote has not moved, sync pushes without fetching; when
+// it has, the rejected push falls back to the full cycle of fetch, replay and
+// push. On the way it checks that a plain Push of a repository that is
+// behind fails with domain.ErrSyncConflict.
 func TestSyncPushFirst(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
@@ -860,6 +986,12 @@ func TestSyncPushFirst(t *testing.T) {
 	syncTestVerifyChains(t, remote)
 }
 
+// TestRelateHistories checks how relateHistories relates a local and a
+// remote commit (same, behind, ahead, diverged, unrelated, also across a
+// merge commit) and the merge base it finds, how many commits
+// localOnlyCommits gives a replay, and that a local history with a merge
+// commit is refused with errNonLinearHistory, which matches
+// domain.ErrSyncConflict. The commits are built by hand on the empty tree.
 func TestRelateHistories(t *testing.T) {
 	store := NewStore()
 	dir := syncTestRepo(t, store, "")
@@ -938,6 +1070,10 @@ func TestRelateHistories(t *testing.T) {
 	}
 }
 
+// syncTestEmptyTree stores the empty tree in repo and returns its id; an
+// error fails the test.
+//
+// Time: O(1) | Space: O(1): one object written.
 func syncTestEmptyTree(tb testing.TB, repo *git.Repository) plumbing.Hash {
 	tb.Helper()
 	obj := repo.Storer.NewEncodedObject()
@@ -951,6 +1087,12 @@ func syncTestEmptyTree(tb testing.TB, repo *git.Repository) plumbing.Hash {
 	return h
 }
 
+// TestApplyPathEditsRewritesTouchedTrees checks treeWriter.apply, with which
+// a sync rewrites trees: path edits add a nested file and remove a stream,
+// an untouched stream keeps its tree id, changedUnits reports exactly the
+// changed units (the top-level directory of a path outside documents/, the
+// stream of a document), and every object written is recorded for the flush
+// before main moves.
 func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 	store := NewStore()
 	dir := syncTestRepo(t, store, "")
@@ -1009,8 +1151,9 @@ func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 	}
 }
 
-// TestSyncReplaysSignedCommits: a store that signs commits re-signs replayed
-// commits with writeSignedCommit and keeps their "ledgerdb tx <id>" message.
+// TestSyncReplaysSignedCommits checks that a store that signs commits
+// re-signs the commits it replays (writeSignedCommit) and keeps their
+// "ledgerdb tx <id>" message. It skips where git cannot sign with SSH.
 func TestSyncReplaysSignedCommits(t *testing.T) {
 	syncTestSSHSigning(t)
 
@@ -1059,7 +1202,11 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 
 // syncTestSSHSigning makes git sign commits with a throwaway SSH key, through
 // a global git config of the test's own. It skips when git or ssh-keygen is
-// missing.
+// missing. It sets environment variables with t.Setenv (syncTestRequireGit's
+// and GIT_CONFIG_GLOBAL), so the test must not be parallel.
+//
+// Time: O(d) | Space: O(1), where d is the number of directories in PATH:
+// one ssh-keygen process and one small file written.
 func syncTestSSHSigning(t *testing.T) {
 	t.Helper()
 	syncTestRequireGit(t)
@@ -1080,10 +1227,10 @@ func syncTestSSHSigning(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
 }
 
-// TestSyncKeepsSignaturesWithoutSign: commits written with --sign and then
-// replayed by a sync that was not given --sign stay signed, and unsigned
-// commits stay unsigned. The replay used to sign only when the sync itself
-// signed, so publishing stripped the signatures of local work.
+// TestSyncKeepsSignaturesWithoutSign checks that commits written with --sign
+// and then replayed by a sync that was not given --sign stay signed, and that
+// unsigned commits stay unsigned. The replay used to sign only when the sync
+// itself signed, so publishing stripped the signatures of local work.
 func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 	syncTestSSHSigning(t)
 

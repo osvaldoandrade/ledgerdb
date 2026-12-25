@@ -14,8 +14,13 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
-// sdkSyncRemote creates the bare team remote; pushes to a local path use the
-// system git-receive-pack.
+// sdkSyncRemote creates the bare team remote, with main as its default
+// branch, in a temporary directory of the test and returns its path; pushes
+// to a local path use the system git-receive-pack. It skips the test without
+// git on PATH, and sets GIT_TERMINAL_PROMPT=0 with t.Setenv, so that git
+// never waits for credentials (and the calling test cannot be parallel).
+//
+// Time: O(1) | Space: O(1): a fixed set of directories and files.
 func sdkSyncRemote(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -33,6 +38,15 @@ func sdkSyncRemote(t *testing.T) string {
 	return remote
 }
 
+// sdkSyncManifest writes the db.yaml of the team repository, sharded/append,
+// into dir through store: the first repository needs one, and a clone needs
+// its own, since db.yaml is not versioned. It records the name "team" and
+// the current time where writeFormatTestManifest records a fixed name and
+// time; no sync test reads either, and merging the two would change the
+// files these tests write, so both stay. It fails the test when the write
+// fails.
+//
+// Time: O(1) | Space: O(1).
 func sdkSyncManifest(t *testing.T, store *gitrepo.Store, dir string) {
 	t.Helper()
 	manifest := domain.Manifest{
@@ -48,7 +62,11 @@ func sdkSyncManifest(t *testing.T, store *gitrepo.Store, dir string) {
 }
 
 // sdkSyncRepos returns a repository initialized with origin and a clone of it
-// taken after the first published write.
+// taken after the first published write (users/seed, through an auto-sync
+// client), both with db.yaml. It fails the test when a step fails.
+//
+// Time: O(1) | Space: O(1): one write, its push and one clone of a remote
+// that holds it.
 func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	t.Helper()
 	ctx := context.Background()
@@ -74,18 +92,24 @@ func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	return a, b
 }
 
+// sdkSyncClient returns a client of repo with DefaultConfig and the given
+// auto sync, closed when the test ends (newFormatTestClient). Unlike
+// offlineTestConfig it keeps the fetch before each index sync, as a client
+// of a repository with origin has it.
+//
+// Time: O(m) | Space: O(m), as New, where m is the size of db.yaml.
 func sdkSyncClient(t *testing.T, repo string, autoSync bool) *Client {
 	t.Helper()
 	cfg := DefaultConfig(repo)
 	cfg.AutoSync = autoSync
-	client, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	return client
+	return newFormatTestClient(t, cfg)
 }
 
+// sdkSyncDoc returns the field v of users/<docID> as client reads it, or ""
+// when v is missing or not a string, and fails the test when the read
+// fails.
+//
+// Time: O(s) | Space: O(s), where s is the size of the document.
 func sdkSyncDoc(t *testing.T, client *Client, docID string) string {
 	t.Helper()
 	var doc map[string]any
@@ -96,6 +120,12 @@ func sdkSyncDoc(t *testing.T, client *Client, docID string) string {
 	return value
 }
 
+// TestClientAutoSyncPublishesAndIntegrates checks AutoSync between two
+// clones of one remote: a write on the clone that is behind first
+// fast-forwards it with the pre-write fetch and then publishes, and a Sync
+// of the other brings that write in by fast-forward without pushing. Each
+// side then reads the other's document. This is the SDK's version of the
+// CLI's --sync, which applications rely on to share a repository.
 func TestClientAutoSyncPublishesAndIntegrates(t *testing.T) {
 	remote := sdkSyncRemote(t)
 	ctx := context.Background()
@@ -125,6 +155,13 @@ func TestClientAutoSyncPublishesAndIntegrates(t *testing.T) {
 	}
 }
 
+// TestClientSyncConflictErrorAndResolution checks the conflict path of the
+// SDK: an auto-sync write on a repository whose unpublished commit and the
+// remote changed the same document fails with ErrSyncConflict, as a
+// *SyncConflictError that names the document and the ref keeping the local
+// commits, and loses nothing local; an unknown policy fails with
+// ErrInvalidConflictPolicy; ConflictOurs then keeps the local version,
+// pushes it, and the other clone sees it after its own Sync.
 func TestClientSyncConflictErrorAndResolution(t *testing.T) {
 	remote := sdkSyncRemote(t)
 	ctx := context.Background()

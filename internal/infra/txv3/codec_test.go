@@ -8,7 +8,7 @@ import (
 )
 
 // TestEncodeDecodeRoundTrip checks that a put decodes back to the transaction
-// it was encoded from.
+// it was encoded from: every read of a stored write relies on it.
 func TestEncodeDecodeRoundTrip(t *testing.T) {
 	tx := domain.Transaction{
 		TxID:       "01H123",

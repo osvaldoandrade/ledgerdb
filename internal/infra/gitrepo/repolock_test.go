@@ -9,6 +9,12 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestRepoLockSharedAndExclusive checks the repository lock between writers
+// and maintenance: shared locks coexist; an exclusive lock waits for the
+// shared holders and times out with domain.ErrRepoBusy; while it is held a
+// shared lock times out the same way; Unlock releases it, and Unlock of a
+// nil lock is a no-op. Writers take it shared and maintenance and gc
+// exclusively, so maintenance never repacks under a write in flight.
 func TestRepoLockSharedAndExclusive(t *testing.T) {
 	ctx := context.Background()
 	dir := newBareRepo(t)

@@ -18,9 +18,8 @@ import (
 //
 // The golden copy of the CLI reference (internal/tools/clidoc) pins the text
 // of every command and flag; this pins how the CLI itself presents them. The
-// order of the list is cobra's (by name), whatever the order the commands
-// are registered in, which the refactor changes from init functions to an
-// explicit table.
+// order of the list is cobra's (by name), whatever the order of the table
+// the commands are built from (newRootCmd).
 func TestCharacterizationHelp(t *testing.T) {
 	charIsolate(t)
 	// The help shows the defaults of a user with no variable set.
@@ -49,13 +48,24 @@ func TestCharacterizationHelp(t *testing.T) {
 // charProcess runs Execute the way main does (through pkg/ledgerdb.Execute,
 // on the dependencies of a process it closes afterwards): with the arguments
 // in os.Args and the standard streams of the process, here replaced by
-// files.
+// files, and an empty stdin.
+//
+// Time: O(c) | Space: O(o), as charProcessWithInput.
 func charProcess(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	return charProcessWithInput(t, "", args...)
 }
 
-// charProcessWithInput is charProcess with input as the standard input.
+// charProcessWithInput is charProcess with input as the standard input. It
+// returns the exit code and what the run wrote to stdout and stderr, and
+// fails the test when a file of the streams cannot be made or read.
+//
+// Requires: a test that does not run in parallel with others: os.Args and
+// the standard streams belong to the process, and are swapped for the run
+// and restored after it.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its input and output.
 func charProcessWithInput(t *testing.T, input string, args ...string) (int, string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -102,9 +112,11 @@ func charProcessWithInput(t *testing.T, input string, args ...string) (int, stri
 // its stdout and errors to its stderr, and returns the exit code instead of
 // exiting. Output to a file carries no colour.
 //
-// Every other test goes through executeArgs with buffers. The refactor puts a
-// composition root between main and this function; whatever it becomes, the
-// process must still behave like this.
+// Every other test runs invocations on buffers (cliInvokeForTest,
+// executeArgs). main reaches this function through pkg/ledgerdb.Execute,
+// which hands it the Deps of a process of the composition root, as
+// charProcess does; whatever changes on that path, the process must still
+// behave like this.
 func TestCharacterizationExecute(t *testing.T) {
 	charIsolate(t)
 	repo := filepath.Join(t.TempDir(), "ledger")
@@ -168,7 +180,7 @@ func TestCharacterizationExecute(t *testing.T) {
 //
 // The tests capture output in buffers and files, where colour is always off,
 // so nothing else pins the styles a person sees in a terminal. They belong to
-// the output helpers the refactor rewrites (ui.go).
+// the output helpers of ui.go, which every text writer goes through.
 func TestCharacterizationColors(t *testing.T) {
 	plain, colored := renderer{}, renderer{color: true}
 	styles := []struct {
@@ -300,8 +312,9 @@ func TestCharacterizationColors(t *testing.T) {
 // work is returned as it is.
 //
 // The spinner wraps the use case call of every long command (integrity
-// verify, index sync, backup, restore, maintenance, sync) on stderr; the
-// refactor moves those calls.
+// verify, index sync, backup, backup verify, restore, truncate, maintenance,
+// sync, and the automatic sync around writes) on stderr, through spin
+// (cmd_steps.go); index watch draws its own with withSpinner.
 func TestCharacterizationSpinner(t *testing.T) {
 	failure := errors.New("the work failed")
 	// drawn returns what the spinner writes for a number of frames.

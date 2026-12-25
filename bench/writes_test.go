@@ -29,6 +29,8 @@ func patchOps(i int) []byte {
 // largePayload returns a JSON document of about size bytes, like the run
 // records of 140 to 260 KB that desktop workloads rewrite in full. Its
 // hex digests keep it from compressing much better than real data.
+//
+// Time: O(size) | Space: O(size).
 func largePayload(size int) []byte {
 	var sb strings.Builder
 	sb.WriteString(`{"steps":[`)
@@ -43,7 +45,12 @@ func largePayload(size int) []byte {
 	return []byte(sb.String())
 }
 
-// benchPuts writes b.N new documents with payload(i) through one client.
+// benchPuts writes b.N new documents with payload(i) through one client of
+// a fresh repository (setupRepo), and reports the median latency of the
+// writes (p50-ms). Keys and payloads are made before the timer starts.
+//
+// Time: O(N·w) | Space: O(N·p), where N is b.N, w the cost of one Put and p
+// the size of a payload.
 func benchPuts(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode, durability ledgerdbsdk.Durability, payload func(int) []byte) {
 	client, _ := setupRepo(b, layout, history, durability)
 	ctx := context.Background()
@@ -67,6 +74,10 @@ func benchPuts(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsd
 	lat.report(b)
 }
 
+// benchPut runs benchPuts with small documents and relaxed durability in
+// layout, as one sub-benchmark per history mode (append, amend).
+//
+// Time: O(N·w) | Space: O(N), as benchPuts, per history mode.
 func benchPut(b *testing.B, layout ledgerdbsdk.StreamLayout) {
 	for _, mode := range []ledgerdbsdk.HistoryMode{ledgerdbsdk.HistoryModeAppend, ledgerdbsdk.HistoryModeAmend} {
 		b.Run(string(mode), func(b *testing.B) {
@@ -75,6 +86,13 @@ func benchPut(b *testing.B, layout ledgerdbsdk.StreamLayout) {
 	}
 }
 
+// benchPatch times b.N patches of one document, seeded with one put, in a
+// fresh repository of layout with relaxed durability, as one sub-benchmark
+// per history mode (append, amend), and reports the median latency of the
+// patches (p50-ms). The patches are made before the timer starts.
+//
+// Time: O(N·w) | Space: O(N), per history mode, where N is b.N and w the
+// cost of one Patch.
 func benchPatch(b *testing.B, layout ledgerdbsdk.StreamLayout) {
 	for _, mode := range []ledgerdbsdk.HistoryMode{ledgerdbsdk.HistoryModeAppend, ledgerdbsdk.HistoryModeAmend} {
 		b.Run(string(mode), func(b *testing.B) {
@@ -107,14 +125,30 @@ func benchPatch(b *testing.B, layout ledgerdbsdk.StreamLayout) {
 	}
 }
 
-func BenchmarkPutFlat(b *testing.B)    { benchPut(b, ledgerdbsdk.StreamLayoutFlat) }
+// BenchmarkPutFlat times new-document writes in the flat layout (benchPut),
+// the CPU work of the write path; the performance gate compares it
+// (bench/gate.conf, 200 iterations).
+func BenchmarkPutFlat(b *testing.B) { benchPut(b, ledgerdbsdk.StreamLayoutFlat) }
+
+// BenchmarkPutSharded times new-document writes in the sharded layout
+// (benchPut); the performance gate compares it (bench/gate.conf, 200
+// iterations).
 func BenchmarkPutSharded(b *testing.B) { benchPut(b, ledgerdbsdk.StreamLayoutSharded) }
 
-func BenchmarkPatchFlat(b *testing.B)    { benchPatch(b, ledgerdbsdk.StreamLayoutFlat) }
+// BenchmarkPatchFlat times patches of one document in the flat layout
+// (benchPatch), which read the document before they write; the performance
+// gate compares it (bench/gate.conf, 200 iterations).
+func BenchmarkPatchFlat(b *testing.B) { benchPatch(b, ledgerdbsdk.StreamLayoutFlat) }
+
+// BenchmarkPatchSharded times patches of one document in the sharded layout
+// (benchPatch); the performance gate compares it (bench/gate.conf, 200
+// iterations).
 func BenchmarkPatchSharded(b *testing.B) { benchPatch(b, ledgerdbsdk.StreamLayoutSharded) }
 
 // BenchmarkPutLarge writes 256 KiB documents, the size of the hot documents
-// that dominate the weight of real repositories.
+// that dominate the weight of real repositories, and reports the bytes
+// written per second besides the median latency; the performance gate
+// compares it (bench/gate.conf, 50 iterations).
 func BenchmarkPutLarge(b *testing.B) {
 	payload := largePayload(256 << 10)
 	b.SetBytes(int64(len(payload)))
@@ -123,7 +157,9 @@ func BenchmarkPutLarge(b *testing.B) {
 }
 
 // BenchmarkPutDurable writes with the SDK default durability (ordered): each
-// write is synced to disk, in order, before it is acknowledged.
+// write is synced to disk, in order, before it is acknowledged (without the
+// full device flush of DurabilityFull). The performance gate compares it
+// (bench/gate.conf, 50 iterations), so an extra flush per write shows.
 func BenchmarkPutDurable(b *testing.B) {
 	benchPuts(b, ledgerdbsdk.StreamLayoutSharded, ledgerdbsdk.HistoryModeAppend, ledgerdbsdk.DefaultDurability, samplePayload)
 }

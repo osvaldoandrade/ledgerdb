@@ -19,6 +19,13 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
 )
 
+// fakeRestorer is a dr.BundleRestorer and dr.RepoForgetter that records what
+// a restore asked of it: whether it was called, the bundle bytes, the target
+// and every path it was told to forget. It creates the target before it can
+// fail, as git init does, so a test sees what a failed restore must undo.
+//
+// Concurrency: the record is not guarded; a restore calls its ports from
+// its own goroutine and each test owns its restorer.
 type fakeRestorer struct {
 	called    bool
 	bundle    []byte
@@ -27,6 +34,11 @@ type fakeRestorer struct {
 	forgotten []string
 }
 
+// RestoreBundle records the call, the target and the bundle at bundlePath,
+// creates repoPath/objects, then returns the scripted error. An unreadable
+// bundle fails it before the target is created.
+//
+// Time: O(b) | Space: O(b), where b is the size of the bundle.
 func (f *fakeRestorer) RestoreBundle(_ context.Context, bundlePath, repoPath string) error {
 	f.called = true
 	f.repoPath = repoPath
@@ -42,16 +54,23 @@ func (f *fakeRestorer) RestoreBundle(_ context.Context, bundlePath, repoPath str
 	return f.err
 }
 
+// ForgetRepo records repoPath. Restore finds it with a type assertion to
+// dr.RepoForgetter, so the method is needed although no port declares it.
 func (f *fakeRestorer) ForgetRepo(repoPath string) {
 	f.forgotten = append(f.forgotten, repoPath)
 }
 
+// fakeVerifier is a dr.IntegrityVerifier with a scripted result and error
+// that records whether it was called. Concurrency: as fakeRestorer.
 type fakeVerifier struct {
 	called bool
 	result integrityapp.VerifyResult
 	err    error
 }
 
+// Verify records the call and returns the scripted result and error for a
+// deep verify, and an error for any other: a restore must rebuild every
+// document to prove the history it imported.
 func (f *fakeVerifier) Verify(_ context.Context, _ string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error) {
 	f.called = true
 	if !opts.Deep {
@@ -66,13 +85,21 @@ func newRestoreService(restorer dr.BundleRestorer, verifier dr.IntegrityVerifier
 	return dr.NewRestoreService(restorer, verifier, backupfile.Files{}, clock)
 }
 
+// newTestRestoreService builds a RestoreService over a new fakeRestorer and
+// a fakeVerifier that finds one valid stream, and returns the three so a
+// test can script them and read what they recorded.
 func newTestRestoreService() (*dr.RestoreService, *fakeRestorer, *fakeVerifier) {
 	restorer := &fakeRestorer{}
 	verifier := &fakeVerifier{result: integrityapp.VerifyResult{Streams: 1, Valid: 1}}
 	return newRestoreService(restorer, verifier, fakeClock{now: backupTestTime}), restorer, verifier
 }
 
-// backupFixture writes a v2 archive of the repository fixture.
+// backupFixture writes, with newTestBackupService, a v2 archive of the
+// repository of writeRepoFixture whose bundle is "bundle-payload", and
+// returns its path and the repository files it holds. It fails the test
+// when the backup fails.
+//
+// Time: O(1), a backup of five small files | Space: O(1).
 func backupFixture(t *testing.T) (string, map[string]string) {
 	t.Helper()
 	repoDir, files := writeRepoFixture(t)
@@ -83,6 +110,9 @@ func backupFixture(t *testing.T) (string, map[string]string) {
 	return out, files
 }
 
+// archiveEntrySpec is one entry of an archive a test writes by hand: its
+// name, its content, its tar type (a regular file when zero) and, for a
+// link, its target.
 type archiveEntrySpec struct {
 	name     string
 	data     []byte
@@ -90,6 +120,13 @@ type archiveEntrySpec struct {
 	linkname string
 }
 
+// writeBackupArchive writes entries, in order, as a gzip-compressed tar at
+// path, with no check of names or types, so a test can build archives a
+// backup never writes. Only a regular file gets its content. It fails the
+// test on any write error.
+//
+// Time: O(n) | Space: O(n), where n is the total size of the entries (the
+// archive is built in memory, then written).
 func writeBackupArchive(t *testing.T, path string, entries []archiveEntrySpec) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -124,7 +161,12 @@ func writeBackupArchive(t *testing.T, path string, entries []archiveEntrySpec) {
 	}
 }
 
-// writeV1Archive reproduces the layout written by ledgerdb <= 0.2.x.
+// writeV1Archive reproduces the layout written by ledgerdb <= 0.2.x, at a
+// new path it returns: backup.json first, recording manifestBundleHash as
+// the hash of bundle, then the bundle, db.yaml at the top level and a raw
+// copy of the sidecar.
+//
+// Time: O(b) | Space: O(b), where b is len(bundle).
 func writeV1Archive(t *testing.T, bundle []byte, manifestBundleHash string) string {
 	t.Helper()
 	manifest := map[string]any{
@@ -150,8 +192,12 @@ func writeV1Archive(t *testing.T, bundle []byte, manifestBundleHash string) stri
 	return path
 }
 
-// writeV2Archive builds a v2 archive whose manifest describes entries; mutate
-// runs after the manifest was computed, to simulate tampering.
+// writeV2Archive builds a v2 archive, at a new path it returns, whose
+// backup.json describes entries and comes last; mutate, when not nil, runs
+// after the manifest was computed, on it and on a copy of entries, to
+// simulate tampering.
+//
+// Time: O(n) | Space: O(n), where n is the total size of the entries.
 func writeV2Archive(t *testing.T, entries []archiveEntrySpec, mutate func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec) string {
 	t.Helper()
 	manifest := dr.BackupManifest{FormatVersion: dr.BackupFormatVersion, CreatedAt: backupTestTime, LedgerDBVersion: "v1.0.0"}
@@ -174,6 +220,9 @@ func writeV2Archive(t *testing.T, entries []archiveEntrySpec, mutate func(manife
 	return path
 }
 
+// validV2Entries returns the entries of a minimal valid v2 archive,
+// backup.json aside: the bundle, db.yaml and one collection schema. Each
+// call returns a new slice, so a test may append to it or change it.
 func validV2Entries() []archiveEntrySpec {
 	return []archiveEntrySpec{
 		{name: dr.BackupBundleName, data: []byte("bundle")},
@@ -182,6 +231,12 @@ func validV2Entries() []archiveEntrySpec {
 	}
 }
 
+// assertRestoreRejected fails the test unless restoring archive fails with
+// ErrInvalidBackup before the restorer runs and without creating the
+// target: an archive that fails a check must leave no trace.
+//
+// Time: O(A) | Space: O(e), where A is the uncompressed size of archive and
+// e its number of entries.
 func assertRestoreRejected(t *testing.T, archive string) {
 	t.Helper()
 	rs, restorer, _ := newTestRestoreService()
@@ -198,6 +253,10 @@ func assertRestoreRejected(t *testing.T, archive string) {
 	}
 }
 
+// TestRestoreV2RoundTripRestoresRepositoryFiles checks that the archive of a
+// backup restores: the bundle reaches the restorer, every repository file is
+// written back with its content and listed in the result, sorted by path, a
+// deep verify runs, and the counts and format version are reported.
 func TestRestoreV2RoundTripRestoresRepositoryFiles(t *testing.T) {
 	archive, files := backupFixture(t)
 	rs, restorer, verifier := newTestRestoreService()
@@ -238,6 +297,10 @@ func TestRestoreV2RoundTripRestoresRepositoryFiles(t *testing.T) {
 	}
 }
 
+// TestRestoreAcceptsV1Archive checks that an archive of the layout written
+// by ledgerdb <= 0.2.x still restores: the bundle and the top-level db.yaml,
+// its metadata reported, and its raw sidecar copy never written back.
+// Backups taken by old releases must stay restorable.
 func TestRestoreAcceptsV1Archive(t *testing.T) {
 	bundle := []byte("legacy bundle")
 	archive := writeV1Archive(t, bundle, backupDigest(bundle))
@@ -269,10 +332,17 @@ func TestRestoreAcceptsV1Archive(t *testing.T) {
 	}
 }
 
+// TestRestoreRejectsV1BundleHashMismatch checks that a v1 archive whose
+// bundle does not match the hash its backup.json records is refused.
 func TestRestoreRejectsV1BundleHashMismatch(t *testing.T) {
 	assertRestoreRejected(t, writeV1Archive(t, []byte("legacy bundle"), backupDigest([]byte("other bundle"))))
 }
 
+// TestRestoreRejectsTamperedV2Archives checks that every way an archive can
+// disagree with its backup.json (changed content of the same size, changed
+// size, replaced bundle, missing or unlisted file, file listed twice,
+// bundle_hash that disagrees, empty file list) is refused before anything
+// is restored.
 func TestRestoreRejectsTamperedV2Archives(t *testing.T) {
 	cases := map[string]func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec{
 		"content changed, same size": func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
@@ -313,6 +383,11 @@ func TestRestoreRejectsTamperedV2Archives(t *testing.T) {
 	}
 }
 
+// TestRestoreRejectsUnsafeEntryNames checks that an archive holding one
+// entry with an unsafe name (a traversal, an absolute or unclean name, or a
+// git file such as a hook, config or alternates, which could run code or
+// redirect objects) is refused, and that nothing is left in the temporary
+// directory, which each case points at a directory of its own.
 func TestRestoreRejectsUnsafeEntryNames(t *testing.T) {
 	names := []string{
 		"../evil",
@@ -343,6 +418,9 @@ func TestRestoreRejectsUnsafeEntryNames(t *testing.T) {
 	}
 }
 
+// TestRestoreRejectsTraversalInV1Archive checks that a v1 archive, which
+// lists no files, is refused all the same when an entry name climbs out of
+// the target.
 func TestRestoreRejectsTraversalInV1Archive(t *testing.T) {
 	bundle := []byte("b")
 	path := filepath.Join(t.TempDir(), "v1-evil.tar.gz")
@@ -355,6 +433,9 @@ func TestRestoreRejectsTraversalInV1Archive(t *testing.T) {
 	assertRestoreRejected(t, path)
 }
 
+// TestRestoreRejectsLinkAndSpecialEntries checks that a symbolic link, a
+// hard link, a directory and a FIFO entry are refused: only regular files
+// are restored, so an archive cannot point a restored file elsewhere.
 func TestRestoreRejectsLinkAndSpecialEntries(t *testing.T) {
 	cases := []archiveEntrySpec{
 		{name: "repo/collections/users/schema.json", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
@@ -373,11 +454,15 @@ func TestRestoreRejectsLinkAndSpecialEntries(t *testing.T) {
 	}
 }
 
+// TestRestoreRejectsDuplicateEntries checks that an archive holding one
+// name twice is refused: which copy would win is undefined.
 func TestRestoreRejectsDuplicateEntries(t *testing.T) {
 	entries := append(validV2Entries(), archiveEntrySpec{name: "repo/db.yaml", data: []byte("version: 2\n")})
 	assertRestoreRejected(t, writeV2Archive(t, entries, nil))
 }
 
+// TestRestoreRejectsUnsupportedFormats checks that format versions 0 and 3,
+// which no release writes, are refused rather than read as a known layout.
 func TestRestoreRejectsUnsupportedFormats(t *testing.T) {
 	for _, version := range []int{0, 3} {
 		archive := writeV2Archive(t, validV2Entries(), func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
@@ -388,6 +473,9 @@ func TestRestoreRejectsUnsupportedFormats(t *testing.T) {
 	}
 }
 
+// TestRestoreRejectsDamagedArchives checks that a truncated archive, a file
+// that is not gzip and an archive without backup.json are refused as
+// invalid backups.
 func TestRestoreRejectsDamagedArchives(t *testing.T) {
 	archive, _ := backupFixture(t)
 	data, err := os.ReadFile(archive)
@@ -411,6 +499,8 @@ func TestRestoreRejectsDamagedArchives(t *testing.T) {
 	assertRestoreRejected(t, missingManifest)
 }
 
+// TestRestoreSkipVerify checks that SkipVerify restores without calling the
+// verifier and says so in the result.
 func TestRestoreSkipVerify(t *testing.T) {
 	archive, _ := backupFixture(t)
 	rs, _, verifier := newTestRestoreService()
@@ -427,6 +517,10 @@ func TestRestoreSkipVerify(t *testing.T) {
 	}
 }
 
+// TestRestoreFailsOnIntegrityIssueAndCleansUp checks that a restore whose
+// deep verify reports issues fails with ErrIntegrityFailed, returns the
+// issues, removes the repository it created and has the restorer forget
+// the path, so a long-lived process never reuses a handle of it.
 func TestRestoreFailsOnIntegrityIssueAndCleansUp(t *testing.T) {
 	archive, _ := backupFixture(t)
 	rs, restorer, verifier := newTestRestoreService()
@@ -450,6 +544,8 @@ func TestRestoreFailsOnIntegrityIssueAndCleansUp(t *testing.T) {
 	}
 }
 
+// TestRestoreCleansUpWhenBundleImportFails checks that a failed bundle
+// import removes the partial repository the restorer created.
 func TestRestoreCleansUpWhenBundleImportFails(t *testing.T) {
 	archive, _ := backupFixture(t)
 	rs, restorer, _ := newTestRestoreService()
@@ -463,6 +559,9 @@ func TestRestoreCleansUpWhenBundleImportFails(t *testing.T) {
 	}
 }
 
+// TestRestoreKeepsPreexistingEmptyTargetOnFailure checks that a failed
+// restore into an empty directory that existed before empties it again but
+// keeps the directory: a restore never deletes what it did not create.
 func TestRestoreKeepsPreexistingEmptyTargetOnFailure(t *testing.T) {
 	archive, _ := backupFixture(t)
 	rs, restorer, _ := newTestRestoreService()
@@ -476,6 +575,9 @@ func TestRestoreKeepsPreexistingEmptyTargetOnFailure(t *testing.T) {
 	}
 }
 
+// TestRestoreRefusesNonEmptyOrFileTarget checks that a target directory
+// that holds a file, and a target that is a file, are refused before the
+// restorer runs, and that the data already there is left untouched.
 func TestRestoreRefusesNonEmptyOrFileTarget(t *testing.T) {
 	archive, _ := backupFixture(t)
 	rs, restorer, _ := newTestRestoreService()
@@ -503,6 +605,8 @@ func TestRestoreRefusesNonEmptyOrFileTarget(t *testing.T) {
 	}
 }
 
+// TestRestoreRejectsMissingInput checks that a restore without an input
+// path fails with ErrInvalidBackup.
 func TestRestoreRejectsMissingInput(t *testing.T) {
 	rs := newRestoreService(&fakeRestorer{}, &fakeVerifier{}, fakeClock{now: time.Now()})
 	_, err := rs.Restore(context.Background(), dr.RestoreOptions{})
@@ -511,6 +615,9 @@ func TestRestoreRejectsMissingInput(t *testing.T) {
 	}
 }
 
+// TestVerifyBackupRestoresIntoTemporaryDirectory checks that VerifyBackup
+// restores into a temporary directory, reports the verify's figures and the
+// archive's metadata, then removes the copy and has the restorer forget it.
 func TestVerifyBackupRestoresIntoTemporaryDirectory(t *testing.T) {
 	archive, files := backupFixture(t)
 	rs, restorer, verifier := newTestRestoreService()
@@ -537,6 +644,9 @@ func TestVerifyBackupRestoresIntoTemporaryDirectory(t *testing.T) {
 	}
 }
 
+// TestVerifyBackupReportsIntegrityFailure checks that a backup whose
+// restored history fails the deep verify returns ErrIntegrityFailed
+// together with a report that carries the issues, for the CLI to print.
 func TestVerifyBackupReportsIntegrityFailure(t *testing.T) {
 	archive, _ := backupFixture(t)
 	rs, _, verifier := newTestRestoreService()
@@ -554,6 +664,9 @@ func TestVerifyBackupReportsIntegrityFailure(t *testing.T) {
 	}
 }
 
+// TestVerifyBackupRejectsInvalidArchive checks that a tampered archive
+// fails VerifyBackup with ErrInvalidBackup, naming the damaged entry,
+// without anything being restored.
 func TestVerifyBackupRejectsInvalidArchive(t *testing.T) {
 	archive := writeV2Archive(t, validV2Entries(), func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 		entries[0].data = []byte("tampered")

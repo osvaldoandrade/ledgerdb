@@ -18,11 +18,14 @@ import (
 
 // Characterization tests of the Prometheus metrics and of the HTTP server
 // that exposes them (metrics.go). They pin what a scrape returns and how the
-// endpoint binds today, so that moving this code out of the use case package
-// cannot change what an operator's Prometheus and dashboards receive.
+// endpoint binds today, so that a refactor of this adapter cannot change
+// what an operator's Prometheus and dashboards receive.
 
 // charScrape returns the body and the headers of GET /metrics, served by the
-// handler of Metrics.Server without opening a socket.
+// handler of Metrics.Server without opening a socket. It fails the test
+// when the server cannot be built or the scrape does not answer 200.
+//
+// Time: O(s) | Space: O(s), where s is the size of the scrape.
 func charScrape(t *testing.T, metrics *Metrics) (string, http.Header) {
 	t.Helper()
 	srv, err := metrics.Server(ServerConfig{Addr: "127.0.0.1:0"})
@@ -39,6 +42,9 @@ func charScrape(t *testing.T, metrics *Metrics) (string, http.Header) {
 
 // charEqualText fails with the first line that differs, which reads better
 // than two long texts side by side.
+//
+// Time: O(g + w) | Space: O(g + w), where g and w are the lengths of got and
+// want; equal texts cost one comparison and no allocation.
 func charEqualText(t *testing.T, what, got, want string) {
 	t.Helper()
 	if got == want {
@@ -153,7 +159,10 @@ promhttp_metric_handler_errors_total{cause="gathering"} 0
 `
 
 // charBusyMetrics drives a Metrics through a fixed sequence of observer
-// calls on a manual clock; a scrape of it must be charBusyScrape.
+// calls on a manual clock; a scrape of it must be charBusyScrape. Each call
+// builds a Metrics and a clock of its own.
+//
+// Time: O(1) | Space: O(1): the sequence is fixed.
 func charBusyMetrics() *Metrics {
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	metrics := newMetrics(clock.Now)
@@ -415,7 +424,11 @@ func TestCharMetricsServerShape(t *testing.T) {
 }
 
 // charGet fetches url with a client that keeps no connection open, so a
-// stopped server has nothing left to wait for.
+// stopped server has nothing left to wait for. It returns the body, or the
+// error of the request (5 s at most) or of reading the body.
+//
+// Time: O(s) | Space: O(s), plus one TCP connection, where s is the size of
+// the body.
 func charGet(url string) (string, error) {
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
 	resp, err := client.Get(url)
@@ -432,9 +445,9 @@ func charGet(url string) (string, error) {
 // the address really bound (port 0 becomes a real port), a GET over the
 // socket returns the same text as the handler, stop returns nil and may be
 // called again, and a normal shutdown is not reported through onError. The
-// refactor moved the listener and its goroutines to an adapter; this is the
-// behaviour the watch command relies on when it defers stop after the
-// context already stopped the server.
+// listener and its goroutines belong to this adapter; this is the behaviour
+// the watch command relies on when it defers stop after the context already
+// stopped the server.
 func TestCharMetricsRunServerServesAndStops(t *testing.T) {
 	metrics := charBusyMetrics()
 	var reported atomic.Int32

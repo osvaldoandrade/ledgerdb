@@ -18,6 +18,11 @@ import (
 // 1000 patches, without and with a `maintenance snapshot` at patch 990. With
 // the snapshot the walk reads 11 blobs instead of 1001, so the cost of a read
 // is bounded by the distance to the newest snapshot, not by history length.
+//
+// The stream is committed directly as tree files (commitFiles) and read
+// once before the timer starts, so the handle is warm; each op is one Get,
+// and blobs-read/op reports the blobs the last one walked. bench/gate.conf
+// runs it (100x): the performance gate compares it with main.
 func BenchmarkGetFallbackGit(b *testing.B) {
 	for _, tc := range []struct {
 		name       string
@@ -56,6 +61,14 @@ func BenchmarkGetFallbackGit(b *testing.B) {
 
 // patchStreamFiles encodes a PUT followed by n patches for one document (the
 // patch at snapshotAt replaced by a MERGE snapshot) as tree files.
+//
+// The files are those of the stream of users/<docID> in the sharded layout:
+// one tx/<timestamp>_<op>.txpb per transaction, each linked to the previous
+// one by its ParentHash and 1 µs after it, and a HEAD naming the last. A
+// snapshotAt of 0 means no snapshot. Fails the test when a transaction does
+// not encode.
+//
+// Time: O(n·x) | Space: O(n·x), where x is the size of one transaction.
 func patchStreamFiles(tb testing.TB, docID string, n, snapshotAt int) map[string][]byte {
 	tb.Helper()
 	stream := normalizeTreePath(domain.StreamPath(domain.StreamLayoutSharded, "users", docID))

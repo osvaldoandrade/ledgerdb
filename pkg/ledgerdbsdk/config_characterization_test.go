@@ -16,9 +16,12 @@ import (
 
 // charStoreOptions reads the options the client gave to its git store. The
 // store does not expose them, so this looks at the unexported fields by name:
-// when the refactor changes how the client builds or holds its store, pin the
-// same four values through whatever replaces these fields. The client holds
-// its store in the core.Repo it builds its use cases on.
+// when the way the client builds or holds its store changes, pin the same
+// four values through whatever replaces these fields. The client holds its
+// store in the core.Repo it builds its use cases on.
+//
+// It fails the test with t.Fatal when the client has no store or a field it
+// reads is gone, naming what to read instead.
 func charStoreOptions(t *testing.T, client *Client) gitrepo.StoreOptions {
 	t.Helper()
 	if client.repo.Store == nil {
@@ -100,8 +103,10 @@ func TestDefaultConfigReturnsTheseDefaults(t *testing.T) {
 // those of the repository; the durability stays empty in the config (the
 // store gets the default, see TestNewGivesTheStoreTheseOptions).
 //
-// These defaults live in an unexported function the refactor will rewrite or
-// move into the shared wiring, and nothing else observes most of them.
+// These defaults live in normalizeConfig, unexported, and nothing else
+// observes most of them: rewriting it, or moving it into the wiring the SDK
+// shares with the CLI (internal/wire/core), could change one without a
+// compile error.
 func TestNewFillsTheZeroConfig(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	client := newFormatTestClient(t, Config{RepoPath: repoPath})
@@ -209,9 +214,10 @@ func TestNewKeepsExplicitSettings(t *testing.T) {
 // signing settings as given. Unlike the CLI, a sign key alone does not turn
 // signing on.
 //
-// The refactor builds the SDK's store from the same constructors as the
-// CLI's: taking the CLI defaults would make every SDK write flush the device
-// (several milliseconds per write) or sign commits, with no test failing.
+// The SDK builds its store with the constructors it shares with the CLI
+// (core.Process.Repo): taking the CLI defaults would make every SDK write
+// flush the device (several milliseconds per write) or sign commits, with no
+// other test failing.
 func TestNewGivesTheStoreTheseOptions(t *testing.T) {
 	appendRepo := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	amendRepo := newFormatTestRepo(t, domain.StreamLayoutFlat, domain.HistoryModeAmend)
@@ -280,9 +286,10 @@ func TestNewAndOpenRequireARepoPath(t *testing.T) {
 // the history mode (each first as a value, then against the repository), and
 // the durability last. The index mode is not validated by New.
 //
-// The texts are what a caller sees (none of these errors is an exported
-// sentinel except the durability's inner error), and the order decides which
-// problem a caller is told about first.
+// The texts are what a caller sees: of these errors only the mismatch wraps
+// a sentinel of the SDK (ErrManifestMismatch), and the durability's wraps
+// domain.ErrInvalidDurability, which the SDK does not export. The order
+// decides which problem a caller is told about first.
 func TestNewRejectsInvalidSettingsWithTheseTexts(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	notARepo := filepath.Join(t.TempDir(), "nothing")
@@ -315,7 +322,7 @@ func TestNewRejectsInvalidSettingsWithTheseTexts(t *testing.T) {
 
 	_, err := New(Config{RepoPath: repoPath, Durability: "fast"})
 	if !errors.Is(err, domain.ErrInvalidDurability) {
-		t.Fatalf("an invalid durability must wrap gitrepo.ErrInvalidDurability, got %v", err)
+		t.Fatalf("an invalid durability must wrap domain.ErrInvalidDurability, got %v", err)
 	}
 	for _, sentinel := range []error{ErrManifestMismatch, ErrRepoPathRequired} {
 		if errors.Is(err, sentinel) {
@@ -323,7 +330,13 @@ func TestNewRejectsInvalidSettingsWithTheseTexts(t *testing.T) {
 		}
 	}
 
-	// New accepts any index mode; see TestIndexModeIsValidatedWhenSyncing.
+	// New keeps any index mode. The SDK refuses an invalid one at each sync
+	// instead, in Client.indexSyncService ("invalid index mode: <mode>"),
+	// and no test of this package pins that refusal. The CLI gives the same
+	// text from its own check, indexapp.ParseMode: `index sync --mode bogus`
+	// in TestUsageErrorsAreValidationErrors (internal/cli/usage_test.go)
+	// pins it through the CLI, and TestCharIndexModesAndLimits
+	// (internal/app/index) pins ParseMode itself.
 	client := newFormatTestClient(t, Config{RepoPath: repoPath, Index: IndexConfig{Mode: "bogus"}})
 	if client.cfg.Index.Mode != "bogus" {
 		t.Fatalf("index mode = %q, want it kept as given", client.cfg.Index.Mode)
@@ -382,9 +395,10 @@ func TestManifestMismatchErrorTexts(t *testing.T) {
 // parse error with the advice to fix or rewrite the file. A version 1 db.yaml
 // without a layout still opens as flat/append.
 //
-// The messages are produced by the git adapter and returned by New unchanged;
-// the refactor moves the "ambiguous format" error into the domain, and the
-// message and its errors.Is identity must survive the move.
+// The messages are produced by the git adapter and returned by New unchanged,
+// and the "ambiguous format" sentinel is the domain's (ErrFormatAmbiguous is
+// domain.ErrFormatAmbiguous): the message and its errors.Is identity must
+// survive a change to either layer.
 func TestNewWithAnUnusableManifest(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	putFormatTestDocs(t, newFormatTestClient(t, offlineTestConfig(repoPath)), "users", "u1")
@@ -438,8 +452,9 @@ func TestNewWithAnUnusableManifest(t *testing.T) {
 // exist" (go-git's ErrRepositoryNotExists) for documents, sync, fetch, push
 // and index sync, and "... is not a git repository" for Doctor and Maintain.
 //
-// Callers see these texts, and the refactor reclassifies adapter errors as
-// domain errors: the text and the errors.Is identity must stay.
+// Callers see these texts. Errors are classified by the layer that owns them
+// (docs/refactor/PLAN.md, section 4), so an adapter error may come to match
+// a domain error too: the text and the errors.Is identity must stay.
 func TestClientOnAPathThatIsNotARepository(t *testing.T) {
 	ctx := context.Background()
 	missing := filepath.Join(t.TempDir(), "nothing")

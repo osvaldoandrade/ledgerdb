@@ -24,14 +24,24 @@ import (
 
 // charConflictsRef matches the ref a sync saves the local tip under:
 // refs/ledgerdb/conflicts/ and the UTC time with nine decimals of a second.
+// It is compiled once and only read (a Regexp is safe for concurrent use).
 var charConflictsRef = regexp.MustCompile(`^refs/ledgerdb/conflicts/[0-9]{8}T[0-9]{6}\.[0-9]{9}Z$`)
 
-// charULID matches a transaction id made by the store itself.
+// charULID matches a transaction id made by the store itself: 26 characters
+// of Crockford's base 32. It is compiled once and only read, like
+// charConflictsRef.
 var charULID = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 
 // charRequireGitForSync skips a test that pushes to, or fetches from, a local
 // remote when git is missing (go-git runs git's upload and receive programs
-// for that), and keeps the git configuration of the machine out of it.
+// for that), keeps the git configuration of the machine out of it and gives
+// git a fixed identity. It is requireGit and syncTestRequireGit together: the
+// tests of sync_test.go call only the second, and read the machine's git
+// configuration. Both set environment variables with t.Setenv, so the test
+// must not be parallel.
+//
+// Time: O(d) | Space: O(1), where d is the number of directories in PATH
+// (two exec.LookPath calls).
 func charRequireGitForSync(t *testing.T) {
 	t.Helper()
 	requireGit(t)
@@ -46,7 +56,10 @@ func charSyncStore(mode domain.HistoryMode) *Store {
 	return testRuntime.NewStore(StoreOptions{HistoryMode: mode, Durability: domain.DurabilityRelaxed})
 }
 
-// charLastMove returns the last line of the reflog of ref.
+// charLastMove returns the last line of the reflog of ref in repo, checked
+// as charReflog checks every line (a reflog without lines fails the test).
+//
+// Time: O(s) | Space: O(s), where s is the size of the reflog.
 func charLastMove(t *testing.T, repo, ref string, started time.Time) charRefMove {
 	t.Helper()
 	moves := charReflog(t, repo, ref, started)
@@ -310,7 +323,7 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	if _, offset := now.Committer.When.Zone(); offset != 0 {
 		t.Fatalf("replayed commit committer time %v is not in UTC", now.Committer.When)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "a1"); got != localTx {
+	if got := charHead(t, store, a, "a1"); got != localTx {
 		t.Fatalf("head of the replayed document = %q, want the same transaction, %q", got, localTx)
 	}
 
@@ -452,7 +465,7 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	if got := string(syncTestSnapshot(t, store, a, "users", "seed")); got != `{"v":"local"}` {
 		t.Fatalf("document after keeping ours = %s", got)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "seed"); got == localTx || got == "" {
+	if got := charHead(t, store, a, "seed"); got == localTx || got == "" {
 		t.Fatalf("head of the document after keeping ours = %q: want a new transaction, not the local one", got)
 	}
 }
@@ -486,8 +499,15 @@ func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	}
 }
 
-// charCommitFileOnMain commits one more file at the root of the tree of main,
-// as another tool would, and moves main to that commit.
+// charCommitFileOnMain commits one more file at the root of the tree of main
+// (replacing a root entry of the same name), as another tool would: through
+// a go-git handle of its own, by someone@example.com at
+// 2023-11-14T22:13:20Z, with the message "edit <name>". It then moves main
+// to that commit through go-git. Any error fails the test.
+//
+// Time: O(e·log e + s) | Space: O(e + s), where e is the number of entries
+// of the root tree and s len(content): three objects written (blob, root
+// tree, commit).
 func charCommitFileOnMain(t *testing.T, repoDir, name, content string) {
 	t.Helper()
 	repo, err := git.PlainOpen(repoDir)
@@ -630,7 +650,7 @@ func TestCharacterizationSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	if result.Attempts != 2 || result.Pushed || result.Replayed != 1 || !result.Remote || !result.Fetched {
 		t.Fatalf("result = %+v; want two attempts, one commit replayed, nothing pushed", result)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "a1"); got != localTx {
+	if got := charHead(t, store, a, "a1"); got != localTx {
 		t.Fatalf("head of the local document after giving up = %q, want %q", got, localTx)
 	}
 }

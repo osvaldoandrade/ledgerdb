@@ -136,7 +136,13 @@ func TestAuditLoggerRejectsEmptyPath(t *testing.T) {
 	}
 }
 
-// fakeClock is a manually advanced clock for lag assertions.
+// fakeClock is a manually advanced clock: the metrics tests read the lag and
+// the time of the last success from it, the audit tests the "ts" of their
+// records.
+//
+// Concurrency: safe for concurrent use; Now and Advance take mu, because a
+// scrape over a socket (RunServer) reads the clock on the server's
+// goroutine, not the test's.
 type fakeClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -156,7 +162,11 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// gaugeValue reads a gauge from the registry the way a scrape would.
+// gaugeValue reads a gauge from the registry the way a scrape would. It
+// fails the test when name is not registered or is not a single gauge.
+//
+// Time: O(f) | Space: O(f), where f is the number of metric families, all
+// of which Gather collects.
 func gaugeValue(t *testing.T, metrics *Metrics, name string) float64 {
 	t.Helper()
 	families, err := metrics.Registry().Gather()
@@ -254,10 +264,11 @@ func TestAuditLoggerDashWritesToInjectedStdout(t *testing.T) {
 	}
 }
 
-// TestSyncDurationBucketsReachMinutes: a sync over 10 s used to land in +Inf
-// only (Prometheus' default buckets), so histogram_quantile and alerts on
-// slow syncs could not see it. The default buckets stay, so existing queries
-// keep their series.
+// TestSyncDurationBucketsReachMinutes checks that a sync of 45 s falls
+// between the 30 s and 60 s buckets and that every default bucket is still
+// there. A sync over 10 s used to land in +Inf only (Prometheus' default
+// buckets), so histogram_quantile and alerts on slow syncs could not see
+// it; the default buckets stay, so existing queries keep their series.
 func TestSyncDurationBucketsReachMinutes(t *testing.T) {
 	metrics := NewMetrics()
 	metrics.OnSyncDuration(45)

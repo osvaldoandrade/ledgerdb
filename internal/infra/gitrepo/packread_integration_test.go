@@ -14,6 +14,16 @@ import (
 
 // packedTestRepo writes many revisions of a few documents (deep delta chains
 // once packed, like hot documents in production) and packs everything.
+//
+// It writes 20 rounds of puts of the eight documents run-0 to run-7 of the
+// runs collection, each body a little longer than the last, then runs `git
+// repack -adf --depth=50 --window=10` and checks that no object stays
+// loose; testRuntime's handle is dropped, so the next read opens the packs
+// afresh. It returns the repository and the document ids. It calls
+// requireGit; fails the test with t.Fatalf when a write or git fails.
+//
+// Time: O(k·w + R) | Space: O(1), where k is the 160 writes, w the cost of
+// one and R the cost of git's repack.
 func packedTestRepo(t *testing.T) (string, []string) {
 	t.Helper()
 	requireGit(t)
@@ -56,11 +66,20 @@ func packedTestRepo(t *testing.T) (string, []string) {
 	return repoDir, ids
 }
 
+// streamSnapshot is what readAllStreams reads of one stream: its head, and
+// for every transaction file "<path>:<SHA-256 of its bytes>", so that two
+// read paths compare with reflect.DeepEqual.
 type streamSnapshot struct {
 	Head string
 	Txs  []string
 }
 
+// readAllStreams reads the head and every transaction of the stream of each
+// runs/<id> through a store of testRuntime, and returns a snapshot per id.
+// Fails the test with t.Fatalf on a read error.
+//
+// Time: O(n·k·x) | Space: O(n·k), where n is len(ids), k the number of
+// transactions of a stream and x the size of one.
 func readAllStreams(t *testing.T, repoDir string, ids []string) map[string]streamSnapshot {
 	t.Helper()
 	ctx := context.Background()
@@ -85,6 +104,13 @@ func readAllStreams(t *testing.T, repoDir string, ids []string) map[string]strea
 	return out
 }
 
+// handleCounters returns how many objects the handle testRuntime caches for
+// repoDir read through the direct pack reader, and how many lookups it
+// handed to go-git, since the handle was opened. Fails the test when the
+// handle has no direct reader.
+//
+// Time: O(p·log p) | Space: O(p), where p is the number of files in
+// objects/pack (acquireRepo lists them).
 func handleCounters(t *testing.T, repoDir string) (packReads, fallbacks int64) {
 	t.Helper()
 	repo, release, err := testRuntime.acquireRepo(repoDir)
@@ -99,6 +125,11 @@ func handleCounters(t *testing.T, repoDir string) (packReads, fallbacks int64) {
 	return wrapped.packReads.Load(), wrapped.fallbacks.Load()
 }
 
+// TestDirectPackReadsMatchGoGit checks the direct pack reader against go-git
+// on objects in deep delta chains (git repack --depth=50): every head and
+// transaction reads the same both ways, the direct reader serves the reads,
+// and no lookup falls back to go-git. The direct reader is the read path of
+// every packed repository: a divergence would return wrong document bytes.
 func TestDirectPackReadsMatchGoGit(t *testing.T) {
 	repoDir, ids := packedTestRepo(t)
 
@@ -111,8 +142,7 @@ func TestDirectPackReadsMatchGoGit(t *testing.T) {
 		t.Fatalf("%d lookups fell back to go-git on a plain packed repository", fallbacks)
 	}
 
-	testRuntime.hooks.goGitOnly = true
-	t.Cleanup(func() { testRuntime.hooks.goGitOnly = false })
+	goGitOnly(t)
 	testRuntime.invalidateRepo(repoDir)
 	reference := readAllStreams(t, repoDir, ids)
 	testRuntime.hooks.goGitOnly = false
@@ -128,6 +158,11 @@ func TestDirectPackReadsMatchGoGit(t *testing.T) {
 	}
 }
 
+// TestWritesOnPackedRepositoryUseDirectReads checks that writes on a packed
+// repository read what they need through the direct pack reader, with no
+// lookup handed to go-git, and leave a consistent repository: fsck passes
+// and every stream has one more transaction. A fallback on every write
+// would bring back go-git's cost of loading every pack index.
 func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 	repoDir, ids := packedTestRepo(t)
 	ctx := context.Background()
@@ -149,6 +184,11 @@ func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 	}
 }
 
+// TestIsOSFilesystemRecognizesRepositoryStorage checks that a repository
+// opened from disk gets the direct pack reader: installReindexingStorage
+// recognises the operating system's filesystem under go-git's storage. If
+// it did not, every read would quietly fall back to go-git, correct but
+// slower, and only this test would notice.
 func TestIsOSFilesystemRecognizesRepositoryStorage(t *testing.T) {
 	requireGit(t)
 	repoDir := t.TempDir()

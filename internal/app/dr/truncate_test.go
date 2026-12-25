@@ -11,37 +11,55 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// The fakes of the truncate ports below never fail and record nothing; no
+// call changes them, so calls may run at once.
+
+// fakeLister is a TruncateStreamLister that lists the scripted streams.
 type fakeLister struct{ streams []string }
 
+// ListDocStreams returns the scripted streams.
 func (f fakeLister) ListDocStreams(context.Context, string) ([]string, error) {
 	return f.streams, nil
 }
 
+// fakeReadStore is a TruncateReadStore over a scripted head and tx files per
+// stream.
 type fakeReadStore struct {
 	head  map[string]string
 	blobs map[string][]doc.TxBlob
 }
 
+// LoadStreamHead returns the scripted head of stream, "" when it has none.
 func (f fakeReadStore) LoadStreamHead(_ context.Context, _, stream string) (string, error) {
 	return f.head[stream], nil
 }
 
+// LoadStreamTxs returns the scripted tx files of stream.
 func (f fakeReadStore) LoadStreamTxs(_ context.Context, _, stream string) ([]doc.TxBlob, error) {
 	return f.blobs[stream], nil
 }
 
+// fakeDecoder is a TruncateDecoder that looks the bytes of a tx file up in a
+// table.
 type fakeDecoder struct {
 	byBytes map[string]domain.Transaction
 }
 
+// Decode returns the transaction the table holds for b, and the zero
+// transaction, without an error, for bytes it does not know.
 func (f fakeDecoder) Decode(b []byte) (domain.Transaction, error) {
 	return f.byBytes[string(b)], nil
 }
 
+// fakeHasher is a TruncateHasher whose hash of a tx file is its content, so
+// a parent hash in a test reads as the bytes of the parent ("tx1").
 type fakeHasher struct{}
 
+// SumHex returns b as a string.
 func (fakeHasher) SumHex(b []byte) string { return string(b) }
 
+// TestParseThresholdAcceptsRFC3339 checks that an RFC 3339 time is read as a
+// timestamp, not as a transaction id.
 func TestParseThresholdAcceptsRFC3339(t *testing.T) {
 	ts, txID, err := parseThreshold("2026-01-01T00:00:00Z")
 	if err != nil {
@@ -55,6 +73,8 @@ func TestParseThresholdAcceptsRFC3339(t *testing.T) {
 	}
 }
 
+// TestParseThresholdAcceptsDateOnly checks that a bare date is accepted as a
+// threshold.
 func TestParseThresholdAcceptsDateOnly(t *testing.T) {
 	ts, _, err := parseThreshold("2026-01-01")
 	if err != nil {
@@ -65,6 +85,8 @@ func TestParseThresholdAcceptsDateOnly(t *testing.T) {
 	}
 }
 
+// TestParseThresholdAcceptsUnixNanos checks that an integer in nanoseconds
+// passes through unchanged.
 func TestParseThresholdAcceptsUnixNanos(t *testing.T) {
 	ts, _, err := parseThreshold("1700000000000000000")
 	if err != nil {
@@ -75,6 +97,8 @@ func TestParseThresholdAcceptsUnixNanos(t *testing.T) {
 	}
 }
 
+// TestParseThresholdAcceptsULID checks that a ULID is read as a transaction
+// id, the other way to name the cut.
 func TestParseThresholdAcceptsULID(t *testing.T) {
 	_, txID, err := parseThreshold("01HZX0000000000000000000AB")
 	if err != nil {
@@ -85,6 +109,8 @@ func TestParseThresholdAcceptsULID(t *testing.T) {
 	}
 }
 
+// TestParseThresholdRejectsInvalid checks that text of none of the accepted
+// forms is ErrInvalidThreshold, which the CLI reports as a usage error.
 func TestParseThresholdRejectsInvalid(t *testing.T) {
 	_, _, err := parseThreshold("not-a-real-threshold")
 	if !errors.Is(err, ErrInvalidThreshold) {
@@ -92,6 +118,9 @@ func TestParseThresholdRejectsInvalid(t *testing.T) {
 	}
 }
 
+// TestTruncateRequiresConfirmation checks that a truncate that is neither a
+// dry run nor confirmed fails with ErrTruncateConfirmation: recording a plan
+// and safety branches must be asked for explicitly.
 func TestTruncateRequiresConfirmation(t *testing.T) {
 	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
 	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "2026-01-01"})
@@ -100,6 +129,8 @@ func TestTruncateRequiresConfirmation(t *testing.T) {
 	}
 }
 
+// TestTruncateRequiresThreshold checks that a truncate without a threshold
+// fails with ErrTruncateThresholdRequired, even as a dry run.
 func TestTruncateRequiresThreshold(t *testing.T) {
 	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
 	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{DryRun: true})
@@ -108,6 +139,11 @@ func TestTruncateRequiresThreshold(t *testing.T) {
 	}
 }
 
+// TestParseThresholdReadsIntegersByMagnitude checks that an integer Unix
+// time is read in the unit its magnitude tells (seconds, milliseconds,
+// microseconds, nanoseconds), at the unit boundaries too, and that seconds
+// that overflow nanoseconds, zero and negative values are refused. Reading
+// seconds as nanoseconds would put the cut in 1970 and drop nothing.
 func TestParseThresholdReadsIntegersByMagnitude(t *testing.T) {
 	const want = int64(1_700_000_000_000_000_000) // 2023-11-14T22:13:20Z
 	for _, input := range []string{
@@ -143,6 +179,8 @@ func TestParseThresholdReadsIntegersByMagnitude(t *testing.T) {
 	}
 }
 
+// TestParseThresholdAgreesWithDateFormats checks that an RFC 3339 time and
+// the same instant in Unix seconds give the same threshold.
 func TestParseThresholdAgreesWithDateFormats(t *testing.T) {
 	fromDate, _, err := parseThreshold("2023-11-14T22:13:20Z")
 	if err != nil {
@@ -157,7 +195,9 @@ func TestParseThresholdAgreesWithDateFormats(t *testing.T) {
 	}
 }
 
-// twoTxStream is tx1 (put, 2020-09-13) <- tx2 (patch, 2023-11-14).
+// twoTxStream is tx1 (put, 2020-09-13) <- tx2 (merge, 2023-11-14), with tx2
+// at HEAD: a store and a decoder that serve the stream at path stream. Each
+// call builds new maps, so a test may change the store's tx files.
 func twoTxStream(stream string) (fakeReadStore, fakeDecoder) {
 	tx1 := domain.Transaction{
 		TxID: "01ULIDONE0000000000000000A", Timestamp: 1_600_000_000_000_000_000, Collection: "users",
@@ -177,6 +217,10 @@ func twoTxStream(stream string) (fakeReadStore, fakeDecoder) {
 	return store, fakeDecoder{byBytes: map[string]domain.Transaction{"tx1": tx1, "tx2": tx2}}
 }
 
+// TestTruncatePlansDropForOlderTxs checks the dry-run plan of a two-tx
+// stream: a threshold between the txs, given in seconds, milliseconds,
+// nanoseconds or RFC 3339, drops the older tx and names the kept snapshot as
+// the new base, and a threshold older than both plans nothing.
 func TestTruncatePlansDropForOlderTxs(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
@@ -210,6 +254,9 @@ func TestTruncatePlansDropForOlderTxs(t *testing.T) {
 	}
 }
 
+// TestTruncateRejectsDuplicateTxContent checks that two tx files with one
+// content fail the plan with chain.ErrDuplicateHash naming the stream,
+// instead of a plan built on an ambiguous chain.
 func TestTruncateRejectsDuplicateTxContent(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
@@ -222,6 +269,8 @@ func TestTruncateRejectsDuplicateTxContent(t *testing.T) {
 	}
 }
 
+// TestTruncateRejectsBrokenChain checks that a stream whose head tx names a
+// parent the stream does not hold fails the plan with chain.ErrMissingTx.
 func TestTruncateRejectsBrokenChain(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)

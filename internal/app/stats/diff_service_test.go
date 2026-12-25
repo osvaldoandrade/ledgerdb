@@ -9,21 +9,19 @@ import (
 )
 
 // fakeDiffStore is a DiffStore over scripted refs, ranges and commit
-// records, with one error per method; it records nothing.
+// records; it records nothing and never fails (the failures of the store are
+// pinned by charDiffStore of the characterization tests). A ref it does not
+// know resolves to itself, so a test may name commits directly; that is how
+// it differs from charDiffStore, which also logs every call. No call changes
+// it, so calls may run at once.
 type fakeDiffStore struct {
-	refs         map[string]string
-	commitsByTo  map[string][]string
-	commitTxs    map[string][]TxRecord
-	resolveErr   error
-	commitsErr   error
-	commitTxsErr error
+	refs        map[string]string
+	commitsByTo map[string][]string
+	commitTxs   map[string][]TxRecord
 }
 
 // ResolveRefHash returns the commit the table holds for ref, or ref itself.
 func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, repoPath, ref string) (string, error) {
-	if f.resolveErr != nil {
-		return "", f.resolveErr
-	}
 	if hash, ok := f.refs[ref]; ok {
 		return hash, nil
 	}
@@ -32,18 +30,12 @@ func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, repoPath, ref string
 
 // CollectCommitTxs returns the scripted records of commitHash.
 func (f *fakeDiffStore) CollectCommitTxs(ctx context.Context, repoPath, commitHash string) ([]TxRecord, error) {
-	if f.commitTxsErr != nil {
-		return nil, f.commitTxsErr
-	}
 	return f.commitTxs[commitHash], nil
 }
 
 // CommitsInRange returns the scripted commits reachable from to; from is
 // ignored.
 func (f *fakeDiffStore) CommitsInRange(ctx context.Context, repoPath, from, to string) ([]string, error) {
-	if f.commitsErr != nil {
-		return nil, f.commitsErr
-	}
 	return f.commitsByTo[to], nil
 }
 

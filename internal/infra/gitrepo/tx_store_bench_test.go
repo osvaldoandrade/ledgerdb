@@ -14,6 +14,9 @@ func fixedBackoff(attempt int) time.Duration {
 // BenchmarkFixedBackoffSchedule measures the worst-case cumulative wait of
 // one write under the pre-jitter exponential schedule. A write makes
 // casMaxRetries attempts and sleeps between them, so casMaxRetries-1 times.
+//
+// Nothing sleeps: its number is the worst_us metric, the total wait, while
+// ns/op only times the arithmetic. It is not in bench/gate.conf.
 func BenchmarkFixedBackoffSchedule(b *testing.B) {
 	b.ReportAllocs()
 	var total time.Duration
@@ -29,6 +32,10 @@ func BenchmarkFixedBackoffSchedule(b *testing.B) {
 // BenchmarkJitteredBackoffSchedule measures the cumulative wait of one write
 // that uses every attempt, with full jitter; on average this is half the fixed
 // schedule.
+//
+// Nothing sleeps: sample_us is the total wait of the last iteration, one
+// random sample, while ns/op times the arithmetic and the random draws. It
+// is not in bench/gate.conf.
 func BenchmarkJitteredBackoffSchedule(b *testing.B) {
 	b.ReportAllocs()
 	var total time.Duration
@@ -43,9 +50,9 @@ func BenchmarkJitteredBackoffSchedule(b *testing.B) {
 
 // TestCASWaitIsBounded pins the longest time a write can spend waiting for
 // other writers: casMaxRetries attempts with a full-jitter sleep below
-// casBackoffBase<<attempt between them. The README and the wiki (Concepts:
-// Transactions and TxV3, Performance: Write Throughput) state 375 ms and five
-// attempts; change them together with these constants.
+// casBackoffBase<<attempt between them. The README states five attempts, and
+// the wiki (Concepts: Transactions and TxV3, Performance: Write Throughput)
+// 375 ms and five attempts; change them together with these constants.
 func TestCASWaitIsBounded(t *testing.T) {
 	var worst time.Duration
 	for attempt := 0; attempt < casMaxRetries-1; attempt++ {

@@ -13,6 +13,10 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// sampleTruncatePlan returns a small truncate plan (one stream, one
+// transaction kept and one dropped below the threshold timestamp 2), made
+// fresh for each call. Truncate records a plan without carrying it out, so
+// these tests check what it writes, not what the plan says.
 func sampleTruncatePlan() dr.TruncatePlan {
 	return dr.TruncatePlan{
 		ThresholdTimestamp: 2,
@@ -20,8 +24,15 @@ func sampleTruncatePlan() dr.TruncatePlan {
 	}
 }
 
+// TestTruncateRecordsPlanWithoutRemovingData checks what truncate does
+// today: it records the plan and removes nothing. main does not move; a
+// safety branch points at main; a plan branch points at a plan commit that
+// keeps main's tree, has main as its only parent and says "no data removed";
+// every transaction is still there; and the maintenance lock is released.
+// A truncate that dropped data or moved main would lose history that only
+// the safety branch could give back.
 func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
-	requireGitForBundle(t)
+	requireGitOnPath(t)
 	ctx := context.Background()
 	store := NewStore()
 	repoDir := newBundleTestRepo(t, store)
@@ -96,7 +107,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 // The plan commit stays unreferenced until its branch exists, so truncate
 // takes the exclusive maintenance lock and waits for writers holding it shared.
 func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
-	requireGitForBundle(t)
+	requireGitOnPath(t)
 	store := NewStore()
 	repoDir := newBundleTestRepo(t, store, "alice")
 	writer, err := LockRepoShared(context.Background(), repoDir, time.Second)
@@ -121,8 +132,13 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 	}
 }
 
+// TestTruncateNeverOverwritesExistingBranches checks that truncate refuses
+// to run when the name of its safety branch is taken (here every name it
+// could pick in the next five seconds) and leaves those branches as they
+// were: overwriting one would destroy the safety copy of an earlier
+// truncate.
 func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
-	requireGitForBundle(t)
+	requireGitOnPath(t)
 	store := NewStore()
 	repoDir := newBundleTestRepo(t, store, "alice")
 	sentinel := plumbing.NewHash(strings.Repeat("ab", 20))
@@ -145,6 +161,14 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	}
 }
 
+// truncateTestRefNames returns the name of every ref of the repository at
+// repoDir, read with a go-git handle opened for the occasion, so it sees what
+// is on disk whatever testRuntime caches.
+//
+// Errors: those of opening the repository or listing its refs, as they are.
+//
+// Time: O(r) | Space: O(r), where r is the number of refs (loose and
+// packed).
 func truncateTestRefNames(repoDir string) ([]string, error) {
 	repo, err := git.PlainOpen(repoDir)
 	if err != nil {

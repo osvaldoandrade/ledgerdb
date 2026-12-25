@@ -15,7 +15,14 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-// scanStore is a StreamScanner + RefStore fake over prepared streams.
+// scanStore is a StreamScanner + RefStore fake over prepared streams. It is
+// also the service's StreamLister and ReadStore, and those methods fail: a
+// store that can scan must never be read stream by stream. It records the
+// options of every scan and counts the ref updates.
+//
+// Concurrency: VerifyService calls a store from the goroutine of Verify
+// only. ScanStreams still records under mu; the ref methods take no lock.
+// Each test owns its store.
 type scanStore struct {
 	mu       sync.Mutex
 	streams  []StreamData
@@ -27,18 +34,28 @@ type scanStore struct {
 	updates  int
 }
 
+// LoadStreamHead fails: a scanner store must not be read per stream.
 func (s *scanStore) LoadStreamHead(context.Context, string, string) (string, error) {
 	return "", errors.New("scanner stores must not be read per stream")
 }
 
+// LoadStreamTxs fails: a scanner store must not be read per stream.
 func (s *scanStore) LoadStreamTxs(context.Context, string, string) ([]doc.TxBlob, error) {
 	return nil, errors.New("scanner stores must not be read per stream")
 }
 
+// ListDocStreams fails: a scanner store must not be listed.
 func (s *scanStore) ListDocStreams(context.Context, string) ([]string, error) {
 	return nil, errors.New("scanner stores must not be listed")
 }
 
+// ScanStreams records opts and hands fn the prepared streams in order: with
+// opts.Since only the changed ones, and without opts.IncludeState none of
+// their state entries. It fails with sinceErr for a Since scan when that is
+// set, and returns fn's error as it is.
+//
+// Time: O(S) | Space: O(1), where S is the number of prepared streams, plus
+// what fn costs.
 func (s *scanStore) ScanStreams(_ context.Context, _ string, opts ScanOptions, fn func(StreamData) error) (ScanResult, error) {
 	s.mu.Lock()
 	s.scans = append(s.scans, opts)
@@ -60,10 +77,14 @@ func (s *scanStore) ScanStreams(_ context.Context, _ string, opts ScanOptions, f
 	return ScanResult{Commit: s.commit, Since: opts.Since}, nil
 }
 
+// ReadLedgerRef returns the commit refs holds for name, "" when it holds
+// none.
 func (s *scanStore) ReadLedgerRef(_ context.Context, _ string, name string) (string, error) {
 	return s.refs[name], nil
 }
 
+// UpdateLedgerRef counts the call and moves name to next when it still
+// holds expected, as a compare-and-swap; it reports false when it does not.
 func (s *scanStore) UpdateLedgerRef(_ context.Context, _ string, name, expected, next string) (bool, error) {
 	s.updates++
 	if s.refs[name] != expected {
@@ -73,7 +94,10 @@ func (s *scanStore) UpdateLedgerRef(_ context.Context, _ string, name, expected,
 	return true, nil
 }
 
-// streamBuilder encodes real txs (txv3 + sha256) for one document.
+// streamBuilder encodes real txs (txv3 + sha256) for one document of
+// "users", each linked to the one before and 1000 ns after it, so the
+// verifier checks real bytes and hashes. Its methods fail its test when a
+// tx cannot be encoded; one test's goroutine uses it.
 type streamBuilder struct {
 	t     *testing.T
 	path  string
@@ -84,10 +108,17 @@ type streamBuilder struct {
 	last  domain.Transaction
 }
 
+// newStreamBuilder returns a builder of the empty stream of document docID,
+// at the flat path documents/users/DOC_<docID>.
 func newStreamBuilder(t *testing.T, docID string) *streamBuilder {
 	return &streamBuilder{t: t, path: "documents/users/DOC_" + docID, docID: docID, ts: 1_700_000_000_000_000_000}
 }
 
+// add completes tx with the next id and timestamp, the document and the
+// hash of the previous tx as its parent, encodes it as a tx file of the
+// stream and makes it the head.
+//
+// Time: O(n) | Space: O(n), where n is the size of the encoded tx.
 func (b *streamBuilder) add(tx domain.Transaction) *streamBuilder {
 	b.t.Helper()
 	b.ts += 1000
@@ -105,23 +136,34 @@ func (b *streamBuilder) add(tx domain.Transaction) *streamBuilder {
 	return b
 }
 
+// put adds a put of the whole document docJSON.
 func (b *streamBuilder) put(docJSON string) *streamBuilder {
 	return b.add(domain.Transaction{Op: domain.TxOpPut, Snapshot: []byte(docJSON)})
 }
 
+// patch adds a patch with the JSON patch ops.
 func (b *streamBuilder) patch(ops string) *streamBuilder {
 	return b.add(domain.Transaction{Op: domain.TxOpPatch, Patch: []byte(ops)})
 }
 
+// del adds a delete.
 func (b *streamBuilder) del() *streamBuilder {
 	return b.add(domain.Transaction{Op: domain.TxOpDelete})
 }
 
+// snapshot adds a merge that carries the whole document docJSON, as
+// maintenance writes to bound replays.
 func (b *streamBuilder) snapshot(docJSON string) *streamBuilder {
 	return b.add(domain.Transaction{Op: domain.TxOpMerge, Snapshot: []byte(docJSON)})
 }
 
 // data returns the stream with a state entry holding state (nil: no state).
+// A state without a tx id takes the id and timestamp of the head tx, and one
+// without a collection takes the builder's document, so a test names only
+// what differs. The tx files are copied: later adds do not change them.
+//
+// Time: O(t + n) | Space: O(t + n), where t is the number of tx files and n
+// the size of the encoded state.
 func (b *streamBuilder) data(state *domain.Transaction) StreamData {
 	data := StreamData{Path: b.path, HeadHash: b.head, Txs: append([]doc.TxBlob{}, b.txs...)}
 	if state != nil {
@@ -141,14 +183,23 @@ func (b *streamBuilder) data(state *domain.Transaction) StreamData {
 	return data
 }
 
+// stateSnapshot returns a state entry that holds the whole document docJSON,
+// as a write leaves it in state/, for streamBuilder.data.
 func stateSnapshot(docJSON string) *domain.Transaction {
 	return &domain.Transaction{Op: domain.TxOpMerge, Snapshot: []byte(docJSON)}
 }
 
+// newScanVerifier builds a VerifyService over store, as lister and reader,
+// with the production codecs, so only the store is fake.
 func newScanVerifier(store *scanStore) *VerifyService {
 	return NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
 }
 
+// codes renders each issue as "<stream path>:<code>", in order, for a
+// comparison that reads as one line.
+//
+// Time: O(n) | Space: O(n), where n is the total length of the rendered
+// issues.
 func codes(issues []Issue) []string {
 	out := make([]string, 0, len(issues))
 	for _, issue := range issues {
@@ -157,6 +208,12 @@ func codes(issues []Issue) []string {
 	return out
 }
 
+// TestVerifyScannerReportsIssuesInPathOrder checks that, with eight workers
+// verifying 60 streams the scanner delivers in reverse path order, the
+// counts are right and the issues come sorted by stream path whatever the
+// workers' timing; and that a full verify scans once, without state, and
+// touches no ref. The output of `integrity verify` must not depend on the
+// scheduling.
 func TestVerifyScannerReportsIssuesInPathOrder(t *testing.T) {
 	store := &scanStore{commit: "c1"}
 	var want []string
@@ -189,6 +246,13 @@ func TestVerifyScannerReportsIssuesInPathOrder(t *testing.T) {
 	}
 }
 
+// TestVerifyDeepComparesStateWithRebuiltDocument checks how a deep verify
+// compares the state entry with the document rebuilt from the stream: as
+// JSON values (key order and number spelling aside, big integers and array
+// order kept), a missing entry accepted, a deleted document and a deleted
+// state matching only each other, another document's state and an
+// unreadable or undecodable entry reported; and that a patch that does not
+// apply is reported even when a later snapshot hides it from readers.
 func TestVerifyDeepComparesStateWithRebuiltDocument(t *testing.T) {
 	base := func(t *testing.T) *streamBuilder {
 		return newStreamBuilder(t, "doc").
@@ -261,6 +325,8 @@ func TestVerifyDeepComparesStateWithRebuiltDocument(t *testing.T) {
 	}
 }
 
+// TestVerifyShallowIgnoresState checks that a shallow verify does not
+// compare the state entry, even one that disagrees with the stream.
 func TestVerifyShallowIgnoresState(t *testing.T) {
 	data := newStreamBuilder(t, "doc").put(`{"a":1}`).data(stateSnapshot(`{"a":"different"}`))
 	store := &scanStore{commit: "c1", streams: []StreamData{data}}
@@ -270,6 +336,8 @@ func TestVerifyShallowIgnoresState(t *testing.T) {
 	}
 }
 
+// twoStreams returns two valid one-put streams, of documents "a" and "b",
+// each with a state entry that matches it; a new slice on each call.
 func twoStreams(t *testing.T) []StreamData {
 	return []StreamData{
 		newStreamBuilder(t, "a").put(`{"a":1}`).data(stateSnapshot(`{"a":1}`)),
@@ -277,6 +345,9 @@ func twoStreams(t *testing.T) []StreamData {
 	}
 }
 
+// TestVerifyIncrementalFirstRunVerifiesEverythingAndRecordsTheCommit checks
+// that an incremental verify without a recorded commit verifies every
+// stream and records the scanned commit in VerifiedRef.
 func TestVerifyIncrementalFirstRunVerifiesEverythingAndRecordsTheCommit(t *testing.T) {
 	store := &scanStore{commit: "c1", streams: twoStreams(t), refs: map[string]string{}}
 	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true})
@@ -291,6 +362,10 @@ func TestVerifyIncrementalFirstRunVerifiesEverythingAndRecordsTheCommit(t *testi
 	}
 }
 
+// TestVerifyIncrementalVerifiesOnlyChangesSinceTheRecordedCommit checks that
+// an incremental verify scans since the recorded commit, verifies only the
+// changed stream and advances the ref, and that with nothing changed it
+// verifies nothing and leaves the ref where it is.
 func TestVerifyIncrementalVerifiesOnlyChangesSinceTheRecordedCommit(t *testing.T) {
 	streams := twoStreams(t)
 	store := &scanStore{commit: "c2", streams: streams, refs: map[string]string{VerifiedRef: "c1"}, changed: map[string]bool{streams[1].Path: true}}
@@ -314,6 +389,9 @@ func TestVerifyIncrementalVerifiesOnlyChangesSinceTheRecordedCommit(t *testing.T
 	}
 }
 
+// TestVerifyIncrementalKeepsTheRefOnIssues checks that an incremental
+// verify that finds an issue does not move the ref, nor even try to, so the
+// broken stream is verified again on the next run.
 func TestVerifyIncrementalKeepsTheRefOnIssues(t *testing.T) {
 	streams := twoStreams(t)
 	streams[0].HeadHash = ""
@@ -324,13 +402,17 @@ func TestVerifyIncrementalKeepsTheRefOnIssues(t *testing.T) {
 	}
 }
 
+// TestVerifyIncrementalDeepUsesItsOwnRef checks that a deep incremental
+// verify reads and advances VerifiedDeepRef, so a current shallow ref never
+// lets it skip streams whose documents were never rebuilt.
 func TestVerifyIncrementalDeepUsesItsOwnRef(t *testing.T) {
 	store := &scanStore{commit: "c2", streams: twoStreams(t), refs: map[string]string{VerifiedRef: "c2"}}
 	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true, Deep: true})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
-	// The shallow ref is current, but deep checks never ran: everything is rebuilt.
+	// The shallow ref is current, but deep checks never ran: everything is
+	// rebuilt.
 	if result.VerifiedRef != VerifiedDeepRef || result.Streams != 2 || store.scans[0].Since != "" || !store.scans[0].IncludeState {
 		t.Fatalf("unexpected deep incremental run %+v (scans %+v)", result, store.scans)
 	}
@@ -339,6 +421,10 @@ func TestVerifyIncrementalDeepUsesItsOwnRef(t *testing.T) {
 	}
 }
 
+// TestVerifyIncrementalRecoversFromAMissingBase checks that when the
+// recorded commit no longer resolves (history replaced, objects pruned) an
+// incremental verify rescans everything and re-anchors the ref on the
+// scanned commit instead of failing.
 func TestVerifyIncrementalRecoversFromAMissingBase(t *testing.T) {
 	store := &scanStore{
 		commit:   "c3",
@@ -358,6 +444,10 @@ func TestVerifyIncrementalRecoversFromAMissingBase(t *testing.T) {
 	}
 }
 
+// TestVerifySinceIsReadOnly checks that a since verify, its commit trimmed,
+// verifies the streams changed since that commit without moving any ref,
+// and that a since commit that does not resolve is an error matching
+// ErrBaseCommitNotFound, not a full verify.
 func TestVerifySinceIsReadOnly(t *testing.T) {
 	streams := twoStreams(t)
 	store := &scanStore{commit: "c2", streams: streams, refs: map[string]string{}, changed: map[string]bool{streams[0].Path: true}}
@@ -375,6 +465,9 @@ func TestVerifySinceIsReadOnly(t *testing.T) {
 	}
 }
 
+// TestVerifyOptionValidation checks that Incremental with Since is
+// ErrConflictingOptions, and that a store that can neither scan nor keep
+// refs answers both modes with ErrIncrementalUnsupported.
 func TestVerifyOptionValidation(t *testing.T) {
 	store := &scanStore{refs: map[string]string{}}
 	if _, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true, Since: "c1"}); !errors.Is(err, ErrConflictingOptions) {
@@ -389,6 +482,9 @@ func TestVerifyOptionValidation(t *testing.T) {
 	}
 }
 
+// TestVerifyHonoursCancellation checks that a verify under a canceled
+// context fails with an error matching context.Canceled instead of
+// reporting a partial result.
 func TestVerifyHonoursCancellation(t *testing.T) {
 	store := &scanStore{commit: "c1", streams: twoStreams(t)}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -398,12 +494,16 @@ func TestVerifyHonoursCancellation(t *testing.T) {
 	}
 }
 
-// stateStore is a plain store (no scanner) that can also read state/ heads.
+// stateStore is a plain store (no scanner) that can also read state/ heads,
+// the optional LoadHeadTx capability VerifyService finds with a type
+// assertion. No call changes it.
 type stateStore struct {
 	fakeStore
 	state map[string]doc.TxBlob
 }
 
+// LoadHeadTx returns the tx the table holds for the state entry at
+// streamPath, and doc.ErrDocNotFound when it holds none.
 func (s stateStore) LoadHeadTx(_ context.Context, _, streamPath string) (doc.TxBlob, error) {
 	blob, ok := s.state[streamPath]
 	if !ok {
@@ -412,6 +512,9 @@ func (s stateStore) LoadHeadTx(_ context.Context, _, streamPath string) (doc.TxB
 	return blob, nil
 }
 
+// TestVerifyDeepReadsStateFromPlainStores checks that a deep verify over a
+// store without a scanner still reads the state entry through LoadHeadTx,
+// at the state/ path of the stream, and reports a mismatch.
 func TestVerifyDeepReadsStateFromPlainStores(t *testing.T) {
 	b := newStreamBuilder(t, "doc").put(`{"a":1}`)
 	data := b.data(stateSnapshot(`{"a":2}`))
@@ -426,6 +529,13 @@ func TestVerifyDeepReadsStateFromPlainStores(t *testing.T) {
 	}
 }
 
+// TestJSONEqual checks the equality the state comparison uses: JSON values
+// equal whatever their spacing, key order, string escapes and number
+// spelling (exponents, trailing zeros, -0, magnitudes beyond float64), but
+// not when two numbers differ in any digit, types differ, array order
+// differs or a key is missing; and an error for text that is not one JSON
+// value. Too loose and a damaged state entry passes, too strict and every
+// restore of a sound backup fails.
 func TestJSONEqual(t *testing.T) {
 	cases := []struct {
 		a, b string

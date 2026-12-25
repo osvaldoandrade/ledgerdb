@@ -13,7 +13,17 @@ import (
 // charExecute runs Execute in this process the way cmd/ledgerdb does: the
 // arguments come from os.Args and the output goes to the process's stdout and
 // stderr, which are redirected to files for the duration of the call. It
-// returns the exit code and what was written to each stream.
+// returns the exit code and what was written to each stream, and fails the
+// test with t.Fatalf when a file cannot be made or read back.
+//
+// Concurrency: it swaps os.Args, os.Stdout and os.Stderr, which the whole
+// process shares, and restores them before it returns, so no test of this
+// package may run in parallel with another.
+// Why files and not pipes: a command that writes more than a pipe buffers
+// would block with nobody reading.
+//
+// Time: O(o) | Space: O(o), where o is the size of the output, besides the
+// cost of the command.
 func charExecute(t *testing.T, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -53,7 +63,11 @@ func charExecute(t *testing.T, args ...string) (code int, stdout, stderr string)
 }
 
 // charDefaultEnvironment clears the variables the CLI reads its defaults
-// from, so the developer's shell does not change what the tests see.
+// from, so the developer's shell does not change what the tests see. It
+// sets them with t.Setenv, which restores them when the test ends and
+// panics in a parallel test.
+//
+// Time: O(1) | Space: O(1): six variables.
 func charDefaultEnvironment(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
@@ -68,9 +82,10 @@ func charDefaultEnvironment(t *testing.T) {
 // public entry: `ledgerdb --version` prints the resolved build version and a
 // line break on stdout, nothing on stderr, and Execute returns 0.
 //
-// The refactor makes Execute build the command tree from internal/wire and
-// injects the version instead of reading it inside the use cases; this run
-// fails if the tree is not built or the version is not the one of buildinfo.
+// Execute makes the composition root of the process (internal/wire) and
+// hands its dependencies to the CLI, whose root command takes its version
+// from buildinfo; this run fails if the tree is not built or the version is
+// not the one of buildinfo.
 func TestExecutePrintsTheVersionAndReturnsZero(t *testing.T) {
 	charDefaultEnvironment(t)
 	code, stdout, stderr := charExecute(t, "--version")
@@ -115,10 +130,10 @@ func TestExecuteWithoutArgumentsPrintsHelpAndReturnsZero(t *testing.T) {
 //
 // These are the commands and codes scripts depend on. internal/cli pins every
 // command in detail through its own entry point; this test goes through
-// pkg/ledgerdb.Execute, the function the refactor rewires (it will build the
-// git store, the codecs and the use cases in internal/wire and hand them to
-// the CLI), so a command wired to the wrong adapter or an error that lost its
-// class shows up here as a wrong output or exit code.
+// pkg/ledgerdb.Execute, which builds the git store, the codecs and the use
+// cases in internal/wire and hands them to the CLI (cli.Deps), so a command
+// wired to the wrong adapter or an error that lost its class shows up here
+// as a wrong output or exit code.
 func TestExecuteRunsCommandsEndToEndWithTheirExitCodes(t *testing.T) {
 	charDefaultEnvironment(t)
 	repo := filepath.Join(t.TempDir(), "repo")

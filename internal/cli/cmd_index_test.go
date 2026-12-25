@@ -14,8 +14,16 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// indexTestRun executes the CLI in-process and returns stdout, stderr and the
-// command error.
+// indexTestRun runs one invocation on a fresh command tree of a process of
+// its own (newTestRootCmd), without the executor, and returns stdout,
+// stderr and the error the command returned, as it is.
+//
+// Why not runCLI: the watch tests cancel the invocation or bound it with a
+// timeout through ctx, and read stderr, where index watch reports the
+// failures it retries.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command (for a watch,
+// until it gives up or ctx ends) and o the size of its output.
 func indexTestRun(ctx context.Context, args ...string) (string, string, error) {
 	root := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
@@ -28,6 +36,8 @@ func indexTestRun(ctx context.Context, args ...string) (string, string, error) {
 
 // indexTestRepo initializes a repository whose origin cannot be fetched, so
 // every watch iteration with --fetch fails like an unreachable remote.
+//
+// Time: O(1) | Space: O(1): one init, which writes a fixed set of files.
 func indexTestRepo(t *testing.T) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "repo")
@@ -38,6 +48,10 @@ func indexTestRepo(t *testing.T) string {
 	return repo
 }
 
+// TestIndexWatchRetriesFailuresAndGivesUpWhenAsked checks that index watch
+// retries a failed sync, reports each retried failure on stderr even with
+// --quiet, with the count of consecutive errors, and gives up with
+// indexapp.ErrWatchGaveUp after --exit-after-errors failures in a row.
 func TestIndexWatchRetriesFailuresAndGivesUpWhenAsked(t *testing.T) {
 	repo := indexTestRepo(t)
 	db := filepath.Join(t.TempDir(), "index.db")
@@ -56,6 +70,10 @@ func TestIndexWatchRetriesFailuresAndGivesUpWhenAsked(t *testing.T) {
 	}
 }
 
+// TestIndexWatchReportsFailuresAsJSONLines checks that with --json a retried
+// failure is one JSON line on stderr (event index_sync_error, its kind and
+// message, the consecutive error count and the delay before the retry),
+// which log collectors parse.
 func TestIndexWatchReportsFailuresAsJSONLines(t *testing.T) {
 	repo := indexTestRepo(t)
 	db := filepath.Join(t.TempDir(), "index.db")
@@ -80,6 +98,8 @@ func TestIndexWatchReportsFailuresAsJSONLines(t *testing.T) {
 	}
 }
 
+// TestIndexWatchStopsCleanlyOnCancel checks that a watcher whose context
+// ends (as on SIGINT or SIGTERM) returns no error, so the process exits 0.
 func TestIndexWatchStopsCleanlyOnCancel(t *testing.T) {
 	repo := indexTestRepo(t)
 	db := filepath.Join(t.TempDir(), "index.db")
@@ -92,6 +112,9 @@ func TestIndexWatchStopsCleanlyOnCancel(t *testing.T) {
 	}
 }
 
+// TestIndexWatchOnceSucceedsOnAnEmptyRepository checks index watch --once
+// on a repository without commits: it succeeds, prints the result of the
+// sync as JSON, and leaves out unique_violations when there are none.
 func TestIndexWatchOnceSucceedsOnAnEmptyRepository(t *testing.T) {
 	repo := indexTestRepo(t)
 	db := filepath.Join(t.TempDir(), "index.db")
@@ -109,6 +132,9 @@ func TestIndexWatchOnceSucceedsOnAnEmptyRepository(t *testing.T) {
 	}
 }
 
+// TestIndexCommandsValidateNewFlags checks that a batch size below one and
+// a negative error budget are validation errors (exit 2) of index sync and
+// index watch, not internal ones.
 func TestIndexCommandsValidateNewFlags(t *testing.T) {
 	repo := indexTestRepo(t)
 	db := filepath.Join(t.TempDir(), "index.db")
@@ -125,6 +151,9 @@ func TestIndexCommandsValidateNewFlags(t *testing.T) {
 	}
 }
 
+// TestIndexSyncResultReportsUniqueViolations checks that the result of a
+// sync reports the documents that broke a unique index: unique_violations
+// in the JSON, a "Unique Violations" line in the text.
 func TestIndexSyncResultReportsUniqueViolations(t *testing.T) {
 	cmd := &cobra.Command{}
 	var out bytes.Buffer

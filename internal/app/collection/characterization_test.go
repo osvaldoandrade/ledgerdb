@@ -18,13 +18,17 @@ import (
 // the schema enforcement switch, and the parsing of index specs. They pin
 // what reaches the store, the order of the checks and the exact errors.
 
-// charSource is a SchemaSource that records the paths it is asked for.
+// charSource is a SchemaSource that records the paths it is asked for, and
+// answers each with the scripted data and error. The fakes of this file
+// record every call, unlike those of service_test.go, because these tests
+// pin what reaches each port.
 type charSource struct {
 	data  []byte
 	err   error
 	paths []string
 }
 
+// ReadSchema records path and returns data and err.
 func (s *charSource) ReadSchema(_ context.Context, path string) ([]byte, error) {
 	s.paths = append(s.paths, path)
 	return s.data, s.err
@@ -36,11 +40,14 @@ type charValidator struct {
 	schemas []string
 }
 
+// Validate records schema and returns err.
 func (v *charValidator) Validate(_ context.Context, schema []byte) error {
 	v.schemas = append(v.schemas, string(schema))
 	return v.err
 }
 
+// charWrite is one WriteSchema call as charStore records it: the
+// repository, the collection, the schema as text and the index specs.
 type charWrite struct {
 	repo       string
 	collection string
@@ -54,6 +61,7 @@ type charStore struct {
 	writes []charWrite
 }
 
+// WriteSchema records the call, also when it fails, and returns err.
 func (s *charStore) WriteSchema(_ context.Context, repoPath, collection string, schema []byte, indexes []domain.IndexSpec) error {
 	s.writes = append(s.writes, charWrite{repo: repoPath, collection: collection, schema: string(schema), indexes: indexes})
 	return s.err
@@ -67,16 +75,26 @@ type charPolicies struct {
 	log      []string
 }
 
+// ReadCollectionPolicy logs "read <repo> <collection>" and returns the
+// scripted policy and readErr.
 func (p *charPolicies) ReadCollectionPolicy(_ context.Context, repoPath, collection string) (domain.CollectionPolicy, error) {
 	p.log = append(p.log, fmt.Sprintf("read %s %s", repoPath, collection))
 	return p.policy, p.readErr
 }
 
+// WriteCollectionPolicy logs "write <repo> <collection> <policy>" and
+// returns writeErr.
 func (p *charPolicies) WriteCollectionPolicy(_ context.Context, repoPath, collection string, policy domain.CollectionPolicy) error {
 	p.log = append(p.log, fmt.Sprintf("write %s %s %+v", repoPath, collection, policy))
 	return p.writeErr
 }
 
+// charAbs returns path made absolute the way the service resolves the
+// repository and schema paths, and fails the test when the working
+// directory cannot be read.
+//
+// Time: O(n) | Space: O(n), where n is the length of path; a relative path
+// adds a system call for the working directory.
 func charAbs(t *testing.T, path string) string {
 	t.Helper()
 	abs, err := filepath.Abs(path)
@@ -241,9 +259,10 @@ func TestCharApplyErrorPrecedence(t *testing.T) {
 // --enforce-schema`: after the same argument checks as apply (without a
 // schema path) it reads the collection's policy from the store it is given,
 // sets the one flag and writes the policy back, also when the flag already
-// had that value. It does not look for a schema itself (the comment says
-// the collection must have one; that check is the store's), and the errors
-// of the store come back as they are.
+// had that value. It does not look for a schema: its comment requires one,
+// but neither it nor the git store checks, since the CLI calls it right
+// after the apply that wrote one. The errors of the store come back as they
+// are.
 func TestCharSetSchemaEnforcement(t *testing.T) {
 	ctx := context.Background()
 	service := NewService(nil, nil, nil)

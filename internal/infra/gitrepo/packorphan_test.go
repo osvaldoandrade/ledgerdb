@@ -22,6 +22,13 @@ import (
 
 // packedRepoForGoGit writes three documents (three packs) and returns the
 // repository, its pack directory and the commit main points at.
+//
+// It also returns the relaxed store of testRuntime that wrote them, for
+// later writes. It calls requireGit, so the test is skipped without git and
+// runs git isolated from the developer's configuration. Fails the test with
+// t.Fatalf when a write fails or main cannot be read.
+//
+// Time: O(w) | Space: O(1), where w is the cost of the three writes.
 func packedRepoForGoGit(t *testing.T) (*Store, string, string, plumbing.Hash) {
 	t.Helper()
 	requireGit(t)
@@ -41,6 +48,9 @@ func packedRepoForGoGit(t *testing.T) (*Store, string, string, plumbing.Hash) {
 
 // goGitOnly makes handles opened by the test read every object through
 // go-git, the path the direct pack reader falls back to.
+//
+// It turns testRuntime's goGitOnly switch on for the rest of the test and
+// off at cleanup; only handles opened afterwards are affected.
 func goGitOnly(t *testing.T) {
 	t.Helper()
 	testRuntime.hooks.goGitOnly = true
@@ -159,17 +169,23 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 	}
 }
 
-// errOpenElsewhere stands for Windows refusing to delete a file that another
-// process has open.
-var errOpenElsewhere = errors.New("the file is open in another process")
-
-// failRemovals makes removePack fail to delete every file fail selects, as
-// if another process had it open.
+// failRemovals makes testRuntime fail to delete every pack file fail
+// selects, as if another process had it open.
+//
+// It sets testRuntime's removePackFile hook, which removePackFile consults
+// before every deletion of a pack file (by removePack and by
+// removeOrphanPacks), until the test ends; the files fail does not select
+// are deleted as usual. The error stands for Windows refusing to delete a
+// file that another process has open. A test may also clear the hook itself
+// to let the other process "close" the file.
+//
+// Time: O(1) | Space: O(1); the hook adds a call of fail to each deletion.
 func failRemovals(t *testing.T, fail func(path string) bool) {
 	t.Helper()
+	openElsewhere := errors.New("the file is open in another process")
 	testRuntime.hooks.removePackFile = func(path string) error {
 		if fail(path) {
-			return &os.PathError{Op: "remove", Path: path, Err: errOpenElsewhere}
+			return &os.PathError{Op: "remove", Path: path, Err: openElsewhere}
 		}
 		return nil
 	}
@@ -382,7 +398,7 @@ func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 		repack.Detail != result.Strategy+"; removed 2 pack files and indexes left without their counterpart" {
 		t.Fatalf("unexpected repack step %+v", repack)
 	}
-	maintGitFsckFull(t, repoDir)
+	gitFsck(t, repoDir, "--full")
 	maintTestReadViaCache(t, repoDir, docs)
 }
 
@@ -419,7 +435,9 @@ func TestRemoveOrphanPacksRetriesWhatItCannotDelete(t *testing.T) {
 }
 
 // setModTime sets the modification time of path (retried while a scanner has
-// a new file open on Windows).
+// a new file open on Windows). Fails the test when it cannot.
+//
+// Time: O(1) | Space: O(1): one chtimes, tried up to nine times on Windows.
 func setModTime(t *testing.T, path string, mtime time.Time) {
 	t.Helper()
 	if err := retrySharing(func() error { return os.Chtimes(path, mtime, mtime) }); err != nil {
@@ -427,7 +445,10 @@ func setModTime(t *testing.T, path string, mtime time.Time) {
 	}
 }
 
-// dirNames returns the names of the entries of dir.
+// dirNames returns the names of the entries of dir, as a set. Fails the
+// test when dir cannot be read.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries.
 func dirNames(t *testing.T, dir string) map[string]bool {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

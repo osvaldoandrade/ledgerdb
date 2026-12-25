@@ -10,8 +10,17 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// watchTestTimeout bounds every wait of the watch tests: long enough for a
+// loaded machine, short enough that a loop that blocks fails its test
+// instead of hanging until the go test timeout.
 const watchTestTimeout = 5 * time.Second
 
+// openWatchTestClient returns a client opened with Open, sidecar open and no
+// watch running, on a new sharded/append repository without remote, whose
+// watch syncs every millisecond and reports every sync. The caller closes
+// it: some tests check Close itself. It fails the test when Open fails.
+//
+// Time: O(1) | Space: O(1): a fixed set of files, and the sidecar's.
 func openWatchTestClient(t *testing.T) *Client {
 	t.Helper()
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
@@ -26,6 +35,11 @@ func openWatchTestClient(t *testing.T) *Client {
 	return client
 }
 
+// watchReturnsWithin runs fn on a goroutine of its own and returns its
+// error, or fails the test with t.Fatalf, naming what, when fn has not
+// returned within watchTestTimeout: a blocked watch then fails the test
+// instead of hanging it. A goroutine that never returns is left behind,
+// which only happens in a test that has already failed.
 func watchReturnsWithin(t *testing.T, what string, fn func() error) error {
 	t.Helper()
 	done := make(chan error, 1)
@@ -39,8 +53,11 @@ func watchReturnsWithin(t *testing.T, what string, fn func() error) error {
 	}
 }
 
-// Reproduces B7: nobody reads WatchResults, so the loop used to block forever
-// on its second send, and Close (StopIndexWatch) then waited for it forever.
+// TestCloseWithUnreadWatchResultsReturnsPromptly reproduces the bug fixed in
+// #129 (the Go SDK index watch): nobody reads WatchResults, so the loop used
+// to block forever on its second send, and Close (StopIndexWatch) then
+// waited for it forever. Close must return within the timeout and close the
+// channels, so a consumer ranging over them ends.
 func TestCloseWithUnreadWatchResultsReturnsPromptly(t *testing.T) {
 	client := openWatchTestClient(t)
 	if err := client.StartIndexWatch(context.Background()); err != nil {
@@ -65,6 +82,10 @@ func TestCloseWithUnreadWatchResultsReturnsPromptly(t *testing.T) {
 	}
 }
 
+// TestStopIndexWatchIsIdempotentAndRestartable checks, three times over,
+// that a second StartIndexWatch fails with ErrWatchRunning while a watch
+// runs, that StopIndexWatch returns promptly and can be called twice, and
+// that a stopped watch can be started again.
 func TestStopIndexWatchIsIdempotentAndRestartable(t *testing.T) {
 	client := openWatchTestClient(t)
 	defer func() { _ = client.Close() }()
@@ -85,8 +106,9 @@ func TestStopIndexWatchIsIdempotentAndRestartable(t *testing.T) {
 	}
 }
 
-// A watch whose parent context was canceled is over; starting a new one must
-// not report ErrWatchRunning.
+// TestStartIndexWatchAfterParentContextCanceled checks that a watch whose
+// parent context was canceled is over: its channels close, and starting a
+// new one must not report ErrWatchRunning.
 func TestStartIndexWatchAfterParentContextCanceled(t *testing.T) {
 	client := openWatchTestClient(t)
 	defer func() { _ = client.Close() }()
@@ -110,6 +132,10 @@ func TestStartIndexWatchAfterParentContextCanceled(t *testing.T) {
 	}
 }
 
+// TestConcurrentWatchControlIsRaceFree runs StartIndexWatch, WatchResults,
+// WatchErrors and StopIndexWatch from eight goroutines at once, five times
+// each, then Close: under -race it fails on an unguarded access to the
+// watch, and without it on a deadlock between the client's two locks.
 func TestConcurrentWatchControlIsRaceFree(t *testing.T) {
 	client := openWatchTestClient(t)
 	var wg sync.WaitGroup

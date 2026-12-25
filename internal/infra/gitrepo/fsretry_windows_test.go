@@ -9,8 +9,13 @@ import (
 	"time"
 )
 
-// Go opens files without FILE_SHARE_DELETE: while a reader holds the ref
-// open, renaming the lock onto it fails until the reader closes it.
+// TestRenameSharedWaitsForAReaderToClose checks that renameShared retries
+// until a reader of the ref lets go. Go opens files without
+// FILE_SHARE_DELETE: while a reader holds the ref open, renaming the lock
+// onto it fails until the reader closes it, here after 30 ms, on a
+// goroutine of the test. The ref must then hold the lock's content. Without
+// the retries a write on Windows would fail whenever another process reads
+// main at the wrong moment.
 func TestRenameSharedWaitsForAReaderToClose(t *testing.T) {
 	dir := t.TempDir()
 	lock, ref := filepath.Join(dir, "main.lock"), filepath.Join(dir, "main")

@@ -17,6 +17,10 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 )
 
+// requireGit skips the calling test or benchmark when git is not on PATH:
+// the fixtures that use it are written by git itself.
+//
+// Time: O(d) | Space: O(1), where d is the number of directories on PATH.
 func requireGit(t testing.TB) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -24,6 +28,13 @@ func requireGit(t testing.TB) {
 	}
 }
 
+// runGit runs git with args in dir, stdin as its input, and returns what it
+// printed on stdout. The system and global configuration are ignored and
+// the author and committer are fixed, so what git writes does not depend on
+// the machine. It fails the test, with git's stderr, when git fails.
+//
+// Time: O(g) | Space: O(o), where g is the work of the git command and o
+// the size of its output.
 func runGit(t testing.TB, dir string, stdin io.Reader, args ...string) []byte {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -44,7 +55,13 @@ func runGit(t testing.TB, dir string, stdin io.Reader, args ...string) []byte {
 
 // fastImportHistory writes commits that rewrite the same JSON documents again
 // and again in a sharded tree, so packs end up full of deep delta chains for
-// trees and blobs, like a LedgerDB repository.
+// trees and blobs, like a LedgerDB repository. Each commit rewrites a third
+// of the docs documents; the first one continues the branch main from the
+// commit from, unless from is empty. The commit times are fixed, so the
+// same arguments give the same objects. It fails the test when git does.
+//
+// Time: O(c·d) | Space: O(c·d), plus git fast-import's work, where c is
+// commits and d is docs (each document is about 2 KiB).
 func fastImportHistory(t testing.TB, dir string, commits, docs int, from string) {
 	t.Helper()
 	var stream bytes.Buffer
@@ -73,6 +90,11 @@ func fastImportHistory(t testing.TB, dir string, commits, docs int, from string)
 	runGit(t, dir, &stream, "fast-import", "--quiet")
 }
 
+// newRepo returns an empty bare repository, whose branch is main, in a
+// directory the test removes when it ends. It skips the test when git is
+// not installed.
+//
+// Time: O(1) | Space: O(1), plus git init.
 func newRepo(t testing.TB) string {
 	t.Helper()
 	requireGit(t)
@@ -81,12 +103,16 @@ func newRepo(t testing.TB) string {
 	return dir
 }
 
+// catObject is an object as git cat-file prints it: its type and content.
 type catObject struct {
 	typ  plumbing.ObjectType
 	data []byte
 }
 
-// allObjects reads every object of the repository through git cat-file.
+// allObjects reads every object of the repository through git cat-file,
+// keyed by id. It fails the test on output it cannot parse.
+//
+// Time: O(B) | Space: O(B), where B is the total size of the objects.
 func allObjects(t testing.TB, dir string) map[plumbing.Hash]catObject {
 	t.Helper()
 	out := runGit(t, dir, nil, "cat-file", "--batch-all-objects", "--batch")
@@ -121,6 +147,14 @@ func allObjects(t testing.TB, dir string) map[plumbing.Hash]catObject {
 	return objects
 }
 
+// countDeltas counts the OFS_DELTA and REF_DELTA entries of every pack of
+// the repository at dir, reading each entry's header with the package's own
+// parser at the offsets git show-index lists. It proves that a fixture
+// holds the kind of delta its test is about, and fails the test when a pack
+// cannot be read.
+//
+// Time: O(n) | Space: O(n), plus one git show-index per pack, where n is
+// the number of entries of the largest pack.
 func countDeltas(t testing.TB, dir string) (ofs, ref int) {
 	t.Helper()
 	packs, _ := filepath.Glob(filepath.Join(dir, "objects", "pack", "*.pack"))
@@ -156,6 +190,13 @@ func countDeltas(t testing.TB, dir string) (ofs, ref int) {
 	return ofs, ref
 }
 
+// runGitShowIndex returns the pack offset of every entry of the index idx,
+// in the order git show-index prints them (by id). It keeps the offsets
+// alone, unlike charGitShowIndex, which returns whole entries and checks
+// the shape of each line: its callers only read the entry headers there.
+//
+// Time: O(n) | Space: O(n), plus git show-index, where n is the number of
+// entries.
 func runGitShowIndex(t testing.TB, dir string, idx []byte) []int64 {
 	t.Helper()
 	out := runGit(t, dir, bytes.NewReader(idx), "show-index")
@@ -171,7 +212,14 @@ func runGitShowIndex(t testing.TB, dir string, idx []byte) []int64 {
 	return offsets
 }
 
-func checkAllObjects(t *testing.T, dir string, r *Reader, want map[plumbing.Hash]catObject) {
+// checkAllObjects fails the test unless r returns every object of want with
+// its type, content and id, and Has finds each one, and unless an id that
+// is not stored is ErrNotFound for Object and false for Has. It also
+// rehashes every object, which the reader itself does not do.
+//
+// Time: O(B) | Space: O(1), plus the reader's lookups, where B is the total
+// size of the objects of want.
+func checkAllObjects(t *testing.T, r *Reader, want map[plumbing.Hash]catObject) {
 	t.Helper()
 	for h, obj := range want {
 		got, err := r.Object(h)
@@ -198,6 +246,9 @@ func checkAllObjects(t *testing.T, dir string, r *Reader, want map[plumbing.Hash
 	}
 }
 
+// TestReaderMatchesGitWithOffsetDeltas checks every object of a delta-heavy
+// pack of OFS_DELTA entries (deep chains of trees and blobs, like a
+// LedgerDB repository) against git cat-file.
 func TestReaderMatchesGitWithOffsetDeltas(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 120, 30, "")
@@ -210,9 +261,12 @@ func TestReaderMatchesGitWithOffsetDeltas(t *testing.T) {
 	want := allObjects(t, dir)
 	r := NewReader(filepath.Join(dir, "objects"))
 	defer func() { _ = r.Close() }()
-	checkAllObjects(t, dir, r, want)
+	checkAllObjects(t, r, want)
 }
 
+// TestReaderMatchesGitWithRefDeltas does the same for a pack whose deltas
+// name their bases by id (REF_DELTA), as git writes them with
+// repack.useDeltaBaseOffset turned off.
 func TestReaderMatchesGitWithRefDeltas(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 80, 20, "")
@@ -224,16 +278,20 @@ func TestReaderMatchesGitWithRefDeltas(t *testing.T) {
 	want := allObjects(t, dir)
 	r := NewReader(filepath.Join(dir, "objects"))
 	defer func() { _ = r.Close() }()
-	checkAllObjects(t, dir, r, want)
+	checkAllObjects(t, r, want)
 }
 
+// TestReaderSearchesEveryPackAndRescans checks that the reader follows the
+// pack directory: a pack written after its first scan is found on the miss
+// that follows, a full repack that deletes the old packs is followed, and
+// Close only drops the open files, which the next lookup opens again.
 func TestReaderSearchesEveryPackAndRescans(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 40, 12, "")
 	runGit(t, dir, nil, "repack", "-adf", "--quiet")
 	r := NewReader(filepath.Join(dir, "objects"))
 	defer func() { _ = r.Close() }()
-	checkAllObjects(t, dir, r, allObjects(t, dir))
+	checkAllObjects(t, r, allObjects(t, dir))
 
 	// A second pack written after the reader scanned: found on the miss.
 	head := strings.TrimSpace(string(runGit(t, dir, nil, "rev-parse", "refs/heads/main")))
@@ -242,22 +300,23 @@ func TestReaderSearchesEveryPackAndRescans(t *testing.T) {
 	if packs, _ := filepath.Glob(filepath.Join(dir, "objects", "pack", "*.pack")); len(packs) < 2 {
 		t.Fatalf("want several packs, have %d", len(packs))
 	}
-	checkAllObjects(t, dir, r, allObjects(t, dir))
+	checkAllObjects(t, r, allObjects(t, dir))
 
 	// Everything consolidated (old packs deleted): the reader follows.
 	runGit(t, dir, nil, "repack", "-adf", "--quiet")
-	checkAllObjects(t, dir, r, allObjects(t, dir))
+	checkAllObjects(t, r, allObjects(t, dir))
 
 	// Close drops the files; the reader reopens on demand.
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	checkAllObjects(t, dir, r, allObjects(t, dir))
+	checkAllObjects(t, r, allObjects(t, dir))
 }
 
-// A repack deletes a pack whose index the reader has open but whose data it
-// never opened: the lookup finds the object through the open index, fails to
-// open the pack, and must look again in the packs that replaced it.
+// TestReaderRecoversFromPackDeletedAfterItsIndexWasRead covers a repack that
+// deletes a pack whose index the reader has open but whose data it never
+// opened: the lookup finds the object through the open index, fails to open
+// the pack, and must look again in the packs that replaced it.
 func TestReaderRecoversFromPackDeletedAfterItsIndexWasRead(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 10, 4, "")
@@ -299,14 +358,15 @@ func TestReaderRecoversFromPackDeletedAfterItsIndexWasRead(t *testing.T) {
 	}
 	_ = os.Remove(oldBase + ".idx")
 
-	checkAllObjects(t, dir, r, want)
+	checkAllObjects(t, r, want)
 }
 
-// Two compactions run while one lookup does: the first replaces the pack the
-// reader listed, the second replaces the pack its rescan found. Compaction
-// publishes the merged pack before deleting the old ones, so the object is
-// always in the directory, and the lookup must keep following the packs until
-// they settle instead of giving up after one rescan.
+// TestReaderFollowsCompactionsDuringOneLookup runs two compactions during
+// one lookup: the first replaces the pack the reader listed, the second
+// replaces the pack its rescan found. Compaction publishes the merged pack
+// before deleting the old ones, so the object is always in the directory,
+// and the lookup must keep following the packs until they settle instead of
+// giving up after one rescan.
 func TestReaderFollowsCompactionsDuringOneLookup(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 10, 4, "")
@@ -348,6 +408,9 @@ func TestReaderFollowsCompactionsDuringOneLookup(t *testing.T) {
 
 // replacePack stores the pack at oldBase under newBase, then deletes it, the
 // way a compaction publishes a merged pack before removing what it merged.
+// It fails the test when a file cannot be copied or removed.
+//
+// Time: O(s) | Space: O(s), where s is the size of the pack and its index.
 func replacePack(t testing.TB, oldBase, newBase string) {
 	t.Helper()
 	for _, ext := range []string{".pack", ".idx"} {
@@ -366,6 +429,10 @@ func replacePack(t testing.TB, oldBase, newBase string) {
 	}
 }
 
+// TestReaderSampledIndexMatchesBinarySearch checks that an index switched
+// to sampled lookups, which a fixture of at least 8·sampleStride objects
+// makes it do, still finds every stored id, and finds none of the ids that
+// differ from a stored one by one in the last byte.
 func TestReaderSampledIndexMatchesBinarySearch(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 150, 90, "")
@@ -376,7 +443,7 @@ func TestReaderSampledIndexMatchesBinarySearch(t *testing.T) {
 	}
 	r := NewReader(filepath.Join(dir, "objects"))
 	defer func() { _ = r.Close() }()
-	checkAllObjects(t, dir, r, want)
+	checkAllObjects(t, r, want)
 	sampled := false
 	for _, p := range r.packs {
 		if p.idx != nil && p.idx.samples != nil {
@@ -402,6 +469,9 @@ func TestReaderSampledIndexMatchesBinarySearch(t *testing.T) {
 	}
 }
 
+// TestReaderBaseCacheEviction checks that a base cache of 16 KiB, far less
+// than the bases of deep delta chains need, still serves every object and
+// never holds more than its limit.
 func TestReaderBaseCacheEviction(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 60, 9, "")
@@ -410,12 +480,14 @@ func TestReaderBaseCacheEviction(t *testing.T) {
 	r := NewReader(filepath.Join(dir, "objects"))
 	defer func() { _ = r.Close() }()
 	r.bases = newBaseCache(16 << 10)
-	checkAllObjects(t, dir, r, want)
+	checkAllObjects(t, r, want)
 	if r.bases.size > r.bases.limit {
 		t.Fatalf("base cache holds %d bytes, limit %d", r.bases.size, r.bases.limit)
 	}
 }
 
+// TestReaderEmptyRepository checks that a repository with no pack answers
+// ErrNotFound, which the git adapter takes for "not stored".
 func TestReaderEmptyRepository(t *testing.T) {
 	dir := newRepo(t)
 	r := NewReader(filepath.Join(dir, "objects"))
@@ -424,6 +496,9 @@ func TestReaderEmptyRepository(t *testing.T) {
 	}
 }
 
+// TestReaderReportsCorruptPacks checks that damaged compressed data never
+// passes for an object: every read returns the exact object or an error
+// that IsCorrupt (or ErrUnsupported) matches, and at least one read fails.
 func TestReaderReportsCorruptPacks(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 30, 6, "")
@@ -491,6 +566,9 @@ func TestReaderReportsCorruptPacks(t *testing.T) {
 	}
 }
 
+// TestReaderRejectsTruncatedIndex checks that an index cut in half is
+// reported as corrupt, not as a missing object, which the git adapter would
+// take for "not stored".
 func TestReaderRejectsTruncatedIndex(t *testing.T) {
 	dir := newRepo(t)
 	fastImportHistory(t, dir, 5, 3, "")
@@ -511,6 +589,11 @@ func TestReaderRejectsTruncatedIndex(t *testing.T) {
 	}
 }
 
+// allObjectsFromIdx returns the ids a version 2 index lists, read straight
+// from its bytes: the count at the end of the fan-out table, then the
+// sorted ids. raw must hold the fan-out table and every id.
+//
+// Time: O(n) | Space: O(n), where n is the number of entries.
 func allObjectsFromIdx(t testing.TB, raw []byte) map[plumbing.Hash]struct{} {
 	t.Helper()
 	count := binary.BigEndian.Uint32(raw[idxHeaderLen+255*4:])
@@ -524,7 +607,12 @@ func allObjectsFromIdx(t testing.TB, raw []byte) map[plumbing.Hash]struct{} {
 }
 
 // buildIndex assembles a version 2 index for the given sorted names and
-// offsets, using the 64-bit table for offsets that need it.
+// offsets, using the 64-bit table for offsets that need it. Its CRC-32
+// table and its trailer (the checksums of the pack and of the index) are
+// zeros, unlike charIndex, which writes what git writes: its callers open
+// the index alone, and openPackIndex checks neither.
+//
+// Time: O(n) | Space: O(n), where n is len(names).
 func buildIndex(names []plumbing.Hash, offsets []int64) []byte {
 	var buf bytes.Buffer
 	buf.WriteString(idxMagic)
@@ -556,6 +644,9 @@ func buildIndex(names []plumbing.Hash, offsets []int64) []byte {
 	return buf.Bytes()
 }
 
+// TestIndexLargeOffsets checks two offsets above 4 GiB, which only the
+// 64-bit table can hold, next to a small one, and a miss between two
+// stored ids.
 func TestIndexLargeOffsets(t *testing.T) {
 	names := []plumbing.Hash{
 		plumbing.NewHash("0a00000000000000000000000000000000000000"),
@@ -583,6 +674,8 @@ func TestIndexLargeOffsets(t *testing.T) {
 	}
 }
 
+// TestIndexRejectsBadLargeOffsetEntry checks that a 31-bit entry that points
+// past the end of the 64-bit table is corruption, not a read out of range.
 func TestIndexRejectsBadLargeOffsetEntry(t *testing.T) {
 	names := []plumbing.Hash{plumbing.NewHash("1000000000000000000000000000000000000000")}
 	raw := buildIndex(names, []int64{12})
@@ -602,6 +695,10 @@ func TestIndexRejectsBadLargeOffsetEntry(t *testing.T) {
 	}
 }
 
+// TestApplyDeltaRejectsOutOfRangeCopies checks that malformed deltas
+// (copies and inserts past either end, a wrong base size, a reserved
+// opcode, a short target, a truncated copy, a target of 256 MiB that no
+// instruction builds) are refused, and that a well-formed one applies.
 func TestApplyDeltaRejectsOutOfRangeCopies(t *testing.T) {
 	base := []byte("0123456789")
 	cases := map[string][]byte{
@@ -611,7 +708,7 @@ func TestApplyDeltaRejectsOutOfRangeCopies(t *testing.T) {
 		"reserved opcode":      {10, 1, 0},                   // opcode 0
 		"short target":         {10, 3, 1, 'x'},              // produces 1 of 3 bytes
 		"truncated copy":       {10, 4, 0x91, 8},             // missing size byte
-		"oversized dst header": {10, 0xff, 0xff, 0xff, 0x7f}, // ~32 GiB target
+		"oversized dst header": {10, 0xff, 0xff, 0xff, 0x7f}, // 2^28-1 bytes, never built
 	}
 	for name, delta := range cases {
 		if _, err := applyDelta(base, delta); err == nil {
@@ -624,6 +721,9 @@ func TestApplyDeltaRejectsOutOfRangeCopies(t *testing.T) {
 	}
 }
 
+// FuzzApplyDelta feeds arbitrary bases and deltas to applyDelta: it must
+// never panic, and a delta it accepts must produce a target that is not
+// nil, even an empty one.
 func FuzzApplyDelta(f *testing.F) {
 	f.Add([]byte("0123456789"), []byte{10, 6, 0x91, 2, 3, 3, 'a', 'b', 'c'})
 	f.Add([]byte(""), []byte{0, 0})
@@ -635,6 +735,9 @@ func FuzzApplyDelta(f *testing.F) {
 	})
 }
 
+// FuzzPackHeader parses arbitrary bytes as the first entry of a pack:
+// reading its header, and inflating it when it is a whole object, must
+// never panic, whatever the bytes; errors are expected.
 func FuzzPackHeader(f *testing.F) {
 	f.Add([]byte{0x95, 0x0a, 0x78, 0x9c})
 	f.Add([]byte{0xe5, 0x80, 0x80, 0x80, 0x01, 0x05})

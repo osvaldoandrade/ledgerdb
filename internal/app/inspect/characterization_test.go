@@ -23,9 +23,13 @@ import (
 // charObjectHash is a well-formed git object id (40 hex digits).
 const charObjectHash = "8ab686eafeb1f44702738c8b0f24f2567c36da6d"
 
+// charContextKey is the key of the value a test puts in its context, to
+// recognise that context where a port receives it. An unexported type of its
+// own cannot collide with the key of any other package.
 type charContextKey struct{}
 
-// charReader records what the service asks the blob store for.
+// charReader records what the service asks the blob store for. Like the
+// other char fakes it takes no lock: one goroutine per fake.
 type charReader struct {
 	data  []byte
 	err   error
@@ -35,6 +39,8 @@ type charReader struct {
 	hash  string
 }
 
+// ReadBlob counts the call, keeps its arguments and returns the scripted
+// bytes and error.
 func (r *charReader) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]byte, error) {
 	r.calls++
 	r.ctx, r.repo, r.hash = ctx, repoPath, objectHash
@@ -49,6 +55,8 @@ type charDecoder struct {
 	data  []byte
 }
 
+// Decode counts the call, keeps data and returns the scripted transaction
+// and error.
 func (d *charDecoder) Decode(data []byte) (domain.Transaction, error) {
 	d.calls++
 	d.data = data
@@ -62,6 +70,7 @@ type charHasher struct {
 	data  []byte
 }
 
+// SumHex counts the call, keeps data and returns the scripted sum.
 func (h *charHasher) SumHex(data []byte) string {
 	h.calls++
 	h.data = data
@@ -150,8 +159,9 @@ func TestCharInspectBlobDecodesFixedTransactions(t *testing.T) {
 // TestCharInspectBlobCallsItsPorts pins what the service hands to its ports:
 // the caller's context, the absolute repository path and the trimmed object
 // hash to the reader; the blob bytes, unchanged, to both the decoder and the
-// hasher. S4 rebuilds the wiring of this service; a port that got another
-// path or other bytes would read the wrong object or print a wrong tx hash.
+// hasher. The composition root wires the ports (internal/wire,
+// Process.InspectService); a port that got another path or other bytes would
+// read the wrong object or print a wrong tx hash.
 func TestCharInspectBlobCallsItsPorts(t *testing.T) {
 	tx := domain.Transaction{TxID: "01HINSPECT", Timestamp: 7, Collection: "users", DocID: "doc", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
 	reader := &charReader{data: []byte("blob bytes")}

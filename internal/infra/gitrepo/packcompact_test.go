@@ -16,6 +16,10 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// packSizes returns one pack per size, named p0, p1, ... and in the order
+// given: selectGeometricRollup looks only at the sizes.
+//
+// Time: O(n) | Space: O(n), where n is len(sizes).
 func packSizes(sizes ...int64) []packOnDisk {
 	packs := make([]packOnDisk, len(sizes))
 	for i, size := range sizes {
@@ -24,6 +28,13 @@ func packSizes(sizes ...int64) []packOnDisk {
 	return packs
 }
 
+// TestSelectGeometricRollup pins which packs a compaction merges, as git's
+// geometric repack does: the smallest packs up to where a progression of
+// factor 2 breaks, the rollup growing into the next pack while that pack is
+// smaller than twice the rollup; never a pack of compactMaxPackBytes or more;
+// and nothing when the packs already progress or there is only one. It keeps
+// the number of packs logarithmic in the number of writes without rewriting
+// the big packs at every write.
 func TestSelectGeometricRollup(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -46,6 +57,14 @@ func TestSelectGeometricRollup(t *testing.T) {
 }
 
 // writeDocs performs n puts of a few documents with the given store.
+//
+// The puts go through the put service in the append mode, round robin over
+// the seven documents <prefix>-0 to <prefix>-6 of users, with 160 to 256
+// bytes of padding in each body: each put stores one pack, and compactions
+// run as they come due. Fails the test with t.Fatalf on a write error.
+//
+// Time: O(n·w) | Space: O(1), where w is the cost of one write, compaction
+// included.
 func writeDocs(t *testing.T, ctx context.Context, store *Store, repoDir string, n int, prefix string) {
 	t.Helper()
 	put := newTestPutService(store, domain.HistoryModeAppend)
@@ -58,6 +77,13 @@ func writeDocs(t *testing.T, ctx context.Context, store *Store, repoDir string, 
 	}
 }
 
+// TestWritesKeepPackCountBounded checks that inline compaction bounds the
+// packs a long run of writes leaves: after 200 writes, each of which stores
+// a pack, fewer than compactTriggerPacks+12 remain; no temporary file stays,
+// git verifies every pack, fsck passes, and every revision of every
+// document reads through the cached handle and through a fresh one. A
+// reader searches the index of every pack, so unbounded packs would make
+// every lookup slower.
 func TestWritesKeepPackCountBounded(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
@@ -100,6 +126,13 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	}
 }
 
+// TestMergePacksResolvesDeltaEntries checks mergePacks on a pack git made,
+// full of deltas, next to LedgerDB's own packs of whole objects: the merged
+// pack holds every object, git verifies it, fsck passes, and in synced mode
+// the merge writes out the pack and its index and issues two barriers, so
+// that the rename into place is ordered before the old packs are deleted.
+// Compaction must read packs it did not write: a user's git gc or repack
+// makes delta packs.
 func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
@@ -151,6 +184,11 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	}
 }
 
+// allObjectIDs returns the id of every object of the repository, loose or
+// packed, as a set (git cat-file --batch-all-objects). Fails the test when
+// git fails.
+//
+// Time: O(o) | Space: O(o), where o is the number of objects.
 func allObjectIDs(t *testing.T, repoDir string) map[string]bool {
 	t.Helper()
 	out, err := exec.Command("git", "-C", repoDir, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").Output()
@@ -164,6 +202,11 @@ func allObjectIDs(t *testing.T, repoDir string) map[string]bool {
 	return ids
 }
 
+// TestMergePacksRejectsCorruptEntries checks that mergePacks verifies the
+// CRC of every entry it copies: one byte flipped inside an entry fails the
+// merge with a CRC error, leaves no temporary file and leaves the packs as
+// they were. Copying the entry would carry the corruption into the merged
+// pack, and the merge would then delete the pack it came from.
 func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
@@ -285,6 +328,9 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 	}
 }
 
+// TestEncodePackRejectsDuplicates checks that encodePack refuses an object
+// listed twice: a pack index names each object once, and a duplicate would
+// mean the batch staged an object twice.
 func TestEncodePackRejectsDuplicates(t *testing.T) {
 	obj := packObject{hash: plumbing.ComputeHash(plumbing.BlobObject, []byte("x")), typ: plumbing.BlobObject, data: []byte("x")}
 	if _, err := encodePack([]packObject{obj, obj}); err == nil {
@@ -292,6 +338,12 @@ func TestEncodePackRejectsDuplicates(t *testing.T) {
 	}
 }
 
+// TestBackgroundCompactionBoundsPacks checks compaction on the runtime's
+// goroutine, which the SDK and serve turn on (SetBackgroundCompaction):
+// after 120 writes and WaitBackgroundCompaction the packs are bounded as
+// inline compaction bounds them, fsck passes and every revision reads back.
+// The cleanup waits for the compactions before it switches back, so none
+// outlives the test.
 func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	requireGit(t)
 	testRuntime.SetBackgroundCompaction(true)
@@ -319,6 +371,10 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	}
 }
 
+// TestObjectIDMatchesGit checks that objectID, the plain SHA-1 a batch uses
+// to check that a staged object's content matches its id, gives git's id
+// (plumbing.ComputeHash) for blobs, trees and commits of empty, small and
+// large content. A different id would make the batch refuse every object.
 func TestObjectIDMatchesGit(t *testing.T) {
 	for _, typ := range []plumbing.ObjectType{plumbing.BlobObject, plumbing.TreeObject, plumbing.CommitObject} {
 		for _, content := range [][]byte{nil, []byte("x"), []byte(strings.Repeat("ledger ", 5000))} {
@@ -329,6 +385,11 @@ func TestObjectIDMatchesGit(t *testing.T) {
 	}
 }
 
+// TestListPacksSkipsKeptAndCruftPacks checks that compaction lists only
+// plain packs: a pack with a .keep, a cruft pack (.mtimes: unreachable
+// objects with their own expiry times, which a merge would reset) and a
+// promisor pack are left out, so a merge never undoes what git keeps them
+// apart for.
 func TestListPacksSkipsKeptAndCruftPacks(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"a", "b", "c", "d"} {

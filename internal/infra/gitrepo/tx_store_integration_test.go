@@ -14,6 +14,10 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
+// TestPutTxAndReadBack checks the smallest round trip of the store: a
+// transaction written with PutTx reads back through each read of the
+// doc.ReadStore port, LoadStreamHead returning its content hash, LoadHeadTx
+// and LoadStreamTxs its exact bytes. Every use case relies on it.
 func TestPutTxAndReadBack(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -60,6 +64,10 @@ func TestPutTxAndReadBack(t *testing.T) {
 	}
 }
 
+// TestListDocStreams checks that ListDocStreams returns the stream path of
+// every document written, across collections, once each and sorted.
+// Integrity checks, stats, snapshot compaction and truncate plans enumerate
+// documents through it: a stream it missed would hide a document from them.
 func TestListDocStreams(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -110,6 +118,9 @@ func TestListDocStreams(t *testing.T) {
 	}
 }
 
+// TestReadBlob checks that ReadBlob returns a blob by its hex object id: the
+// transaction blob found in main's tree reads back byte for byte. `ledgerdb
+// inspect` reads transactions through it.
 func TestReadBlob(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -155,6 +166,17 @@ func TestReadBlob(t *testing.T) {
 	}
 }
 
+// writeTx encodes tx as TxV3 and writes it with PutTx at its stream path in
+// the sharded layout, without a state entry or an expected head: the plain
+// write most tests of this package put documents with. It returns the stream
+// path, the SHA-256 of the transaction (the next transaction's ParentHash)
+// and its bytes.
+//
+// Requires: a repository at repoPath made by Init. Fails the test with
+// t.Fatalf when encoding or the write fails.
+//
+// Time: O(x + w) | Space: O(x), where x is the size of the transaction and
+// w the cost of one write through the store (PutTx).
 func writeTx(t testing.TB, ctx context.Context, store *Store, repoPath string, tx domain.Transaction) (string, string, []byte) {
 	t.Helper()
 

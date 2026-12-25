@@ -15,18 +15,17 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// runCLI executes the real command tree in-process.
-func runCLI(t *testing.T, args ...string) (string, error) {
-	t.Helper()
-	root := newTestRootCmd()
-	var stdout, stderr bytes.Buffer
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-	root.SetArgs(args)
-	err := root.ExecuteContext(context.Background())
-	return stdout.String(), err
-}
-
+// initCLIRepo creates a sharded, append-mode repository with ledgerdb init
+// (runCLI, a process of its own) in a new temporary directory of t, and
+// returns its path. It fails the test when init fails.
+//
+// Unlike cliInitRepoForTest it clears LEDGERDB_DURABILITY and sets
+// LEDGERDB_AUTO_SYNC=false for the rest of the test (t.Setenv, so the test
+// must not be parallel), so that the developer's shell cannot change what
+// the later writes of the test do: TestDurabilityFlagIsValidatedOnWrite
+// checks the durability they get and sets the variable itself.
+//
+// Time: O(1) | Space: O(1): one init, which writes a fixed set of files.
 func initCLIRepo(t *testing.T) string {
 	t.Helper()
 	t.Setenv("LEDGERDB_DURABILITY", "")
@@ -41,14 +40,23 @@ func initCLIRepo(t *testing.T) string {
 // probeDeps stands for the dependencies of one process. It records the
 // repository of every manifest a command loads, and fails every load but the
 // one of a repository named "repl", so that a command run on it says so.
+//
+// Invariants: the embedded families are nil; a command that called any of
+// their other methods would panic, which the test relies on to prove that
+// nothing else is reached.
+// Concurrency: mu guards repos, so the probe may be shared by goroutines.
 type probeDeps struct {
 	Repository // nil: only LoadManifest is called
 	Resident   // nil: only the compaction switches are called
 
 	mu    sync.Mutex
-	repos []string
+	repos []string // the base names of the repositories loaded, in order
 }
 
+// LoadManifest records the base name of repoPath and returns the zero
+// manifest for a repository named "repl", else an error that names it.
+//
+// Time: O(l) | Space: O(l), where l is the length of repoPath.
 func (p *probeDeps) LoadManifest(_ context.Context, repoPath string) (domain.Manifest, error) {
 	name := filepath.Base(repoPath)
 	p.mu.Lock()
@@ -60,8 +68,11 @@ func (p *probeDeps) LoadManifest(_ context.Context, repoPath string) (domain.Man
 	return domain.Manifest{}, fmt.Errorf("probe deps loaded %s", name)
 }
 
+// CompactInBackground does nothing; serve calls it when it starts.
 func (*probeDeps) CompactInBackground() {}
-func (*probeDeps) WaitCompaction()      {}
+
+// WaitCompaction does nothing; serve calls it when it ends.
+func (*probeDeps) WaitCompaction() {}
 
 // TestCommandsRunInTheProcessOfTheirInvocation pins how the dependencies of
 // the composition root reach the commands: runInvocation hands the Deps of
@@ -107,6 +118,12 @@ func TestCommandsRunInTheProcessOfTheirInvocation(t *testing.T) {
 	}
 }
 
+// TestDurabilityFlagIsValidatedOnWrite checks where --durability is
+// checked: a write with a value that does not exist fails with
+// domain.ErrInvalidDurability, naming the value and the accepted ones, and
+// stores nothing; the accepted values pass whatever their letter case, and
+// so does a value from LEDGERDB_DURABILITY. A durability nobody checked
+// would write with a guarantee the caller did not ask for.
 func TestDurabilityFlagIsValidatedOnWrite(t *testing.T) {
 	repo := initCLIRepo(t)
 
@@ -193,6 +210,10 @@ func TestStateReadersAcceptDedupedStateTxs(t *testing.T) {
 	}
 }
 
+// TestMaintenanceGCDefaultsToGitPruneExpiry checks that maintenance gc
+// passes no --prune of its own by default, so git applies its own expiry
+// (two weeks), which keeps the objects of in-flight writes from other tools,
+// and that the help of the flag says so and offers "now".
 func TestMaintenanceGCDefaultsToGitPruneExpiry(t *testing.T) {
 	root := newTestRootCmd()
 	gc, _, err := root.Find([]string{"maintenance", "gc"})

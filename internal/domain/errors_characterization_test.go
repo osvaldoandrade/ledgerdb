@@ -7,11 +7,15 @@ import (
 	"testing"
 )
 
-// TestSyncSentinelTexts pins the text of the errors of errors.go and that
-// they are four distinct values. The CLI prints the texts and maps the values
-// to exit codes, and the SDK hands them to its callers, so a refactor that
-// reworded one or made two of them match would change what a script that
-// drives `ledgerdb sync` sees.
+// TestSyncSentinelTexts pins the text of four errors of errors.go,
+// ErrHeadChanged, ErrSyncConflict, ErrRemoteChanged and
+// ErrInvalidConflictPolicy, and that they are distinct values. The CLI
+// prints the texts and maps the values to exit codes, and the SDK hands them
+// to its callers, so a refactor that reworded one or made two of them match
+// would change what a script that drives `ledgerdb sync` sees. The other
+// sentinels of errors.go (ErrRefChanged, ErrRepoBusy, ErrFormatAmbiguous,
+// ErrInvalidPrune, ErrInvalidSQL) are pinned by the tests of the adapters
+// that return them.
 func TestSyncSentinelTexts(t *testing.T) {
 	tests := []struct {
 		name string
@@ -72,7 +76,11 @@ const (
 	conflictAmendTip = "; history mode amend makes commits without parent, so every update of a document the remote already has conflicts: use append mode for a repository that syncs"
 )
 
-// userConflicts returns n conflicts, users/u1 to users/u<n>.
+// userConflicts returns n conflicts, users/u1 to users/u<n>, each with the
+// stream path the sync always sets; a new slice on every call, so a test can
+// compare the conflicts of an error with a fresh copy.
+//
+// Time: O(n) | Space: O(n).
 func userConflicts(n int) []SyncConflict {
 	conflicts := make([]SyncConflict, n)
 	for i := range conflicts {
