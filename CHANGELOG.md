@@ -51,8 +51,10 @@ is called out under **Storage contract**.
 ### Deprecated
 
 - `ledgerdb_cas_retries_observed_total` is always 0: `index watch` writes
-  nothing, so it has no CAS retries to observe. Its help text says so, and
-  it will be removed in a later minor release (#151).
+  nothing, so it has no CAS retries to observe (#151). Its help text says
+  so and names v0.5.0 (#159), the first release the deprecation policy lets
+  remove it: deprecated in 0.3, kept through 0.4. A writer whose attempts
+  run out still exits 4 with `"retryable": true`.
 
 ### Fixed
 
