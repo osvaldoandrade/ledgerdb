@@ -6,10 +6,13 @@ import "github.com/spf13/cobra"
 // without running it. The CLI reference generator (internal/tools/clidoc)
 // renders it; the ledgerdb binary itself never calls it.
 //
-// Flag defaults that come from LEDGERDB_* environment variables reflect the
-// environment at the time of the call.
 // Guarantees: the tree is built on the zero Deps, which is enough because
-// building a tree calls no dependency; running a command of it panics.
+// building a tree calls no dependency; running a command of it panics. Flag
+// defaults that come from LEDGERDB_* environment variables reflect the
+// environment at the time of the call.
+// Concurrency: each call builds a tree of its own; the caller owns it.
+//
+// Time: O(c) | Space: O(c), where c is the number of commands and flags.
 func CommandTree() *cobra.Command {
 	return newRootCmd(Deps{})
 }

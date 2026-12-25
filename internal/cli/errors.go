@@ -3,7 +3,6 @@ package cli
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
@@ -19,11 +18,15 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// ErrorKind names the class of a failure in the error JSON ("kind") and in
-// the text prefix "Error (<kind>)".
+// ErrorKind names the class of a failure: the "kind" of the error JSON and
+// the text prefix "Error (<kind>)". The CLI reference lists the kinds and the
+// SDKs that drive the CLI match them, so their texts never change.
 type ErrorKind string
 
-// The kinds of failure; the CLI reference documents them.
+// The kinds of failure: a fault of LedgerDB or of what it runs on (the file
+// system, git, a remote), a mistake of the caller, something that does not
+// exist, and a state of the repository that stops the operation (a concurrent
+// writer, a sync conflict, a broken chain).
 const (
 	KindInternal   ErrorKind = "internal"
 	KindValidation ErrorKind = "validation"
@@ -31,8 +34,9 @@ const (
 	KindConflict   ErrorKind = "conflict"
 )
 
-// The exit codes of a failure; the CLI reference documents them. doctor
-// reuses 1 and 2 for its warn and critical reports.
+// The exit codes of a failure, one per kind; the CLI reference documents
+// them. doctor reuses 1 and 2 for its warn and critical reports
+// (exitStatusError).
 const (
 	ExitInternal = 1
 	ExitInvalid  = 2
@@ -41,14 +45,24 @@ const (
 )
 
 // ExitError is a failure as the CLI reports it: its exit code, its kind, the
-// message printed, and what the error JSON adds.
+// message printed, and what the error JSON adds. A command returns one to
+// choose its exit code and kind itself; NormalizeError makes one of any other
+// error.
 //
-// Invariants: a Code of 0 is read as ExitInternal by NormalizeError.
+// Invariants: a Code of 0 is read as ExitInternal by NormalizeError, and
+// writeCLIError writes nothing for it. It has no Unwrap, so errors.Is does
+// not match Err through it: an ExitError is reported by its own fields,
+// whatever it wraps.
 type ExitError struct {
-	Code    int
-	Kind    ErrorKind
+	// Code is the exit code of the process.
+	Code int
+	// Kind is "" only for an error a command built without one: its text
+	// line then starts with "Error" alone.
+	Kind ErrorKind
+	// Message, when set, is printed instead of the text of Err.
 	Message string
-	Err     error
+	// Err is the failure, whose text is the message otherwise.
+	Err error
 	// Retryable reports that running the same command again can succeed
 	// without changing anything: lock contention or a ref that moved under a
 	// concurrent writer. Conflicts that need a decision are not retryable.
@@ -63,27 +77,31 @@ func (e ExitError) Error() string {
 	return errorMessage(e)
 }
 
-// errorClass is how the CLI reports the errors of a group of sentinels: the
-// exit code, the kind, whether running the same command again can succeed,
-// and, for sync conflicts, the structured details of the error JSON.
+// errorClass is how the CLI reports the errors that match one of a group of
+// sentinels: the exit code, the kind, whether running the same command again
+// can succeed, and, for sync conflicts, the structured details of the error
+// JSON.
+//
+// Invariants: sentinels holds the addresses of package-level sentinel
+// errors, which their packages never reassign.
 type errorClass struct {
 	code      int
 	kind      ErrorKind
 	retryable bool
-	details   func(error) any
+	details   func(error) any // nil: the error JSON has no "details"
 	sentinels []*error
 }
 
 // errorClasses classifies errors by the sentinels of the domain, of the use
 // cases and of the CLI itself, in order: the first class with a sentinel
 // that errors.Is matches decides, so an error that wraps two sentinels gets
-// the class listed first. It is never written.
+// the class listed first.
 //
+// Invariants: never written.
 // Why only sentinels: the adapters wrap their failures so that errors.Is
 // matches a domain error (a lost compare-and-swap on a ref matches
 // domain.ErrRefChanged, invalid SQL domain.ErrInvalidSQL), so the driving
 // adapter never names the errors of a driven one.
-//
 // Why it holds the addresses of the sentinels and not their values: an
 // address is known when the program is linked, so the linker writes the
 // whole table into the binary and nothing runs for it at start-up. Values
@@ -165,20 +183,22 @@ var errorClasses = []errorClass{
 	}},
 }
 
-// NormalizeError returns how the CLI reports err: an ExitError err already
-// is (with a Code of 0 read as ExitInternal), else the class of the first
+// NormalizeError returns how the CLI reports err: the ExitError err is or
+// wraps (with a Code of 0 read as ExitInternal), else the class of the first
 // sentinel of errorClasses that err matches, else a validation error for an
 // invocation mistake (isUsageError), else an internal error. The zero
 // ExitError, with Code 0, stands for a nil err.
 //
-// Guarantees: Err is err itself, so the message is err's text.
+// Guarantees: the result of a classified error has Err set to err itself, so
+// its message is err's text.
 // Concurrency: pure; safe from any goroutine.
 //
-// Time: O(s·w) | Space: O(1), where s is the number of sentinels of the
-// table and w the depth of err's wrapping, which each errors.Is walks.
+// Time: O(s·w) | Space: O(1), plus the details of a sync conflict, where s is
+// the number of sentinels of the table and w the depth of err's wrapping,
+// which each errors.Is walks.
 func NormalizeError(err error) ExitError {
 	if err == nil {
-		return ExitError{Code: 0}
+		return ExitError{}
 	}
 	var exitErr ExitError
 	if errors.As(err, &exitErr) {
@@ -208,26 +228,32 @@ func NormalizeError(err error) ExitError {
 // ExitCode returns the exit code the CLI ends with for err, 0 for nil.
 //
 // Concurrency: pure; safe from any goroutine.
+//
+// Time: see NormalizeError.
 func ExitCode(err error) int {
-	if err == nil {
-		return 0
-	}
 	return NormalizeError(err).Code
 }
 
 // writeCLIError writes exitErr to w the way the CLI reports a failure: with
 // asJSON one indented JSON object {"code", "kind", "message", "retryable",
-// "details"}, else the line "Error (<kind>): <message>", whose prefix is red
-// on a terminal. A Code of 0 writes nothing.
+// "details"} (details only when set), else the line "Error (<kind>):
+// <message>", whose prefix is red on a terminal. A Code of 0 writes nothing.
 //
-// Errors: the writer's.
+// Guarantees: one write to w.
+// Errors: the writer's; encoding/json's for details it cannot encode.
+//
+// Time: O(m + d) | Space: O(m + d), plus a stat system call for a text line
+// to a file, where m is the length of the message and d the size of the
+// details.
 func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 	if exitErr.Code == 0 {
 		return nil
 	}
 	message := errorMessage(exitErr)
 	if asJSON {
-		payload := struct {
+		encoder := json.NewEncoder(w)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(struct {
 			Code      int    `json:"code"`
 			Kind      string `json:"kind"`
 			Message   string `json:"message"`
@@ -239,19 +265,13 @@ func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 			Message:   message,
 			Retryable: exitErr.Retryable,
 			Details:   exitErr.Details,
-		}
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		})
 	}
-
-	ui := newRenderer(w, false)
 	prefix := "Error"
 	if exitErr.Kind != "" {
-		prefix = fmt.Sprintf("Error (%s)", exitErr.Kind)
+		prefix += " (" + string(exitErr.Kind) + ")"
 	}
-	prefix = ui.err(prefix)
-	_, err := fmt.Fprintf(w, "%s: %s\n", prefix, message)
+	_, err := io.WriteString(w, newRenderer(w, false).err(prefix)+": "+message+"\n")
 	return err
 }
 
@@ -267,7 +287,9 @@ func errorMessage(exitErr ExitError) string {
 	return "unknown error"
 }
 
-// syncConflictDetailsOutput is the error JSON "details" of a sync conflict.
+// syncConflictDetailsOutput is the "details" of the error JSON of a sync
+// conflict: the documents both sides changed, the ref that preserves the
+// local commits, and the two heads.
 type syncConflictDetailsOutput struct {
 	Docs         []syncConflictOutput `json:"docs"`
 	ConflictsRef string               `json:"conflicts_ref,omitempty"`
@@ -276,7 +298,8 @@ type syncConflictDetailsOutput struct {
 }
 
 // syncConflictOutput is one conflicting document in the JSON of sync and of
-// its error.
+// its error: its collection and id when its path names them, and the path of
+// its stream.
 type syncConflictOutput struct {
 	Collection string `json:"collection,omitempty"`
 	DocID      string `json:"doc_id,omitempty"`
@@ -284,7 +307,7 @@ type syncConflictOutput struct {
 }
 
 // toSyncConflictOutputs returns the JSON form of conflicts, an empty slice
-// (never nil) when there is none.
+// (never nil, so it encodes as []) when there is none.
 //
 // Time: O(n) | Space: O(n), where n is len(conflicts).
 func toSyncConflictOutputs(conflicts []domain.SyncConflict) []syncConflictOutput {
@@ -296,7 +319,7 @@ func toSyncConflictOutputs(conflicts []domain.SyncConflict) []syncConflictOutput
 }
 
 // syncConflictDetails returns the "details" of a sync conflict error, or nil
-// (no "details" key) for conflicts without per-document data, such as a
+// (no "details" key) for a conflict without per-document data, such as a
 // rejected push.
 //
 // Time: O(n) | Space: O(n), where n is the number of conflicts.

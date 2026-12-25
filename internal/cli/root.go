@@ -23,18 +23,20 @@ import (
 // Concurrency: a tree runs one command at a time, from one goroutine, which
 // owns its options.
 type RootOptions struct {
-	RepoPath   string
-	JSONOutput bool
-	LogLevel   string
-	LogFormat  string
-	AutoSync   bool
+	RepoPath   string // --repo: the repository, "." by default
+	JSONOutput bool   // --json: JSON on stdout, and errors as JSON on stderr
+	LogLevel   string // --log-level, as given; configure checks it
+	LogFormat  string // --log-format, as given; configure checks it
+	AutoSync   bool   // --sync: a fetch before every write and a sync after
+	// Config holds --sign, --sign-key and --durability, and the stream
+	// layout and history mode the pre-run reads from the manifest.
 	Config
 
-	deps Deps
-	log  *slog.Logger
+	deps Deps         // the dependencies of the invocation
+	log  *slog.Logger // the logger configure set up
 }
 
-// commandEntry is one command of the CLI below the root: the path of its
+// commandEntry is one command of the CLI below the root: the name of its
 // parent ("" for the root) and the constructor that builds it on the options
 // of its tree.
 type commandEntry struct {
@@ -45,15 +47,19 @@ type commandEntry struct {
 // newRootCmd builds the command tree of one invocation on deps: the root
 // command with the global flags, whose defaults come from the LEDGERDB_*
 // variables, and below it every command of the table. The root's pre-run
-// configures logging and, unless the command opts out (skipsManifest),
-// loads the manifest of --repo into the Config of the tree.
+// (preRun) configures logging and loads the manifest of --repo into the
+// Config of the tree.
 //
 // Guarantees: building calls no member of deps; every flag error of any
-// command is a usage error (exit 2).
+// command is a usage error (exit 2); the environment is read now, so --help
+// shows the defaults every command of the tree gets.
 // Concurrency: the tree belongs to the goroutine that runs it.
 // Why a table: it is the one place that lists the whole CLI. The order of the
 // entries is the order cobra adds the commands in, which decides the order
 // of "Did you mean this?" suggestions (help lists commands sorted by name).
+// Why not a package-level table: it would name the constructors of repl and
+// serve, which build trees through this function, which reads the table; Go
+// rejects that as an initialization cycle.
 //
 // Time: O(c) | Space: O(c), where c is the number of commands and flags.
 func newRootCmd(deps Deps) *cobra.Command {
@@ -71,25 +77,12 @@ func newRootCmd(deps Deps) *cobra.Command {
 		deps: deps,
 	}
 	cmd := &cobra.Command{
-		Use:           "ledgerdb",
-		Short:         "LedgerDB CLI",
-		Version:       buildinfo.ResolvedVersion(),
-		SilenceErrors: true,
-		SilenceUsage:  true,
-		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			if err := opts.configure(cmd, args); err != nil {
-				return err
-			}
-			if skipsManifest(cmd) {
-				return nil
-			}
-			manifest, err := opts.deps.Repo.LoadManifest(cmd.Context(), opts.RepoPath)
-			if err != nil {
-				return err
-			}
-			opts.StreamLayout, opts.HistoryMode = manifest.StreamLayout, manifest.HistoryMode
-			return nil
-		},
+		Use:               "ledgerdb",
+		Short:             "LedgerDB CLI",
+		Version:           buildinfo.ResolvedVersion(),
+		SilenceErrors:     true,
+		SilenceUsage:      true,
+		PersistentPreRunE: opts.preRun,
 	}
 
 	flags := cmd.PersistentFlags()
@@ -202,6 +195,28 @@ func attachCommands(root *cobra.Command, opts *RootOptions, table []commandEntry
 	root.AddCommand(built[:top]...)
 }
 
+// preRun is the pre-run of every command that has none of its own (cobra
+// runs only the nearest one): configure, then the load of the manifest of
+// --repo, whose stream layout and history mode go into the Config of the
+// tree, unless the command runs without one (skipsManifest).
+//
+// Errors: configure's; those of Repository.LoadManifest, as they are (the
+// problems of a damaged db.yaml, domain.ErrFormatAmbiguous wrapped).
+// Concurrency: see RootOptions.
+//
+// Time: O(1) | Space: O(1), plus the load of the manifest.
+func (o *RootOptions) preRun(cmd *cobra.Command, args []string) error {
+	if err := o.configure(cmd, args); err != nil || skipsManifest(cmd) {
+		return err
+	}
+	manifest, err := o.deps.Repo.LoadManifest(cmd.Context(), o.RepoPath)
+	if err != nil {
+		return err
+	}
+	o.StreamLayout, o.HistoryMode = manifest.StreamLayout, manifest.HistoryMode
+	return nil
+}
+
 // configure does what every command does before it runs, whichever pre-run
 // it has: a sign key turns signing on, and logging is configured from
 // --log-level and --log-format. The commands that must run without the
@@ -211,6 +226,8 @@ func attachCommands(root *cobra.Command, opts *RootOptions, table []commandEntry
 // Errors: a usage error for a log level or format that does not exist (see
 // configureLogger).
 // Concurrency: see RootOptions.
+//
+// Time: O(1) | Space: O(1).
 func (o *RootOptions) configure(cmd *cobra.Command, _ []string) error {
 	if strings.TrimSpace(o.SignKey) != "" {
 		o.SignCommits = true
@@ -222,6 +239,8 @@ func (o *RootOptions) configure(cmd *cobra.Command, _ []string) error {
 // fallback when it is unset or blank.
 //
 // Concurrency: reads the environment of the process; safe from any goroutine.
+//
+// Time: O(v) | Space: O(1), where v is the length of the value.
 func envDefault(key, fallback string) string {
 	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 		return value
@@ -234,34 +253,34 @@ func envDefault(key, fallback string) string {
 // blank or not a boolean ("off" is not one, and is ignored).
 //
 // Concurrency: reads the environment of the process; safe from any goroutine.
+// Why a blank value never reaches ParseBool: its error is allocated, and
+// every tree reads two variables that are usually unset.
+//
+// Time: O(v) | Space: O(1), where v is the length of the value.
 func envBoolDefault(key string, fallback bool) bool {
-	value := strings.TrimSpace(os.Getenv(key))
-	if value == "" {
-		return fallback
+	if value := envDefault(key, ""); value != "" {
+		if parsed, err := strconv.ParseBool(value); err == nil {
+			return parsed
+		}
 	}
-	parsed, err := strconv.ParseBool(value)
-	if err != nil {
-		return fallback
-	}
-	return parsed
+	return fallback
 }
 
-// skipManifestAnnotation marks commands that must run without loading the
-// repository manifest (they create repositories, inspect or repair broken
-// ones, or do not touch a repository at all).
-const skipManifestAnnotation = "ledgerdb/skip-manifest"
-
-// skipsManifest reports whether cmd (or one of its parents) opts out of the
-// manifest load performed by the root PersistentPreRunE.
+// skipsManifest reports whether cmd runs without the manifest of --repo:
+// it, or the group it belongs to, creates a repository (init, clone,
+// restore), touches none (version), or inspects or repairs one whose
+// manifest may be damaged (doctor, repair; serve loads the manifest of each
+// request instead).
 //
-// Time: O(d) | Space: O(1), where d is the depth of cmd in the tree.
+// Why by name, with the commands that have a pre-run of their own: version,
+// doctor, repair and serve install one, which cobra runs instead of preRun,
+// so either mechanism alone keeps them off the manifest.
+//
+// Time: O(d) | Space: O(1), where d is the depth of cmd below the root.
 func skipsManifest(cmd *cobra.Command) bool {
-	for c := cmd; c != nil && c.HasParent(); c = c.Parent() {
+	for c := cmd; c.HasParent(); c = c.Parent() {
 		switch c.Name() {
 		case "init", "clone", "restore", "version", "doctor", "repair", "serve":
-			return true
-		}
-		if c.Annotations[skipManifestAnnotation] == "true" {
 			return true
 		}
 	}

@@ -1,3 +1,37 @@
+// Package cli is the driving adapter of LedgerDB: the ledgerdb command line,
+// built on cobra. It turns the arguments of an invocation into calls of the
+// use cases of internal/app, and their results into the text or JSON a
+// command prints and the exit code it ends with.
+//
+// An invocation (Execute) builds a fresh command tree on the Deps it is
+// given, from the table of commands of newRootCmd. The pre-run of the root
+// configures logging and loads the manifest of --repo into the Config of the
+// tree; the command asks Deps for its use case, configured with that Config,
+// runs it and writes its output: text, styled on a terminal (renderer), or
+// JSON with --json. An error is classified by NormalizeError into an exit
+// code and a kind, and written to stderr as a line of text or a JSON object.
+//
+// Two commands run other commands in their own process: serve answers
+// requests sent as JSON Lines on stdin, and repl runs one line of commands at
+// a time. Each request or line gets a fresh command tree on the Deps of the
+// process, so all of them share its repository handles, compaction and
+// schema cache.
+//
+// Layering: the package names no driven adapter. It imports the domain, the
+// use cases, platform (the logger), buildinfo, cobra and pflag; the
+// composition root, internal/wire, implements Deps, and pkg/ledgerdb hands it
+// to Execute. internal/archtest enforces the rule.
+//
+// Errors: what a caller sees is pinned by the characterization tests and the
+// CLI reference: the exit codes (ExitInternal, ExitInvalid, ExitNotFound,
+// ExitConflict), the kinds, and the texts and JSON of every error.
+//
+// Concurrency: one invocation at a time per process: a command installs the
+// default logger of the process, and serve swaps the process's standard
+// streams. A command tree belongs to the goroutine that runs it, and so does
+// every function that takes one of its commands or its RootOptions; a
+// function that takes neither shares no state, unless its comment says what
+// it shares.
 package cli
 
 import (
@@ -8,17 +42,18 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 )
 
-// Execute runs one CLI invocation with the process arguments and standard
-// streams on deps, and returns the exit code the process ends with. Errors
-// are rendered as the CLI renders them (JSON on stderr with --json).
+// Execute runs one CLI invocation with the arguments and the standard
+// streams of the process on deps, and returns the exit code the process ends
+// with. Errors are rendered as the CLI renders them (exitCodeFor).
 //
 // Requires: deps implements every family (pkg/ledgerdb passes those of
-// internal/wire). The caller owns what deps holds and closes it afterwards.
-// Concurrency: one invocation at a time per process: commands write the
-// default logger and serve swaps the process streams.
+// internal/wire); the caller owns what deps holds and closes it afterwards.
+// Concurrency: one invocation at a time per process (see the package
+// comment).
+//
+// Time: see runInvocation.
 func Execute(deps Deps) int {
 	return runInvocation(context.Background(), invocation{Args: os.Args[1:], Deps: deps}).Code
 }
@@ -40,9 +75,11 @@ type invocation struct {
 	Deps Deps
 }
 
-// invocationResult describes how an invocation ended.
+// invocationResult describes how an invocation ended: its exit code and,
+// for serve, which decides from them whether the sidecar may be behind, the
+// command that ran and its repository.
 type invocationResult struct {
-	Code int
+	Code int // the exit code of the invocation
 	// Command is the path of the command that ran without the root name
 	// ("doc put"); empty when no subcommand was resolved.
 	Command string
@@ -61,15 +98,9 @@ type invocationResult struct {
 // the size of the command tree and a that of the arguments.
 func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	root := newRootCmd(inv.Deps)
-	if inv.Stdin != nil {
-		root.SetIn(inv.Stdin)
-	}
-	if inv.Stdout != nil {
-		root.SetOut(inv.Stdout)
-	}
-	if inv.Stderr != nil {
-		root.SetErr(inv.Stderr)
-	}
+	root.SetIn(inv.Stdin)
+	root.SetOut(inv.Stdout)
+	root.SetErr(inv.Stderr)
 	args := inv.Args
 	if args == nil {
 		// A nil slice would make cobra fall back to os.Args.
@@ -81,22 +112,31 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	}
 
 	cmd, err := root.ExecuteContextC(ctx)
-	return invocationResult{
-		Code:     exitCodeFor(root, cmd, args, err),
-		Command:  commandPathBelowRoot(root, cmd),
-		RepoPath: flagString(root, "repo"),
+	result := invocationResult{
+		Code: exitCodeFor(root, cmd, args, err),
+		// newRootCmd defines --repo, so the flag is always there.
+		RepoPath: root.PersistentFlags().Lookup("repo").Value.String(),
 	}
+	if cmd != root {
+		result.Command = strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
+	}
+	return result
 }
 
-// exitCodeFor renders err like the CLI does, on the stderr of root, and
-// returns the exit code: 0 for no error and for --help, the code of an
-// exitStatusError without printing anything, else the code of NormalizeError
-// with the error written as JSON when --json was asked for, even when cobra
-// stopped before it parsed the flag.
+// exitCodeFor renders err, the error cobra returned for cmd, like the CLI
+// does, on the stderr of root, and returns the exit code: 0 for no error,
+// the code of an exitStatusError without printing anything, else the code of
+// NormalizeError, with the error written as JSON when --json was asked for,
+// even when cobra stopped before it parsed the flag.
 //
-// Time: O(a) | Space: O(1), plus writing the error, where a is len(args).
+// Requires: cmd is the command cobra returned, never nil: root itself when
+// no subcommand was resolved. cobra answers a help request with the help and
+// a nil error.
+//
+// Time: O(a) | Space: O(1), plus NormalizeError and writeCLIError, where a
+// is len(args).
 func exitCodeFor(root, cmd *cobra.Command, args []string, err error) int {
-	if err == nil || errors.Is(err, pflag.ErrHelp) {
+	if err == nil {
 		return 0
 	}
 	var status exitStatusError
@@ -104,7 +144,7 @@ func exitCodeFor(root, cmd *cobra.Command, args []string, err error) int {
 		return status.code
 	}
 	asJSON := flagBool(root, "json")
-	if !asJSON && (cmd == nil || !cmd.Flags().Parsed() || isUsageError(err)) {
+	if !asJSON && (!cmd.Flags().Parsed() || isUsageError(err)) {
 		// cobra stopped before it could set --json (an unknown command, or a
 		// flag error ahead of --json): read it from the arguments.
 		asJSON = argsRequestJSON(args)
@@ -114,74 +154,38 @@ func exitCodeFor(root, cmd *cobra.Command, args []string, err error) int {
 	return exitErr.Code
 }
 
-// exitStatusError ends a command with a specific exit code after the command
-// already rendered its outcome on stdout (doctor: 1 = warn, 2 = critical).
-// The executor prints nothing else for it.
+// exitStatusError ends a command with a given exit code, code, after the
+// command already rendered its outcome on stdout (doctor: 1 = warn, 2 =
+// critical); reason is its text. The executor prints nothing else for it.
 type exitStatusError struct {
 	code   int
 	reason string
 }
 
 // Error returns the reason of the exit status, for callers outside the
-// executor, which still see an error.
+// executor, which still see an error (the REPL prints it as an internal
+// error).
 func (e exitStatusError) Error() string {
 	return e.reason
 }
 
-// commandPathBelowRoot returns the path of cmd without the name of root
-// ("doc put"), or "" when no subcommand was resolved.
-func commandPathBelowRoot(root, cmd *cobra.Command) string {
-	if cmd == nil || cmd == root {
-		return ""
-	}
-	return strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
-}
-
-// flagString returns the value of the flag name of cmd, persistent or local,
-// as text; "" when cmd has no such flag.
-func flagString(cmd *cobra.Command, name string) string {
-	flag := cmd.PersistentFlags().Lookup(name)
-	if flag == nil {
-		flag = cmd.Flags().Lookup(name)
-	}
-	if flag == nil {
-		return ""
-	}
-	return flag.Value.String()
-}
-
 // flagBool returns the value of the boolean flag name of cmd, looked up in
 // its local, persistent and inherited flags in that order; false when none
-// of them has it or it does not parse.
-func flagBool(cmd interface {
-	Flags() *pflag.FlagSet
-	PersistentFlags() *pflag.FlagSet
-	InheritedFlags() *pflag.FlagSet
-}, name string) bool {
-	if value, ok := getBool(cmd.Flags(), name); ok {
-		return value
-	}
-	if value, ok := getBool(cmd.PersistentFlags(), name); ok {
-		return value
-	}
-	if value, ok := getBool(cmd.InheritedFlags(), name); ok {
-		return value
-	}
-	return false
-}
-
-// getBool returns the value of the boolean flag name of flags and whether
-// flags has it as a boolean; a nil flags has none.
-func getBool(flags *pflag.FlagSet, name string) (bool, bool) {
-	if flags == nil {
-		return false, false
-	}
+// of them has it or it is not a boolean.
+//
+// Why in that order, and lazily: the inherited flags are a set cobra builds
+// when asked, so they are asked last, and only when cmd has no flag of its
+// own by that name.
+//
+// Time: O(1) | Space: O(1), unless cobra builds the inherited flags: O(f),
+// where f is the number of flags of the parents of cmd.
+func flagBool(cmd *cobra.Command, name string) bool {
+	flags := cmd.Flags()
 	if flags.Lookup(name) == nil {
-		return false, false
+		if flags = cmd.PersistentFlags(); flags.Lookup(name) == nil {
+			flags = cmd.InheritedFlags()
+		}
 	}
 	value, err := flags.GetBool(name)
-	if err != nil {
-		return false, false
-	}
-	return value, true
+	return err == nil && value
 }

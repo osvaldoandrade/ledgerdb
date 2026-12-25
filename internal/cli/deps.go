@@ -37,11 +37,11 @@ import (
 // domain.ErrInvalidDurability before the repository is touched, and a
 // command that only reads never fails because of it.
 type Config struct {
-	SignCommits  bool
-	SignKey      string
-	StreamLayout domain.StreamLayout
-	HistoryMode  domain.HistoryMode
-	Durability   domain.Durability
+	SignCommits  bool                // --sign, or on because SignKey is set
+	SignKey      string              // --sign-key: the key commits are signed with
+	StreamLayout domain.StreamLayout // flat or sharded, from the manifest
+	HistoryMode  domain.HistoryMode  // append or amend, from the manifest
+	Durability   domain.Durability   // --durability, as given
 }
 
 // Deps is everything the commands need from outside the CLI, one interface
@@ -54,21 +54,26 @@ type Config struct {
 // the root command (RootOptions.deps), every command, the trees the REPL
 // builds for its lines and the requests serve runs in-process, which
 // therefore share the process the composition root made. Building a command
-// tree calls no member, so CommandTree builds one with the zero Deps.
+// tree calls no member, so CommandTree builds one with the zero Deps. A
+// method that takes a Config returns a use case configured with it, built
+// without I/O, so a command asks for one each time it runs.
 // Concurrency: a member is called from the goroutine of the command that
 // runs, and serve runs one request at a time; an implementation shares its
 // state (the git runtime, the schema cache) between the invocations of its
 // process.
+// Why one interface per family: each is the port of the commands that use
+// it, small and named by the consumer, and a test fakes only the family it
+// needs.
 type Deps struct {
-	Repo        Repository
-	Docs        Documents
-	Collections Collections
-	Index       Index
-	Maintenance Maintenance
-	Remote      Remote
-	Recovery    Recovery
-	Inspect     Inspection
-	Resident    Resident
+	Repo        Repository  // the root command and init, clone, status, repair
+	Docs        Documents   // doc put, get, patch, delete, revert, log
+	Collections Collections // collection apply, migrate
+	Index       Index       // index sync, index watch, query explain
+	Maintenance Maintenance // maintenance gc, snapshot, run; doctor
+	Remote      Remote      // sync, push, and the automatic sync of writes
+	Recovery    Recovery    // backup, backup verify, restore, truncate
+	Inspect     Inspection  // inspect blob, integrity verify, stats, diff
+	Resident    Resident    // serve
 }
 
 // Repository is what the root command and the repository commands (init,
@@ -80,8 +85,11 @@ type Repository interface {
 	// error wrapping domain.ErrFormatAmbiguous when db.yaml is missing and
 	// the documents disagree.
 	LoadManifest(ctx context.Context, repoPath string) (domain.Manifest, error)
+	// InitService returns `ledgerdb init` on the store of cfg.
 	InitService(cfg Config) *repoapp.InitService
+	// CloneService returns `ledgerdb clone` on the store of cfg.
 	CloneService(cfg Config) *repoapp.CloneService
+	// StatusService returns `ledgerdb status` on the store of cfg.
 	StatusService(cfg Config) *repoapp.StatusService
 	// RepairManifestService works through the git runtime of the process
 	// and needs no Config: it reads the documents and writes db.yaml, never
@@ -89,13 +97,21 @@ type Repository interface {
 	RepairManifestService() *repoapp.RepairManifestService
 }
 
-// Documents is what the doc commands need.
+// Documents is what the doc commands need: each method returns the use case
+// of one, on the repository of cfg, with its stream layout and, for the
+// writes, its history mode.
 type Documents interface {
+	// PutService returns `doc put`.
 	PutService(cfg Config) *docapp.PutService
+	// GetService returns `doc get`.
 	GetService(cfg Config) *docapp.GetService
+	// PatchService returns `doc patch`.
 	PatchService(cfg Config) *docapp.PatchService
+	// DeleteService returns `doc delete`.
 	DeleteService(cfg Config) *docapp.DeleteService
+	// RevertService returns `doc revert`.
 	RevertService(cfg Config) *docapp.RevertService
+	// LogService returns `doc log`.
 	LogService(cfg Config) *docapp.LogService
 }
 
@@ -105,6 +121,9 @@ type Collections interface {
 	// store that its schema enforcement switch writes to, both on the
 	// store of cfg.
 	CollectionService(cfg Config) (*collectionapp.Service, collectionapp.PolicyStore)
+	// MigrateService returns the migrations of the repository of cfg, which
+	// apply collections on its store and record the applied ones in
+	// db.yaml.
 	MigrateService(cfg Config) *migrateapp.Service
 }
 
@@ -137,16 +156,23 @@ type Index interface {
 
 // Maintenance is what the maintenance commands and doctor need.
 type Maintenance interface {
+	// GCService returns `maintenance gc` on the store of cfg.
 	GCService(cfg Config) *maintenanceapp.GCService
+	// SnapshotService returns `maintenance snapshot` on the store of cfg,
+	// whose snapshots follow its history mode.
 	SnapshotService(cfg Config) *maintenanceapp.SnapshotService
-	// RunService and DoctorService work through the git runtime of the
-	// process and need no Config: neither writes a commit.
+	// RunService returns `maintenance run`. Like DoctorService, it works
+	// through the git runtime of the process and needs no Config: neither
+	// writes a commit.
 	RunService() *maintenanceapp.RunService
+	// DoctorService returns the health report of `ledgerdb doctor`.
 	DoctorService() *doctorapp.Service
 }
 
 // Remote is what sync, push and the automatic sync around every write need
-// from origin: they have no use case.
+// from origin: they have no use case. Each method works on a store with the
+// settings of cfg, so replayed commits are signed and flushed like the
+// writes of the invocation.
 type Remote interface {
 	// Fetch fetches origin's main and fast-forwards local main to it when
 	// that discards nothing.
@@ -154,22 +180,32 @@ type Remote interface {
 	// Sync integrates origin's main and pushes local commits without
 	// discarding any (see `ledgerdb sync --help`).
 	Sync(ctx context.Context, cfg Config, repoPath string, opts domain.SyncOptions) (domain.SyncResult, error)
-	// Push pushes local main to origin as a fast-forward.
+	// Push pushes local main to origin as a fast-forward; a rejected push
+	// returns domain.ErrSyncConflict.
 	Push(ctx context.Context, cfg Config, repoPath string) error
 }
 
 // Recovery is what backup, backup verify, restore and truncate need.
 type Recovery interface {
+	// BackupService returns `ledgerdb backup` of the store of cfg.
 	BackupService(cfg Config) *drapp.BackupService
+	// RestoreService returns `ledgerdb restore` and `backup verify`, which
+	// verify what they restored, with the store of cfg.
 	RestoreService(cfg Config) *drapp.RestoreService
+	// TruncateService returns `ledgerdb truncate` on the store of cfg, with
+	// its stream layout.
 	TruncateService(cfg Config) *drapp.TruncateService
 }
 
 // Inspection is what inspect blob, integrity verify, stats and diff need.
 type Inspection interface {
+	// InspectService returns `inspect blob` on the store of cfg.
 	InspectService(cfg Config) *inspectapp.Service
+	// VerifyService returns `integrity verify` on the store of cfg.
 	VerifyService(cfg Config) *integrityapp.VerifyService
+	// StatsService returns `ledgerdb stats` on the store of cfg.
 	StatsService(cfg Config) *statsapp.Service
+	// DiffService returns `ledgerdb diff` on the store of cfg.
 	DiffService(cfg Config) *statsapp.DiffService
 }
 
