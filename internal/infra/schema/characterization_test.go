@@ -37,16 +37,21 @@ type charSource struct {
 	calls []string
 }
 
+// ReadCollectionPolicy logs the call and returns the scripted policy and
+// error.
 func (s *charSource) ReadCollectionPolicy(_ context.Context, repoPath, collection string) (domain.CollectionPolicy, error) {
 	s.calls = append(s.calls, "policy "+repoPath+" "+collection)
 	return s.policy, s.policyErr
 }
 
+// ReadCollectionSchema logs the call and returns the scripted schema and
+// error.
 func (s *charSource) ReadCollectionSchema(_ context.Context, repoPath, collection string) ([]byte, error) {
 	s.calls = append(s.calls, "schema "+repoPath+" "+collection)
 	return []byte(s.schema), s.schemaErr
 }
 
+// charEnforcing returns a source whose collection enforces schema.
 func charEnforcing(schema string) *charSource {
 	return &charSource{policy: domain.CollectionPolicy{EnforceSchema: true}, schema: schema}
 }
@@ -61,6 +66,7 @@ type charLoads struct {
 	fail  error
 }
 
+// total returns the number of loads so far.
 func (l *charLoads) total() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -35,35 +35,47 @@ type charStatsStore struct {
 	log      []string
 }
 
+// call logs a call as "<name> <detail>" and returns the failure scripted for
+// name, if any.
 func (s *charStatsStore) call(name, detail string) error {
 	s.log = append(s.log, name+" "+detail)
 	return s.failures[name]
 }
 
+// LoadStatus logs the call and returns the scripted status.
 func (s *charStatsStore) LoadStatus(_ context.Context, repoPath string) (domain.RepoStatus, error) {
 	return s.status, s.call("LoadStatus", repoPath)
 }
 
+// ListDocStreams logs the call and returns the scripted streams.
 func (s *charStatsStore) ListDocStreams(_ context.Context, repoPath string) ([]string, error) {
 	return s.streams, s.call("ListDocStreams", repoPath)
 }
 
+// LoadStreamHead logs the call, so a test can see that stats never makes
+// it, and returns no head.
 func (s *charStatsStore) LoadStreamHead(_ context.Context, repoPath, streamPath string) (string, error) {
 	return "", s.call("LoadStreamHead", streamPath)
 }
 
+// LoadStreamTxs logs the call and returns the scripted tx files of
+// streamPath.
 func (s *charStatsStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]doc.TxBlob, error) {
 	return s.txs[streamPath], s.call("LoadStreamTxs", streamPath)
 }
 
+// CountObjects logs the call and returns the scripted object counts.
 func (s *charStatsStore) CountObjects(_ context.Context, repoPath string) (CountObjects, error) {
 	return s.objects, s.call("CountObjects", repoPath)
 }
 
+// RepoDiskBytes logs the call and returns the scripted disk size.
 func (s *charStatsStore) RepoDiskBytes(_ context.Context, repoPath string) (int64, error) {
 	return s.disk, s.call("RepoDiskBytes", repoPath)
 }
 
+// AheadBehind logs the call with both refs and returns the scripted
+// distance.
 func (s *charStatsStore) AheadBehind(_ context.Context, repoPath, localRef, remoteRef string) (int, int, error) {
 	return s.ahead, s.behind, s.call("AheadBehind", repoPath+" "+localRef+" "+remoteRef)
 }
@@ -72,6 +84,7 @@ func (s *charStatsStore) AheadBehind(_ context.Context, repoPath, localRef, remo
 // fails on anything else.
 type charTimestamps struct{}
 
+// Decode parses "ts:<n>" into a transaction with timestamp n.
 func (charTimestamps) Decode(data []byte) (domain.Transaction, error) {
 	var ts int64
 	if _, err := fmt.Sscanf(string(data), "ts:%d", &ts); err != nil {
@@ -80,6 +93,7 @@ func (charTimestamps) Decode(data []byte) (domain.Transaction, error) {
 	return domain.Transaction{Timestamp: ts}, nil
 }
 
+// charBlobs returns one tx file per content, without paths.
 func charBlobs(contents ...string) []doc.TxBlob {
 	blobs := make([]doc.TxBlob, 0, len(contents))
 	for _, content := range contents {
@@ -88,6 +102,8 @@ func charBlobs(contents ...string) []doc.TxBlob {
 	return blobs
 }
 
+// charAbs returns path made absolute the way the services resolve a
+// repository path.
 func charAbs(t *testing.T, path string) string {
 	t.Helper()
 	abs, err := filepath.Abs(path)
@@ -230,6 +246,8 @@ type charCancellingStore struct {
 	cancel context.CancelFunc
 }
 
+// LoadStreamTxs cancels the context, then reads the stream as the wrapped
+// store does.
 func (s charCancellingStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
 	s.cancel()
 	return s.charStatsStore.LoadStreamTxs(ctx, repoPath, streamPath)
@@ -356,6 +374,8 @@ type charDiffStore struct {
 	log      []string
 }
 
+// ResolveRefHash logs the call and returns the commit scripted for ref, or
+// the failure scripted for it.
 func (s *charDiffStore) ResolveRefHash(_ context.Context, repoPath, ref string) (string, error) {
 	s.log = append(s.log, "ResolveRefHash "+repoPath+" "+ref)
 	if err := s.failures["ResolveRefHash "+ref]; err != nil {
@@ -364,6 +384,8 @@ func (s *charDiffStore) ResolveRefHash(_ context.Context, repoPath, ref string) 
 	return s.refs[ref], nil
 }
 
+// CommitsInRange logs the call and returns the history scripted for to, or
+// the failure scripted for it.
 func (s *charDiffStore) CommitsInRange(_ context.Context, repoPath, from, to string) ([]string, error) {
 	s.log = append(s.log, fmt.Sprintf("CommitsInRange %s %q %s", repoPath, from, to))
 	if err := s.failures["CommitsInRange "+to]; err != nil {
@@ -372,6 +394,8 @@ func (s *charDiffStore) CommitsInRange(_ context.Context, repoPath, from, to str
 	return s.history[to], nil
 }
 
+// CollectCommitTxs logs the call and returns the records scripted for
+// commitHash, or the failure scripted for it.
 func (s *charDiffStore) CollectCommitTxs(_ context.Context, _, commitHash string) ([]TxRecord, error) {
 	s.log = append(s.log, "CollectCommitTxs "+commitHash)
 	if err := s.failures["CollectCommitTxs "+commitHash]; err != nil {
@@ -380,6 +404,8 @@ func (s *charDiffStore) CollectCommitTxs(_ context.Context, _, commitHash string
 	return s.txs[commitHash], nil
 }
 
+// charTx returns a tx record of the given document, operation, hash and
+// timestamp.
 func charTx(collection, docID string, op domain.TxOp, hash string, ts int64) TxRecord {
 	return TxRecord{Collection: collection, DocID: docID, Op: op, TxHash: hash, Timestamp: ts}
 }

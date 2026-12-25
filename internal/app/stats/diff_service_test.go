@@ -8,6 +8,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// fakeDiffStore is a DiffStore over scripted refs, ranges and commit
+// records, with one error per method; it records nothing.
 type fakeDiffStore struct {
 	refs         map[string]string
 	commitsByTo  map[string][]string
@@ -17,6 +19,7 @@ type fakeDiffStore struct {
 	commitTxsErr error
 }
 
+// ResolveRefHash returns the commit the table holds for ref, or ref itself.
 func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, repoPath, ref string) (string, error) {
 	if f.resolveErr != nil {
 		return "", f.resolveErr
@@ -27,6 +30,7 @@ func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, repoPath, ref string
 	return ref, nil
 }
 
+// CollectCommitTxs returns the scripted records of commitHash.
 func (f *fakeDiffStore) CollectCommitTxs(ctx context.Context, repoPath, commitHash string) ([]TxRecord, error) {
 	if f.commitTxsErr != nil {
 		return nil, f.commitTxsErr
@@ -34,6 +38,8 @@ func (f *fakeDiffStore) CollectCommitTxs(ctx context.Context, repoPath, commitHa
 	return f.commitTxs[commitHash], nil
 }
 
+// CommitsInRange returns the scripted commits reachable from to; from is
+// ignored.
 func (f *fakeDiffStore) CommitsInRange(ctx context.Context, repoPath, from, to string) ([]string, error) {
 	if f.commitsErr != nil {
 		return nil, f.commitsErr
@@ -41,6 +47,8 @@ func (f *fakeDiffStore) CommitsInRange(ctx context.Context, repoPath, from, to s
 	return f.commitsByTo[to], nil
 }
 
+// TestDiffDetectsAddedChangedRemoved checks the three kinds over two commits
+// and that collections come sorted by name.
 func TestDiffDetectsAddedChangedRemoved(t *testing.T) {
 	store := &fakeDiffStore{
 		refs: map[string]string{
@@ -95,6 +103,8 @@ func TestDiffDetectsAddedChangedRemoved(t *testing.T) {
 	}
 }
 
+// TestDiffCollectionFilter checks that the collection option keeps one
+// collection.
 func TestDiffCollectionFilter(t *testing.T) {
 	store := &fakeDiffStore{
 		refs:        map[string]string{"a": "A", "b": "B"},
@@ -114,6 +124,8 @@ func TestDiffCollectionFilter(t *testing.T) {
 	}
 }
 
+// TestDiffLimit checks that the limit caps the entries listed but not the
+// total.
 func TestDiffLimit(t *testing.T) {
 	store := &fakeDiffStore{
 		refs:        map[string]string{"a": "A", "b": "B"},
@@ -136,6 +148,7 @@ func TestDiffLimit(t *testing.T) {
 	}
 }
 
+// TestDiffRequiresRef checks that either ref empty is ErrRefRequired.
 func TestDiffRequiresRef(t *testing.T) {
 	svc := NewDiffService(&fakeDiffStore{})
 	if _, err := svc.Diff(context.Background(), ".", "", "x", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
@@ -146,6 +159,8 @@ func TestDiffRequiresRef(t *testing.T) {
 	}
 }
 
+// TestDiffRejectsNegativeLimit checks that a negative limit is
+// ErrInvalidLimit.
 func TestDiffRejectsNegativeLimit(t *testing.T) {
 	svc := NewDiffService(&fakeDiffStore{})
 	if _, err := svc.Diff(context.Background(), ".", "a", "b", DiffOptions{Limit: -1}); !errors.Is(err, ErrInvalidLimit) {

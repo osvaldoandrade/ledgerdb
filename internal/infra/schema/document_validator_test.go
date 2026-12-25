@@ -16,15 +16,20 @@ import (
 // one its composition root creates.
 var testCache = NewCache()
 
+// fakeSource is a CollectionSource with a scripted policy and schema; an
+// empty schema reads as a missing file.
 type fakeSource struct {
 	policy domain.CollectionPolicy
 	schema string
 }
 
+// ReadCollectionPolicy returns the scripted policy.
 func (f *fakeSource) ReadCollectionPolicy(context.Context, string, string) (domain.CollectionPolicy, error) {
 	return f.policy, nil
 }
 
+// ReadCollectionSchema returns the scripted schema, or os.ErrNotExist when
+// there is none.
 func (f *fakeSource) ReadCollectionSchema(context.Context, string, string) ([]byte, error) {
 	if f.schema == "" {
 		return nil, os.ErrNotExist
@@ -32,8 +37,12 @@ func (f *fakeSource) ReadCollectionSchema(context.Context, string, string) ([]by
 	return []byte(f.schema), nil
 }
 
+// taskSchema requires a string title and bounds an integer above 2^53.
 const taskSchema = `{"type":"object","required":["title"],"properties":{"title":{"type":"string"},"n":{"type":"integer","maximum":9007199254740993}}}`
 
+// TestDocumentValidatorRespectsPolicy checks that only an enforcing
+// collection is validated, the version recorded, integers compared without
+// rounding, and that an edited schema takes effect.
 func TestDocumentValidatorRespectsPolicy(t *testing.T) {
 	ctx := context.Background()
 	src := &fakeSource{schema: taskSchema}
@@ -72,6 +81,8 @@ func TestDocumentValidatorRespectsPolicy(t *testing.T) {
 	}
 }
 
+// TestDocumentValidatorEnforcedWithoutSchemaFails checks that an enforcing
+// collection without a schema refuses the write.
 func TestDocumentValidatorEnforcedWithoutSchemaFails(t *testing.T) {
 	v := NewDocumentValidator(&fakeSource{policy: domain.CollectionPolicy{EnforceSchema: true}}, testCache)
 	if _, err := v.ValidateDocument(context.Background(), "/repo", "tasks", []byte(`{}`)); err == nil {

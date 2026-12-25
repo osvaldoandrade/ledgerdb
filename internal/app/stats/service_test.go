@@ -9,6 +9,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// fakeStatsStore is a StatsStore with scripted answers and one error per
+// method; it records nothing.
 type fakeStatsStore struct {
 	status       domain.RepoStatus
 	statusErr    error
@@ -27,14 +29,18 @@ type fakeStatsStore struct {
 	abErr        error
 }
 
+// LoadStatus returns the scripted status and its error.
 func (f *fakeStatsStore) LoadStatus(ctx context.Context, repoPath string) (domain.RepoStatus, error) {
 	return f.status, f.statusErr
 }
 
+// ListDocStreams returns the scripted streams and their error.
 func (f *fakeStatsStore) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
 	return f.streams, f.streamsErr
 }
 
+// LoadStreamHead returns the scripted head of streamPath; Service no longer
+// asks for it.
 func (f *fakeStatsStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
 	if f.headsErr != nil {
 		return "", f.headsErr
@@ -42,6 +48,7 @@ func (f *fakeStatsStore) LoadStreamHead(ctx context.Context, repoPath, streamPat
 	return f.heads[streamPath], nil
 }
 
+// LoadStreamTxs returns the scripted tx files of streamPath.
 func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
 	if f.streamTxsErr != nil {
 		return nil, f.streamTxsErr
@@ -49,22 +56,28 @@ func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath
 	return f.streamTxs[streamPath], nil
 }
 
+// CountObjects returns the scripted object counts.
 func (f *fakeStatsStore) CountObjects(ctx context.Context, repoPath string) (CountObjects, error) {
 	return f.objects, f.objectsErr
 }
 
+// RepoDiskBytes returns the scripted disk size.
 func (f *fakeStatsStore) RepoDiskBytes(ctx context.Context, repoPath string) (int64, error) {
 	return f.diskBytes, f.diskErr
 }
 
+// AheadBehind returns the scripted distance between the branches.
 func (f *fakeStatsStore) AheadBehind(ctx context.Context, repoPath, localRef, remoteRef string) (int, int, error) {
 	return f.ahead, f.behind, f.abErr
 }
 
+// fakeDecoder decodes a tx file by looking its bytes up in a table and
+// fails on anything else.
 type fakeDecoder struct {
 	txByBytes map[string]domain.Transaction
 }
 
+// Decode returns the transaction the table holds for data.
 func (f fakeDecoder) Decode(data []byte) (domain.Transaction, error) {
 	if tx, ok := f.txByBytes[string(data)]; ok {
 		return tx, nil
@@ -72,6 +85,8 @@ func (f fakeDecoder) Decode(data []byte) (domain.Transaction, error) {
 	return domain.Transaction{}, errors.New("unknown blob")
 }
 
+// TestStatsAggregatesCollections checks the figures of two collections, their
+// order by name, and that the manifest and the branch distance pass through.
 func TestStatsAggregatesCollections(t *testing.T) {
 	store := &fakeStatsStore{
 		status: domain.RepoStatus{
@@ -150,6 +165,8 @@ func TestStatsAggregatesCollections(t *testing.T) {
 	}
 }
 
+// TestStatsCollectionFilter checks that the collection option keeps one
+// collection.
 func TestStatsCollectionFilter(t *testing.T) {
 	store := &fakeStatsStore{
 		streams: []string{
@@ -177,6 +194,8 @@ func TestStatsCollectionFilter(t *testing.T) {
 	}
 }
 
+// TestStatsPropagatesStatusError checks that a status the store cannot load
+// ends Stats with that error.
 func TestStatsPropagatesStatusError(t *testing.T) {
 	wantErr := errors.New("boom")
 	store := &fakeStatsStore{statusErr: wantErr}

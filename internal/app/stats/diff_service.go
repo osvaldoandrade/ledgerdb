@@ -2,109 +2,139 @@ package stats
 
 import (
 	"context"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// DiffService computes per-collection document differences between two refs.
+// DiffService computes the document differences between two refs for
+// `ledgerdb diff`.
+//
+// Invariants: built by NewDiffService; it holds its port and nothing else.
+// Concurrency: safe for concurrent use when its port is; it adds no lock.
 type DiffService struct {
 	store DiffStore
 }
 
-// NewDiffService builds a DiffService.
+// NewDiffService returns a DiffService over store.
+//
+// Requires: store is not nil; it is not checked here, so a nil port panics
+// at the first call that needs it.
+// Concurrency: safe from any goroutine.
 func NewDiffService(store DiffStore) *DiffService {
 	return &DiffService{store: store}
 }
 
-// DiffOptions controls the diff command.
+// DiffOptions narrows what a Diff call reports.
 type DiffOptions struct {
-	// Collection, when set, limits results to a single collection.
+	// Collection, trimmed, keeps that collection alone; empty keeps all.
 	Collection string
-	// Limit caps the number of entries reported per category, per collection (0 = unlimited).
+	// Limit caps the documents listed per kind and per collection; zero
+	// lists them all and a negative value is ErrInvalidLimit. The totals
+	// count every document whatever the limit.
 	Limit int
 }
 
-// Diff walks the commit graph between refA and refB and reports per-collection
-// added/changed/removed documents.
+// Diff reports, per collection, the documents added, changed and removed
+// from refA to refB.
+//
+// Each side is the newest transaction of every document over the commits
+// reachable from its ref (see collectState). A document is added when only
+// refB has it, alive; changed when both have it with different transactions
+// and refB's is alive, also when refA's is a tombstone (a document deleted
+// and written again reads as changed); removed when refB has a tombstone
+// over a live document, or lacks a document refA has alive. A document that
+// is a tombstone on both sides, or only on the one side that has it, is not
+// reported. A collection is listed when refB has any document of it, alive
+// or not and even with nothing to report, or when a document of it is
+// removed.
+//
+// Guarantees: the checks run before anything is read, the refs first, then
+// the limit, then the repository path; the store is then asked in a fixed
+// order, ResolveRefHash for refA and for refB, the history of refA, the
+// history of refB, so the first step that fails decides the error.
+// Collections are sorted by name and every list by document id.
+// Deliberate compatibility, kept as it is: the limit is applied while a map
+// is walked, before the lists are sorted, so a capped list holds an
+// arbitrary subset of its kind, which may differ from run to run; and a
+// commit reachable from both refs is read once for each side.
+// Errors: ErrRefRequired, ErrInvalidLimit, then paths.ErrRepoPathRequired
+// or the error resolving the path, all before the store is reached; any
+// port's error, unchanged; the context's error, checked before the records
+// of each commit are read. The result is the zero value with any error.
+// Concurrency: as safe as the port; it keeps no state between calls.
+//
+// Time: O(k + r + d·log d) | Space: O(k + d + t), where k is the number of
+// commits reachable from the two refs, counted once per side, r the number
+// of records those commits hold, d the number of documents of the two sides
+// and t the most records of one commit; plus what the port costs.
 func (s *DiffService) Diff(ctx context.Context, repoPath, refA, refB string, opts DiffOptions) (DiffResult, error) {
-	refA = strings.TrimSpace(refA)
-	refB = strings.TrimSpace(refB)
+	refA, refB = strings.TrimSpace(refA), strings.TrimSpace(refB)
 	if refA == "" || refB == "" {
 		return DiffResult{}, ErrRefRequired
 	}
 	if opts.Limit < 0 {
 		return DiffResult{}, ErrInvalidLimit
 	}
-
-	absPath, err := paths.NormalizeRepoPath(repoPath)
+	abs, err := paths.NormalizeRepoPath(repoPath)
 	if err != nil {
 		return DiffResult{}, err
 	}
-
-	hashA, err := s.store.ResolveRefHash(ctx, absPath, refA)
+	res := DiffResult{RefA: refA, RefB: refB, Limit: opts.Limit}
+	if res.HashA, err = s.store.ResolveRefHash(ctx, abs, refA); err != nil {
+		return DiffResult{}, err
+	}
+	if res.HashB, err = s.store.ResolveRefHash(ctx, abs, refB); err != nil {
+		return DiffResult{}, err
+	}
+	stateA, err := s.collectState(ctx, abs, res.HashA)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	hashB, err := s.store.ResolveRefHash(ctx, absPath, refB)
+	stateB, err := s.collectState(ctx, abs, res.HashB)
 	if err != nil {
 		return DiffResult{}, err
 	}
-
-	stateA, err := s.collectState(ctx, absPath, hashA)
-	if err != nil {
-		return DiffResult{}, err
-	}
-	stateB, err := s.collectState(ctx, absPath, hashB)
-	if err != nil {
-		return DiffResult{}, err
-	}
-
-	filter := strings.TrimSpace(opts.Collection)
-	collections := s.buildSummaries(stateA, stateB, filter, opts.Limit)
-
-	return DiffResult{
-		RefA:        refA,
-		RefB:        refB,
-		HashA:       hashA,
-		HashB:       hashB,
-		Collections: collections,
-		Limit:       opts.Limit,
-	}, nil
+	res.Collections = summarize(stateA, stateB, strings.TrimSpace(opts.Collection), opts.Limit)
+	return res, nil
 }
 
-// docKey identifies a unique document.
+// docKey names one document, the unit both sides of a diff are folded by.
 type docKey struct {
-	Collection string
-	DocID      string
+	collection, id string
 }
 
-// collectState walks all commits reachable from `ref` and folds every TxV3 into a
-// per-document head state (latest tx wins by timestamp, then tx_hash).
-func (s *DiffService) collectState(ctx context.Context, repoPath, ref string) (map[docKey]TxRecord, error) {
-	if ref == "" {
+// collectState folds the history reachable from commit into the newest
+// transaction of each document (see isNewer). An empty commit is an empty
+// side: its history is not read.
+//
+// Errors: CommitsInRange's and CollectCommitTxs's, unchanged; the context's
+// error, checked before the records of each commit are read.
+//
+// Time: O(k + r) | Space: O(k + d + t), for this side, as in Diff.
+func (s *DiffService) collectState(ctx context.Context, repoPath, commit string) (map[docKey]TxRecord, error) {
+	if commit == "" {
 		return map[docKey]TxRecord{}, nil
 	}
-	commits, err := s.store.CommitsInRange(ctx, repoPath, "", ref)
+	commits, err := s.store.CommitsInRange(ctx, repoPath, "", commit)
 	if err != nil {
 		return nil, err
 	}
-
 	state := make(map[docKey]TxRecord)
-	for _, commit := range commits {
+	for _, c := range commits {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		txs, err := s.store.CollectCommitTxs(ctx, repoPath, commit)
+		txs, err := s.store.CollectCommitTxs(ctx, repoPath, c)
 		if err != nil {
 			return nil, err
 		}
 		for _, tx := range txs {
-			key := docKey{Collection: tx.Collection, DocID: tx.DocID}
-			existing, ok := state[key]
-			if !ok || isNewer(tx, existing) {
+			key := docKey{tx.Collection, tx.DocID}
+			if cur, ok := state[key]; !ok || isNewer(tx, cur) {
 				state[key] = tx
 			}
 		}
@@ -112,108 +142,89 @@ func (s *DiffService) collectState(ctx context.Context, repoPath, ref string) (m
 	return state, nil
 }
 
-func isNewer(candidate, current TxRecord) bool {
-	if candidate.Timestamp != current.Timestamp {
-		return candidate.Timestamp > current.Timestamp
+// isNewer reports whether tx a supersedes tx b of the same document: the
+// greater timestamp wins and, between equal timestamps, the greater tx hash.
+// Why a total order: it makes the fold independent of the order in which
+// the store walks commits and lists records, so one diff gives one answer.
+func isNewer(a, b TxRecord) bool {
+	if a.Timestamp != b.Timestamp {
+		return a.Timestamp > b.Timestamp
 	}
-	return candidate.TxHash > current.TxHash
+	return a.TxHash > b.TxHash
 }
 
-func (s *DiffService) buildSummaries(stateA, stateB map[docKey]TxRecord, filter string, limit int) []DiffCollectionSummary {
-	byCollection := make(map[string]*DiffCollectionSummary)
-
-	visit := func(collection string) *DiffCollectionSummary {
-		if filter != "" && collection != filter {
+// summarize classifies every document of the two folded sides, as Diff
+// describes, into the summaries of the collections filter keeps (all when
+// it is empty), each kind capped at limit (none when zero), and returns them
+// sorted by collection with every list sorted by document id.
+//
+// Guarantees: never nil; a list with nothing in it stays nil.
+//
+// Time: O(d·log d) | Space: O(d), where d is the number of documents of the
+// two sides.
+func summarize(a, b map[docKey]TxRecord, filter string, limit int) []DiffCollectionSummary {
+	byName := make(map[string]*DiffCollectionSummary)
+	summary := func(name string) *DiffCollectionSummary {
+		if filter != "" && name != filter {
 			return nil
 		}
-		summary, ok := byCollection[collection]
-		if !ok {
-			summary = &DiffCollectionSummary{Collection: collection}
-			byCollection[collection] = summary
+		sum := byName[name]
+		if sum == nil {
+			sum = &DiffCollectionSummary{Collection: name}
+			byName[name] = sum
 		}
-		return summary
+		return sum
 	}
-
-	for key, txB := range stateB {
-		summary := visit(key.Collection)
-		if summary == nil {
+	for key, tb := range b {
+		sum := summary(key.collection)
+		if sum == nil {
 			continue
 		}
-		txA, inA := stateA[key]
+		ta, inA := a[key]
+		entry := DiffEntry{Collection: key.collection, DocID: key.id, FromHash: ta.TxHash, ToHash: tb.TxHash}
 		switch {
-		case !inA && !isTombstone(txB):
-			recordAdded(summary, key, txB, limit)
-		case inA && txA.TxHash != txB.TxHash && isTombstone(txB) && !isTombstone(txA):
-			recordRemoved(summary, key, txA.TxHash, txB.TxHash, limit)
-		case inA && txA.TxHash != txB.TxHash && !isTombstone(txB):
-			recordChanged(summary, key, txA.TxHash, txB.TxHash, limit)
+		case !inA && !isTombstone(tb):
+			record(&sum.Added, &sum.AddedTotal, entry, limit)
+		case !inA || ta.TxHash == tb.TxHash:
+			// Never alive on refB's side, or the same transaction on both.
+		case !isTombstone(tb):
+			record(&sum.Changed, &sum.ChangedAll, entry, limit)
+		case !isTombstone(ta):
+			record(&sum.Removed, &sum.RemovedAll, entry, limit)
 		}
 	}
-
-	for key, txA := range stateA {
-		if _, present := stateB[key]; present {
+	for key, ta := range a {
+		if _, inB := b[key]; inB || isTombstone(ta) {
 			continue
 		}
-		if isTombstone(txA) {
-			continue
+		if sum := summary(key.collection); sum != nil {
+			record(&sum.Removed, &sum.RemovedAll, DiffEntry{Collection: key.collection, DocID: key.id, FromHash: ta.TxHash}, limit)
 		}
-		summary := visit(key.Collection)
-		if summary == nil {
-			continue
-		}
-		recordRemoved(summary, key, txA.TxHash, "", limit)
 	}
-
-	out := make([]DiffCollectionSummary, 0, len(byCollection))
-	for _, summary := range byCollection {
-		sort.Slice(summary.Added, func(i, j int) bool { return summary.Added[i].DocID < summary.Added[j].DocID })
-		sort.Slice(summary.Changed, func(i, j int) bool { return summary.Changed[i].DocID < summary.Changed[j].DocID })
-		sort.Slice(summary.Removed, func(i, j int) bool { return summary.Removed[i].DocID < summary.Removed[j].DocID })
-		out = append(out, *summary)
+	byID := func(x, y DiffEntry) int { return strings.Compare(x.DocID, y.DocID) }
+	out := make([]DiffCollectionSummary, 0, len(byName))
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		sum := byName[name]
+		slices.SortFunc(sum.Added, byID)
+		slices.SortFunc(sum.Changed, byID)
+		slices.SortFunc(sum.Removed, byID)
+		out = append(out, *sum)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Collection < out[j].Collection })
 	return out
 }
 
+// isTombstone reports whether tx deletes its document.
 func isTombstone(tx TxRecord) bool {
 	return tx.Op == domain.TxOpDelete
 }
 
-func recordAdded(summary *DiffCollectionSummary, key docKey, tx TxRecord, limit int) {
-	summary.AddedTotal++
-	if underLimit(limit, len(summary.Added)) {
-		summary.Added = append(summary.Added, DiffEntry{
-			Collection: key.Collection,
-			DocID:      key.DocID,
-			ToHash:     tx.TxHash,
-		})
+// record counts one document of a kind in *total and lists it in *list
+// while the list is shorter than limit; a zero limit lists every document.
+//
+// Time: O(1) amortized | Space: O(1) amortized.
+func record(list *[]DiffEntry, total *int, entry DiffEntry, limit int) {
+	*total++
+	if limit == 0 || len(*list) < limit {
+		*list = append(*list, entry)
 	}
-}
-
-func recordChanged(summary *DiffCollectionSummary, key docKey, fromHash, toHash string, limit int) {
-	summary.ChangedAll++
-	if underLimit(limit, len(summary.Changed)) {
-		summary.Changed = append(summary.Changed, DiffEntry{
-			Collection: key.Collection,
-			DocID:      key.DocID,
-			FromHash:   fromHash,
-			ToHash:     toHash,
-		})
-	}
-}
-
-func recordRemoved(summary *DiffCollectionSummary, key docKey, fromHash, toHash string, limit int) {
-	summary.RemovedAll++
-	if underLimit(limit, len(summary.Removed)) {
-		summary.Removed = append(summary.Removed, DiffEntry{
-			Collection: key.Collection,
-			DocID:      key.DocID,
-			FromHash:   fromHash,
-			ToHash:     toHash,
-		})
-	}
-}
-
-func underLimit(limit, current int) bool {
-	return limit == 0 || current < limit
 }

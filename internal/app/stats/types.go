@@ -2,15 +2,28 @@ package stats
 
 import "github.com/osvaldoandrade/ledgerdb/internal/domain"
 
-// CountObjects mirrors the relevant fields from `git count-objects -v`.
+// CountObjects is what `git count-objects -v` reports about the object
+// store, as the git adapter parses it: a figure git leaves out, or prints as
+// something other than an integer, is zero.
+//
+// Invariants: the units differ, as git's own do: SizeBytes is in bytes (git
+// prints KiB; the adapter multiplies by 1024), SizePackKB in KiB as git
+// prints it. The CLI relies on both units.
 type CountObjects struct {
-	LooseObjects int64
-	PackCount    int64
-	SizeBytes    int64
-	SizePackKB   int64
+	LooseObjects int64 // objects stored one file each ("count")
+	PackCount    int64 // pack files ("packs")
+	SizeBytes    int64 // disk space of the loose objects ("size")
+	SizePackKB   int64 // disk space of the packs ("size-pack")
 }
 
-// CollectionStat summarizes a single collection.
+// CollectionStat holds the figures of one collection.
+//
+// Invariants: DocCount counts every stream of the collection. The other
+// figures come from the sampled streams that have tx files, SampledStreams
+// of them: AvgChainDepth is their mean number of tx files and MaxChainDepth
+// the largest (both 0 without such a stream), LastTimestamp the greatest
+// timestamp, in Unix nanoseconds, of their tx files that decode (0 when none
+// does).
 type CollectionStat struct {
 	Name           string
 	DocCount       int
@@ -20,7 +33,13 @@ type CollectionStat struct {
 	SampledStreams int
 }
 
-// Result is the aggregate output for `ledgerdb stats`.
+// Result is the summary `ledgerdb stats` prints.
+//
+// Invariants: RepoPath is absolute; Manifest, HasManifest, HasHead and
+// HeadHash are the store's status as loaded; Collections is sorted by name
+// and never nil; Ahead and Behind count the commits of the local main that
+// origin's main lacks and the reverse, both zero when either branch is
+// missing. HasRemote is always true (see Service.Stats).
 type Result struct {
 	RepoPath     string
 	Manifest     domain.Manifest
@@ -35,7 +54,9 @@ type Result struct {
 	HasRemote    bool
 }
 
-// TxRecord is a single transaction's metadata, used by diff.
+// TxRecord is what a diff needs of one stored transaction: the document it
+// writes, its operation, its hash (the lower-case hex SHA-256 of its TxV3
+// bytes) and its timestamp in Unix nanoseconds. The git adapter builds it.
 type TxRecord struct {
 	Collection string
 	DocID      string
@@ -44,16 +65,22 @@ type TxRecord struct {
 	Timestamp  int64
 }
 
-// DiffEntry is a single doc difference between two refs. The slice it lives in
-// (Added/Changed/Removed) already encodes the kind of change.
+// DiffEntry is one document that differs between the two refs of a diff;
+// the list it is in (Added, Changed or Removed) says how.
 type DiffEntry struct {
 	Collection string
 	DocID      string
-	FromHash   string // hash of the doc state at refA (empty when added)
-	ToHash     string // hash of the doc state at refB (empty when removed)
+	FromHash   string // newest tx of the document at refA; "" when added
+	ToHash     string // newest tx at refB: a tombstone's for a deletion; "" when refB lacks the document
 }
 
-// DiffCollectionSummary aggregates per-collection counts and (capped) entries.
+// DiffCollectionSummary is the diff of one collection.
+//
+// Invariants: AddedTotal, ChangedAll and RemovedAll count every document of
+// their kind. Added, Changed and Removed list at most DiffOptions.Limit
+// documents each (all of them for a zero limit), sorted by DocID, and are
+// nil when empty. Which documents a capped list holds is not determined
+// (see DiffService.Diff).
 type DiffCollectionSummary struct {
 	Collection string
 	Added      []DiffEntry
@@ -64,7 +91,11 @@ type DiffCollectionSummary struct {
 	RemovedAll int
 }
 
-// DiffResult is the aggregate output for `ledgerdb diff`.
+// DiffResult is the report `ledgerdb diff` prints.
+//
+// Invariants: RefA and RefB are the refs as given, trimmed; HashA and HashB
+// the commits they resolve to ("" for an empty side); Collections is sorted
+// by name and never nil; Limit is DiffOptions.Limit, echoed.
 type DiffResult struct {
 	RefA        string
 	RefB        string
