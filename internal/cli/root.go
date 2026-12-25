@@ -8,7 +8,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -50,8 +49,7 @@ func newRootCmd() *cobra.Command {
 			if strings.TrimSpace(opts.SignKey) != "" {
 				opts.SignCommits = true
 			}
-			_, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
-			if err != nil {
+			if err := configureLogger(cmd, opts); err != nil {
 				return err
 			}
 			if skipsManifest(cmd) {

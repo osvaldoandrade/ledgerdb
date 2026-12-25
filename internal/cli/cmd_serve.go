@@ -110,7 +110,7 @@ maintenance (objects outside the largest pack, loose ones included),
 
 EOF on stdin ends the process with exit code 0; SIGINT/SIGTERM end it after
 the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
-		Args:              cobra.NoArgs,
+		Args:              noArgs,
 		PersistentPreRunE: preRunWithoutManifest(opts),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := so.validate(); err != nil {

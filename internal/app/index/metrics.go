@@ -88,7 +88,7 @@ func newMetrics(clock func() time.Time) *Metrics {
 		}),
 		casRetriesTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "ledgerdb_cas_retries_observed_total",
-			Help: "Deprecated: always 0, and to be removed in a later minor release. index watch writes nothing, so it has no CAS retries to observe.",
+			Help: "Deprecated: always 0, and removed in v0.5.0. index watch writes nothing, so it has no CAS retries to observe; a writer whose attempts run out exits 4 with retryable true.",
 		}),
 	}
 	metrics.caughtUpAt = clock()

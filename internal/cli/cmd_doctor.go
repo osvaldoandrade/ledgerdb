@@ -44,7 +44,7 @@ func newDoctorCmd(opts *RootOptions) *cobra.Command {
 The report status is the worst check status. Exit code: 0 ok, 1 warn,
 2 critical. When the repository cannot be inspected at all, an error is
 printed on stderr (JSON with --json) and the usual error exit code is used.`,
-		Args:              cobra.NoArgs,
+		Args:              noArgs,
 		PersistentPreRunE: preRunWithoutManifest(opts),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := doctorapp.NewService(gitrepo.NewInspector(), sqlitemaint.New(), platform.RealClock{})

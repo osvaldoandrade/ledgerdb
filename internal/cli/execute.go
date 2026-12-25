@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -124,8 +123,7 @@ func preRunWithoutManifest(opts *RootOptions) func(*cobra.Command, []string) err
 		if strings.TrimSpace(opts.SignKey) != "" {
 			opts.SignCommits = true
 		}
-		_, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
-		return err
+		return configureLogger(cmd, opts)
 	}
 }
 

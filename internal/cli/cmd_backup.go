@@ -39,7 +39,7 @@ at --sidecar-path, taken safely while the index is in use. Restore never
 restores it: the index is rebuilt with "ledgerdb index sync".
 
 Check an archive with "ledgerdb backup verify <file>".`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			service := drapp.NewBackupService(store, drapp.SidecarSnapshotFunc(sqliteindex.SnapshotTo), platform.RealClock{})
@@ -128,8 +128,7 @@ or the restored repository fails verification (exit 4).`,
 		// repository, so this command must not load db.yaml from --repo as
 		// the root hook does; it only needs logging configured.
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			_, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
-			return err
+			return configureLogger(cmd, opts)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := newGitStore(opts)

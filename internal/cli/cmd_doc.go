@@ -19,6 +19,7 @@ func newDocCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "doc",
 		Short: "Operate on documents",
+		Args:  groupArgs,
 		RunE:  runHelp,
 	}
 	cmd.AddCommand(

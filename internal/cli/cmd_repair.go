@@ -12,7 +12,6 @@ import (
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -24,6 +23,7 @@ func newRepairCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "repair",
 		Short: "Repair repository metadata",
+		Args:  groupArgs,
 		RunE:  runHelp,
 		// The root hook loads db.yaml and fails when it is damaged, or missing
 		// while the documents mix formats: exactly what these commands fix.
@@ -39,8 +39,7 @@ func repairPreRun(opts *RootOptions) func(*cobra.Command, []string) error {
 		if strings.TrimSpace(opts.SignKey) != "" {
 			opts.SignCommits = true
 		}
-		_, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
-		return err
+		return configureLogger(cmd, opts)
 	}
 }
 
@@ -60,7 +59,7 @@ append). Name, created_at and applied_migrations of an existing db.yaml are
 kept. A value that contradicts the documents or a readable db.yaml is only
 written with --force; when collections disagree on the format, pass both
 --layout and --history-mode together with --force.`,
-		Args: cobra.NoArgs,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			repairOpts, err := parseRepairManifestFlags(cmd, layout, historyMode, force)
 			if err != nil {

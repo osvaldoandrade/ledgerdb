@@ -24,6 +24,7 @@ func newSchemaCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "schema",
 		Short: "Manage JSON Schema files",
+		Args:  groupArgs,
 		RunE:  runHelp,
 	}
 	cmd.AddCommand(newSchemaScaffoldCmd(opts))

@@ -25,6 +25,7 @@ streams), and how far main is ahead of or behind origin's main.
 A deep chain means reads replay many transactions: run "ledgerdb
 maintenance snapshot". Many loose objects or packs call for "ledgerdb
 maintenance run"; "ledgerdb doctor" checks both.`,
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := statsapp.NewService(newGitStore(opts), txv3.Decoder{})
 			result, err := service.Stats(cmd.Context(), opts.RepoPath, statsapp.Options{

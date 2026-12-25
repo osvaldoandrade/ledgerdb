@@ -14,6 +14,7 @@ func newInspectCmd(opts *RootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "inspect",
 		Short: "Decode internal blobs",
+		Args:  groupArgs,
 		RunE:  runHelp,
 	}
 	cmd.AddCommand(newInspectBlobCmd(opts))
