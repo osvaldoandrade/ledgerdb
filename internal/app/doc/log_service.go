@@ -3,21 +3,24 @@ package doc
 import (
 	"context"
 	"math"
-	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // DefaultLogPageLimit is the page size used when callers do not set Limit.
 const DefaultLogPageLimit = 100
 
+// LogService lists the history of a document: the transactions of its head
+// chain, newest first, down to the first one; whole (Log) or a page at a
+// time (LogPaginated).
+//
+// Concurrency: see the package comment.
 type LogService struct {
 	store   ReadStore
 	decoder Decoder
 	hasher  Hasher
-	layout  domain.StreamLayout
+	layout  domain.StreamLayout // flat or sharded
 }
 
 // LogOptions configures cursor-based pagination for LogService.LogPaginated.
@@ -32,28 +35,37 @@ type LogOptions struct {
 
 // LogPage is the result of a paginated log call.
 type LogPage struct {
-	Entries    []LogEntry
+	// Entries are newest first, and never nil in a page that was served.
+	Entries []LogEntry
+	// NextCursor resumes after the last entry; empty when the history ends
+	// with this page.
 	NextCursor string
 }
 
+// NewLogService builds a LogService over its ports; a layout that is not
+// valid falls back to sharded.
 func NewLogService(store ReadStore, decoder Decoder, hasher Hasher, layout domain.StreamLayout) *LogService {
-	layout = domain.NormalizeStreamLayout(layout)
-	return &LogService{
-		store:   store,
-		decoder: decoder,
-		hasher:  hasher,
-		layout:  layout,
-	}
+	return &LogService{store: store, decoder: decoder, hasher: hasher, layout: domain.NormalizeStreamLayout(layout)}
 }
 
 // Log returns the full transaction history for a document, head-first.
+//
+// Guarantees: one entry per transaction of the head chain, down to the root:
+// snapshots and tombstones end a replay, not a history. A store that walks
+// and one that does not give the same entries.
+// Errors: those of locate; ErrDocNotFound for a document without a stream;
+// the structural errors of package chain and the store's, as they are.
+// Concurrency: see the package comment.
+//
+// Time: O(b) | Space: O(b), where b is the bytes read: the head chain's
+// transactions when the store walks, every transaction file otherwise.
 func (s *LogService) Log(ctx context.Context, repoPath, collection, docID string) ([]LogEntry, error) {
-	absRepoPath, streamPath, err := s.resolve(repoPath, collection, docID)
+	repo, ref, err := locate(s.layout, repoPath, collection, docID, nil)
 	if err != nil {
 		return nil, err
 	}
 	never := func([]chain.Entry) bool { return false }
-	entries, err := chain.Load(ctx, NewChainSource(s.store, absRepoPath, streamPath), s.decoder, s.hasher, chain.LoadOptions{Until: never})
+	entries, err := chain.Load(ctx, NewChainSource(s.store, repo, ref.stream()), s.decoder, s.hasher, chain.LoadOptions{Until: never})
 	if err != nil {
 		return nil, mapChainErr(err)
 	}
@@ -70,6 +82,20 @@ func (s *LogService) Log(ctx context.Context, repoPath, collection, docID string
 // previous page ended at and the page resumes there after checking that file
 // still has the anchored content hash. Otherwise (or when the walk cannot
 // link the chain) the page is cut from the full chain, as before.
+//
+// Guarantees: at most the limit's entries, and a next cursor only when the
+// page is full and its last entry has a parent. A store that walks and one
+// that does not return the same pages and cursors.
+// Errors: those of locate; for a cursor that does not decode, the store's
+// error reading the head, then ErrDocNotFound for a document without a
+// stream, then ErrInvalidCursor wrapped with the reason; ErrInvalidCursor
+// itself for a cursor whose transaction is not on the head chain; otherwise
+// those of Log. A walk that fails is not retried through the full read.
+// Concurrency: see the package comment.
+//
+// Time: O(b) | Space: O(b), where b is the bytes read: the page's
+// transactions and its anchor when the store walks and the cursor names a
+// file, the whole stream otherwise.
 func (s *LogService) LogPaginated(ctx context.Context, repoPath, collection, docID string, opts LogOptions) (LogPage, error) {
 	limit := opts.Limit
 	if limit <= 0 {
@@ -78,149 +104,127 @@ func (s *LogService) LogPaginated(ctx context.Context, repoPath, collection, doc
 	if limit == math.MaxInt {
 		limit-- // a resumed page links limit+1 entries (the anchor first)
 	}
-
-	absRepoPath, streamPath, err := s.resolve(repoPath, collection, docID)
+	repo, ref, err := locate(s.layout, repoPath, collection, docID, nil)
 	if err != nil {
 		return LogPage{}, err
 	}
-
-	var anchor *logCursor
-	if opts.Cursor != "" {
-		decoded, err := decodeLogCursor(opts.Cursor)
-		if err != nil {
-			return LogPage{}, s.cursorError(ctx, absRepoPath, streamPath, err)
+	streamPath := ref.stream()
+	anchor, err := decodeLogCursor(opts.Cursor)
+	if err != nil {
+		// The historical precedence: a missing document is reported before
+		// a malformed cursor.
+		head, headErr := s.store.LoadStreamHead(ctx, repo, streamPath)
+		switch {
+		case headErr != nil:
+			return LogPage{}, headErr
+		case head == "":
+			return LogPage{}, ErrDocNotFound
 		}
-		anchor = &decoded
+		return LogPage{}, err
 	}
-
 	if walker, ok := s.store.(StreamWalker); ok {
-		page, done, err := s.pageLazy(ctx, walker, absRepoPath, streamPath, anchor, limit)
-		if err != nil || done {
+		if page, done, err := s.pageLazy(ctx, walker, repo, streamPath, anchor, limit); err != nil || done {
 			return page, err
 		}
 	}
-	return s.pageFull(ctx, absRepoPath, streamPath, anchor, limit)
+	return s.pageFull(ctx, repo, streamPath, anchor, limit)
 }
 
-// cursorError keeps the historical precedence: a missing document is reported
-// before a malformed cursor.
-func (s *LogService) cursorError(ctx context.Context, repoPath, streamPath string, cursorErr error) error {
-	headHash, err := s.store.LoadStreamHead(ctx, repoPath, streamPath)
-	if err != nil {
-		return err
-	}
-	if headHash == "" {
-		return ErrDocNotFound
-	}
-	return cursorErr
-}
-
-func (s *LogService) pageLazy(ctx context.Context, walker StreamWalker, repoPath, streamPath string, anchor *logCursor, limit int) (LogPage, bool, error) {
-	follow := chain.FollowOptions{Until: atLeast(limit)}
-	walk := WalkOptions{}
-	skip := 0
-	if anchor != nil {
+// pageLazy cuts the page from a walk of the stream: from the head without a
+// cursor, otherwise from the anchor's file, re-linking the anchor itself
+// first to prove that the cursor still matches the stream's content. done
+// reports that the page was served; when it is false and err is nil the
+// caller must cut the page from the full chain (a cursor without a file
+// name, a walk that could not link the chain).
+//
+// Requires: limit >= 1 and limit < math.MaxInt.
+// Errors: the walker's and the chain's, through mapChainErr.
+// Concurrency: see the package comment.
+//
+// Time: O(b) | Space: O(b), where b is the bytes of the blobs the walk
+// visits: the page's transactions and its anchor, and any visited out of
+// order.
+func (s *LogService) pageLazy(ctx context.Context, walker StreamWalker, repoPath, streamPath string, anchor logCursor, limit int) (LogPage, bool, error) {
+	head, from, skip := "", "", 0
+	if anchor.TxHash != "" {
 		if anchor.Name == "" {
 			// v1 cursors (or v2 without a file name) carry no position: only
 			// the full chain can locate the anchor.
 			return LogPage{}, false, nil
 		}
-		// Re-link the anchor itself (proves the cursor still matches the
-		// stream content), then the next page.
-		follow = chain.FollowOptions{Head: anchor.TxHash, Until: atLeast(limit + 1)}
-		walk.From = anchor.Name
-		skip = 1
+		head, from, skip = anchor.TxHash, anchor.Name, 1
 	}
-
-	linker := chain.NewFollow(s.decoder, s.hasher, follow)
-	err := walker.WalkStreamTxs(ctx, repoPath, streamPath, walk, func(blob TxBlob) (bool, error) {
-		return linker.Visit(blob.Path, blob.Bytes)
-	})
-	if err != nil {
+	n := limit + skip
+	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Head: head, Until: func(entries []chain.Entry) bool { return len(entries) >= n }})
+	if err := walkChain(ctx, walker, repoPath, streamPath, WalkOptions{From: from}, f); err != nil {
 		return LogPage{}, false, mapChainErr(err)
 	}
-	if !linker.Complete() {
+	if !f.Complete() {
 		return LogPage{}, false, nil
 	}
-	return buildLogPage(linker.Entries()[skip:], limit), true, nil
+	return buildLogPage(f.Entries()[skip:], limit), true, nil
 }
 
-func (s *LogService) pageFull(ctx context.Context, repoPath, streamPath string, anchor *logCursor, limit int) (LogPage, error) {
-	entries, err := loadFullChain(ctx, s.store, s.decoder, s.hasher, repoPath, streamPath)
+// pageFull cuts the page from the full chain: every transaction of the
+// stream, linked from the head to the root, after the anchor when there is
+// one.
+//
+// Requires: limit >= 1.
+// Errors: those of loadStream and of chain.Index.Chain, as they are;
+// ErrInvalidCursor itself when the anchor's hash is not on the head chain.
+// Concurrency: see the package comment.
+//
+// Time: O(b + h) | Space: O(b + h), where b is the bytes of the stream's
+// transactions and h the length of the head chain.
+func (s *LogService) pageFull(ctx context.Context, repoPath, streamPath string, anchor logCursor, limit int) (LogPage, error) {
+	index, head, err := loadStream(ctx, s.store, s.decoder, s.hasher, repoPath, streamPath)
 	if err != nil {
 		return LogPage{}, err
 	}
-
-	start := 0
-	if anchor != nil {
-		idx := findEntryByHash(entries, anchor.TxHash)
-		if idx < 0 {
+	entries, err := index.Chain(head)
+	if err != nil {
+		return LogPage{}, err
+	}
+	if anchor.TxHash != "" {
+		at := 0
+		for at < len(entries) && entries[at].Hash != anchor.TxHash {
+			at++
+		}
+		if at == len(entries) {
 			return LogPage{}, ErrInvalidCursor
 		}
-		start = idx + 1
+		entries = entries[at+1:]
 	}
-	return buildLogPage(entries[start:], limit), nil
+	return buildLogPage(entries, limit), nil
 }
 
 // buildLogPage renders up to limit entries of a newest-first chain. A next
-// cursor is emitted when the last entry has a parent, i.e. history continues.
+// cursor is emitted when the page is full and its last entry has a parent,
+// i.e. history continues.
+//
+// Requires: limit >= 1.
+//
+// Time: O(l) | Space: O(l), where l is the number of entries rendered.
 func buildLogPage(entries []chain.Entry, limit int) LogPage {
 	if len(entries) > limit {
 		entries = entries[:limit]
 	}
 	page := LogPage{Entries: toLogEntries(entries)}
-	if len(entries) == limit && limit > 0 {
-		if last := entries[len(entries)-1]; last.Tx.ParentHash != "" {
-			page.NextCursor = encodeLogCursor(last)
-		}
+	if len(entries) == limit && entries[limit-1].Tx.ParentHash != "" {
+		page.NextCursor = encodeLogCursor(entries[limit-1])
 	}
 	return page
 }
 
-func (s *LogService) resolve(repoPath, collection, docID string) (string, string, error) {
-	collection = strings.TrimSpace(collection)
-	if collection == "" {
-		return "", "", ErrCollectionRequired
-	}
-	if !domain.IsValidCollectionName(collection) {
-		return "", "", ErrInvalidCollection
-	}
-
-	docID = strings.TrimSpace(docID)
-	if docID == "" {
-		return "", "", ErrDocIDRequired
-	}
-
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
-		return "", "", err
-	}
-	return absRepoPath, domain.StreamPath(s.layout, collection, docID), nil
-}
-
-func atLeast(n int) func([]chain.Entry) bool {
-	return func(entries []chain.Entry) bool { return len(entries) >= n }
-}
-
+// toLogEntries lists entries, a newest-first chain, as log entries, in the
+// same order. The result is never nil.
+//
+// Time: O(l) | Space: O(l), where l is len(entries).
 func toLogEntries(entries []chain.Entry) []LogEntry {
-	out := make([]LogEntry, 0, len(entries))
-	for _, entry := range entries {
-		out = append(out, LogEntry{
-			TxID:       entry.Tx.TxID,
-			TxHash:     entry.Hash,
-			ParentHash: entry.Tx.ParentHash,
-			Timestamp:  entry.Tx.Timestamp,
-			Op:         entry.Tx.Op,
-		})
+	out := make([]LogEntry, len(entries))
+	for i := range entries {
+		e := &entries[i]
+		out[i] = LogEntry{TxID: e.Tx.TxID, TxHash: e.Hash, ParentHash: e.Tx.ParentHash, Timestamp: e.Tx.Timestamp, Op: e.Tx.Op}
 	}
 	return out
-}
-
-func findEntryByHash(entries []chain.Entry, txHash string) int {
-	for i := range entries {
-		if entries[i].Hash == txHash {
-			return i
-		}
-	}
-	return -1
 }

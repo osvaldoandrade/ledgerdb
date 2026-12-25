@@ -2,124 +2,74 @@ package doc
 
 import (
 	"context"
-	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// DeleteService deletes a document by writing a tombstone: a DELETE
+// transaction without payload, which reads report as ErrDocDeleted and a
+// later put supersedes. The history before it stays in the stream.
+//
+// Concurrency: see the package comment.
 type DeleteService struct {
-	writeStore  WriteStore
-	readStore   ReadStore
-	encoder     Encoder
-	decoder     Decoder
-	hasher      Hasher
-	clock       Clock
-	idGen       IDGenerator
-	layout      domain.StreamLayout
-	historyMode domain.HistoryMode
+	writer
+	readStore ReadStore
+	decoder   Decoder
 }
 
+// NewDeleteService builds a DeleteService over its ports; layout and
+// historyMode as in NewPutService.
 func NewDeleteService(writeStore WriteStore, readStore ReadStore, encoder Encoder, decoder Decoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *DeleteService {
-	layout = domain.NormalizeStreamLayout(layout)
-	historyMode = domain.NormalizeHistoryMode(historyMode)
-	return &DeleteService{
-		writeStore:  writeStore,
-		readStore:   readStore,
-		encoder:     encoder,
-		decoder:     decoder,
-		hasher:      hasher,
-		clock:       clock,
-		idGen:       idGen,
-		layout:      layout,
-		historyMode: historyMode,
-	}
+	return &DeleteService{writer: newWriter(writeStore, encoder, hasher, clock, idGen, layout, historyMode), readStore: readStore, decoder: decoder}
 }
 
+// Delete writes the tombstone of the document collection/docID of the
+// repository at repoPath.
+//
+// Guarantees: one commit appends the DELETE to the stream (chained, in
+// append mode, to the head transaction it read) and makes that same
+// transaction the state entry; the write is conditional on that head.
+// Errors, in this order: those of locate; the store's when the head
+// transaction cannot be read (ErrDocNotFound for a document without a
+// stream, as the store returns it); ErrDocNotFound for an empty head; the
+// decoder's; ErrDocDeleted when the head is a tombstone already; the id
+// generator's; the encoder's; the store's write (domain.ErrHeadChanged).
+// Nothing is written after an error.
+// Concurrency: see the package comment.
+// Why the head transaction is read, not only its hash: its operation tells
+// whether the document is deleted already.
+//
+// Time: O(h + n) | Space: O(h + n), plus the store's two calls, where h is
+// the size of the head transaction and n the length of the arguments.
 func (s *DeleteService) Delete(ctx context.Context, repoPath, collection, docID string) (PutResult, error) {
-	collection = strings.TrimSpace(collection)
-	if collection == "" {
-		return PutResult{}, ErrCollectionRequired
-	}
-	if !domain.IsValidCollectionName(collection) {
-		return PutResult{}, ErrInvalidCollection
-	}
-
-	docID = strings.TrimSpace(docID)
-	if docID == "" {
-		return PutResult{}, ErrDocIDRequired
-	}
-
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
+	repo, ref, err := locate(s.layout, repoPath, collection, docID, nil)
 	if err != nil {
 		return PutResult{}, err
 	}
-
-	streamPath := domain.StreamPath(s.layout, collection, docID)
-	headBlob, err := s.readStore.LoadHeadTx(ctx, absRepoPath, streamPath)
+	streamPath := ref.stream()
+	blob, err := s.readStore.LoadHeadTx(ctx, repo, streamPath)
 	if err != nil {
 		return PutResult{}, err
 	}
-	if len(headBlob.Bytes) == 0 {
+	if len(blob.Bytes) == 0 {
 		return PutResult{}, ErrDocNotFound
 	}
-
-	headTx, err := s.decoder.Decode(headBlob.Bytes)
+	headTx, err := s.decoder.Decode(blob.Bytes)
 	if err != nil {
 		return PutResult{}, err
 	}
 	if headTx.Op == domain.TxOpDelete {
 		return PutResult{}, ErrDocDeleted
 	}
-
-	headHash := s.hasher.SumHex(headBlob.Bytes)
-	parentHash := ""
-	if s.historyMode != domain.HistoryModeAmend {
-		parentHash = headHash
-	}
-	txID, err := s.idGen.NewID()
+	head := s.hasher.SumHex(blob.Bytes)
+	tx, err := s.newTx(ref, domain.TxOpDelete, head, "")
 	if err != nil {
 		return PutResult{}, err
 	}
-
-	tx := domain.Transaction{
-		TxID:       txID,
-		Timestamp:  s.clock.Now().UnixNano(),
-		Collection: collection,
-		DocID:      docID,
-		Op:         domain.TxOpDelete,
-		ParentHash: parentHash,
-	}
-
-	encoded, err := s.encoder.Encode(tx)
+	tombstone, err := s.seal(&tx)
 	if err != nil {
 		return PutResult{}, err
 	}
-
-	txHash := s.hasher.SumHex(encoded)
-	// The tombstone is stored once: the state entry reuses the stream bytes.
-	result, err := s.writeStore.PutTx(ctx, TxWrite{
-		RepoPath:           absRepoPath,
-		StreamPath:         streamPath,
-		TxBytes:            encoded,
-		TxHash:             txHash,
-		Tx:                 tx,
-		ExpectedStreamHead: headHash,
-		StatePath:          domain.StatePath(s.layout, collection, docID),
-		StateTxBytes:       encoded,
-		StateTxHash:        txHash,
-		StateTx:            tx,
-	})
-	if err != nil {
-		return PutResult{}, err
-	}
-
-	if result.TxHash == "" {
-		result.TxHash = txHash
-	}
-	if result.TxID == "" {
-		result.TxID = txID
-	}
-
-	return result, nil
+	// The tombstone is stored once: the state entry is the stream tx itself.
+	return s.commit(ctx, repo, streamPath, ref.state(), head, &tombstone, &tombstone)
 }

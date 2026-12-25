@@ -11,7 +11,16 @@ type SchemaValidator interface {
 	ValidateDocument(ctx context.Context, repoPath, collection string, document []byte) (string, error)
 }
 
-// validateDocument runs the optional validator.
+// validateDocument runs the optional validator on the document a write is
+// about to store: without one, every document passes and no schema version
+// is recorded.
+//
+// Errors: the validator's, as it is (ErrSchemaViolation, wrapped, for a
+// document the schema rejects).
+// Concurrency: as the validator.
+//
+// Time: O(1) | Space: O(1), plus the validator's, which reads the
+// collection's schema and walks the document.
 func validateDocument(ctx context.Context, validator SchemaValidator, repoPath, collection string, document []byte) (string, error) {
 	if validator == nil {
 		return "", nil
