@@ -4,30 +4,47 @@ import "container/list"
 
 // baseCache keeps inflated delta bases, keyed by pack and offset, so objects
 // that share a delta chain (successive versions of a tree or a document)
-// inflate the shared part once. It is bounded by bytes and evicts the least
-// recently used entries.
+// inflate the shared part once. It evicts the least recently used bases.
+//
+// Invariants: entries and lru hold the same entries, the most recently used
+// at the front of lru; size is the sum of their lengths, at most limit after
+// every put.
+// Concurrency: not safe for concurrent use; the Reader's mutex serializes it.
+// Why bound bytes, not entries: a base can be a few bytes or megabytes, and
+// memory is what the bound protects.
 type baseCache struct {
-	limit   int
-	size    int
-	lru     *list.List
-	entries map[baseKey]*list.Element
+	limit   int                       // bytes
+	size    int                       // bytes held
+	lru     *list.List                // of *baseEntry
+	entries map[baseKey]*list.Element // the elements of lru, by key
 }
 
+// baseKey names an entry of a pack. Why the pack's pointer, not its name:
+// it hashes faster, and a pack that leaves the list and comes back is a new
+// *pack, so it never meets the bases of its predecessor.
 type baseKey struct {
 	pack   *pack
 	offset int64
 }
 
+// baseEntry is one cached base: its key, for eviction, its whole type and
+// its inflated content, which nobody modifies.
 type baseEntry struct {
 	key  baseKey
 	typ  int
 	data []byte
 }
 
+// newBaseCache returns an empty cache bounded to limit bytes.
+//
+// Time: O(1) | Space: O(1).
 func newBaseCache(limit int) *baseCache {
 	return &baseCache{limit: limit, lru: list.New(), entries: make(map[baseKey]*list.Element)}
 }
 
+// get returns the base at offset in p and marks it most recently used.
+//
+// Time: O(1) | Space: O(1).
 func (c *baseCache) get(p *pack, offset int64) (int, []byte, bool) {
 	el, ok := c.entries[baseKey{p, offset}]
 	if !ok {
@@ -38,8 +55,15 @@ func (c *baseCache) get(p *pack, offset int64) (int, []byte, bool) {
 	return e.typ, e.data, true
 }
 
+// put caches data as the base at offset in p, evicting the least recently
+// used bases to stay within the limit. A base larger than a quarter of the
+// limit is not cached: it would evict everything else for a single reuse. A
+// key already cached only moves to the front: the same entry inflates to the
+// same bytes.
+//
+// Time: O(1) amortized | Space: O(1), plus the entry; an eviction costs O(1)
+// per base evicted.
 func (c *baseCache) put(p *pack, offset int64, typ int, data []byte) {
-	// One huge base would evict everything else for a single reuse.
 	if len(data) > c.limit/4 {
 		return
 	}
@@ -55,6 +79,7 @@ func (c *baseCache) put(p *pack, offset int64, typ int, data []byte) {
 	c.size += len(data)
 }
 
+// remove forgets the entry of el.
 func (c *baseCache) remove(el *list.Element) {
 	e := el.Value.(*baseEntry)
 	c.lru.Remove(el)
@@ -62,7 +87,10 @@ func (c *baseCache) remove(el *list.Element) {
 	c.size -= len(e.data)
 }
 
-// dropPack forgets every base read from p (closed or replaced pack).
+// dropPack forgets every base read from p, a pack that left the list or was
+// rewritten.
+//
+// Time: O(b) | Space: O(1), where b is the number of cached bases.
 func (c *baseCache) dropPack(p *pack) {
 	for el := c.lru.Front(); el != nil; {
 		next := el.Next()
@@ -73,6 +101,9 @@ func (c *baseCache) dropPack(p *pack) {
 	}
 }
 
+// clear forgets every base.
+//
+// Time: O(1) | Space: O(1): the old entries are left to the collector.
 func (c *baseCache) clear() {
 	c.lru.Init()
 	c.entries = make(map[baseKey]*list.Element)
