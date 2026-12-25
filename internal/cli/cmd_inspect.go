@@ -111,3 +111,16 @@ func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, asJSON
 	}
 	return writeRows(out, ui, rows)
 }
+
+// rawJSON returns data, a JSON value, to embed in the JSON output as it is,
+// or nil, which encodes as null, when there is none (a delete carries no
+// payload).
+//
+// Requires: data is empty or valid JSON; encoding/json rejects anything else
+// when it encodes the output.
+func rawJSON(data []byte) json.RawMessage {
+	if len(data) == 0 {
+		return nil
+	}
+	return json.RawMessage(data)
+}

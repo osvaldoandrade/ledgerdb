@@ -48,11 +48,8 @@ so local commits are never lost.`,
 			if err != nil {
 				return err
 			}
-			stderr := cmd.ErrOrStderr()
-			spinning := spinnerEnabled(stderr, opts.JSONOutput)
-			label := newRenderer(stderr, opts.JSONOutput).dim("Syncing origin")
 			var result domain.SyncResult
-			err = withSpinner(cmd.Context(), stderr, spinning, label, func() (err error) {
+			err = spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() (err error) {
 				result, err = opts.deps.Remote.Sync(cmd.Context(), opts.Config, opts.RepoPath, domain.SyncOptions{OnConflict: policy})
 				return err
 			})

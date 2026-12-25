@@ -47,7 +47,7 @@ plan without recording anything.`,
 				label = "Planning truncate"
 			}
 			var result drapp.TruncateResult
-			err := spin(cmd, opts.JSONOutput, label, func() (err error) {
+			err := spin(cmd, opts.JSONOutput, renderer.accent, label, func() (err error) {
 				result, err = service.Truncate(cmd.Context(), opts.RepoPath, f)
 				return err
 			})

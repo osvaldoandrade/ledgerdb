@@ -133,7 +133,7 @@ with --auto-rebuild; otherwise the sync fails (exit 4).`,
 				_ = sidecar.Close()
 			}()
 			var result indexapp.SyncResult
-			err = spin(cmd, opts.JSONOutput, "Syncing index", func() (err error) {
+			err = spin(cmd, opts.JSONOutput, renderer.accent, "Syncing index", func() (err error) {
 				result, err = service.Sync(cmd.Context(), opts.RepoPath, syncOpts)
 				return err
 			})
@@ -266,7 +266,7 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 				ExitAfterErrors: f.exitAfterErrors,
 				Sync: func(ctx context.Context) (indexapp.SyncResult, error) {
 					var result indexapp.SyncResult
-					err := withSpinner(ctx, stderr, spinning, label, func() (err error) {
+					err := withSpinner(stderr, spinning, label, func() (err error) {
 						result, err = service.Sync(ctx, opts.RepoPath, syncOpts)
 						return err
 					})

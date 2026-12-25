@@ -124,7 +124,7 @@ the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
 		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := so.validate(); err != nil {
-				return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
+				return validationError(err)
 			}
 			// The logger is the one the pre-run configured from the flags
 			// of serve; every request reconfigures its own.
@@ -437,7 +437,7 @@ func (s *server) handleLine(ctx context.Context, line []byte) serveResponse {
 // Time: O(m) | Space: O(m), where m is the length of err's text.
 func rejectRequest(id json.RawMessage, err error) serveResponse {
 	var stderr bytes.Buffer
-	_ = writeCLIError(&stderr, ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}, true)
+	_ = writeCLIError(&stderr, validationError(err), true)
 	return serveResponse{ID: id, ExitCode: ExitInvalid, Stderr: stderr.String()}
 }
 
@@ -542,7 +542,7 @@ func disableUnsupportedCommands(root *cobra.Command) {
 		}
 		name := strings.Join(path, " ")
 		reject := func(*cobra.Command, []string) error {
-			return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: fmt.Errorf("%q is not supported inside serve", name)}
+			return validationError(fmt.Errorf("%q is not supported inside serve", name))
 		}
 		cmd.PersistentPreRunE = reject
 		cmd.RunE = reject

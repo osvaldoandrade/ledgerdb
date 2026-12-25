@@ -20,8 +20,8 @@ import (
 // verify, exit 4; the other errors of the restore, exit 1. On a failure
 // after the checks the restore removes what it created.
 // Concurrency: see RootOptions.
-// Why restore runs without the manifest (skipsManifest): it creates the
-// repository.
+// Why it has a pre-run of its own (configure, without the manifest load): it
+// creates the repository.
 // Why the flags write into drapp.RestoreOptions: they are its fields.
 //
 // Time: O(f) | Space: O(f) for the command, where f is the number of files
@@ -40,14 +40,15 @@ new --target directory and "integrity verify --deep" runs on the result unless
 
 The SQLite sidecar is never restored, even when the archive contains one:
 rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
-		Args: noArgs,
+		Args:              noArgs,
+		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Recovery.RestoreService(opts.Config)
 			if f.SkipVerify {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --skip-verify disables post-restore integrity verification")
 			}
 			var result drapp.RestoreResult
-			err := spin(cmd, opts.JSONOutput, "Restoring backup", func() (err error) {
+			err := spin(cmd, opts.JSONOutput, renderer.accent, "Restoring backup", func() (err error) {
 				result, err = service.Restore(cmd.Context(), f)
 				return err
 			})

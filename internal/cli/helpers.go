@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -44,19 +43,6 @@ func colorOp(ui renderer, op string) string {
 	}
 }
 
-// rawJSON returns data, a JSON value, to embed in the JSON output as it is,
-// or nil, which encodes as null, when there is none (a delete carries no
-// payload).
-//
-// Requires: data is empty or valid JSON; encoding/json rejects anything else
-// when it encodes the output.
-func rawJSON(data []byte) json.RawMessage {
-	if len(data) == 0 {
-		return nil
-	}
-	return json.RawMessage(data)
-}
-
 // configureLogger sets up logging from --log-level and --log-format, on the
 // stderr of cmd, and keeps the logger in opts for the commands that log
 // (serve). platform.ConfigureLogger also installs it as the default logger
@@ -75,38 +61,6 @@ func configureLogger(cmd *cobra.Command, opts *RootOptions) error {
 	}
 	opts.log = logger
 	return nil
-}
-
-// readJSONInput returns the JSON input of a command, given inline (--payload,
-// --ops: label names the flag) or in --file. Both values are trimmed first,
-// and a blank one counts as not given.
-//
-// Guarantees: the input is returned as given, unparsed; the use case checks
-// that it is JSON.
-// Errors: a usage error (exit 2), like a missing required flag, when both or
-// neither are given; "read <label> file: " with the cause when --file cannot
-// be read.
-// Why no context: the read of a local file cannot be cancelled (the os
-// package takes no context), so one would change nothing.
-//
-// Time: O(f) | Space: O(f), where f is the size of the input.
-func readJSONInput(label, inline, filePath string) ([]byte, error) {
-	inline = strings.TrimSpace(inline)
-	filePath = strings.TrimSpace(filePath)
-	if inline != "" && filePath != "" {
-		return nil, usageError{err: fmt.Errorf("use either --%s or --file, not both", label)}
-	}
-	if inline == "" && filePath == "" {
-		return nil, usageError{err: fmt.Errorf("%s is required (use --%s or --file)", label, label)}
-	}
-	if inline != "" {
-		return []byte(inline), nil
-	}
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("read %s file: %w", label, err)
-	}
-	return data, nil
 }
 
 // runHelp is the RunE of a command that only groups subcommands, such as doc
@@ -181,4 +135,20 @@ func firstArg(args []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// writeJSON writes v to out the way every command prints --json: one value,
+// indented by two spaces, with a newline after it.
+//
+// Errors: the encoder's for a value JSON cannot hold (none of the output
+// types of the commands), else the writer's.
+// Concurrency: as safe as out.
+// Why one step: clients parse the output of every command alike, so the
+// format must not drift between them.
+//
+// Time: O(v) | Space: O(v), where v is the size of the encoded value.
+func writeJSON(out io.Writer, v any) error {
+	encoder := json.NewEncoder(out)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(v)
 }

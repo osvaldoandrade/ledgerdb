@@ -54,7 +54,7 @@ A failing fsck exits with code 4 after printing the result.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Maintenance.RunService()
 			var result maintenanceapp.RunResult
-			err := spin(cmd, opts.JSONOutput, "Running maintenance", func() (err error) {
+			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running maintenance", func() (err error) {
 				result, err = service.Run(cmd.Context(), opts.RepoPath, f)
 				return err
 			})

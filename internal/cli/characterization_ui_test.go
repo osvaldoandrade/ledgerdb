@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -315,14 +314,14 @@ func TestCharacterizationSpinner(t *testing.T) {
 	}
 
 	var quiet bytes.Buffer
-	if err := withSpinner(context.Background(), &quiet, false, "working", func() error { return failure }); !errors.Is(err, failure) || quiet.Len() != 0 {
+	if err := withSpinner(&quiet, false, "working", func() error { return failure }); !errors.Is(err, failure) || quiet.Len() != 0 {
 		t.Fatalf("spinner off: error %v, output %q; want the error of the work and no output", err, quiet.String())
 	}
 
 	// The work lasts until five frames are on the screen: one full turn and
 	// the first frame again.
 	out := &serveLogBuffer{}
-	err := withSpinner(context.Background(), out, true, "working", func() error {
+	err := withSpinner(out, true, "working", func() error {
 		deadline := time.Now().Add(30 * time.Second)
 		for strings.Count(out.String(), "working") < 5 && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
@@ -340,7 +339,7 @@ func TestCharacterizationSpinner(t *testing.T) {
 	// Work that ends before the first frame leaves only the erased line. (A
 	// machine busy enough to delay the work by 120ms draws a frame first.)
 	var fast bytes.Buffer
-	if err := withSpinner(context.Background(), &fast, true, "working", func() error { return nil }); err != nil || fast.String() != drawn(strings.Count(fast.String(), "working")) {
+	if err := withSpinner(&fast, true, "working", func() error { return nil }); err != nil || fast.String() != drawn(strings.Count(fast.String(), "working")) {
 		t.Fatalf("fast work: error %v, output %q, want %q", err, fast.String(), drawn(0))
 	}
 }

@@ -36,7 +36,7 @@ func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Maintenance.GCService(opts.Config)
-			err := spin(cmd, opts.JSONOutput, "Running git gc", func() error {
+			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running git gc", func() error {
 				return service.GC(cmd.Context(), opts.RepoPath, f)
 			})
 			if err != nil {
@@ -84,7 +84,7 @@ afterwards (see --sync).`,
 			service := opts.deps.Maintenance.SnapshotService(opts.Config)
 			return runWithAutoSync(cmd, opts, func() error {
 				var result maintenanceapp.SnapshotResult
-				err := spin(cmd, opts.JSONOutput, "Creating snapshots", func() (err error) {
+				err := spin(cmd, opts.JSONOutput, renderer.accent, "Creating snapshots", func() (err error) {
 					result, err = service.Snapshot(cmd.Context(), opts.RepoPath, f)
 					return err
 				})

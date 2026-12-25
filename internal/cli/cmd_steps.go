@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 
@@ -11,10 +10,11 @@ import (
 )
 
 // This file holds the steps that several commands share: how a command that
-// only groups others is built, how a long use case runs behind the spinner,
-// and how results are printed (JSON, "key: value" rows, per-stream issues,
-// sizes and hashes). A change to a step shows in every command that runs it,
-// which is the point: clients expect the commands to print alike.
+// only groups others is built, how a long step runs behind the spinner, and
+// how results are printed ("key: value" rows, per-stream issues, sizes and
+// hashes; JSON goes through writeJSON). A change to a step shows in every
+// command that runs it, which is the point: clients expect the commands to
+// print alike.
 //
 // The output types of the commands (the *Output structs) are plain values
 // that one call builds and encodes; none is shared between goroutines.
@@ -32,41 +32,26 @@ func groupCmd(use, short string) *cobra.Command {
 	return &cobra.Command{Use: use, Short: short, Args: groupArgs, RunE: runHelp}
 }
 
-// spin runs step, the use case of a long command, behind a spinner on the
-// stderr of cmd, labelled label in the accent style (withSpinner). The
-// spinner draws only on a terminal and never with --json (spinnerEnabled),
-// so stdout carries nothing but the result.
+// spin runs step, the use case of a long command or an exchange with origin,
+// behind a spinner on the stderr of cmd, its label drawn in style
+// (renderer.accent for the step of the command itself, renderer.dim for the
+// automatic sync around it). The spinner draws only on a terminal and never
+// with --json (spinnerEnabled), so stdout carries nothing but the result.
 //
 // Guarantees: step has returned when spin returns, and the spinner line is
-// erased.
+// erased (withSpinner).
 // Errors: step's, as it is.
 // Concurrency: with the spinner on, step runs on a goroutine of its own
 // while this one draws; step may read the options of the command, which
 // nothing else touches meanwhile, but must not write to stderr.
 // Why asJSON and not the options: the spinner depends on the output mode
-// alone; sync and index watch, whose labels differ, call withSpinner
-// themselves.
+// alone. index watch calls withSpinner itself: --quiet also turns its
+// spinner off, and it draws one per sync of its loop.
 //
-// Time: O(1) | Space: O(1), plus step's.
-func spin(cmd *cobra.Command, asJSON bool, label string, step func() error) error {
+// Time: O(1) | Space: O(1), plus step's and two stat system calls of stderr.
+func spin(cmd *cobra.Command, asJSON bool, style func(renderer, string) string, label string, step func() error) error {
 	stderr := cmd.ErrOrStderr()
-	return withSpinner(cmd.Context(), stderr, spinnerEnabled(stderr, asJSON), newRenderer(stderr, asJSON).accent(label), step)
-}
-
-// writeJSON writes v to out the way every command prints --json: one value,
-// indented by two spaces, with a newline after it.
-//
-// Errors: the encoder's for a value JSON cannot hold (none of the output
-// types of the commands), else the writer's.
-// Concurrency: as safe as out.
-// Why one step: clients parse the output of every command alike, so the
-// format must not drift between them.
-//
-// Time: O(v) | Space: O(v), where v is the size of the encoded value.
-func writeJSON(out io.Writer, v any) error {
-	encoder := json.NewEncoder(out)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(v)
+	return withSpinner(stderr, spinnerEnabled(stderr, asJSON), style(newRenderer(stderr, asJSON), label), step)
 }
 
 // writeRows writes rows, pairs of key and value, as "key: value" lines in
@@ -83,18 +68,6 @@ func writeRows(out io.Writer, ui renderer, rows [][2]string) error {
 		}
 	}
 	return nil
-}
-
-// validationError reports err, a mistake in how a command was invoked that
-// no sentinel of errorClasses names (a flag value out of range, two flags
-// that exclude each other), as a validation error: exit 2, kind validation,
-// message err's text.
-//
-// Concurrency: pure; safe from any goroutine.
-// Why an ExitError: it carries its class itself, so these mistakes need no
-// sentinel in the shared table of errorClasses.
-func validationError(err error) error {
-	return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 }
 
 // streamIssue is the type set of the per-stream problems the commands report:

@@ -71,7 +71,7 @@ and alerting can act on the exit code.`,
 			}
 			service := opts.deps.Inspect.VerifyService(opts.Config)
 			var result integrityapp.VerifyResult
-			err := spin(cmd, opts.JSONOutput, "Verifying integrity", func() (err error) {
+			err := spin(cmd, opts.JSONOutput, renderer.accent, "Verifying integrity", func() (err error) {
 				result, err = service.Verify(cmd.Context(), opts.RepoPath, f.VerifyOptions)
 				return err
 			})

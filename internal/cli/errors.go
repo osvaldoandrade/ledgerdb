@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 
@@ -220,9 +219,21 @@ func NormalizeError(err error) ExitError {
 		}
 	}
 	if isUsageError(err) {
-		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
+		return validationError(err)
 	}
 	return ExitError{Code: ExitInternal, Kind: KindInternal, Err: err}
+}
+
+// validationError reports err, a mistake in how a command was invoked that
+// no sentinel of errorClasses names (a flag value out of range, two flags
+// that exclude each other, an invocation cobra rejects), as a validation
+// error: exit 2, kind validation, message err's text.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why an ExitError: it carries its class itself, so these mistakes need no
+// sentinel in the shared table of errorClasses.
+func validationError(err error) ExitError {
+	return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 }
 
 // ExitCode returns the exit code the CLI ends with for err, 0 for nil.
@@ -251,9 +262,7 @@ func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 	}
 	message := errorMessage(exitErr)
 	if asJSON {
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(struct {
+		return writeJSON(w, struct {
 			Code      int    `json:"code"`
 			Kind      string `json:"kind"`
 			Message   string `json:"message"`

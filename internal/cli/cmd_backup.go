@@ -43,7 +43,7 @@ Check an archive with "ledgerdb backup verify <file>".`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Recovery.BackupService(opts.Config)
 			var result drapp.BackupResult
-			err := spin(cmd, opts.JSONOutput, "Creating backup", func() (err error) {
+			err := spin(cmd, opts.JSONOutput, renderer.accent, "Creating backup", func() (err error) {
 				result, err = service.Backup(cmd.Context(), opts.RepoPath, f)
 				return err
 			})
@@ -141,7 +141,7 @@ or the restored repository fails verification (exit 4).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Recovery.RestoreService(opts.Config)
 			var result drapp.BackupVerifyResult
-			err := spin(cmd, opts.JSONOutput, "Verifying backup", func() (err error) {
+			err := spin(cmd, opts.JSONOutput, renderer.accent, "Verifying backup", func() (err error) {
 				result, err = service.VerifyBackup(cmd.Context(), args[0])
 				return err
 			})

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"math"
@@ -136,13 +135,13 @@ func (renderer) bar(width int, ratio float64) string {
 // no newline.
 // Concurrency: fn runs on a goroutine of its own, which withSpinner owns and
 // whose end it always awaits; only withSpinner writes to out meanwhile.
-// Why ctx is not watched: fn works under ctx, the context of the command, and
-// returns soon once it is cancelled. Returning before fn would leave it
-// running with nobody to await it, and a frame on the line the command writes
-// next; a loop that also waited for ctx would spin once ctx is done.
+// Why no context: fn works under the context of its command and returns soon
+// once it is cancelled. Returning before fn would leave it running with
+// nobody to await it, and a frame on the line the command writes next; a
+// loop that also waited for a context would spin once it is done.
 //
 // Time: O(t) | Space: O(1), where t is how long fn runs: one frame per 120ms.
-func withSpinner(_ context.Context, out io.Writer, enabled bool, label string, fn func() error) error {
+func withSpinner(out io.Writer, enabled bool, label string, fn func() error) error {
 	if !enabled {
 		return fn()
 	}

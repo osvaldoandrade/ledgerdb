@@ -19,8 +19,8 @@ import (
 // empty --repo, exit 2; the store's errors, exit 1 ("repository already
 // exists" among them, as the characterization pins).
 // Concurrency: see RootOptions.
-// Why init runs without the manifest (skipsManifest): it is the command that
-// writes it.
+// Why it has a pre-run of its own (configure, without the manifest load): it
+// is the command that writes the manifest.
 //
 // Time: O(1) | Space: O(1) for the command, plus the writes.
 func newInitCmd(opts *RootOptions) *cobra.Command {
@@ -46,7 +46,8 @@ git does not version db.yaml: a clone recreates it from the documents (see
 LedgerDB writes; "ledgerdb maintenance run" does that work. With --remote,
 origin is configured, and writes then fetch from it and push to it (see
 --sync).`,
-		Args: noArgs,
+		Args:              noArgs,
+		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			layout, err := domain.ParseStreamLayout(f.layout)
 			if err != nil {
@@ -81,8 +82,8 @@ origin is configured, and writes then fetch from it and push to it (see
 // cloner's errors, exit 1, among them the one asking for `repair manifest`
 // when the documents do not settle the format (the clone is kept).
 // Concurrency: see RootOptions.
-// Why clone runs without the manifest (skipsManifest): the repository does
-// not exist yet.
+// Why it has a pre-run of its own (configure, without the manifest load):
+// the repository does not exist yet.
 //
 // Time: O(1) | Space: O(1) for the command, plus the clone.
 func newCloneCmd(opts *RootOptions) *cobra.Command {
@@ -103,7 +104,8 @@ LEDGERDB_GIT_TOKEN, GITHUB_TOKEN or GH_TOKEN. When the in-process client cannot
 authenticate (an SSH remote that needs your SSH configuration, or credentials
 only a git credential helper has), clone runs once more with the git command,
 which never prompts.`,
-		Args: cobra.RangeArgs(1, 2),
+		Args:              cobra.RangeArgs(1, 2),
+		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := ""
 			if len(args) == 2 {

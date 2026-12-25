@@ -3,6 +3,8 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/spf13/cobra"
@@ -371,4 +373,36 @@ func writeLogPage(cmd *cobra.Command, page docapp.LogPage, asJSON bool) error {
 	}
 	_, err := fmt.Fprintf(out, "%s %s\n", ui.dim("next-cursor:"), page.NextCursor)
 	return err
+}
+
+// readJSONInput returns the JSON input of a command, given inline (--payload,
+// --ops: label names the flag) or in --file. Both values are trimmed first,
+// and a blank one counts as not given.
+//
+// Guarantees: the input is returned as given, unparsed; the use case checks
+// that it is JSON.
+// Errors: a usage error (exit 2), like a missing required flag, when both or
+// neither are given; "read <label> file: " with the cause when --file cannot
+// be read.
+// Why no context: the read of a local file cannot be cancelled (the os
+// package takes no context), so one would change nothing.
+//
+// Time: O(f) | Space: O(f), where f is the size of the input.
+func readJSONInput(label, inline, filePath string) ([]byte, error) {
+	inline = strings.TrimSpace(inline)
+	filePath = strings.TrimSpace(filePath)
+	if inline != "" && filePath != "" {
+		return nil, usageError{err: fmt.Errorf("use either --%s or --file, not both", label)}
+	}
+	if inline == "" && filePath == "" {
+		return nil, usageError{err: fmt.Errorf("%s is required (use --%s or --file)", label, label)}
+	}
+	if inline != "" {
+		return []byte(inline), nil
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s file: %w", label, err)
+	}
+	return data, nil
 }

@@ -27,7 +27,7 @@ func runWithAutoSync(cmd *cobra.Command, opts *RootOptions, fn func() error) err
 	if !opts.AutoSync {
 		return fn()
 	}
-	err := withOriginSpinner(cmd, opts, "Fetching origin", func() error {
+	err := spin(cmd, opts.JSONOutput, renderer.dim, "Fetching origin", func() error {
 		return opts.deps.Remote.Fetch(cmd.Context(), opts.Config, opts.RepoPath)
 	})
 	if err != nil {
@@ -36,7 +36,7 @@ func runWithAutoSync(cmd *cobra.Command, opts *RootOptions, fn func() error) err
 	if err := fn(); err != nil {
 		return err
 	}
-	return withOriginSpinner(cmd, opts, "Syncing origin", func() error {
+	return spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() error {
 		_, err := opts.deps.Remote.Sync(cmd.Context(), opts.Config, opts.RepoPath, domain.SyncOptions{PushFirst: true})
 		return err
 	})
@@ -51,19 +51,7 @@ func runWithAutoSync(cmd *cobra.Command, opts *RootOptions, fn func() error) err
 //
 // Time: O(1) | Space: O(1), plus the push.
 func autoPush(cmd *cobra.Command, opts *RootOptions) error {
-	return withOriginSpinner(cmd, opts, "Pushing origin", func() error {
+	return spin(cmd, opts.JSONOutput, renderer.dim, "Pushing origin", func() error {
 		return opts.deps.Remote.Push(cmd.Context(), opts.Config, opts.RepoPath)
 	})
-}
-
-// withOriginSpinner runs fn, one exchange with origin, behind a spinner
-// labelled label, dim, on the stderr of cmd when that is a terminal
-// (withSpinner), and returns fn's error.
-//
-// Concurrency: fn runs on a goroutine that withSpinner owns and awaits.
-//
-// Time: O(1) | Space: O(1), plus fn and two stat system calls of stderr.
-func withOriginSpinner(cmd *cobra.Command, opts *RootOptions, label string, fn func() error) error {
-	errOut := cmd.ErrOrStderr()
-	return withSpinner(cmd.Context(), errOut, spinnerEnabled(errOut, opts.JSONOutput), newRenderer(errOut, opts.JSONOutput).dim(label), fn)
 }

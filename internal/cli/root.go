@@ -198,7 +198,8 @@ func attachCommands(root *cobra.Command, opts *RootOptions, table []commandEntry
 // preRun is the pre-run of every command that has none of its own (cobra
 // runs only the nearest one): configure, then the load of the manifest of
 // --repo, whose stream layout and history mode go into the Config of the
-// tree, unless the command runs without one (skipsManifest).
+// tree. A command that must run without the manifest declares a pre-run of
+// its own (see configure).
 //
 // Errors: configure's; those of Repository.LoadManifest, as they are (the
 // problems of a damaged db.yaml, domain.ErrFormatAmbiguous wrapped).
@@ -206,7 +207,7 @@ func attachCommands(root *cobra.Command, opts *RootOptions, table []commandEntry
 //
 // Time: O(1) | Space: O(1), plus the load of the manifest.
 func (o *RootOptions) preRun(cmd *cobra.Command, args []string) error {
-	if err := o.configure(cmd, args); err != nil || skipsManifest(cmd) {
+	if err := o.configure(cmd, args); err != nil {
 		return err
 	}
 	manifest, err := o.deps.Repo.LoadManifest(cmd.Context(), o.RepoPath)
@@ -220,8 +221,16 @@ func (o *RootOptions) preRun(cmd *cobra.Command, args []string) error {
 // configure does what every command does before it runs, whichever pre-run
 // it has: a sign key turns signing on, and logging is configured from
 // --log-level and --log-format. The commands that must run without the
-// manifest (doctor, maintenance run, repair, serve) use it as their own
-// pre-run, which cobra runs instead of the root's.
+// manifest use it as their own pre-run, which cobra runs instead of the
+// root's: those that create a repository (init, clone, restore), and those
+// that inspect or repair one whose manifest may be damaged (doctor,
+// maintenance run, repair, and serve, which loads the manifest of each
+// request instead). version and backup verify have pre-runs of their own
+// for the same reason.
+//
+// Why each command declares it, next to its definition: whether a command
+// needs the manifest is a property of the command, and a central list of
+// names would have to be kept in step with the tree.
 //
 // Errors: a usage error for a log level or format that does not exist (see
 // configureLogger).
@@ -264,25 +273,4 @@ func envBoolDefault(key string, fallback bool) bool {
 		}
 	}
 	return fallback
-}
-
-// skipsManifest reports whether cmd runs without the manifest of --repo:
-// it, or the group it belongs to, creates a repository (init, clone,
-// restore), touches none (version), or inspects or repairs one whose
-// manifest may be damaged (doctor, repair; serve loads the manifest of each
-// request instead).
-//
-// Why by name, with the commands that have a pre-run of their own: version,
-// doctor, repair and serve install one, which cobra runs instead of preRun,
-// so either mechanism alone keeps them off the manifest.
-//
-// Time: O(d) | Space: O(1), where d is the depth of cmd below the root.
-func skipsManifest(cmd *cobra.Command) bool {
-	for c := cmd; c.HasParent(); c = c.Parent() {
-		switch c.Name() {
-		case "init", "clone", "restore", "version", "doctor", "repair", "serve":
-			return true
-		}
-	}
-	return false
 }
