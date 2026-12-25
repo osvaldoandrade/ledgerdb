@@ -1077,8 +1077,13 @@ func (rp *replayer) applyEdits(edits []pathEdit) (plumbing.Hash, error) {
 	return w.apply(rp.tipTree, edits)
 }
 
+// commitReplayed rewrites original on top of the integrated tip. The rewrite
+// is a new commit, so the original signature cannot carry over: a signed
+// original is signed again (with --sign-key when given, otherwise git's
+// default signing key) even when this sync was not asked to sign, so that
+// publishing never strips signatures from local work.
 func (rp *replayer) commitReplayed(ctx context.Context, original *object.Commit, tree plumbing.Hash) (plumbing.Hash, error) {
-	if rp.store.options.SignCommits {
+	if rp.store.options.SignCommits || original.PGPSignature != "" {
 		return rp.signedCommit(ctx, tree, txIDFromMessage(original.Message))
 	}
 	return rp.storeCommit(&object.Commit{

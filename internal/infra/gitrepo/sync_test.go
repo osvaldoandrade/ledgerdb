@@ -1012,22 +1012,7 @@ func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 // TestSyncReplaysSignedCommits: a store that signs commits re-signs replayed
 // commits with writeSignedCommit and keeps their "ledgerdb tx <id>" message.
 func TestSyncReplaysSignedCommits(t *testing.T) {
-	syncTestRequireGit(t)
-	keygen, err := exec.LookPath("ssh-keygen")
-	if err != nil {
-		t.Skip("ssh-keygen not available")
-	}
-	keyDir := t.TempDir()
-	key := filepath.Join(keyDir, "id_ed25519")
-	if out, err := exec.Command(keygen, "-q", "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
-		t.Skipf("ssh-keygen: %v %s", err, out)
-	}
-	gitConfig := filepath.Join(keyDir, "gitconfig")
-	// git config reads '\' as an escape: Windows paths go in with '/'.
-	if err := os.WriteFile(gitConfig, []byte("[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = "+filepath.ToSlash(key)+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+	syncTestSSHSigning(t)
 
 	ctx := context.Background()
 	plain := NewStore()
@@ -1069,5 +1054,98 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 	}
 	if !syncTestVerifyChains(t, remote).txs[aliceTx] {
 		t.Fatal("signed replay did not publish the tx")
+	}
+}
+
+// syncTestSSHSigning makes git sign commits with a throwaway SSH key, through
+// a global git config of the test's own. It skips when git or ssh-keygen is
+// missing.
+func syncTestSSHSigning(t *testing.T) {
+	t.Helper()
+	syncTestRequireGit(t)
+	keygen, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Skip("ssh-keygen not available")
+	}
+	keyDir := t.TempDir()
+	key := filepath.Join(keyDir, "id_ed25519")
+	if out, err := exec.Command(keygen, "-q", "-t", "ed25519", "-N", "", "-f", key).CombinedOutput(); err != nil {
+		t.Skipf("ssh-keygen: %v %s", err, out)
+	}
+	gitConfig := filepath.Join(keyDir, "gitconfig")
+	// git config reads '\' as an escape: Windows paths go in with '/'.
+	if err := os.WriteFile(gitConfig, []byte("[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = "+filepath.ToSlash(key)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
+}
+
+// TestSyncKeepsSignaturesWithoutSign: commits written with --sign and then
+// replayed by a sync that was not given --sign stay signed, and unsigned
+// commits stay unsigned. The replay used to sign only when the sync itself
+// signed, so publishing stripped the signatures of local work.
+func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
+	syncTestSSHSigning(t)
+
+	ctx := context.Background()
+	plain := NewStore()
+	signed := NewStoreWithOptions(StoreOptions{SignCommits: true})
+	remote, a, b := syncTestSeededPair(t, plain)
+	repo, err := git.PlainOpen(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote moves, then a writes signed: the sync must replay a's commit.
+	syncTestPut(t, plain, b, "users", "bob", `{"v":1}`)
+	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+		t.Fatalf("sync b: %v", err)
+	}
+	aliceTx := syncTestPut(t, signed, a, "users", "alice", `{"v":1}`)
+	original, err := repo.CommitObject(syncTestMain(t, a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if original.PGPSignature == "" {
+		t.Skip("git did not sign the commit (ssh signing unsupported)")
+	}
+	result, err := plain.Sync(ctx, a, SyncOptions{})
+	if err != nil {
+		t.Fatalf("sync a: %v", err)
+	}
+	if result.Replayed != 1 || !result.Pushed {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	replayed, err := repo.CommitObject(syncTestMain(t, a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.Hash == original.Hash || replayed.PGPSignature == "" {
+		t.Fatalf("replayed commit %s of signed %s is not signed", replayed.Hash, original.Hash)
+	}
+	if replayed.Message != original.Message {
+		t.Fatalf("message %q, want %q", replayed.Message, original.Message)
+	}
+
+	// The same with an unsigned commit: the replay does not sign it.
+	syncTestPut(t, plain, b, "users", "bob", `{"v":2}`)
+	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+		t.Fatalf("sync b again: %v", err)
+	}
+	carolTx := syncTestPut(t, plain, a, "users", "carol", `{"v":1}`)
+	if result, err := plain.Sync(ctx, a, SyncOptions{}); err != nil || result.Replayed != 1 {
+		t.Fatalf("sync a again: %+v %v", result, err)
+	}
+	unsigned, err := repo.CommitObject(syncTestMain(t, a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unsigned.PGPSignature != "" {
+		t.Fatalf("replayed commit %s of an unsigned commit is signed", unsigned.Hash)
+	}
+
+	chains := syncTestVerifyChains(t, remote)
+	if !chains.txs[aliceTx] || !chains.txs[carolTx] {
+		t.Fatal("replayed transactions were not published")
 	}
 }
