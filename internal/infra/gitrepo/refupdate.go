@@ -13,7 +13,6 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/storage"
 )
 
 // staleRefLockAge is how old a leftover "<ref>.lock" must be before it is
@@ -22,8 +21,9 @@ import (
 const staleRefLockAge = 30 * time.Second
 
 // errRefLocked reports that another process currently holds the ref lock.
-// It wraps storage.ErrReferenceHasChanged so CAS loops retry it.
-var errRefLocked = fmt.Errorf("%w: ref is locked by another writer", storage.ErrReferenceHasChanged)
+// It wraps errRefChanged so CAS loops retry it and drivers see
+// domain.ErrRefChanged.
+var errRefLocked = fmt.Errorf("%w: ref is locked by another writer", errRefChanged)
 
 // refUpdate describes one compare-and-swap of a reference.
 type refUpdate struct {
@@ -64,7 +64,8 @@ func gitDirOf(repo *git.Repository) (string, error) {
 //  5. rename the lock over the ref and fsync the directory;
 //  6. append a reflog entry so every move can be audited and recovered.
 //
-// A mismatch returns an error wrapping storage.ErrReferenceHasChanged. The
+// A mismatch returns an error wrapping errRefChanged, which matches both
+// storage.ErrReferenceHasChanged and domain.ErrRefChanged. The
 // fsyncs use the flush primitives of rt.
 func (rt *Runtime) updateRefCAS(gitDir string, update refUpdate) error {
 	txn, err := beginRefUpdate(gitDir, update, rt.durability, nil)
@@ -123,7 +124,7 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 		return fail(err)
 	}
 	if current != update.Expected {
-		return fail(fmt.Errorf("%w: %s is at %s, expected %s", storage.ErrReferenceHasChanged,
+		return fail(fmt.Errorf("%w: %s is at %s, expected %s", errRefChanged,
 			update.Name, current, update.Expected))
 	}
 

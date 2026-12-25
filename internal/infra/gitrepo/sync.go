@@ -342,7 +342,7 @@ func (rt *Runtime) fetchOriginMain(ctx context.Context, repoPath string) (fetchR
 			return fetchResult{}, fmt.Errorf("fetch git repo: %w (git fetch fallback: %v)", err, fallbackErr)
 		}
 	default:
-		return fetchResult{}, fmt.Errorf("fetch git repo: %w", err)
+		return fetchResult{}, fmt.Errorf("fetch git repo: %w", refChanged(err))
 	}
 
 	if err := syncNewPackFiles(gitDir, packsBefore); err != nil {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/go-git/go-git/v5/storage"
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
@@ -74,7 +73,7 @@ func NormalizeError(err error) ExitError {
 		return ExitError{Code: ExitNotFound, Kind: KindNotFound, Err: err}
 	case errors.Is(err, domain.ErrHeadChanged),
 		errors.Is(err, domain.ErrRemoteChanged),
-		errors.Is(err, storage.ErrReferenceHasChanged),
+		errors.Is(err, domain.ErrRefChanged),
 		errors.Is(err, domain.ErrRepoBusy):
 		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err, Retryable: true}
 	case errors.Is(err, domain.ErrSyncConflict):

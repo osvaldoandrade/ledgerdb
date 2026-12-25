@@ -98,7 +98,7 @@ func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pus
 		}
 		return pushOutcome{}, fmt.Errorf("push git repo: %w (git push fallback: %v)", err, fallbackErr)
 	default:
-		return pushOutcome{}, fmt.Errorf("push git repo: %w", err)
+		return pushOutcome{}, fmt.Errorf("push git repo: %w", refChanged(err))
 	}
 }
 

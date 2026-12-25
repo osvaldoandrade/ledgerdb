@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/go-git/go-git/v5/storage"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -76,7 +75,10 @@ func TestNormalizeErrorRetryable(t *testing.T) {
 	}{
 		{"head changed", domain.ErrHeadChanged, ExitConflict, KindConflict, true, false},
 		{"remote changed", fmt.Errorf("sync: %w", domain.ErrRemoteChanged), ExitConflict, KindConflict, true, false},
-		{"ref lock contention", fmt.Errorf("sync: %w", storage.ErrReferenceHasChanged), ExitConflict, KindConflict, true, false},
+		// The git adapter returns every lost compare-and-swap on a ref (its
+		// own, and go-git's from fetch and push) as an error that matches
+		// domain.ErrRefChanged; gitrepo's referr_test.go proves it.
+		{"ref lock contention", fmt.Errorf("sync: %w", domain.ErrRefChanged), ExitConflict, KindConflict, true, false},
 		{"repo busy", domain.ErrRepoBusy, ExitConflict, KindConflict, true, false},
 		{"push rejected", domain.ErrSyncConflict, ExitConflict, KindConflict, false, false},
 		{"sync conflict", fmt.Errorf("sync: %w", conflict), ExitConflict, KindConflict, false, true},

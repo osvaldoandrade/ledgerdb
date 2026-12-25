@@ -24,6 +24,14 @@ var ErrSyncConflict = errors.New("remote ahead; sync required")
 // was lost; running the sync again is safe.
 var ErrRemoteChanged = errors.New("remote changed during sync; retry")
 
+// ErrRefChanged reports a lost compare-and-swap on a ref: another writer
+// moved it, or holds its lock, between the read and the update. Nothing was
+// written and retrying can succeed; the CLI maps it to a retryable conflict.
+// Its text is the one git tooling uses for the same failure, and adapters
+// keep the text of the error they return, so callers see what they always
+// saw.
+var ErrRefChanged = errors.New("reference has changed concurrently")
+
 // ErrInvalidConflictPolicy rejects an unknown --on-conflict value.
 // ParseConflictPolicy returns it wrapped, with the value.
 var ErrInvalidConflictPolicy = errors.New("invalid conflict policy (use fail, theirs or ours)")
