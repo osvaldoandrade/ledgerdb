@@ -12,7 +12,6 @@ import (
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -40,8 +39,7 @@ func repairPreRun(opts *RootOptions) func(*cobra.Command, []string) error {
 		if strings.TrimSpace(opts.SignKey) != "" {
 			opts.SignCommits = true
 		}
-		_, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
-		return err
+		return configureLogger(cmd, opts)
 	}
 }
 

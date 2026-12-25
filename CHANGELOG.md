@@ -118,21 +118,26 @@ is called out under **Storage contract**.
   Nothing ever removed either. Compaction now keeps a pack whole when it
   cannot delete its pack file, and merges it again later. `maintenance run`
   deletes such leftovers once they are an hour old.
-- **A mistyped subcommand or a stray argument is a usage error** (#159).
-  `ledgerdb doc gte` printed the help of `doc` and exited 0, as if it had
-  run. Fourteen commands that take no arguments ignored any they were given,
-  so `ledgerdb init ./data` initialized the directory of `--repo`, the
-  current one by default, instead of `./data`. Both now exit 2
-  (`validation`) before the command runs, and an unknown subcommand gets the
-  suggestions an unknown command gets. The fourteen are `init`, `status`,
-  `push`, `stats`, `restore`, `truncate`, `repl`, `index sync`,
-  `index watch`, `integrity verify`, `maintenance gc`,
-  `maintenance snapshot`, `migrate apply` and `migrate status`. An empty
-  argument is still accepted, by every command that takes none: a shell
-  passes one for an empty array, as `"${flags[@]:-}"` does in bash 3.2
-  under `set -u`. `doc put` and `doc patch` given neither their JSON
-  (`--payload`, `--ops`) nor `--file`, or both, exited 1 (`internal`) and
-  exit 2 as well.
+- **Every usage mistake exits 2 (`validation`)** (#159), as the CLI
+  reference documents, and before the command runs. These did not:
+  - a mistyped subcommand: `ledgerdb doc gte` printed the help of `doc` and
+    exited 0, as if it had run. It now gets the suggestions an unknown
+    command gets;
+  - an argument a command does not take. Fourteen commands ignored it, so
+    `ledgerdb init ./data` initialized the directory of `--repo`, the
+    current one by default, instead of `./data`: `init`, `status`, `push`,
+    `stats`, `restore`, `truncate`, `repl`, `index sync`, `index watch`,
+    `integrity verify`, `maintenance gc`, `maintenance snapshot`,
+    `migrate apply` and `migrate status`;
+  - `doc put` and `doc patch` given neither their JSON (`--payload`,
+    `--ops`) nor `--file`, or both, which exited 1 (`internal`);
+  - a value that `--log-level`, `--log-format`, `init --layout`,
+    `init --history-mode` or the `--mode` of `index sync` and `index watch`
+    does not know, which exited 1 (`internal`).
+
+  An empty argument is still accepted, by every command that takes none: a
+  shell passes one for an empty array, as `"${flags[@]:-}"` does in bash 3.2
+  under `set -u`.
 
 ### Storage contract
 
@@ -144,11 +149,12 @@ is called out under **Storage contract**.
 - `maintenance run --json` has a new field, `orphan_packs_removed` (#157).
 - `doctor`'s `remote` check warns for an amend repository with a remote
   (#153).
-- A command given an argument it does not take, or a command group given a
-  subcommand that does not exist, exits 2 with kind `validation` (#159).
-  The command used to run without the argument, and the group to print its
-  help and exit 0. An empty argument is still accepted. `doc put` and
-  `doc patch` without their JSON or with it twice exit 2 instead of 1.
+- Usage mistakes that exited 0 or 1 exit 2 with kind `validation` (#159):
+  a command group given a subcommand that does not exist (it printed its
+  help), a command given an argument it does not take (it ran without it),
+  `doc put` and `doc patch` without their JSON or with it twice, and a value
+  `--log-level`, `--log-format`, `init --layout`, `init --history-mode` or
+  `index --mode` does not know. An empty argument is still accepted.
 
 ## v0.3.1 — 2026-12-24
 

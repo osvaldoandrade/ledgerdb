@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -36,6 +37,16 @@ func rawJSON(data []byte) json.RawMessage {
 		return nil
 	}
 	return json.RawMessage(data)
+}
+
+// configureLogger sets up logging from --log-level and --log-format. A value
+// it does not know is a usage error (exit 2), like any flag value that does
+// not parse; it exited 1 (internal).
+func configureLogger(cmd *cobra.Command, opts *RootOptions) error {
+	if _, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr()); err != nil {
+		return usageError{err: err}
+	}
+	return nil
 }
 
 // readJSONInput returns the JSON a command was given inline (--payload, --ops)

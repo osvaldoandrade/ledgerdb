@@ -62,7 +62,7 @@ func (f *indexSyncFlags) syncOptions(opts *RootOptions) (indexapp.SyncOptions, e
 	}
 	mode, err := indexapp.ParseMode(f.mode)
 	if err != nil {
-		return indexapp.SyncOptions{}, err
+		return indexapp.SyncOptions{}, usageError{err: err}
 	}
 	return indexapp.SyncOptions{
 		Fetch: f.fetch,

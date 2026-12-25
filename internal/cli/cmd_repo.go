@@ -40,11 +40,11 @@ origin is configured, and writes then fetch from it and push to it (see
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			parsedLayout, err := domain.ParseStreamLayout(layout)
 			if err != nil {
-				return err
+				return usageError{err: err}
 			}
 			parsedHistory, err := domain.ParseHistoryMode(historyMode)
 			if err != nil {
-				return err
+				return usageError{err: err}
 			}
 			service := repoapp.NewInitService(newGitStore(opts), platform.RealClock{})
 			return service.Init(cmd.Context(), opts.RepoPath, repoapp.InitOptions{

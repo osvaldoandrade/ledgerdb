@@ -41,6 +41,13 @@ func TestUsageErrorsAreValidationErrors(t *testing.T) {
 		{name: "empty payload", args: []string{"doc", "put", "tasks", "t1", "--payload", ""}, want: "payload is required (use --payload or --file)"},
 		{name: "payload given twice", args: []string{"doc", "put", "tasks", "t1", "--payload", "{}", "--file", "doc.json"}, want: "use either --payload or --file, not both"},
 		{name: "patch missing", args: []string{"doc", "patch", "tasks", "t1"}, want: "ops is required (use --ops or --file)"},
+		{name: "unknown log level", args: []string{"--log-level", "bogus", "status"}, want: `invalid log level "bogus"`},
+		{name: "unknown log format", args: []string{"--log-format", "bogus", "status"}, want: `invalid log format "bogus"`},
+		{name: "unknown log level, command without manifest", args: []string{"--log-level", "bogus", "doctor"}, want: `invalid log level "bogus"`},
+		{name: "unknown log level, repair", args: []string{"--log-level", "bogus", "repair", "manifest"}, want: `invalid log level "bogus"`},
+		{name: "unknown layout", args: []string{"init", "--name", "t", "--layout", "bogus"}, want: "invalid stream layout: bogus"},
+		{name: "unknown history mode", args: []string{"init", "--name", "t", "--history-mode", "bogus"}, want: "invalid history mode: bogus"},
+		{name: "unknown index mode", args: []string{"index", "sync", "--db", filepath.Join(t.TempDir(), "index.db"), "--mode", "bogus"}, want: "invalid index mode: bogus"},
 		{name: "flags required together", args: []string{"backup", "-o", filepath.Join(t.TempDir(), "backup.tar"), "--include-sidecar"}, want: "are set they must all be set"},
 	}
 	for _, tc := range cases {

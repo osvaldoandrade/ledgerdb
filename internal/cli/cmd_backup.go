@@ -128,8 +128,7 @@ or the restored repository fails verification (exit 4).`,
 		// repository, so this command must not load db.yaml from --repo as
 		// the root hook does; it only needs logging configured.
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			_, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
-			return err
+			return configureLogger(cmd, opts)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := newGitStore(opts)
