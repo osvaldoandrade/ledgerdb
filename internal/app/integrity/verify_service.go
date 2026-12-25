@@ -67,9 +67,10 @@ func NewVerifyService(lister StreamLister, store ReadStore, decoder Decoder, has
 // concurrent run moved the ref first. A full or since verify writes nothing.
 // Errors: ErrConflictingOptions and paths.ErrRepoPathRequired (or "resolve
 // repo path: <cause>"), tested in this order before any port is called;
-// ErrIncrementalUnsupported for a mode the store cannot serve; "read <ref>: <cause>" and "advance <ref>: <cause>" for
-// the verified ref; the scan's error as it is, among them an error wrapping
-// ErrBaseCommitNotFound for an unknown opts.Since; ctx.Err() when ctx ends.
+// ErrIncrementalUnsupported for a mode the store cannot serve; "read <ref>:
+// <cause>" and "advance <ref>: <cause>" for the verified ref; the scan's
+// error as it is, among them an error wrapping ErrBaseCommitNotFound for an
+// unknown opts.Since; ctx.Err() when ctx ends.
 // Every error comes with a zero result.
 // Concurrency: see VerifyService. The scan runs on the calling goroutine
 // and every call owns its pool of workers (see verifyStreams), which has

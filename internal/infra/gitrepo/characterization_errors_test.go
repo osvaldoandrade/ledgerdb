@@ -73,7 +73,10 @@ func charStoreCalls() []charCall {
 		}},
 		{"ListCommitHashes", func(p string) error { _, err := store.ListCommitHashes(ctx, p, ""); return err }},
 		{"CommitTxs", func(p string) error { _, err := store.CommitTxs(ctx, p, charHashA); return err }},
-		{"CommitStateTxs", func(p string) error { _, err := store.CommitStateTxs(ctx, p, charHashA); return err }},
+		{"commitTxsForRoot(state)", func(p string) error {
+			_, err := store.commitTxsForRoot(ctx, p, charHashA, domain.StateRoot)
+			return err
+		}},
 		{"StateTxsSince", func(p string) error {
 			_, err := store.StateTxsSince(ctx, p, indexapp.State{}, indexapp.BatchLimits{}, func(indexapp.StateBatch) error { return nil })
 			return err
@@ -320,9 +323,9 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 			t.Errorf("ResolveRefHash of an unknown name: %v", err)
 		}
 		for name, call := range map[string]func() error{
-			"CommitTxs":        func() error { _, err := store.CommitTxs(ctx, repo, charHashA); return err },
-			"CommitStateTxs":   func() error { _, err := store.CommitStateTxs(ctx, repo, charHashA); return err },
-			"CollectCommitTxs": func() error { _, err := store.CollectCommitTxs(ctx, repo, charHashA); return err },
+			"CommitTxs":               func() error { _, err := store.CommitTxs(ctx, repo, charHashA); return err },
+			"commitTxsForRoot(state)": func() error { _, err := store.commitTxsForRoot(ctx, repo, charHashA, domain.StateRoot); return err },
+			"CollectCommitTxs":        func() error { _, err := store.CollectCommitTxs(ctx, repo, charHashA); return err },
 		} {
 			if err := call(); err == nil || err.Error() != "read commit: object not found" || !errors.Is(err, plumbing.ErrObjectNotFound) {
 				t.Errorf("%s of an unknown commit: %v", name, err)

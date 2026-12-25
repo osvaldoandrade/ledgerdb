@@ -58,10 +58,11 @@ const (
 
 // Thresholds. `doctor --help` prints the object levels, and the exit code
 // follows from all of them. Loose objects: the default auto-maintenance
-// threshold of `ledgerdb serve` is the warning level. Packs: an object lookup searches the index of
-// each pack in turn (LedgerDB's pack reader reads the indexes from disk on
-// demand, go-git's fallback path the same way), so the count is a latency
-// factor; compaction and geometric repacking keep it low.
+// threshold of `ledgerdb serve` is the warning level. Packs: an object
+// lookup searches the index of each pack in turn (LedgerDB's pack reader
+// reads the indexes from disk on demand, go-git's fallback path the same
+// way), so the count is a latency factor; compaction and geometric
+// repacking keep it low.
 const (
 	LooseObjectsWarn     = 5000
 	LooseObjectsCritical = 50000

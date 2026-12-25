@@ -11,8 +11,11 @@
 // the driving adapter; internal/wire (with internal/wire/core),
 // pkg/ledgerdb, pkg/ledgerdbsdk and cmd/ledgerdb are composition roots.
 // internal/buildinfo and internal/thirdparty import nothing of the module.
-// Tools, benchmarks and examples stay outside the layering. The package has
-// no code of its own: its only file besides this one is the test.
+// internal/testutil holds helpers that only tests import, and no package of
+// a ring may import it. Tools, benchmarks and examples stay outside the
+// layering. The package has no code of its own: its only file besides this
+// one is the test, which also checks each rule on imports whose verdict is
+// known.
 //
 // Concurrency: the tests only read files and share no state.
 // Why a test and not a linter rule: the module's linter configuration has no

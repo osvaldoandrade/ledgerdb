@@ -107,6 +107,11 @@ var rootEdges = map[[2]string]bool{
 	{"cmd/ledgerdb", "pkg/ledgerdb"}:          true,
 }
 
+// testHelpers is the directory of the packages that only tests import
+// (internal/testutil). No package of a ring may import one: production code
+// would then link code written for tests.
+const testHelpers = "internal/testutil"
+
 // violation returns why pkg (in ring from) may not import imp, or "" when it
 // may. imp is a full import path; pkg is relative to the module.
 //
@@ -115,6 +120,9 @@ func violation(pkg string, from ring, imp string) string {
 	own := strings.HasPrefix(imp, module)
 	rel := strings.TrimPrefix(imp, module)
 	to := ringOf(rel)
+	if own && hasPrefixIn(rel, []string{testHelpers}) {
+		return "production code imports no test helper"
+	}
 	switch from {
 	case domain:
 		switch {
@@ -252,7 +260,7 @@ func TestImportsPointInwards(t *testing.T) {
 var unlayered = []string{
 	"internal/tools",    // tools run by hand or by the release workflow; nothing links them
 	"internal/archtest", // this test; its doc.go only documents it
-	"internal/testutil", // helpers only tests import (apirender renders the exported API for the golden tests of pkg/ledgerdb and pkg/ledgerdbsdk)
+	testHelpers,         // helpers only tests import (apirender renders the exported API for the golden tests of pkg/ledgerdb and pkg/ledgerdbsdk); violation keeps production code off them
 }
 
 // TestRingsCoverEveryProductionPackage fails when a package of internal/ or
@@ -305,4 +313,59 @@ func hasProductionGo(dir string) bool {
 		}
 	}
 	return false
+}
+
+// TestViolationRules checks the rules of violation on imports whose verdict
+// is known, one allowed and one refused per rule at least, so that a rule
+// that stopped refusing anything (a typo in a prefix, a case that no longer
+// matches) fails here instead of letting the layering erode silently: the
+// walk of TestImportsPointInwards passes as well when a rule is broken as
+// when the code obeys it.
+//
+// Time: O(c·n) | Space: O(1), where c is the number of cases and n as in
+// violation.
+func TestViolationRules(t *testing.T) {
+	cases := []struct {
+		pkg     string
+		imp     string
+		refused bool
+	}{
+		{"internal/domain", "strings", false},
+		{"internal/domain", "os", true},
+		{"internal/domain", module + "internal/app/doc", true},
+		{"internal/domain", "github.com/go-git/go-git/v5", true},
+		{"internal/app/doc", module + "internal/domain", false},
+		{"internal/app/doc", module + "internal/app/chain", false},
+		{"internal/app/doc", module + "internal/infra/gitrepo", true},
+		{"internal/app/doc", "database/sql", true},
+		{"internal/app/doc", "archive/tar", true},
+		{"internal/app/doc", "github.com/spf13/cobra", true},
+		{"internal/infra/gitrepo", "github.com/go-git/go-git/v5", false},
+		{"internal/infra/gitrepo", module + "internal/app/doc", false},
+		{"internal/infra/gitrepo", module + "internal/cli", true},
+		{"internal/infra/gitrepo", module + "internal/wire", true},
+		{"internal/cli", module + "internal/app/doc", false},
+		{"internal/cli", module + "internal/platform", false},
+		{"internal/cli", module + "internal/buildinfo", false},
+		{"internal/cli", "github.com/spf13/cobra", false},
+		{"internal/cli", module + "internal/infra/gitrepo", true},
+		{"internal/cli", module + "internal/wire", true},
+		{"internal/cli", "github.com/go-git/go-git/v5", true},
+		{"internal/cli", "database/sql", true},
+		{"pkg/ledgerdb", module + "internal/wire", false},
+		{"internal/wire", module + "internal/wire/core", false},
+		{"pkg/ledgerdbsdk", module + "internal/wire/core", false},
+		{"pkg/ledgerdbsdk", module + "internal/wire", true},
+		{"pkg/ledgerdbsdk", module + "pkg/ledgerdb", true},
+		{"cmd/ledgerdb", module + "pkg/ledgerdb", false},
+		{"internal/buildinfo", module + "internal/domain", true},
+		{"internal/app/doc", module + testHelpers + "/apirender", true},
+		{"pkg/ledgerdbsdk", module + testHelpers + "/apirender", true},
+	}
+	for _, c := range cases {
+		why := violation(c.pkg, ringOf(c.pkg), c.imp)
+		if (why != "") != c.refused {
+			t.Errorf("%s importing %s: violation %q, want refused=%v", c.pkg, c.imp, why, c.refused)
+		}
+	}
 }

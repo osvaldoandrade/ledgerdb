@@ -109,21 +109,6 @@ func (s *Store) CommitTxs(ctx context.Context, repoPath, commitHash string) ([]i
 	return s.commitTxsForRoot(ctx, repoPath, commitHash, domain.DocumentsRoot)
 }
 
-// CommitStateTxs is CommitTxs for the state entries: the transaction files
-// below state/ that the commit added or changed.
-//
-// Why it stays although no production code calls it (the index sync reads
-// state through StateTxsSince): tests pin what it returns, and with it the
-// layout of a commit's state entries; tests are never deleted.
-//
-// Errors: those of commitTxsForRoot.
-// Concurrency: holds the cached handle while it reads.
-//
-// Time: O(c + b) | Space: O(c + b), with the variables of commitTxsForRoot.
-func (s *Store) CommitStateTxs(ctx context.Context, repoPath, commitHash string) ([]indexapp.CommitTx, error) {
-	return s.commitTxsForRoot(ctx, repoPath, commitHash, domain.StateRoot)
-}
-
 // StateTxsSince streams the state transactions that changed between the
 // indexed state and the head of main, in batches bounded by limits.
 //

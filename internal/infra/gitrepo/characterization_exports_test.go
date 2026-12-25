@@ -157,11 +157,11 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 			t.Fatalf("CommitTxs(commit %d): %v", i+1, err)
 		}
 		charEqualStrings(t, "CommitTxs", charTxPaths(txs), []string{h.txPaths[i]})
-		stateTxs, err := store.CommitStateTxs(ctx, repo, commit)
+		stateTxs, err := store.commitTxsForRoot(ctx, repo, commit, domain.StateRoot)
 		if err != nil {
-			t.Fatalf("CommitStateTxs(commit %d): %v", i+1, err)
+			t.Fatalf("commitTxsForRoot(state, commit %d): %v", i+1, err)
 		}
-		charEqualStrings(t, "CommitStateTxs", charTxPaths(stateTxs), []string{h.statePaths[i]})
+		charEqualStrings(t, "commitTxsForRoot(state)", charTxPaths(stateTxs), []string{h.statePaths[i]})
 		for _, tx := range append(txs, stateTxs...) {
 			// The trees of later commits still hold the file, except a state
 			// entry that a later write replaced: compare with this commit.
@@ -269,11 +269,11 @@ func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
 		t.Fatalf("CommitTxs: %v", err)
 	}
 	charEqualStrings(t, "CommitTxs of the tip", charTxPaths(txs), []string{"documents/" + orders, "documents/" + users})
-	stateTxs, err := store.CommitStateTxs(ctx, repo, tip)
+	stateTxs, err := store.commitTxsForRoot(ctx, repo, tip, domain.StateRoot)
 	if err != nil {
-		t.Fatalf("CommitStateTxs: %v", err)
+		t.Fatalf("commitTxsForRoot(state): %v", err)
 	}
-	charEqualStrings(t, "CommitStateTxs of the tip", charTxPaths(stateTxs), []string{"state/" + orders, "state/" + users})
+	charEqualStrings(t, "commitTxsForRoot(state) of the tip", charTxPaths(stateTxs), []string{"state/" + orders, "state/" + users})
 	first, err := store.CommitTxs(ctx, repo, c[0])
 	if err != nil {
 		t.Fatalf("CommitTxs of the first commit: %v", err)

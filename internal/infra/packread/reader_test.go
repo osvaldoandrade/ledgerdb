@@ -698,22 +698,29 @@ func TestIndexRejectsBadLargeOffsetEntry(t *testing.T) {
 // TestApplyDeltaRejectsOutOfRangeCopies checks that malformed deltas
 // (copies and inserts past either end, a wrong base size, a reserved
 // opcode, a short target, a truncated copy, a target of 256 MiB that no
-// instruction builds) are refused, and that a well-formed one applies.
+// instruction builds) are refused, that a target above maxObjectSize is
+// refused as unsupported before it is allocated, and that a well-formed
+// delta applies.
 func TestApplyDeltaRejectsOutOfRangeCopies(t *testing.T) {
 	base := []byte("0123456789")
 	cases := map[string][]byte{
-		"copy past base end":   {10, 4, 0x91, 8, 4},          // copy off=8 size=4
-		"base size mismatch":   {9, 1, 1, 'x'},               // declares 9-byte base
-		"insert past target":   {10, 1, 2, 'x', 'y'},         // target is 1 byte
-		"reserved opcode":      {10, 1, 0},                   // opcode 0
-		"short target":         {10, 3, 1, 'x'},              // produces 1 of 3 bytes
-		"truncated copy":       {10, 4, 0x91, 8},             // missing size byte
-		"oversized dst header": {10, 0xff, 0xff, 0xff, 0x7f}, // 2^28-1 bytes, never built
+		"copy past base end": {10, 4, 0x91, 8, 4},          // copy off=8 size=4
+		"base size mismatch": {9, 1, 1, 'x'},               // declares 9-byte base
+		"insert past target": {10, 1, 2, 'x', 'y'},         // target is 1 byte
+		"reserved opcode":    {10, 1, 0},                   // opcode 0
+		"short target":       {10, 3, 1, 'x'},              // produces 1 of 3 bytes
+		"truncated copy":     {10, 4, 0x91, 8},             // missing size byte
+		"huge short target":  {10, 0xff, 0xff, 0xff, 0x7f}, // declares 2^28-1 bytes (allocated, under maxObjectSize), produces none
 	}
 	for name, delta := range cases {
 		if _, err := applyDelta(base, delta); err == nil {
 			t.Errorf("%s: applyDelta accepted %v", name, delta)
 		}
+	}
+	// A target above maxObjectSize (here 2^30 bytes) is refused as
+	// unsupported before anything is allocated for it.
+	if _, err := applyDelta(base, []byte{10, 0x80, 0x80, 0x80, 0x80, 0x04}); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("oversized dst header: applyDelta = %v, want ErrUnsupported", err)
 	}
 	got, err := applyDelta(base, []byte{10, 6, 0x91, 2, 3, 3, 'a', 'b', 'c'})
 	if err != nil || string(got) != "234abc" {
