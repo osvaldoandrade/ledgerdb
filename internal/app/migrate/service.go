@@ -11,19 +11,23 @@
 // MigrationFiles (internal/infra/filesystem implements it), the manifest and
 // the collection use case through ManifestStore and CollectionApplier.
 //
+// Errors: the sentinels below can be matched with errors.Is. The CLI prints
+// their texts and reports them as invalid input, so the texts never change.
+//
 // Concurrency: a Service holds only its ports and never changes them, so it
 // is safe for concurrent use whenever its ports are; two applies on one
 // repository are not coordinated here.
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,16 +35,24 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// ErrInvalidMigrationName is returned when a migration filename does not match NNNN_slug.json.
-var ErrInvalidMigrationName = errors.New("invalid migration filename (expected NNNN_slug.json)")
+// Errors a caller can match with errors.Is; each comes wrapped with the
+// name or number it is about ("<sentinel>: <name>").
+var (
+	// ErrInvalidMigrationName is returned when a migration filename does
+	// not match NNNN_slug.json.
+	ErrInvalidMigrationName = errors.New("invalid migration filename (expected NNNN_slug.json)")
+	// ErrTargetNotFound is returned when --target references an unknown
+	// migration number.
+	ErrTargetNotFound = errors.New("target migration not found")
+	// ErrAppliedMissing is returned when a previously-applied migration is
+	// missing on disk.
+	ErrAppliedMissing = errors.New("applied migration missing from migrations directory")
+)
 
-// ErrTargetNotFound is returned when --target references an unknown migration number.
-var ErrTargetNotFound = errors.New("target migration not found")
-
-// ErrAppliedMissing is returned when a previously-applied migration is missing on disk.
-var ErrAppliedMissing = errors.New("applied migration missing from migrations directory")
-
-// migrationFilePattern matches NNNN_slug.json.
+// migrationFilePattern matches NNNN_slug.json: at least four digits, an
+// underscore, and a slug of ASCII letters, digits, "-" and "_" that starts
+// with a letter or a digit. Submatch 1 is the number, 2 the slug. A compiled
+// regexp is safe for concurrent use; read-only.
 var migrationFilePattern = regexp.MustCompile(`^([0-9]{4,})_([A-Za-z0-9][A-Za-z0-9_-]*)\.json$`)
 
 // CollectionApplier executes a single migration step (collection apply).
@@ -49,6 +61,11 @@ type CollectionApplier interface {
 }
 
 // ManifestStore reads and writes the repository manifest.
+//
+// Why LoadManifest takes no context: the CLI adapts the git adapter's
+// LoadManifest, a function that reads one small file and takes none; the
+// cancellation of a migration is noticed by the collection applier and by
+// WriteManifest.
 type ManifestStore interface {
 	LoadManifest(repoPath string) (domain.Manifest, error)
 	WriteManifest(ctx context.Context, repoPath string, manifest domain.Manifest) error
@@ -76,6 +93,9 @@ type MigrationFiles interface {
 }
 
 // Service runs and reports on ordered migrations.
+//
+// Concurrency: the ports are set by NewService and never change; see the
+// package comment.
 type Service struct {
 	applier  CollectionApplier
 	manifest ManifestStore
@@ -87,15 +107,19 @@ func NewService(applier CollectionApplier, manifest ManifestStore, files Migrati
 	return &Service{applier: applier, manifest: manifest, files: files}
 }
 
-// Migration is a single migration file descriptor.
+// Migration is a single migration file descriptor. Name, the file name
+// without ".json", is what the manifest records.
 type Migration struct {
 	Name     string // e.g. "0001_users"
-	Number   int    // 1
-	Slug     string // "users"
+	Number   int    // the leading digits as a number: 1
+	Slug     string // the rest of the name: "users"
 	FullPath string // absolute path to the .json file
 }
 
-// MigrationPayload is the on-disk shape for a migration file.
+// MigrationPayload is the on-disk shape for a migration file. Schema is kept
+// as the file holds it, byte for byte; each entry of Indexes is a field
+// that becomes a single-field index named after it. Unknown keys are
+// ignored.
 type MigrationPayload struct {
 	Collection string          `json:"collection"`
 	Schema     json.RawMessage `json:"schema"`
@@ -104,114 +128,138 @@ type MigrationPayload struct {
 
 // ApplyOptions controls Apply behaviour.
 type ApplyOptions struct {
-	Target int  // 0 = apply all pending
-	DryRun bool // do not mutate state
+	Target int  // 0 or negative = apply all pending; else stop after number Target
+	DryRun bool // do not mutate state: report the plan in ApplyResult.Pending
 }
 
-// ApplyResult summarizes an Apply run.
+// ApplyResult summarizes an Apply run. A list with nothing in it is nil, so
+// it encodes as null (the CLI prints its own [] instead).
 type ApplyResult struct {
-	Applied []string `json:"applied"`
-	Pending []string `json:"pending"`
+	Applied []string `json:"applied"` // the migrations applied, in order
+	Pending []string `json:"pending"` // a dry run's plan; nil otherwise
 	DryRun  bool     `json:"dry_run"`
 }
 
-// StatusResult summarizes migration status.
+// StatusResult summarizes migration status. Neither list is ever nil, so
+// both encode as [] when empty.
 type StatusResult struct {
-	Applied []string `json:"applied"`
-	Pending []string `json:"pending"`
+	Applied []string `json:"applied"` // the manifest's list, as it is
+	Pending []string `json:"pending"` // the migrations on disk it does not name
 }
 
-// Apply runs pending migrations in order.
+// Apply runs pending migrations in order: the migrations on disk that the
+// manifest does not name, cut after opts.Target when it is positive. After
+// each one it writes the manifest with that name appended to the applied
+// list, every other field untouched, so an interrupted apply resumes where
+// it stopped. A dry run reports the plan and touches nothing; it does not
+// even read the migration files.
+//
+// Guarantees: before anything is applied, every name the manifest lists
+// must have its file, and a positive target must be the number of a
+// migration on disk, applied or not; the plan then ends with the last
+// pending migration of that number or lower, so two files sharing the
+// number both run and older pending files are caught up.
+// Errors: those of load; ErrAppliedMissing with the first such name in the
+// manifest's order; ErrTargetNotFound with the target in at least four
+// digits, after the check of the applied names; all with the zero result.
+// Then "apply <name>: <cause>" with the cause of applyOne in the chain, or
+// "persist manifest after <name>: <cause>", with the result listing the
+// migrations applied so far; in the second case it lists <name> too,
+// although the manifest does not, so the next apply runs it again.
+// Concurrency: see the package comment.
+//
+// Time: O(n + m·log m + a) | Space: O(n + a), plus the ports' costs, where n
+// is the number of files listed, m the number of migrations among them and
+// a the number of names the manifest lists.
 func (s *Service) Apply(ctx context.Context, repoPath string, opts ApplyOptions) (ApplyResult, error) {
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
+	repo, manifest, migrations, err := s.load(ctx, repoPath)
 	if err != nil {
 		return ApplyResult{}, err
 	}
-
-	manifest, err := s.manifest.LoadManifest(absRepoPath)
-	if err != nil {
+	if err := verifyAppliedExist(manifest.AppliedMigrations, migrations); err != nil {
 		return ApplyResult{}, err
 	}
-
-	migrations, err := discoverMigrations(ctx, s.files, absRepoPath)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-
-	applied := append([]string(nil), manifest.AppliedMigrations...)
-	appliedSet := stringSet(applied)
-	if err := verifyAppliedExist(appliedSet, migrations); err != nil {
-		return ApplyResult{}, err
-	}
-
-	pending := filterPending(migrations, appliedSet)
-
+	pending := filterPending(migrations, manifest.AppliedMigrations)
 	if opts.Target > 0 {
-		pending, err = truncateAtTarget(pending, opts.Target, migrations, appliedSet)
-		if err != nil {
+		if pending, err = truncateAtTarget(pending, migrations, opts.Target); err != nil {
 			return ApplyResult{}, err
 		}
 	}
 
 	result := ApplyResult{DryRun: opts.DryRun}
-
 	if opts.DryRun {
 		for _, m := range pending {
 			result.Pending = append(result.Pending, m.Name)
 		}
 		return result, nil
 	}
-
+	// A copy: the slice the store returned may be shared, and it grows here.
+	applied := append([]string(nil), manifest.AppliedMigrations...)
 	for _, m := range pending {
-		if err := s.applyOne(ctx, absRepoPath, m); err != nil {
+		if err := s.applyOne(ctx, repo, m); err != nil {
 			return result, fmt.Errorf("apply %s: %w", m.Name, err)
 		}
-
 		applied = append(applied, m.Name)
 		result.Applied = append(result.Applied, m.Name)
-
 		manifest.AppliedMigrations = applied
-		if err := s.manifest.WriteManifest(ctx, absRepoPath, manifest); err != nil {
+		if err := s.manifest.WriteManifest(ctx, repo, manifest); err != nil {
 			return result, fmt.Errorf("persist manifest after %s: %w", m.Name, err)
 		}
 	}
-
 	return result, nil
 }
 
-// Status reports applied vs pending migrations.
+// Status reports applied vs pending migrations: applied is the manifest's
+// list in its order and as it is (a name without a file is listed: status
+// does not check, apply does), pending the migrations on disk the manifest
+// does not name, in the order they apply.
+//
+// Guarantees: neither list is nil, and the result shares no memory with the
+// manifest; nothing is written.
+// Errors: those of load.
+// Concurrency: see the package comment.
+//
+// Time: O(n + m·log m + a) | Space: O(n + a), as Apply.
 func (s *Service) Status(ctx context.Context, repoPath string) (StatusResult, error) {
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
+	_, manifest, migrations, err := s.load(ctx, repoPath)
 	if err != nil {
 		return StatusResult{}, err
 	}
-
-	manifest, err := s.manifest.LoadManifest(absRepoPath)
-	if err != nil {
-		return StatusResult{}, err
+	pending := filterPending(migrations, manifest.AppliedMigrations)
+	result := StatusResult{
+		Applied: append([]string{}, manifest.AppliedMigrations...),
+		Pending: make([]string, 0, len(pending)),
 	}
-
-	migrations, err := discoverMigrations(ctx, s.files, absRepoPath)
-	if err != nil {
-		return StatusResult{}, err
-	}
-
-	appliedSet := stringSet(manifest.AppliedMigrations)
-	pending := filterPending(migrations, appliedSet)
-	pendingNames := make([]string, 0, len(pending))
 	for _, m := range pending {
-		pendingNames = append(pendingNames, m.Name)
+		result.Pending = append(result.Pending, m.Name)
 	}
+	return result, nil
+}
 
-	applied := append([]string(nil), manifest.AppliedMigrations...)
-	if applied == nil {
-		applied = []string{}
+// load makes repoPath absolute and reads what Apply and Status start from:
+// the manifest, then the migrations on disk in the order they apply.
+//
+// Errors: paths.ErrRepoPathRequired or the error resolving a relative path,
+// before any port is called; the manifest store's error as it is; those of
+// discoverMigrations.
+// Concurrency: see the package comment.
+//
+// Time: O(n + m·log m) | Space: O(n), plus the ports' costs, as
+// discoverMigrations.
+func (s *Service) load(ctx context.Context, repoPath string) (string, domain.Manifest, []Migration, error) {
+	repo, err := paths.NormalizeRepoPath(repoPath)
+	if err != nil {
+		return "", domain.Manifest{}, nil, err
 	}
-	if pendingNames == nil {
-		pendingNames = []string{}
+	manifest, err := s.manifest.LoadManifest(repo)
+	if err != nil {
+		return "", domain.Manifest{}, nil, err
 	}
-
-	return StatusResult{Applied: applied, Pending: pendingNames}, nil
+	migrations, err := discoverMigrations(ctx, s.files, repo)
+	if err != nil {
+		return "", domain.Manifest{}, nil, err
+	}
+	return repo, manifest, migrations, nil
 }
 
 // applyOne applies the migration m to the repository at repoPath: it reads
@@ -226,6 +274,7 @@ func (s *Service) Status(ctx context.Context, repoPath string) (StatusResult, er
 // <name>: collection is required", "migration <name>: schema is required",
 // the errors of MigrationFiles.WithSchemaFile, and the applier's error as it
 // is. Apply prefixes them with the migration's name.
+// Concurrency: see the package comment.
 //
 // Time: O(b + i) | Space: O(b + i), where b is the size of the migration file
 // and i the number of its indexes, plus what the applier costs.
@@ -234,12 +283,10 @@ func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) er
 	if err != nil {
 		return fmt.Errorf("read migration: %w", err)
 	}
-
 	var payload MigrationPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return fmt.Errorf("parse migration: %w", err)
 	}
-
 	collection := strings.TrimSpace(payload.Collection)
 	if collection == "" {
 		return fmt.Errorf("migration %s: collection is required", m.Name)
@@ -247,16 +294,12 @@ func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) er
 	if len(payload.Schema) == 0 {
 		return fmt.Errorf("migration %s: schema is required", m.Name)
 	}
-
 	specs := make([]domain.IndexSpec, 0, len(payload.Indexes))
 	for _, field := range payload.Indexes {
-		field = strings.TrimSpace(field)
-		if field == "" {
-			continue
+		if field = strings.TrimSpace(field); field != "" {
+			specs = append(specs, domain.IndexSpec{Name: field, Fields: []string{field}})
 		}
-		specs = append(specs, domain.IndexSpec{Name: field, Fields: []string{field}})
 	}
-
 	return s.files.WithSchemaFile(ctx, payload.Schema, func(schemaPath string) error {
 		return s.applier.Apply(ctx, repoPath, collection, schemaPath, specs)
 	})
@@ -274,6 +317,7 @@ func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) er
 // listed; ErrInvalidMigrationName, followed by the file name, for the first
 // bad name in the order of the file names; "parse migration number <file>:
 // <cause>" (without the sentinel) for a number too large for an int.
+// Concurrency: see the package comment.
 //
 // Time: O(m·log m + n) | Space: O(n), where n is the number of files listed
 // and m the number of migrations among them.
@@ -282,7 +326,6 @@ func discoverMigrations(ctx context.Context, files MigrationFiles, repoPath stri
 	if err != nil {
 		return nil, fmt.Errorf("read migrations dir: %w", err)
 	}
-
 	migrations := make([]Migration, 0, len(names))
 	for _, name := range names {
 		matches := migrationFilePattern.FindStringSubmatch(name)
@@ -303,42 +346,51 @@ func discoverMigrations(ctx context.Context, files MigrationFiles, repoPath stri
 			FullPath: filepath.Join(dir, name),
 		})
 	}
-
-	sort.Slice(migrations, func(i, j int) bool {
-		if migrations[i].Number != migrations[j].Number {
-			return migrations[i].Number < migrations[j].Number
-		}
-		return migrations[i].Name < migrations[j].Name
+	// Names are unique in a directory, so the order is total.
+	slices.SortFunc(migrations, func(a, b Migration) int {
+		return cmp.Or(cmp.Compare(a.Number, b.Number), strings.Compare(a.Name, b.Name))
 	})
-
 	return migrations, nil
 }
 
-func stringSet(values []string) map[string]struct{} {
-	set := make(map[string]struct{}, len(values))
-	for _, v := range values {
-		set[v] = struct{}{}
+// filterPending returns the migrations whose names applied does not hold, in
+// the order of migrations.
+//
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(m + a) | Space: O(m + a), where m is len(migrations) and a
+// len(applied).
+func filterPending(migrations []Migration, applied []string) []Migration {
+	done := make(map[string]struct{}, len(applied))
+	for _, name := range applied {
+		done[name] = struct{}{}
 	}
-	return set
-}
-
-func filterPending(migrations []Migration, applied map[string]struct{}) []Migration {
 	pending := make([]Migration, 0, len(migrations))
 	for _, m := range migrations {
-		if _, ok := applied[m.Name]; ok {
-			continue
+		if _, ok := done[m.Name]; !ok {
+			pending = append(pending, m)
 		}
-		pending = append(pending, m)
 	}
 	return pending
 }
 
-func verifyAppliedExist(applied map[string]struct{}, migrations []Migration) error {
+// verifyAppliedExist checks that every name of applied is the name of one of
+// migrations, in the order of applied.
+//
+// Errors: ErrAppliedMissing, followed by the first name without a
+// migration.
+// Concurrency: pure; safe from any goroutine.
+// Why in the order of applied: the first missing name in the manifest is
+// the one reported, whatever the number missing.
+//
+// Time: O(m + a) | Space: O(m), where m is len(migrations) and a
+// len(applied).
+func verifyAppliedExist(applied []string, migrations []Migration) error {
 	known := make(map[string]struct{}, len(migrations))
 	for _, m := range migrations {
 		known[m.Name] = struct{}{}
 	}
-	for name := range applied {
+	for _, name := range applied {
 		if _, ok := known[name]; !ok {
 			return fmt.Errorf("%w: %s", ErrAppliedMissing, name)
 		}
@@ -346,24 +398,23 @@ func verifyAppliedExist(applied map[string]struct{}, migrations []Migration) err
 	return nil
 }
 
-func truncateAtTarget(pending []Migration, target int, all []Migration, applied map[string]struct{}) ([]Migration, error) {
-	found := false
-	for _, m := range all {
-		if m.Number == target {
-			found = true
-			break
-		}
-	}
-	if !found {
+// truncateAtTarget cuts pending after its last migration numbered target or
+// lower, once target is the number of one of all, applied or not.
+//
+// Requires: pending is in the order of all (by number).
+// Guarantees: a prefix of pending, sharing its memory.
+// Errors: ErrTargetNotFound, followed by target in at least four digits,
+// when no migration of all has that number.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(m) | Space: O(1), where m is len(all).
+func truncateAtTarget(pending, all []Migration, target int) ([]Migration, error) {
+	if !slices.ContainsFunc(all, func(m Migration) bool { return m.Number == target }) {
 		return nil, fmt.Errorf("%w: %04d", ErrTargetNotFound, target)
 	}
-
-	truncated := make([]Migration, 0, len(pending))
-	for _, m := range pending {
-		if m.Number > target {
-			break
-		}
-		truncated = append(truncated, m)
+	end := 0
+	for end < len(pending) && pending[end].Number <= target {
+		end++
 	}
-	return truncated, nil
+	return pending[:end], nil
 }

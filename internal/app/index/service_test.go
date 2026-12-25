@@ -975,3 +975,24 @@ func TestSyncServiceFetchesBeforeIndexing(t *testing.T) {
 		t.Fatalf("expected ErrFetchUnavailable, got %v", err)
 	}
 }
+
+// TestClassifyErr checks classifyErr, which turns the error of a sync into
+// the reason Observer.OnSyncError receives.
+func TestClassifyErr(t *testing.T) {
+	cases := map[error]string{
+		nil:                       "",
+		context.Canceled:          "canceled",
+		ErrCommitNotFound:         "commit_not_found",
+		ErrFetchUnavailable:       "fetch_unavailable",
+		ErrMissingDocument:        "missing_document",
+		ErrPatchUnsupported:       "patch_unsupported",
+		ErrStateUnavailable:       "state_unavailable",
+		ErrMergeCommitUnsupported: "merge_unsupported",
+		errors.New("boom"):        "other",
+	}
+	for err, want := range cases {
+		if got := classifyErr(err); got != want {
+			t.Fatalf("classifyErr(%v) = %q, want %q", err, got, want)
+		}
+	}
+}

@@ -1,13 +1,10 @@
 package index
 
-import (
-	"context"
-	"errors"
-	"testing"
-)
+import "testing"
 
-// Tests of the observer fan-out (observer.go), and of classifyErr, which
-// turns the error of a sync into the reason Observer.OnSyncError receives.
+// Tests of the observer fan-out (observer.go). The test of classifyErr,
+// which turns the error of a sync into the reason Observer.OnSyncError
+// receives, is in service_test.go, next to the function.
 
 func TestCombinedObserverFansOut(t *testing.T) {
 	a := &countingObserver{}
@@ -38,25 +35,6 @@ func TestNewCombinedObserverUnwrapsSingle(t *testing.T) {
 	only := &countingObserver{}
 	if observer := NewCombinedObserver(only, nil); observer != only {
 		t.Fatalf("expected single observer to be returned unwrapped")
-	}
-}
-
-func TestClassifyErr(t *testing.T) {
-	cases := map[error]string{
-		nil:                       "",
-		context.Canceled:          "canceled",
-		ErrCommitNotFound:         "commit_not_found",
-		ErrFetchUnavailable:       "fetch_unavailable",
-		ErrMissingDocument:        "missing_document",
-		ErrPatchUnsupported:       "patch_unsupported",
-		ErrStateUnavailable:       "state_unavailable",
-		ErrMergeCommitUnsupported: "merge_unsupported",
-		errors.New("boom"):        "other",
-	}
-	for err, want := range cases {
-		if got := classifyErr(err); got != want {
-			t.Fatalf("classifyErr(%v) = %q, want %q", err, got, want)
-		}
 	}
 }
 
