@@ -7,6 +7,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestEncodeDecodeRoundTrip checks that a put decodes back to the transaction
+// it was encoded from.
 func TestEncodeDecodeRoundTrip(t *testing.T) {
 	tx := domain.Transaction{
 		TxID:       "01H123",
@@ -42,6 +44,8 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 	}
 }
 
+// TestEncodeDeterministic checks that one transaction always encodes to the
+// same bytes, which its hash depends on.
 func TestEncodeDeterministic(t *testing.T) {
 	tx := domain.Transaction{
 		TxID:       "01H123",

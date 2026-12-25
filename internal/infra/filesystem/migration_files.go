@@ -34,6 +34,7 @@ type MigrationFiles struct{}
 // Errors: the error of os.ReadDir, unwrapped (also when migrations is a file:
 // it cannot be listed); the use case says it was reading the migrations
 // directory.
+// Concurrency: safe from any goroutine; it only reads the directory.
 //
 // Time: O(n·log n) | Space: O(n), where n is the number of entries of the
 // directory.
@@ -55,10 +56,12 @@ func (MigrationFiles) List(_ context.Context, repoPath string) (string, []string
 	return dir, names, nil
 }
 
-// Read returns the content of the migration file at path.
+// Read returns the content of the migration file at path, byte for byte.
 //
 // Errors: the error of os.ReadFile, unwrapped (a file removed since it was
-// listed reads as fs.ErrNotExist).
+// listed reads as fs.ErrNotExist); the use case says it was reading a
+// migration.
+// Concurrency: safe from any goroutine.
 //
 // Time: O(b) | Space: O(b), where b is the size of the file.
 func (MigrationFiles) Read(_ context.Context, path string) ([]byte, error) {
@@ -70,8 +73,16 @@ func (MigrationFiles) Read(_ context.Context, path string) ([]byte, error) {
 // calls use with its path, and removes the file when use returns, whatever
 // happened.
 //
+// Requires: use is done with the path when it returns.
+// Guarantees: use sees schema byte for byte; it is not called when the file
+// cannot be written; no file is left behind, unless removing it fails.
 // Errors: "create temp schema: <cause>", "write temp schema: <cause>",
-// "close temp schema: <cause>"; use's error as it is.
+// "close temp schema: <cause>", each with its cause wrapped; use's error as
+// it is. A failure to remove the file is ignored.
+// Concurrency: safe from any goroutine; every call has a file of its own.
+// Why a file: the collection applier reads a schema from a path, as
+// `collection apply --schema` does, and a migration carries its schema
+// inline.
 //
 // Time: O(b) | Space: O(1), where b is the size of schema, plus what use
 // costs.

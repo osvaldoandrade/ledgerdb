@@ -62,7 +62,7 @@ func (Files) Target(_ context.Context, path string) (dr.TargetState, func(), err
 }
 
 // untouched is the undo of a target a restore must not touch: it deletes
-// nothing.
+// nothing, so an undo that runs by mistake still cannot destroy data.
 func untouched() {}
 
 // Extract reads the gzip-compressed tar at archivePath from start to end
@@ -146,6 +146,7 @@ func (Files) Extract(ctx context.Context, archivePath string, plan func(name, ki
 // says: stage them in a new file, keep them in memory, or only hash them.
 //
 // Errors: those of stage, readKept and hashCopy.
+// Concurrency: the call owns r, the tar reader of one Extract.
 //
 // Time: O(b) | Space: O(b) for a kept entry, O(1) otherwise, where b is the
 // size of the entry.
@@ -169,7 +170,11 @@ func extractEntry(ctx context.Context, name string, r io.Reader, p dr.EntryPlan)
 //
 // Errors: "create staging dir for <name>: <cause>"; dr.ErrInvalidBackup,
 // "entry <name> collides with another entry", when dst exists; "stage <name>:
-// <cause>" when dst cannot be created or closed; those of hashCopy.
+// <cause>" when dst cannot be created or closed; those of hashCopy. A copy
+// error wins over a close error; dst stays behind either way, in the
+// staging directory the use case owns.
+// Concurrency: safe for distinct dst; O_EXCL refuses a second writer of the
+// same one.
 //
 // Time: O(b) | Space: O(1), where b is the size of the entry.
 func stage(ctx context.Context, name string, r io.Reader, dst string) (dr.BackupFile, error) {
@@ -200,6 +205,10 @@ func stage(ctx context.Context, name string, r io.Reader, dst string) (dr.Backup
 // Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup, "read <name>:
 // <cause>", when the entry cannot be read to its end, and "<name> is larger
 // than <limit> bytes".
+// Concurrency: the call owns r.
+// Why limit+1 bytes: reading one byte past the limit is how an entry that is
+// too large is told apart from one exactly at it, without trusting the size
+// its header claims.
 //
 // Time: O(b) | Space: O(b), where b is min(size of the entry, limit+1).
 func readKept(ctx context.Context, name string, r io.Reader, limit int64) ([]byte, error) {
@@ -222,6 +231,7 @@ func readKept(ctx context.Context, name string, r io.Reader, limit int64) ([]byt
 //
 // Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup, "read <name>:
 // <cause>"; "extract <name>: <cause>" when w fails.
+// Concurrency: the call owns w and r.
 //
 // Time: O(b) | Space: O(1), where b is the size of the entry.
 func hashCopy(ctx context.Context, name string, w io.Writer, r io.Reader) (dr.BackupFile, error) {
@@ -242,12 +252,18 @@ func hashCopy(ctx context.Context, name string, w io.Writer, r io.Reader) (dr.Ba
 
 // readErrRecorder remembers a read failure so hashCopy can tell a damaged
 // archive apart from a failing destination.
+//
+// Concurrency: one copy reads it at a time; err is read after the copy.
+// Why a recorder: io.Copy returns one error for both sides, and only the
+// reader knows whether it was the one that failed.
 type readErrRecorder struct {
 	r   io.Reader
 	err error // the last read error other than io.EOF
 }
 
 // Read reads from the wrapped reader and records its error, io.EOF aside.
+//
+// Errors: the wrapped reader's, as it is.
 //
 // Time: O(len(p)) | Space: O(1).
 func (r *readErrRecorder) Read(p []byte) (int, error) {
@@ -295,7 +311,9 @@ func (Files) Install(_ context.Context, target string, files []dr.StagedFile) er
 // copyFile writes the content of the file src to dst, created or truncated
 // with mode 0644.
 //
-// Errors: the operating system's, unwrapped: Install names the file.
+// Errors: the operating system's, unwrapped: Install names the file. A
+// copy error wins over the close error that follows it.
+// Concurrency: safe for distinct dst.
 //
 // Time: O(b) | Space: O(1), where b is the size of src.
 func copyFile(src, dst string) error {

@@ -21,13 +21,15 @@
 // would bind a non-loopback host without ServerConfig.AllowPublic. An empty
 // address or path is a plain error ("metrics addr is empty", "audit log path
 // is empty"); the errors of net and os come wrapped with %w behind a prefix
-// that names what failed ("bind metrics endpoint: ..."); Flush and Close
-// return the destination's error as it is.
+// that names what failed ("bind metrics endpoint: ..."); Flush returns the
+// destination's error as it is, and Close that error or the one of closing
+// the file.
 //
 // Concurrency: the sync loop calls the observer methods while a scrape or
 // the audit flusher runs on another goroutine; Metrics and AuditLogger each
-// guard the state they share with a mutex. RunServer serves on one goroutine
-// and waits for its context on another, so the context must end for both to
-// end; the flusher that AuditLogger.Start launches ends with its context or
-// with Close, which waits for it.
+// guard the state they share with a mutex. Every goroutine has an owner and
+// an end: RunServer serves on one goroutine until its stop function or the
+// end of its context shuts the server down, and stop leaves nothing waiting
+// on the context; the flusher that AuditLogger.Start launches ends with its
+// context or with Close, which waits for it.
 package telemetry

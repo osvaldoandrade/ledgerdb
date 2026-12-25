@@ -41,6 +41,8 @@ func charAuditFile(t *testing.T) (*AuditLogger, string) {
 	return logger, path
 }
 
+// charReadFile returns the content of the file at path and fails the test
+// when it cannot be read.
 func charReadFile(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -316,6 +318,7 @@ type charFailingWriter struct {
 	err error
 }
 
+// Write fails with w.err, writing nothing.
 func (w charFailingWriter) Write([]byte) (int, error) { return 0, w.err }
 
 // TestCharAuditWriteErrorsSurfaceOnFlushAndClose pins what happens when the
@@ -348,6 +351,7 @@ type charClosableBuffer struct {
 	closed bool
 }
 
+// Close records that somebody closed the buffer.
 func (c *charClosableBuffer) Close() error {
 	c.closed = true
 	return nil
@@ -355,11 +359,12 @@ func (c *charClosableBuffer) Close() error {
 
 // TestCharAuditCloseTwice pins what a second Close does. It never blocks or
 // panics, with or without a started flusher. For a log on a file it returns
-// the error of closing the file again ("file already closed"): the comment
-// of Close says "safe to call multiple times", and it is, but not silent.
-// That looks like an oversight, so it is pinned as it is today. For "-" both
-// calls return nil, and the stream is never closed even when it could be:
-// the logger does not own the command's stdout.
+// the error of closing the file again ("file already closed"): repeating
+// Close is safe, but not silent. The comment of Close once promised more
+// ("safe to call multiple times"); it now says this, and the behaviour is
+// pinned as it is. For "-" both calls return nil, and the stream is never
+// closed even when it could be: the logger does not own the command's
+// stdout.
 func TestCharAuditCloseTwice(t *testing.T) {
 	for _, started := range []bool{false, true} {
 		logger, path := charAuditFile(t)

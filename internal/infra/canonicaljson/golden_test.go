@@ -119,6 +119,11 @@ func randomCorpus(n int) [][]byte {
 	return docs
 }
 
+// genAlphabet holds the characters genString draws from: ASCII (JSON's own
+// punctuation and the HTML characters among them), the control characters
+// JSON must escape, characters that are not ASCII (a combining accent, the
+// line and paragraph separators, a byte order mark, non-characters) and
+// astral characters, which an escape writes as a surrogate pair.
 var genAlphabet = []rune{
 	'a', 'b', 'z', 'A', 'Z', '0', '9', ' ', '_', '-', '.', '/', '\\', '"', '\'', '<', '>', '&', '=',
 	0x00, 0x01, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x1f, 0x7f, 0x80, 0x9f, 0xa0, 0xad,
@@ -126,6 +131,9 @@ var genAlphabet = []rune{
 	'\U0001F600', '\U0001D11E', '\U0010ffff', '\U00010000',
 }
 
+// genNumbers holds the number spellings genNumber picks one time in four:
+// signed zeros, exponents in both cases, integers beyond 2^53 and 64 bits,
+// values beyond the range of a double and long decimals.
 var genNumbers = []string{
 	"0", "-0", "0.0", "-0.0", "1", "-1", "1.0", "1.50", "100", "1e10", "1E+10", "1e-7", "1E-07",
 	"9007199254740993", "-9007199254740993", "18446744073709551616", "123456789012345678901234567890",
@@ -133,6 +141,11 @@ var genNumbers = []string{
 	"2.2250738585072014e-308", "1.0e0", "0e0", "0E-0", "-0e+00", "3.14159265358979323846264338327950288",
 }
 
+// corruptions are the edits randomCorpus applies to one document in eight,
+// most of which make it malformed: a trailing comma after the value or
+// inside a container, a doubled colon, invalid UTF-8, a lone surrogate, a
+// raw control character, a leading zero, a byte order mark, text after the
+// value, and a plus after the first "e".
 var corruptions = []func(string) string{
 	func(s string) string { return s + "," },
 	func(s string) string { return strings.Replace(s, ":", "::", 1) },
@@ -148,6 +161,9 @@ var corruptions = []func(string) string{
 	func(s string) string { return strings.Replace(s, "e", "e+", 1) },
 }
 
+// genValue writes a random JSON value at nesting depth, with random white
+// space around it: an object or an array of up to six members (from depth 6
+// on, only scalars), a string, a number or a literal.
 func genValue(r *rand.Rand, b *strings.Builder, depth int) {
 	genSpace(r, b)
 	kind := r.Intn(10)
@@ -189,6 +205,8 @@ func genValue(r *rand.Rand, b *strings.Builder, depth int) {
 	genSpace(r, b)
 }
 
+// genSpace writes, one time in three, one to three random white space
+// characters.
 func genSpace(r *rand.Rand, b *strings.Builder) {
 	if r.Intn(3) != 0 {
 		return
@@ -233,6 +251,9 @@ func genString(r *rand.Rand, b *strings.Builder, n int) {
 	b.WriteByte('"')
 }
 
+// genNumber writes a random number: one time in four a spelling of
+// genNumbers, otherwise a valid number built at random (an optional minus,
+// an integer part of up to 25 digits, an optional fraction and exponent).
 func genNumber(r *rand.Rand, b *strings.Builder) {
 	if r.Intn(4) == 0 {
 		b.WriteString(genNumbers[r.Intn(len(genNumbers))])

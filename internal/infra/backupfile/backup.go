@@ -20,7 +20,9 @@ import (
 )
 
 // archiveWriteBuffer batches the small writes compress/flate emits (a few
-// hundred bytes each for compressible data) into large file writes.
+// hundred bytes each for compressible data) into large file writes: one
+// buffer of 1 MiB per archive being written, for a system call per MiB
+// instead of one per few hundred bytes.
 const archiveWriteBuffer = 1 << 20
 
 // RepoFiles returns an archive source for every file under roots of the
@@ -82,6 +84,7 @@ func (Files) RepoFiles(_ context.Context, repoPath string, roots []string, name 
 // examined, it is a regular file, it lies below repoPath, name accepts it.
 //
 // Errors: see RepoFiles, without the "collect <root>: " prefix.
+// Concurrency: as RepoFiles; it only reads.
 //
 // Time: O(n) | Space: O(n), where n is the length of filePath.
 func repoFileSource(repoPath, filePath string, name func(rel string) (string, error)) (dr.ArchiveSource, error) {
@@ -116,9 +119,11 @@ func repoFileSource(repoPath, filePath string, name func(rel string) (string, er
 // Errors: "create output directory: <cause>", "create backup temp file:
 // <cause>", the errors of writeArchive, "sync backup archive: <cause>",
 // "close backup archive: <cause>", "move backup archive into place:
-// <cause>". Without the fsync a crash after the rename could expose a
-// complete looking archive whose data never reached the disk.
+// <cause>", each with its cause wrapped. A failure to flush the directory
+// after the rename is ignored (see syncDir).
 // Concurrency: safe for distinct output paths.
+// Why fsync before the rename: without it a crash after the rename could
+// expose a complete looking archive whose data never reached the disk.
 //
 // Time: O(B) | Space: O(1), where B is the number of bytes archived (copies
 // stream through fixed buffers).
@@ -176,6 +181,8 @@ func (f Files) WriteArchive(ctx context.Context, outputPath string, sources []dr
 // entry; "finish tar stream: <cause>", "finish gzip stream: <cause>", "write
 // backup archive: <cause>". A failure of w can surface in any of these, since
 // the buffer reaches w only when it is full or flushed.
+// Concurrency: the call owns w and its writers; trailer runs on the calling
+// goroutine, once, after the last source.
 //
 // Time: O(B) | Space: O(s + t), where B is the number of bytes archived, s
 // the number of sources and t the size of the trailer's entry; the buffer is
@@ -218,6 +225,10 @@ func writeArchive(ctx context.Context, w io.Writer, sources []dr.ArchiveSource, 
 //
 // Errors: "open <path>: <cause>", "stat <path>: <cause>", "cannot archive
 // <path>: not a regular file", and those of copyEntry.
+// Concurrency: the call owns tw; the file is opened and closed here.
+// Why the open file is examined: a source may have changed since it was
+// listed, and the header must promise the size of the file actually opened;
+// copyEntry then catches a change during the copy.
 //
 // Time: O(b) | Space: O(1), where b is the size of the file.
 func addFileEntry(ctx context.Context, tw *tar.Writer, source dr.ArchiveSource, modTime time.Time) (dr.BackupFile, error) {
@@ -249,6 +260,7 @@ func addFileEntry(ctx context.Context, tw *tar.Writer, source dr.ArchiveSource, 
 // a failed copy, ctx.Err() among the causes; "archive <name>: source shrank
 // while being archived (<n> of <size> bytes)"; "archive <name>: source grew
 // while being archived".
+// Concurrency: the call owns tw and r.
 //
 // Time: O(size) | Space: O(1).
 func copyEntry(ctx context.Context, tw *tar.Writer, name string, r io.Reader, size int64, modTime time.Time) (dr.BackupFile, error) {
@@ -277,10 +289,12 @@ func copyEntry(ctx context.Context, tw *tar.Writer, name string, r io.Reader, si
 	return dr.BackupFile{Name: name, Size: size, SHA256: hex.EncodeToString(hasher.Sum(nil))}, nil
 }
 
-// addBytesEntry archives data as the regular file name.
+// addBytesEntry archives data as the regular file name, with the header
+// every entry has (mode 0644, modTime).
 //
 // Errors: "write tar header <name>: <cause>", "write tar body <name>:
 // <cause>".
+// Concurrency: the call owns tw.
 //
 // Time: O(len(data)) | Space: O(1).
 func addBytesEntry(tw *tar.Writer, name string, data []byte, modTime time.Time) error {
@@ -303,6 +317,11 @@ func addBytesEntry(tw *tar.Writer, name string, data []byte, modTime time.Time) 
 // syncDir flushes a directory entry (a rename) to stable storage. It is best
 // effort, and does nothing on Windows, which cannot fsync directories (NTFS
 // journals metadata itself).
+//
+// Errors: none reported: the archive is already complete at its path, and a
+// directory that cannot be opened or flushed leaves only the rename's
+// durability to the file system.
+// Concurrency: safe from any goroutine.
 //
 // Time: O(1) | Space: O(1).
 func syncDir(dir string) {

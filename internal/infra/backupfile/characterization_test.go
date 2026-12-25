@@ -32,6 +32,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 )
 
+// charBundlePayload is what the bundler of the archive file cases writes as
+// the bundle.
 const charBundlePayload = "char bundle payload\n"
 
 var (
@@ -190,6 +192,7 @@ type charBundler struct {
 	payload []byte
 }
 
+// Bundle writes payload at bundlePath.
 func (b *charBundler) Bundle(_ context.Context, _, bundlePath string) error {
 	return os.WriteFile(bundlePath, b.payload, 0o644)
 }

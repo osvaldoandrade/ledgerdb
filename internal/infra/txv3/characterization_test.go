@@ -36,6 +36,7 @@ func fromHex(t *testing.T, s string) []byte {
 // snapshot "s".
 var minimalPut = domain.Transaction{TxID: "t", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte("s")}
 
+// minimalPutHex is the TxV3 encoding of minimalPut, in hex.
 const minimalPutHex = "0a017410011a01632201642801320173"
 
 // domainSentinels are the validation errors of domain.Transaction. The CLI
@@ -297,8 +298,9 @@ func TestEncodeTreatsEmptyPayloadsAsAbsent(t *testing.T) {
 // domain.Transaction.Validate, and its error comes back as it is, the
 // sentinel itself and not a wrapper, with no bytes. An operation outside the
 // four known ones is therefore domain.ErrInvalidOp, "invalid tx op"; the
-// encoder's own "invalid tx op: <op>" can never be seen, because the
-// validation refuses the operation first. A refactor that wrapped these
+// encoder has no error of its own for an operation (it once had one,
+// "invalid tx op: <op>", that nothing could reach), because the validation
+// refuses the operation first. A refactor that wrapped these
 // errors ("encode txv3: ..."), validated in another order, or skipped the
 // validation would change the error text of the write commands, or let a
 // transaction without id or payload reach the store.

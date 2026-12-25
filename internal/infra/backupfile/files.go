@@ -23,7 +23,10 @@ type Files struct {
 }
 
 // archiveFile is the temporary file an archive is written to before it is
-// renamed into place. *os.File satisfies it.
+// renamed into place. *os.File satisfies it; tests give a file that fails on
+// demand.
+//
+// Concurrency: one WriteArchive call owns its file.
 type archiveFile interface {
 	io.Writer
 	Name() string
@@ -67,12 +70,20 @@ func (Files) Scratch(_ context.Context, prefix string) (string, func(), error) {
 
 // contextReader stops a long copy (multi-GB bundles) when ctx is canceled:
 // every Read first returns ctx.Err() once ctx has ended.
+//
+// Concurrency: one copy reads it at a time, like the reader it wraps.
+// Why between reads: io.Copy has no context, and a read already under way
+// cannot be interrupted portably, so a canceled copy stops at its next read,
+// at most one buffer later.
 type contextReader struct {
 	ctx context.Context
 	r   io.Reader
 }
 
 // Read reads from the wrapped reader unless ctx has ended.
+//
+// Errors: ctx.Err() as it is once ctx has ended, with nothing read; else the
+// wrapped reader's.
 //
 // Time: O(len(p)) | Space: O(1).
 func (c *contextReader) Read(p []byte) (int, error) {
@@ -83,7 +94,11 @@ func (c *contextReader) Read(p []byte) (int, error) {
 }
 
 // invalidf returns dr.ErrInvalidBackup wrapped with the formatted reason, the
-// form every error of the use cases about a bad archive takes.
+// form every error of the use cases about a bad archive takes:
+// "invalid backup archive: <reason>", which errors.Is matches. The reason is
+// text, so a cause formatted into it is not in the chain.
+//
+// Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is the length of the message.
 func invalidf(format string, args ...any) error {

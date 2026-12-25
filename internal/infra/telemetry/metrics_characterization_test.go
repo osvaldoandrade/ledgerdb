@@ -60,6 +60,8 @@ func charEqualText(t *testing.T, what, got, want string) {
 	t.Fatalf("%s differs:\n%s", what, got)
 }
 
+// charFreshScrape is the full text of a scrape of a Metrics that no observer
+// call has reached yet.
 const charFreshScrape = `# HELP ledgerdb_cas_retries_observed_total Deprecated: always 0, and removed in v0.5.0. index watch writes nothing, so it has no CAS retries to observe; a writer whose attempts run out exits 4 with retryable true.
 # TYPE ledgerdb_cas_retries_observed_total counter
 ledgerdb_cas_retries_observed_total 0
@@ -99,6 +101,7 @@ promhttp_metric_handler_errors_total{cause="encoding"} 0
 promhttp_metric_handler_errors_total{cause="gathering"} 0
 `
 
+// charBusyScrape is the full text of a scrape of charBusyMetrics.
 const charBusyScrape = `# HELP ledgerdb_cas_retries_observed_total Deprecated: always 0, and removed in v0.5.0. index watch writes nothing, so it has no CAS retries to observe; a writer whose attempts run out exits 4 with retryable true.
 # TYPE ledgerdb_cas_retries_observed_total counter
 ledgerdb_cas_retries_observed_total 0
@@ -429,8 +432,8 @@ func charGet(url string) (string, error) {
 // the address really bound (port 0 becomes a real port), a GET over the
 // socket returns the same text as the handler, stop returns nil and may be
 // called again, and a normal shutdown is not reported through onError. The
-// refactor moves the listener and its two goroutines to an adapter; this is
-// the behaviour the watch command relies on when it defers stop after the
+// refactor moved the listener and its goroutines to an adapter; this is the
+// behaviour the watch command relies on when it defers stop after the
 // context already stopped the server.
 func TestCharMetricsRunServerServesAndStops(t *testing.T) {
 	metrics := charBusyMetrics()

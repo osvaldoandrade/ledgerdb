@@ -49,6 +49,8 @@ var goldenTransactions = []struct {
 	},
 }
 
+// TestEncodeMatchesPinnedBytes checks that every golden transaction encodes
+// to its pinned bytes and hash.
 func TestEncodeMatchesPinnedBytes(t *testing.T) {
 	for _, tc := range goldenTransactions {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,6 +68,8 @@ func TestEncodeMatchesPinnedBytes(t *testing.T) {
 	}
 }
 
+// TestDecodePinnedBytes checks that the pinned bytes decode back to every
+// golden transaction.
 func TestDecodePinnedBytes(t *testing.T) {
 	for _, tc := range goldenTransactions {
 		t.Run(tc.name, func(t *testing.T) {

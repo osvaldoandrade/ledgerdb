@@ -14,39 +14,49 @@ import (
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
-// auditActor is the fixed actor value emitted by the watch command.
+// auditActor is the actor of every audit record: the log only ever records
+// what the watch command applied.
 const auditActor = "index-watch"
 
 // AuditRecord is the JSON Lines envelope emitted for every applied tx when
 // --audit-log is set. Records are emitted only after the SQLite transaction
 // that applied the tx committed, so the log never lists rolled-back work.
 // Fields are kept short to keep the file compact.
+//
+// Invariants: the keys, their order and the form of "ts" are what consumers
+// parse; the characterization tests pin a record byte for byte.
 type AuditRecord struct {
-	Timestamp  string `json:"ts"`
+	Timestamp  string `json:"ts"` // RFC 3339 in UTC, up to nine fractional digits, no trailing zeros
 	TxID       string `json:"tx_id"`
 	Collection string `json:"collection"`
 	DocID      string `json:"doc_id"`
 	Op         string `json:"op"`
-	Actor      string `json:"actor"`
+	Actor      string `json:"actor"` // always auditActor
 }
 
-// AuditLogger writes per-tx audit records to a buffered writer and flushes on
-// a fixed interval. It implements the OnTxApplied callback of
-// indexapp.Observer; the other hooks are no-ops on this type so it can be
-// composed with Metrics via indexapp.NewCombinedObserver.
+// AuditLogger writes one audit record per applied tx (OnTxApplied, its part
+// of indexapp.Observer) to a buffered writer. The records reach the
+// destination on Flush, on Close, whenever the 4096-byte buffer fills, and
+// on every tick of the flusher Start launches. The other observer callbacks
+// write nothing, so the logger composes with Metrics through
+// indexapp.NewCombinedObserver.
 //
-// AuditLogger is safe for use from a single goroutine. The flush loop runs in
-// the background until Close or the context passed to Start is canceled.
+// Concurrency: safe for concurrent use. mu guards the buffered writer, so
+// the sync loop, the flusher and any caller of Flush or Close may run at
+// once and every record still reaches the destination whole and once (the
+// characterization tests pin it under the race detector). The logger owns
+// the flusher: it ends with the context given to Start or with Close, and
+// Close waits for it.
 type AuditLogger struct {
-	mu        sync.Mutex
-	writer    *bufio.Writer
-	closer    io.Closer
-	stop      chan struct{}
-	done      chan struct{}
-	started   atomic.Bool
-	startOnce sync.Once
-	stopOnce  sync.Once
-	clock     func() time.Time
+	mu        sync.Mutex       // guards writer
+	writer    *bufio.Writer    // records not yet flushed, in front of the destination
+	closer    io.Closer        // the file to close; nil for "-", a stream the logger does not own
+	stop      chan struct{}    // closed once by Close (stopOnce) to end the flusher
+	done      chan struct{}    // closed by the flusher as it ends
+	started   atomic.Bool      // set by Start; Close waits for done only then
+	startOnce sync.Once        // Start launches the flusher once
+	stopOnce  sync.Once        // Close closes stop once
+	clock     func() time.Time // source of "ts": time.Now, or a fake clock in tests
 }
 
 // AuditOptions controls AuditLogger behavior.
@@ -58,13 +68,28 @@ type AuditOptions struct {
 	// output stream so in-process execution never writes to os.Stdout
 	// directly; nil falls back to os.Stdout.
 	Stdout io.Writer
-	// FlushInterval defaults to 1 second when zero.
+	// FlushInterval is accepted and ignored: the flusher runs at the
+	// interval given to Start (one second when that is zero), and a logger
+	// that is never started flushes only on Flush, Close and a full buffer.
+	// The watch command passes the same value to both; a characterization
+	// test pins that the field is not read.
 	FlushInterval time.Duration
 }
 
-// NewAuditLogger opens the configured destination and returns a logger. The
-// caller must invoke Start to begin background flushing and Close to release
-// resources.
+// NewAuditLogger opens the destination opts names and returns a logger
+// whose flusher does not run yet: the caller calls Start to launch it and
+// Close to flush and release the destination.
+//
+// Guarantees: a file is appended to, never truncated, and created with mode
+// 0644 (less the umask) when missing, so it exists from this call on; its
+// directory is not created. The stream of "-", opts.Stdout or else
+// os.Stdout as it is at this call, is never closed by the logger.
+// Errors: "audit log path is empty" for an empty Path (Stdout does not make
+// it valid); "open audit log \"<path>\": <cause>" with the error of
+// os.OpenFile wrapped.
+// Concurrency: safe from any goroutine.
+//
+// Time: O(1) | Space: O(1), the 4096-byte buffer.
 func NewAuditLogger(opts AuditOptions) (*AuditLogger, error) {
 	var writer io.Writer
 	var closer io.Closer
@@ -93,9 +118,24 @@ func NewAuditLogger(opts AuditOptions) (*AuditLogger, error) {
 	}, nil
 }
 
-// Start launches the background flush goroutine. It returns immediately. Pass
-// the watch command's context so audit flushing stops when the command exits.
-// Calling Start more than once is a no-op after the first invocation.
+// Start launches the flusher, the goroutine that flushes the buffer every
+// flushInterval (one second when it is not positive), and returns at once.
+// Only the first call counts: a later one, whatever its interval, does
+// nothing.
+//
+// Requires: ctx is the watch command's context, so that the flusher ends
+// when the command does.
+// Guarantees: the flusher ends when ctx ends or Close is called, whichever
+// comes first, and closes done as it ends. The error of a flush on a tick
+// is dropped there; the buffer keeps it, so the next Flush or Close returns
+// it.
+// Concurrency: safe from any goroutine; startOnce makes the launch happen
+// once.
+// Why the default: time.NewTicker panics on an interval that is not
+// positive, and `--audit-flush-interval 0` passes zero.
+//
+// Time: O(1), and O(b) per tick | Space: O(1), where b is the number of
+// buffered bytes a tick flushes.
 func (a *AuditLogger) Start(ctx context.Context, flushInterval time.Duration) {
 	a.startOnce.Do(func() {
 		a.started.Store(true)
@@ -120,7 +160,18 @@ func (a *AuditLogger) Start(ctx context.Context, flushInterval time.Duration) {
 	})
 }
 
-// OnTxApplied writes a JSON Lines record for the given event.
+// OnTxApplied appends the record of event to the buffer as one JSON line:
+// the clock's time in UTC, the event's fields and the fixed actor. The line
+// reaches the destination on the next flush, not during this call unless
+// the buffer fills.
+//
+// Guarantees: empty fields are written, not omitted; "<", ">", "&", U+2028
+// and U+2029 come out escaped (encoding/json). A write error is not
+// reported here: the buffer keeps it, and Flush and Close return it.
+// Concurrency: safe from any goroutine; the record is encoded outside the
+// lock and written under mu in one piece.
+//
+// Time: O(r) | Space: O(r), where r is the size of the record.
 func (a *AuditLogger) OnTxApplied(event indexapp.TxEvent) {
 	record := AuditRecord{
 		Timestamp:  a.clock().UTC().Format(time.RFC3339Nano),
@@ -130,37 +181,56 @@ func (a *AuditLogger) OnTxApplied(event indexapp.TxEvent) {
 		Op:         event.Op,
 		Actor:      auditActor,
 	}
-	encoded, err := json.Marshal(record)
-	if err != nil {
-		return
-	}
+	encoded, _ := json.Marshal(record) // every field is a string: Marshal cannot fail
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	_, _ = a.writer.Write(encoded)
 	_ = a.writer.WriteByte('\n')
 }
 
-// OnSyncError satisfies indexapp.Observer. Sync-level errors are surfaced
-// via metrics and on stderr (index watch prints each failed pass); they are
-// deliberately kept out of the audit log so the file stays a faithful record
-// of applied txs only.
+// OnSyncError satisfies indexapp.Observer and writes nothing. Sync-level
+// errors are surfaced via metrics and on stderr (index watch prints each
+// failed pass); they are deliberately kept out of the audit log so the file
+// stays a faithful record of applied txs only.
 func (a *AuditLogger) OnSyncError(string, string) {}
 
-// OnSyncDuration satisfies indexapp.Observer.
+// OnSyncDuration satisfies indexapp.Observer and writes nothing, for the
+// reason OnSyncError gives.
 func (a *AuditLogger) OnSyncDuration(float64) {}
 
-// OnSyncSuccess satisfies indexapp.Observer.
+// OnSyncSuccess satisfies indexapp.Observer and writes nothing, for the
+// reason OnSyncError gives.
 func (a *AuditLogger) OnSyncSuccess(indexapp.SyncResult) {}
 
-// Flush writes any buffered records to the underlying destination.
+// Flush writes the buffered records to the destination.
+//
+// Errors: the destination's error as it is, on this and every later call:
+// the buffer keeps the first write error.
+// Concurrency: safe from any goroutine; it holds mu while it writes.
+//
+// Time: O(b) | Space: O(1), where b is the number of buffered bytes (at
+// most 4096).
 func (a *AuditLogger) Flush() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.writer.Flush()
 }
 
-// Close stops the background flusher, flushes pending writes, and closes the
-// underlying file (if any). Close is safe to call multiple times.
+// Close stops the flusher and waits for it to end, flushes the buffer, and
+// closes the destination when it is a file.
+//
+// Guarantees: every record written before the call reaches the destination
+// unless the destination fails; the stream of "-" is never closed. Close
+// never panics, and never blocks on a flusher that already ended with its
+// context, however often it is called.
+// Errors: the destination's error as it is when the flush fails, else the
+// error of closing the file. A second Close of a file therefore returns
+// "close <path>: file already closed" (os.ErrClosed): repeating Close is
+// safe, but not silent, and the characterization tests pin that. For "-",
+// every call returns nil after a clean flush.
+// Concurrency: safe from any goroutine; stopOnce closes stop once.
+//
+// Time: O(b) | Space: O(1), where b is the number of buffered bytes.
 func (a *AuditLogger) Close() error {
 	a.stopOnce.Do(func() { close(a.stop) })
 	if a.started.Load() {

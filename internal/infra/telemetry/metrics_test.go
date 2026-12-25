@@ -17,6 +17,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+// TestMetricsObserverRecordsTxAndDuration drives every observer callback and
+// checks that a server can still be built for a loopback address.
 func TestMetricsObserverRecordsTxAndDuration(t *testing.T) {
 	metrics := NewMetrics()
 	metrics.OnTxApplied(indexapp.TxEvent{Collection: "users", Op: "put"})
@@ -33,6 +35,8 @@ func TestMetricsObserverRecordsTxAndDuration(t *testing.T) {
 	_ = srv // we only need to confirm construction succeeds for loopback addr
 }
 
+// TestMetricsServerRejectsPublicBindByDefault checks that a host that is not
+// loopback is refused with ErrPublicBindRefused unless AllowPublic is set.
 func TestMetricsServerRejectsPublicBindByDefault(t *testing.T) {
 	metrics := NewMetrics()
 	if _, err := metrics.Server(ServerConfig{Addr: "0.0.0.0:9090"}); !errors.Is(err, ErrPublicBindRefused) {
@@ -46,6 +50,8 @@ func TestMetricsServerRejectsPublicBindByDefault(t *testing.T) {
 	}
 }
 
+// TestMetricsServerResolvesAutoToLoopback checks that the address "auto"
+// becomes 127.0.0.1:9090.
 func TestMetricsServerResolvesAutoToLoopback(t *testing.T) {
 	srv, err := NewMetrics().Server(ServerConfig{Addr: "auto"})
 	if err != nil {
@@ -56,6 +62,8 @@ func TestMetricsServerResolvesAutoToLoopback(t *testing.T) {
 	}
 }
 
+// TestMetricsRunServerExposesPrometheusEndpoint checks that RunServer serves
+// the collectors, with their labels, over a real socket.
 func TestMetricsRunServerExposesPrometheusEndpoint(t *testing.T) {
 	metrics := NewMetrics()
 	metrics.OnTxApplied(indexapp.TxEvent{Collection: "users", Op: "put"})
@@ -88,6 +96,8 @@ func TestMetricsRunServerExposesPrometheusEndpoint(t *testing.T) {
 	}
 }
 
+// TestAuditLoggerWritesJSONLines checks that every applied tx becomes one
+// line of the file, with its tx id and the watch command as actor.
 func TestAuditLoggerWritesJSONLines(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "audit.jsonl")
@@ -119,6 +129,7 @@ func TestAuditLoggerWritesJSONLines(t *testing.T) {
 	}
 }
 
+// TestAuditLoggerRejectsEmptyPath checks that a logger needs a destination.
 func TestAuditLoggerRejectsEmptyPath(t *testing.T) {
 	if _, err := NewAuditLogger(AuditOptions{Path: ""}); err == nil {
 		t.Fatalf("expected error for empty path")
@@ -131,12 +142,14 @@ type fakeClock struct {
 	now time.Time
 }
 
+// Now returns the clock's time; any goroutine may call it.
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
 }
 
+// Advance moves the clock by d, backwards when d is negative.
 func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -163,6 +176,9 @@ func gaugeValue(t *testing.T, metrics *Metrics, name string) float64 {
 	return 0
 }
 
+// TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp checks that the lag
+// counts from the creation of Metrics until the first success, drops to zero
+// on every success, and keeps growing while syncs fail.
 func TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	metrics := newMetrics(clock.Now)
@@ -192,6 +208,9 @@ func TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp(t *testing.T) {
 	}
 }
 
+// TestMetricsLastSuccessAndUniqueViolations checks that only a successful
+// sync moves the last-success timestamp and sets the unique violation gauge,
+// back to zero once the violations are resolved.
 func TestMetricsLastSuccessAndUniqueViolations(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 500_000_000)}
 	metrics := newMetrics(clock.Now)
@@ -218,6 +237,8 @@ func TestMetricsLastSuccessAndUniqueViolations(t *testing.T) {
 	}
 }
 
+// TestAuditLoggerDashWritesToInjectedStdout checks that "-" writes to the
+// stream the options give, not to the process's stdout.
 func TestAuditLoggerDashWritesToInjectedStdout(t *testing.T) {
 	var out bytes.Buffer
 	logger, err := NewAuditLogger(AuditOptions{Path: "-", Stdout: &out})

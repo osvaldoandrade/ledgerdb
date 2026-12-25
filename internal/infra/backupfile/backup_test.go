@@ -25,15 +25,20 @@ import (
 // from internal/app/dr/backup_test.go with the code they test. They drive the
 // backup use case through Files, with failures injected through createTemp.
 
+// fakeClock is a dr.Clock stopped at now.
 type fakeClock struct{ now time.Time }
 
+// Now returns the stopped time.
 func (f fakeClock) Now() time.Time { return f.now }
 
+// fakeBundler is a dr.Bundler that writes payload as the bundle, or fails
+// with err when it is set.
 type fakeBundler struct {
 	payload []byte
 	err     error
 }
 
+// Bundle writes payload at bundlePath, or returns err when it is set.
 func (f *fakeBundler) Bundle(_ context.Context, _, bundlePath string) error {
 	if f.err != nil {
 		return f.err
@@ -41,11 +46,14 @@ func (f *fakeBundler) Bundle(_ context.Context, _, bundlePath string) error {
 	return os.WriteFile(bundlePath, f.payload, 0o644)
 }
 
+// fakeSnapshotter is a dr.SidecarSnapshotter that writes payload as the
+// sidecar snapshot, or fails with err when it is set.
 type fakeSnapshotter struct {
 	payload []byte
 	err     error
 }
 
+// SnapshotTo writes payload at dstPath, or returns err when it is set.
 func (f *fakeSnapshotter) SnapshotTo(_ context.Context, _, dstPath string) error {
 	if f.err != nil {
 		return f.err
@@ -53,6 +61,7 @@ func (f *fakeSnapshotter) SnapshotTo(_ context.Context, _, dstPath string) error
 	return os.WriteFile(dstPath, f.payload, 0o644)
 }
 
+// backupTestTime is the modification time the tests give archive entries.
 var backupTestTime = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 // writeRepoFixture creates the untracked repository files a backup must carry.
@@ -105,6 +114,8 @@ type faultyFile struct {
 	closeErr       error
 }
 
+// Write fails, writing nothing, once the bytes written would pass
+// failWriteAfter; otherwise it writes to the real file.
 func (f *faultyFile) Write(p []byte) (int, error) {
 	if f.failWriteAfter >= 0 && f.written+int64(len(p)) > f.failWriteAfter {
 		return 0, errors.New("injected write failure: no space left on device")
@@ -114,6 +125,7 @@ func (f *faultyFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Sync returns syncErr when it is set, else syncs the real file.
 func (f *faultyFile) Sync() error {
 	if f.syncErr != nil {
 		return f.syncErr
@@ -121,6 +133,8 @@ func (f *faultyFile) Sync() error {
 	return f.File.Sync()
 }
 
+// Close closes the real file, then returns closeErr when it is set, as a
+// file system that reports a deferred write error on close would.
 func (f *faultyFile) Close() error {
 	err := f.File.Close()
 	if f.closeErr != nil {
@@ -247,6 +261,9 @@ func TestBackupFailureLeavesNoPartialArchive(t *testing.T) {
 	}
 }
 
+// faultyCreateTemp returns a createTemp seam that creates the real temporary
+// file and wraps it in a faultyFile, which configure arms with the failures
+// of one case.
 func faultyCreateTemp(configure func(*faultyFile)) func(dir, pattern string) (archiveFile, error) {
 	return func(dir, pattern string) (archiveFile, error) {
 		f, err := os.CreateTemp(dir, pattern)
@@ -293,11 +310,14 @@ func TestWriteArchiveReportsFailureWhileFinishingStream(t *testing.T) {
 	}
 }
 
+// limitedWriter accepts the first limit bytes and fails any write that would
+// go past them.
 type limitedWriter struct {
 	limit   int
 	written int
 }
 
+// Write writes nothing and fails when p would take the total past limit.
 func (w *limitedWriter) Write(p []byte) (int, error) {
 	if w.written+len(p) > w.limit {
 		return 0, fmt.Errorf("injected failure after %d bytes", w.written)
@@ -306,6 +326,8 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// TestCopyEntryDetectsSourceChangingSize checks that copyEntry fails for a
+// source that holds fewer or more bytes than its header promised.
 func TestCopyEntryDetectsSourceChangingSize(t *testing.T) {
 	cases := map[string]struct {
 		data string

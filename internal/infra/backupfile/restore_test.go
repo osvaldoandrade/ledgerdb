@@ -61,6 +61,8 @@ func writeTestArchive(t *testing.T, entries ...testEntry) string {
 	return path
 }
 
+// digest returns the SHA-256 of data in hex, the form Extract reports for an
+// entry it hashed.
 func digest(data string) string {
 	sum := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(sum[:])
