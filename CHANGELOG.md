@@ -79,7 +79,10 @@ is called out under **Storage contract**.
   continue to 600 s; the default ones stay. The Grafana dashboard in
   `dashboards/grafana` queried two metrics that do not exist. Its panels now
   show sync duration and unique-index violations, and name the alerts of the
-  wiki's Alerts page.
+  wiki's Alerts page. Its links went to `docs/` pages that never existed and
+  now open the wiki's Performance Overview and Alerts pages (#160). A test
+  fails when a panel queries a series `index watch` does not export, or a
+  link names a file the repository does not have.
 - **The TypeScript SDK installs** (#152). Its postinstall downloads the CLI
   release of the SDK's own version, and the SDK was at 0.1.0, a release that
   does not exist, so `npm install` failed. The SDK is now 0.3.1. A test fails
