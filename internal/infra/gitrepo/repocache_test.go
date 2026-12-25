@@ -25,12 +25,12 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 
-	first, release, err := acquireRepo(repoDir)
+	first, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
 	release()
-	second, release2, err := acquireRepo(repoDir + "/")
+	second, release2, err := testRuntime.acquireRepo(repoDir + "/")
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 		Op: domain.TxOpPut, Snapshot: []byte(`{"b":2}`),
 	})
 
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -188,10 +188,10 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 func TestAcquireRepoNamesAMissingRepositoryOnce(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	for _, disabled := range []bool{false, true} {
-		previous := repoCacheDisabled
-		repoCacheDisabled = disabled
-		_, _, err := acquireRepo(missing)
-		repoCacheDisabled = previous
+		previous := testRuntime.hooks.uncached
+		testRuntime.hooks.uncached = disabled
+		_, _, err := testRuntime.acquireRepo(missing)
+		testRuntime.hooks.uncached = previous
 		if !errors.Is(err, git.ErrRepositoryNotExists) {
 			t.Fatalf("cache disabled=%v: got %v, want git.ErrRepositoryNotExists", disabled, err)
 		}

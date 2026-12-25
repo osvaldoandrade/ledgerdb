@@ -709,7 +709,7 @@ func TestSyncConflictOurs(t *testing.T) {
 func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStoreWithOptions(StoreOptions{HistoryMode: domain.HistoryModeAmend})
+	store := testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAmend})
 	remote, a, b := syncTestSeededPair(t, store)
 
 	// b's amend commit has no parent, so it is unrelated to the remote tip
@@ -761,7 +761,7 @@ func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 
 	aTx := syncTestPut(t, store, a, "users", "alice", `{"v":1}`)
 	var bTx string
-	syncBeforePushHook = func(attempt int) {
+	testRuntime.hooks.beforePush = func(attempt int) {
 		if attempt != 1 {
 			return
 		}
@@ -770,7 +770,7 @@ func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 			t.Errorf("push from b: %v", err)
 		}
 	}
-	t.Cleanup(func() { syncBeforePushHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforePush = nil })
 
 	result, err := store.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
@@ -793,13 +793,13 @@ func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 
 	syncTestPut(t, store, a, "users", "alice", `{"v":1}`)
 	localTip := syncTestMain(t, a)
-	syncBeforePushHook = func(attempt int) {
+	testRuntime.hooks.beforePush = func(attempt int) {
 		syncTestPut(t, store, b, "users", fmt.Sprintf("bob-%d", attempt), `{"v":1}`)
 		if err := store.Push(ctx, b); err != nil {
 			t.Errorf("push from b: %v", err)
 		}
 	}
-	t.Cleanup(func() { syncBeforePushHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforePush = nil })
 
 	result, err := store.Sync(ctx, a, domain.SyncOptions{MaxAttempts: 2})
 	if !errors.Is(err, domain.ErrRemoteChanged) {
@@ -1016,7 +1016,7 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 
 	ctx := context.Background()
 	plain := NewStore()
-	signed := NewStoreWithOptions(StoreOptions{SignCommits: true})
+	signed := testRuntime.NewStore(StoreOptions{SignCommits: true})
 	remote, a, b := syncTestSeededPair(t, plain)
 	syncTestPut(t, plain, b, "users", "bob", `{"v":1}`)
 	if _, err := plain.Sync(ctx, b, domain.SyncOptions{}); err != nil {
@@ -1089,7 +1089,7 @@ func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 
 	ctx := context.Background()
 	plain := NewStore()
-	signed := NewStoreWithOptions(StoreOptions{SignCommits: true})
+	signed := testRuntime.NewStore(StoreOptions{SignCommits: true})
 	remote, a, b := syncTestSeededPair(t, plain)
 	repo, err := git.PlainOpen(a)
 	if err != nil {

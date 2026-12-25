@@ -21,8 +21,15 @@ func Execute() int {
 // returns its exit code. Errors are normalized and rendered exactly like the
 // CLI does (JSON on stderr with --json). Nil streams keep cobra's defaults,
 // i.e. the process stdin, stdout and stderr.
+//
+// The invocation runs in a process of its own (newProcess), as a ledgerdb
+// command does, and closes its runtime when it ends: a caller that runs
+// several invocations, such as a test, keeps no file open in between, which
+// Windows needs to delete a repository.
 func executeArgs(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return runInvocation(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr}).Code
+	proc := newProcess()
+	defer proc.git.Close()
+	return runInvocation(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Process: proc}).Code
 }
 
 // invocation is one in-process CLI run.
@@ -34,6 +41,9 @@ type invocation struct {
 	// Prepare may adjust the fresh command tree before it runs; serve uses it
 	// to disable commands that cannot run inside the resident process.
 	Prepare func(root *cobra.Command)
+	// Process is what the commands share with the rest of the process (see
+	// process); nil leaves the tree to make a process of its own.
+	Process *process
 }
 
 // invocationResult describes how an invocation ended.
@@ -65,6 +75,11 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	root.SetArgs(args)
 	if inv.Prepare != nil {
 		inv.Prepare(root)
+	}
+	if inv.Process != nil {
+		// The commands find it there (RootOptions.process), and so do the
+		// trees the REPL builds for its lines.
+		ctx = context.WithValue(ctx, processKey{}, inv.Process)
 	}
 
 	cmd, err := root.ExecuteContextC(ctx)

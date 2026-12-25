@@ -326,14 +326,13 @@ func TestReaderFollowsCompactionsDuringOneLookup(t *testing.T) {
 	}
 
 	compactions := 0
-	testHookOpenIndex = func(name string) {
+	r.openIndexHook = func(name string) {
 		if compactions == 2 {
 			return
 		}
 		compactions++
 		replacePack(t, filepath.Join(packDir, name), filepath.Join(packDir, fmt.Sprintf("pack-%040d", compactions)))
 	}
-	defer func() { testHookOpenIndex = nil }()
 
 	obj, err := r.Object(h)
 	if err != nil {

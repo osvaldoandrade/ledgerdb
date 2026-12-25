@@ -52,7 +52,7 @@ func packedTestRepo(t *testing.T) (string, []string) {
 	if err != nil || !strings.Contains(string(count), "count: 0\n") {
 		t.Fatalf("objects left loose after repack: %v\n%s", err, count)
 	}
-	invalidateRepo(repoDir)
+	testRuntime.invalidateRepo(repoDir)
 	return repoDir, ids
 }
 
@@ -87,7 +87,7 @@ func readAllStreams(t *testing.T, repoDir string, ids []string) map[string]strea
 
 func handleCounters(t *testing.T, repoDir string) (packReads, fallbacks int64) {
 	t.Helper()
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,11 +111,12 @@ func TestDirectPackReadsMatchGoGit(t *testing.T) {
 		t.Fatalf("%d lookups fell back to go-git on a plain packed repository", fallbacks)
 	}
 
-	directPacksDisabled = true
-	invalidateRepo(repoDir)
+	testRuntime.hooks.goGitOnly = true
+	t.Cleanup(func() { testRuntime.hooks.goGitOnly = false })
+	testRuntime.invalidateRepo(repoDir)
 	reference := readAllStreams(t, repoDir, ids)
-	directPacksDisabled = false
-	invalidateRepo(repoDir)
+	testRuntime.hooks.goGitOnly = false
+	testRuntime.invalidateRepo(repoDir)
 
 	if !reflect.DeepEqual(direct, reference) {
 		t.Fatalf("direct pack reads differ from go-git:\n%v\n%v", direct, reference)
@@ -158,7 +159,7 @@ func TestIsOSFilesystemRecognizesRepositoryStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrapped := installReindexingStorage(repo)
+	wrapped := testRuntime.installReindexingStorage(repo)
 	if wrapped == nil || wrapped.packs == nil {
 		t.Fatalf("direct pack reads disabled for an on-disk repository (%T)", repo.Storer)
 	}

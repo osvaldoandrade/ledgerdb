@@ -113,6 +113,10 @@ type Reader struct {
 	// that listing ran: an unchanged directory is not listed again.
 	dirModTime time.Time
 	scanTime   time.Time
+
+	// openIndexHook, which only tests set, runs before an index is opened,
+	// with the name of its pack.
+	openIndexHook func(name string)
 }
 
 // dirSettle is how long after a directory change a listing must run before
@@ -124,9 +128,6 @@ const dirSettle = 2 * time.Second
 // rescan follows a miss only when the set of packs changed since the last
 // listing, so the bound is reached only while packs keep being replaced.
 const maxRescans = 8
-
-// testHookOpenIndex, when set by a test, runs before an index is opened.
-var testHookOpenIndex func(name string)
 
 type pack struct {
 	name    string // pack-<hash>, without extension
@@ -366,8 +367,8 @@ func (r *Reader) openIndex(p *pack) error {
 	if p.idx != nil {
 		return nil
 	}
-	if testHookOpenIndex != nil {
-		testHookOpenIndex(p.name)
+	if r.openIndexHook != nil {
+		r.openIndexHook(p.name)
 	}
 	r.evictOpenPacks()
 	idx, err := openPackIndex(filepath.Join(r.packDir, p.name+".idx"))

@@ -19,7 +19,7 @@ func (s *Store) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]by
 		return nil, inspectapp.ErrInvalidHash
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}

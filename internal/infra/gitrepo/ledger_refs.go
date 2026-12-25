@@ -24,7 +24,7 @@ func (s *Store) ReadLedgerRef(ctx context.Context, repoPath, name string) (strin
 	if err := checkLedgerRefName(name); err != nil {
 		return "", err
 	}
-	gitDir, err := gitDirForPath(repoPath)
+	gitDir, err := s.rt.gitDirForPath(repoPath)
 	if err != nil {
 		return "", err
 	}
@@ -59,11 +59,11 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, repoPath, name, expected, n
 		expectedHash = plumbing.NewHash(expected)
 	}
 
-	gitDir, err := gitDirForPath(repoPath)
+	gitDir, err := s.rt.gitDirForPath(repoPath)
 	if err != nil {
 		return false, err
 	}
-	err = updateRefCAS(gitDir, refUpdate{
+	err = s.rt.updateRefCAS(gitDir, refUpdate{
 		Name:     plumbing.ReferenceName(name),
 		Expected: expectedHash,
 		Next:     plumbing.NewHash(next),
@@ -88,9 +88,9 @@ func checkLedgerRefName(name string) error {
 }
 
 // gitDirForPath returns the directory holding refs/ for the repository at
-// repoPath (the repository itself when bare).
-func gitDirForPath(repoPath string) (string, error) {
-	repo, release, err := acquireRepo(repoPath)
+// repoPath (the repository itself when bare), through the handle of rt.
+func (rt *Runtime) gitDirForPath(repoPath string) (string, error) {
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return "", err
 	}

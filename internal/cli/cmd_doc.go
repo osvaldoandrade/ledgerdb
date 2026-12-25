@@ -68,7 +68,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 				idGen,
 				opts.StreamLayout,
 				opts.HistoryMode,
-			).WithSchemaValidator(schema.NewDocumentValidator(store))
+			).WithSchemaValidator(schema.NewDocumentValidator(store, opts.process().schemas))
 
 			return runWithAutoSync(cmd, opts, store, func() error {
 				result, err := service.Put(cmd.Context(), opts.RepoPath, args[0], args[1], data)
@@ -140,7 +140,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 				idGen,
 				opts.StreamLayout,
 				opts.HistoryMode,
-			).WithSchemaValidator(schema.NewDocumentValidator(store))
+			).WithSchemaValidator(schema.NewDocumentValidator(store, opts.process().schemas))
 			return runWithAutoSync(cmd, opts, store, func() error {
 				result, err := service.Patch(cmd.Context(), opts.RepoPath, args[0], args[1], data)
 				if err != nil {
@@ -220,7 +220,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 				idGen,
 				opts.StreamLayout,
 				opts.HistoryMode,
-			).WithSchemaValidator(schema.NewDocumentValidator(store))
+			).WithSchemaValidator(schema.NewDocumentValidator(store, opts.process().schemas))
 			return runWithAutoSync(cmd, opts, store, func() error {
 				result, err := service.Revert(cmd.Context(), opts.RepoPath, args[0], args[1], docapp.RevertOptions{
 					TxID:   txID,

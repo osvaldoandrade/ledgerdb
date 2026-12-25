@@ -27,10 +27,14 @@ type ledger struct {
 	store *gitrepo.Store
 }
 
+// gitRuntime is the git runtime of the test process: every ledger's store
+// shares its repository handles.
+var gitRuntime = gitrepo.NewRuntime()
+
 func newLedger(t *testing.T) *ledger {
 	t.Helper()
 	repo := t.TempDir()
-	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
+	store := gitRuntime.NewStore(gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
 	if err := store.Init(context.Background(), repo); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

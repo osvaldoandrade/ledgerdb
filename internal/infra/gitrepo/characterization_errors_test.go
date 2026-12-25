@@ -41,7 +41,7 @@ const (
 func charStoreCalls() []charCall {
 	ctx := context.Background()
 	store := NewStore()
-	inspector := NewInspector()
+	inspector := testRuntime.NewInspector()
 	const stream = "documents/users/DOC_x"
 	return []charCall{
 		{"LoadStreamHead", func(p string) error { _, err := store.LoadStreamHead(ctx, p, stream); return err }},
@@ -85,7 +85,7 @@ func charStoreCalls() []charCall {
 			_, _, err := store.AheadBehind(ctx, p, "refs/heads/main", "refs/remotes/origin/main")
 			return err
 		}},
-		{"DetectStreamFormat", func(p string) error { _, err := DetectStreamFormat(ctx, p); return err }},
+		{"DetectStreamFormat", func(p string) error { _, err := testRuntime.DetectStreamFormat(ctx, p); return err }},
 		{"Inspector.DetectFormat", func(p string) error { _, err := inspector.DetectFormat(ctx, p); return err }},
 		{"Inspector.CommitsBehind", func(p string) error {
 			_, err := inspector.CommitsBehind(ctx, p, charHashA, charHashB, 10)
@@ -100,8 +100,8 @@ func charStoreCalls() []charCall {
 // before they look for the program.
 func charGitDirCalls() []charCall {
 	ctx := context.Background()
-	maintainer := NewMaintainer()
-	inspector := NewInspector()
+	maintainer := testRuntime.NewMaintainer()
+	inspector := testRuntime.NewInspector()
 	return []charCall{
 		{"ReadMainHead", func(p string) error { _, err := ReadMainHead(p); return err }},
 		{"Maintainer.LockExclusive", func(p string) error { _, err := maintainer.LockExclusive(ctx, p, time.Millisecond); return err }},
@@ -497,7 +497,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 		t.Errorf("PutTx expecting no stream: %v; want domain.ErrHeadChanged itself", err)
 	}
 	stale.ExpectedStreamHead = strings.Repeat("0", 64)
-	amend := NewStoreWithOptions(StoreOptions{HistoryMode: domain.HistoryModeAmend})
+	amend := testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAmend})
 	if _, err := amend.PutTx(ctx, stale); err != domain.ErrHeadChanged {
 		t.Errorf("PutTx in amend mode with a stale expected head: %v; want domain.ErrHeadChanged itself", err)
 	}
@@ -537,19 +537,19 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 // write, for gc and for the maintenance lock, and a wrapped one, with its
 // text, for a maintenance run, which also leaves the previous record alone.
 //
-// The lock timeouts are process-wide variables the tests shorten; a refactor
-// that moves them into a value must keep the error and that a write refused
-// for this reason has written nothing.
+// The lock timeouts are fields of the runtime that the tests shorten; a
+// refactor that moves them again must keep the error and that a write
+// refused for this reason has written nothing.
 func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	const busy = "repository is busy (maintenance or another writer holds the lock)"
 	if domain.ErrRepoBusy.Error() != busy {
 		t.Fatalf("ErrRepoBusy says %q", domain.ErrRepoBusy.Error())
 	}
-	shortenLockTimeout(t, &writeLockTimeout)
-	shortenLockTimeout(t, &gcLockTimeout)
+	shortenLockTimeout(t, &testRuntime.writeLockTimeout)
+	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
-	maintainer := NewMaintainer()
+	maintainer := testRuntime.NewMaintainer()
 	packs := charPacks(t, repo)
 
 	exclusive, err := LockRepoExclusive(ctx, repo, time.Second)
@@ -601,13 +601,12 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 // up to two minutes for the writers; when the lock is released in time the
 // write simply goes through.
 //
-// The two timeouts are package variables that every test shortens, so no
-// other test would notice a refactor that moves them into a value and leaves
-// them at zero, which turns every wait into an immediate "repository is
-// busy".
+// The two timeouts are fields of the runtime that every test shortens, so no
+// other test would notice a runtime that leaves them at zero, which turns
+// every wait into an immediate "repository is busy".
 func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
-	if writeLockTimeout != 30*time.Second || gcLockTimeout != 2*time.Minute {
-		t.Fatalf("lock timeouts are %v for a write and %v for gc, want 30s and 2m", writeLockTimeout, gcLockTimeout)
+	if testRuntime.writeLockTimeout != 30*time.Second || testRuntime.gcLockTimeout != 2*time.Minute {
+		t.Fatalf("lock timeouts are %v for a write and %v for gc, want 30s and 2m", testRuntime.writeLockTimeout, testRuntime.gcLockTimeout)
 	}
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
@@ -665,7 +664,7 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	write := func(repoPath string) doc.TxWrite { return buildTxWrite(t, repoPath, stream, putTxDoc("b", 2)) }
 
 	const durability = `invalid durability "Fsync-Always": expected "full", "ordered" or "relaxed"`
-	careless := NewStoreWithOptions(StoreOptions{Durability: "Fsync-Always"})
+	careless := testRuntime.NewStore(StoreOptions{Durability: "Fsync-Always"})
 	for _, path := range []string{repo, missing} {
 		if _, err := careless.PutTx(ctx, write(path)); !errors.Is(err, domain.ErrInvalidDurability) || err.Error() != durability {
 			t.Errorf("PutTx with an unknown durability: %v; want %q", err, durability)
@@ -709,7 +708,7 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	}
 	charEqualStrings(t, "refs after the refused updates", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + main})
 
-	lenient := NewStoreWithOptions(StoreOptions{HistoryMode: "rewrite"})
+	lenient := testRuntime.NewStore(StoreOptions{HistoryMode: "rewrite"})
 	tx := putTxDoc("b", 7)
 	if _, err := lenient.PutTx(ctx, buildTxWrite(t, repo, stream, tx)); err != nil {
 		t.Fatalf("PutTx with an unknown history mode: %v", err)

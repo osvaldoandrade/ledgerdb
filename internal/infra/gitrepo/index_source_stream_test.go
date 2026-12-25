@@ -59,10 +59,10 @@ func newSynthRepo(t testing.TB, layout domain.StreamLayout) *synthRepo {
 	if err := NewStore().Init(context.Background(), dir); err != nil {
 		t.Fatalf("init repo: %v", err)
 	}
-	// Release the process-wide cached handle (and its object cache) with the
-	// directory, so large synthetic repositories do not stay alive for the
-	// rest of the test binary.
-	t.Cleanup(func() { invalidateRepo(dir) })
+	// Release the handle the test runtime caches (and its object cache) with
+	// the directory, so large synthetic repositories do not stay alive for
+	// the rest of the test binary.
+	t.Cleanup(func() { testRuntime.invalidateRepo(dir) })
 	return &synthRepo{t: t, path: dir, layout: layout, txs: make(map[string]synthTx)}
 }
 
@@ -264,7 +264,7 @@ func assertRepoUnlocked(t *testing.T, repoPath string) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, release, err := acquireRepo(repoPath); err == nil {
+		if _, release, err := testRuntime.acquireRepo(repoPath); err == nil {
 			release()
 		}
 	}()

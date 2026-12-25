@@ -14,14 +14,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// manifestStoreAdapter bridges gitrepo's package-level LoadManifest and
-// *Store.WriteManifest into the migrate.ManifestStore port.
+// manifestStoreAdapter bridges *Store.LoadManifest and *Store.WriteManifest
+// into the migrate.ManifestStore port.
 type manifestStoreAdapter struct {
 	store *gitrepo.Store
 }
 
 func (a manifestStoreAdapter) LoadManifest(repoPath string) (domain.Manifest, error) {
-	return gitrepo.LoadManifest(repoPath)
+	return a.store.LoadManifest(repoPath)
 }
 
 func (a manifestStoreAdapter) WriteManifest(ctx context.Context, repoPath string, manifest domain.Manifest) error {

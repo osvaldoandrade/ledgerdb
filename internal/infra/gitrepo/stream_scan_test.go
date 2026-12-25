@@ -34,7 +34,7 @@ func scanAll(t *testing.T, store *Store, repo string, opts integrityapp.ScanOpti
 
 func mainCommit(t *testing.T, repo string) string {
 	t.Helper()
-	gitDir, err := gitDirForPath(repo)
+	gitDir, err := testRuntime.gitDirForPath(repo)
 	if err != nil {
 		t.Fatalf("git dir: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestScanStreamsReportsDanglingHead(t *testing.T) {
 // primitives so tests can describe states PutTx never writes.
 func commitFiles(t testing.TB, repoPath string, files map[string][]byte) {
 	t.Helper()
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := testRuntime.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}

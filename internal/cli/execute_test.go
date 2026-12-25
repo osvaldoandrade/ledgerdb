@@ -12,11 +12,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// cliInvokeForTest runs the CLI in-process and returns exit code and output.
+// testProcess is the process the invocations of cliInvokeForTest run in. They
+// share it as they shared the package variables it replaces, so a handle one
+// invocation warms serves the next, as in a resident process.
+var testProcess = newProcess()
+
+// cliInvokeForTest runs the CLI in-process, in testProcess, and returns exit
+// code and output.
 func cliInvokeForTest(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := executeArgs(context.Background(), args, strings.NewReader(""), &stdout, &stderr)
+	code := runInvocation(context.Background(), invocation{
+		Args: args, Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr, Process: testProcess,
+	}).Code
 	return code, stdout.String(), stderr.String()
 }
 

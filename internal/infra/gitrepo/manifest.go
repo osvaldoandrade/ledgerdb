@@ -182,8 +182,8 @@ func parseManifest(data []byte) (domain.Manifest, error) {
 // clone lacks it) the layout and history mode are detected from the
 // documents instead of assuming the legacy flat layout, which used to hide
 // every document of a sharded repository. See ResolveManifest.
-func LoadManifest(path string) (domain.Manifest, error) {
-	manifest, _, err := ResolveManifest(context.Background(), path)
+func (rt *Runtime) LoadManifest(path string) (domain.Manifest, error) {
+	manifest, _, err := rt.ResolveManifest(context.Background(), path)
 	return manifest, err
 }
 
@@ -192,8 +192,9 @@ func LoadManifest(path string) (domain.Manifest, error) {
 // detected → that format; nothing to detect (no documents, or path is not a
 // repository yet) → current defaults (sharded/append); collections that
 // disagree → an error wrapping ErrFormatAmbiguous that explains how to write
-// db.yaml with `ledgerdb repair manifest`.
-func ResolveManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
+// db.yaml with `ledgerdb repair manifest`. Detection reads through the handle
+// of rt.
+func (rt *Runtime) ResolveManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
 	file, err := ReadManifestFile(path)
 	if err != nil {
 		return domain.Manifest{}, "", err
@@ -205,11 +206,11 @@ func ResolveManifest(ctx context.Context, path string) (domain.Manifest, Manifes
 		}
 		return file.Manifest, ManifestSourceFile, nil
 	}
-	return inferManifest(ctx, path)
+	return rt.inferManifest(ctx, path)
 }
 
 // inferManifest builds the manifest of a repository without db.yaml.
-func inferManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
+func (rt *Runtime) inferManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
 	manifest := domain.Manifest{
 		Version:      domain.ManifestVersion,
 		Name:         manifestNameFor(path),
@@ -217,7 +218,7 @@ func inferManifest(ctx context.Context, path string) (domain.Manifest, ManifestS
 		HistoryMode:  domain.DefaultHistoryMode,
 	}
 
-	format, err := DetectStreamFormat(ctx, path)
+	format, err := rt.DetectStreamFormat(ctx, path)
 	switch {
 	case errors.Is(err, git.ErrRepositoryNotExists):
 		// Not a repository (yet): the command itself reports that, and

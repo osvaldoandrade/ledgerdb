@@ -58,8 +58,9 @@ type objectBatch struct {
 	packs []string
 }
 
-// durabilityOps are the flush primitives of a batch (platform specific);
-// tests replace them to observe the protocol.
+// durabilityOps are the flush primitives of a batch (platform specific); a
+// runtime holds the ones its writes use, which tests replace to observe the
+// protocol.
 type durabilityOps struct {
 	writeout func(*os.File) error
 	barrier  func(path string) error
@@ -69,6 +70,8 @@ type durabilityOps struct {
 	fullDir func(path string) error
 }
 
+// platformDurabilityOps are the flush primitives of this platform: what
+// NewRuntime gives a runtime. Never assigned.
 var platformDurabilityOps = durabilityOps{
 	writeout: syncWriteout,
 	barrier:  syncBarrier,
@@ -77,13 +80,15 @@ var platformDurabilityOps = durabilityOps{
 	fullDir:  syncDirFull,
 }
 
-func newObjectBatch(st storer.EncodedObjectStorer, gitDir string, durability domain.Durability) *objectBatch {
+// newObjectBatch returns the object store of one write over st, flushing at
+// the given durability with ops.
+func newObjectBatch(st storer.EncodedObjectStorer, gitDir string, durability domain.Durability, ops durabilityOps) *objectBatch {
 	return &objectBatch{
 		EncodedObjectStorer: st,
 		gitDir:              gitDir,
 		sync:                durability != domain.DurabilityRelaxed,
 		full:                durability == domain.DurabilityFull,
-		ops:                 platformDurabilityOps,
+		ops:                 ops,
 		known:               make(map[plumbing.Hash]struct{}),
 	}
 }

@@ -40,10 +40,10 @@ func (s *Store) Bundle(ctx context.Context, repoPath, bundlePath string) error {
 //
 // The repository is created through Store.Init so a restored repository gets
 // the same configuration as one created by `ledgerdb init`. Whatever happens,
-// the process-wide handle cached for repoPath is dropped at the end: the
+// the handle the runtime caches for repoPath is dropped at the end: the
 // directory now holds different data than any handle opened before.
 func (s *Store) RestoreBundle(ctx context.Context, bundlePath, repoPath string) error {
-	defer invalidateRepo(repoPath)
+	defer s.rt.invalidateRepo(repoPath)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -70,11 +70,12 @@ func (s *Store) RestoreBundle(ctx context.Context, bundlePath, repoPath string) 
 	return nil
 }
 
-// ForgetRepo drops the process-wide handle cached for repoPath. Callers use it
-// after deleting a repository directory, so a long-lived process never reuses
-// a handle for data that no longer exists.
+// ForgetRepo drops the handle the store's runtime caches for repoPath, for
+// every store of that runtime. Callers use it after deleting a repository
+// directory, so a long-lived process never reuses a handle for data that no
+// longer exists.
 func (s *Store) ForgetRepo(repoPath string) {
-	invalidateRepo(repoPath)
+	s.rt.invalidateRepo(repoPath)
 }
 
 func runGitInRepo(ctx context.Context, repoPath, label string, args ...string) error {

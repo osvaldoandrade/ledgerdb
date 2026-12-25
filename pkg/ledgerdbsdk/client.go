@@ -9,8 +9,21 @@ import (
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 )
+
+// process is what every client of this process shares: the git runtime
+// (repository handles, background compaction, fetch locks, git version) and
+// the cache of compiled schemas. It is the only package-level state of the
+// SDK, and it lives as long as the process, because New and Open have no
+// place to receive it and callers that create a client per operation rely on
+// the handles, with their decoded objects and open pack files, and on the
+// compiled schemas surviving from one client to the next.
+var process = struct {
+	git     *gitrepo.Runtime
+	schemas *schema.Cache
+}{git: gitrepo.NewRuntime(), schemas: schema.NewCache()}
 
 // Client provides direct access to LedgerDB core services.
 type Client struct {
@@ -37,7 +50,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	// A client lives as long as its process: merge write packs in the
 	// background instead of inside the write that triggers it.
-	gitrepo.SetBackgroundCompaction(true)
+	process.git.SetBackgroundCompaction(true)
 	manifest, source, err := loadManifest(normalized.RepoPath)
 	if err != nil {
 		return nil, err
@@ -54,7 +67,7 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{
+	store := process.git.NewStore(gitrepo.StoreOptions{
 		SignCommits: normalized.SignCommits,
 		SignKey:     normalized.SignKey,
 		HistoryMode: historyMode,
@@ -92,7 +105,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 // compaction and closes SQLite.
 func (c *Client) Close() error {
 	_ = c.StopIndexWatch()
-	gitrepo.WaitBackgroundCompaction()
+	process.git.WaitBackgroundCompaction()
 
 	c.mu.Lock()
 	indexStore := c.indexStore
@@ -152,7 +165,7 @@ var ErrFormatAmbiguous = domain.ErrFormatAmbiguous
 // present; otherwise the format detected from the documents (db.yaml is not
 // versioned, so clones lack it); defaults when there is nothing to detect.
 func loadManifest(repoPath string) (domain.Manifest, gitrepo.ManifestSource, error) {
-	return gitrepo.ResolveManifest(context.Background(), repoPath)
+	return process.git.ResolveManifest(context.Background(), repoPath)
 }
 
 // resolveManifestOverrides applies Config.StreamLayout/HistoryMode. They must

@@ -17,7 +17,7 @@ func (s *Store) LoadStatus(ctx context.Context, path string) (domain.RepoStatus,
 		return domain.RepoStatus{}, err
 	}
 
-	repo, release, err := acquireRepo(path)
+	repo, release, err := s.rt.acquireRepo(path)
 	if err != nil {
 		return domain.RepoStatus{}, err
 	}

@@ -64,9 +64,10 @@ func gitDirOf(repo *git.Repository) (string, error) {
 //  5. rename the lock over the ref and fsync the directory;
 //  6. append a reflog entry so every move can be audited and recovered.
 //
-// A mismatch returns an error wrapping storage.ErrReferenceHasChanged.
-func updateRefCAS(gitDir string, update refUpdate) error {
-	txn, err := beginRefUpdate(gitDir, update, platformDurabilityOps, nil)
+// A mismatch returns an error wrapping storage.ErrReferenceHasChanged. The
+// fsyncs use the flush primitives of rt.
+func (rt *Runtime) updateRefCAS(gitDir string, update refUpdate) error {
+	txn, err := beginRefUpdate(gitDir, update, rt.durability, nil)
 	if err != nil {
 		return err
 	}

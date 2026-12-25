@@ -28,7 +28,7 @@ func putTxDoc(id string, ts int64) domain.Transaction {
 }
 
 func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
-	shortenLockTimeout(t, &writeLockTimeout)
+	shortenLockTimeout(t, &testRuntime.writeLockTimeout)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore()
@@ -71,7 +71,7 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := NewStoreWithOptions(StoreOptions{HistoryMode: mode})
+			store := testRuntime.NewStore(StoreOptions{HistoryMode: mode})
 			if err := store.Init(ctx, repoDir); err != nil {
 				t.Fatal(err)
 			}
@@ -160,7 +160,7 @@ func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 
 func mainTreeEntryHash(t *testing.T, repoDir, entryPath string) string {
 	t.Helper()
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}

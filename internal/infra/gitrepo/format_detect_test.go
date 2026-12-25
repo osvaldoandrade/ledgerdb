@@ -33,7 +33,7 @@ var formatTestClock atomic.Int64
 func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout, mode domain.HistoryMode, collection, docID string) {
 	t.Helper()
 	ctx := context.Background()
-	store := NewStoreWithOptions(StoreOptions{HistoryMode: mode})
+	store := testRuntime.NewStore(StoreOptions{HistoryMode: mode})
 	streamPath := domain.StreamPath(layout, collection, docID)
 
 	parent := ""
@@ -86,7 +86,7 @@ func initFormatTestRepo(t testing.TB) string {
 // and points ref at it, so tests can craft layouts the writers never produce.
 func commitFormatTestFiles(t testing.TB, repoPath string, ref plumbing.ReferenceName, files map[string]string) plumbing.Hash {
 	t.Helper()
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := testRuntime.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -187,7 +187,7 @@ func formatTestStreamDir(layout domain.StreamLayout, collection, docID string) s
 func TestDetectStreamFormatEmptyRepository(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 
-	format, err := DetectStreamFormat(context.Background(), repoPath)
+	format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("DetectStreamFormat: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestDetectStreamFormatWithoutDocuments(t *testing.T) {
 		"other/DOC_x/tx/1_put.txpb": "",
 	})
 
-	format, err := DetectStreamFormat(context.Background(), repoPath)
+	format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("DetectStreamFormat: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestDetectStreamFormatRecognizesEveryFormat(t *testing.T) {
 			putFormatTestDoc(t, repoPath, tc.layout, tc.mode, "users", "u2")
 			putFormatTestDoc(t, repoPath, tc.layout, tc.mode, "orders", "o1")
 
-			format, err := DetectStreamFormat(context.Background(), repoPath)
+			format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 			if err != nil {
 				t.Fatalf("DetectStreamFormat: %v", err)
 			}
@@ -254,7 +254,7 @@ func TestDetectStreamFormatAppendStreamUpdatedManyTimes(t *testing.T) {
 		putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	}
 
-	format, err := DetectStreamFormat(context.Background(), repoPath)
+	format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("DetectStreamFormat: %v", err)
 	}
@@ -268,7 +268,7 @@ func TestDetectStreamFormatCollectionsDisagreeOnLayout(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "orders", "o1")
 
-	_, err := DetectStreamFormat(context.Background(), repoPath)
+	_, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
@@ -284,7 +284,7 @@ func TestDetectStreamFormatCollectionsDisagreeOnHistoryMode(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAmend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "orders", "o1")
 
-	_, err := DetectStreamFormat(context.Background(), repoPath)
+	_, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
@@ -298,7 +298,7 @@ func TestDetectStreamFormatMixedLayoutsInsideOneCollection(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u2")
 
-	_, err := DetectStreamFormat(context.Background(), repoPath)
+	_, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
@@ -324,7 +324,7 @@ func TestDetectStreamFormatIgnoresUnrecognizedEntries(t *testing.T) {
 		"state/users/ab/cd/DOC_ignored/tx/cur": "state is not sampled",
 	})
 
-	format, err := DetectStreamFormat(context.Background(), repoPath)
+	format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("DetectStreamFormat: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestDetectStreamFormatAmendMarkerIsCurrentTxFile(t *testing.T) {
 		flat + "/tx/current.txpb": "tx",
 	})
 
-	format, err := DetectStreamFormat(context.Background(), repoPath)
+	format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("DetectStreamFormat: %v", err)
 	}
@@ -359,7 +359,7 @@ func TestDetectStreamFormatFallsBackToOriginMain(t *testing.T) {
 
 	// Move main to the remote-tracking ref, as after a fetch into a fresh
 	// repository whose local branch does not exist yet.
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := testRuntime.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestDetectStreamFormatFallsBackToOriginMain(t *testing.T) {
 	}
 	release()
 
-	format, err := DetectStreamFormat(context.Background(), repoPath)
+	format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("DetectStreamFormat: %v", err)
 	}
@@ -393,13 +393,13 @@ func TestDetectStreamFormatHonorsContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := DetectStreamFormat(ctx, repoPath); !errors.Is(err, context.Canceled) {
+	if _, err := testRuntime.DetectStreamFormat(ctx, repoPath); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
 func TestDetectStreamFormatNotARepository(t *testing.T) {
-	_, err := DetectStreamFormat(context.Background(), t.TempDir())
+	_, err := testRuntime.DetectStreamFormat(context.Background(), t.TempDir())
 	if !errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("expected git.ErrRepositoryNotExists, got %v", err)
 	}

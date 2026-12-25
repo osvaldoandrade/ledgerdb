@@ -128,7 +128,7 @@ func TestReadBlob(t *testing.T) {
 	}
 	streamPath, _, txBytes := writeTx(t, ctx, store, repoDir, tx)
 
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatalf("acquireRepo returned error: %v", err)
 	}

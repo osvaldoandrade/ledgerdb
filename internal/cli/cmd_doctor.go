@@ -6,7 +6,6 @@ import (
 	"time"
 
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
@@ -47,7 +46,7 @@ printed on stderr (JSON with --json) and the usual error exit code is used.`,
 		Args:              noArgs,
 		PersistentPreRunE: preRunWithoutManifest(opts),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := doctorapp.NewService(gitrepo.NewInspector(), sqlitemaint.New(), platform.RealClock{})
+			service := doctorapp.NewService(opts.process().git.NewInspector(), sqlitemaint.New(), platform.RealClock{})
 			report, err := service.Diagnose(cmd.Context(), opts.RepoPath, doctorapp.Options{DBPath: dbPath})
 			if err != nil {
 				return err

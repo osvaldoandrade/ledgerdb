@@ -65,7 +65,7 @@ written with --force; when collections disagree on the format, pass both
 			if err != nil {
 				return err
 			}
-			service := repoapp.NewRepairManifestService(manifestRepairAdapter{})
+			service := repoapp.NewRepairManifestService(manifestRepairAdapter{git: opts.process().git})
 			result, err := service.Repair(cmd.Context(), opts.RepoPath, repairOpts)
 			if err != nil {
 				return repairManifestError(err)
@@ -112,11 +112,15 @@ func repairManifestError(err error) error {
 	}
 }
 
-// manifestRepairAdapter binds the repair service to the git repository.
-type manifestRepairAdapter struct{}
+// manifestRepairAdapter binds the repair service to the git repository; git
+// is the runtime of the process it runs in, through whose handles the
+// documents are read.
+type manifestRepairAdapter struct {
+	git *gitrepo.Runtime
+}
 
-func (manifestRepairAdapter) DetectFormat(ctx context.Context, path string) (repoapp.DetectedFormat, error) {
-	format, err := gitrepo.DetectStreamFormat(ctx, path)
+func (a manifestRepairAdapter) DetectFormat(ctx context.Context, path string) (repoapp.DetectedFormat, error) {
+	format, err := a.git.DetectStreamFormat(ctx, path)
 	if errors.Is(err, domain.ErrFormatAmbiguous) {
 		return repoapp.DetectedFormat{Ambiguous: true, Detail: err.Error()}, nil
 	}

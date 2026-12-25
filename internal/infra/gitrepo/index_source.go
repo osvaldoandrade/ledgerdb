@@ -33,7 +33,7 @@ func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string
 		return nil, err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +103,7 @@ func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexa
 		return indexapp.StateTxsResult{}, err
 	}
 
-	plan, found, err := planStateDiff(repoPath, state)
+	plan, found, err := s.rt.planStateDiff(repoPath, state)
 	if err != nil || !found {
 		return indexapp.StateTxsResult{}, err
 	}
@@ -118,7 +118,7 @@ func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexa
 	limits = limits.Normalize()
 	var resume []string
 	for {
-		batch, err := readStateBatch(ctx, repoPath, plan, resume, limits)
+		batch, err := s.rt.readStateBatch(ctx, repoPath, plan, resume, limits)
 		if err != nil {
 			return result, err
 		}
@@ -146,8 +146,8 @@ type stateDiffPlan struct {
 
 // planStateDiff resolves the head of main and the state tree the index was
 // last built from. found is false when main does not exist yet.
-func planStateDiff(repoPath string, state indexapp.State) (stateDiffPlan, bool, error) {
-	repo, release, err := acquireRepo(repoPath)
+func (rt *Runtime) planStateDiff(repoPath string, state indexapp.State) (stateDiffPlan, bool, error) {
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return stateDiffPlan{}, false, err
 	}
@@ -232,8 +232,8 @@ type stateBatch struct {
 }
 
 // readStateBatch reads the next batch of changed state txs after resume.
-func readStateBatch(ctx context.Context, repoPath string, plan stateDiffPlan, resume []string, limits indexapp.BatchLimits) (stateBatch, error) {
-	repo, release, err := acquireRepo(repoPath)
+func (rt *Runtime) readStateBatch(ctx context.Context, repoPath string, plan stateDiffPlan, resume []string, limits indexapp.BatchLimits) (stateBatch, error) {
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return stateBatch{}, err
 	}
@@ -298,7 +298,7 @@ func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root
 		return nil, err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}

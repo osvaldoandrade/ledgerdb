@@ -9,13 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
-
-// gcLockTimeout bounds how long gc waits for in-flight writes to finish.
-var gcLockTimeout = 2 * time.Minute
 
 // checkPruneExpiry asks git whether it reads prune as an expiry date ("now",
 // "never", "2.weeks.ago", a date), with the parser `git gc --prune` uses. A
@@ -45,7 +41,7 @@ func checkPruneExpiry(ctx context.Context, prune string) error {
 // RunGC runs `git gc` under the exclusive repository lock, so it never runs
 // while a write holds objects that are not reachable from refs/heads/main yet
 // (writers hold the lock shared). It returns ErrRepoBusy when writers keep the
-// lock past gcLockTimeout.
+// lock past the gc lock timeout of the runtime (two minutes by default).
 //
 // An empty prune keeps git's default expiry (gc.pruneExpire, "2.weeks.ago"):
 // unreachable objects younger than that survive, which also protects writers
@@ -65,7 +61,7 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 	if err := requireRepository(repoPath); err != nil {
 		return err
 	}
-	lock, err := LockRepoExclusive(ctx, repoPath, gcLockTimeout)
+	lock, err := LockRepoExclusive(ctx, repoPath, s.rt.gcLockTimeout)
 	if err != nil {
 		return err
 	}
@@ -74,7 +70,7 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 	// Hold the cached handle (file lock first, like writers) so in-process
 	// readers wait for gc, and close its pack descriptors so gc can delete
 	// replaced packs on Windows.
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return err
 	}

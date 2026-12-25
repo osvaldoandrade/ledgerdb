@@ -142,7 +142,7 @@ func (s *Store) AheadBehind(ctx context.Context, repoPath, localRef, remoteRef s
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -228,7 +228,7 @@ func (s *Store) ResolveRefHash(ctx context.Context, repoPath, ref string) (strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return "", err
 	}
@@ -247,7 +247,7 @@ func (s *Store) CommitsInRange(ctx context.Context, repoPath, from, to string) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +300,7 @@ func (s *Store) CollectCommitTxs(ctx context.Context, repoPath, commitHash strin
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}

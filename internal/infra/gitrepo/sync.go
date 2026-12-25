@@ -59,21 +59,6 @@ var (
 	errStaleRepoView = errors.New("cached repository view is stale")
 )
 
-// fetchLocks serializes fetches of one repository within the process.
-// Concurrent fetches of the same objects write the same pack name and go-git
-// rewrites its index in place under readers; a fetch right after another one
-// is wasted work anyway.
-var fetchLocks sync.Map
-
-// Test hooks, nil in production. syncBeforePushHook runs between integrate
-// and push (tests move the remote there); beforeMainMoveHook runs after a
-// fetch or sync decided how to move local main and right before the
-// compare-and-swap (tests land a concurrent local write there).
-var (
-	syncBeforePushHook func(attempt int)
-	beforeMainMoveHook func()
-)
-
 // Sync publishes local commits and integrates remote ones without ever
 // discarding an acknowledged local commit: it fetches origin's main,
 // integrates it (fast-forward, or replay of the local-only commits on top of
@@ -109,7 +94,7 @@ func (s *Store) Sync(ctx context.Context, repoPath string, opts domain.SyncOptio
 			}
 		}
 		if attempt == 1 && opts.PushFirst {
-			done, err := pushFirst(ctx, repoPath, &result)
+			done, err := s.rt.pushFirst(ctx, repoPath, &result)
 			if err != nil || done {
 				return result, err
 			}
@@ -131,7 +116,7 @@ func (s *Store) Sync(ctx context.Context, repoPath string, opts domain.SyncOptio
 
 // syncOnce runs one fetch→integrate→push cycle.
 func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.ConflictPolicy, attempt int, result *domain.SyncResult) error {
-	fetched, err := fetchOriginMain(ctx, repoPath)
+	fetched, err := s.rt.fetchOriginMain(ctx, repoPath)
 	if err != nil {
 		return err
 	}
@@ -144,14 +129,14 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.Con
 
 	step, err := s.integrate(ctx, repoPath, fetched.tip, policy)
 	if errors.Is(err, errStaleRepoView) {
-		invalidateRepo(repoPath)
+		s.rt.invalidateRepo(repoPath)
 		step, err = s.integrate(ctx, repoPath, fetched.tip, policy)
 	}
 	recordStep(result, step)
 	if err != nil || !step.needPush {
 		return err
 	}
-	if hook := syncBeforePushHook; hook != nil {
+	if hook := s.rt.hooks.beforePush; hook != nil {
 		hook(attempt)
 	}
 	outcome, err := pushMain(ctx, repoPath, fetched.tip)
@@ -162,14 +147,14 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.Con
 	// same commit first; nothing was transferred by this one.
 	result.Pushed = result.Pushed || !outcome.upToDate
 	result.RemoteHead = step.localAfter.String()
-	advanceTrackingRef(repoPath, fetched.tip, step.localAfter)
+	s.rt.advanceTrackingRef(repoPath, fetched.tip, step.localAfter)
 	return nil
 }
 
 // pushFirst pushes local main before fetching (SyncOptions.PushFirst). done is
 // true when nothing else is needed; a rejected push returns done=false so the
 // caller runs the full cycle.
-func pushFirst(ctx context.Context, repoPath string, result *domain.SyncResult) (bool, error) {
+func (rt *Runtime) pushFirst(ctx context.Context, repoPath string, result *domain.SyncResult) (bool, error) {
 	gitDir, err := resolveGitDir(repoPath)
 	if err != nil {
 		return false, err
@@ -197,7 +182,7 @@ func pushFirst(ctx context.Context, repoPath string, result *domain.SyncResult) 
 	result.RemoteHead = local.String()
 	result.Pushed = !outcome.upToDate
 	if result.Pushed {
-		advanceTrackingRef(repoPath, expected, local)
+		rt.advanceTrackingRef(repoPath, expected, local)
 	}
 	return true, nil
 }
@@ -234,12 +219,12 @@ func syncBackoff(ctx context.Context, attempt int) error {
 // advanceTrackingRef records a successful push in refs/remotes/origin/main so
 // ahead/behind reports stay accurate without another fetch. Best effort: a
 // fetch that already moved the tracking ref wins.
-func advanceTrackingRef(repoPath string, expected, next plumbing.Hash) {
+func (rt *Runtime) advanceTrackingRef(repoPath string, expected, next plumbing.Hash) {
 	gitDir, err := resolveGitDir(repoPath)
 	if err != nil {
 		return
 	}
-	_ = updateRefCAS(gitDir, refUpdate{
+	_ = rt.updateRefCAS(gitDir, refUpdate{
 		Name:     plumbing.ReferenceName(remoteMainRefName),
 		Expected: expected,
 		Next:     next,
@@ -276,26 +261,29 @@ type fetchResult struct {
 // remote-tracking ref, then fast-forward local main only when that cannot
 // discard anything.
 func (s *Store) fetchAndFastForward(ctx context.Context, repoPath string) (fetchResult, bool, error) {
-	fetched, err := fetchOriginMain(ctx, repoPath)
+	fetched, err := s.rt.fetchOriginMain(ctx, repoPath)
 	if err != nil || !fetched.hasOrigin || fetched.tip.IsZero() {
 		return fetched, false, err
 	}
-	moved, err := fastForwardMain(ctx, repoPath, fetched.tip)
+	moved, err := s.rt.fastForwardMain(ctx, repoPath, fetched.tip)
 	if errors.Is(err, errStaleRepoView) {
-		invalidateRepo(repoPath)
-		moved, err = fastForwardMain(ctx, repoPath, fetched.tip)
+		s.rt.invalidateRepo(repoPath)
+		moved, err = s.rt.fastForwardMain(ctx, repoPath, fetched.tip)
 	}
 	return fetched, moved, err
 }
 
-// lockFetch holds the per-repository fetch lock until the returned function
-// is called.
-func lockFetch(repoPath string) func() {
+// lockFetch holds the fetch lock of rt for the repository until the returned
+// function is called. The lock serializes the fetches of one repository
+// within the runtime: concurrent fetches of the same objects write the same
+// pack name and go-git rewrites its index in place under readers, and a
+// fetch right after another one is wasted work anyway.
+func (rt *Runtime) lockFetch(repoPath string) func() {
 	key, err := repoCacheKey(repoPath)
 	if err != nil {
 		key = repoPath
 	}
-	value, _ := fetchLocks.LoadOrStore(key, &sync.Mutex{})
+	value, _ := rt.fetchLocks.LoadOrStore(key, &sync.Mutex{})
 	mu := value.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
@@ -313,7 +301,7 @@ func requireCommit(repo *git.Repository, hash plumbing.Hash) error {
 // fetchOriginMain fetches origin's main into refs/remotes/origin/main only.
 // Integrating remote work into local main is a separate, compare-and-swap
 // protected step.
-func fetchOriginMain(ctx context.Context, repoPath string) (fetchResult, error) {
+func (rt *Runtime) fetchOriginMain(ctx context.Context, repoPath string) (fetchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return fetchResult{}, err
 	}
@@ -332,7 +320,7 @@ func fetchOriginMain(ctx context.Context, repoPath string) (fetchResult, error) 
 	if err != nil {
 		return fetchResult{}, err
 	}
-	unlock := lockFetch(repoPath)
+	unlock := rt.lockFetch(repoPath)
 	defer unlock()
 	packsBefore := listPackFiles(gitDir)
 
@@ -385,7 +373,7 @@ func readTrackingRef(gitDir string) (plumbing.Hash, error) {
 
 // fastForwardMain moves local main to tip when main is missing or an
 // ancestor of tip. Diverged or unpublished local commits are never touched.
-func fastForwardMain(ctx context.Context, repoPath string, tip plumbing.Hash) (bool, error) {
+func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plumbing.Hash) (bool, error) {
 	if current, err := readMainValue(repoPath); err == nil && current == tip {
 		return false, nil
 	}
@@ -396,7 +384,7 @@ func fastForwardMain(ctx context.Context, repoPath string, tip plumbing.Hash) (b
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return false, err
 	}
@@ -423,10 +411,10 @@ func fastForwardMain(ctx context.Context, repoPath string, tip plumbing.Hash) (b
 		}
 	}
 
-	if hook := beforeMainMoveHook; hook != nil {
+	if hook := rt.hooks.beforeMainMove; hook != nil {
 		hook()
 	}
-	err = updateRefCAS(gitDir, refUpdate{
+	err = rt.updateRefCAS(gitDir, refUpdate{
 		Name:     plumbing.ReferenceName(mainRefName),
 		Expected: local,
 		Next:     tip,
@@ -466,7 +454,7 @@ func (s *Store) integrate(ctx context.Context, repoPath string, remoteTip plumbi
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return integrateStep{}, err
 	}
@@ -493,7 +481,7 @@ func (s *Store) integrate(ctx context.Context, repoPath string, remoteTip plumbi
 		return step, err
 	}
 	if local.IsZero() {
-		return step, step.fastForward(gitDir, remoteTip)
+		return step, step.fastForward(s.rt, gitDir, remoteTip)
 	}
 
 	rel, err := relateHistories(ctx, repo, local, remoteTip)
@@ -502,7 +490,7 @@ func (s *Store) integrate(ctx context.Context, repoPath string, remoteTip plumbi
 	}
 	switch rel.kind {
 	case relBehind:
-		return step, step.fastForward(gitDir, remoteTip)
+		return step, step.fastForward(s.rt, gitDir, remoteTip)
 	case relAhead:
 		step.needPush = true
 		return step, nil
@@ -510,8 +498,9 @@ func (s *Store) integrate(ctx context.Context, repoPath string, remoteTip plumbi
 	return s.replayLocal(ctx, repo, repoPath, gitDir, rel, remoteTip, policy, step)
 }
 
-func (st *integrateStep) fastForward(gitDir string, tip plumbing.Hash) error {
-	if err := moveMain(gitDir, st.localBefore, tip, "ledgerdb sync: fast-forward to origin/main"); err != nil {
+// fastForward moves local main to tip through rt and records it in st.
+func (st *integrateStep) fastForward(rt *Runtime, gitDir string, tip plumbing.Hash) error {
+	if err := rt.moveMain(gitDir, st.localBefore, tip, "ledgerdb sync: fast-forward to origin/main"); err != nil {
 		return err
 	}
 	st.localAfter = tip
@@ -521,11 +510,11 @@ func (st *integrateStep) fastForward(gitDir string, tip plumbing.Hash) error {
 
 // moveMain is the only way sync moves local main: compare-and-swap from the
 // value observed at the start of the pass.
-func moveMain(gitDir string, expected, next plumbing.Hash, message string) error {
-	if hook := beforeMainMoveHook; hook != nil {
+func (rt *Runtime) moveMain(gitDir string, expected, next plumbing.Hash, message string) error {
+	if hook := rt.hooks.beforeMainMove; hook != nil {
 		hook()
 	}
-	err := updateRefCAS(gitDir, refUpdate{
+	err := rt.updateRefCAS(gitDir, refUpdate{
 		Name:     plumbing.ReferenceName(mainRefName),
 		Expected: expected,
 		Next:     next,
@@ -561,7 +550,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath,
 		step.conflicts = rp.conflicts
 		// The local tip is saved before main can move, so every local commit
 		// stays reachable whatever the resolution.
-		ref, err := saveConflictRef(repo, gitDir, step.localBefore)
+		ref, err := s.rt.saveConflictRef(repo, gitDir, step.localBefore)
 		if err != nil {
 			return step, err
 		}
@@ -591,7 +580,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath,
 		return step, err
 	}
 	message := fmt.Sprintf("ledgerdb sync: replay %d local commit(s) onto %s", rp.replayed, remoteTip)
-	if err := moveMain(gitDir, step.localBefore, rp.tip, message); err != nil {
+	if err := s.rt.moveMain(gitDir, step.localBefore, rp.tip, message); err != nil {
 		return step, err
 	}
 	step.localAfter = rp.tip
@@ -602,7 +591,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath,
 // saveConflictRef preserves tip under refs/ledgerdb/conflicts/<UTC time>.
 // An existing conflicts ref already holding tip is reused, so repeated
 // failing syncs do not pile up refs.
-func saveConflictRef(repo *git.Repository, gitDir string, tip plumbing.Hash) (string, error) {
+func (rt *Runtime) saveConflictRef(repo *git.Repository, gitDir string, tip plumbing.Hash) (string, error) {
 	if name, ok := findConflictRef(repo, tip); ok {
 		return name, nil
 	}
@@ -612,7 +601,7 @@ func saveConflictRef(repo *git.Repository, gitDir string, tip plumbing.Hash) (st
 		if i > 0 {
 			name = fmt.Sprintf("%s-%d", base, i)
 		}
-		err := updateRefCAS(gitDir, refUpdate{
+		err := rt.updateRefCAS(gitDir, refUpdate{
 			Name:     plumbing.ReferenceName(name),
 			Expected: plumbing.ZeroHash,
 			Next:     tip,

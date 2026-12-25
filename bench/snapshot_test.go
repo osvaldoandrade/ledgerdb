@@ -51,6 +51,13 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 				}
 
 				svc := newSnapshotService(domain.HistoryModeAppend)
+				// The store of svc reads through gitRuntime, not through the
+				// SDK's handles the client's patches warmed: a dry run opens
+				// its handle and reads the chain first, so the timed snapshot
+				// starts from a warm handle as it did when both shared one.
+				if _, err := svc.Snapshot(ctx, repoPath, maintenanceapp.SnapshotOptions{Threshold: 1, DryRun: true}); err != nil {
+					b.Fatalf("warm the snapshot store: %v", err)
+				}
 				b.StartTimer()
 
 				lat.time(func() {
@@ -66,7 +73,7 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 }
 
 func newSnapshotService(history domain.HistoryMode) *maintenanceapp.SnapshotService {
-	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
+	store := gitRuntime.NewStore(gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
 	return maintenanceapp.NewSnapshotService(
 		store,
 		store,

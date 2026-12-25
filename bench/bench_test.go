@@ -143,10 +143,15 @@ func setupRepo(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsd
 	return client, repoPath
 }
 
+// gitRuntime is the git runtime of the stores the benchmarks build
+// themselves (repository creation, snapshot compaction). The SDK clients use
+// the runtime of the SDK.
+var gitRuntime = gitrepo.NewRuntime()
+
 func initRepo(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode) {
 	tb.Helper()
 	domainHistory := toDomainHistory(tb, history)
-	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: domainHistory})
+	store := gitRuntime.NewStore(gitrepo.StoreOptions{HistoryMode: domainHistory})
 	initSvc := repoapp.NewInitService(store, platform.RealClock{})
 	if err := initSvc.Init(context.Background(), repoPath, repoapp.InitOptions{
 		Name:         "bench",

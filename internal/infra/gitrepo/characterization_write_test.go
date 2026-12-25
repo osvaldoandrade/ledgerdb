@@ -270,12 +270,12 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 			}
 
 			// Without db.yaml the format is read back from that tree.
-			format, err := DetectStreamFormat(w.ctx, w.repo)
+			format, err := testRuntime.DetectStreamFormat(w.ctx, w.repo)
 			wantFormat := StreamFormat{Layout: tc.layout, HistoryMode: tc.mode, Found: true, Ref: "refs/heads/main", Collections: 1}
 			if err != nil || format != wantFormat {
 				t.Fatalf("DetectStreamFormat = %+v, %v; want %+v", format, err, wantFormat)
 			}
-			manifest, source, err := ResolveManifest(w.ctx, w.repo)
+			manifest, source, err := testRuntime.ResolveManifest(w.ctx, w.repo)
 			if err != nil || source != ManifestSourceDetected || manifest.Version != 2 || manifest.Name != filepath.Base(w.repo) ||
 				manifest.StreamLayout != tc.layout || manifest.HistoryMode != tc.mode ||
 				!manifest.CreatedAt.IsZero() || manifest.AppliedMigrations != nil {
@@ -461,14 +461,14 @@ func (r *charWriteRun) checkReadBack(t *testing.T, step charWriteStep, main char
 // is lost: every document reads as before.
 //
 // By default the merge runs inside the write that triggers it. With
-// SetBackgroundCompaction, a process-wide switch that also applies to stores
-// made before it was turned on, the write returns first and
+// SetBackgroundCompaction, a switch of the runtime that also applies to the
+// stores made from it before it was turned on, the write returns first and
 // WaitBackgroundCompaction waits for the same result.
 //
 // The threshold and the merge are constants and code of the write path, and
-// the switch and the registry of running compactions are process-wide state:
-// a refactor that moves them must keep the trigger, the result, and the fact
-// that one switch governs every store of the process.
+// the switch and the registry of running compactions belong to the runtime,
+// one per process: a refactor that moves them must keep the trigger, the
+// result, and the fact that one switch governs every store of the runtime.
 func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 	for _, background := range []bool{false, true} {
 		name := "inline"
@@ -479,10 +479,10 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 			const trigger = 24
 			w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
 			if background {
-				SetBackgroundCompaction(true)
+				testRuntime.SetBackgroundCompaction(true)
 				t.Cleanup(func() {
-					WaitBackgroundCompaction()
-					SetBackgroundCompaction(false)
+					testRuntime.WaitBackgroundCompaction()
+					testRuntime.SetBackgroundCompaction(false)
 				})
 			}
 			heads := make(map[string]string, trigger)
@@ -498,7 +498,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 				// Nothing to wait for unless compaction runs in the
 				// background; then no merge may still be running when the
 				// next write, or the test, looks at the packs.
-				WaitBackgroundCompaction()
+				testRuntime.WaitBackgroundCompaction()
 			}
 			for n := 1; n < trigger; n++ {
 				put(n)
@@ -512,7 +512,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 			// are published until the merge: list all 24 then.
 			var before map[string]bool
 			var total int
-			beforeRefUpdateHook = func() {
+			testRuntime.hooks.beforeRefUpdate = func() {
 				packs := charPacks(t, w.repo)
 				if len(packs) != trigger {
 					t.Errorf("%d packs while the 24th write publishes, want %d", len(packs), trigger)
@@ -522,9 +522,9 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 				}
 				before = charPackedObjectIDs(t, w.repo)
 			}
-			t.Cleanup(func() { beforeRefUpdateHook = nil })
+			t.Cleanup(func() { testRuntime.hooks.beforeRefUpdate = nil })
 			put(trigger)
-			beforeRefUpdateHook = nil
+			testRuntime.hooks.beforeRefUpdate = nil
 
 			if runtime.GOOS == "windows" {
 				// A pack file or an index another program has open cannot be
@@ -713,7 +713,7 @@ func TestCharacterizationSignedWriteLeavesLooseCommit(t *testing.T) {
 	}
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := NewStoreWithOptions(StoreOptions{SignCommits: true})
+	store := testRuntime.NewStore(StoreOptions{SignCommits: true})
 	if err := store.Init(ctx, repo); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

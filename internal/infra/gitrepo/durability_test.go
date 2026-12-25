@@ -94,13 +94,14 @@ func (c *syncCounter) ops() durabilityOps {
 	}
 }
 
-// installSyncCounter makes every batch created by PutTx use counting ops.
+// installSyncCounter makes every batch created by PutTx (through a store of
+// testRuntime) use counting ops.
 func installSyncCounter(tb testing.TB) *syncCounter {
 	tb.Helper()
 	counter := &syncCounter{}
-	previous := platformDurabilityOps
-	platformDurabilityOps = counter.ops()
-	tb.Cleanup(func() { platformDurabilityOps = previous })
+	previous := testRuntime.durability
+	testRuntime.durability = counter.ops()
+	tb.Cleanup(func() { testRuntime.durability = previous })
 	return counter
 }
 
@@ -111,7 +112,7 @@ func newTestBatch(t *testing.T, durability domain.Durability) (*objectBatch, *gi
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newObjectBatch(repo.Storer, dir, durability), repo, dir
+	return newObjectBatch(repo.Storer, dir, durability, testRuntime.durability), repo, dir
 }
 
 func packFilesIn(t *testing.T, gitDir, pattern string) []string {
@@ -312,11 +313,11 @@ func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	installReindexingStorage(repo)
+	testRuntime.installReindexingStorage(repo)
 	// An uncached handle: close its pack files before the temporary
 	// repository is removed (Windows refuses to delete open files).
 	t.Cleanup(func() { closePackDescriptors(repo) })
-	batch := newObjectBatch(repo.Storer, gitDir, domain.DurabilityFull)
+	batch := newObjectBatch(repo.Storer, gitDir, domain.DurabilityFull, testRuntime.durability)
 	got, err := writeBlob(batch, []byte("packed content"))
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +359,7 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	if err := os.WriteFile(loose, []byte("\x78\x01torn"), 0o444); err != nil {
 		t.Fatal(err)
 	}
-	invalidateRepo(repoDir)
+	testRuntime.invalidateRepo(repoDir)
 
 	put := newTestPutService(store, domain.HistoryModeAppend)
 	if _, err := put.Put(ctx, repoDir, "users", "u1", []byte(`{"ok":true}`)); err != nil {
@@ -368,7 +369,7 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	if err != nil || string(got.Payload) != `{"ok":true}` {
 		t.Fatalf("Get = %s, %v", got.Payload, err)
 	}
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +417,7 @@ func TestObjectBatchDiscardAndRollback(t *testing.T) {
 }
 
 func newDurabilityStore(mode domain.Durability) *Store {
-	return NewStoreWithOptions(StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: mode})
+	return testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: mode})
 }
 
 func runDocLifecycle(t *testing.T, ctx context.Context, store *Store, repoDir string) {
@@ -500,7 +501,7 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 	counter := installSyncCounter(t)
 	counter.packDir = filepath.Join(repoDir, "objects", "pack")
 	counter.lockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
-	platformDurabilityOps = counter.ops()
+	testRuntime.durability = counter.ops()
 
 	tx := domain.Transaction{TxID: "01HORDER", Timestamp: 1, Collection: "users", DocID: "o", Op: domain.TxOpPut, Snapshot: []byte(`{"o":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
@@ -533,7 +534,7 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 	counter := installSyncCounter(t)
 	counter.packDir = filepath.Join(repoDir, "objects", "pack")
 	counter.lockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
-	platformDurabilityOps = counter.ops()
+	testRuntime.durability = counter.ops()
 	tx := domain.Transaction{TxID: "01HORDERED", Timestamp: 1, Collection: "users", DocID: "o", Op: domain.TxOpPut, Snapshot: []byte(`{"o":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 	if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); err != nil {
@@ -585,7 +586,7 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 	counter := installSyncCounter(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStoreWithOptions(StoreOptions{SignCommits: true, Durability: domain.DurabilityFull})
+	store := testRuntime.NewStore(StoreOptions{SignCommits: true, Durability: domain.DurabilityFull})
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}

@@ -43,7 +43,7 @@ func charRequireGitForSync(t *testing.T) {
 // keeps these tests, which write a lot, quick on a busy machine; sync itself
 // does not look at the durability of the store.
 func charSyncStore(mode domain.HistoryMode) *Store {
-	return NewStoreWithOptions(StoreOptions{HistoryMode: mode, Durability: domain.DurabilityRelaxed})
+	return testRuntime.NewStore(StoreOptions{HistoryMode: mode, Durability: domain.DurabilityRelaxed})
 }
 
 // charLastMove returns the last line of the reflog of ref.
@@ -104,7 +104,7 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 	if err != nil || len(packs) != 1 {
 		t.Fatalf("the clone has %d packs (%v), want the one pack that was fetched", len(packs), err)
 	}
-	manifest, from, err := ResolveManifest(ctx, clone)
+	manifest, from, err := testRuntime.ResolveManifest(ctx, clone)
 	want := domain.Manifest{Version: 2, Name: "team ledger", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}
 	if err != nil || from != ManifestSourceFile || !charSameManifest(manifest, want) {
 		t.Fatalf("ResolveManifest of the clone = %+v from %q, %v", manifest, from, err)
@@ -615,13 +615,13 @@ func TestCharacterizationSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	_, a, b := syncTestSeededPair(t, store)
 	localTx := syncTestPut(t, store, a, "users", "a1", `{"from":"a"}`)
 
-	syncBeforePushHook = func(attempt int) {
+	testRuntime.hooks.beforePush = func(attempt int) {
 		syncTestPut(t, store, b, "users", fmt.Sprintf("b%d", attempt), `{"from":"b"}`)
 		if err := store.Push(ctx, b); err != nil {
 			t.Errorf("push from the other clone: %v", err)
 		}
 	}
-	t.Cleanup(func() { syncBeforePushHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforePush = nil })
 
 	result, err := store.Sync(ctx, a, domain.SyncOptions{MaxAttempts: 2})
 	const prefix = "remote changed during sync; retry (gave up after 2 attempts): push rejected: origin main moved: "

@@ -12,7 +12,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// Store is the git adapter of the use cases: it reads and writes the
+// repositories at the paths it is given, with its options, through the
+// handles of its runtime.
 type Store struct {
+	rt      *Runtime
 	options StoreOptions
 }
 
@@ -26,12 +30,12 @@ type StoreOptions struct {
 	Durability domain.Durability
 }
 
-func NewStore() *Store {
-	return &Store{}
-}
-
-func NewStoreWithOptions(options StoreOptions) *Store {
-	return &Store{options: options}
+// NewStore returns a store with options that works through the handles of
+// rt, so that it shares them with every other store, maintainer and
+// inspector of rt (see Runtime). There is no store without a runtime: one
+// made on its own would silently get a cache of its own.
+func (rt *Runtime) NewStore(options StoreOptions) *Store {
+	return &Store{rt: rt, options: options}
 }
 
 func (s *Store) Init(ctx context.Context, path string) error {
@@ -81,6 +85,12 @@ func applyRepoDefaults(repo *git.Repository) error {
 		return fmt.Errorf("write git config: %w", err)
 	}
 	return nil
+}
+
+// LoadManifest is Runtime.LoadManifest for the runtime of s. With
+// WriteManifest it lets a store read and write db.yaml for the migrations.
+func (s *Store) LoadManifest(path string) (domain.Manifest, error) {
+	return s.rt.LoadManifest(path)
 }
 
 func (s *Store) WriteManifest(ctx context.Context, path string, manifest domain.Manifest) error {

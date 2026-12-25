@@ -62,7 +62,7 @@ func TestLoadManifestWithoutFileDetectsShardedLayout(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 
-	manifest, err := LoadManifest(repoPath)
+	manifest, err := testRuntime.LoadManifest(repoPath)
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestLoadManifestWithoutFileDetectsFlatAmend(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAmend, "users", "u1")
 
-	manifest, source, err := ResolveManifest(context.Background(), repoPath)
+	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("ResolveManifest: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestLoadManifestWithoutFileDetectsFlatAmend(t *testing.T) {
 func TestLoadManifestWithoutFileOrDocumentsUsesCurrentDefaults(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 
-	manifest, source, err := ResolveManifest(context.Background(), repoPath)
+	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("ResolveManifest: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestLoadManifestWithoutFileOrDocumentsUsesCurrentDefaults(t *testing.T) {
 func TestLoadManifestOutsideRepositoryUsesDefaults(t *testing.T) {
 	dir := t.TempDir()
 	for _, repoPath := range []string{dir, filepath.Join(dir, "missing")} {
-		manifest, err := LoadManifest(repoPath)
+		manifest, err := testRuntime.LoadManifest(repoPath)
 		if err != nil {
 			t.Fatalf("LoadManifest(%s): %v", repoPath, err)
 		}
@@ -128,7 +128,7 @@ func TestLoadManifestWithoutFileAmbiguousPointsToRepair(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u2")
 
-	_, err := LoadManifest(repoPath)
+	_, err := testRuntime.LoadManifest(repoPath)
 	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
@@ -143,7 +143,7 @@ func TestLoadManifestFileWinsOverDetection(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	writeManifestTestFile(t, repoPath, "version: 2\nname: x\nstream_layout: flat\nhistory_mode: append\n")
 
-	manifest, source, err := ResolveManifest(context.Background(), repoPath)
+	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath)
 	if err != nil {
 		t.Fatalf("ResolveManifest: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestLoadManifestLegacyVersionOneFileStaysFlat(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	writeManifestTestFile(t, repoPath, "version: 1\nname: legacy\n")
 
-	manifest, err := LoadManifest(repoPath)
+	manifest, err := testRuntime.LoadManifest(repoPath)
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestLoadManifestCorruptFileFails(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	writeManifestTestFile(t, repoPath, "version: 2\nstream_layout: shardd\n")
 
-	_, err := LoadManifest(repoPath)
+	_, err := testRuntime.LoadManifest(repoPath)
 	if err == nil || !strings.Contains(err.Error(), "stream_layout") || !strings.Contains(err.Error(), "repair manifest") {
 		t.Fatalf("expected a stream_layout parse error pointing to repair, got %v", err)
 	}
@@ -228,7 +228,7 @@ func TestWriteManifestFileCreateOnlyAndReplace(t *testing.T) {
 	if err := WriteManifestFile(repoPath, second, true); err != nil {
 		t.Fatalf("replace: %v", err)
 	}
-	manifest, err := LoadManifest(repoPath)
+	manifest, err := testRuntime.LoadManifest(repoPath)
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}

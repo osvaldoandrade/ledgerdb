@@ -86,11 +86,11 @@ func maintTestGarbage(t *testing.T, repoPath string, count int) {
 	}
 }
 
-// maintTestReadViaCache reads every stream's head tx through the process-wide
-// cached handle, the way a long-lived process (serve, SDK) does.
+// maintTestReadViaCache reads every stream's head tx through the handle the
+// test runtime caches, the way a long-lived process (serve, SDK) does.
 func maintTestReadViaCache(t *testing.T, repoPath string, want map[string][]byte) {
 	t.Helper()
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := testRuntime.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	maintTestGarbage(t, repoDir, 600)
 	maintTestReadViaCache(t, repoDir, docs)
 
-	service := maintenanceapp.NewRunService(NewMaintainer(), nil, platform.RealClock{})
+	service := maintenanceapp.NewRunService(testRuntime.NewMaintainer(), nil, platform.RealClock{})
 	result, err := service.Run(ctx, repoDir, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
@@ -197,7 +197,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	maintTestReadViaCache(t, repoDir, docs)
 	maintGitFsckFull(t, repoDir)
 
-	record, ok, err := NewMaintainer().ReadRecord(ctx, repoDir)
+	record, ok, err := testRuntime.NewMaintainer().ReadRecord(ctx, repoDir)
 	if err != nil || !ok {
 		t.Fatalf("ReadRecord: ok=%v err=%v", ok, err)
 	}
@@ -209,7 +209,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 	ctx := context.Background()
 	repoDir := newBareRepo(t)
-	m := NewMaintainer()
+	m := testRuntime.NewMaintainer()
 
 	unlock, err := m.LockExclusive(ctx, repoDir, time.Second)
 	if err != nil {
@@ -243,7 +243,7 @@ func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
 	if err := os.MkdirAll(inner, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m := NewMaintainer()
+	m := testRuntime.NewMaintainer()
 	if _, err := m.LockExclusive(context.Background(), inner, time.Second); err == nil {
 		t.Fatal("expected an error for a non-repository path")
 	}
@@ -267,7 +267,7 @@ func TestMaintenanceGitIgnoresRedirectingEnvironment(t *testing.T) {
 	t.Setenv("GIT_DIR", other)
 	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(other, "objects"))
 
-	if err := NewMaintainer().PackRefs(context.Background(), target); err != nil {
+	if err := testRuntime.NewMaintainer().PackRefs(context.Background(), target); err != nil {
 		t.Fatalf("PackRefs: %v", err)
 	}
 	packed, err := os.ReadFile(filepath.Join(target, "packed-refs"))
@@ -344,7 +344,7 @@ func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 
 func TestMaintenanceRecordRoundTrip(t *testing.T) {
 	repoDir := newBareRepo(t)
-	m := NewMaintainer()
+	m := testRuntime.NewMaintainer()
 	if _, ok, err := m.ReadRecord(context.Background(), repoDir); err != nil || ok {
 		t.Fatalf("expected no record yet, ok=%v err=%v", ok, err)
 	}

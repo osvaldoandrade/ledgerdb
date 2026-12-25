@@ -23,7 +23,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
 )
 
-// repoHandle is a process-wide go-git repository bound to one path.
+// repoHandle is a go-git repository bound to one path, shared by every store
+// of a runtime.
 //
 // go-git decodes every pack index (.idx) into memory the first time it reads a
 // packed object, which made every call pay O(total objects in the repository);
@@ -42,28 +43,22 @@ type repoHandle struct {
 	key     string
 	repo    *git.Repository
 	storage *reindexingStorage
+	// closeIdle is the switch of the runtime that owns the handle
+	// (Runtime.SetClosePackFilesWhenIdle), read each time an operation
+	// releases the handle.
+	closeIdle *atomic.Bool
 }
 
-var repoCache = struct {
-	sync.Mutex
-	handles map[string]*repoHandle
-}{handles: make(map[string]*repoHandle)}
-
-// repoCacheDisabled makes acquireRepo open an independent, unlocked handle per
-// call. Tests use it to simulate writers in separate processes, which is the
-// only way concurrent writers still race on refs/heads/main.
-var repoCacheDisabled bool
-
-// acquireRepo returns the cached repository for repoPath, locked for exclusive
-// use by the caller. release must be called exactly once when the caller no
+// acquireRepo returns the handle of rt for repoPath, locked for exclusive use
+// by the caller. release must be called exactly once when the caller no
 // longer touches the repository or any object read through it.
-func acquireRepo(repoPath string) (*git.Repository, func(), error) {
+func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error) {
 	key, err := repoCacheKey(repoPath)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if repoCacheDisabled {
+	if rt.hooks.uncached {
 		repo, err := openStableRepo(key)
 		if err != nil {
 			// openStableRepo already says "open git repo".
@@ -72,21 +67,21 @@ func acquireRepo(repoPath string) (*git.Repository, func(), error) {
 		// Same storage stack as cached handles, so tests that emulate
 		// separate processes exercise the production read path. Nothing
 		// reuses the handle: its files close with the operation.
-		installReindexingStorage(repo)
+		rt.installReindexingStorage(repo)
 		return repo, func() { closePackDescriptors(repo) }, nil
 	}
 
-	repoCache.Lock()
-	handle, ok := repoCache.handles[key]
+	rt.handles.Lock()
+	handle, ok := rt.handles.byPath[key]
 	if !ok {
-		handle = &repoHandle{key: key}
-		repoCache.handles[key] = handle
+		handle = &repoHandle{key: key, closeIdle: &rt.closeIdle}
+		rt.handles.byPath[key] = handle
 	}
-	repoCache.Unlock()
+	rt.handles.Unlock()
 
 	handle.mu.Lock()
 	release := func() {
-		if closePackFilesWhenIdle.Load() && handle.repo != nil {
+		if handle.closeIdle.Load() && handle.repo != nil {
 			closePackDescriptors(handle.repo)
 		}
 		handle.mu.Unlock()
@@ -101,7 +96,7 @@ func acquireRepo(repoPath string) (*git.Repository, func(), error) {
 			release()
 			return nil, nil, err
 		}
-		handle.storage = installReindexingStorage(repo)
+		handle.storage = rt.installReindexingStorage(repo)
 		handle.repo = repo
 		return handle.repo, release, nil
 	}
@@ -120,7 +115,9 @@ func acquireRepo(repoPath string) (*git.Repository, func(), error) {
 // every object read, which dominated read-heavy operations such as state index
 // syncs), direct pack reads (see reindexingStorage) and the reindex-and-retry
 // wrapper. It returns nil when the repository does not use filesystem storage.
-func installReindexingStorage(repo *git.Repository) *reindexingStorage {
+// The storage reports to the hooks of rt, and reads every object through
+// go-git when rt's goGitOnly switch is on.
+func (rt *Runtime) installReindexingStorage(repo *git.Repository) *reindexingStorage {
 	fsStorage, ok := repo.Storer.(*filesystem.Storage)
 	if !ok {
 		return nil
@@ -128,8 +125,8 @@ func installReindexingStorage(repo *git.Repository) *reindexingStorage {
 	objects := cache.NewObjectLRUDefault()
 	tuned := filesystem.NewStorageWithOptions(fsStorage.Filesystem(), objects,
 		filesystem.Options{MaxOpenDescriptors: maxOpenPackDescriptors})
-	wrapped := &reindexingStorage{Storage: tuned, stamp: storagePackStamp(tuned), objects: objects}
-	if dir, ok := osObjectsDir(tuned.Filesystem()); ok && !directPacksDisabled {
+	wrapped := &reindexingStorage{Storage: tuned, stamp: storagePackStamp(tuned), objects: objects, hooks: &rt.hooks}
+	if dir, ok := osObjectsDir(tuned.Filesystem()); ok && !rt.hooks.goGitOnly {
 		wrapped.objectsDir = dir
 		wrapped.packs = packread.NewReader(dir)
 		_, err := os.Stat(filepath.Join(dir, "info", "alternates"))
@@ -138,10 +135,6 @@ func installReindexingStorage(repo *git.Repository) *reindexingStorage {
 	repo.Storer = wrapped
 	return wrapped
 }
-
-// directPacksDisabled turns the direct pack reader off (go-git reads every
-// object), for tests that compare both paths.
-var directPacksDisabled bool
 
 // osObjectsDir returns the objects directory of a storage backed by the
 // operating system's filesystem (not an in-memory one).
@@ -178,18 +171,15 @@ func isOSFilesystem(fs billy.Basic) bool {
 // maxOpenPackDescriptors bounds the packfiles a cached handle keeps open.
 const maxOpenPackDescriptors = 16
 
-// closePackFilesWhenIdle makes a cached handle close its pack files whenever
-// an operation releases it. Off by default: an open pack index answers the
-// next lookup without reopening the file and keeps its sampled names. A
-// process that holds pack files open stops other processes from deleting them
-// on Windows; this process deletes its own (compaction, maintenance) after
-// closing them.
-var closePackFilesWhenIdle atomic.Bool
-
-// SetClosePackFilesWhenIdle turns closePackFilesWhenIdle on or off. Test
-// binaries on Windows turn it on: Windows cannot remove a temporary
-// repository whose files a cached handle keeps open.
-func SetClosePackFilesWhenIdle(enabled bool) { closePackFilesWhenIdle.Store(enabled) }
+// SetClosePackFilesWhenIdle makes the handles of rt close their pack files
+// whenever an operation releases them, or keep them open again. Off in a new
+// runtime: an open pack index answers the next lookup without reopening the
+// file and keeps its sampled names. A process that holds pack files open
+// stops other processes from deleting them on Windows; this process deletes
+// its own (compaction, maintenance) after closing them. Tests on Windows turn
+// it on: Windows cannot remove a temporary repository whose files a cached
+// handle keeps open.
+func (rt *Runtime) SetClosePackFilesWhenIdle(enabled bool) { rt.closeIdle.Store(enabled) }
 
 // closePackDescriptors closes the packfiles a cached handle keeps open. The
 // storage reopens them on demand. Maintenance calls it while holding the
@@ -230,6 +220,7 @@ type reindexingStorage struct {
 	objectsDir string           // "" when packs are read by go-git only
 	packs      *packread.Reader // nil when packs are read by go-git only
 	alternates bool             // objects/info/alternates exists
+	hooks      *testHooks       // the hooks of the runtime that opened it
 
 	// Counters for tests and diagnostics: objects served by packread, and
 	// lookups handed to go-git because packread could not answer.
@@ -256,8 +247,8 @@ func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 	}
 	obj, err := s.Storage.EncodedObject(t, h)
 	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(); refreshes++ {
-		if testHookGoGitRetry != nil {
-			testHookGoGitRetry()
+		if hook := s.hooks.goGitRetry; hook != nil {
+			hook()
 		}
 		obj, err = s.Storage.EncodedObject(t, h)
 	}
@@ -271,19 +262,11 @@ func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 // the indexes it had just reloaded deleted as well.
 const maxPackRefreshes = 8
 
-// Test hooks: testHookGoGitRetry runs before each go-git lookup retried after
-// a reload of the pack indexes; testHookFallback sees each lookup the direct
-// reader handed to go-git, with the direct reader's error.
-var (
-	testHookGoGitRetry func()
-	testHookFallback   func(h plumbing.Hash, err error)
-)
-
 // fellBack counts a lookup the direct reader handed to go-git.
 func (s *reindexingStorage) fellBack(h plumbing.Hash, err error) {
 	s.fallbacks.Add(1)
-	if testHookFallback != nil {
-		testHookFallback(h, err)
+	if hook := s.hooks.fallback; hook != nil {
+		hook(h, err)
 	}
 }
 
@@ -398,16 +381,16 @@ func fsStorageOf(repo *git.Repository) (*filesystem.Storage, bool) {
 	}
 }
 
-// invalidateRepo drops the cached handle for repoPath. Use it after replacing
-// or deleting a repository directory (restore, re-clone).
-func invalidateRepo(repoPath string) {
+// invalidateRepo drops the handle rt caches for repoPath. Use it after
+// replacing or deleting a repository directory (restore, re-clone).
+func (rt *Runtime) invalidateRepo(repoPath string) {
 	key, err := repoCacheKey(repoPath)
 	if err != nil {
 		return
 	}
-	repoCache.Lock()
-	handle, ok := repoCache.handles[key]
-	repoCache.Unlock()
+	rt.handles.Lock()
+	handle, ok := rt.handles.byPath[key]
+	rt.handles.Unlock()
 	if !ok {
 		return
 	}

@@ -254,8 +254,8 @@ func TestCharacterizationManifestLenientReading(t *testing.T) {
 			}
 			charProblems(t, file.Problems, tc.problems)
 
-			resolved, source, err := ResolveManifest(context.Background(), dir)
-			loaded, loadErr := LoadManifest(dir)
+			resolved, source, err := testRuntime.ResolveManifest(context.Background(), dir)
+			loaded, loadErr := testRuntime.LoadManifest(dir)
 			if len(tc.problems) == 0 {
 				if err != nil || source != ManifestSourceFile || !charSameManifest(resolved, tc.manifest) {
 					t.Fatalf("ResolveManifest = %+v from %q, %v; want the manifest of the file", resolved, source, err)
@@ -337,7 +337,7 @@ func TestCharacterizationManifestFileErrors(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), "read manifest: ") || file.Exists {
 		t.Fatalf("ReadManifestFile of a directory = %+v, %v", file, err)
 	}
-	if _, _, resolveErr := ResolveManifest(ctx, blocked); resolveErr == nil || resolveErr.Error() != err.Error() {
+	if _, _, resolveErr := testRuntime.ResolveManifest(ctx, blocked); resolveErr == nil || resolveErr.Error() != err.Error() {
 		t.Fatalf("ResolveManifest of a directory: %v; want %v", resolveErr, err)
 	}
 	if err := WriteManifestFile(blocked, first, false); !errors.Is(err, os.ErrExist) {
@@ -371,7 +371,7 @@ func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
 
 	t.Run("nothing to detect", func(t *testing.T) {
 		empty := initFormatTestRepo(t)
-		format, err := DetectStreamFormat(ctx, empty)
+		format, err := testRuntime.DetectStreamFormat(ctx, empty)
 		if err != nil || format != (StreamFormat{}) {
 			t.Fatalf("DetectStreamFormat of a repository without commits = %+v, %v; want the zero value", format, err)
 		}
@@ -380,7 +380,7 @@ func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, path := range []string{empty, notARepository, filepath.Join(notARepository, "missing")} {
-			manifest, source, err := ResolveManifest(ctx, path)
+			manifest, source, err := testRuntime.ResolveManifest(ctx, path)
 			want := domain.Manifest{Version: 2, Name: filepath.Base(path), StreamLayout: sharded, HistoryMode: appendMode}
 			if err != nil || source != ManifestSourceDefault || !charSameManifest(manifest, want) {
 				t.Fatalf("ResolveManifest(%s) = %+v from %q, %v; want %+v from %q", path, manifest, source, err, want, ManifestSourceDefault)
@@ -418,13 +418,13 @@ func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
 			for _, doc := range tc.docs {
 				putFormatTestDoc(t, repo, doc.layout, doc.mode, doc.collection, "d1")
 			}
-			format, err := DetectStreamFormat(ctx, repo)
+			format, err := testRuntime.DetectStreamFormat(ctx, repo)
 			if !errors.Is(err, domain.ErrFormatAmbiguous) || err.Error() != tc.text || format != (StreamFormat{}) {
 				t.Fatalf("DetectStreamFormat = %+v, %v; want the error %q", format, err, tc.text)
 			}
 			want := "db.yaml is missing in " + repo + " and " + tc.text + "; choose the format and write it with " +
 				"`ledgerdb --repo " + repo + " repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`"
-			manifest, source, err := ResolveManifest(ctx, repo)
+			manifest, source, err := testRuntime.ResolveManifest(ctx, repo)
 			if !errors.Is(err, domain.ErrFormatAmbiguous) || err.Error() != want || source != "" || !charSameManifest(manifest, domain.Manifest{}) {
 				t.Fatalf("ResolveManifest = %+v from %q, %v; want the error %q", manifest, source, err, want)
 			}

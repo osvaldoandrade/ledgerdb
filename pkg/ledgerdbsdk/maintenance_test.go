@@ -16,7 +16,7 @@ func newMaintenanceTestClient(t *testing.T) *Client {
 	t.Helper()
 	ctx := context.Background()
 	repo := filepath.Join(t.TempDir(), "repo")
-	store := gitrepo.NewStore()
+	store := process.git.NewStore(gitrepo.StoreOptions{})
 	if err := store.Init(ctx, repo); err != nil {
 		t.Fatalf("init: %v", err)
 	}

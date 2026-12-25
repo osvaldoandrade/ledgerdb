@@ -33,19 +33,19 @@ func TestUpdateRefCASCreateOnlyAndCompare(t *testing.T) {
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
 
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: hashOf(1)}); err != nil {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: hashOf(1)}); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	// A second create-only update must fail: the ref exists now.
-	err := updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: hashOf(2)})
+	err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: hashOf(2)})
 	if !errors.Is(err, storage.ErrReferenceHasChanged) {
 		t.Fatalf("expected ErrReferenceHasChanged on create-only, got %v", err)
 	}
 	// Wrong expected value fails; right one succeeds.
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(3), Next: hashOf(2)}); !errors.Is(err, storage.ErrReferenceHasChanged) {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(3), Next: hashOf(2)}); !errors.Is(err, storage.ErrReferenceHasChanged) {
 		t.Fatalf("expected mismatch error, got %v", err)
 	}
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(1), Next: hashOf(2), Message: "ledgerdb tx X"}); err != nil {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(1), Next: hashOf(2), Message: "ledgerdb tx X"}); err != nil {
 		t.Fatalf("cas: %v", err)
 	}
 	got, err := readRefValue(dir, name)
@@ -70,7 +70,7 @@ func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "packed-refs"), []byte(packed), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(1), Next: hashOf(2)}); err != nil {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(1), Next: hashOf(2)}); err != nil {
 		t.Fatalf("cas over packed ref: %v", err)
 	}
 
@@ -79,7 +79,7 @@ func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
 	if err := os.WriteFile(lockPath, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(2), Next: hashOf(3)}); !errors.Is(err, errRefLocked) {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(2), Next: hashOf(3)}); !errors.Is(err, errRefLocked) {
 		t.Fatalf("expected errRefLocked, got %v", err)
 	}
 	// A stale lock (crashed writer) is recovered.
@@ -87,7 +87,7 @@ func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
 	if err := os.Chtimes(lockPath, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(2), Next: hashOf(3)}); err != nil {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(2), Next: hashOf(3)}); err != nil {
 		t.Fatalf("stale lock not recovered: %v", err)
 	}
 }
@@ -95,7 +95,7 @@ func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
 func TestUpdateRefCASConcurrentWritersExactlyOneWins(t *testing.T) {
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: hashOf(0)}); err != nil {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: hashOf(0)}); err != nil {
 		t.Fatal(err)
 	}
 	var wins atomic.Int32
@@ -104,7 +104,7 @@ func TestUpdateRefCASConcurrentWritersExactlyOneWins(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(0), Next: hashOf(i)}) == nil {
+			if testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: hashOf(0), Next: hashOf(i)}) == nil {
 				wins.Add(1)
 			}
 		}(i)
@@ -134,7 +134,7 @@ func TestUpdateRefCASInteroperatesWithGitCLI(t *testing.T) {
 	}
 	c1 := plumbing.NewHash(strings.TrimSpace(string(commit)))
 	name := plumbing.ReferenceName("refs/heads/main")
-	if err := updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: c1}); err != nil {
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: c1}); err != nil {
 		t.Fatal(err)
 	}
 	out, err := exec.Command("git", "-C", dir, "rev-parse", "refs/heads/main").Output()

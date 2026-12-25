@@ -39,7 +39,7 @@ func (s *Store) Clone(ctx context.Context, url, path string) error {
 		return err
 	}
 
-	if err := cloneMain(ctx, url, path, auth); err != nil {
+	if err := s.rt.cloneMain(ctx, url, path, auth); err != nil {
 		if !systemGitMayRecover(err) {
 			return fmt.Errorf("clone git repo: %w", err)
 		}
@@ -50,7 +50,7 @@ func (s *Store) Clone(ctx context.Context, url, path string) error {
 
 	// A long-lived process (SDK, serve) may hold a handle cached for this path
 	// from a repository that was deleted before this clone.
-	invalidateRepo(path)
+	s.rt.invalidateRepo(path)
 
 	// Same git configuration as `ledgerdb init` (no automatic gc racing
 	// writers, reflogs for every ref move).
@@ -62,7 +62,7 @@ func (s *Store) Clone(ctx context.Context, url, path string) error {
 		return err
 	}
 
-	return writeClonedManifest(ctx, path)
+	return s.rt.writeClonedManifest(ctx, path)
 }
 
 // cloneMain clones with refs/heads/main as the branch to set up locally.
@@ -70,10 +70,10 @@ func (s *Store) Clone(ctx context.Context, url, path string) error {
 // branch, or nothing at all: a repository created by `ledgerdb init` keeps
 // go-git's HEAD -> refs/heads/master, which never exists, and cloning that
 // HEAD fails with "reference not found". Remotes without main fall back to
-// their HEAD as before.
-func cloneMain(ctx context.Context, url, path string, auth transport.AuthMethod) error {
-	if testHookGoGitClone != nil {
-		return testHookGoGitClone(url, path)
+// their HEAD as before. The goGitClone hook of rt, when set, runs instead.
+func (rt *Runtime) cloneMain(ctx context.Context, url, path string, auth transport.AuthMethod) error {
+	if hook := rt.hooks.goGitClone; hook != nil {
+		return hook(url, path)
 	}
 	_, err := git.PlainCloneContext(ctx, path, true, &git.CloneOptions{
 		URL:           url,
@@ -87,10 +87,6 @@ func cloneMain(ctx context.Context, url, path string, auth transport.AuthMethod)
 	_, err = git.PlainCloneContext(ctx, path, true, &git.CloneOptions{URL: url, Auth: auth})
 	return err
 }
-
-// testHookGoGitClone, when set, runs in place of go-git's clone in cloneMain:
-// tests make the in-process clone fail with it.
-var testHookGoGitClone func(url, path string) error
 
 // cloneWithSystemGit clones url into path with the git binary, under the
 // rules of the fetch and push fallbacks (runSystemGit: no prompts, stdin
@@ -198,7 +194,7 @@ func adoptGoGitCloneLayout(path string) error {
 // writeClonedManifest stores the manifest LoadManifest infers for the fresh
 // clone (detected format, or defaults when there are no documents yet), so
 // the repository no longer depends on detection.
-func writeClonedManifest(ctx context.Context, path string) error {
+func (rt *Runtime) writeClonedManifest(ctx context.Context, path string) error {
 	file, err := ReadManifestFile(path)
 	if err != nil {
 		return err
@@ -206,7 +202,7 @@ func writeClonedManifest(ctx context.Context, path string) error {
 	if file.Exists {
 		return nil
 	}
-	manifest, _, err := inferManifest(ctx, path)
+	manifest, _, err := rt.inferManifest(ctx, path)
 	if err != nil {
 		if errors.Is(err, domain.ErrFormatAmbiguous) {
 			return fmt.Errorf("repository cloned to %s, but %w", path, err)

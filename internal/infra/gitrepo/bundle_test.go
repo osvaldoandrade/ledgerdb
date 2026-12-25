@@ -151,9 +151,9 @@ func bundleTestHandleOpen(t *testing.T, repoPath string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repoCache.Lock()
-	handle, ok := repoCache.handles[key]
-	repoCache.Unlock()
+	testRuntime.handles.Lock()
+	handle, ok := testRuntime.handles.byPath[key]
+	testRuntime.handles.Unlock()
 	if !ok {
 		return false
 	}

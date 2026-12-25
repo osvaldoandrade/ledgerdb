@@ -399,7 +399,7 @@ func TestServeAutoMaintenanceRunsWhenIdle(t *testing.T) {
 			t.Fatalf("get after maintenance failed: %+v", get)
 		}
 	}
-	stats, err := gitrepo.NewMaintainer().ObjectStats(context.Background(), repo)
+	stats, err := gitrepo.NewRuntime().NewMaintainer().ObjectStats(context.Background(), repo)
 	if err != nil || stats.Packs == 0 {
 		t.Fatalf("expected packed objects, got %+v err=%v", stats, err)
 	}

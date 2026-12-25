@@ -130,7 +130,7 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	start := time.Now().UTC()
 	for i := 0; i < 5; i++ {
 		name := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + start.Add(time.Duration(i)*time.Second).Format("20060102T150405Z"))
-		if err := updateRefCAS(repoDir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}); err != nil {
+		if err := testRuntime.updateRefCAS(repoDir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}); err != nil {
 			t.Fatal(err)
 		}
 	}

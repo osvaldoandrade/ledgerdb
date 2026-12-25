@@ -32,10 +32,6 @@ const (
 	casBackoffBase = 25 * time.Millisecond
 )
 
-// writeLockTimeout bounds how long a write waits for maintenance, which holds
-// the repository lock exclusively, before failing with ErrRepoBusy.
-var writeLockTimeout = 30 * time.Second
-
 // errMainRefEmpty reports a zero-length refs/heads/main: what the old
 // non-atomic ref write (truncate, then write, no fsync) leaves behind after a
 // power loss. Writing on top of it would start a new root commit and orphan
@@ -43,22 +39,12 @@ var writeLockTimeout = 30 * time.Second
 var errMainRefEmpty = errors.New("refs/heads/main is empty, probably torn by a crash during an earlier write; " +
 	"restore it (for example from `git fsck --lost-found`) before writing")
 
-// casRetryHook is a test-only telemetry hook fired each time the CAS loop
-// retries because refs/heads/main moved (or was locked) between reading the
-// base and updateRefCAS.
-// It is nil in production (zero overhead) and only set by tests.
-var casRetryHook func(attempt int)
-
-// beforeRefUpdateHook is a test-only hook fired after a write stored its
-// objects and right before refs/heads/main moves.
-var beforeRefUpdateHook func()
-
 func (s *Store) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return "", err
 	}
@@ -138,11 +124,11 @@ func (s *Store) putTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, fu
 		return result, nil, err
 	}
 	compact := func() {
-		if backgroundCompaction.Load() {
-			scheduleCompaction(write.RepoPath, gitDir, sync)
+		if s.rt.background.Load() {
+			s.rt.scheduleCompaction(write.RepoPath, gitDir, sync)
 			return
 		}
-		_, _ = compactPacksIfDue(context.WithoutCancel(ctx), write.RepoPath, gitDir, sync, platformDurabilityOps)
+		_, _ = s.rt.compactPacksIfDue(context.WithoutCancel(ctx), write.RepoPath, gitDir, sync)
 	}
 	return result, compact, nil
 }
@@ -161,13 +147,13 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 
 	// Lock order: the cross-process repository lock is always taken before the
 	// in-process handle, so in-process maintenance cannot deadlock writers.
-	lock, err := LockRepoShared(ctx, write.RepoPath, writeLockTimeout)
+	lock, err := LockRepoShared(ctx, write.RepoPath, s.rt.writeLockTimeout)
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	repo, release, err := acquireRepo(write.RepoPath)
+	repo, release, err := s.rt.acquireRepo(write.RepoPath)
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
@@ -177,7 +163,7 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
-	objects := newObjectBatch(repo.Storer, gitDir, durability)
+	objects := newObjectBatch(repo.Storer, gitDir, durability, s.rt.durability)
 	defer objects.discard()
 
 	// Blobs do not depend on the base commit: store them once for all attempts.
@@ -201,7 +187,7 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 		if !errors.Is(err, storage.ErrReferenceHasChanged) {
 			return doc.PutResult{}, "", false, err
 		}
-		if hook := casRetryHook; hook != nil {
+		if hook := s.rt.hooks.casRetry; hook != nil {
 			hook(attempt)
 		}
 		if attempt == casMaxRetries-1 {
@@ -317,7 +303,7 @@ func (s *Store) commitTxAttempt(ctx context.Context, repo *git.Repository, gitDi
 	if err := objects.publish(); err != nil {
 		return plumbing.ZeroHash, err
 	}
-	if hook := beforeRefUpdateHook; hook != nil {
+	if hook := s.rt.hooks.beforeRefUpdate; hook != nil {
 		hook()
 	}
 	if err := txn.commit(); err != nil {

@@ -23,7 +23,7 @@ func (s *Store) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (do
 		return doc.TxBlob{}, err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return doc.TxBlob{}, err
 	}
@@ -69,7 +69,7 @@ func (s *Store) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) 
 		return nil, err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +138,7 @@ func (s *Store) WalkStreamTxs(ctx context.Context, repoPath, streamPath string, 
 		return fmt.Errorf("invalid walk start %q", opts.From)
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return err
 	}

@@ -240,27 +240,24 @@ func removeReadOnly(path string) {
 // good. Once the .pack is gone the pack counts as removed: an index another
 // process keeps open stays behind, unused by any reader, until maintenance
 // deletes it (see removeOrphanPacks).
-func removePack(base string) error {
+func (rt *Runtime) removePack(base string) error {
 	for _, ext := range []string{".pack", ".idx", ".rev", ".bitmap", ".mtimes", ".promisor"} {
 		path := base + ext
 		if runtime.GOOS == "windows" {
 			_ = os.Chmod(path, 0o644)
 		}
-		if err := removePackFile(path); err != nil && ext == ".pack" && !errors.Is(err, os.ErrNotExist) {
+		if err := rt.removePackFile(path); err != nil && ext == ".pack" && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
 	return nil
 }
 
-// testHookRemovePackFile, when set by a test, runs before removePack deletes
-// a file; an error it returns stands for the deletion's error, the way
-// Windows refuses to delete a file that another process has open.
-var testHookRemovePackFile func(path string) error
-
-func removePackFile(path string) error {
-	if testHookRemovePackFile != nil {
-		if err := testHookRemovePackFile(path); err != nil {
+// removePackFile deletes one file of a pack, after the removePackFile hook of
+// rt, which tests set to make the deletion fail.
+func (rt *Runtime) removePackFile(path string) error {
+	if hook := rt.hooks.removePackFile; hook != nil {
+		if err := hook(path); err != nil {
 			return err
 		}
 	}

@@ -10,7 +10,6 @@ import (
 
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
@@ -80,7 +79,7 @@ func (c *Client) Maintain(ctx context.Context, opts MaintainOptions) (MaintainRe
 	if !opts.SkipIndex {
 		runOpts.DBPath = c.cfg.Index.DBPath
 	}
-	service := maintenanceapp.NewRunService(gitrepo.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
+	service := maintenanceapp.NewRunService(process.git.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
 	result, err := service.Run(ctx, c.cfg.RepoPath, runOpts)
 	out := toMaintainResult(result)
 	if errors.Is(err, maintenanceapp.ErrFsckFailed) {
@@ -201,7 +200,7 @@ func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	} else if exists {
 		opts.DBPath = c.cfg.Index.DBPath
 	}
-	service := doctorapp.NewService(gitrepo.NewInspector(), sqlitemaint.New(), platform.RealClock{})
+	service := doctorapp.NewService(process.git.NewInspector(), sqlitemaint.New(), platform.RealClock{})
 	report, err := service.Diagnose(ctx, c.cfg.RepoPath, opts)
 	if err != nil {
 		return DoctorReport{}, err

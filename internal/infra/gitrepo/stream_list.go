@@ -22,7 +22,7 @@ func (s *Store) ListDocStreams(ctx context.Context, repoPath string) ([]string, 
 		return nil, err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +112,7 @@ func (s *Store) ScanStreams(ctx context.Context, repoPath string, opts integrity
 		return integrityapp.ScanResult{}, err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return integrityapp.ScanResult{}, err
 	}

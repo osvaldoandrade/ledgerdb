@@ -47,7 +47,7 @@ func gitFsck(tb testing.TB, repoDir string, args ...string) {
 // countMainCommits walks first parents from refs/heads/main.
 func countMainCommits(tb testing.TB, repoDir string) int {
 	tb.Helper()
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		tb.Fatalf("acquireRepo: %v", err)
 	}
@@ -160,13 +160,13 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 	reached := make(chan struct{})
 	resume := make(chan struct{})
 	var once sync.Once
-	beforeRefUpdateHook = func() {
+	testRuntime.hooks.beforeRefUpdate = func() {
 		once.Do(func() {
 			close(reached)
 			<-resume
 		})
 	}
-	t.Cleanup(func() { beforeRefUpdateHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforeRefUpdate = nil })
 
 	tx := domain.Transaction{
 		TxID: "01HGCWRITE", Timestamp: 2, Collection: "users", DocID: "inflight",
@@ -334,7 +334,7 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 			}
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := NewStoreWithOptions(StoreOptions{HistoryMode: domain.HistoryModeAmend})
+			store := testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAmend})
 			if err := store.Init(ctx, repoDir); err != nil {
 				t.Fatalf("Init returned error: %v", err)
 			}

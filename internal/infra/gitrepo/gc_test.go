@@ -36,7 +36,7 @@ func newRepoWithDoc(t *testing.T) (*Store, string) {
 
 func TestRunGCWaitsForInFlightWriters(t *testing.T) {
 	requireGit(t)
-	shortenLockTimeout(t, &gcLockTimeout)
+	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
 	ctx := context.Background()
 	store, repoDir := newRepoWithDoc(t)
 
@@ -112,7 +112,7 @@ func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
 
 	// A writer holds the lock: a gc that validated late would wait for it and
 	// report the repository as busy.
-	shortenLockTimeout(t, &gcLockTimeout)
+	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
 	held, err := LockRepoShared(ctx, repoDir, time.Second)
 	if err != nil {
 		t.Fatalf("LockRepoShared: %v", err)

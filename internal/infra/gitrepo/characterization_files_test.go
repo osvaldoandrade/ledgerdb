@@ -51,7 +51,7 @@ func charSameRecord(got, want maintenanceapp.Record) bool {
 // key, or by changing the time format.
 func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 	ctx := context.Background()
-	maintainer := NewMaintainer()
+	maintainer := testRuntime.NewMaintainer()
 	// 10:00 at UTC-3 is 13:00 UTC.
 	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.FixedZone("", -3*3600))
 	full := maintenanceapp.Record{
@@ -196,7 +196,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 
 	// A clock that advances a quarter of a second each time it is read.
 	clock := &charTickingClock{step: 250 * time.Millisecond}
-	service := maintenanceapp.NewRunService(NewMaintainer(), nil, clock)
+	service := maintenanceapp.NewRunService(testRuntime.NewMaintainer(), nil, clock)
 	result, err := service.Run(ctx, repo, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
@@ -285,7 +285,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 		t.Fatalf("record.after = %v", after)
 	}
 
-	got, ok, err := NewMaintainer().ReadRecord(ctx, repo)
+	got, ok, err := testRuntime.NewMaintainer().ReadRecord(ctx, repo)
 	want := maintenanceapp.Record{
 		Version: 1, Status: "ok", Strategy: result.Strategy,
 		StartedAt: result.StartedAt, FinishedAt: result.FinishedAt, LastSuccessAt: result.FinishedAt,

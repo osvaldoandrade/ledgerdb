@@ -44,7 +44,7 @@ func (s *Store) Truncate(ctx context.Context, repoPath string, plan dr.TruncateP
 		_ = lock.Unlock()
 	}()
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return dr.TruncateExecution{}, err
 	}
@@ -65,7 +65,7 @@ func (s *Store) Truncate(ctx context.Context, repoPath string, plan dr.TruncateP
 
 	// Create-only updates: a second truncate within the same second fails
 	// instead of silently moving the first run's branches.
-	if err := updateRefCAS(gitDir, refUpdate{
+	if err := s.rt.updateRefCAS(gitDir, refUpdate{
 		Name:     backupName,
 		Expected: plumbing.ZeroHash,
 		Next:     mainRef.Hash(),
@@ -82,7 +82,7 @@ func (s *Store) Truncate(ctx context.Context, repoPath string, plan dr.TruncateP
 		}
 	}
 	// Without git the plan branch simply points at main (no plan commit).
-	if err := updateRefCAS(gitDir, refUpdate{
+	if err := s.rt.updateRefCAS(gitDir, refUpdate{
 		Name:     truncatedName,
 		Expected: plumbing.ZeroHash,
 		Next:     planCommit,

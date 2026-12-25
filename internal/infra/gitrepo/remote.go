@@ -27,7 +27,7 @@ func (s *Store) SetRemote(ctx context.Context, repoPath, name, url string) error
 		}
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(repoPath)
 	if err != nil {
 		return err
 	}

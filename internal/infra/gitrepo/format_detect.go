@@ -59,12 +59,13 @@ func (c collectionFormat) label() string {
 // Unlike a one-collection sample, it checks every collection and returns an error wrapping
 // ErrFormatAmbiguous when they disagree instead of trusting the first one.
 // When refs/heads/main does not exist, refs/remotes/origin/main is sampled.
-func DetectStreamFormat(ctx context.Context, repoPath string) (StreamFormat, error) {
+// The tree is read through the handle of rt.
+func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (StreamFormat, error) {
 	if err := ctx.Err(); err != nil {
 		return StreamFormat{}, err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return StreamFormat{}, err
 	}

@@ -52,7 +52,7 @@ func sdkSyncManifest(t *testing.T, store *gitrepo.Store, dir string) {
 func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	t.Helper()
 	ctx := context.Background()
-	store := gitrepo.NewStore()
+	store := process.git.NewStore(gitrepo.StoreOptions{})
 	a := filepath.Join(t.TempDir(), "a")
 	if err := store.Init(ctx, a); err != nil {
 		t.Fatal(err)

@@ -101,7 +101,7 @@ func (c *Client) Put(ctx context.Context, collection, docID string, payload []by
 		idGen,
 		c.layout,
 		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
+	).WithSchemaValidator(schema.NewDocumentValidator(c.store, process.schemas))
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Put(ctx, c.cfg.RepoPath, collection, docID, payload)
 	})
@@ -135,7 +135,7 @@ func (c *Client) Patch(ctx context.Context, collection, docID string, ops []byte
 		idGen,
 		c.layout,
 		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
+	).WithSchemaValidator(schema.NewDocumentValidator(c.store, process.schemas))
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Patch(ctx, c.cfg.RepoPath, collection, docID, ops)
 	})
@@ -192,7 +192,7 @@ func (c *Client) Revert(ctx context.Context, collection, docID string, opts Reve
 		idGen,
 		c.layout,
 		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
+	).WithSchemaValidator(schema.NewDocumentValidator(c.store, process.schemas))
 	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
 		return service.Revert(ctx, c.cfg.RepoPath, collection, docID, docapp.RevertOptions{
 			TxID:   opts.TxID,

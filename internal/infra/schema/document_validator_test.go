@@ -11,6 +11,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// testCache is the schema cache of the test process: the validators of
+// these tests share it, as the validators of a CLI or SDK process share the
+// one its composition root creates.
+var testCache = NewCache()
+
 type fakeSource struct {
 	policy domain.CollectionPolicy
 	schema string
@@ -32,7 +37,7 @@ const taskSchema = `{"type":"object","required":["title"],"properties":{"title":
 func TestDocumentValidatorRespectsPolicy(t *testing.T) {
 	ctx := context.Background()
 	src := &fakeSource{schema: taskSchema}
-	v := NewDocumentValidator(src)
+	v := NewDocumentValidator(src, testCache)
 
 	// Not enforcing: anything goes and no version is recorded.
 	version, err := v.ValidateDocument(ctx, "/repo", "tasks", []byte(`{"other":1}`))
@@ -68,7 +73,7 @@ func TestDocumentValidatorRespectsPolicy(t *testing.T) {
 }
 
 func TestDocumentValidatorEnforcedWithoutSchemaFails(t *testing.T) {
-	v := NewDocumentValidator(&fakeSource{policy: domain.CollectionPolicy{EnforceSchema: true}})
+	v := NewDocumentValidator(&fakeSource{policy: domain.CollectionPolicy{EnforceSchema: true}}, testCache)
 	if _, err := v.ValidateDocument(context.Background(), "/repo", "tasks", []byte(`{}`)); err == nil {
 		t.Fatal("expected an error when enforcement is on and the schema is missing")
 	}

@@ -28,17 +28,36 @@ type CollectionSource interface {
 // schema bytes, so each transaction says which schema accepted it.
 type DocumentValidator struct {
 	source CollectionSource
+	cache  *Cache
 }
 
 // NewDocumentValidator returns a validator reading policies and schemas from
-// source.
-func NewDocumentValidator(source CollectionSource) *DocumentValidator {
-	return &DocumentValidator{source: source}
+// source and keeping what it compiles in cache, which must not be nil.
+func NewDocumentValidator(source CollectionSource, cache *Cache) *DocumentValidator {
+	return &DocumentValidator{source: source, cache: cache}
 }
 
-// Compiled schemas are shared process-wide (serve and the SDK reuse them across
-// requests) and keyed by content hash, so an updated schema is recompiled.
-var compiledSchemas sync.Map // map[string]*jsonschema.Schema
+// Cache holds compiled schemas keyed by the version of their content, so an
+// updated schema is compiled anew and going back to an old one compiles
+// nothing.
+//
+// The CLI and the SDK build a validator per operation, so the cache outlives
+// validators: the composition root creates one per process, next to the git
+// runtime, and passes it to every validator, and a resident process (serve,
+// the SDK) compiles a schema once, not once per request. A schema that fails
+// to compile is not kept: the next validation tries again.
+//
+// Concurrency: safe for concurrent use. Validations that meet a new schema
+// at the same time may each compile it; the last one stored wins, and every
+// compilation of one content is equivalent.
+type Cache struct {
+	compiled sync.Map // version → *jsonschema.Schema
+}
+
+// NewCache returns an empty cache of compiled schemas.
+func NewCache() *Cache {
+	return &Cache{}
+}
 
 // ValidateDocument implements docapp.SchemaValidator.
 func (v *DocumentValidator) ValidateDocument(ctx context.Context, repoPath, collection string, document []byte) (string, error) {
@@ -56,7 +75,7 @@ func (v *DocumentValidator) ValidateDocument(ctx context.Context, repoPath, coll
 	sum := sha256.Sum256(raw)
 	version := "sha256:" + hex.EncodeToString(sum[:])[:16]
 
-	compiled, err := compiledSchema(version, raw)
+	compiled, err := v.cache.schema(version, raw)
 	if err != nil {
 		return "", fmt.Errorf("collection %s schema: %w", collection, err)
 	}
@@ -73,8 +92,16 @@ func (v *DocumentValidator) ValidateDocument(ctx context.Context, repoPath, coll
 	return version, nil
 }
 
-func compiledSchema(version string, raw []byte) (*jsonschema.Schema, error) {
-	if cached, ok := compiledSchemas.Load(version); ok {
+// schema returns the compiled schema of raw, whose version is version,
+// compiling and keeping it the first time the version is seen.
+//
+// Errors: "load schema: ..." when raw is not JSON, "compile schema: ..." when
+// it is not a schema the library accepts; neither is kept.
+//
+// Time: O(1) for a version already kept; otherwise O(n) to compile, where n
+// is the size of raw and of the documents it references | Space: O(n).
+func (c *Cache) schema(version string, raw []byte) (*jsonschema.Schema, error) {
+	if cached, ok := c.compiled.Load(version); ok {
 		return cached.(*jsonschema.Schema), nil
 	}
 	compiler := jsonschema.NewCompiler()
@@ -85,7 +112,7 @@ func compiledSchema(version string, raw []byte) (*jsonschema.Schema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compile schema: %w", err)
 	}
-	compiledSchemas.Store(version, compiled)
+	c.compiled.Store(version, compiled)
 	return compiled, nil
 }
 

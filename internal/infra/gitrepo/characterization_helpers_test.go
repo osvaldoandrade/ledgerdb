@@ -101,7 +101,7 @@ func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.History
 	t.Helper()
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := NewStoreWithOptions(StoreOptions{HistoryMode: mode, Durability: durability})
+	store := testRuntime.NewStore(StoreOptions{HistoryMode: mode, Durability: durability})
 	if err := store.Init(ctx, repo); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

@@ -32,12 +32,14 @@ var rootLockFiles = []string{"packed-refs.lock", "HEAD.lock", "config.lock", "sh
 // Inspector implements doctor.RepoInspector. It never writes to the
 // repository (no lock file, no ref update, no object).
 type Inspector struct {
+	// store reads through the handles of the runtime the inspector was made
+	// from.
 	store *Store
 }
 
-// NewInspector returns the doctor adapter.
-func NewInspector() *Inspector {
-	return &Inspector{store: NewStore()}
+// NewInspector returns the doctor adapter of rt.
+func (rt *Runtime) NewInspector() *Inspector {
+	return &Inspector{store: rt.NewStore(StoreOptions{})}
 }
 
 // Inspect collects refs, manifest, object, lock, config and maintenance facts.
@@ -50,7 +52,7 @@ func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.Rep
 		return doctorapp.RepoFacts{}, err
 	}
 	facts := doctorapp.RepoFacts{GitDir: gitDir}
-	facts.Main = inspectMainRef(repoPath, gitDir)
+	facts.Main = i.store.rt.inspectMainRef(repoPath, gitDir)
 	facts.Manifest = inspectManifest(repoPath)
 	if facts.Objects, err = objectStats(ctx, gitDir); err != nil {
 		return doctorapp.RepoFacts{}, err
@@ -59,7 +61,7 @@ func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.Rep
 		return doctorapp.RepoFacts{}, err
 	}
 	facts.GCAuto = readGCAuto(gitDir)
-	record, ok, err := NewMaintainer().ReadRecord(ctx, repoPath)
+	record, ok, err := i.store.rt.NewMaintainer().ReadRecord(ctx, repoPath)
 	switch {
 	case err != nil:
 		facts.MaintenanceError = err.Error()
@@ -71,7 +73,7 @@ func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.Rep
 
 // DetectFormat infers the stream format from the documents tree.
 func (i *Inspector) DetectFormat(ctx context.Context, repoPath string) (doctorapp.FormatFacts, error) {
-	format, err := DetectStreamFormat(ctx, repoPath)
+	format, err := i.store.rt.DetectStreamFormat(ctx, repoPath)
 	if err != nil {
 		return doctorapp.FormatFacts{}, err
 	}
@@ -127,7 +129,7 @@ func (i *Inspector) CommitsBehind(ctx context.Context, repoPath, ancestor, head 
 	if !plumbing.IsHash(ancestor) {
 		return lag, nil
 	}
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := i.store.rt.acquireRepo(repoPath)
 	if err != nil {
 		return lag, err
 	}
@@ -188,7 +190,9 @@ func ReadMainHead(repoPath string) (string, error) {
 	return hash.String(), nil
 }
 
-func inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
+// inspectMainRef reports refs/heads/main and whether the commit it points to
+// reads through the handle of rt.
+func (rt *Runtime) inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
 	// readRefValue treats an empty loose ref as absent, but for git an empty
 	// refs/heads/main is a broken ref: the symptom of a torn ref write.
 	loosePath := filepath.Join(gitDir, filepath.FromSlash(doctorMainRef.String()))
@@ -203,7 +207,7 @@ func inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
 		return doctorapp.MainFacts{}
 	}
 	facts := doctorapp.MainFacts{Exists: true, Hash: hash.String()}
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		facts.Error = err.Error()
 		return facts

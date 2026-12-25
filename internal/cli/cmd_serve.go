@@ -116,14 +116,15 @@ the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
 			if err := so.validate(); err != nil {
 				return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 			}
-			srv, err := newServer(opts.RepoPath, so, slog.Default())
+			proc := opts.process()
+			srv, err := newServer(opts.RepoPath, so, slog.Default(), proc)
 			if err != nil {
 				return err
 			}
 			// Resident process: merge write packs in the background, and
 			// finish any merge before exiting.
-			gitrepo.SetBackgroundCompaction(true)
-			defer gitrepo.WaitBackgroundCompaction()
+			proc.git.SetBackgroundCompaction(true)
+			defer proc.git.WaitBackgroundCompaction()
 			return srv.serveStdio(cmd)
 		},
 	}
@@ -180,6 +181,9 @@ type server struct {
 	idle           time.Duration
 	log            *slog.Logger
 	now            func() time.Time
+	// proc is the process serve runs in: every request runs in it, so the
+	// requests share its repository handles, compaction and schema cache.
+	proc *process
 
 	// indexedHead is the main commit the last successful write-through
 	// reached. Any other head (written by a request or another process) makes
@@ -200,7 +204,7 @@ type server struct {
 	onMaintenance  func(maintenanceapp.RunResult, error)
 }
 
-func newServer(repoPath string, so serveOptions, logger *slog.Logger) (*server, error) {
+func newServer(repoPath string, so serveOptions, logger *slog.Logger, proc *process) (*server, error) {
 	absRepo, err := filepath.Abs(strings.TrimSpace(repoPath))
 	if err != nil {
 		return nil, fmt.Errorf("resolve repository path: %w", err)
@@ -219,13 +223,14 @@ func newServer(repoPath string, so serveOptions, logger *slog.Logger) (*server, 
 		idle:           so.idle,
 		log:            logger,
 		now:            time.Now,
+		proc:           proc,
 	}
 	s.pendingObjects = func(ctx context.Context) (int64, error) {
-		stats, err := gitrepo.NewMaintainer().ObjectStats(ctx, s.repoPath)
+		stats, err := s.proc.git.NewMaintainer().ObjectStats(ctx, s.repoPath)
 		return stats.PendingObjects, err
 	}
 	s.maintain = func(ctx context.Context) (maintenanceapp.RunResult, error) {
-		return newMaintenanceRunService().Run(ctx, s.repoPath, maintenanceapp.RunOptions{
+		return newMaintenanceRunService(s.proc.git).Run(ctx, s.repoPath, maintenanceapp.RunOptions{
 			DBPath:      s.indexDB,
 			LockTimeout: autoMaintenanceLockTimeout,
 		})
@@ -404,6 +409,7 @@ func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, std
 		Stdout:  stdout,
 		Stderr:  stderr,
 		Prepare: disableUnsupportedCommands,
+		Process: s.proc,
 	})
 }
 

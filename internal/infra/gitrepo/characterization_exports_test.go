@@ -411,7 +411,7 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a", "b", "c")
-	maintainer := NewMaintainer()
+	maintainer := testRuntime.NewMaintainer()
 	if err := store.WriteManifest(ctx, repo, domain.Manifest{Version: 2, Name: "counted"}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
@@ -520,7 +520,7 @@ func TestCharacterizationStorageFindsPackedAndLooseObjects(t *testing.T) {
 		t.Fatalf("the object was not written loose: %v", err)
 	}
 
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -734,7 +734,7 @@ func TestCharacterizationRemoteCredentialsFromEnvironment(t *testing.T) {
 func TestCharacterizationWithoutGitProgram(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
-	maintainer := NewMaintainer()
+	maintainer := testRuntime.NewMaintainer()
 	out := t.TempDir()
 	bundle := filepath.Join(out, "backups", "today", "ledger.bundle")
 	restored := filepath.Join(out, "restored")

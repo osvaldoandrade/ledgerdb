@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/spf13/cobra"
 )
 
 // runCLI executes the real command tree in-process.
@@ -34,6 +35,44 @@ func initCLIRepo(t *testing.T) string {
 		t.Fatalf("init: %v", err)
 	}
 	return repo
+}
+
+// TestCommandsRunInTheProcessOfTheirInvocation pins the interim wiring of
+// the process (work package S4 replaces it): runInvocation hands the process
+// of the invocation to the context its commands run with, which is how serve
+// shares its process with the requests it runs and the REPL with its lines;
+// RootOptions.process finds it there and keeps it; a tree that runs without
+// one makes a single process of its own.
+func TestCommandsRunInTheProcessOfTheirInvocation(t *testing.T) {
+	proc := newProcess()
+	var seen any
+	probe := &cobra.Command{
+		Use:               "probe",
+		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			seen = cmd.Context().Value(processKey{})
+			return nil
+		},
+	}
+	result := runInvocation(context.Background(), invocation{
+		Args:    []string{"probe"},
+		Prepare: func(root *cobra.Command) { root.AddCommand(probe) },
+		Process: proc,
+	})
+	if result.Code != 0 || seen != proc {
+		t.Fatalf("a command of the invocation saw %v (exit %d), want the process of the invocation", seen, result.Code)
+	}
+
+	opts := &RootOptions{root: &cobra.Command{}}
+	opts.root.SetContext(context.WithValue(context.Background(), processKey{}, proc))
+	if opts.process() != proc || opts.proc != proc {
+		t.Fatal("RootOptions.process did not return and keep the process of the context")
+	}
+	own := &RootOptions{root: &cobra.Command{}}
+	own.root.SetContext(context.Background())
+	if first := own.process(); first == nil || first == proc || own.process() != first {
+		t.Fatal("a tree without a process in its context did not keep one process of its own")
+	}
 }
 
 func TestDurabilityFlagIsValidatedOnWrite(t *testing.T) {

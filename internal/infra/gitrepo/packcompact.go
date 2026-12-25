@@ -15,8 +15,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/go-git/go-git/v5/plumbing"
 
@@ -142,11 +140,12 @@ func selectGeometricRollup(packs []packOnDisk) []packOnDisk {
 	return candidates[:split]
 }
 
-// compactPacksIfDue merges small packs when there are enough of them. It never
-// waits: if maintenance or another compaction is running, the next write
-// tries again. Errors are not reported to the writer (its data is safe in its
-// own pack); a failed merge leaves every pack in place.
-func compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool, ops durabilityOps) (int, error) {
+// compactPacksIfDue merges small packs when there are enough of them, with
+// the flush primitives of rt. It never waits: if maintenance or another
+// compaction is running, the next write tries again. Errors are not reported
+// to the writer (its data is safe in its own pack); a failed merge leaves
+// every pack in place.
+func (rt *Runtime) compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool) (int, error) {
 	packDir := filepath.Join(gitDir, "objects", "pack")
 	if countPackFiles(packDir) < compactTriggerPacks {
 		return 0, nil
@@ -179,7 +178,7 @@ func compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool, 
 	if len(rollup) < 2 {
 		return 0, nil
 	}
-	if _, err := mergePacks(gitDir, rollup, sync, ops); err != nil {
+	if _, err := mergePacks(gitDir, rollup, sync, rt.durability); err != nil {
 		return 0, err
 	}
 	if runtime.GOOS == "windows" {
@@ -188,14 +187,14 @@ func compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool, 
 		// process reopens a pack in between. The next operation reloads the
 		// pack list. Elsewhere open descriptors keep working and the next
 		// refresh drops them.
-		if repo, release, err := acquireRepo(repoPath); err == nil {
+		if repo, release, err := rt.acquireRepo(repoPath); err == nil {
 			closePackDescriptors(repo)
-			removed := removePacks(rollup)
+			removed := rt.removePacks(rollup)
 			release()
 			return removed, nil
 		}
 	}
-	return removePacks(rollup), nil
+	return rt.removePacks(rollup), nil
 }
 
 // removePacks deletes packs a merge replaced and returns how many went away.
@@ -203,67 +202,57 @@ func compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool, 
 // its index (see removePack), until a later compaction merges it again and
 // deletes it: its objects are also in the merged pack, and an object stored
 // in two packs is harmless.
-func removePacks(packs []packOnDisk) int {
+func (rt *Runtime) removePacks(packs []packOnDisk) int {
 	removed := 0
 	for _, p := range packs {
-		if removePack(p.base) == nil {
+		if rt.removePack(p.base) == nil {
 			removed++
 		}
 	}
 	return removed
 }
 
-// Long-lived processes (the Go SDK, serve) compact in the background so a
-// merge never adds to the latency of the write that triggered it; one-shot
-// CLI processes compact inline before exiting.
-var (
-	backgroundCompaction atomic.Bool
-	compactions          = struct {
-		sync.Mutex
-		running map[string]bool
-		again   map[string]bool
-		wg      sync.WaitGroup
-	}{running: make(map[string]bool), again: make(map[string]bool)}
-)
-
-// SetBackgroundCompaction makes writes in this process schedule pack
-// compaction on a background goroutine instead of running it inline. Call
-// WaitBackgroundCompaction before the process (or a test) removes the
-// repository.
-func SetBackgroundCompaction(enabled bool) {
-	backgroundCompaction.Store(enabled)
+// SetBackgroundCompaction makes the writes of rt schedule pack compaction on
+// a background goroutine instead of running it inline, or run it inline
+// again. Long-lived processes (the Go SDK, serve) turn it on, so a merge
+// never adds to the latency of the write that triggered it; one-shot CLI
+// processes compact inline before exiting. Call WaitBackgroundCompaction
+// before the process (or a test) removes the repository.
+func (rt *Runtime) SetBackgroundCompaction(enabled bool) {
+	rt.background.Store(enabled)
 }
 
-// WaitBackgroundCompaction blocks until scheduled compactions finished.
-func WaitBackgroundCompaction() {
-	compactions.wg.Wait()
+// WaitBackgroundCompaction blocks until the compactions rt scheduled
+// finished.
+func (rt *Runtime) WaitBackgroundCompaction() {
+	rt.compactions.wg.Wait()
 }
 
 // scheduleCompaction runs compactPacksIfDue for repoPath on a background
 // goroutine, at most one per repository: a request while one runs makes it
 // run once more when it finishes.
-func scheduleCompaction(repoPath, gitDir string, synced bool) {
-	compactions.Lock()
-	if compactions.running[repoPath] {
-		compactions.again[repoPath] = true
-		compactions.Unlock()
+func (rt *Runtime) scheduleCompaction(repoPath, gitDir string, synced bool) {
+	rt.compactions.Lock()
+	if rt.compactions.running[repoPath] {
+		rt.compactions.again[repoPath] = true
+		rt.compactions.Unlock()
 		return
 	}
-	compactions.running[repoPath] = true
-	compactions.wg.Add(1)
-	compactions.Unlock()
+	rt.compactions.running[repoPath] = true
+	rt.compactions.wg.Add(1)
+	rt.compactions.Unlock()
 	go func() {
-		defer compactions.wg.Done()
+		defer rt.compactions.wg.Done()
 		for {
-			_, _ = compactPacksIfDue(context.Background(), repoPath, gitDir, synced, platformDurabilityOps)
-			compactions.Lock()
-			if !compactions.again[repoPath] {
-				delete(compactions.running, repoPath)
-				compactions.Unlock()
+			_, _ = rt.compactPacksIfDue(context.Background(), repoPath, gitDir, synced)
+			rt.compactions.Lock()
+			if !rt.compactions.again[repoPath] {
+				delete(rt.compactions.running, repoPath)
+				rt.compactions.Unlock()
 				return
 			}
-			compactions.again[repoPath] = false
-			compactions.Unlock()
+			rt.compactions.again[repoPath] = false
+			rt.compactions.Unlock()
 		}
 	}()
 }

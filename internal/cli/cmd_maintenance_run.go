@@ -18,8 +18,10 @@ func init() {
 	registerCommand("maintenance", newMaintenanceRunCmd)
 }
 
-func newMaintenanceRunService() *maintenanceapp.RunService {
-	return maintenanceapp.NewRunService(gitrepo.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
+// newMaintenanceRunService builds the maintenance run on the maintainer of
+// git, the runtime of the process it runs in.
+func newMaintenanceRunService(git *gitrepo.Runtime) *maintenanceapp.RunService {
+	return maintenanceapp.NewRunService(git.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
 }
 
 func newMaintenanceRunCmd(opts *RootOptions) *cobra.Command {
@@ -51,7 +53,7 @@ A failing fsck exits with code 4 after printing the result.`,
 		Args:              noArgs,
 		PersistentPreRunE: preRunWithoutManifest(opts),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := newMaintenanceRunService()
+			service := newMaintenanceRunService(opts.process().git)
 			var result maintenanceapp.RunResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Running maintenance")

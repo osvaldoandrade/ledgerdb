@@ -42,11 +42,15 @@ const maxFsckOutput = 8 << 10
 
 // Maintainer implements the git plumbing of `ledgerdb maintenance run`. It
 // shells out to the git CLI because go-git cannot repack or prune.
-type Maintainer struct{}
+type Maintainer struct {
+	// rt holds the handles LockExclusive takes, the git version Repack
+	// reads and the hooks the deletions honor.
+	rt *Runtime
+}
 
-// NewMaintainer returns the git maintenance adapter.
-func NewMaintainer() *Maintainer {
-	return &Maintainer{}
+// NewMaintainer returns the git maintenance adapter of rt.
+func (rt *Runtime) NewMaintainer() *Maintainer {
+	return &Maintainer{rt: rt}
 }
 
 type maintenanceLock struct {
@@ -65,7 +69,7 @@ func (l *maintenanceLock) Unlock() error {
 }
 
 // LockExclusive takes the cross-process repository lock exclusively and then
-// the process-wide go-git handle. The handle keeps readers in this process
+// the go-git handle of the runtime. The handle keeps readers in this process
 // (Go SDK goroutines) from reading a pack that repack is about to delete; the
 // order (file lock first, handle second) matches writers, so the two locks
 // cannot deadlock.
@@ -77,7 +81,7 @@ func (m *Maintainer) LockExclusive(ctx context.Context, repoPath string, timeout
 	if err != nil {
 		return nil, err
 	}
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := m.rt.acquireRepo(repoPath)
 	if err != nil {
 		_ = lock.Unlock()
 		return nil, err
@@ -111,7 +115,7 @@ func (m *Maintainer) ExpireReflogs(ctx context.Context, repoPath, expire string)
 
 // Repack packs loose objects; see the Repack* strategies.
 func (m *Maintainer) Repack(ctx context.Context, repoPath string, full bool, unreachableExpire string) (string, error) {
-	version, err := detectGitVersion(ctx)
+	version, err := m.rt.detectGitVersion(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -133,7 +137,7 @@ func (m *Maintainer) RemoveOrphanPacks(ctx context.Context, repoPath string, min
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return removeOrphanPacks(filepath.Join(gitDir, "objects", "pack"), time.Now().Add(-minAge))
+	return m.rt.removeOrphanPacks(filepath.Join(gitDir, "objects", "pack"), time.Now().Add(-minAge))
 }
 
 // orphanKinds are the files removeOrphanPacks deletes when the counterpart
@@ -170,7 +174,7 @@ var orphanKinds = map[string]struct {
 // them. A pack with a .keep file is left alone whatever its age: git creates
 // the .keep of a pack it receives (fetch, push) before it renames the pack
 // file into place, and deletes it once the refs point into the pack.
-func removeOrphanPacks(packDir string, cutoff time.Time) (int, error) {
+func (rt *Runtime) removeOrphanPacks(packDir string, cutoff time.Time) (int, error) {
 	entries, err := os.ReadDir(packDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -199,7 +203,7 @@ func removeOrphanPacks(packDir string, cutoff time.Time) (int, error) {
 		if _, err := os.Lstat(base + kind.counterpart); !errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if removeLeftover(base, ext, kind.companions) {
+		if rt.removeLeftover(base, ext, kind.companions) {
 			removed++
 		}
 	}
@@ -210,13 +214,13 @@ func removeOrphanPacks(packDir string, cutoff time.Time) (int, error) {
 // reports whether it deleted base+ext. When that file cannot be deleted (on
 // Windows, another process has it open), nothing else is: the next
 // maintenance run finds the same leftover and tries again.
-func removeLeftover(base, ext string, companions []string) bool {
+func (rt *Runtime) removeLeftover(base, ext string, companions []string) bool {
 	for i, e := range append([]string{ext}, companions...) {
 		path := base + e
 		if runtime.GOOS == "windows" {
 			_ = os.Chmod(path, 0o644)
 		}
-		if err := removePackFile(path); err != nil && i == 0 {
+		if err := rt.removePackFile(path); err != nil && i == 0 {
 			return false
 		}
 	}
@@ -590,18 +594,13 @@ func (v gitVersion) String() string {
 	return v.raw
 }
 
-var gitVersionCache struct {
-	sync.Mutex
-	version *gitVersion
-}
-
-// detectGitVersion runs `git version` once per process (successful results
+// detectGitVersion runs `git version` once per runtime (successful results
 // are cached; failures are retried on the next call).
-func detectGitVersion(ctx context.Context) (gitVersion, error) {
-	gitVersionCache.Lock()
-	defer gitVersionCache.Unlock()
-	if gitVersionCache.version != nil {
-		return *gitVersionCache.version, nil
+func (rt *Runtime) detectGitVersion(ctx context.Context) (gitVersion, error) {
+	rt.versionCache.Lock()
+	defer rt.versionCache.Unlock()
+	if rt.versionCache.version != nil {
+		return *rt.versionCache.version, nil
 	}
 	cmd := exec.CommandContext(ctx, "git", "version")
 	cmd.Env = maintenanceGitEnv()
@@ -618,7 +617,7 @@ func detectGitVersion(ctx context.Context) (gitVersion, error) {
 	if err != nil {
 		return gitVersion{}, err
 	}
-	gitVersionCache.version = &version
+	rt.versionCache.version = &version
 	return version, nil
 }
 

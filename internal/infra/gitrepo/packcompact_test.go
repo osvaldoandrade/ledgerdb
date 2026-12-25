@@ -85,7 +85,7 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	// cached handle and through a fresh one.
 	for _, fresh := range []bool{false, true} {
 		if fresh {
-			invalidateRepo(repoDir)
+			testRuntime.invalidateRepo(repoDir)
 		}
 		for d := 0; d < 7; d++ {
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("doc-%d", d))
@@ -128,9 +128,9 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mergePacks: %v", err)
 	}
-	invalidateRepo(repoDir)
+	testRuntime.invalidateRepo(repoDir)
 	for _, p := range packs {
-		if err := removePack(p.base); err != nil {
+		if err := testRuntime.removePack(p.base); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,12 +217,12 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 		sync.Mutex
 		errs []string
 	}
-	testHookFallback = func(h plumbing.Hash, err error) {
+	testRuntime.hooks.fallback = func(h plumbing.Hash, err error) {
 		fallbacks.Lock()
 		defer fallbacks.Unlock()
 		fallbacks.errs = append(fallbacks.errs, fmt.Sprintf("%s: %v", h, err))
 	}
-	t.Cleanup(func() { testHookFallback = nil })
+	t.Cleanup(func() { testRuntime.hooks.fallback = nil })
 	defer func() {
 		if !t.Failed() {
 			return
@@ -294,10 +294,10 @@ func TestEncodePackRejectsDuplicates(t *testing.T) {
 
 func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	requireGit(t)
-	SetBackgroundCompaction(true)
+	testRuntime.SetBackgroundCompaction(true)
 	t.Cleanup(func() {
-		WaitBackgroundCompaction()
-		SetBackgroundCompaction(false)
+		testRuntime.WaitBackgroundCompaction()
+		testRuntime.SetBackgroundCompaction(false)
 	})
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -306,7 +306,7 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeDocs(t, ctx, store, repoDir, 120, "bg")
-	WaitBackgroundCompaction()
+	testRuntime.WaitBackgroundCompaction()
 	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= compactTriggerPacks+12 {
 		t.Fatalf("%d packs: background compaction did not run", n)
 	}

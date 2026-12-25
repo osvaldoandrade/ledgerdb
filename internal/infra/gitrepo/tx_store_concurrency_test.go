@@ -89,7 +89,7 @@ func TestPutTxConcurrentCAS(t *testing.T) {
 }
 
 // cascadeRetryCounter aggregates CAS retry telemetry across concurrent
-// writers. Each call to the production-side casRetryHook records the
+// writers. Each call of the casRetry hook of the test runtime records the
 // retry attempt (0-indexed) so callers can derive both the total
 // retry count and the per-attempt distribution.
 type cascadeRetryCounter struct {
@@ -121,13 +121,14 @@ func (c *cascadeRetryCounter) snapshot() [casMaxRetries]int64 {
 	return out
 }
 
-// installRetryHook wires casRetryHook to the provided counter for the
-// lifetime of the test and restores the previous hook on cleanup.
+// installRetryHook wires the casRetry hook of the test runtime to the
+// provided counter for the lifetime of the test and restores the previous
+// hook on cleanup.
 func installRetryHook(t testing.TB, c *cascadeRetryCounter) {
 	t.Helper()
-	prev := casRetryHook
-	casRetryHook = func(attempt int) { c.record(attempt) }
-	t.Cleanup(func() { casRetryHook = prev })
+	prev := testRuntime.hooks.casRetry
+	testRuntime.hooks.casRetry = func(attempt int) { c.record(attempt) }
+	t.Cleanup(func() { testRuntime.hooks.casRetry = prev })
 }
 
 // TestCASRetryDistribution_Ramp ramps concurrent writers across a small
@@ -177,7 +178,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 			repoDir := t.TempDir()
 			// The ramp measures CAS retries, not durability: relaxed keeps
 			// hundreds of contended writes from queueing on device flushes.
-			store := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityRelaxed})
+			store := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityRelaxed})
 			if err := store.Init(ctx, repoDir); err != nil {
 				t.Fatalf("Init returned error: %v", err)
 			}
@@ -428,13 +429,13 @@ func buildTxWrite(t testing.TB, repoPath, streamPath string, tx domain.Transacti
 	}
 }
 
-// simulateIndependentProcesses disables the process-wide repository cache so
-// each goroutine behaves like a separate process with its own handle. Within a
-// single process the cache serializes writers, so CAS retries only happen
-// across processes.
+// simulateIndependentProcesses disables the repository cache of the test
+// runtime so each goroutine behaves like a separate process with its own
+// handle. Within a single process the cache serializes writers, so CAS
+// retries only happen across processes.
 func simulateIndependentProcesses(tb testing.TB) {
 	tb.Helper()
-	previous := repoCacheDisabled
-	repoCacheDisabled = true
-	tb.Cleanup(func() { repoCacheDisabled = previous })
+	previous := testRuntime.hooks.uncached
+	testRuntime.hooks.uncached = true
+	tb.Cleanup(func() { testRuntime.hooks.uncached = previous })
 }

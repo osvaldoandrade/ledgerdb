@@ -85,7 +85,7 @@ func TestInspectorCollectsLocalFacts(t *testing.T) {
 		}
 	}
 
-	facts, err := NewInspector().Inspect(ctx, repoDir)
+	facts, err := testRuntime.NewInspector().Inspect(ctx, repoDir)
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 	if err := os.WriteFile(mainPath, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	facts, err := NewInspector().Inspect(ctx, repoDir)
+	facts, err := testRuntime.NewInspector().Inspect(ctx, repoDir)
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 	if err := os.WriteFile(mainPath, []byte(strings.Repeat("e", 40)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	facts, err = NewInspector().Inspect(ctx, repoDir)
+	facts, err = testRuntime.NewInspector().Inspect(ctx, repoDir)
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
@@ -148,14 +148,14 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 
 func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
 	repoDir := newBareRepo(t)
-	facts, err := NewInspector().Inspect(context.Background(), repoDir)
+	facts, err := testRuntime.NewInspector().Inspect(context.Background(), repoDir)
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
 	if facts.Main.Exists || facts.Main.Error != "" || facts.Manifest.Present || facts.GCAuto.Set {
 		t.Fatalf("unexpected facts for an empty repository: %+v", facts)
 	}
-	if _, err := NewInspector().Inspect(context.Background(), t.TempDir()); err == nil {
+	if _, err := testRuntime.NewInspector().Inspect(context.Background(), t.TempDir()); err == nil {
 		t.Fatal("expected an error for a directory that is not a repository")
 	}
 }
@@ -164,13 +164,13 @@ func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 	ctx := context.Background()
 	repoDir, store := doctorTestRepo(t)
 	commits := doctorTestCommits(t, store, repoDir, 3)
-	inspector := NewInspector()
+	inspector := testRuntime.NewInspector()
 
 	remote, err := inspector.Remote(ctx, repoDir, commits[2])
 	if err != nil || remote.Present {
 		t.Fatalf("no tracking ref expected, got %+v err=%v", remote, err)
 	}
-	if err := updateRefCAS(repoDir, refUpdate{Name: doctorTrackingRef, Expected: plumbing.ZeroHash, Next: plumbing.NewHash(commits[0])}); err != nil {
+	if err := testRuntime.updateRefCAS(repoDir, refUpdate{Name: doctorTrackingRef, Expected: plumbing.ZeroHash, Next: plumbing.NewHash(commits[0])}); err != nil {
 		t.Fatalf("set tracking ref: %v", err)
 	}
 	remote, err = inspector.Remote(ctx, repoDir, commits[2])
@@ -223,7 +223,7 @@ func TestDoctorServiceOnCraftedRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	report, err := doctorapp.NewService(NewInspector(), nil, doctorTestClock{}).Diagnose(ctx, repoDir, doctorapp.Options{})
+	report, err := doctorapp.NewService(testRuntime.NewInspector(), nil, doctorTestClock{}).Diagnose(ctx, repoDir, doctorapp.Options{})
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}

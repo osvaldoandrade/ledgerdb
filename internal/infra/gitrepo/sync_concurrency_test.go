@@ -34,12 +34,12 @@ func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 	}
 
 	var raced string
-	beforeMainMoveHook = func() {
+	testRuntime.hooks.beforeMainMove = func() {
 		if raced == "" {
 			raced = syncTestPut(t, store, a, "users", "raced", `{"v":1}`)
 		}
 	}
-	t.Cleanup(func() { beforeMainMoveHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforeMainMove = nil })
 
 	if err := store.Fetch(ctx, a); err != nil {
 		t.Fatalf("Fetch: %v", err)
@@ -51,7 +51,7 @@ func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 		t.Fatalf("write that raced the fast-forward was lost (head %q)", got)
 	}
 
-	beforeMainMoveHook = nil
+	testRuntime.hooks.beforeMainMove = nil
 	if _, err := store.Sync(ctx, a, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
@@ -78,12 +78,12 @@ func TestSyncReplayRacingLocalWrite(t *testing.T) {
 	first := syncTestPut(t, store, a, "users", "first", `{"v":1}`)
 
 	var raced string
-	beforeMainMoveHook = func() {
+	testRuntime.hooks.beforeMainMove = func() {
 		if raced == "" {
 			raced = syncTestPut(t, store, a, "users", "raced", `{"v":1}`)
 		}
 	}
-	t.Cleanup(func() { beforeMainMoveHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforeMainMove = nil })
 
 	result, err := store.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {

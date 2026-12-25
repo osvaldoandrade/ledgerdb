@@ -45,7 +45,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 		t.Fatalf("expected manifest name from the clone directory, got %q", file.Manifest.Name)
 	}
 
-	manifest, err := LoadManifest(dst)
+	manifest, err := testRuntime.LoadManifest(dst)
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 			}
 
 			partial := ""
-			testHookGoGitClone = func(gotURL, path string) error {
+			testRuntime.hooks.goGitClone = func(gotURL, path string) error {
 				if gotURL != url {
 					t.Errorf("go-git clone of %q, want %q", gotURL, url)
 				}
@@ -226,7 +226,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 				}
 				return fmt.Errorf("ssh: handshake failed: %w", errors.New("ssh: unable to authenticate, attempted methods [none publickey], no supported methods remain"))
 			}
-			t.Cleanup(func() { testHookGoGitClone = nil })
+			t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
 
 			got := filepath.Join(t.TempDir(), "clone")
 			if err := NewStore().Clone(ctx, url, got); err != nil {
@@ -261,7 +261,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				manifest, err := LoadManifest(got)
+				manifest, err := testRuntime.LoadManifest(got)
 				if err != nil || manifest.StreamLayout != domain.StreamLayoutSharded {
 					t.Fatalf("manifest %+v, %v", manifest, err)
 				}
@@ -281,8 +281,8 @@ func TestCloneDoesNotFallBackOnNetworkFailure(t *testing.T) {
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
-	testHookGoGitClone = func(string, string) error { return refused }
-	t.Cleanup(func() { testHookGoGitClone = nil })
+	testRuntime.hooks.goGitClone = func(string, string) error { return refused }
+	t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
 
 	dst := filepath.Join(t.TempDir(), "clone")
 	err := NewStore().Clone(context.Background(), cloneTestFileURL(src), dst)
@@ -298,13 +298,13 @@ func TestCloneDoesNotFallBackOnNetworkFailure(t *testing.T) {
 // left at the clone path, not even what the go-git attempt wrote there.
 func TestCloneFallbackFailureLeavesNothingBehind(t *testing.T) {
 	requireGit(t)
-	testHookGoGitClone = func(_, path string) error {
+	testRuntime.hooks.goGitClone = func(_, path string) error {
 		if err := os.MkdirAll(filepath.Join(path, "objects"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		return fmt.Errorf("ssh: handshake failed: %w", &knownhosts.KeyError{})
 	}
-	t.Cleanup(func() { testHookGoGitClone = nil })
+	t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
 
 	dst := filepath.Join(t.TempDir(), "clone")
 	err := NewStore().Clone(context.Background(), cloneTestFileURL(filepath.Join(t.TempDir(), "missing")), dst)
@@ -376,7 +376,7 @@ func cloneTestLayout(t *testing.T, path string) map[string]string {
 
 func setCloneTestHead(t *testing.T, repoPath string, target plumbing.ReferenceName) {
 	t.Helper()
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := testRuntime.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -388,7 +388,7 @@ func setCloneTestHead(t *testing.T, repoPath string, target plumbing.ReferenceNa
 
 func cloneTestRefHash(t *testing.T, repoPath string, name plumbing.ReferenceName) plumbing.Hash {
 	t.Helper()
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := testRuntime.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}

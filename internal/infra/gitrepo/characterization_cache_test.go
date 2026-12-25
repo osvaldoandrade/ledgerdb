@@ -31,17 +31,18 @@ import (
 //     line by that one handle: every write succeeds, and none of them even
 //     has to retry its compare-and-swap of refs/heads/main.
 //
-// The cache is process-wide state today. A refactor that gives each store, or
-// each use case, a cache of its own keeps the first point (the files are
-// shared) but loses the last: concurrent writers of one process would start
-// to race on main and fail with "stream head changed" under load.
+// The cache belongs to the runtime the stores are made from, one per process.
+// A refactor that gives each store, or each use case, a cache of its own
+// keeps the first point (the files are shared) but loses the last:
+// concurrent writers of one process would start to race on main and fail
+// with "stream head changed" under load.
 func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	ctx := context.Background()
 	parent := t.TempDir()
 	repo := filepath.Join(parent, "ledger")
 	first := NewStore()
-	second := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityRelaxed})
-	third := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityOrdered})
+	second := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityRelaxed})
+	third := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityOrdered})
 	if err := first.Init(ctx, repo); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -190,7 +191,7 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 	requireGit(t)
 	started := time.Now()
 	store, repo := charRepoWithDocs(t, "a", "b", "c")
-	other := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityRelaxed})
+	other := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityRelaxed})
 	heads := map[string]string{}
 	for _, id := range []string{"a", "b", "c"} {
 		heads[id] = charHead(t, store, repo, id)
@@ -336,13 +337,13 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 // without a hook in the production code; this only keeps a refactor of the
 // release path from breaking the operations that run with it on.
 func TestCharacterizationClosePackFilesWhenIdle(t *testing.T) {
-	previous := closePackFilesWhenIdle.Load()
-	t.Cleanup(func() { SetClosePackFilesWhenIdle(previous) })
+	previous := testRuntime.closeIdle.Load()
+	t.Cleanup(func() { testRuntime.SetClosePackFilesWhenIdle(previous) })
 	store, repo := charRepoWithDocs(t, "a", "b")
 	heads := map[string]string{"a": charHead(t, store, repo, "a"), "b": charHead(t, store, repo, "b")}
 
-	SetClosePackFilesWhenIdle(true)
-	if !closePackFilesWhenIdle.Load() {
+	testRuntime.SetClosePackFilesWhenIdle(true)
+	if !testRuntime.closeIdle.Load() {
 		t.Fatal("SetClosePackFilesWhenIdle(true) did not turn the switch on")
 	}
 	for round := 0; round < 3; round++ {

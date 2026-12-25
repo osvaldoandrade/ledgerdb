@@ -7,7 +7,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/spf13/cobra"
 )
 
@@ -26,6 +25,12 @@ type RootOptions struct {
 	// power loss may lose the last writes; "relaxed" only makes the ref
 	// update atomic (bulk imports, tests).
 	Durability string
+
+	// root is the command tree these options belong to: the context it runs
+	// with carries the process of its invocation. proc is that process once
+	// a command asked for it (see process).
+	root *cobra.Command
+	proc *process
 }
 
 func newRootCmd() *cobra.Command {
@@ -55,7 +60,7 @@ func newRootCmd() *cobra.Command {
 			if skipsManifest(cmd) {
 				return nil
 			}
-			manifest, err := gitrepo.LoadManifest(opts.RepoPath)
+			manifest, err := opts.process().git.LoadManifest(opts.RepoPath)
 			if err != nil {
 				return err
 			}
@@ -64,6 +69,7 @@ func newRootCmd() *cobra.Command {
 			return nil
 		},
 	}
+	opts.root = cmd
 
 	cmd.PersistentFlags().StringVar(&opts.RepoPath, "repo", ".", "Path to the repository")
 	cmd.PersistentFlags().BoolVar(&opts.JSONOutput, "json", false, "Emit JSON output")
