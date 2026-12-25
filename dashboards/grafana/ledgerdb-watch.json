@@ -66,14 +66,14 @@
   "links": [
     {
       "title": "LedgerDB Performance Guide",
-      "url": "https://github.com/osvaldoandrade/ledgerdb/blob/main/docs/PERFORMANCE.md",
+      "url": "https://github.com/osvaldoandrade/ledgerdb/wiki/Performance-Overview",
       "type": "link",
       "icon": "doc",
       "targetBlank": true
     },
     {
       "title": "LedgerDB Alerting Cookbook",
-      "url": "https://github.com/osvaldoandrade/ledgerdb/blob/main/docs/ALERTS.md",
+      "url": "https://github.com/osvaldoandrade/ledgerdb/wiki/Ops-Alerts",
       "type": "link",
       "icon": "doc",
       "targetBlank": true
