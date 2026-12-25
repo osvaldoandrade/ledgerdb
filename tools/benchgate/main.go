@@ -93,7 +93,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	allocThreshold := fs.Float64("alloc", 10, "largest accepted significant growth of an allocation or per-op counter, in percent")
 	geomeanThreshold := fs.Float64("geomean", 5, "largest accepted growth of the geometric mean of the time per operation, in percent")
 	minSamples := fs.Int("min-samples", 6, "fewest values per side a result needs to be judged")
-	ignore := fs.String("ignore", "cas_retries", "comma-separated units that are reported but never judged")
+	ignore := fs.String("ignore", "cas_retries", "comma-separated units that are left out of the report and never judged")
 	summary := fs.String("summary", "", "append the Markdown report to this file (for example $GITHUB_STEP_SUMMARY)")
 	title := fs.String("title", "Performance gate", "heading of the Markdown report")
 	context := fs.String("context", "", "line describing what was compared, shown under the heading")
