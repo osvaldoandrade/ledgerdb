@@ -41,6 +41,12 @@ type Metrics struct {
 	caughtUpAt time.Time
 }
 
+// syncDurationBuckets are Prometheus' default buckets (5 ms to 10 s) followed
+// by longer ones: an initial sync or a catch-up after downtime takes minutes,
+// and with the default buckets every sync over 10 s fell into +Inf, so an
+// alert on slow syncs could never fire.
+var syncDurationBuckets = []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
+
 // NewMetrics returns a Metrics instance with its collectors registered against
 // a private Registry. Construction does not bind any sockets; call
 // (*Metrics).Server to obtain an HTTP server.
@@ -78,11 +84,11 @@ func newMetrics(clock func() time.Time) *Metrics {
 		syncDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "ledgerdb_index_sync_duration_seconds",
 			Help:    "Wall time spent in a single index sync iteration.",
-			Buckets: prometheus.DefBuckets,
+			Buckets: syncDurationBuckets,
 		}),
 		casRetriesTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "ledgerdb_cas_retries_observed_total",
-			Help: "Best-effort count of CAS retries observed by ledgerdb index watch.",
+			Help: "Deprecated: always 0, and to be removed in a later minor release. index watch writes nothing, so it has no CAS retries to observe.",
 		}),
 	}
 	metrics.caughtUpAt = clock()

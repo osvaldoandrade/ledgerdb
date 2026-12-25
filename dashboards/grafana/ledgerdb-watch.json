@@ -58,7 +58,7 @@
       }
     ]
   },
-  "description": "Operational dashboard for the ledgerdb index watch process. Surfaces throughput, replication lag, CAS contention, sync errors, GC pressure, and liveness.",
+  "description": "Operational dashboard for the ledgerdb index watch process. Surfaces throughput, replication lag, sync duration, sync errors, unique-index violations, and liveness. Repository health (loose objects, packs) is not exported as metrics; `ledgerdb doctor --json` reports it.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -159,7 +159,7 @@
       "id": 2,
       "type": "gauge",
       "title": "Replication lag (seconds)",
-      "description": "ledgerdb_replication_lag_seconds. Time between upstream commit and local apply. Sustained values above 60s trigger LedgerDBReplicationLagHigh.",
+      "description": "ledgerdb_replication_lag_seconds: seconds since the sidecar last caught up with main (the end of the last successful sync, or the process start before the first). It keeps growing while syncs fail; the LedgerDBIndexStale alert fires above 300 s.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -223,8 +223,8 @@
     {
       "id": 3,
       "type": "timeseries",
-      "title": "CAS retries per second",
-      "description": "Rate of ledgerdb_cas_retries_total. The current retry budget is 5 attempts with 25ms exponential backoff (internal/infra/gitrepo/tx_store.go:28-32). Sustained rates above 10/s indicate contention on hot document IDs.",
+      "title": "Index sync duration",
+      "description": "p50 and p95 wall time of one sync iteration, from the ledgerdb_index_sync_duration_seconds histogram. Its buckets reach 600 s, so slow catch-up syncs show up. A p95 that keeps rising means each pass has more to apply than the interval allows. The LedgerDBSyncSlow alert watches the same p95.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -237,7 +237,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "s",
           "color": {
             "mode": "palette-classic"
           },
@@ -247,7 +247,7 @@
             "fillOpacity": 15,
             "spanNulls": false,
             "showPoints": "never",
-            "axisLabel": "retries/s",
+            "axisLabel": "seconds",
             "gradientMode": "opacity"
           },
           "thresholds": {
@@ -259,11 +259,11 @@
               },
               {
                 "color": "yellow",
-                "value": 5
+                "value": 10
               },
               {
                 "color": "red",
-                "value": 10
+                "value": 30
               }
             ]
           }
@@ -287,9 +287,18 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum by (instance) (rate(ledgerdb_cas_retries_total[5m]))",
-          "legendFormat": "{{instance}}",
+          "expr": "histogram_quantile(0.5, sum by (instance, le) (rate(ledgerdb_index_sync_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{instance}} p50",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (instance, le) (rate(ledgerdb_index_sync_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{instance}} p95",
+          "refId": "B"
         }
       ]
     },
@@ -365,8 +374,8 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Loose-object count over time",
-      "description": "ledgerdb_loose_objects_count. Tracks Git store pressure between gc runs. The LedgerDBGCPressure alert fires at 10,000.",
+      "title": "Unique-index violations",
+      "description": "ledgerdb_index_unique_violations: duplicate keys of unique index specs, recorded in the sidecar table ledger_index_violations after the last successful sync. Uniqueness is not enforced at write time, so any non-zero value needs a look. The LedgerDBUniqueViolations alert fires on it.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -389,7 +398,7 @@
             "fillOpacity": 10,
             "spanNulls": true,
             "showPoints": "never",
-            "axisLabel": "loose objects",
+            "axisLabel": "violations",
             "gradientMode": "opacity"
           },
           "thresholds": {
@@ -400,12 +409,8 @@
                 "value": null
               },
               {
-                "color": "yellow",
-                "value": 5000
-              },
-              {
                 "color": "red",
-                "value": 10000
+                "value": 1
               }
             ]
           }
@@ -430,7 +435,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "max by (instance) (ledgerdb_loose_objects_count)",
+          "expr": "max by (instance) (ledgerdb_index_unique_violations)",
           "legendFormat": "{{instance}}",
           "refId": "A"
         }
@@ -440,7 +445,7 @@
       "id": 6,
       "type": "stat",
       "title": "Watch process up/down",
-      "description": "up{job=\"ledgerdb-watch\"}. Standard Prometheus liveness; mirrors LedgerDBWatchCrash.",
+      "description": "up{job=\"ledgerdb-watch\"}. Standard Prometheus liveness; mirrors the LedgerDBWatchDown alert.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
