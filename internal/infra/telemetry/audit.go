@@ -1,4 +1,4 @@
-package index
+package telemetry
 
 import (
 	"bufio"
@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
 // auditActor is the fixed actor value emitted by the watch command.
@@ -29,9 +31,9 @@ type AuditRecord struct {
 }
 
 // AuditLogger writes per-tx audit records to a buffered writer and flushes on
-// a fixed interval. It implements Observer's OnTxApplied callback; the other
-// Observer hooks are no-ops on this type so it can be composed with Metrics
-// via a Combine adapter.
+// a fixed interval. It implements the OnTxApplied callback of
+// indexapp.Observer; the other hooks are no-ops on this type so it can be
+// composed with Metrics via indexapp.NewCombinedObserver.
 //
 // AuditLogger is safe for use from a single goroutine. The flush loop runs in
 // the background until Close or the context passed to Start is canceled.
@@ -119,7 +121,7 @@ func (a *AuditLogger) Start(ctx context.Context, flushInterval time.Duration) {
 }
 
 // OnTxApplied writes a JSON Lines record for the given event.
-func (a *AuditLogger) OnTxApplied(event TxEvent) {
+func (a *AuditLogger) OnTxApplied(event indexapp.TxEvent) {
 	record := AuditRecord{
 		Timestamp:  a.clock().UTC().Format(time.RFC3339Nano),
 		TxID:       event.TxID,
@@ -138,17 +140,17 @@ func (a *AuditLogger) OnTxApplied(event TxEvent) {
 	_ = a.writer.WriteByte('\n')
 }
 
-// OnSyncError satisfies Observer. Sync-level errors are surfaced via metrics
-// and on stderr (index watch prints each failed pass); they are deliberately
-// kept out of the audit log so the file stays a faithful record of applied
-// txs only.
+// OnSyncError satisfies indexapp.Observer. Sync-level errors are surfaced
+// via metrics and on stderr (index watch prints each failed pass); they are
+// deliberately kept out of the audit log so the file stays a faithful record
+// of applied txs only.
 func (a *AuditLogger) OnSyncError(string, string) {}
 
-// OnSyncDuration satisfies Observer.
+// OnSyncDuration satisfies indexapp.Observer.
 func (a *AuditLogger) OnSyncDuration(float64) {}
 
-// OnSyncSuccess satisfies Observer.
-func (a *AuditLogger) OnSyncSuccess(SyncResult) {}
+// OnSyncSuccess satisfies indexapp.Observer.
+func (a *AuditLogger) OnSyncSuccess(indexapp.SyncResult) {}
 
 // Flush writes any buffered records to the underlying destination.
 func (a *AuditLogger) Flush() error {
@@ -171,53 +173,4 @@ func (a *AuditLogger) Close() error {
 		return a.closer.Close()
 	}
 	return nil
-}
-
-// CombinedObserver fans out Observer callbacks to multiple observers. The
-// order of notification matches the order observers were supplied.
-type CombinedObserver struct {
-	observers []Observer
-}
-
-// NewCombinedObserver returns an Observer that fans out to all non-nil
-// supplied observers. When no observers are supplied it returns nil so the
-// caller can skip SetObserver entirely.
-func NewCombinedObserver(observers ...Observer) Observer {
-	filtered := make([]Observer, 0, len(observers))
-	for _, observer := range observers {
-		if observer != nil {
-			filtered = append(filtered, observer)
-		}
-	}
-	if len(filtered) == 0 {
-		return nil
-	}
-	if len(filtered) == 1 {
-		return filtered[0]
-	}
-	return &CombinedObserver{observers: filtered}
-}
-
-func (c *CombinedObserver) OnTxApplied(event TxEvent) {
-	for _, observer := range c.observers {
-		observer.OnTxApplied(event)
-	}
-}
-
-func (c *CombinedObserver) OnSyncError(collection, reason string) {
-	for _, observer := range c.observers {
-		observer.OnSyncError(collection, reason)
-	}
-}
-
-func (c *CombinedObserver) OnSyncDuration(seconds float64) {
-	for _, observer := range c.observers {
-		observer.OnSyncDuration(seconds)
-	}
-}
-
-func (c *CombinedObserver) OnSyncSuccess(result SyncResult) {
-	for _, observer := range c.observers {
-		observer.OnSyncSuccess(result)
-	}
 }

@@ -1,4 +1,4 @@
-package index
+package telemetry
 
 import (
 	"encoding/json"
@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
 // TestGrafanaDashboardMatchesTheMetrics keeps dashboards/grafana/ledgerdb-watch.json
@@ -29,7 +31,7 @@ func TestGrafanaDashboardMatchesTheMetrics(t *testing.T) {
 
 	// Give every labelled metric a series, so that Gather reports it.
 	metrics := newMetrics(time.Now)
-	metrics.OnTxApplied(TxEvent{Collection: "tasks"})
+	metrics.OnTxApplied(indexapp.TxEvent{Collection: "tasks"})
 	metrics.OnSyncError("tasks", "decode")
 	families, err := metrics.Registry().Gather()
 	if err != nil {

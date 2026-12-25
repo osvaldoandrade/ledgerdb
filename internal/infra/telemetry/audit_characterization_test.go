@@ -1,4 +1,4 @@
-package index
+package telemetry
 
 import (
 	"bytes"
@@ -8,18 +8,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
-// Characterization tests of the audit log and of the observer fan-out
-// (audit.go). They pin the bytes `index watch --audit-log` writes, when they
-// reach the file, and how the log is opened and closed, so that moving the
-// file handling to an adapter cannot change what a consumer of the log reads.
+// Characterization tests of the audit log (audit.go). They pin the bytes
+// `index watch --audit-log` writes, when they reach the file, and how the log
+// is opened and closed, so that moving the file handling to an adapter cannot
+// change what a consumer of the log reads.
 
 // charAuditClock starts in a zone that is not UTC, on an instant with
 // nanoseconds, so the conversion and the precision of "ts" both show.
@@ -97,11 +98,11 @@ func TestCharAuditRecordBytes(t *testing.T) {
 	clock := charAuditClock()
 	logger.clock = clock.Now
 
-	logger.OnTxApplied(TxEvent{TxID: "01HZX3Y7Q8RM5W2N4T6V8B0C1D", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "01HZX3Y7Q8RM5W2N4T6V8B0C1D", Collection: "users", DocID: "u1", Op: "put"})
 	clock.Advance(876543211 * time.Nanosecond) // lands on a whole second
-	logger.OnTxApplied(TxEvent{TxID: "t2", Collection: `a<b>&"c"`, DocID: "línea\u2028dos\\", Op: "delete"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t2", Collection: `a<b>&"c"`, DocID: "línea\u2028dos\\", Op: "delete"})
 	clock.Advance(500 * time.Millisecond)
-	logger.OnTxApplied(TxEvent{})
+	logger.OnTxApplied(indexapp.TxEvent{})
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -134,7 +135,7 @@ func TestCharAuditRecordsAreBufferedUntilFlushOrClose(t *testing.T) {
 	if got := charReadFile(t, path); got != "" {
 		t.Fatalf("a new audit log holds %q", got)
 	}
-	logger.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
 	if got := charReadFile(t, path); got != "" {
 		t.Fatalf("a record reached the file before any flush: %q", got)
 	}
@@ -143,7 +144,7 @@ func TestCharAuditRecordsAreBufferedUntilFlushOrClose(t *testing.T) {
 	}
 	charEqualText(t, "file after Flush", charReadFile(t, path), first)
 
-	logger.OnTxApplied(TxEvent{TxID: "t2", Collection: "users", DocID: "u2", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t2", Collection: "users", DocID: "u2", Op: "put"})
 	charEqualText(t, "file before Close", charReadFile(t, path), first)
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -167,7 +168,7 @@ func TestCharAuditBufferSpillsInBlocksOf4096Bytes(t *testing.T) {
 	var want strings.Builder
 	record := func(i int) {
 		id := fmt.Sprintf("t%03d", i)
-		logger.OnTxApplied(TxEvent{TxID: id, Collection: "users", DocID: "u1", Op: "put"})
+		logger.OnTxApplied(indexapp.TxEvent{TxID: id, Collection: "users", DocID: "u1", Op: "put"})
 		want.WriteString(`{"ts":"2023-11-14T19:13:20.123456789Z","tx_id":"` + id + `","collection":"users","doc_id":"u1","op":"put","actor":"index-watch"}` + "\n")
 	}
 	for i := range 33 {
@@ -205,7 +206,7 @@ func TestCharAuditBufferSpillsInBlocksOf4096Bytes(t *testing.T) {
 func TestCharAuditFlushesOnTheInterval(t *testing.T) {
 	logger, path := charAuditFile(t)
 	logger.Start(context.Background(), 5*time.Millisecond)
-	logger.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
 
 	charWaitFor(t, "the interval flush", func() bool {
 		return strings.Contains(charReadFile(t, path), `"tx_id":"t1"`)
@@ -229,7 +230,7 @@ func TestCharAuditFlushesOnTheInterval(t *testing.T) {
 func TestCharAuditStartDefaultsToOneSecond(t *testing.T) {
 	t.Parallel()
 	logger, path := charAuditFile(t)
-	logger.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
 
 	started := time.Now()
 	logger.Start(context.Background(), 0)
@@ -260,7 +261,7 @@ func TestCharAuditFlushIntervalComesOnlyFromStart(t *testing.T) {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
 	t.Cleanup(func() { _ = optionOnly.Close() })
-	optionOnly.OnTxApplied(TxEvent{TxID: "t1"})
+	optionOnly.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
 
 	startedTwice, err := NewAuditLogger(AuditOptions{Path: filepath.Join(dir, "twice.jsonl")})
 	if err != nil {
@@ -269,7 +270,7 @@ func TestCharAuditFlushIntervalComesOnlyFromStart(t *testing.T) {
 	t.Cleanup(func() { _ = startedTwice.Close() })
 	startedTwice.Start(context.Background(), time.Hour)
 	startedTwice.Start(context.Background(), time.Millisecond)
-	startedTwice.OnTxApplied(TxEvent{TxID: "t1"})
+	startedTwice.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
 
 	time.Sleep(150 * time.Millisecond)
 	if got := charReadFile(t, filepath.Join(dir, "option.jsonl")); got != "" {
@@ -298,7 +299,7 @@ func TestCharAuditContextStopsTheFlusherNotTheLog(t *testing.T) {
 	cancel()
 	charWaitFor(t, "the flusher to stop with its context", func() bool { return charFlusherStopped(logger) })
 
-	logger.OnTxApplied(TxEvent{TxID: "late", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "late", Collection: "users", DocID: "u1", Op: "put"})
 	if got := charReadFile(t, path); got != "" {
 		t.Fatalf("a record was flushed without a flusher: %q", got)
 	}
@@ -329,11 +330,11 @@ func TestCharAuditWriteErrorsSurfaceOnFlushAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
-	logger.OnTxApplied(TxEvent{TxID: "t1"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
 	if err := logger.Flush(); err != full {
 		t.Fatalf("Flush = %v, want the destination's error", err)
 	}
-	logger.OnTxApplied(TxEvent{TxID: "t2"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t2"})
 	for call := 1; call <= 2; call++ {
 		if err := logger.Close(); err != full {
 			t.Fatalf("Close %d = %v, want the destination's error", call, err)
@@ -365,7 +366,7 @@ func TestCharAuditCloseTwice(t *testing.T) {
 		if started {
 			logger.Start(context.Background(), time.Hour)
 		}
-		logger.OnTxApplied(TxEvent{TxID: "t1"})
+		logger.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
 		if err := logger.Close(); err != nil {
 			t.Fatalf("started=%v: first Close: %v", started, err)
 		}
@@ -386,7 +387,7 @@ func TestCharAuditCloseTwice(t *testing.T) {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
 	logger.Start(context.Background(), time.Hour)
-	logger.OnTxApplied(TxEvent{TxID: "t1"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
 	for call := 1; call <= 2; call++ {
 		if err := logger.Close(); err != nil {
 			t.Fatalf("Close %d on stdout: %v", call, err)
@@ -418,7 +419,7 @@ func TestCharAuditDashWithoutStreamUsesProcessStdout(t *testing.T) {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
 
-	logger.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -465,7 +466,7 @@ func TestCharAuditOpenRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewAuditLogger: %v", err)
 		}
-		logger.OnTxApplied(TxEvent{TxID: id})
+		logger.OnTxApplied(indexapp.TxEvent{TxID: id})
 		if err := logger.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
@@ -505,10 +506,10 @@ func TestCharAuditIgnoresSyncLevelCallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
-	var observer Observer = logger
+	var observer indexapp.Observer = logger
 	observer.OnSyncError("users", "missing_document")
 	observer.OnSyncDuration(1.5)
-	observer.OnSyncSuccess(SyncResult{Commits: 3, UniqueViolations: 1})
+	observer.OnSyncSuccess(indexapp.SyncResult{Commits: 3, UniqueViolations: 1})
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -533,7 +534,7 @@ func TestCharAuditRecordsStayWholeUnderConcurrentFlushes(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range perWriter {
-				logger.OnTxApplied(TxEvent{TxID: fmt.Sprintf("w%d-%03d", w, i), Collection: "users", DocID: "u1", Op: "put"})
+				logger.OnTxApplied(indexapp.TxEvent{TxID: fmt.Sprintf("w%d-%03d", w, i), Collection: "users", DocID: "u1", Op: "put"})
 				if i%50 == 0 {
 					_ = logger.Flush()
 				}
@@ -566,101 +567,5 @@ func TestCharAuditRecordsStayWholeUnderConcurrentFlushes(t *testing.T) {
 			t.Fatalf("writer %d: record %d came when %d was due", w, i, next[w])
 		}
 		next[w]++
-	}
-}
-
-// charLoggedObserver appends every callback, with its arguments, to a log
-// shared with other observers.
-type charLoggedObserver struct {
-	name string
-	log  *[]string
-}
-
-func (o charLoggedObserver) OnTxApplied(event TxEvent) {
-	*o.log = append(*o.log, fmt.Sprintf("%s tx %+v", o.name, event))
-}
-
-func (o charLoggedObserver) OnSyncError(collection, reason string) {
-	*o.log = append(*o.log, fmt.Sprintf("%s error %q %q", o.name, collection, reason))
-}
-
-func (o charLoggedObserver) OnSyncDuration(seconds float64) {
-	*o.log = append(*o.log, fmt.Sprintf("%s duration %v", o.name, seconds))
-}
-
-func (o charLoggedObserver) OnSyncSuccess(result SyncResult) {
-	*o.log = append(*o.log, fmt.Sprintf("%s success %+v", o.name, result))
-}
-
-// TestCharCombinedObserverNotifiesInOrder pins the fan-out: every callback
-// reaches every observer, in the order they were given, with the arguments
-// unchanged, and nil entries are skipped wherever they are. The watch
-// command puts the metrics before the audit log; an observer that panics or
-// blocks therefore affects the ones after it, not the ones before. A
-// refactor that iterates a map or notifies concurrently would change the
-// order.
-func TestCharCombinedObserverNotifiesInOrder(t *testing.T) {
-	var log []string
-	a, b, c := charLoggedObserver{"a", &log}, charLoggedObserver{"b", &log}, charLoggedObserver{"c", &log}
-	observer := NewCombinedObserver(nil, a, nil, b, c, nil)
-	if _, ok := observer.(*CombinedObserver); !ok {
-		t.Fatalf("three observers combine into %T, want *CombinedObserver", observer)
-	}
-
-	event := TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"}
-	result := SyncResult{Reset: true, Fetched: true, Commits: 1, TxsApplied: 2, DocsUpserted: 3, DocsDeleted: 4, Collections: 5, LastCommit: "c1", Batches: 6, UniqueViolations: 7}
-	observer.OnTxApplied(event)
-	observer.OnSyncError("users", "missing_document")
-	observer.OnSyncDuration(0.25)
-	observer.OnSyncSuccess(result)
-
-	want := []string{
-		"a tx {TxID:t1 Collection:users DocID:u1 Op:put}",
-		"b tx {TxID:t1 Collection:users DocID:u1 Op:put}",
-		"c tx {TxID:t1 Collection:users DocID:u1 Op:put}",
-		`a error "users" "missing_document"`,
-		`b error "users" "missing_document"`,
-		`c error "users" "missing_document"`,
-		"a duration 0.25",
-		"b duration 0.25",
-		"c duration 0.25",
-		"a success {Reset:true Fetched:true Commits:1 TxsApplied:2 DocsUpserted:3 DocsDeleted:4 Collections:5 LastCommit:c1 Batches:6 UniqueViolations:7}",
-		"b success {Reset:true Fetched:true Commits:1 TxsApplied:2 DocsUpserted:3 DocsDeleted:4 Collections:5 LastCommit:c1 Batches:6 UniqueViolations:7}",
-		"c success {Reset:true Fetched:true Commits:1 TxsApplied:2 DocsUpserted:3 DocsDeleted:4 Collections:5 LastCommit:c1 Batches:6 UniqueViolations:7}",
-	}
-	if !reflect.DeepEqual(log, want) {
-		t.Fatalf("callbacks:\n got %q\nwant %q", log, want)
-	}
-}
-
-// TestCharNewCombinedObserverSmallInputs pins what the constructor returns
-// when there is nothing to combine: nil for no observers (the caller then
-// skips SetObserver), and the observer itself, not a wrapper, when exactly
-// one is left after dropping nils. It also pins the trap the watch command
-// documents: only untyped nils are dropped, so a nil *AuditLogger stored in
-// the interface is kept and returned. A refactor that "simplifies" the
-// filter would either wrap single observers or hide that trap differently.
-func TestCharNewCombinedObserverSmallInputs(t *testing.T) {
-	if observer := NewCombinedObserver(); observer != nil {
-		t.Fatalf("no observers = %T, want nil", observer)
-	}
-	if observer := NewCombinedObserver(nil); observer != nil {
-		t.Fatalf("one nil = %T, want nil", observer)
-	}
-
-	var log []string
-	only := charLoggedObserver{"only", &log}
-	if observer := NewCombinedObserver(nil, only, nil); observer != Observer(only) {
-		t.Fatalf("a single observer came back as %T", observer)
-	}
-
-	var typedNil *AuditLogger
-	observer := NewCombinedObserver(typedNil)
-	if got, ok := observer.(*AuditLogger); !ok || got != nil {
-		t.Fatalf("a typed nil observer = %#v, want it returned as it is", observer)
-	}
-	combined, ok := NewCombinedObserver(typedNil, only).(*CombinedObserver)
-	if !ok || len(combined.observers) != 2 {
-		t.Fatalf("a typed nil must count as an observer, got %#v", combined)
 	}
 }

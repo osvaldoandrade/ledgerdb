@@ -1,4 +1,4 @@
-package index
+package telemetry
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -154,11 +155,11 @@ func charBusyMetrics() *Metrics {
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	metrics := newMetrics(clock.Now)
 
-	metrics.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
-	metrics.OnTxApplied(TxEvent{TxID: "t2", Collection: "users", DocID: "u1", Op: "delete"})
-	metrics.OnTxApplied(TxEvent{TxID: "t3", Collection: "orders", DocID: "o1", Op: "put"})
-	metrics.OnTxApplied(TxEvent{TxID: "t4", Collection: "my docs", DocID: "d1", Op: "patch"})
-	metrics.OnTxApplied(TxEvent{}) // no collection: counted as "unknown"
+	metrics.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	metrics.OnTxApplied(indexapp.TxEvent{TxID: "t2", Collection: "users", DocID: "u1", Op: "delete"})
+	metrics.OnTxApplied(indexapp.TxEvent{TxID: "t3", Collection: "orders", DocID: "o1", Op: "put"})
+	metrics.OnTxApplied(indexapp.TxEvent{TxID: "t4", Collection: "my docs", DocID: "d1", Op: "patch"})
+	metrics.OnTxApplied(indexapp.TxEvent{}) // no collection: counted as "unknown"
 
 	metrics.OnSyncError("users", "missing_document")
 	metrics.OnSyncError("", "other") // what SyncService.Sync reports
@@ -170,7 +171,7 @@ func charBusyMetrics() *Metrics {
 	}
 
 	clock.Advance(90*time.Second + 500*time.Millisecond)
-	metrics.OnSyncSuccess(SyncResult{UniqueViolations: 2, Commits: 7, TxsApplied: 9})
+	metrics.OnSyncSuccess(indexapp.SyncResult{UniqueViolations: 2, Commits: 7, TxsApplied: 9})
 	clock.Advance(12*time.Second + 500*time.Millisecond)
 	return metrics
 }
@@ -222,7 +223,7 @@ func TestCharMetricsScrapeAfterObserverCalls(t *testing.T) {
 // the second NewMetrics or leak series between instances.
 func TestCharMetricsUseAPrivateRegistry(t *testing.T) {
 	first, second := NewMetrics(), NewMetrics()
-	first.OnTxApplied(TxEvent{Collection: "users"})
+	first.OnTxApplied(indexapp.TxEvent{Collection: "users"})
 
 	names := func(gatherer prometheus.Gatherer) []string {
 		t.Helper()
@@ -280,7 +281,7 @@ func TestCharMetricsUseAPrivateRegistry(t *testing.T) {
 func TestCharMetricsLagIsNeverNegative(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	metrics := newMetrics(clock.Now)
-	metrics.OnSyncSuccess(SyncResult{})
+	metrics.OnSyncSuccess(indexapp.SyncResult{})
 
 	clock.Advance(-10 * time.Second)
 	if got := gaugeValue(t, metrics, "ledgerdb_replication_lag_seconds"); got != 0 {

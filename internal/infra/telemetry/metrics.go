@@ -1,4 +1,4 @@
-package index
+package telemetry
 
 import (
 	"context"
@@ -10,13 +10,14 @@ import (
 	"sync"
 	"time"
 
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // Metrics exposes the Prometheus collectors used by the `ledgerdb index watch`
-// command and implements the Observer interface so the SyncService can drive
-// them with per-tx events.
+// command and implements indexapp.Observer so the SyncService can drive them
+// with per-tx events.
 //
 // Metrics is opt-in: it is constructed only when --metrics-addr is provided
 // on the watch command. Its collectors are registered against an isolated
@@ -117,7 +118,7 @@ func (m *Metrics) Registry() *prometheus.Registry {
 }
 
 // OnTxApplied increments ledgerdb_tx_applied_total for the tx's collection.
-func (m *Metrics) OnTxApplied(event TxEvent) {
+func (m *Metrics) OnTxApplied(event indexapp.TxEvent) {
 	collection := event.Collection
 	if collection == "" {
 		collection = "unknown"
@@ -146,7 +147,7 @@ func (m *Metrics) OnSyncDuration(seconds float64) {
 // OnSyncSuccess records that the index caught up with the head it observed:
 // it resets ledgerdb_replication_lag_seconds and updates the last-success
 // timestamp and the unique violation gauge.
-func (m *Metrics) OnSyncSuccess(result SyncResult) {
+func (m *Metrics) OnSyncSuccess(result indexapp.SyncResult) {
 	now := m.clock()
 	m.mu.Lock()
 	m.caughtUpAt = now

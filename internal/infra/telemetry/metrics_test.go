@@ -1,4 +1,4 @@
-package index
+package telemetry
 
 import (
 	"bytes"
@@ -13,17 +13,18 @@ import (
 	"testing"
 	"time"
 
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestMetricsObserverRecordsTxAndDuration(t *testing.T) {
 	metrics := NewMetrics()
-	metrics.OnTxApplied(TxEvent{Collection: "users", Op: "put"})
-	metrics.OnTxApplied(TxEvent{Collection: "users", Op: "delete"})
-	metrics.OnTxApplied(TxEvent{Collection: "orders", Op: "put"})
+	metrics.OnTxApplied(indexapp.TxEvent{Collection: "users", Op: "put"})
+	metrics.OnTxApplied(indexapp.TxEvent{Collection: "users", Op: "delete"})
+	metrics.OnTxApplied(indexapp.TxEvent{Collection: "orders", Op: "put"})
 	metrics.OnSyncDuration(0.42)
 	metrics.OnSyncError("users", "missing_document")
-	metrics.OnSyncSuccess(SyncResult{UniqueViolations: 2})
+	metrics.OnSyncSuccess(indexapp.SyncResult{UniqueViolations: 2})
 
 	srv, err := metrics.Server(ServerConfig{Addr: "127.0.0.1:0"})
 	if err != nil {
@@ -57,7 +58,7 @@ func TestMetricsServerResolvesAutoToLoopback(t *testing.T) {
 
 func TestMetricsRunServerExposesPrometheusEndpoint(t *testing.T) {
 	metrics := NewMetrics()
-	metrics.OnTxApplied(TxEvent{Collection: "users", Op: "put"})
+	metrics.OnTxApplied(indexapp.TxEvent{Collection: "users", Op: "put"})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -94,8 +95,8 @@ func TestAuditLoggerWritesJSONLines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
-	logger.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
-	logger.OnTxApplied(TxEvent{TxID: "t2", Collection: "users", DocID: "u1", Op: "delete"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t2", Collection: "users", DocID: "u1", Op: "delete"})
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -123,69 +124,6 @@ func TestAuditLoggerRejectsEmptyPath(t *testing.T) {
 		t.Fatalf("expected error for empty path")
 	}
 }
-
-func TestCombinedObserverFansOut(t *testing.T) {
-	a := &countingObserver{}
-	b := &countingObserver{}
-	observer := NewCombinedObserver(a, nil, b)
-	if observer == nil {
-		t.Fatal("expected combined observer")
-	}
-	observer.OnTxApplied(TxEvent{Collection: "c"})
-	observer.OnSyncError("c", "r")
-	observer.OnSyncDuration(0.1)
-	observer.OnSyncSuccess(SyncResult{Commits: 2})
-
-	for _, observer := range []*countingObserver{a, b} {
-		if observer.txEvents != 1 || observer.errs != 1 || observer.durations != 1 || observer.successes != 1 {
-			t.Fatalf("observer not invoked once: %+v", observer)
-		}
-	}
-}
-
-func TestNewCombinedObserverReturnsNilWhenEmpty(t *testing.T) {
-	if observer := NewCombinedObserver(nil, nil); observer != nil {
-		t.Fatalf("expected nil for all-nil inputs, got %T", observer)
-	}
-}
-
-func TestNewCombinedObserverUnwrapsSingle(t *testing.T) {
-	only := &countingObserver{}
-	if observer := NewCombinedObserver(only, nil); observer != only {
-		t.Fatalf("expected single observer to be returned unwrapped")
-	}
-}
-
-func TestClassifyErr(t *testing.T) {
-	cases := map[error]string{
-		nil:                       "",
-		context.Canceled:          "canceled",
-		ErrCommitNotFound:         "commit_not_found",
-		ErrFetchUnavailable:       "fetch_unavailable",
-		ErrMissingDocument:        "missing_document",
-		ErrPatchUnsupported:       "patch_unsupported",
-		ErrStateUnavailable:       "state_unavailable",
-		ErrMergeCommitUnsupported: "merge_unsupported",
-		errors.New("boom"):        "other",
-	}
-	for err, want := range cases {
-		if got := classifyErr(err); got != want {
-			t.Fatalf("classifyErr(%v) = %q, want %q", err, got, want)
-		}
-	}
-}
-
-type countingObserver struct {
-	txEvents  int
-	errs      int
-	durations int
-	successes int
-}
-
-func (c *countingObserver) OnTxApplied(TxEvent)        { c.txEvents++ }
-func (c *countingObserver) OnSyncError(string, string) { c.errs++ }
-func (c *countingObserver) OnSyncDuration(float64)     { c.durations++ }
-func (c *countingObserver) OnSyncSuccess(SyncResult)   { c.successes++ }
 
 // fakeClock is a manually advanced clock for lag assertions.
 type fakeClock struct {
@@ -234,7 +172,7 @@ func TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp(t *testing.T) {
 		t.Fatalf("before the first success the lag counts from start, got %v", got)
 	}
 
-	metrics.OnSyncSuccess(SyncResult{Commits: 3})
+	metrics.OnSyncSuccess(indexapp.SyncResult{Commits: 3})
 	if got := gaugeValue(t, metrics, "ledgerdb_replication_lag_seconds"); got != 0 {
 		t.Fatalf("a successful sync catches up, got lag %v", got)
 	}
@@ -248,7 +186,7 @@ func TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp(t *testing.T) {
 		t.Fatalf("expected 25s of lag after failures, got %v", got)
 	}
 
-	metrics.OnSyncSuccess(SyncResult{})
+	metrics.OnSyncSuccess(indexapp.SyncResult{})
 	if got := gaugeValue(t, metrics, "ledgerdb_replication_lag_seconds"); got != 0 {
 		t.Fatalf("an idle successful sync is caught up too, got %v", got)
 	}
@@ -261,7 +199,7 @@ func TestMetricsLastSuccessAndUniqueViolations(t *testing.T) {
 	if got := gaugeValue(t, metrics, "ledgerdb_index_last_success_timestamp_seconds"); got != 0 {
 		t.Fatalf("expected no success yet, got %v", got)
 	}
-	metrics.OnSyncSuccess(SyncResult{UniqueViolations: 3})
+	metrics.OnSyncSuccess(indexapp.SyncResult{UniqueViolations: 3})
 	if got := gaugeValue(t, metrics, "ledgerdb_index_last_success_timestamp_seconds"); got != 1_700_000_000.5 {
 		t.Fatalf("unexpected last success timestamp %v", got)
 	}
@@ -274,7 +212,7 @@ func TestMetricsLastSuccessAndUniqueViolations(t *testing.T) {
 	if got := gaugeValue(t, metrics, "ledgerdb_index_last_success_timestamp_seconds"); got != 1_700_000_000.5 {
 		t.Fatalf("errors must not move the last success, got %v", got)
 	}
-	metrics.OnSyncSuccess(SyncResult{})
+	metrics.OnSyncSuccess(indexapp.SyncResult{})
 	if got := gaugeValue(t, metrics, "ledgerdb_index_unique_violations"); got != 0 {
 		t.Fatalf("resolved violations must clear the gauge, got %v", got)
 	}
@@ -286,7 +224,7 @@ func TestAuditLoggerDashWritesToInjectedStdout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAuditLogger: %v", err)
 	}
-	logger.OnTxApplied(TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/telemetry"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/spf13/cobra"
 )
@@ -204,10 +205,10 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 			}()
 			service := newIndexSyncService(opts, store)
 
-			var metrics *indexapp.Metrics
+			var metrics *telemetry.Metrics
 			if strings.TrimSpace(metricsAddr) != "" {
-				metrics = indexapp.NewMetrics()
-				addr, stopMetrics, err := metrics.RunServer(ctx, indexapp.ServerConfig{
+				metrics = telemetry.NewMetrics()
+				addr, stopMetrics, err := metrics.RunServer(ctx, telemetry.ServerConfig{
 					Addr:        metricsAddr,
 					AllowPublic: metricsAllowPublic,
 				}, func(err error) {
@@ -224,9 +225,9 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 				}
 			}
 
-			var audit *indexapp.AuditLogger
+			var audit *telemetry.AuditLogger
 			if strings.TrimSpace(auditLogPath) != "" {
-				audit, err = indexapp.NewAuditLogger(indexapp.AuditOptions{
+				audit, err = telemetry.NewAuditLogger(telemetry.AuditOptions{
 					Path:          auditLogPath,
 					Stdout:        cmd.OutOrStdout(),
 					FlushInterval: auditFlushInterval,
