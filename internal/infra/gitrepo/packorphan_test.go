@@ -258,9 +258,11 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Compare names: held comes from the store's resolved path, and on macOS
+	// t.TempDir() is under /var, a symlink to /private/var.
 	listed := false
 	for _, p := range packs {
-		listed = listed || p.base == held
+		listed = listed || filepath.Base(p.base) == filepath.Base(held)
 	}
 	if !listed {
 		t.Fatalf("compaction no longer lists %s", filepath.Base(held))
