@@ -1,10 +1,10 @@
 package main
 
 import (
-	"fmt"
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/aclements/go-moremath/stats"
@@ -13,17 +13,44 @@ import (
 )
 
 // key identifies one measured quantity: a benchmark of a package in a unit.
+// The two sides are paired by key, so a benchmark name that two packages use
+// never mixes. A key with an empty unit names the benchmark itself (see
+// benchmarkOf); report.added and report.removed hold such keys.
 type key struct {
 	pkg, name, unit string
 }
 
-// results holds every value measured for each key, in first-seen order.
+// results holds the values one file measured for each key.
+//
+// Invariants: keys lists every key of values once, in the order the file
+// first measured it, and values[k] holds at least one value, in file order.
+// Why a slice beside the map: the reports follow keys, so the same two files
+// always give the same reports, byte for byte; a map alone would shuffle
+// them.
+// Concurrency: load builds it; afterwards it is only read.
 type results struct {
 	keys   []key
 	values map[key][]float64
 }
 
-// load reads Go benchmark output (any number of runs, of any packages).
+// load reads a file of Go benchmark output as `go test -bench` prints it
+// (any number of runs, of any packages) and gathers its values by key.
+//
+// benchfmt parses it: a config line such as "pkg: ..." applies to the
+// result lines after it, a line that is no result (PASS, ok, a log line) is
+// skipped, and units are tidied, ns/op to sec/op and MB/s to B/s, with the
+// values scaled to match. The name in a key has no GOMAXPROCS suffix (see
+// displayName).
+//
+// Errors, returned as they are, since each names the file and what failed
+// and run prints it after "benchgate: ": the open's ("open <path>: ..."),
+// the first malformed result line as a *benchfmt.SyntaxError
+// ("<path>:<line>: ..."), and a read error. Closing a file that was only
+// read cannot lose data, so the close's error is dropped.
+// Concurrency: shares nothing; one call per file.
+//
+// Time: O(b) | Space: O(n), where b is the size of the file and n the
+// number of values it holds (one per result line and unit).
 func load(path string) (*results, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -37,9 +64,9 @@ func load(path string) (*results, error) {
 		case *benchfmt.SyntaxError:
 			return nil, rec
 		case *benchfmt.Result:
-			name := displayName(rec.Name)
+			pkg, name := rec.GetConfig("pkg"), displayName(rec.Name)
 			for _, v := range rec.Values {
-				k := key{pkg: rec.GetConfig("pkg"), name: name, unit: v.Unit}
+				k := key{pkg: pkg, name: name, unit: v.Unit}
 				if _, seen := res.values[k]; !seen {
 					res.keys = append(res.keys, k)
 				}
@@ -53,61 +80,92 @@ func load(path string) (*results, error) {
 	return res, nil
 }
 
-// displayName drops the GOMAXPROCS suffix ("-8") from a benchmark name. Both
-// sides of a comparison run on one machine, so it carries no information.
+// displayName returns the name of a benchmark without its GOMAXPROCS suffix
+// ("-8") and with its sub-benchmark parts ("/size=1KB"); benchfmt puts the
+// suffix, and nothing else, in a part that starts with '-'. Both sides of a
+// comparison run on one machine, so the suffix tells nothing, and without it
+// results that ran with different GOMAXPROCS still pair. The string is a
+// copy: benchfmt reuses the bytes of a name for the next result.
+//
+// Time: O(m) | Space: O(m), where m is the length of the name.
 func displayName(n benchfmt.Name) string {
 	base, parts := n.Parts()
 	var sb strings.Builder
 	sb.Write(base)
 	for _, p := range parts {
-		if len(p) > 0 && p[0] == '-' {
-			continue
+		if len(p) == 0 || p[0] != '-' {
+			sb.Write(p)
 		}
-		sb.Write(p)
 	}
 	return sb.String()
 }
 
-// class says how a unit is judged.
+// class says how a unit is judged, and so which threshold of the policy
+// applies to it.
 type class int
 
+// The classes of units. classIgnored is the zero value: a unit benchgate
+// does not recognize is never judged, so a new metric cannot fail the gate
+// by surprise.
 const (
-	classIgnored class = iota
-	classTime          // sec/op and latency percentiles: -time
-	classCount         // B/op, allocs/op and other per-op counters: -alloc
+	classIgnored class = iota // no row: throughput, tail percentiles, -ignore, unknown units
+	classTime                 // sec/op, p50-ms and other *-ms or *-sec units: -time
+	classCount                // B/op, allocs/op and other per-op counters: -alloc
 )
 
-// tailPercentile matches latency percentiles other than the median, such as
-// p90-ms: a tail of one run is too noisy on a shared runner to judge.
-var tailPercentile = regexp.MustCompile(`^p([0-9.]+)-`)
+// percentile matches a latency percentile unit such as p90-ms and captures
+// the percentile. classify ignores every percentile but the median (p50):
+// the tail of one run is too noisy on a shared runner to judge. Read-only.
+var percentile = regexp.MustCompile(`^p([0-9.]+)-`)
 
-func isTail(unit string) bool {
-	m := tailPercentile.FindStringSubmatch(unit)
-	return m != nil && m[1] != "50"
-}
-
+// classify returns the class of unit, given the units -ignore lists.
+//
+// The rules, in order: a unit in ignore and a percentile other than the
+// median are ignored; sec/op and the units ending in -ms or -sec are time
+// (p50-ms among them); the other units ending in /op are counters; anything
+// else is ignored, such as B/s, a throughput that mirrors sec/op.
+// Concurrency: only reads ignore; safe from any goroutine.
+//
+// Time: O(u) | Space: O(1), where u is the length of unit.
 func classify(unit string, ignore map[string]bool) class {
-	switch {
-	case ignore[unit], isTail(unit):
+	if ignore[unit] {
 		return classIgnored
+	}
+	if m := percentile.FindStringSubmatch(unit); m != nil && m[1] != "50" {
+		return classIgnored
+	}
+	switch {
 	case unit == "sec/op", strings.HasSuffix(unit, "-ms"), strings.HasSuffix(unit, "-sec"):
-		return classTime // p50-ms included; tails were excluded above
+		return classTime
 	case strings.HasSuffix(unit, "/op"):
 		return classCount
 	}
 	return classIgnored
 }
 
-// policy holds the thresholds, as fractions (0.1 for 10%).
+// policy is what the command line decides: the significance level, the
+// thresholds, the fewest samples a result needs and the units never judged.
+//
+// Invariants: none checked; run passes the flags on as they are.
+// Concurrency: run builds it; afterwards it is only read.
 type policy struct {
-	alpha, time, alloc, geomean float64
+	// alpha is the significance level of both U tests: the two-sided one
+	// that says whether the sides differ and the one-sided one of beyond.
+	alpha float64
+	// time, alloc and geomean are the largest accepted growths, as
+	// fractions (0.10 for 10%): of a time metric, of a counter, and of the
+	// geometric mean of the time per operation.
+	time, alloc, geomean float64
 	// minSamples is the fewest values per side a result needs to be judged.
 	// With fewer, two noisy rounds move a median, and the U test cannot
 	// tell anything but complete separation.
 	minSamples int
-	ignore     map[string]bool
+	// ignore holds the units -ignore lists: they get no row.
+	ignore map[string]bool
 }
 
+// threshold returns the largest accepted growth of a unit of class c: time
+// for time, alloc for the counters (compare asks for no other class).
 func (p policy) threshold(c class) float64 {
 	if c == classTime {
 		return p.time
@@ -115,8 +173,12 @@ func (p policy) threshold(c class) float64 {
 	return p.alloc
 }
 
+// verdict is the outcome of one comparison. Only regression fails the gate;
+// the others are reported.
 type verdict int
 
+// The verdicts, in no particular order: judge says which applies, and the
+// values index verdicts (report.go), so a new verdict needs a row there.
 const (
 	unchanged  verdict = iota // no significant difference
 	improved                  // significantly better
@@ -126,31 +188,47 @@ const (
 	tooFew                    // fewer than policy.minSamples values on a side
 )
 
-// row is the comparison of one key present on both sides.
+// row is the comparison of one key measured on both sides.
+//
+// Invariants: base and head summarize nBase and nHead values, at least one
+// each; delta is change(base.Center, head.Center); verdict follows from the
+// other fields and the policy (see judge).
 type row struct {
 	key
-	class      class
-	base, head benchmath.Summary
-	nBase      int
-	nHead      int
-	p          float64
-	delta      float64 // head/base - 1
+	class      class             // how the unit is judged
+	base, head benchmath.Summary // median of each side and its 95% confidence interval
+	nBase      int               // values on the base
+	nHead      int               // values on the head
+	p          float64           // p-value of the two-sided U test
+	delta      float64           // head/base - 1, of the medians
 	verdict    verdict
-	warnings   []error
 }
 
+// report is the outcome of a comparison: the rows, the benchmarks measured
+// on one side only, and the change of the geometric mean of the time per
+// operation.
+//
+// Invariants: rows follow the order of the head's keys, added that order
+// and removed the base's, so the same files always give the same report;
+// added and removed hold each benchmark once, with an empty unit.
+// Concurrency: compare builds it; afterwards it is only read.
 type report struct {
 	rows    []row
-	added   []key // measured only on the head
-	removed []key // measured only on the base
+	added   []key // benchmarks with a unit, not ignored, that the base lacks: new benchmarks, or new metrics
+	removed []key // benchmarks with a unit, not ignored, that the head lacks
 	// geomean is the change of the geometric mean of the time per operation
-	// (p50-ms where a benchmark reports it, sec/op otherwise) over geoN
-	// benchmarks measured on both sides (head/base - 1).
+	// (p50-ms where a benchmark reports it, sec/op otherwise) over the geoN
+	// judged benchmarks measured on both sides (head/base - 1), and
+	// geoRegressed says it grew by more than policy.geomean.
 	geomean      float64
 	geoN         int
 	geoRegressed bool
 }
 
+// regressions returns the rows whose verdict is regression, in report order.
+//
+// Time: O(r) | Space: O(g), where r is the number of rows and g the number
+// of regressions.
 func (r report) regressions() []row {
 	var out []row
 	for _, row := range r.rows {
@@ -161,11 +239,17 @@ func (r report) regressions() []row {
 	return out
 }
 
+// failed reports whether the comparison fails the gate: a regression, or a
+// geometric mean grown past its limit.
+//
+// Time: O(r) | Space: O(g), those of regressions.
 func (r report) failed() bool {
 	return r.geoRegressed || len(r.regressions()) > 0
 }
 
-// judged reports how many results had enough samples to be judged.
+// judged returns how many rows had enough samples to be judged.
+//
+// Time: O(r) | Space: O(1), where r is the number of rows.
 func (r report) judged() int {
 	n := 0
 	for _, row := range r.rows {
@@ -176,41 +260,57 @@ func (r report) judged() int {
 	return n
 }
 
-// benchmarkOf identifies the benchmark a key measures, whatever its unit.
+// benchmarkOf returns the key of the benchmark k measures, whatever its
+// unit: k with an empty unit.
 func benchmarkOf(k key) key {
 	k.unit = ""
 	return k
 }
 
-// primaryTime returns, for each benchmark, the unit its time is judged in: the
-// median latency of its operations (p50-ms) when it reports one on both
-// sides, otherwise the mean (sec/op). A few stalled writes on a shared disk
-// swing the mean of a write benchmark by tens of percent; its median holds.
-func primaryTime(base, head *results) map[key]string {
-	primary := map[key]string{}
+// timedByMedian returns the benchmarks whose time is judged on the median
+// latency of their operations (p50-ms) rather than on the mean (sec/op):
+// those that report p50-ms on both sides. A few stalled writes on a shared
+// disk swing the mean of a write benchmark by tens of percent; its median
+// holds.
+//
+// Time: O(k) | Space: O(m), where k is the number of keys of the head and m
+// the number of benchmarks that report p50-ms.
+func timedByMedian(base, head *results) map[key]bool {
+	byMedian := map[key]bool{}
 	for _, k := range head.keys {
-		if k.unit != "p50-ms" {
-			continue
-		}
-		if _, ok := base.values[k]; ok {
-			primary[benchmarkOf(k)] = "p50-ms"
+		if k.unit == "p50-ms" && len(base.values[k]) > 0 {
+			byMedian[benchmarkOf(k)] = true
 		}
 	}
-	return primary
+	return byMedian
 }
 
+// compare judges every result of the head against the same key on the base,
+// lists the benchmarks measured on one side only and computes the change of
+// the geometric mean of the time per operation.
+//
+// A key gets no row when its unit is ignored (see classify), nor does the
+// sec/op of a benchmark timed by its median (see timedByMedian). So each
+// benchmark has at most one time row, p50-ms or sec/op, and the geometric
+// mean counts it once, unless it had too few samples or a median of zero on
+// a side (a ratio with zero has no logarithm).
+//
+// Guarantees: neither input is modified, and the report keeps their order.
+// Concurrency: only reads base and head; safe to call concurrently.
+//
+// Time: O(k·j + k² + k_b²) | Space: O(k + s), where k and k_b are the
+// numbers of keys of the head and of the base, s the most values a key has
+// on one side and j the cost of judge for s values; the squares are
+// appendName's scans, over the few benchmarks measured on one side only.
 func compare(base, head *results, pol policy) report {
-	thresholds := benchmath.DefaultThresholds
-	thresholds.CompareAlpha = pol.alpha
-	primary := primaryTime(base, head)
+	th := benchmath.DefaultThresholds
+	th.CompareAlpha = pol.alpha
+	byMedian := timedByMedian(base, head)
 	var rep report
-	var logSum float64
+	var logSum float64 // sum of log(head/base) over the time rows the geometric mean counts
 	for _, k := range head.keys {
 		c := classify(k.unit, pol.ignore)
-		if c == classTime && k.unit == "sec/op" && primary[benchmarkOf(k)] == "p50-ms" {
-			c = classIgnored // judged on its median instead
-		}
-		if c == classIgnored {
+		if c == classIgnored || k.unit == "sec/op" && byMedian[benchmarkOf(k)] {
 			continue
 		}
 		baseValues, ok := base.values[k]
@@ -218,45 +318,15 @@ func compare(base, head *results, pol policy) report {
 			rep.added = appendName(rep.added, k)
 			continue
 		}
-		bs := benchmath.NewSample(append([]float64(nil), baseValues...), &thresholds)
-		hs := benchmath.NewSample(append([]float64(nil), head.values[k]...), &thresholds)
-		cmp := benchmath.AssumeNothing.Compare(bs, hs)
-		r := row{
-			key:   k,
-			class: c,
-			base:  benchmath.AssumeNothing.Summary(bs, 0.95),
-			head:  benchmath.AssumeNothing.Summary(hs, 0.95),
-			nBase: len(bs.Values),
-			nHead: len(hs.Values),
-			p:     cmp.P,
-		}
-		r.warnings = append(r.warnings, cmp.Warnings...)
-		r.delta = change(r.base.Center, r.head.Center)
-		switch {
-		case r.nBase < pol.minSamples || r.nHead < pol.minSamples:
-			r.verdict = tooFew
-		case cmp.P >= pol.alpha || r.delta == 0:
-			r.verdict = unchanged
-		case r.delta < 0:
-			r.verdict = improved
-		case beyond(bs.Values, hs.Values, pol.threshold(c), pol.alpha):
-			r.verdict = regression
-		case r.delta > pol.threshold(c):
-			r.verdict = suspect
-		default:
-			r.verdict = slower
-		}
+		r := judge(k, c, baseValues, head.values[k], pol, &th)
 		rep.rows = append(rep.rows, r)
-		if isPrimaryTime(k, primary) && r.verdict != tooFew && r.base.Center > 0 && r.head.Center > 0 {
+		if (k.unit == "sec/op" || k.unit == "p50-ms") && r.verdict != tooFew && r.base.Center > 0 && r.head.Center > 0 {
 			logSum += math.Log(r.head.Center / r.base.Center)
 			rep.geoN++
 		}
 	}
 	for _, k := range base.keys {
-		if classify(k.unit, pol.ignore) == classIgnored {
-			continue
-		}
-		if _, ok := head.values[k]; !ok {
+		if _, ok := head.values[k]; !ok && classify(k.unit, pol.ignore) != classIgnored {
 			rep.removed = appendName(rep.removed, k)
 		}
 	}
@@ -267,34 +337,88 @@ func compare(base, head *results, pol policy) report {
 	return rep
 }
 
-// beyond reports whether the head is confidently worse than the base by more
-// than threshold: a one-sided U test of the head against the base values
-// grown by the threshold. A noisy result whose median merely lands past the
-// threshold, as a tail latency on a shared disk can, does not pass it; a
-// real slowdown well past the threshold does.
+// judge compares the values of key k, of class c, on the base and on the
+// head, and decides the verdict.
+//
+// The summaries are benchstat's: the median of each side and its 95%
+// confidence interval. The sides differ when a two-sided Mann-Whitney U test
+// gives p < pol.alpha; a test that cannot run, as when every value is
+// equal, gives p = 1. The verdicts, in the order they are tried: tooFew
+// under pol.minSamples values on a side; unchanged when the sides do not
+// differ or have equal medians; improved when the head's median is lower;
+// regression when the head is confidently worse than the base grown by the
+// threshold of c (see beyond); suspect when only its median is past that
+// threshold; slower otherwise.
+//
+// Requires: base and head are non-empty, and th carries pol.alpha.
+// Guarantees: base and head are left as they are: the samples sort copies.
+// Concurrency: shares nothing but th, which it only reads.
+//
+// Time: O(u(s)) | Space: O(u(s)), where s is the larger of len(base) and
+// len(head), and u(s) bounds the time and the memory of one U test on two
+// samples of s values (go-moremath): O(s log s) to rank them, plus O(s⁴) for
+// the exact distribution of U while both have at most 50 values (25 with
+// ties). A gate's rounds give s = 6 to 8.
+func judge(k key, c class, base, head []float64, pol policy, th *benchmath.Thresholds) row {
+	bs := benchmath.NewSample(append([]float64(nil), base...), th)
+	hs := benchmath.NewSample(append([]float64(nil), head...), th)
+	cmp := benchmath.AssumeNothing.Compare(bs, hs)
+	r := row{
+		key:   k,
+		class: c,
+		base:  benchmath.AssumeNothing.Summary(bs, 0.95),
+		head:  benchmath.AssumeNothing.Summary(hs, 0.95),
+		nBase: len(bs.Values),
+		nHead: len(hs.Values),
+		p:     cmp.P,
+	}
+	r.delta = change(r.base.Center, r.head.Center)
+	limit := pol.threshold(c)
+	switch {
+	case r.nBase < pol.minSamples || r.nHead < pol.minSamples:
+		r.verdict = tooFew
+	case r.p >= pol.alpha || r.delta == 0:
+		r.verdict = unchanged
+	case r.delta < 0:
+		r.verdict = improved
+	case beyond(bs.Values, hs.Values, limit, pol.alpha):
+		r.verdict = regression
+	case r.delta > limit:
+		r.verdict = suspect
+	default:
+		r.verdict = slower
+	}
+	return r
+}
+
+// beyond reports whether head is confidently worse than base by more than
+// threshold: a one-sided Mann-Whitney U test, at level alpha, of the base
+// values grown by the threshold against the head values. A noisy result
+// whose median merely lands past the threshold, as a tail latency on a
+// shared disk can, does not pass it; a real slowdown well past the
+// threshold does.
+//
+// Errors: none returned. A test that cannot run (every value equal, or a
+// side without values, which judge never passes) means not worse.
+// Concurrency: shares nothing.
+//
+// Time: O(u(s)) | Space: O(u(s)), where s is the larger of len(base) and
+// len(head) and u(s) bounds the time and the memory of the U test (see
+// judge).
 func beyond(base, head []float64, threshold, alpha float64) bool {
 	grown := make([]float64, len(base))
 	for i, v := range base {
 		grown[i] = v * (1 + threshold)
 	}
 	res, err := stats.MannWhitneyUTest(grown, head, stats.LocationLess)
-	if err != nil { // every value equal: not worse
+	if err != nil {
 		return false
 	}
 	return res.P < alpha
 }
 
-// isPrimaryTime reports whether k is the time a benchmark is judged in, so the
-// geometric mean counts every benchmark once.
-func isPrimaryTime(k key, primary map[key]string) bool {
-	want := primary[benchmarkOf(k)]
-	if want == "" {
-		want = "sec/op"
-	}
-	return k.unit == want
-}
-
-// change returns head/base - 1, treating growth from zero as infinite.
+// change returns head/base - 1, the relative change from base to head: 0
+// when they are equal, zero included, and +Inf for growth from zero.
 func change(base, head float64) float64 {
 	if base == head {
 		return 0
@@ -305,24 +429,27 @@ func change(base, head float64) float64 {
 	return head/base - 1
 }
 
-// appendName records a benchmark once, whatever the number of its units.
+// appendName appends the benchmark k measures to keys unless keys holds it
+// already, so a benchmark is listed once whatever the number of its units.
+//
+// Time: O(a) | Space: O(1) amortized, where a is len(keys).
 func appendName(keys []key, k key) []key {
-	k.unit = ""
-	for _, have := range keys {
-		if have == k {
-			return keys
-		}
+	if k = benchmarkOf(k); slices.Contains(keys, k) {
+		return keys
 	}
 	return append(keys, k)
 }
 
+// String names k in the reports: the last element of its package path and
+// its benchmark name ("gitrepo PutTx"), or the name alone for a result with
+// no pkg line before it. The unit is left out: both reports show it in a
+// column of its own.
+//
+// Time: O(l) | Space: O(l), where l is the length of the name returned.
 func (k key) String() string {
-	pkg := k.pkg
-	if i := strings.LastIndexByte(pkg, '/'); i >= 0 {
-		pkg = pkg[i+1:]
-	}
+	pkg := k.pkg[strings.LastIndexByte(k.pkg, '/')+1:]
 	if pkg == "" {
 		return k.name
 	}
-	return fmt.Sprintf("%s %s", pkg, k.name)
+	return pkg + " " + k.name
 }

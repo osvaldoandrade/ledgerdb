@@ -28,19 +28,63 @@
 //
 // The exit status is 0 without regressions, 1 with regressions and 2 on
 // errors.
+//
+// scripts/bench-gate.sh builds and runs it, on a developer's machine and in
+// the performance gate of bench.yml, which runs its tests first. The text
+// report goes to the job log and the Markdown report of -summary to the job
+// summary, where pull requests show it: their text is part of the tool's
+// contract, with the flags, the exit status and the verdicts. main.go holds
+// the command line, gate.go the reading and the statistics, report.go the
+// two reports.
+//
+// Errors: a file that cannot be read or parsed, two files without a
+// benchmark in common or without a result to judge, and a report that cannot
+// be written end the command with status 2, after "benchgate: <error>" on
+// standard error; a bad flag or a count of files other than two prints the
+// usage instead.
+// Concurrency: one goroutine; the only package-level values, a compiled
+// pattern and a table, are read-only.
+// Why a module of its own: golang.org/x/perf and go-moremath stay out of the
+// requirements of the main module, which are LedgerDB's. Why no
+// context.Context: the command reads two local files once and exits, so
+// there is nothing to cancel but the process.
 package main
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 )
 
+// main runs the command with the arguments of the process and exits with the
+// status run returns.
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// run is the command line: it reads the flags in args, judges the head file
+// against the base file, writes the text report to stdout and, with
+// -summary, appends the Markdown report to a file. It returns the exit
+// status: 0 without a regression, 1 with one, 2 on any error, even after a
+// report was written.
+//
+// The thresholds are percents on the command line (-time 10) and fractions
+// in the policy (0.10), the form of the relative changes they bound.
+//
+// Errors go to stderr, not to the caller: for a flag the flag package
+// rejects, its message and the usage; the usage alone for -h and for a count
+// of files other than two; otherwise "benchgate: " and the error of load,
+// writeText or appendMarkdown as it is, or the refusal of two files without
+// a benchmark in common or without a result with enough samples, which would
+// pass the gate without measuring anything.
+// Concurrency: one goroutine; nothing shared but the writers.
+//
+// Time: O(b + c + R) | Space: O(n + R), where b is the size of the two
+// files, n the number of values they hold, c the cost of compare and R the
+// size of the reports.
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("benchgate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -58,22 +102,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		errs.printf("usage: benchgate [flags] base.txt head.txt\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
+	fail := func(err error) int {
+		errs.printf("benchgate: %v\n", err)
 		return 2
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2 // the flag package has printed the usage, after the error of a bad flag
 	}
 	if fs.NArg() != 2 {
 		fs.Usage()
-		return 2
-	}
-
-	base, err := load(fs.Arg(0))
-	if err != nil {
-		errs.printf("benchgate: %v\n", err)
-		return 2
-	}
-	head, err := load(fs.Arg(1))
-	if err != nil {
-		errs.printf("benchgate: %v\n", err)
 		return 2
 	}
 	pol := policy{
@@ -90,23 +127,27 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	rep := compare(base, head, pol)
-	if len(rep.rows) == 0 {
-		errs.printf("benchgate: the two result sets have no benchmark in common\n")
-		return 2
+	base, err := load(fs.Arg(0))
+	if err != nil {
+		return fail(err)
 	}
-	if rep.judged() == 0 {
-		errs.printf("benchgate: no result has %d samples on each side; run more rounds\n", pol.minSamples)
-		return 2
+	head, err := load(fs.Arg(1))
+	if err != nil {
+		return fail(err)
+	}
+	rep := compare(base, head, pol)
+	switch {
+	case len(rep.rows) == 0:
+		return fail(errors.New("the two result sets have no benchmark in common"))
+	case rep.judged() == 0:
+		return fail(fmt.Errorf("no result has %d samples on each side; run more rounds", pol.minSamples))
 	}
 	if err := writeText(stdout, rep, pol); err != nil {
-		errs.printf("benchgate: %v\n", err)
-		return 2
+		return fail(err)
 	}
 	if *summary != "" {
 		if err := appendMarkdown(*summary, rep, pol, *title, *context); err != nil {
-			errs.printf("benchgate: %v\n", err)
-			return 2
+			return fail(err)
 		}
 	}
 	if rep.failed() {
@@ -115,6 +156,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// appendMarkdown appends the Markdown report to the file at path, creating
+// it (mode 0644, less the umask) when it does not exist. Why append: the
+// file is usually $GITHUB_STEP_SUMMARY, which gathers the summaries of a
+// whole job, and bench-gate.sh and bench.yml add their notes after the
+// report.
+//
+// Guarantees: the file is closed on every path; what it held is kept.
+// Errors: the open's (it names the path), the write's or the close's, as
+// they are; when the write fails, its error wins over the close's.
+// Concurrency: one goroutine; two processes appending to one file at once
+// may interleave their reports.
+//
+// Time: O(R) | Space: O(r), those of writeMarkdown, where R is the size of
+// the report and r the number of rows.
 func appendMarkdown(path string, rep report, pol policy, title, context string) error {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
