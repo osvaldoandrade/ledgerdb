@@ -1,6 +1,6 @@
 {
   "name": "@osvaldoandrade/ledgerdb",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "LedgerDB TypeScript SDK (CLI bridge).",
   "license": "MIT",
   "repository": {

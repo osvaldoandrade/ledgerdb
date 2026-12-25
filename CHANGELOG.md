@@ -7,6 +7,29 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+## v0.3.2 — 2026-12-25
+
+### Upgrading from v0.3.1
+
+Replace the binary or update the npm package. The repository format and the
+sidecar schema are those of v0.3.1: repositories and sidecars need nothing.
+A caller of the CLI can notice three changes, listed under **Storage
+contract** below:
+
+- Invalid input exits 2 with kind `validation`, as the
+  [CLI reference](https://github.com/osvaldoandrade/ledgerdb/wiki/SDK-CLI-Reference)
+  documents: a payload or patch that is not JSON, a JSON Patch that does
+  not apply, and usage mistakes (an unknown command, subcommand, flag or
+  flag value, a stray argument, a missing flag or input). They exited 1
+  (`internal`), except an unknown subcommand, which printed help, and a
+  stray argument, which was ignored, both with exit 0. Code that checks for
+  exit 1 or kind `internal` in these cases must check for 2 or
+  `validation`.
+- `ledgerdb doctor` exits 1 (warn) for an amend repository with a remote,
+  which cannot sync updates.
+- The TypeScript SDK's `log()` returns a document's whole history instead of
+  its newest 100 transactions. `logPage()` returns one page.
+
 ### Added
 
 - **The CLI reference is generated from the commands themselves.**
