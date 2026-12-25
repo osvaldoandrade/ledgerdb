@@ -16,7 +16,7 @@
 #   TypeScript SDK
 #                builds packages/sdk-typescript from its lockfile with the
 #                TypeScript release it pins, so a compiler update cannot break
-#                the SDK unnoticed.
+#                the SDK unnoticed, and runs its tests against the build.
 #   release build
 #                scripts/release-build.sh with a made-up version: the six
 #                binaries, SHA256SUMS.txt and the SBOMs a release would get,
@@ -238,6 +238,9 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Build
         run: npm run build
+      # The client tests run the build against a stand-in for the CLI.
+      - name: Test
+        run: npm test
 
   release-build:
     name: release build

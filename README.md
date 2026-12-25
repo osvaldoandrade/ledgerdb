@@ -247,6 +247,8 @@ Releases are produced by [`.github/workflows/release.yml`](.github/workflows/rel
 
 The npm package carries no binary: on install it downloads the one for its platform from the GitHub Release and checks it against `SHA256SUMS.txt`. A failed npm publish can therefore be retried on its own, without rebuilding the release: run `gh workflow run npm-publish.yml --ref vX.Y.Z`. [Verifying a release](#verifying-a-release) shows how to check the provenance, checksums, SBOMs and npm package. The install script (`install.sh`) builds from source and does not use releases.
 
+The TypeScript SDK in [`packages/sdk-typescript`](packages/sdk-typescript) downloads, on install, the CLI release of its own version. The pull request that adds a release to `CHANGELOG.md` therefore also bumps the SDK (`npm version X.Y.Z --no-git-tag-version` in that directory); a test fails until the two match.
+
 The pre-v1.0 caveat applies while the series is still `0.x`: minor releases may include breaking changes. When they do, the release notes call them out explicitly and link migration guidance, and the change goes through the deprecation flow on [Deprecation Policy](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-Deprecation) wherever feasible. [v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1) is the canonical statement of what v1.0 will freeze and what stays mutable. Once v1.0 is tagged, LedgerDB adopts strict semantic versioning — major bumps for any change to a frozen surface, minor bumps for additive changes, patch bumps for behaviour-preserving fixes.
 
 ## License
