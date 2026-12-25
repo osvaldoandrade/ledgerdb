@@ -1,4 +1,4 @@
-package migrate
+package migrate_test
 
 import (
 	"context"
@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
 )
 
 type fakeApplier struct {
@@ -56,7 +58,7 @@ func TestStatusReportsApplyAndPending(t *testing.T) {
 	writeMigration(t, filepath.Join(repo, "migrations"), "0002_orders.json", `{"collection":"orders","schema":{"type":"object"}}`)
 
 	manifest := &fakeManifest{manifest: domain.Manifest{AppliedMigrations: []string{"0001_users"}}}
-	svc := NewService(&fakeApplier{}, manifest)
+	svc := migrate.NewService(&fakeApplier{}, manifest, filesystem.MigrationFiles{})
 
 	res, err := svc.Status(context.Background(), repo)
 	if err != nil {
@@ -77,9 +79,9 @@ func TestApplyRunsInOrderAndUpdatesManifest(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := NewService(applier, manifest)
+	svc := migrate.NewService(applier, manifest, filesystem.MigrationFiles{})
 
-	res, err := svc.Apply(context.Background(), repo, ApplyOptions{})
+	res, err := svc.Apply(context.Background(), repo, migrate.ApplyOptions{})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -107,9 +109,9 @@ func TestApplyIdempotent(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{manifest: domain.Manifest{AppliedMigrations: []string{"0001_users"}}}
-	svc := NewService(applier, manifest)
+	svc := migrate.NewService(applier, manifest, filesystem.MigrationFiles{})
 
-	res, err := svc.Apply(context.Background(), repo, ApplyOptions{})
+	res, err := svc.Apply(context.Background(), repo, migrate.ApplyOptions{})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -127,9 +129,9 @@ func TestApplyDryRunDoesNotMutate(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := NewService(applier, manifest)
+	svc := migrate.NewService(applier, manifest, filesystem.MigrationFiles{})
 
-	res, err := svc.Apply(context.Background(), repo, ApplyOptions{DryRun: true})
+	res, err := svc.Apply(context.Background(), repo, migrate.ApplyOptions{DryRun: true})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -152,9 +154,9 @@ func TestApplyTargetTruncates(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := NewService(applier, manifest)
+	svc := migrate.NewService(applier, manifest, filesystem.MigrationFiles{})
 
-	res, err := svc.Apply(context.Background(), repo, ApplyOptions{Target: 2})
+	res, err := svc.Apply(context.Background(), repo, migrate.ApplyOptions{Target: 2})
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
@@ -170,10 +172,10 @@ func TestApplyRejectsUnknownTarget(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_a.json", `{"collection":"a","schema":{"type":"object"}}`)
 
-	svc := NewService(&fakeApplier{}, &fakeManifest{})
-	_, err := svc.Apply(context.Background(), repo, ApplyOptions{Target: 99})
-	if !errors.Is(err, ErrTargetNotFound) {
-		t.Fatalf("expected ErrTargetNotFound, got %v", err)
+	svc := migrate.NewService(&fakeApplier{}, &fakeManifest{}, filesystem.MigrationFiles{})
+	_, err := svc.Apply(context.Background(), repo, migrate.ApplyOptions{Target: 99})
+	if !errors.Is(err, migrate.ErrTargetNotFound) {
+		t.Fatalf("expected migrate.ErrTargetNotFound, got %v", err)
 	}
 }
 
@@ -181,16 +183,16 @@ func TestDiscoverRejectsInvalidFilenames(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "bogus.json", `{}`)
 
-	svc := NewService(&fakeApplier{}, &fakeManifest{})
+	svc := migrate.NewService(&fakeApplier{}, &fakeManifest{}, filesystem.MigrationFiles{})
 	_, err := svc.Status(context.Background(), repo)
-	if !errors.Is(err, ErrInvalidMigrationName) {
-		t.Fatalf("expected ErrInvalidMigrationName, got %v", err)
+	if !errors.Is(err, migrate.ErrInvalidMigrationName) {
+		t.Fatalf("expected migrate.ErrInvalidMigrationName, got %v", err)
 	}
 }
 
 func TestStatusOnMissingMigrationsDir(t *testing.T) {
 	repo := t.TempDir()
-	svc := NewService(&fakeApplier{}, &fakeManifest{})
+	svc := migrate.NewService(&fakeApplier{}, &fakeManifest{}, filesystem.MigrationFiles{})
 
 	res, err := svc.Status(context.Background(), repo)
 	if err != nil {

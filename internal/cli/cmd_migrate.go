@@ -42,7 +42,7 @@ func newMigrateCmd(opts *RootOptions) *cobra.Command {
 func buildMigrateService(opts *RootOptions) (*migrateapp.Service, *gitrepo.Store) {
 	store := newGitStore(opts)
 	collectionSvc := collectionapp.NewService(store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
-	migrateSvc := migrateapp.NewService(collectionSvc, manifestStoreAdapter{store: store})
+	migrateSvc := migrateapp.NewService(collectionSvc, manifestStoreAdapter{store: store}, filesystem.MigrationFiles{})
 	return migrateSvc, store
 }
 

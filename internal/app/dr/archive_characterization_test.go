@@ -1,10 +1,12 @@
-package dr
+package dr_test
 
 // Characterization tests of the backup archive (work package C5 of
-// docs/refactor/PLAN.md). They pin what BackupService writes today, byte for
-// byte wherever the bytes are deterministic, before the tar, gzip and file
-// handling of this package moves behind ports into an adapter (S2) and its
-// structure and comments are rewritten (P4).
+// docs/refactor/PLAN.md). They pin what BackupService writes, byte for byte
+// wherever the bytes are deterministic. Since S2 the tar, gzip and file
+// handling live behind ports in internal/infra/backupfile, so these tests
+// build the services with that adapter, as the CLI does; the tests that need
+// the adapter's own seams (the steps of writing the archive file, the size
+// check of a copy) moved there with it.
 //
 // Every identifier of the characterization files starts with "char" so they
 // merge without duplicate declarations with any other test file of the
@@ -31,6 +33,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 )
 
@@ -209,12 +212,12 @@ var charSentinels = []struct {
 	name string
 	err  error
 }{
-	{"ErrInvalidBackup", ErrInvalidBackup},
-	{"ErrIntegrityFailed", ErrIntegrityFailed},
-	{"ErrSidecarPathRequired", ErrSidecarPathRequired},
-	{"ErrTruncateThresholdRequired", ErrTruncateThresholdRequired},
-	{"ErrTruncateConfirmation", ErrTruncateConfirmation},
-	{"ErrInvalidThreshold", ErrInvalidThreshold},
+	{"ErrInvalidBackup", dr.ErrInvalidBackup},
+	{"ErrIntegrityFailed", dr.ErrIntegrityFailed},
+	{"ErrSidecarPathRequired", dr.ErrSidecarPathRequired},
+	{"ErrTruncateThresholdRequired", dr.ErrTruncateThresholdRequired},
+	{"ErrTruncateConfirmation", dr.ErrTruncateConfirmation},
+	{"ErrInvalidThreshold", dr.ErrInvalidThreshold},
 	{"paths.ErrRepoPathRequired", paths.ErrRepoPathRequired},
 	{"chain.ErrDecode", chain.ErrDecode},
 	{"chain.ErrDuplicateHash", chain.ErrDuplicateHash},
@@ -531,12 +534,12 @@ func TestCharSentinelsAndConstants(t *testing.T) {
 		err  error
 		want string
 	}{
-		{ErrInvalidBackup, "invalid backup archive"},
-		{ErrIntegrityFailed, "restored repository failed integrity verification"},
-		{ErrSidecarPathRequired, "including the sidecar requires its path (--sidecar-path)"},
-		{ErrTruncateThresholdRequired, "truncate threshold is required (--before)"},
-		{ErrTruncateConfirmation, "truncate records a plan and safety branches (no data is removed); pass --yes to confirm or --dry-run to preview"},
-		{ErrInvalidThreshold, "invalid truncate threshold"},
+		{dr.ErrInvalidBackup, "invalid backup archive"},
+		{dr.ErrIntegrityFailed, "restored repository failed integrity verification"},
+		{dr.ErrSidecarPathRequired, "including the sidecar requires its path (--sidecar-path)"},
+		{dr.ErrTruncateThresholdRequired, "truncate threshold is required (--before)"},
+		{dr.ErrTruncateConfirmation, "truncate records a plan and safety branches (no data is removed); pass --yes to confirm or --dry-run to preview"},
+		{dr.ErrInvalidThreshold, "invalid truncate threshold"},
 	}
 	for i, tc := range texts {
 		if tc.err.Error() != tc.want {
@@ -549,15 +552,15 @@ func TestCharSentinelsAndConstants(t *testing.T) {
 		}
 	}
 
-	if BackupFormatVersion != 2 || BackupFormatV1 != 1 {
-		t.Errorf("format versions = %d and %d, want 2 and 1", BackupFormatVersion, BackupFormatV1)
+	if dr.BackupFormatVersion != 2 || dr.BackupFormatV1 != 1 {
+		t.Errorf("format versions = %d and %d, want 2 and 1", dr.BackupFormatVersion, dr.BackupFormatV1)
 	}
 	names := map[string]string{
-		"BackupManifestName":     BackupManifestName,
-		"BackupBundleName":       BackupBundleName,
-		"BackupRepoManifestName": BackupRepoManifestName,
-		"BackupRepoDir":          BackupRepoDir,
-		"SidecarDirName":         SidecarDirName,
+		"BackupManifestName":     dr.BackupManifestName,
+		"BackupBundleName":       dr.BackupBundleName,
+		"BackupRepoManifestName": dr.BackupRepoManifestName,
+		"BackupRepoDir":          dr.BackupRepoDir,
+		"SidecarDirName":         dr.SidecarDirName,
 	}
 	want := map[string]string{
 		"BackupManifestName":     "backup.json",
@@ -593,10 +596,10 @@ func TestCharDataTypeShapes(t *testing.T) {
 		}
 		return b.String()
 	}
-	got := shape(BackupOptions{}) + shape(BackupResult{}) + shape(BackupFile{}) + shape(BackupManifest{}) +
-		shape(RestoreOptions{}) + shape(RestoreResult{}) + shape(BackupVerifyResult{}) +
-		shape(TruncateOptions{}) + shape(TruncatePlan{}) + shape(TruncateStreamPlan{}) +
-		shape(TruncateExecution{}) + shape(TruncateResult{})
+	got := shape(dr.BackupOptions{}) + shape(dr.BackupResult{}) + shape(dr.BackupFile{}) + shape(dr.BackupManifest{}) +
+		shape(dr.RestoreOptions{}) + shape(dr.RestoreResult{}) + shape(dr.BackupVerifyResult{}) +
+		shape(dr.TruncateOptions{}) + shape(dr.TruncatePlan{}) + shape(dr.TruncateStreamPlan{}) +
+		shape(dr.TruncateExecution{}) + shape(dr.TruncateResult{})
 	const want = "BackupOptions\n" +
 		"  OutputPath string\n" +
 		"  IncludeSidecar bool\n" +
@@ -687,8 +690,8 @@ func TestCharDataTypeShapes(t *testing.T) {
 // files of collections/ and migrations/ in directory walk order, the sidecar,
 // backup.json last), every byte of backup.json, the tar header of every entry,
 // the whole uncompressed tar stream, the gzip framing, the result and what the
-// ports were asked to do. S2 moves all of this into an adapter: an archive it
-// writes must not differ from one written today.
+// ports were asked to do. Since S2 the adapter writes all of this: an archive
+// it writes must not differ from one written before.
 func TestCharBackupArchiveLayout(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -744,8 +747,8 @@ func TestCharBackupArchiveLayout(t *testing.T) {
 			var calls []string
 			bundler := &charBundler{payload: []byte(charBundlePayload), log: &calls}
 			snapshotter := &charSnapshotter{payload: []byte(charSidecarPayload), log: &calls}
-			svc := NewBackupService(bundler, snapshotter, fakeClock{now: charClockTime})
-			opts := BackupOptions{OutputPath: out, LedgerDBVersion: charVersion}
+			svc := newBackupService(bundler, snapshotter, fakeClock{now: charClockTime})
+			opts := dr.BackupOptions{OutputPath: out, LedgerDBVersion: charVersion}
 			if tc.sidecar {
 				opts.IncludeSidecar = true
 				opts.SidecarPath = sidecarPath
@@ -760,7 +763,7 @@ func TestCharBackupArchiveLayout(t *testing.T) {
 				t.Fatalf("created at = %v, want %v in UTC", result.CreatedAt, charCreatedAt)
 			}
 			result.CreatedAt = time.Time{}
-			wantResult := BackupResult{
+			wantResult := dr.BackupResult{
 				OutputPath:      out,
 				BundleSize:      20,
 				BundleHash:      charBundleSHA256,
@@ -823,7 +826,7 @@ func TestCharBackupArchiveLayout(t *testing.T) {
 			}
 
 			// backup.json describes the bytes that were archived.
-			var manifest BackupManifest
+			var manifest dr.BackupManifest
 			if err := json.Unmarshal(archive.data(t, "backup.json"), &manifest); err != nil {
 				t.Fatalf("parse backup.json: %v", err)
 			}
@@ -896,7 +899,7 @@ func TestCharBackupDefaultNameAndTimes(t *testing.T) {
 	clock := &charTickingClock{now: time.Date(2026, 3, 4, 23, 59, 59, 500_000_000, time.FixedZone("EET", 2*60*60))}
 	wantCreatedAt := time.Date(2026, 3, 4, 21, 59, 59, 500_000_000, time.UTC)
 	bundler := &charBundler{payload: []byte(charBundlePayload)}
-	result, err := NewBackupService(bundler, nil, clock).Backup(context.Background(), "ledger", BackupOptions{OutputPath: " \t"})
+	result, err := newBackupService(bundler, nil, clock).Backup(context.Background(), "ledger", dr.BackupOptions{OutputPath: " \t"})
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
@@ -931,8 +934,8 @@ func TestCharBackupDefaultNameAndTimes(t *testing.T) {
 
 	// A relative output path, with blanks around it, in directories that do
 	// not exist yet.
-	result, err = NewBackupService(bundler, nil, clock).Backup(context.Background(), "ledger",
-		BackupOptions{OutputPath: "  " + filepath.Join("out", "nested", "b.tgz") + "  "})
+	result, err = newBackupService(bundler, nil, clock).Backup(context.Background(), "ledger",
+		dr.BackupOptions{OutputPath: "  " + filepath.Join("out", "nested", "b.tgz") + "  "})
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
@@ -973,8 +976,8 @@ func TestCharBackupReplacesPreviousArchiveByRename(t *testing.T) {
 		t.Skipf("hard links are not available in %s: %v", outDir, err)
 	}
 
-	svc := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
-	if _, err := svc.Backup(context.Background(), charWriteRepo(t), BackupOptions{OutputPath: out}); err != nil {
+	svc := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
+	if _, err := svc.Backup(context.Background(), charWriteRepo(t), dr.BackupOptions{OutputPath: out}); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 
@@ -1003,7 +1006,7 @@ func TestCharBackupReplacesPreviousArchiveByRename(t *testing.T) {
 // snapshot: sidecar/<base name of the path given>, or sidecar/index.db when
 // the base name is not a safe single path element. It also pins that the
 // snapshotter receives the path with surrounding blanks removed and not made
-// absolute. The name is computed next to the tar code that S2 moves.
+// absolute. The name is a rule of the use case, which the adapter applies.
 func TestCharBackupSidecarEntryName(t *testing.T) {
 	type sidecarCase struct {
 		name        string
@@ -1030,8 +1033,8 @@ func TestCharBackupSidecarEntryName(t *testing.T) {
 			charIsolateTemp(t)
 			out := filepath.Join(t.TempDir(), "b.tgz")
 			snapshotter := &charSnapshotter{payload: []byte(charSidecarPayload)}
-			svc := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, snapshotter, fakeClock{now: charClockTime})
-			_, err := svc.Backup(context.Background(), t.TempDir(), BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: tc.sidecarPath})
+			svc := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, snapshotter, fakeClock{now: charClockTime})
+			_, err := svc.Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: tc.sidecarPath})
 			if err != nil {
 				t.Fatalf("backup: %v", err)
 			}
@@ -1058,8 +1061,8 @@ func TestCharBackupSidecarOptions(t *testing.T) {
 		charIsolateTemp(t)
 		out := filepath.Join(t.TempDir(), "b.tgz")
 		snapshotter := &charSnapshotter{payload: []byte(charSidecarPayload)}
-		svc := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, snapshotter, fakeClock{now: charClockTime})
-		result, err := svc.Backup(context.Background(), t.TempDir(), BackupOptions{OutputPath: out, SidecarPath: "index.db"})
+		svc := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, snapshotter, fakeClock{now: charClockTime})
+		result, err := svc.Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out, SidecarPath: "index.db"})
 		if err != nil {
 			t.Fatalf("backup: %v", err)
 		}
@@ -1078,8 +1081,8 @@ func TestCharBackupSidecarOptions(t *testing.T) {
 	t.Run("no snapshotter is needed without the flag", func(t *testing.T) {
 		charIsolateTemp(t)
 		out := filepath.Join(t.TempDir(), "b.tgz")
-		svc := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
-		if _, err := svc.Backup(context.Background(), t.TempDir(), BackupOptions{OutputPath: out, SidecarPath: "index.db"}); err != nil {
+		svc := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
+		if _, err := svc.Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out, SidecarPath: "index.db"}); err != nil {
 			t.Fatalf("backup: %v", err)
 		}
 	})
@@ -1090,14 +1093,14 @@ func TestCharBackupSidecarOptions(t *testing.T) {
 		ctx := context.WithValue(context.Background(), ctxKey{}, "marker")
 		var gotCtx context.Context
 		var gotSrc, gotDst string
-		snapshot := SidecarSnapshotFunc(func(ctx context.Context, srcPath, dstPath string) error {
+		snapshot := dr.SidecarSnapshotFunc(func(ctx context.Context, srcPath, dstPath string) error {
 			gotCtx, gotSrc, gotDst = ctx, srcPath, dstPath
 			return os.WriteFile(dstPath, []byte(charSidecarPayload), 0o644)
 		})
 		out := filepath.Join(t.TempDir(), "b.tgz")
 		bundler := &charBundler{payload: []byte(charBundlePayload)}
-		svc := NewBackupService(bundler, snapshot, fakeClock{now: charClockTime})
-		if _, err := svc.Backup(ctx, t.TempDir(), BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: "index.db"}); err != nil {
+		svc := newBackupService(bundler, snapshot, fakeClock{now: charClockTime})
+		if _, err := svc.Backup(ctx, t.TempDir(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: "index.db"}); err != nil {
 			t.Fatalf("backup: %v", err)
 		}
 		if gotCtx.Value(ctxKey{}) != "marker" || gotSrc != "index.db" || gotDst != filepath.Join(filepath.Dir(bundler.bundlePath), "sidecar.db") {
@@ -1105,7 +1108,7 @@ func TestCharBackupSidecarOptions(t *testing.T) {
 		}
 
 		locked := errors.New("database is locked")
-		failing := SidecarSnapshotFunc(func(context.Context, string, string) error { return locked })
+		failing := dr.SidecarSnapshotFunc(func(context.Context, string, string) error { return locked })
 		if err := failing.SnapshotTo(ctx, "a", "b"); err != locked {
 			t.Fatalf("SnapshotTo returned %v, want the error of the function", err)
 		}
@@ -1121,29 +1124,29 @@ func TestCharBackupValidationErrors(t *testing.T) {
 		name          string
 		repoPath      string
 		noSnapshotter bool
-		opts          BackupOptions
+		opts          dr.BackupOptions
 		want          string
 		is            []error
 	}{
 		{name: "empty repository path", repoPath: "", want: "repo path is required", is: []error{paths.ErrRepoPathRequired}},
 		{
 			name: "blank repository path comes before the sidecar checks", repoPath: " \t", noSnapshotter: true,
-			opts: BackupOptions{IncludeSidecar: true},
+			opts: dr.BackupOptions{IncludeSidecar: true},
 			want: "repo path is required", is: []error{paths.ErrRepoPathRequired},
 		},
 		{
 			name: "sidecar without its path", repoPath: "repo",
-			opts: BackupOptions{IncludeSidecar: true},
-			want: "including the sidecar requires its path (--sidecar-path)", is: []error{ErrSidecarPathRequired},
+			opts: dr.BackupOptions{IncludeSidecar: true},
+			want: "including the sidecar requires its path (--sidecar-path)", is: []error{dr.ErrSidecarPathRequired},
 		},
 		{
 			name: "blank sidecar path comes before the missing snapshotter", repoPath: "repo", noSnapshotter: true,
-			opts: BackupOptions{IncludeSidecar: true, SidecarPath: " \t "},
-			want: "including the sidecar requires its path (--sidecar-path)", is: []error{ErrSidecarPathRequired},
+			opts: dr.BackupOptions{IncludeSidecar: true, SidecarPath: " \t "},
+			want: "including the sidecar requires its path (--sidecar-path)", is: []error{dr.ErrSidecarPathRequired},
 		},
 		{
 			name: "sidecar without a snapshotter", repoPath: "repo", noSnapshotter: true,
-			opts: BackupOptions{IncludeSidecar: true, SidecarPath: "index.db"},
+			opts: dr.BackupOptions{IncludeSidecar: true, SidecarPath: "index.db"},
 			want: "sidecar snapshotter not configured",
 		},
 	}
@@ -1153,9 +1156,9 @@ func TestCharBackupValidationErrors(t *testing.T) {
 			outDir := t.TempDir()
 			bundler := &charBundler{payload: []byte(charBundlePayload)}
 			snapshotter := &charSnapshotter{payload: []byte(charSidecarPayload)}
-			svc := NewBackupService(bundler, snapshotter, fakeClock{now: charClockTime})
+			svc := newBackupService(bundler, snapshotter, fakeClock{now: charClockTime})
 			if tc.noSnapshotter {
-				svc = NewBackupService(bundler, nil, fakeClock{now: charClockTime})
+				svc = newBackupService(bundler, nil, fakeClock{now: charClockTime})
 			}
 			repoPath := tc.repoPath
 			if repoPath == "repo" {
@@ -1165,7 +1168,7 @@ func TestCharBackupValidationErrors(t *testing.T) {
 
 			result, err := svc.Backup(context.Background(), repoPath, tc.opts)
 			charAssertErr(t, err, tc.want, tc.is...)
-			if result != (BackupResult{}) {
+			if result != (dr.BackupResult{}) {
 				t.Fatalf("a failed backup returned %+v", result)
 			}
 			if bundler.calls != 0 || snapshotter.calls != 0 {
@@ -1180,7 +1183,7 @@ func TestCharBackupValidationErrors(t *testing.T) {
 // charFailedBackup runs a backup that must fail over a previous archive and
 // checks what every failure guarantees: the zero result, the previous archive
 // untouched, no temporary file next to it and no staging directory left.
-func charFailedBackup(t *testing.T, ctx context.Context, opts BackupOptions, build func(repoDir, outDir string) *BackupService) error {
+func charFailedBackup(t *testing.T, ctx context.Context, opts dr.BackupOptions, build func(repoDir, outDir string) *dr.BackupService) error {
 	t.Helper()
 	tmp := charIsolateTemp(t)
 	repoDir := charWriteRepo(t)
@@ -1193,7 +1196,7 @@ func charFailedBackup(t *testing.T, ctx context.Context, opts BackupOptions, bui
 	if err == nil {
 		t.Fatal("expected the backup to fail")
 	}
-	if result != (BackupResult{}) {
+	if result != (dr.BackupResult{}) {
 		t.Fatalf("a failed backup returned %+v", result)
 	}
 	if previous, readErr := os.ReadFile(out); readErr != nil || string(previous) != "previous archive" {
@@ -1209,15 +1212,15 @@ func charFailedBackup(t *testing.T, ctx context.Context, opts BackupOptions, bui
 // "snapshot sidecar: "), that a bundle the port did not produce as a regular
 // file fails the backup, that a canceled context stops the copy, and that in
 // every case the previous archive survives with nothing left beside it. With
-// the archive behind a port in S2 these are the guarantees of the use case.
+// the archive behind a port since S2 these are the guarantees of the use case.
 func TestCharBackupPortFailures(t *testing.T) {
 	clock := fakeClock{now: charClockTime}
 
 	t.Run("bundler fails", func(t *testing.T) {
 		bundleErr := errors.New("git bundle: exit status 128")
 		snapshotter := &charSnapshotter{payload: []byte(charSidecarPayload)}
-		err := charFailedBackup(t, context.Background(), BackupOptions{IncludeSidecar: true, SidecarPath: "index.db"}, func(string, string) *BackupService {
-			return NewBackupService(&charBundler{err: bundleErr}, snapshotter, clock)
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{IncludeSidecar: true, SidecarPath: "index.db"}, func(string, string) *dr.BackupService {
+			return newBackupService(&charBundler{err: bundleErr}, snapshotter, clock)
 		})
 		if err != bundleErr {
 			t.Fatalf("error = %v, want the bundler's error itself", err)
@@ -1231,8 +1234,8 @@ func TestCharBackupPortFailures(t *testing.T) {
 	t.Run("sidecar snapshot fails", func(t *testing.T) {
 		snapshotErr := errors.New("database is locked")
 		bundler := &charBundler{payload: []byte(charBundlePayload)}
-		err := charFailedBackup(t, context.Background(), BackupOptions{IncludeSidecar: true, SidecarPath: "index.db"}, func(string, string) *BackupService {
-			return NewBackupService(bundler, &charSnapshotter{err: snapshotErr}, clock)
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{IncludeSidecar: true, SidecarPath: "index.db"}, func(string, string) *dr.BackupService {
+			return newBackupService(bundler, &charSnapshotter{err: snapshotErr}, clock)
 		})
 		charAssertErr(t, err, "snapshot sidecar: database is locked", snapshotErr)
 		if bundler.calls != 0 {
@@ -1242,8 +1245,8 @@ func TestCharBackupPortFailures(t *testing.T) {
 
 	t.Run("bundler reports success without a bundle", func(t *testing.T) {
 		bundler := &charBundler{stage: func(string) error { return nil }}
-		err := charFailedBackup(t, context.Background(), BackupOptions{}, func(string, string) *BackupService {
-			return NewBackupService(bundler, nil, clock)
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(string, string) *dr.BackupService {
+			return newBackupService(bundler, nil, clock)
 		})
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || pathErr.Op != "open" || pathErr.Path != bundler.bundlePath {
@@ -1255,8 +1258,8 @@ func TestCharBackupPortFailures(t *testing.T) {
 
 	t.Run("bundle is not a regular file", func(t *testing.T) {
 		bundler := &charBundler{stage: func(bundlePath string) error { return os.Mkdir(bundlePath, 0o755) }}
-		err := charFailedBackup(t, context.Background(), BackupOptions{}, func(string, string) *BackupService {
-			return NewBackupService(bundler, nil, clock)
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(string, string) *dr.BackupService {
+			return newBackupService(bundler, nil, clock)
 		})
 		charAssertErr(t, err, "cannot archive "+bundler.bundlePath+": not a regular file")
 	})
@@ -1264,99 +1267,11 @@ func TestCharBackupPortFailures(t *testing.T) {
 	t.Run("context is canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		err := charFailedBackup(t, ctx, BackupOptions{}, func(string, string) *BackupService {
-			return NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, clock)
+		err := charFailedBackup(t, ctx, dr.BackupOptions{}, func(string, string) *dr.BackupService {
+			return newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, clock)
 		})
 		// The fakes ignore the context: the copy into the archive stops.
 		charAssertErr(t, err, "archive repo.bundle: context canceled", context.Canceled)
-	})
-}
-
-// charIncompressible returns n bytes that deflate cannot shrink, the same on
-// every run.
-func charIncompressible(n int) []byte {
-	out := make([]byte, n)
-	state := uint64(0x9e3779b97f4a7c15)
-	for i := range out {
-		state ^= state << 13
-		state ^= state >> 7
-		state ^= state << 17
-		out[i] = byte(state >> 32)
-	}
-	return out
-}
-
-// TestCharBackupArchiveFileFailures pins the error of every step of writing
-// the archive file (create the temporary file, write, flush, sync, close) and
-// that each wraps its cause, leaves the previous archive alone and removes the
-// temporary file. The temporary file is created in the directory of the
-// destination and named <destination>.*.tmp. These steps are the "temp file
-// then rename" contract an archive port has to keep when S2 moves them.
-func TestCharBackupArchiveFileFailures(t *testing.T) {
-	clock := fakeClock{now: charClockTime}
-	small := func() *BackupService {
-		return NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, clock)
-	}
-
-	t.Run("temporary file cannot be created", func(t *testing.T) {
-		createErr := errors.New("no inodes left")
-		var gotDir, gotPattern, wantDir string
-		err := charFailedBackup(t, context.Background(), BackupOptions{}, func(_, outDir string) *BackupService {
-			wantDir = outDir
-			svc := small()
-			svc.createTemp = func(dir, pattern string) (archiveFile, error) {
-				gotDir, gotPattern = dir, pattern
-				return nil, createErr
-			}
-			return svc
-		})
-		charAssertErr(t, err, "create backup temp file: no inodes left", createErr)
-		if gotDir != wantDir || gotPattern != "backup.tar.gz.*.tmp" {
-			t.Fatalf("temporary file asked in %q as %q, want %q and backup.tar.gz.*.tmp", gotDir, gotPattern, wantDir)
-		}
-	})
-
-	t.Run("write fails while entries are streamed", func(t *testing.T) {
-		// More incompressible data than the write buffer holds, so the
-		// buffer is flushed, and fails, while the bundle is being copied.
-		payload := charIncompressible(3 * archiveWriteBuffer)
-		err := charFailedBackup(t, context.Background(), BackupOptions{}, func(string, string) *BackupService {
-			svc := NewBackupService(&charBundler{payload: payload}, nil, clock)
-			svc.createTemp = faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = archiveWriteBuffer + 1 })
-			return svc
-		})
-		charAssertErr(t, err, "archive repo.bundle: injected write failure: no space left on device")
-	})
-
-	t.Run("write fails when the stream is flushed", func(t *testing.T) {
-		// A small archive reaches the file in one write, after the tar and
-		// gzip streams were finished in memory.
-		err := charFailedBackup(t, context.Background(), BackupOptions{}, func(string, string) *BackupService {
-			svc := small()
-			svc.createTemp = faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = 64 })
-			return svc
-		})
-		charAssertErr(t, err, "write backup archive: injected write failure: no space left on device")
-	})
-
-	t.Run("sync fails", func(t *testing.T) {
-		syncErr := errors.New("injected EIO on fsync")
-		err := charFailedBackup(t, context.Background(), BackupOptions{}, func(string, string) *BackupService {
-			svc := small()
-			svc.createTemp = faultyCreateTemp(func(f *faultyFile) { f.syncErr = syncErr })
-			return svc
-		})
-		charAssertErr(t, err, "sync backup archive: injected EIO on fsync", syncErr)
-	})
-
-	t.Run("close fails", func(t *testing.T) {
-		closeErr := errors.New("injected EDQUOT on close")
-		err := charFailedBackup(t, context.Background(), BackupOptions{}, func(string, string) *BackupService {
-			svc := small()
-			svc.createTemp = faultyCreateTemp(func(f *faultyFile) { f.closeErr = closeErr })
-			return svc
-		})
-		charAssertErr(t, err, "close backup archive: injected EDQUOT on close", closeErr)
 	})
 }
 
@@ -1377,8 +1292,8 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 		if err := os.Mkdir(out, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		_, err := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, clock).
-			Backup(context.Background(), charWriteRepo(t), BackupOptions{OutputPath: out})
+		_, err := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, clock).
+			Backup(context.Background(), charWriteRepo(t), dr.BackupOptions{OutputPath: out})
 		var linkErr *os.LinkError
 		if !errors.As(err, &linkErr) || linkErr.Op != "rename" || linkErr.New != out {
 			t.Fatalf("error = %v, want a rename error onto %s", err, out)
@@ -1389,7 +1304,7 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 		if want := "move backup archive into place: " + linkErr.Error(); err.Error() != want {
 			t.Fatalf("error text:\n got: %s\nwant: %s", err.Error(), want)
 		}
-		if errors.Is(err, ErrInvalidBackup) {
+		if errors.Is(err, dr.ErrInvalidBackup) {
 			t.Fatalf("%v must not be an invalid backup error", err)
 		}
 		charAssertDir(t, outDir, "taken")
@@ -1402,8 +1317,8 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 		parent := filepath.Join(outDir, "file")
 		charWriteFile(t, parent, "not a directory")
 		bundler := &charBundler{payload: []byte(charBundlePayload)}
-		_, err := NewBackupService(bundler, nil, clock).
-			Backup(context.Background(), charWriteRepo(t), BackupOptions{OutputPath: filepath.Join(parent, "backup.tar.gz")})
+		_, err := newBackupService(bundler, nil, clock).
+			Backup(context.Background(), charWriteRepo(t), dr.BackupOptions{OutputPath: filepath.Join(parent, "backup.tar.gz")})
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || pathErr.Op != "mkdir" || pathErr.Path != parent {
 			t.Fatalf("error = %v, want a mkdir error of %s", err, parent)
@@ -1431,8 +1346,8 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(outDir, 0o755) })
-		_, err := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, clock).
-			Backup(context.Background(), charWriteRepo(t), BackupOptions{OutputPath: filepath.Join(outDir, "b.tgz")})
+		_, err := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, clock).
+			Backup(context.Background(), charWriteRepo(t), dr.BackupOptions{OutputPath: filepath.Join(outDir, "b.tgz")})
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || pathErr.Op != "open" || filepath.Dir(pathErr.Path) != outDir ||
 			!regexp.MustCompile(`^b\.tgz\.[0-9]+\.tmp$`).MatchString(filepath.Base(pathErr.Path)) {
@@ -1450,8 +1365,8 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 			t.Setenv(key, missing)
 		}
 		bundler := &charBundler{payload: []byte(charBundlePayload)}
-		_, err := NewBackupService(bundler, nil, clock).
-			Backup(context.Background(), charWriteRepo(t), BackupOptions{OutputPath: filepath.Join(outDir, "b.tgz")})
+		_, err := newBackupService(bundler, nil, clock).
+			Backup(context.Background(), charWriteRepo(t), dr.BackupOptions{OutputPath: filepath.Join(outDir, "b.tgz")})
 		// os.MkdirTemp reports the missing parent, not the name it tried.
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || pathErr.Path != missing {
@@ -1469,7 +1384,7 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 // db.yaml, collections/ and migrations/ does with anything but a regular
 // file: a link to a regular file is archived by content under the name of the
 // link, every other case fails the backup with the error pinned here instead
-// of being left out. The walk is file handling S2 moves into an adapter.
+// of being left out. The walk is file handling, the adapter's since S2.
 func TestCharBackupRepositoryFilesThatCannotBeArchived(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symbolic links needs a privilege on Windows, and a backslash is a path separator there")
@@ -1479,8 +1394,8 @@ func TestCharBackupRepositoryFilesThatCannotBeArchived(t *testing.T) {
 		tmp := charIsolateTemp(t)
 		outDir := t.TempDir()
 		out := filepath.Join(outDir, "b.tgz")
-		svc := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
-		_, err := svc.Backup(context.Background(), repoDir, BackupOptions{OutputPath: out})
+		svc := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
+		_, err := svc.Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out})
 		charAssertDir(t, tmp)
 		if err != nil {
 			charAssertDir(t, outDir)
@@ -1607,15 +1522,15 @@ func TestCharBackupRepositoryFilesThatCannotBeArchived(t *testing.T) {
 // repo/db.yaml/<file>, and restore then refuses the archive the same release
 // wrote, because only the file repo/db.yaml is restorable. It looks like a
 // bug (backup is meant never to write what restore refuses) and is pinned as
-// it is; see collectRepoFiles in backup.go and isRestorableRepoFile in
-// archive.go.
+// it is; see Files.RepoFiles in internal/infra/backupfile and
+// isRestorableRepoFile in archive.go.
 func TestCharBackupOfDirectoryNamedDbYaml(t *testing.T) {
 	tmp := charIsolateTemp(t)
 	repoDir := t.TempDir()
 	charWriteFile(t, filepath.Join(repoDir, "db.yaml", "nested.txt"), "inside a directory")
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	svc := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
-	result, err := svc.Backup(context.Background(), repoDir, BackupOptions{OutputPath: out})
+	svc := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
+	result, err := svc.Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out})
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
@@ -1625,9 +1540,9 @@ func TestCharBackupOfDirectoryNamedDbYaml(t *testing.T) {
 
 	restorer := &fakeRestorer{}
 	target := filepath.Join(t.TempDir(), "restored")
-	_, err = NewRestoreService(restorer, &fakeVerifier{}, fakeClock{now: charClockTime}).
-		Restore(context.Background(), RestoreOptions{InputPath: out, TargetPath: target})
-	charAssertErr(t, err, `invalid backup archive: entry "repo/db.yaml/nested.txt" is not a restorable repository file`, ErrInvalidBackup)
+	_, err = newRestoreService(restorer, &fakeVerifier{}, fakeClock{now: charClockTime}).
+		Restore(context.Background(), dr.RestoreOptions{InputPath: out, TargetPath: target})
+	charAssertErr(t, err, `invalid backup archive: entry "repo/db.yaml/nested.txt" is not a restorable repository file`, dr.ErrInvalidBackup)
 	if restorer.called {
 		t.Fatal("nothing may be restored from a refused archive")
 	}
@@ -1648,8 +1563,8 @@ func TestCharBackupLongAndNonASCIINames(t *testing.T) {
 	charWriteFile(t, filepath.Join(repoDir, filepath.FromSlash(unicode)), `{"type":"object"}`)
 
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	svc := NewBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
-	if _, err := svc.Backup(context.Background(), repoDir, BackupOptions{OutputPath: out}); err != nil {
+	svc := newBackupService(&charBundler{payload: []byte(charBundlePayload)}, nil, fakeClock{now: charClockTime})
+	if _, err := svc.Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out}); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 	archive := charReadArchive(t, out)
@@ -1668,8 +1583,8 @@ func TestCharBackupLongAndNonASCIINames(t *testing.T) {
 	}
 
 	target := filepath.Join(t.TempDir(), "restored")
-	result, err := NewRestoreService(&fakeRestorer{}, &fakeVerifier{}, fakeClock{now: charClockTime}).
-		Restore(context.Background(), RestoreOptions{InputPath: out, TargetPath: target})
+	result, err := newRestoreService(&fakeRestorer{}, &fakeVerifier{}, fakeClock{now: charClockTime}).
+		Restore(context.Background(), dr.RestoreOptions{InputPath: out, TargetPath: target})
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
@@ -1683,30 +1598,4 @@ func TestCharBackupLongAndNonASCIINames(t *testing.T) {
 		}
 	}
 	charAssertDir(t, tmp)
-}
-
-// TestCharCopyEntrySizeChange pins the two errors of a source whose size
-// changes while it is archived. The size was already promised in the tar
-// header, so the backup fails instead of recording a torn copy; the messages
-// tell an operator which way the file moved.
-func TestCharCopyEntrySizeChange(t *testing.T) {
-	cases := []struct {
-		name string
-		data string
-		size int64
-		want string
-	}{
-		{"shrank", "short", 10, "archive repo.bundle: source shrank while being archived (5 of 10 bytes)"},
-		{"grew", "longer than declared", 4, "archive repo.bundle: source grew while being archived"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tw := tar.NewWriter(io.Discard)
-			file, err := copyEntry(context.Background(), tw, "repo.bundle", strings.NewReader(tc.data), tc.size, charCreatedAt)
-			charAssertErr(t, err, tc.want)
-			if file != (BackupFile{}) {
-				t.Fatalf("a failed copy returned %+v", file)
-			}
-		})
-	}
 }

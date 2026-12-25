@@ -1,0 +1,326 @@
+package backupfile
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
+)
+
+// The tests of the archive file that need this adapter's seams, moved here
+// from internal/app/dr/backup_test.go with the code they test. They drive the
+// backup use case through Files, with failures injected through createTemp.
+
+type fakeClock struct{ now time.Time }
+
+func (f fakeClock) Now() time.Time { return f.now }
+
+type fakeBundler struct {
+	payload []byte
+	err     error
+}
+
+func (f *fakeBundler) Bundle(_ context.Context, _, bundlePath string) error {
+	if f.err != nil {
+		return f.err
+	}
+	return os.WriteFile(bundlePath, f.payload, 0o644)
+}
+
+type fakeSnapshotter struct {
+	payload []byte
+	err     error
+}
+
+func (f *fakeSnapshotter) SnapshotTo(_ context.Context, _, dstPath string) error {
+	if f.err != nil {
+		return f.err
+	}
+	return os.WriteFile(dstPath, f.payload, 0o644)
+}
+
+var backupTestTime = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+// writeRepoFixture creates the untracked repository files a backup must carry.
+func writeRepoFixture(t *testing.T) (string, map[string]string) {
+	t.Helper()
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"db.yaml":                         "version: 2\nname: test\nstream_layout: sharded\nhistory_mode: append\n",
+		"collections/users/schema.json":   `{"type":"object"}`,
+		"collections/users/indexes.json":  `[{"name":"kind","fields":["kind"]}]`,
+		"collections/orders/schema.json":  `{"type":"object","required":["id"]}`,
+		"migrations/0001_add_status.json": `{"collection":"users"}`,
+	}
+	for rel, content := range files {
+		path := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return repoDir, files
+}
+
+// backupDirEntries lists a directory so tests can prove no temp or partial file was
+// left behind.
+func backupDirEntries(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	return names
+}
+
+// faultyFile wraps the real temp file and injects failures, the way a full
+// disk (write), an I/O error on flush (sync) or a network filesystem that
+// reports deferred write errors (close) would.
+type faultyFile struct {
+	*os.File
+	failWriteAfter int64 // fail once more than this many bytes were written; <0 disables
+	written        int64
+	syncErr        error
+	closeErr       error
+}
+
+func (f *faultyFile) Write(p []byte) (int, error) {
+	if f.failWriteAfter >= 0 && f.written+int64(len(p)) > f.failWriteAfter {
+		return 0, errors.New("injected write failure: no space left on device")
+	}
+	n, err := f.File.Write(p)
+	f.written += int64(n)
+	return n, err
+}
+
+func (f *faultyFile) Sync() error {
+	if f.syncErr != nil {
+		return f.syncErr
+	}
+	return f.File.Sync()
+}
+
+func (f *faultyFile) Close() error {
+	err := f.File.Close()
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	return err
+}
+
+// backupParts are the ports a test builds its BackupService from, so that a
+// case can replace one of them before the service exists.
+type backupParts struct {
+	bundler     dr.Bundler
+	snapshotter dr.SidecarSnapshotter
+	files       Files
+}
+
+// Every failure must return an error, leave no temporary or partial file in
+// the output directory, and keep a previous archive at the output path intact.
+// The old implementation truncated the previous archive and left a partial one
+// behind when, for example, the sidecar could not be read.
+func TestBackupFailureLeavesNoPartialArchive(t *testing.T) {
+	cases := []struct {
+		name    string
+		wantErr string
+		setup   func(t *testing.T, parts *backupParts, opts *dr.BackupOptions, repoDir string)
+	}{
+		{
+			// An incompressible bundle larger than the write buffer makes the
+			// failure surface while entries are still being streamed.
+			name:    "write fails mid-stream",
+			wantErr: "archive repo.bundle",
+			setup: func(_ *testing.T, parts *backupParts, _ *dr.BackupOptions, _ string) {
+				payload := make([]byte, 3*archiveWriteBuffer)
+				if _, err := rand.Read(payload); err != nil {
+					panic(err)
+				}
+				parts.bundler = &fakeBundler{payload: payload}
+				parts.files.createTemp = faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = archiveWriteBuffer + 1 })
+			},
+		},
+		{
+			name:    "write fails while finishing the stream",
+			wantErr: "write backup archive",
+			setup: func(_ *testing.T, parts *backupParts, _ *dr.BackupOptions, _ string) {
+				parts.files.createTemp = faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = 64 })
+			},
+		},
+		{
+			name:    "sync fails",
+			wantErr: "sync backup archive",
+			setup: func(_ *testing.T, parts *backupParts, _ *dr.BackupOptions, _ string) {
+				parts.files.createTemp = faultyCreateTemp(func(f *faultyFile) { f.syncErr = errors.New("injected EIO on fsync") })
+			},
+		},
+		{
+			name:    "close reports a deferred write error",
+			wantErr: "close backup archive",
+			setup: func(_ *testing.T, parts *backupParts, _ *dr.BackupOptions, _ string) {
+				parts.files.createTemp = faultyCreateTemp(func(f *faultyFile) { f.closeErr = errors.New("injected EDQUOT on close") })
+			},
+		},
+		{
+			name:    "sidecar snapshot fails",
+			wantErr: "snapshot sidecar",
+			setup: func(_ *testing.T, parts *backupParts, opts *dr.BackupOptions, _ string) {
+				parts.snapshotter = &fakeSnapshotter{err: errors.New("database is locked")}
+				opts.IncludeSidecar = true
+				opts.SidecarPath = "index.db"
+			},
+		},
+		{
+			name:    "bundle fails",
+			wantErr: "git bundle",
+			setup: func(_ *testing.T, parts *backupParts, _ *dr.BackupOptions, _ string) {
+				parts.bundler = &fakeBundler{err: errors.New("git bundle: exit status 128")}
+			},
+		},
+		{
+			// A dangling symlink cannot be archived; it must fail the backup
+			// rather than be skipped silently.
+			name:    "repository file is not regular",
+			wantErr: "collect collections",
+			setup: func(t *testing.T, _ *backupParts, _ *dr.BackupOptions, repoDir string) {
+				if runtime.GOOS == "windows" {
+					t.Skip("symlinks need privileges on windows")
+				}
+				link := filepath.Join(repoDir, "collections", "users", "dangling.json")
+				if err := os.Symlink(filepath.Join(repoDir, "missing"), link); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repoDir, _ := writeRepoFixture(t)
+			outDir := t.TempDir()
+			out := filepath.Join(outDir, "backup.tar.gz")
+			previous := []byte("previous good archive")
+			if err := os.WriteFile(out, previous, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			parts := backupParts{
+				bundler:     &fakeBundler{payload: bytes.Repeat([]byte("bundle-bytes "), 4096)},
+				snapshotter: &fakeSnapshotter{payload: []byte("snapshot")},
+			}
+			opts := dr.BackupOptions{OutputPath: out}
+			tc.setup(t, &parts, &opts, repoDir)
+			svc := dr.NewBackupService(parts.bundler, parts.snapshotter, parts.files, fakeClock{now: backupTestTime}, buildinfo.ResolvedVersion())
+
+			_, err := svc.Backup(context.Background(), repoDir, opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected an error containing %q, got %v", tc.wantErr, err)
+			}
+			got, err := os.ReadFile(out)
+			if err != nil || !bytes.Equal(got, previous) {
+				t.Fatalf("previous archive was not preserved: %q %v", got, err)
+			}
+			if names := backupDirEntries(t, outDir); len(names) != 1 || names[0] != "backup.tar.gz" {
+				t.Fatalf("output directory has leftovers: %v", names)
+			}
+		})
+	}
+}
+
+func faultyCreateTemp(configure func(*faultyFile)) func(dir, pattern string) (archiveFile, error) {
+	return func(dir, pattern string) (archiveFile, error) {
+		f, err := os.CreateTemp(dir, pattern)
+		if err != nil {
+			return nil, err
+		}
+		faulty := &faultyFile{File: f, failWriteAfter: -1}
+		configure(faulty)
+		return faulty, nil
+	}
+}
+
+// manifestTrailer is the trailer the backup use case gives WriteArchive:
+// backup.json, describing the files archived before it.
+func manifestTrailer(files []dr.BackupFile) (string, []byte, error) {
+	manifest := dr.BackupManifest{FormatVersion: dr.BackupFormatVersion, Files: files}
+	for _, file := range files {
+		if file.Name == dr.BackupBundleName {
+			manifest.BundleHash, manifest.BundleSize = file.SHA256, file.Size
+		}
+	}
+	data, err := json.MarshalIndent(manifest, "", "  ")
+	return dr.BackupManifestName, data, err
+}
+
+// A failure that only surfaces when the gzip footer is flushed must fail the
+// backup. The old writer ignored the errors of its deferred Close calls.
+func TestWriteArchiveReportsFailureWhileFinishingStream(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "bundle")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("x"), 10_000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sources := []dr.ArchiveSource{{Name: dr.BackupBundleName, Path: src}}
+
+	var full bytes.Buffer
+	if err := writeArchive(context.Background(), &full, sources, time.Time{}, manifestTrailer); err != nil {
+		t.Fatal(err)
+	}
+	// Fail on the very last bytes, which are only written by Close.
+	w := &limitedWriter{limit: full.Len() - 1}
+	err := writeArchive(context.Background(), w, sources, time.Time{}, manifestTrailer)
+	if err == nil {
+		t.Fatal("expected an error when the stream cannot be finished")
+	}
+}
+
+type limitedWriter struct {
+	limit   int
+	written int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.written+len(p) > w.limit {
+		return 0, fmt.Errorf("injected failure after %d bytes", w.written)
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+func TestCopyEntryDetectsSourceChangingSize(t *testing.T) {
+	cases := map[string]struct {
+		data string
+		size int64
+	}{
+		"shrank": {data: "short", size: 10},
+		"grew":   {data: "longer than declared", size: 4},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tw := tar.NewWriter(io.Discard)
+			_, err := copyEntry(context.Background(), tw, "repo.bundle", strings.NewReader(tc.data), tc.size, backupTestTime)
+			if err == nil {
+				t.Fatal("expected error for a source that changed while being archived")
+			}
+		})
+	}
+}

@@ -9,6 +9,8 @@ import (
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
+	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
@@ -42,7 +44,7 @@ Check an archive with "ledgerdb backup verify <file>".`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
-			service := drapp.NewBackupService(store, drapp.SidecarSnapshotFunc(sqliteindex.SnapshotTo), platform.RealClock{})
+			service := drapp.NewBackupService(store, drapp.SidecarSnapshotFunc(sqliteindex.SnapshotTo), backupfile.Files{}, platform.RealClock{}, buildinfo.ResolvedVersion())
 
 			var result drapp.BackupResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
@@ -133,7 +135,7 @@ or the restored repository fails verification (exit 4).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := newGitStore(opts)
 			verifier := integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
-			service := drapp.NewRestoreService(store, verifier, platform.RealClock{})
+			service := drapp.NewRestoreService(store, verifier, backupfile.Files{}, platform.RealClock{})
 
 			var result drapp.BackupVerifyResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)

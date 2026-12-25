@@ -1,0 +1,91 @@
+package backupfile
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+)
+
+// Files implements dr.BackupFiles and dr.RestoreFiles on the local file
+// system. The zero value is ready to use.
+//
+// Concurrency: the only field is a test seam, set before the value is used
+// and never changed; see the package comment.
+type Files struct {
+	// createTemp creates the temporary file WriteArchive writes an archive
+	// to; nil means os.CreateTemp. Tests set it to inject write, sync and
+	// close failures.
+	createTemp func(dir, pattern string) (archiveFile, error)
+}
+
+// archiveFile is the temporary file an archive is written to before it is
+// renamed into place. *os.File satisfies it.
+type archiveFile interface {
+	io.Writer
+	Name() string
+	Sync() error
+	Close() error
+}
+
+// Abs returns path made absolute against the working directory of the
+// process and cleaned, as filepath.Abs does.
+//
+// Errors: the error of filepath.Abs (the working directory cannot be read),
+// unwrapped: the use case says which path it was resolving.
+// Concurrency: safe; it only reads the working directory.
+//
+// Time: O(n) | Space: O(n), where n is the length of the result.
+func (Files) Abs(path string) (string, error) {
+	return filepath.Abs(path)
+}
+
+// Scratch creates a new directory, private to the user (0700), in the
+// system's temporary directory, named prefix followed by random digits (see
+// os.MkdirTemp), and returns it with remove, which deletes it and everything
+// it holds.
+//
+// Errors: the error of os.MkdirTemp, unwrapped (for a missing temporary
+// directory, the error of its stat): the use case says what the directory is
+// for. remove ignores errors, so what it cannot delete stays behind.
+// Concurrency: safe; every call gets a directory of its own. ctx is not
+// consulted: creating one directory is not worth cancelling, and a canceled
+// operation stops in its next copy, as it always has.
+//
+// Time: O(1), and O(n) for remove | Space: O(1), where n is the number of
+// entries under the directory when remove runs.
+func (Files) Scratch(_ context.Context, prefix string) (string, func(), error) {
+	dir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		return "", nil, err
+	}
+	return dir, func() { _ = os.RemoveAll(dir) }, nil
+}
+
+// contextReader stops a long copy (multi-GB bundles) when ctx is canceled:
+// every Read first returns ctx.Err() once ctx has ended.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+// Read reads from the wrapped reader unless ctx has ended.
+//
+// Time: O(len(p)) | Space: O(1).
+func (c *contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// invalidf returns dr.ErrInvalidBackup wrapped with the formatted reason, the
+// form every error of the use cases about a bad archive takes.
+//
+// Time: O(n) | Space: O(n), where n is the length of the message.
+func invalidf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", dr.ErrInvalidBackup, fmt.Sprintf(format, args...))
+}

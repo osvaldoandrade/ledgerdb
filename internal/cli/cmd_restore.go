@@ -6,6 +6,7 @@ import (
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -33,7 +34,7 @@ rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			store := newGitStore(opts)
 			verifier := integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
-			service := drapp.NewRestoreService(store, verifier, platform.RealClock{})
+			service := drapp.NewRestoreService(store, verifier, backupfile.Files{}, platform.RealClock{})
 
 			if skipVerify {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --skip-verify disables post-restore integrity verification")

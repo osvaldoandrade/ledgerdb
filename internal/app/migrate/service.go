@@ -1,4 +1,19 @@
 // Package migrate hosts ordered schema migration use cases.
+//
+// A migration is a file NNNN_slug.json in the repository's migrations
+// directory that holds a collection, its JSON Schema and its indexes;
+// applying it is a `collection apply` of that collection, and the manifest
+// (db.yaml) records the names of the applied ones. The package decides which
+// files are migrations and in which order they apply, which are pending, and
+// what is recorded after each one.
+//
+// The package does no I/O itself: the migration files are reached through
+// MigrationFiles (internal/infra/filesystem implements it), the manifest and
+// the collection use case through ManifestStore and CollectionApplier.
+//
+// Concurrency: a Service holds only its ports and never changes them, so it
+// is safe for concurrent use whenever its ports are; two applies on one
+// repository are not coordinated here.
 package migrate
 
 import (
@@ -6,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -40,15 +54,37 @@ type ManifestStore interface {
 	WriteManifest(ctx context.Context, repoPath string, manifest domain.Manifest) error
 }
 
+// MigrationFiles is the file side of migrations: the migration files of a
+// repository, and the temporary file a migration's schema travels in to the
+// collection applier, which reads a schema from a path. An implementation
+// must be safe for concurrent use.
+type MigrationFiles interface {
+	// List returns the migrations directory of the repository at repoPath
+	// and the names of the files in it, in name order; directories are left
+	// out, whatever their name. A repository without that directory has no
+	// files: no names and no error. The error of a directory that cannot be
+	// read is returned unwrapped.
+	List(ctx context.Context, repoPath string) (dir string, names []string, err error)
+	// Read returns the content of the migration file at path, a name List
+	// returned joined to its directory. Its error is unwrapped.
+	Read(ctx context.Context, path string) ([]byte, error)
+	// WithSchemaFile writes schema, byte for byte, to a new temporary file,
+	// calls use with its path and removes the file when use returns, also
+	// when use fails. use's error is returned as it is; the errors of the
+	// temporary file say which step failed.
+	WithSchemaFile(ctx context.Context, schema []byte, use func(path string) error) error
+}
+
 // Service runs and reports on ordered migrations.
 type Service struct {
 	applier  CollectionApplier
 	manifest ManifestStore
+	files    MigrationFiles
 }
 
-// NewService constructs a migration Service.
-func NewService(applier CollectionApplier, manifest ManifestStore) *Service {
-	return &Service{applier: applier, manifest: manifest}
+// NewService constructs a migration Service over its ports.
+func NewService(applier CollectionApplier, manifest ManifestStore, files MigrationFiles) *Service {
+	return &Service{applier: applier, manifest: manifest, files: files}
 }
 
 // Migration is a single migration file descriptor.
@@ -97,7 +133,7 @@ func (s *Service) Apply(ctx context.Context, repoPath string, opts ApplyOptions)
 		return ApplyResult{}, err
 	}
 
-	migrations, err := discoverMigrations(absRepoPath)
+	migrations, err := discoverMigrations(ctx, s.files, absRepoPath)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -144,7 +180,7 @@ func (s *Service) Apply(ctx context.Context, repoPath string, opts ApplyOptions)
 }
 
 // Status reports applied vs pending migrations.
-func (s *Service) Status(_ context.Context, repoPath string) (StatusResult, error) {
+func (s *Service) Status(ctx context.Context, repoPath string) (StatusResult, error) {
 	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
 	if err != nil {
 		return StatusResult{}, err
@@ -155,7 +191,7 @@ func (s *Service) Status(_ context.Context, repoPath string) (StatusResult, erro
 		return StatusResult{}, err
 	}
 
-	migrations, err := discoverMigrations(absRepoPath)
+	migrations, err := discoverMigrations(ctx, s.files, absRepoPath)
 	if err != nil {
 		return StatusResult{}, err
 	}
@@ -178,8 +214,23 @@ func (s *Service) Status(_ context.Context, repoPath string) (StatusResult, erro
 	return StatusResult{Applied: applied, Pending: pendingNames}, nil
 }
 
+// applyOne applies the migration m to the repository at repoPath: it reads
+// and parses the migration file, then calls the collection applier with the
+// trimmed collection, the schema exactly as the file holds it (in a
+// temporary file, since the applier reads a schema from a path) and one
+// single-field index per non-blank entry of "indexes", trimmed. The file is
+// read only now, when its turn comes, so a broken file stops the apply there
+// and dry runs never notice it.
+//
+// Errors: "read migration: <cause>", "parse migration: <cause>", "migration
+// <name>: collection is required", "migration <name>: schema is required",
+// the errors of MigrationFiles.WithSchemaFile, and the applier's error as it
+// is. Apply prefixes them with the migration's name.
+//
+// Time: O(b + i) | Space: O(b + i), where b is the size of the migration file
+// and i the number of its indexes, plus what the applier costs.
 func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) error {
-	data, err := os.ReadFile(m.FullPath)
+	data, err := s.files.Read(ctx, m.FullPath)
 	if err != nil {
 		return fmt.Errorf("read migration: %w", err)
 	}
@@ -197,22 +248,6 @@ func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) er
 		return fmt.Errorf("migration %s: schema is required", m.Name)
 	}
 
-	tmp, err := os.CreateTemp("", "ledgerdb-migrate-*.json")
-	if err != nil {
-		return fmt.Errorf("create temp schema: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		_ = os.Remove(tmpPath)
-	}()
-	if _, err := tmp.Write(payload.Schema); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp schema: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp schema: %w", err)
-	}
-
 	specs := make([]domain.IndexSpec, 0, len(payload.Indexes))
 	for _, field := range payload.Indexes {
 		field = strings.TrimSpace(field)
@@ -222,25 +257,34 @@ func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) er
 		specs = append(specs, domain.IndexSpec{Name: field, Fields: []string{field}})
 	}
 
-	return s.applier.Apply(ctx, repoPath, collection, tmpPath, specs)
+	return s.files.WithSchemaFile(ctx, payload.Schema, func(schemaPath string) error {
+		return s.applier.Apply(ctx, repoPath, collection, schemaPath, specs)
+	})
 }
 
-func discoverMigrations(repoPath string) ([]Migration, error) {
-	dir := filepath.Join(repoPath, "migrations")
-	entries, err := os.ReadDir(dir)
+// discoverMigrations returns the migrations of the repository at repoPath in
+// the order they apply. Among the files of its migrations directory, those
+// named <4 or more digits>_<slug>.json are migrations, the slug made of
+// ASCII letters, digits, "-" and "_" and starting with a letter or a digit;
+// they are sorted by the number as a number (so 10000 comes after 9999 and
+// 00002 equals 0002), then by name. Other files ending in ".json", in that
+// exact case, are errors; every other file is ignored.
+//
+// Errors: "read migrations dir: <cause>" when the directory cannot be
+// listed; ErrInvalidMigrationName, followed by the file name, for the first
+// bad name in the order of the file names; "parse migration number <file>:
+// <cause>" (without the sentinel) for a number too large for an int.
+//
+// Time: O(m·log m + n) | Space: O(n), where n is the number of files listed
+// and m the number of migrations among them.
+func discoverMigrations(ctx context.Context, files MigrationFiles, repoPath string) ([]Migration, error) {
+	dir, names, err := files.List(ctx, repoPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("read migrations dir: %w", err)
 	}
 
-	migrations := make([]Migration, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
+	migrations := make([]Migration, 0, len(names))
+	for _, name := range names {
 		matches := migrationFilePattern.FindStringSubmatch(name)
 		if matches == nil {
 			if strings.HasSuffix(name, ".json") {

@@ -1,0 +1,129 @@
+package filesystem
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// TestMigrationFilesList pins what List returns: <repo>/migrations and the
+// name of every entry of it that is not a directory, in the order of the
+// names, no names for a repository without the directory, and the operating
+// system's error, unwrapped, for a directory that cannot be listed.
+func TestMigrationFilesList(t *testing.T) {
+	repo := t.TempDir()
+	dir := filepath.Join(repo, "migrations")
+	for _, name := range []string{"0002_b.json", "README.md", "0001_a.json", ".gitkeep"} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "0003_dir.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{".gitkeep", "0001_a.json", "0002_b.json", "README.md"}
+	if runtime.GOOS != "windows" {
+		// A link counts as a file, wherever it points.
+		if err := os.Symlink(t.TempDir(), filepath.Join(dir, "0004_link.json")); err != nil {
+			t.Fatal(err)
+		}
+		want = []string{".gitkeep", "0001_a.json", "0002_b.json", "0004_link.json", "README.md"}
+	}
+	gotDir, got, err := MigrationFiles{}.List(context.Background(), repo)
+	if err != nil || gotDir != dir || !reflect.DeepEqual(got, want) {
+		t.Fatalf("List = %s, %q, %v; want %s, %q", gotDir, got, err, dir, want)
+	}
+
+	bare := t.TempDir()
+	if gotDir, got, err := (MigrationFiles{}).List(context.Background(), bare); gotDir != filepath.Join(bare, "migrations") || got != nil || err != nil {
+		t.Fatalf("List without migrations/ = %s, %q, %v; want no names", gotDir, got, err)
+	}
+
+	blocked := t.TempDir()
+	if err := os.WriteFile(filepath.Join(blocked, "migrations"), []byte("a file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = MigrationFiles{}.List(context.Background(), blocked)
+	var pathErr *fs.PathError
+	if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("List with a file named migrations = %v", err)
+	}
+}
+
+// TestMigrationFilesRead pins that Read returns the file as it is, and the
+// operating system's error, unwrapped, for a file that is gone.
+func TestMigrationFilesRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "0001_a.json")
+	content := " {\"collection\": \"a\"}\r\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := (MigrationFiles{}).Read(context.Background(), path); err != nil || string(got) != content {
+		t.Fatalf("Read = %q, %v; want %q", got, err, content)
+	}
+	missing := filepath.Join(t.TempDir(), "gone.json")
+	_, err := MigrationFiles{}.Read(context.Background(), missing)
+	var pathErr *fs.PathError
+	if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || !errors.Is(err, fs.ErrNotExist) || pathErr.Path != missing {
+		t.Fatalf("Read of a missing file = %v", err)
+	}
+}
+
+// TestMigrationFilesWithSchemaFile pins the temporary schema file: named
+// ledgerdb-migrate-*.json in the system's temporary directory, holding the
+// schema byte for byte while use runs, removed when use returns, also when
+// it fails, use's error returned as it is; and the error when the file
+// cannot be created.
+func TestMigrationFilesWithSchemaFile(t *testing.T) {
+	tmp := t.TempDir()
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, tmp)
+	}
+	if filepath.Clean(os.TempDir()) != tmp {
+		t.Skipf("cannot redirect the temporary directory on this system: %s", os.TempDir())
+	}
+	schema := []byte("{ \"type\" : \"object\" }\n")
+	failed := errors.New("applier failed")
+	for _, useErr := range []error{nil, failed} {
+		var seen string
+		err := MigrationFiles{}.WithSchemaFile(context.Background(), schema, func(path string) error {
+			seen = path
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != string(schema) {
+				t.Errorf("schema file holds %q (%v), want %q", data, err, schema)
+			}
+			return useErr
+		})
+		if err != useErr {
+			t.Fatalf("WithSchemaFile = %v, want %v", err, useErr)
+		}
+		if filepath.Dir(seen) != tmp || !strings.HasPrefix(filepath.Base(seen), "ledgerdb-migrate-") || !strings.HasSuffix(seen, ".json") {
+			t.Fatalf("schema file %s is not ledgerdb-migrate-*.json in %s", seen, tmp)
+		}
+		if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+			t.Fatalf("temporary files left behind: %v (%v)", left, err)
+		}
+	}
+
+	missing := filepath.Join(tmp, "missing")
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, missing)
+	}
+	called := false
+	err := MigrationFiles{}.WithSchemaFile(context.Background(), schema, func(string) error {
+		called = true
+		return nil
+	})
+	if called || !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "create temp schema: ") {
+		t.Fatalf("WithSchemaFile without a temporary directory = %v (use called: %v)", err, called)
+	}
+}

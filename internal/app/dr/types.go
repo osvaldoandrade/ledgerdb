@@ -68,7 +68,8 @@ type BackupOptions struct {
 	IncludeSidecar bool
 	SidecarPath    string // path to the SQLite index; required with IncludeSidecar
 	// LedgerDBVersion overrides the version recorded in backup.json (tests).
-	// It defaults to the version of the running binary.
+	// It defaults to the version the service was built with, which the
+	// composition root sets to the version of the running binary.
 	LedgerDBVersion string
 }
 

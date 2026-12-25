@@ -1,26 +1,29 @@
 package dr
 
 import (
-	"context"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"unicode/utf8"
 )
+
+// The rules of the archive format that backup and restore share. They are
+// pure functions of names: the file adapter applies them through the ports
+// and never decides them itself.
 
 // repoArchiveRoots are the repository files git does not track that a usable
 // restore needs: the manifest (layout, history mode, applied migrations),
-// collection schemas and index specs, and migration files.
+// collection schemas and index specs, and migration files. Backup archives
+// them in this order. Read-only.
 var repoArchiveRoots = []string{"db.yaml", "collections", "migrations"}
 
 // isRestorableRepoFile reports whether rel (slash-separated, relative to the
 // repository directory) belongs to repoArchiveRoots. Anything else under
 // repo/ is refused: writing e.g. hooks/ or config into a git directory from an
-// archive would let a crafted backup run code or redirect remotes.
+// archive would let a crafted backup run code or redirect remotes. A
+// directory named db.yaml is walked by backup like the other roots, but only
+// the file db.yaml is restorable: such an archive is refused (pinned as is).
 func isRestorableRepoFile(rel string) bool {
 	return rel == "db.yaml" ||
 		strings.HasPrefix(rel, "collections/") ||
@@ -30,14 +33,18 @@ func isRestorableRepoFile(rel string) bool {
 // checkEntryName rejects archive names that could escape the directory they
 // are extracted into or mean different things on different systems: absolute
 // names, "." or ".." elements, empty elements, backslashes (a separator on
-// Windows) and NUL. Names the current OS cannot represent as a local path
-// (for example reserved device names on Windows) are rejected too. Backup
-// applies the same rule so it never writes an archive restore would refuse.
+// Windows), NUL and invalid UTF-8. Names the current OS cannot represent as a
+// local path (for example reserved device names on Windows) are rejected too.
+// Backup applies the same rule so it never writes an archive restore would
+// refuse.
+//
+// Errors: "unsafe entry name <name>" for a name the rule refuses on every
+// system; "entry name <name> is not a valid local path: <cause>" for one only
+// this system cannot represent. Neither wraps a sentinel: the callers do.
+//
+// Time: O(n) | Space: O(1), where n is the length of name.
 func checkEntryName(name string) error {
-	if !fs.ValidPath(name) || name == "." {
-		return fmt.Errorf("unsafe entry name %q", name)
-	}
-	if strings.ContainsAny(name, "\\\x00") {
+	if !validPath(name) || strings.ContainsAny(name, "\\\x00") {
 		return fmt.Errorf("unsafe entry name %q", name)
 	}
 	if _, err := filepath.Localize(name); err != nil {
@@ -46,8 +53,44 @@ func checkEntryName(name string) error {
 	return nil
 }
 
+// validPath reports whether name is a valid io/fs path other than ".": valid
+// UTF-8, not empty, and made of elements that are neither empty, "." nor
+// "..", so that it neither starts nor ends with a slash. It is fs.ValidPath,
+// which this package may not import, with "." refused as checkEntryName
+// refuses it.
+//
+// Time: O(n) | Space: O(1), where n is the length of name.
+func validPath(name string) bool {
+	if !utf8.ValidString(name) {
+		return false
+	}
+	for {
+		elem, rest, more := strings.Cut(name, "/")
+		if elem == "" || elem == "." || elem == ".." {
+			return false
+		}
+		if !more {
+			return true
+		}
+		name = rest
+	}
+}
+
+// repoEntryName is the entry name of a repository file: repo/<rel>, where rel
+// is its slash-separated path relative to the repository. It refuses, with
+// the error of checkEntryName, a name restore would refuse.
+//
+// Time: O(n) | Space: O(n), where n is the length of rel.
+func repoEntryName(rel string) (string, error) {
+	name := path.Join(BackupRepoDir, rel)
+	return name, checkEntryName(name)
+}
+
 // sidecarEntryName returns the archive name for the sidecar snapshot. The base
-// name of the source is kept for operators who extract the archive by hand.
+// name of the source is kept for operators who extract the archive by hand;
+// a base name that is not one safe path element becomes index.db.
+//
+// Time: O(n) | Space: O(n), where n is the length of sidecarPath.
 func sidecarEntryName(sidecarPath string) string {
 	name := path.Join(SidecarDirName, filepath.Base(sidecarPath))
 	if checkEntryName(name) != nil || path.Dir(name) != SidecarDirName {
@@ -56,29 +99,9 @@ func sidecarEntryName(sidecarPath string) string {
 	return name
 }
 
-// contextReader stops a long copy (multi-GB bundles) when ctx is canceled.
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c *contextReader) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.r.Read(p)
-}
-
-// syncDir flushes a directory entry (a rename) to stable storage. It is best
-// effort: Windows cannot fsync directories (NTFS journals metadata itself).
-func syncDir(dir string) {
-	if runtime.GOOS == "windows" {
-		return
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	_ = d.Sync()
-	_ = d.Close()
+// invalidf returns ErrInvalidBackup wrapped with the formatted reason.
+//
+// Time: O(n) | Space: O(n), where n is the length of the message.
+func invalidf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalidBackup, fmt.Sprintf(format, args...))
 }

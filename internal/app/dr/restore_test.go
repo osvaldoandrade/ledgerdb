@@ -1,4 +1,4 @@
-package dr
+package dr_test
 
 import (
 	"archive/tar"
@@ -9,13 +9,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
 )
 
 type fakeRestorer struct {
@@ -59,10 +60,16 @@ func (f *fakeVerifier) Verify(_ context.Context, _ string, opts integrityapp.Ver
 	return f.result, f.err
 }
 
-func newTestRestoreService() (*RestoreService, *fakeRestorer, *fakeVerifier) {
+// newRestoreService builds a RestoreService the way the CLI does: over the
+// real archive and file adapter.
+func newRestoreService(restorer dr.BundleRestorer, verifier dr.IntegrityVerifier, clock dr.Clock) *dr.RestoreService {
+	return dr.NewRestoreService(restorer, verifier, backupfile.Files{}, clock)
+}
+
+func newTestRestoreService() (*dr.RestoreService, *fakeRestorer, *fakeVerifier) {
 	restorer := &fakeRestorer{}
 	verifier := &fakeVerifier{result: integrityapp.VerifyResult{Streams: 1, Valid: 1}}
-	return NewRestoreService(restorer, verifier, fakeClock{now: backupTestTime}), restorer, verifier
+	return newRestoreService(restorer, verifier, fakeClock{now: backupTestTime}), restorer, verifier
 }
 
 // backupFixture writes a v2 archive of the repository fixture.
@@ -70,7 +77,7 @@ func backupFixture(t *testing.T) (string, map[string]string) {
 	t.Helper()
 	repoDir, files := writeRepoFixture(t)
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	if _, err := newTestBackupService([]byte("bundle-payload")).Backup(context.Background(), repoDir, BackupOptions{OutputPath: out}); err != nil {
+	if _, err := newTestBackupService([]byte("bundle-payload")).Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out}); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 	return out, files
@@ -135,9 +142,9 @@ func writeV1Archive(t *testing.T, bundle []byte, manifestBundleHash string) stri
 	}
 	path := filepath.Join(t.TempDir(), "v1.tar.gz")
 	writeBackupArchive(t, path, []archiveEntrySpec{
-		{name: BackupManifestName, data: data},
-		{name: BackupBundleName, data: bundle},
-		{name: BackupRepoManifestName, data: []byte("version: 2\nname: legacy\n")},
+		{name: dr.BackupManifestName, data: data},
+		{name: dr.BackupBundleName, data: bundle},
+		{name: dr.BackupRepoManifestName, data: []byte("version: 2\nname: legacy\n")},
 		{name: "sidecar/index.db", data: []byte("raw sqlite copy")},
 	})
 	return path
@@ -145,12 +152,12 @@ func writeV1Archive(t *testing.T, bundle []byte, manifestBundleHash string) stri
 
 // writeV2Archive builds a v2 archive whose manifest describes entries; mutate
 // runs after the manifest was computed, to simulate tampering.
-func writeV2Archive(t *testing.T, entries []archiveEntrySpec, mutate func(manifest *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec) string {
+func writeV2Archive(t *testing.T, entries []archiveEntrySpec, mutate func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec) string {
 	t.Helper()
-	manifest := BackupManifest{FormatVersion: BackupFormatVersion, CreatedAt: backupTestTime, LedgerDBVersion: "v1.0.0"}
+	manifest := dr.BackupManifest{FormatVersion: dr.BackupFormatVersion, CreatedAt: backupTestTime, LedgerDBVersion: "v1.0.0"}
 	for _, entry := range entries {
-		manifest.Files = append(manifest.Files, BackupFile{Name: entry.name, Size: int64(len(entry.data)), SHA256: backupDigest(entry.data)})
-		if entry.name == BackupBundleName {
+		manifest.Files = append(manifest.Files, dr.BackupFile{Name: entry.name, Size: int64(len(entry.data)), SHA256: backupDigest(entry.data)})
+		if entry.name == dr.BackupBundleName {
 			manifest.BundleHash = backupDigest(entry.data)
 			manifest.BundleSize = int64(len(entry.data))
 		}
@@ -163,13 +170,13 @@ func writeV2Archive(t *testing.T, entries []archiveEntrySpec, mutate func(manife
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "v2.tar.gz")
-	writeBackupArchive(t, path, append(entries, archiveEntrySpec{name: BackupManifestName, data: data}))
+	writeBackupArchive(t, path, append(entries, archiveEntrySpec{name: dr.BackupManifestName, data: data}))
 	return path
 }
 
 func validV2Entries() []archiveEntrySpec {
 	return []archiveEntrySpec{
-		{name: BackupBundleName, data: []byte("bundle")},
+		{name: dr.BackupBundleName, data: []byte("bundle")},
 		{name: "repo/db.yaml", data: []byte("version: 2\n")},
 		{name: "repo/collections/users/schema.json", data: []byte(`{"type":"object"}`)},
 	}
@@ -179,8 +186,8 @@ func assertRestoreRejected(t *testing.T, archive string) {
 	t.Helper()
 	rs, restorer, _ := newTestRestoreService()
 	target := filepath.Join(t.TempDir(), "restored")
-	_, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: target})
-	if !errors.Is(err, ErrInvalidBackup) {
+	_, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target})
+	if !errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("expected ErrInvalidBackup, got %v", err)
 	}
 	if restorer.called {
@@ -196,7 +203,7 @@ func TestRestoreV2RoundTripRestoresRepositoryFiles(t *testing.T) {
 	rs, restorer, verifier := newTestRestoreService()
 	target := filepath.Join(t.TempDir(), "restored")
 
-	result, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: target})
+	result, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target})
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
@@ -206,7 +213,7 @@ func TestRestoreV2RoundTripRestoresRepositoryFiles(t *testing.T) {
 	if string(restorer.bundle) != "bundle-payload" {
 		t.Fatalf("restorer got bundle %q", restorer.bundle)
 	}
-	if result.FormatVersion != BackupFormatVersion || result.VerifiedFiles != len(files)+1 {
+	if result.FormatVersion != dr.BackupFormatVersion || result.VerifiedFiles != len(files)+1 {
 		t.Fatalf("unexpected format/verified files: %+v", result)
 	}
 	for rel, content := range files {
@@ -237,7 +244,7 @@ func TestRestoreAcceptsV1Archive(t *testing.T) {
 	rs, restorer, _ := newTestRestoreService()
 	target := filepath.Join(t.TempDir(), "restored")
 
-	result, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: target})
+	result, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target})
 	if err != nil {
 		t.Fatalf("restore v1: %v", err)
 	}
@@ -248,7 +255,7 @@ func TestRestoreAcceptsV1Archive(t *testing.T) {
 	if err != nil || string(data) != "version: 2\nname: legacy\n" {
 		t.Fatalf("db.yaml not restored: %q %v", data, err)
 	}
-	if result.FormatVersion != BackupFormatV1 || result.VerifiedFiles != 1 {
+	if result.FormatVersion != dr.BackupFormatV1 || result.VerifiedFiles != 1 {
 		t.Fatalf("unexpected v1 result %+v", result)
 	}
 	if !result.SidecarInBackup || result.BackupLedgerDBVersion != "0.2.3" {
@@ -267,34 +274,34 @@ func TestRestoreRejectsV1BundleHashMismatch(t *testing.T) {
 }
 
 func TestRestoreRejectsTamperedV2Archives(t *testing.T) {
-	cases := map[string]func(manifest *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec{
-		"content changed, same size": func(_ *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+	cases := map[string]func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec{
+		"content changed, same size": func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			entries[2].data = []byte(`{"type":"OBJECT"}`)
 			return entries
 		},
-		"size changed": func(_ *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		"size changed": func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			entries[1].data = []byte("version: 2\nextra: true\n")
 			return entries
 		},
-		"bundle replaced": func(_ *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		"bundle replaced": func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			entries[0].data = []byte("BUNDLE")
 			return entries
 		},
-		"listed file missing": func(_ *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		"listed file missing": func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			return entries[:2]
 		},
-		"unlisted file added": func(_ *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		"unlisted file added": func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			return append(entries, archiveEntrySpec{name: "repo/migrations/0002_evil.json", data: []byte("{}")})
 		},
-		"file listed twice": func(manifest *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		"file listed twice": func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			manifest.Files = append(manifest.Files, manifest.Files[1])
 			return entries
 		},
-		"bundle_hash disagrees": func(manifest *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		"bundle_hash disagrees": func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			manifest.BundleHash = backupDigest([]byte("something else"))
 			return entries
 		},
-		"empty file list": func(manifest *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		"empty file list": func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			manifest.Files = nil
 			return entries
 		},
@@ -341,8 +348,8 @@ func TestRestoreRejectsTraversalInV1Archive(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v1-evil.tar.gz")
 	manifest, _ := json.Marshal(map[string]any{"format_version": 1, "bundle_hash": backupDigest(bundle)})
 	writeBackupArchive(t, path, []archiveEntrySpec{
-		{name: BackupManifestName, data: manifest},
-		{name: BackupBundleName, data: bundle},
+		{name: dr.BackupManifestName, data: manifest},
+		{name: dr.BackupBundleName, data: bundle},
 		{name: "../../evil.sh", data: []byte("x")},
 	})
 	assertRestoreRejected(t, path)
@@ -351,14 +358,14 @@ func TestRestoreRejectsTraversalInV1Archive(t *testing.T) {
 func TestRestoreRejectsLinkAndSpecialEntries(t *testing.T) {
 	cases := []archiveEntrySpec{
 		{name: "repo/collections/users/schema.json", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
-		{name: "repo/collections/users/schema.json", typeflag: tar.TypeLink, linkname: BackupBundleName},
+		{name: "repo/collections/users/schema.json", typeflag: tar.TypeLink, linkname: dr.BackupBundleName},
 		{name: "repo/collections/", typeflag: tar.TypeDir},
 		{name: "repo/migrations/fifo", typeflag: tar.TypeFifo},
 	}
 	for _, special := range cases {
 		t.Run(string(special.typeflag), func(t *testing.T) {
-			entries := []archiveEntrySpec{{name: BackupBundleName, data: []byte("bundle")}, special}
-			assertRestoreRejected(t, writeV2Archive(t, entries, func(manifest *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+			entries := []archiveEntrySpec{{name: dr.BackupBundleName, data: []byte("bundle")}, special}
+			assertRestoreRejected(t, writeV2Archive(t, entries, func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 				manifest.Files = manifest.Files[:1]
 				return entries
 			}))
@@ -373,7 +380,7 @@ func TestRestoreRejectsDuplicateEntries(t *testing.T) {
 
 func TestRestoreRejectsUnsupportedFormats(t *testing.T) {
 	for _, version := range []int{0, 3} {
-		archive := writeV2Archive(t, validV2Entries(), func(manifest *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+		archive := writeV2Archive(t, validV2Entries(), func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 			manifest.FormatVersion = version
 			return entries
 		})
@@ -400,7 +407,7 @@ func TestRestoreRejectsDamagedArchives(t *testing.T) {
 	assertRestoreRejected(t, notGzip)
 
 	missingManifest := filepath.Join(t.TempDir(), "nomanifest.tgz")
-	writeBackupArchive(t, missingManifest, []archiveEntrySpec{{name: BackupBundleName, data: []byte("b")}})
+	writeBackupArchive(t, missingManifest, []archiveEntrySpec{{name: dr.BackupBundleName, data: []byte("b")}})
 	assertRestoreRejected(t, missingManifest)
 }
 
@@ -408,7 +415,7 @@ func TestRestoreSkipVerify(t *testing.T) {
 	archive, _ := backupFixture(t)
 	rs, _, verifier := newTestRestoreService()
 	target := filepath.Join(t.TempDir(), "restored")
-	result, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: target, SkipVerify: true})
+	result, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target, SkipVerify: true})
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
@@ -428,8 +435,8 @@ func TestRestoreFailsOnIntegrityIssueAndCleansUp(t *testing.T) {
 		Issues:  []integrityapp.Issue{{StreamPath: "x", Code: "chain", Message: "bad"}},
 	}
 	target := filepath.Join(t.TempDir(), "restored2")
-	result, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: target})
-	if !errors.Is(err, ErrIntegrityFailed) {
+	result, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target})
+	if !errors.Is(err, dr.ErrIntegrityFailed) {
 		t.Fatalf("expected integrity failure, got %v", err)
 	}
 	if len(result.Issues) != 1 || result.Issues[0].Code != "chain" {
@@ -448,7 +455,7 @@ func TestRestoreCleansUpWhenBundleImportFails(t *testing.T) {
 	rs, restorer, _ := newTestRestoreService()
 	restorer.err = errors.New("fetch from bundle: exit status 128")
 	target := filepath.Join(t.TempDir(), "restored")
-	if _, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: target}); err == nil {
+	if _, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target}); err == nil {
 		t.Fatal("expected restore to fail")
 	}
 	if _, err := os.Stat(target); err == nil {
@@ -461,7 +468,7 @@ func TestRestoreKeepsPreexistingEmptyTargetOnFailure(t *testing.T) {
 	rs, restorer, _ := newTestRestoreService()
 	restorer.err = errors.New("boom")
 	target := t.TempDir() // exists and is empty
-	if _, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: target}); err == nil {
+	if _, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target}); err == nil {
 		t.Fatal("expected restore to fail")
 	}
 	if names := backupDirEntries(t, target); len(names) != 0 {
@@ -477,7 +484,7 @@ func TestRestoreRefusesNonEmptyOrFileTarget(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(nonEmpty, "keep.txt"), []byte("data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: nonEmpty}); err == nil {
+	if _, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: nonEmpty}); err == nil {
 		t.Fatal("expected non-empty target to be refused")
 	}
 	if data, err := os.ReadFile(filepath.Join(nonEmpty, "keep.txt")); err != nil || string(data) != "data" {
@@ -488,7 +495,7 @@ func TestRestoreRefusesNonEmptyOrFileTarget(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rs.Restore(context.Background(), RestoreOptions{InputPath: archive, TargetPath: file}); err == nil {
+	if _, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: file}); err == nil {
 		t.Fatal("expected file target to be refused")
 	}
 	if restorer.called {
@@ -497,9 +504,9 @@ func TestRestoreRefusesNonEmptyOrFileTarget(t *testing.T) {
 }
 
 func TestRestoreRejectsMissingInput(t *testing.T) {
-	rs := NewRestoreService(&fakeRestorer{}, &fakeVerifier{}, fakeClock{now: time.Now()})
-	_, err := rs.Restore(context.Background(), RestoreOptions{})
-	if !errors.Is(err, ErrInvalidBackup) {
+	rs := newRestoreService(&fakeRestorer{}, &fakeVerifier{}, fakeClock{now: time.Now()})
+	_, err := rs.Restore(context.Background(), dr.RestoreOptions{})
+	if !errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("expected ErrInvalidBackup, got %v", err)
 	}
 }
@@ -516,7 +523,7 @@ func TestVerifyBackupRestoresIntoTemporaryDirectory(t *testing.T) {
 	if !report.Valid || report.Streams != 3 || report.IntegrityValid != 3 {
 		t.Fatalf("unexpected report %+v", report)
 	}
-	if report.FormatVersion != BackupFormatVersion || report.VerifiedFiles != len(files)+1 || report.RestoredFiles != len(files) {
+	if report.FormatVersion != dr.BackupFormatVersion || report.VerifiedFiles != len(files)+1 || report.RestoredFiles != len(files) {
 		t.Fatalf("unexpected counts %+v", report)
 	}
 	if report.BundleHash != backupDigest([]byte("bundle-payload")) || !report.CreatedAt.Equal(backupTestTime) {
@@ -539,7 +546,7 @@ func TestVerifyBackupReportsIntegrityFailure(t *testing.T) {
 		Issues:  []integrityapp.Issue{{StreamPath: "documents/users/DOC_x", Code: "chain_invalid", Message: "missing parent"}},
 	}
 	report, err := rs.VerifyBackup(context.Background(), archive)
-	if !errors.Is(err, ErrIntegrityFailed) {
+	if !errors.Is(err, dr.ErrIntegrityFailed) {
 		t.Fatalf("expected ErrIntegrityFailed, got %v", err)
 	}
 	if report.Valid || len(report.Issues) != 1 || report.Streams != 2 {
@@ -548,45 +555,19 @@ func TestVerifyBackupReportsIntegrityFailure(t *testing.T) {
 }
 
 func TestVerifyBackupRejectsInvalidArchive(t *testing.T) {
-	archive := writeV2Archive(t, validV2Entries(), func(_ *BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
+	archive := writeV2Archive(t, validV2Entries(), func(_ *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec {
 		entries[0].data = []byte("tampered")
 		return entries
 	})
 	rs, restorer, _ := newTestRestoreService()
 	report, err := rs.VerifyBackup(context.Background(), archive)
-	if !errors.Is(err, ErrInvalidBackup) {
+	if !errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("expected ErrInvalidBackup, got %v", err)
 	}
 	if report.Valid || restorer.called {
 		t.Fatal("invalid archive must not be restored")
 	}
-	if !strings.Contains(err.Error(), BackupBundleName) {
+	if !strings.Contains(err.Error(), dr.BackupBundleName) {
 		t.Fatalf("error should name the damaged entry: %v", err)
-	}
-}
-
-func TestCheckEntryName(t *testing.T) {
-	valid := []string{"backup.json", "repo/db.yaml", "repo/collections/users/schema.json", "sidecar/index.db"}
-	for _, name := range valid {
-		if err := checkEntryName(name); err != nil {
-			t.Fatalf("%q should be valid: %v", name, err)
-		}
-	}
-	invalid := []string{"", ".", "..", "/abs", "a/../b", "a//b", "a/./b", "a/", `a\b`, "a\x00b", "../x"}
-	for _, name := range invalid {
-		if err := checkEntryName(name); err == nil {
-			t.Fatalf("%q should be rejected", name)
-		}
-	}
-}
-
-func TestCheckEntryNameWindowsSpecific(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("reserved names are only invalid on windows")
-	}
-	for _, name := range []string{"repo/collections/NUL/schema.json", "repo/collections/a:b/schema.json"} {
-		if err := checkEntryName(name); err == nil {
-			t.Fatalf("expected %q to be rejected on windows", name)
-		}
 	}
 }
