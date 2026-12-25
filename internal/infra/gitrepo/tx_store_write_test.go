@@ -42,7 +42,7 @@ func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); !errors.Is(err, ErrRepoBusy) {
+	if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); !errors.Is(err, domain.ErrRepoBusy) {
 		t.Fatalf("expected ErrRepoBusy during maintenance, got %v", err)
 	}
 	if err := maintenance.Unlock(); err != nil {
@@ -61,7 +61,7 @@ func TestPutTxOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	if _, err := NewStore().PutTx(ctx, buildTxWrite(t, dir, stream, tx)); err == nil {
 		t.Fatal("expected an error for a directory that is not a repository")
 	}
-	if _, err := os.Stat(filepath.Join(dir, RepoLockFile)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, domain.RepoLockFile)); !os.IsNotExist(err) {
 		t.Fatalf("lock file created outside a repository: %v", err)
 	}
 }

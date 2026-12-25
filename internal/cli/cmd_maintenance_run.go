@@ -7,6 +7,7 @@ import (
 	"time"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -45,7 +46,7 @@ lock (writers wait; the command fails with "repository is busy" after
   6. SQLite PRAGMA wal_checkpoint(TRUNCATE) and PRAGMA optimize, with --db
 
 Unreachable objects younger than ` + maintenanceapp.UnreachableExpire + ` are always kept. The outcome
-is recorded in <git dir>/` + gitrepo.MaintenanceRecordFile + ` (read by "ledgerdb doctor").
+is recorded in <git dir>/` + domain.MaintenanceRecordFile + ` (read by "ledgerdb doctor").
 A failing fsck exits with code 4 after printing the result.`,
 		Args:              noArgs,
 		PersistentPreRunE: preRunWithoutManifest(opts),

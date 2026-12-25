@@ -9,56 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
-
-// Durability selects how a write reaches stable storage before PutTx returns.
-type Durability string
-
-const (
-	// DurabilityFull orders every object a write creates before
-	// refs/heads/main moves and flushes the write to stable storage (one
-	// full device flush per write) before it is acknowledged, so an
-	// acknowledged write survives a crash or power loss. It is the default.
-	DurabilityFull Durability = "full"
-	// DurabilityOrdered keeps the ordering guarantees of DurabilityFull (the
-	// objects and the new ref value reach the device before the ref moves, so
-	// a crash never leaves a torn pack or a ref pointing at missing data) but
-	// skips the full device flush that makes each acknowledged write survive
-	// a power loss: the last writes before a power loss may be lost, never
-	// the repository. It is what SQLite's default synchronous mode gives on
-	// macOS, at a fraction of the cost of DurabilityFull there.
-	DurabilityOrdered Durability = "ordered"
-	// DurabilityRelaxed keeps the ref update atomic but leaves new objects in
-	// the OS cache. A power loss may lose the latest writes or leave the ref
-	// pointing at objects that never reached the disk. Use it for bulk imports
-	// and tests that can be replayed.
-	DurabilityRelaxed Durability = "relaxed"
-)
-
-// ErrInvalidDurability is returned for durability values other than "full",
-// "ordered" and "relaxed".
-var ErrInvalidDurability = errors.New("invalid durability")
-
-// ParseDurability validates a durability setting. The empty string means the
-// default ("full").
-func ParseDurability(value string) (Durability, error) {
-	switch Durability(strings.ToLower(strings.TrimSpace(value))) {
-	case "", DurabilityFull:
-		return DurabilityFull, nil
-	case DurabilityOrdered:
-		return DurabilityOrdered, nil
-	case DurabilityRelaxed:
-		return DurabilityRelaxed, nil
-	default:
-		return "", fmt.Errorf("%w %q: expected %q, %q or %q", ErrInvalidDurability, value,
-			DurabilityFull, DurabilityOrdered, DurabilityRelaxed)
-	}
-}
 
 // objectBatch is the object store of one write. Reads go to the repository;
 // new objects are staged in memory and become visible together, as one pack,
@@ -121,12 +77,12 @@ var platformDurabilityOps = durabilityOps{
 	fullDir:  syncDirFull,
 }
 
-func newObjectBatch(st storer.EncodedObjectStorer, gitDir string, durability Durability) *objectBatch {
+func newObjectBatch(st storer.EncodedObjectStorer, gitDir string, durability domain.Durability) *objectBatch {
 	return &objectBatch{
 		EncodedObjectStorer: st,
 		gitDir:              gitDir,
-		sync:                durability != DurabilityRelaxed,
-		full:                durability == DurabilityFull,
+		sync:                durability != domain.DurabilityRelaxed,
+		full:                durability == domain.DurabilityFull,
 		ops:                 platformDurabilityOps,
 		known:               make(map[plumbing.Hash]struct{}),
 	}

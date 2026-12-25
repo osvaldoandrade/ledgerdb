@@ -66,7 +66,7 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 }
 
 func newSnapshotService(history domain.HistoryMode) *maintenanceapp.SnapshotService {
-	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: history, Durability: gitrepo.DurabilityRelaxed})
+	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
 	return maintenanceapp.NewSnapshotService(
 		store,
 		store,

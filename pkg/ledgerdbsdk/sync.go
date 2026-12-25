@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
 // ConflictPolicy decides what Sync does with documents changed both locally
@@ -67,14 +66,14 @@ type SyncResult struct {
 // (errors.Is(err, ErrSyncConflict)) and the local tip is preserved under the
 // ref it names.
 func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
-	result, err := c.store.Sync(ctx, c.cfg.RepoPath, gitrepo.SyncOptions{
-		OnConflict:  gitrepo.ConflictPolicy(opts.OnConflict),
+	result, err := c.store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{
+		OnConflict:  domain.ConflictPolicy(opts.OnConflict),
 		MaxAttempts: opts.MaxAttempts,
 	})
 	return toSDKSyncResult(result), mapSyncErr(err)
 }
 
-func toSDKSyncResult(result gitrepo.SyncResult) SyncResult {
+func toSDKSyncResult(result domain.SyncResult) SyncResult {
 	return SyncResult{
 		Remote:          result.Remote,
 		Fetched:         result.Fetched,

@@ -65,7 +65,7 @@ func charStoreCalls() []charCall {
 		{"RunGC", func(p string) error { return store.RunGC(ctx, p, "") }},
 		{"Fetch", func(p string) error { return store.Fetch(ctx, p) }},
 		{"Push", func(p string) error { return store.Push(ctx, p) }},
-		{"Sync", func(p string) error { _, err := store.Sync(ctx, p, SyncOptions{}); return err }},
+		{"Sync", func(p string) error { _, err := store.Sync(ctx, p, domain.SyncOptions{}); return err }},
 		{"ReadLedgerRef", func(p string) error { _, err := store.ReadLedgerRef(ctx, p, "refs/ledgerdb/verified"); return err }},
 		{"UpdateLedgerRef", func(p string) error {
 			_, err := store.UpdateLedgerRef(ctx, p, "refs/ledgerdb/verified", "", charHashA)
@@ -542,8 +542,8 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 // for this reason has written nothing.
 func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	const busy = "repository is busy (maintenance or another writer holds the lock)"
-	if ErrRepoBusy.Error() != busy {
-		t.Fatalf("ErrRepoBusy says %q", ErrRepoBusy.Error())
+	if domain.ErrRepoBusy.Error() != busy {
+		t.Fatalf("ErrRepoBusy says %q", domain.ErrRepoBusy.Error())
 	}
 	shortenLockTimeout(t, &writeLockTimeout)
 	shortenLockTimeout(t, &gcLockTimeout)
@@ -557,7 +557,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := putTxDoc("b", 2)
-	if _, err := store.PutTx(ctx, buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)); err != ErrRepoBusy {
+	if _, err := store.PutTx(ctx, buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)); err != domain.ErrRepoBusy {
 		t.Errorf("PutTx during maintenance: %v; want ErrRepoBusy itself", err)
 	}
 	if now := charPacks(t, repo); len(now) != len(packs) {
@@ -576,15 +576,15 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Without a prune expiry gc asks for the lock before it runs git.
-	if err := store.RunGC(ctx, repo, ""); err != ErrRepoBusy {
+	if err := store.RunGC(ctx, repo, ""); err != domain.ErrRepoBusy {
 		t.Errorf("RunGC during a write: %v; want ErrRepoBusy itself", err)
 	}
-	if _, err := maintainer.LockExclusive(ctx, repo, 20*time.Millisecond); err != ErrRepoBusy {
+	if _, err := maintainer.LockExclusive(ctx, repo, 20*time.Millisecond); err != domain.ErrRepoBusy {
 		t.Errorf("Maintainer.LockExclusive during a write: %v; want ErrRepoBusy itself", err)
 	}
 	service := maintenanceapp.NewRunService(maintainer, nil, &charTickingClock{step: time.Second})
 	_, err = service.Run(ctx, repo, maintenanceapp.RunOptions{LockTimeout: 20 * time.Millisecond})
-	if !errors.Is(err, ErrRepoBusy) || err.Error() != "lock repository for maintenance: "+busy {
+	if !errors.Is(err, domain.ErrRepoBusy) || err.Error() != "lock repository for maintenance: "+busy {
 		t.Errorf("maintenance run during a write: %v", err)
 	}
 	if _, ok, err := maintainer.ReadRecord(ctx, repo); err != nil || ok {
@@ -667,11 +667,11 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	const durability = `invalid durability "Fsync-Always": expected "full", "ordered" or "relaxed"`
 	careless := NewStoreWithOptions(StoreOptions{Durability: "Fsync-Always"})
 	for _, path := range []string{repo, missing} {
-		if _, err := careless.PutTx(ctx, write(path)); !errors.Is(err, ErrInvalidDurability) || err.Error() != durability {
+		if _, err := careless.PutTx(ctx, write(path)); !errors.Is(err, domain.ErrInvalidDurability) || err.Error() != durability {
 			t.Errorf("PutTx with an unknown durability: %v; want %q", err, durability)
 		}
 	}
-	if _, err := ParseDurability("Fsync-Always"); !errors.Is(err, ErrInvalidDurability) || err.Error() != durability {
+	if _, err := domain.ParseDurability("Fsync-Always"); !errors.Is(err, domain.ErrInvalidDurability) || err.Error() != durability {
 		t.Errorf("ParseDurability: %v; want %q", err, durability)
 	}
 	if streams, err := careless.ListDocStreams(ctx, repo); err != nil || len(streams) != 1 {
@@ -680,7 +680,7 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 
 	const policy = `invalid conflict policy (use fail, theirs or ours): "mine"`
 	for _, path := range []string{repo, missing} {
-		if _, err := NewStore().Sync(ctx, path, SyncOptions{OnConflict: "mine"}); !errors.Is(err, domain.ErrInvalidConflictPolicy) || err.Error() != policy {
+		if _, err := NewStore().Sync(ctx, path, domain.SyncOptions{OnConflict: "mine"}); !errors.Is(err, domain.ErrInvalidConflictPolicy) || err.Error() != policy {
 			t.Errorf("Sync with an unknown conflict policy: %v; want %q", err, policy)
 		}
 	}
@@ -730,7 +730,7 @@ func TestCharacterizationPruneExpiryError(t *testing.T) {
 	store, repo := charRepoWithDocs(t, "a")
 	err := store.RunGC(context.Background(), repo, " next tuesday-ish ")
 	const want = `invalid prune expiry "next tuesday-ish": git does not read it as a date (use "now", "never" or a date such as "2.weeks.ago")`
-	if !errors.Is(err, ErrInvalidPrune) || err.Error() != want {
+	if !errors.Is(err, domain.ErrInvalidPrune) || err.Error() != want {
 		t.Fatalf("RunGC with an unreadable prune expiry: %v; want %q", err, want)
 	}
 }

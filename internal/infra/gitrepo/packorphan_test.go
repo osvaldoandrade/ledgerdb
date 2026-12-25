@@ -27,7 +27,7 @@ func packedRepoForGoGit(t *testing.T) (*Store, string, string, plumbing.Hash) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}

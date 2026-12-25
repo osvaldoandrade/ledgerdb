@@ -43,7 +43,7 @@ type charHistory struct {
 // orders/o1, a patch of users/u1 and a delete of orders/o1.
 func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 	t.Helper()
-	w := newCharWriter(t, domain.StreamLayoutSharded, mode, DurabilityRelaxed)
+	w := newCharWriter(t, domain.StreamLayoutSharded, mode, domain.DurabilityRelaxed)
 	h := charHistory{store: w.store, repo: w.repo}
 	users, orders := "users/bf/fe/"+charDocDir, "orders/2b/7f/"+charOrderDir
 	steps := []struct {

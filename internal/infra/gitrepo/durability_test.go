@@ -28,23 +28,23 @@ import (
 )
 
 func TestParseDurability(t *testing.T) {
-	cases := map[string]Durability{
-		"":          DurabilityFull,
-		"full":      DurabilityFull,
-		" FULL ":    DurabilityFull,
-		"relaxed":   DurabilityRelaxed,
-		"Relaxed\n": DurabilityRelaxed,
-		"ordered":   DurabilityOrdered,
-		" Ordered":  DurabilityOrdered,
+	cases := map[string]domain.Durability{
+		"":          domain.DurabilityFull,
+		"full":      domain.DurabilityFull,
+		" FULL ":    domain.DurabilityFull,
+		"relaxed":   domain.DurabilityRelaxed,
+		"Relaxed\n": domain.DurabilityRelaxed,
+		"ordered":   domain.DurabilityOrdered,
+		" Ordered":  domain.DurabilityOrdered,
 	}
 	for input, want := range cases {
-		got, err := ParseDurability(input)
+		got, err := domain.ParseDurability(input)
 		if err != nil || got != want {
 			t.Errorf("ParseDurability(%q) = %q, %v; want %q", input, got, err, want)
 		}
 	}
 	for _, input := range []string{"fsync", "none", "fulll"} {
-		if _, err := ParseDurability(input); !errors.Is(err, ErrInvalidDurability) {
+		if _, err := domain.ParseDurability(input); !errors.Is(err, domain.ErrInvalidDurability) {
 			t.Errorf("ParseDurability(%q) error = %v, want ErrInvalidDurability", input, err)
 		}
 	}
@@ -104,7 +104,7 @@ func installSyncCounter(tb testing.TB) *syncCounter {
 	return counter
 }
 
-func newTestBatch(t *testing.T, durability Durability) (*objectBatch, *git.Repository, string) {
+func newTestBatch(t *testing.T, durability domain.Durability) (*objectBatch, *git.Repository, string) {
 	t.Helper()
 	dir := newBareRepo(t)
 	repo, err := git.PlainOpen(dir)
@@ -134,7 +134,7 @@ func stagedTempFiles(t *testing.T, gitDir string) []string {
 }
 
 func TestObjectBatchPublishesOnePack(t *testing.T) {
-	batch, _, gitDir := newTestBatch(t, DurabilityFull)
+	batch, _, gitDir := newTestBatch(t, domain.DurabilityFull)
 	counter := &syncCounter{packDir: filepath.Join(gitDir, "objects", "pack")}
 	batch.ops = counter.ops()
 
@@ -269,7 +269,7 @@ func TestEncodeEntryHeaderSizes(t *testing.T) {
 }
 
 func TestObjectBatchRelaxedNeverSyncs(t *testing.T) {
-	batch, _, _ := newTestBatch(t, DurabilityRelaxed)
+	batch, _, _ := newTestBatch(t, domain.DurabilityRelaxed)
 	counter := &syncCounter{}
 	batch.ops = counter.ops()
 	if _, err := writeBlob(batch, []byte("gamma")); err != nil {
@@ -316,7 +316,7 @@ func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 	// An uncached handle: close its pack files before the temporary
 	// repository is removed (Windows refuses to delete open files).
 	t.Cleanup(func() { closePackDescriptors(repo) })
-	batch := newObjectBatch(repo.Storer, gitDir, DurabilityFull)
+	batch := newObjectBatch(repo.Storer, gitDir, domain.DurabilityFull)
 	got, err := writeBlob(batch, []byte("packed content"))
 	if err != nil {
 		t.Fatal(err)
@@ -344,7 +344,7 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityFull)
+	store := newDurabilityStore(domain.DurabilityFull)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 }
 
 func TestObjectBatchDiscardAndRollback(t *testing.T) {
-	batch, _, gitDir := newTestBatch(t, DurabilityFull)
+	batch, _, gitDir := newTestBatch(t, domain.DurabilityFull)
 	if _, err := writeBlob(batch, []byte("kept")); err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +415,7 @@ func TestObjectBatchDiscardAndRollback(t *testing.T) {
 	_ = dropped
 }
 
-func newDurabilityStore(mode Durability) *Store {
+func newDurabilityStore(mode domain.Durability) *Store {
 	return NewStoreWithOptions(StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: mode})
 }
 
@@ -441,7 +441,7 @@ func runDocLifecycle(t *testing.T, ctx context.Context, store *Store, repoDir st
 
 func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 	requireGit(t)
-	for _, mode := range []Durability{DurabilityFull, DurabilityRelaxed} {
+	for _, mode := range []domain.Durability{domain.DurabilityFull, domain.DurabilityRelaxed} {
 		t.Run(string(mode), func(t *testing.T) {
 			counter := installSyncCounter(t)
 			ctx := context.Background()
@@ -467,7 +467,7 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 			}
 
 			switch mode {
-			case DurabilityFull:
+			case domain.DurabilityFull:
 				// Per write: pack, index and ref lock written out, one
 				// barrier, one pack directory sync, one full flush.
 				if counter.barriers.Load() != writes || counter.writeouts.Load() != 3*writes ||
@@ -478,7 +478,7 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 				if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n != writes {
 					t.Fatalf("expected one pack per write, have %d", n)
 				}
-			case DurabilityRelaxed:
+			case domain.DurabilityRelaxed:
 				if counter.barriers.Load() != 0 || counter.writeouts.Load() != 0 || counter.fullDirs.Load() != 0 {
 					t.Fatalf("relaxed durability synced: barriers=%d writeouts=%d", counter.barriers.Load(), counter.writeouts.Load())
 				}
@@ -493,7 +493,7 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityFull)
+	store := newDurabilityStore(domain.DurabilityFull)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityOrdered)
+	store := newDurabilityStore(domain.DurabilityOrdered)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +562,7 @@ func TestPutTxRejectsInvalidDurability(t *testing.T) {
 	tx := domain.Transaction{TxID: "01HDUR", Timestamp: 1, Collection: "users", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 	_, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx))
-	if !errors.Is(err, ErrInvalidDurability) || !strings.Contains(err.Error(), "fsync-always") {
+	if !errors.Is(err, domain.ErrInvalidDurability) || !strings.Contains(err.Error(), "fsync-always") {
 		t.Fatalf("expected ErrInvalidDurability naming the value, got %v", err)
 	}
 }
@@ -585,7 +585,7 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 	counter := installSyncCounter(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStoreWithOptions(StoreOptions{SignCommits: true, Durability: DurabilityFull})
+	store := NewStoreWithOptions(StoreOptions{SignCommits: true, Durability: domain.DurabilityFull})
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +615,7 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 // layout) per op with each durability level and payload size.
 func BenchmarkPutTxDurability(b *testing.B) {
 	sizes := []int{1 << 10, 256 << 10}
-	for _, mode := range []Durability{DurabilityRelaxed, DurabilityFull} {
+	for _, mode := range []domain.Durability{domain.DurabilityRelaxed, domain.DurabilityFull} {
 		for _, size := range sizes {
 			b.Run(fmt.Sprintf("%s/payload=%dKiB", mode, size>>10), func(b *testing.B) {
 				benchmarkPutTx(b, mode, size)
@@ -624,7 +624,7 @@ func BenchmarkPutTxDurability(b *testing.B) {
 	}
 }
 
-func benchmarkPutTx(b *testing.B, mode Durability, size int) {
+func benchmarkPutTx(b *testing.B, mode domain.Durability, size int) {
 	ctx := context.Background()
 	repoDir := b.TempDir()
 	store := newDurabilityStore(mode)

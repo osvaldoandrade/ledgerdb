@@ -269,7 +269,7 @@ func TestDetectStreamFormatCollectionsDisagreeOnLayout(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "orders", "o1")
 
 	_, err := DetectStreamFormat(context.Background(), repoPath)
-	if !errors.Is(err, ErrFormatAmbiguous) {
+	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
 	for _, want := range []string{"users", "orders", "flat", "sharded"} {
@@ -285,7 +285,7 @@ func TestDetectStreamFormatCollectionsDisagreeOnHistoryMode(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "orders", "o1")
 
 	_, err := DetectStreamFormat(context.Background(), repoPath)
-	if !errors.Is(err, ErrFormatAmbiguous) {
+	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
 }
@@ -299,7 +299,7 @@ func TestDetectStreamFormatMixedLayoutsInsideOneCollection(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u2")
 
 	_, err := DetectStreamFormat(context.Background(), repoPath)
-	if !errors.Is(err, ErrFormatAmbiguous) {
+	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "users") {

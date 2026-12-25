@@ -75,7 +75,7 @@ func TestInspectorCollectsLocalFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := time.Now().Add(-time.Hour)
-	for _, rel := range []string{"refs/heads/main.lock", "packed-refs.lock", RepoLockFile} {
+	for _, rel := range []string{"refs/heads/main.lock", "packed-refs.lock", domain.RepoLockFile} {
 		path := filepath.Join(repoDir, filepath.FromSlash(rel))
 		if err := os.WriteFile(path, nil, 0o644); err != nil {
 			t.Fatal(err)

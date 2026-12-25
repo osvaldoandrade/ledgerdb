@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 func TestRepoLockSharedAndExclusive(t *testing.T) {
@@ -19,7 +21,7 @@ func TestRepoLockSharedAndExclusive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shared b must coexist with a: %v", err)
 	}
-	if _, err := LockRepoExclusive(ctx, dir, 50*time.Millisecond); !errors.Is(err, ErrRepoBusy) {
+	if _, err := LockRepoExclusive(ctx, dir, 50*time.Millisecond); !errors.Is(err, domain.ErrRepoBusy) {
 		t.Fatalf("exclusive must wait for shared holders, got %v", err)
 	}
 	_ = a.Unlock()
@@ -29,7 +31,7 @@ func TestRepoLockSharedAndExclusive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exclusive after release: %v", err)
 	}
-	if _, err := LockRepoShared(ctx, dir, 50*time.Millisecond); !errors.Is(err, ErrRepoBusy) {
+	if _, err := LockRepoShared(ctx, dir, 50*time.Millisecond); !errors.Is(err, domain.ErrRepoBusy) {
 		t.Fatalf("shared must wait for exclusive holder, got %v", err)
 	}
 	if err := x.Unlock(); err != nil {

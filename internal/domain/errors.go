@@ -22,6 +22,21 @@ var ErrRemoteChanged = errors.New("remote changed during sync; retry")
 // ErrInvalidConflictPolicy rejects an unknown --on-conflict value.
 var ErrInvalidConflictPolicy = errors.New("invalid conflict policy (use fail, theirs or ours)")
 
+// ErrRepoBusy reports that the repository lock could not be taken before
+// the deadline: maintenance holds it exclusively, or writers hold it while
+// maintenance waits. Nothing was changed; running the operation again is
+// safe.
+var ErrRepoBusy = errors.New("repository is busy (maintenance or another writer holds the lock)")
+
+// ErrFormatAmbiguous reports that the sampled documents do not share one
+// stream format (collections disagree, or one collection mixes flat and
+// sharded streams), so no layout can be inferred without hiding documents.
+// The repository needs an explicit db.yaml.
+var ErrFormatAmbiguous = errors.New("stream format is ambiguous")
+
+// ErrInvalidPrune rejects a prune expiry that git does not read as a date.
+var ErrInvalidPrune = errors.New("invalid prune expiry")
+
 // SyncConflict identifies one document (or, for paths outside the document
 // layout, one tree path) changed both locally and remotely since the
 // histories diverged.

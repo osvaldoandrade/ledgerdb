@@ -15,11 +15,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// ErrFormatAmbiguous reports that the sampled documents do not share one
-// stream format (collections disagree, or one collection mixes flat and
-// sharded streams), so no layout can be inferred without hiding documents.
-var ErrFormatAmbiguous = errors.New("stream format is ambiguous")
-
 // formatFallbackRef is sampled when refs/heads/main does not exist yet: a
 // fetch into a fresh repository creates the remote-tracking branch first.
 const formatFallbackRef = plumbing.ReferenceName("refs/remotes/origin/main")
@@ -263,7 +258,7 @@ func checkFormatsAgree(samples []collectionFormat) error {
 	for _, label := range labels {
 		parts = append(parts, fmt.Sprintf("%s (%s)", label, summarizeFormatCollections(byFormat[label])))
 	}
-	return fmt.Errorf("%w: collections disagree: %s", ErrFormatAmbiguous, strings.Join(parts, "; "))
+	return fmt.Errorf("%w: collections disagree: %s", domain.ErrFormatAmbiguous, strings.Join(parts, "; "))
 }
 
 // summarizeFormatCollections keeps error messages bounded for repositories

@@ -50,7 +50,7 @@ func New(cfg Config) (*Client, error) {
 	normalized.StreamLayout = StreamLayout(layout)
 	normalized.HistoryMode = HistoryMode(historyMode)
 
-	durability, err := gitrepo.ParseDurability(string(sdkDurability(normalized.Durability)))
+	durability, err := domain.ParseDurability(string(sdkDurability(normalized.Durability)))
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func (c *Client) ensureIndexStore() (*sqliteindex.Store, error) {
 // the documents in the repository do not share one stream format, so opening
 // it with either layout would hide documents. Write db.yaml with
 // `ledgerdb repair manifest` (choosing the format) before opening it.
-var ErrFormatAmbiguous = gitrepo.ErrFormatAmbiguous
+var ErrFormatAmbiguous = domain.ErrFormatAmbiguous
 
 // loadManifest resolves the manifest exactly like the CLI: db.yaml when
 // present; otherwise the format detected from the documents (db.yaml is not

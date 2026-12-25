@@ -223,7 +223,7 @@ it.
 
 | WP | Fixes | Scope | Depends on |
 | --- | --- | --- | --- |
-| S0 | contracts | Domain vocabulary for synchronisation and shared errors (`ConflictPolicy`, sync options and result, repository busy, invalid durability, ambiguous format), with adapter names kept as aliases | C1–C5 |
+| S0 | contracts | Domain vocabulary shared across layers: synchronisation (`ConflictPolicy`, `SyncOptions`, `SyncResult`), `Durability`, the errors drivers classify (repository busy, invalid durability, ambiguous format, invalid prune) and the names of LedgerDB's files in the git directory. Every use is rewritten; no alias is left behind | C1–C5 |
 | S1 | F1 | Metrics and audit log move to `internal/infra/telemetry`; `app/index` keeps `Observer` | S0 |
 | S2 | F2, F3 | Archive and file mechanics of backup, restore and migrations move behind intent-level ports with adapters in `internal/infra`; the version is injected | S0 |
 | S3 | F7 | `gitrepo.Runtime` owns the handle cache, compaction, fetch locks, git version, timeouts and hooks; the schema cache belongs to its validator; `packread` hook becomes an option | S0 |

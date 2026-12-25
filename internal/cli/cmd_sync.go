@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
@@ -31,17 +31,17 @@ Before any resolution the local tip is saved under refs/ledgerdb/conflicts/,
 so local commits are never lost.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			policy, err := gitrepo.ParseConflictPolicy(onConflict)
+			policy, err := domain.ParseConflictPolicy(onConflict)
 			if err != nil {
 				return err
 			}
 			store := newGitStore(opts)
-			var result gitrepo.SyncResult
+			var result domain.SyncResult
 			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).dim("Syncing origin")
 			err = withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
 				var err error
-				result, err = store.Sync(cmd.Context(), opts.RepoPath, gitrepo.SyncOptions{OnConflict: policy})
+				result, err = store.Sync(cmd.Context(), opts.RepoPath, domain.SyncOptions{OnConflict: policy})
 				return err
 			})
 			if err != nil {
@@ -50,7 +50,7 @@ so local commits are never lost.`,
 			return writeSyncResult(cmd, result, policy, opts.JSONOutput)
 		},
 	}
-	cmd.Flags().StringVar(&onConflict, "on-conflict", string(gitrepo.ConflictFail), "Documents changed locally and remotely: fail, theirs or ours")
+	cmd.Flags().StringVar(&onConflict, "on-conflict", string(domain.ConflictFail), "Documents changed locally and remotely: fail, theirs or ours")
 	return cmd
 }
 
@@ -70,7 +70,7 @@ type syncOutput struct {
 	ConflictsRef    string               `json:"conflicts_ref,omitempty"`
 }
 
-func writeSyncResult(cmd *cobra.Command, result gitrepo.SyncResult, policy gitrepo.ConflictPolicy, asJSON bool) error {
+func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain.ConflictPolicy, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
 		encoder := json.NewEncoder(out)

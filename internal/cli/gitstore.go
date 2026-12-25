@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
@@ -13,6 +14,6 @@ func newGitStore(opts *RootOptions) *gitrepo.Store {
 		SignCommits: opts.SignCommits,
 		SignKey:     opts.SignKey,
 		HistoryMode: opts.HistoryMode,
-		Durability:  gitrepo.Durability(opts.Durability),
+		Durability:  domain.Durability(opts.Durability),
 	})
 }

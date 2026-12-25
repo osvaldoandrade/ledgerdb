@@ -44,7 +44,7 @@ func TestRunGCWaitsForInFlightWriters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RunGC(ctx, repoDir, "now"); !errors.Is(err, ErrRepoBusy) {
+	if err := store.RunGC(ctx, repoDir, "now"); !errors.Is(err, domain.ErrRepoBusy) {
 		t.Fatalf("expected ErrRepoBusy while a writer holds the lock, got %v", err)
 	}
 	if err := writer.Unlock(); err != nil {
@@ -95,7 +95,7 @@ func TestRunGCOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	if err := NewStore().RunGC(context.Background(), dir, ""); err == nil {
 		t.Fatal("expected an error for a directory that is not a repository")
 	}
-	if _, err := os.Stat(filepath.Join(dir, RepoLockFile)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, domain.RepoLockFile)); !os.IsNotExist(err) {
 		t.Fatalf("lock file created outside a repository: %v", err)
 	}
 }
@@ -121,7 +121,7 @@ func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
 	if unlockErr := held.Unlock(); unlockErr != nil {
 		t.Fatalf("Unlock: %v", unlockErr)
 	}
-	if !errors.Is(err, ErrInvalidPrune) || !strings.Contains(err.Error(), `"bogus"`) {
+	if !errors.Is(err, domain.ErrInvalidPrune) || !strings.Contains(err.Error(), `"bogus"`) {
 		t.Fatalf("RunGC with a bogus prune: %v, want ErrInvalidPrune naming the value", err)
 	}
 

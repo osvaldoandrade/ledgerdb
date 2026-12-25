@@ -43,7 +43,7 @@ func charRequireGitForSync(t *testing.T) {
 // keeps these tests, which write a lot, quick on a busy machine; sync itself
 // does not look at the durability of the store.
 func charSyncStore(mode domain.HistoryMode) *Store {
-	return NewStoreWithOptions(StoreOptions{HistoryMode: mode, Durability: DurabilityRelaxed})
+	return NewStoreWithOptions(StoreOptions{HistoryMode: mode, Durability: domain.DurabilityRelaxed})
 }
 
 // charLastMove returns the last line of the reflog of ref.
@@ -144,8 +144,8 @@ func TestCharacterizationRepositoryWithoutRemote(t *testing.T) {
 	if err := store.Push(ctx, repo); err != nil {
 		t.Fatalf("Push without origin: %v", err)
 	}
-	want := SyncResult{LocalHeadBefore: tip, LocalHead: tip, Attempts: 1}
-	for _, options := range []SyncOptions{{}, {PushFirst: true, OnConflict: ConflictOurs, MaxAttempts: 7}} {
+	want := domain.SyncResult{LocalHeadBefore: tip, LocalHead: tip, Attempts: 1}
+	for _, options := range []domain.SyncOptions{{}, {PushFirst: true, OnConflict: domain.ConflictOurs, MaxAttempts: 7}} {
 		if result, err := store.Sync(ctx, repo, options); err != nil || !reflect.DeepEqual(result, want) {
 			t.Fatalf("Sync(%+v) without origin = %+v, %v; want %+v", options, result, err, want)
 		}
@@ -195,11 +195,11 @@ func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
 	if err := store.Push(ctx, repo); !errors.Is(err, transport.ErrRepositoryNotFound) || !strings.HasPrefix(err.Error(), pushPrefix) {
 		t.Fatalf("Push to a remote that is not there: %v", err)
 	}
-	result, err := store.Sync(ctx, repo, SyncOptions{})
+	result, err := store.Sync(ctx, repo, domain.SyncOptions{})
 	if !errors.Is(err, transport.ErrRepositoryNotFound) || !strings.HasPrefix(err.Error(), fetchPrefix) {
 		t.Fatalf("Sync with a remote that is not there: %v", err)
 	}
-	if want := (SyncResult{LocalHeadBefore: tip, LocalHead: tip, Attempts: 1}); !reflect.DeepEqual(result, want) {
+	if want := (domain.SyncResult{LocalHeadBefore: tip, LocalHead: tip, Attempts: 1}); !reflect.DeepEqual(result, want) {
 		t.Fatalf("result of a sync that could not fetch = %+v; want %+v", result, want)
 	}
 	charEqualStrings(t, "refs after the failed operations", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + tip})
@@ -234,7 +234,7 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	publish := func(docID string) string {
 		t.Helper()
 		syncTestPut(t, store, b, "users", docID, `{"from":"b"}`)
-		result, err := store.Sync(ctx, b, SyncOptions{})
+		result, err := store.Sync(ctx, b, domain.SyncOptions{})
 		if err != nil || !result.Pushed {
 			t.Fatalf("publish %s from the other clone: %+v, %v", docID, result, err)
 		}
@@ -252,8 +252,8 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 
 	// Behind, Sync.
 	second := publish("b2")
-	result, err := store.Sync(ctx, a, SyncOptions{})
-	want := SyncResult{Remote: true, Fetched: true, LocalHeadBefore: first, LocalHead: second, RemoteHead: second, FastForwarded: true, Attempts: 1}
+	result, err := store.Sync(ctx, a, domain.SyncOptions{})
+	want := domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: first, LocalHead: second, RemoteHead: second, FastForwarded: true, Attempts: 1}
 	if err != nil || !reflect.DeepEqual(result, want) {
 		t.Fatalf("Sync when behind = %+v, %v; want %+v", result, err, want)
 	}
@@ -265,8 +265,8 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	}
 
 	// Up to date: nothing moves, nothing is pushed.
-	result, err = store.Sync(ctx, a, SyncOptions{})
-	want = SyncResult{Remote: true, Fetched: true, LocalHeadBefore: second, LocalHead: second, RemoteHead: second, Attempts: 1}
+	result, err = store.Sync(ctx, a, domain.SyncOptions{})
+	want = domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: second, LocalHead: second, RemoteHead: second, Attempts: 1}
 	if err != nil || !reflect.DeepEqual(result, want) {
 		t.Fatalf("Sync when up to date = %+v, %v; want %+v", result, err, want)
 	}
@@ -275,12 +275,12 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	third := publish("b3")
 	localTx := syncTestPut(t, store, a, "users", "a1", `{"from":"a"}`)
 	local := charReadMain(t, a)
-	result, err = store.Sync(ctx, a, SyncOptions{})
+	result, err = store.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync with a local commit to replay: %v", err)
 	}
 	replayed := charReadMain(t, a)
-	want = SyncResult{Remote: true, Fetched: true, LocalHeadBefore: local.hash.String(), LocalHead: replayed.hash.String(),
+	want = domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: local.hash.String(), LocalHead: replayed.hash.String(),
 		RemoteHead: replayed.hash.String(), Replayed: 1, Pushed: true, Attempts: 1}
 	if !reflect.DeepEqual(result, want) {
 		t.Fatalf("Sync with a replay = %+v; want %+v", result, want)
@@ -352,7 +352,7 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	remote, a, b := syncTestSeededPair(t, store)
 
 	syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync from the other clone: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote).String()
@@ -363,7 +363,7 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 		t.Fatalf("Push when the remote is ahead: %v; want domain.ErrSyncConflict itself", err)
 	}
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{})
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !errors.Is(err, domain.ErrSyncConflict) {
 		t.Fatalf("Sync with a conflict: %v; want a *domain.SyncConflictError", err)
@@ -390,7 +390,7 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	if err.Error() != wantText {
 		t.Fatalf("conflict text %q, want %q", err.Error(), wantText)
 	}
-	wantResult := SyncResult{Remote: true, Fetched: true, LocalHeadBefore: localTip, LocalHead: localTip, RemoteHead: remoteTip,
+	wantResult := domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: localTip, LocalHead: localTip, RemoteHead: remoteTip,
 		Attempts: 1, Conflicts: wantConflict.Conflicts, ConflictsRef: conflict.Ref}
 	if !reflect.DeepEqual(result, wantResult) {
 		t.Fatalf("result of a sync with a conflict = %+v; want %+v", result, wantResult)
@@ -414,20 +414,20 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	}
 
 	// Asking again changes nothing and names the same ref.
-	_, err = store.Sync(ctx, a, SyncOptions{OnConflict: ConflictFail})
+	_, err = store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictFail})
 	if err == nil || err.Error() != wantText {
 		t.Fatalf("second sync with the conflict: %v; want the same error", err)
 	}
 	charEqualStrings(t, "refs after a second sync with the conflict", charRefs(t, a), refs)
 
 	// Ours.
-	result, err = store.Sync(ctx, a, SyncOptions{OnConflict: ConflictOurs})
+	result, err = store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictOurs})
 	if err != nil {
 		t.Fatalf("Sync keeping ours: %v", err)
 	}
 	resolved := charReadMain(t, a)
-	wantResult = SyncResult{Remote: true, Fetched: true, LocalHeadBefore: localTip, LocalHead: resolved.hash.String(), RemoteHead: resolved.hash.String(),
-		Pushed: true, Attempts: 1, Resolution: ConflictOurs, Conflicts: wantConflict.Conflicts, ConflictsRef: conflict.Ref}
+	wantResult = domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: localTip, LocalHead: resolved.hash.String(), RemoteHead: resolved.hash.String(),
+		Pushed: true, Attempts: 1, Resolution: domain.ConflictOurs, Conflicts: wantConflict.Conflicts, ConflictsRef: conflict.Ref}
 	if !reflect.DeepEqual(result, wantResult) {
 		t.Fatalf("result of a sync keeping ours = %+v; want %+v", result, wantResult)
 	}
@@ -469,7 +469,7 @@ func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	_, _, b := syncTestSeededPair(t, store)
 	syncTestPut(t, store, b, "users", "seed", `{"v":"changed"}`)
 
-	_, err := store.Sync(ctx, b, SyncOptions{})
+	_, err := store.Sync(ctx, b, domain.SyncOptions{})
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !conflict.AmendMode || len(conflict.Conflicts) != 1 || conflict.Conflicts[0].Label() != "users/seed" {
 		t.Fatalf("Sync of an amend-mode repository: %v", err)
@@ -481,7 +481,7 @@ func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	}
 	// The same repository synced by a store in append mode reports the
 	// conflict without the flag: the store's option decides, not the data.
-	_, err = NewStore().Sync(ctx, b, SyncOptions{})
+	_, err = NewStore().Sync(ctx, b, domain.SyncOptions{})
 	if !errors.As(err, &conflict) || conflict.AmendMode {
 		t.Fatalf("Sync of the same repository by an append-mode store: %v", err)
 	}
@@ -569,7 +569,7 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 	charCommitFileOnMain(t, a, "NOTES.txt", "local\n")
 	localTip := syncTestMain(t, a).String()
 
-	_, err := store.Sync(ctx, a, SyncOptions{})
+	_, err := store.Sync(ctx, a, domain.SyncOptions{})
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !reflect.DeepEqual(conflict.Conflicts, []domain.SyncConflict{{Stream: "NOTES.txt"}}) {
 		t.Fatalf("Sync with a conflict outside documents: %v", err)
@@ -579,8 +579,8 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 		t.Fatalf("conflict text %q, want %q", err.Error(), want)
 	}
 
-	result, err := store.Sync(ctx, a, SyncOptions{OnConflict: ConflictOurs})
-	if err != nil || result.Resolution != ConflictOurs || !result.Pushed || result.Replayed != 0 || result.ConflictsRef != conflict.Ref {
+	result, err := store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictOurs})
+	if err != nil || result.Resolution != domain.ConflictOurs || !result.Pushed || result.Replayed != 0 || result.ConflictsRef != conflict.Ref {
 		t.Fatalf("Sync keeping ours = %+v, %v", result, err)
 	}
 	resolved := charReadMain(t, a)
@@ -623,7 +623,7 @@ func TestCharacterizationSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	}
 	t.Cleanup(func() { syncBeforePushHook = nil })
 
-	result, err := store.Sync(ctx, a, SyncOptions{MaxAttempts: 2})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{MaxAttempts: 2})
 	const prefix = "remote changed during sync; retry (gave up after 2 attempts): push rejected: origin main moved: "
 	if !errors.Is(err, domain.ErrRemoteChanged) || !strings.HasPrefix(err.Error(), prefix) || errors.Is(err, domain.ErrSyncConflict) {
 		t.Fatalf("Sync against a remote that keeps moving: %v; want domain.ErrRemoteChanged and the text %q...", err, prefix)

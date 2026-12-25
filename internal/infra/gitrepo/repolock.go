@@ -2,21 +2,13 @@ package gitrepo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
-
-// RepoLockFile is the advisory lock file kept in the repository directory.
-// Writers hold it shared; maintenance (gc, repack, prune, restore, truncate)
-// holds it exclusively, so pruning never races an in-flight write.
-const RepoLockFile = "ledgerdb.lock"
-
-// ErrRepoBusy is returned when the repository lock cannot be acquired before
-// the deadline.
-var ErrRepoBusy = errors.New("repository is busy (maintenance or another writer holds the lock)")
 
 // RepoLock is a held repository lock.
 type RepoLock struct {
@@ -53,7 +45,7 @@ func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(gitDir, RepoLockFile), os.O_RDWR|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(filepath.Join(gitDir, domain.RepoLockFile), os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open repository lock: %w", err)
 	}
@@ -71,7 +63,7 @@ func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time
 		}
 		if timeout <= 0 || time.Now().After(deadline) {
 			_ = f.Close()
-			return nil, ErrRepoBusy
+			return nil, domain.ErrRepoBusy
 		}
 		select {
 		case <-ctx.Done():

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/spf13/cobra"
 )
@@ -38,7 +39,7 @@ func autoSync(cmd *cobra.Command, opts *RootOptions, store *gitrepo.Store) error
 	spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
 	label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).dim("Syncing origin")
 	return withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
-		_, err := store.Sync(cmd.Context(), opts.RepoPath, gitrepo.SyncOptions{PushFirst: true})
+		_, err := store.Sync(cmd.Context(), opts.RepoPath, domain.SyncOptions{PushFirst: true})
 		return err
 	})
 }

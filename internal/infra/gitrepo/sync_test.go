@@ -463,7 +463,7 @@ func TestSyncWithoutOrigin(t *testing.T) {
 	ctx := context.Background()
 	store := NewStore()
 	local := syncTestRepo(t, store, "")
-	result, err := store.Sync(ctx, local, SyncOptions{})
+	result, err := store.Sync(ctx, local, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -473,7 +473,7 @@ func TestSyncWithoutOrigin(t *testing.T) {
 }
 
 func TestSyncRejectsUnknownConflictPolicy(t *testing.T) {
-	_, err := NewStore().Sync(context.Background(), t.TempDir(), SyncOptions{OnConflict: "mine"})
+	_, err := NewStore().Sync(context.Background(), t.TempDir(), domain.SyncOptions{OnConflict: "mine"})
 	if !errors.Is(err, domain.ErrInvalidConflictPolicy) {
 		t.Fatalf("expected ErrInvalidConflictPolicy, got %v", err)
 	}
@@ -487,7 +487,7 @@ func TestSyncPublishesToEmptyRemote(t *testing.T) {
 	a := syncTestRepo(t, store, remote)
 	txHash := syncTestPut(t, store, a, "users", "u1", `{"v":1}`)
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -520,7 +520,7 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	bTx := syncTestPut(t, store, b, "users", "bob", `{"name":"bob"}`)
 	bDelete := syncTestDelete(t, store, b, "users", "seed")
 
-	resultB, err := store.Sync(ctx, b, SyncOptions{})
+	resultB, err := store.Sync(ctx, b, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
@@ -528,7 +528,7 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 		t.Fatalf("b should push without replay: %+v", resultB)
 	}
 
-	resultA, err := store.Sync(ctx, a, SyncOptions{})
+	resultA, err := store.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
@@ -536,7 +536,7 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 		t.Fatalf("a should replay its 3 commits and push: %+v", resultA)
 	}
 
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("second sync b: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote)
@@ -574,7 +574,7 @@ func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	remote, a, b := syncTestSeededPair(t, store)
 
 	syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 	syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
@@ -582,7 +582,7 @@ func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	localTip := syncTestMain(t, a)
 	remoteTip := syncTestMain(t, remote)
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{})
 	conflict := syncTestRequireConflict(t, err)
 	if got := syncTestConflictLabels(conflict.Conflicts); len(got) != 1 || got[0] != "users/seed" {
 		t.Fatalf("conflicts = %v, want [users/seed]", got)
@@ -601,7 +601,7 @@ func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	}
 
 	// A retried sync reports the same conflict and reuses the same ref.
-	_, err = store.Sync(ctx, a, SyncOptions{})
+	_, err = store.Sync(ctx, a, domain.SyncOptions{})
 	if again := syncTestRequireConflict(t, err); again.Ref != conflict.Ref {
 		t.Fatalf("retry created a new conflicts ref %q (first %q)", again.Ref, conflict.Ref)
 	}
@@ -614,18 +614,18 @@ func TestSyncConflictTheirs(t *testing.T) {
 	remote, a, b := syncTestSeededPair(t, store)
 
 	remoteSeed := syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 	syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
 	onlyLocal := syncTestPut(t, store, a, "users", "only-local", `{"v":1}`)
 	localTip := syncTestMain(t, a)
 
-	result, err := store.Sync(ctx, a, SyncOptions{OnConflict: ConflictTheirs})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictTheirs})
 	if err != nil {
 		t.Fatalf("sync theirs: %v", err)
 	}
-	if result.Resolution != ConflictTheirs || len(result.Conflicts) != 1 || !result.Pushed {
+	if result.Resolution != domain.ConflictTheirs || len(result.Conflicts) != 1 || !result.Pushed {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 	if syncTestMain(t, remote) != syncTestMain(t, a) {
@@ -651,7 +651,7 @@ func TestSyncConflictOurs(t *testing.T) {
 
 	remoteSeed := syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
 	syncTestPut(t, store, b, "users", "gone", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 	if err := store.Fetch(ctx, a); err != nil {
@@ -660,7 +660,7 @@ func TestSyncConflictOurs(t *testing.T) {
 	syncTestPut(t, store, b, "users", "gone", `{"v":"remote-2"}`)
 	syncTestPut(t, store, b, "users", "seed", `{"v":"remote-2"}`)
 	remoteSeed2 := syncTestDocHead(t, store, b, "users", "seed")
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 
@@ -670,14 +670,14 @@ func TestSyncConflictOurs(t *testing.T) {
 	onlyLocal := syncTestPut(t, store, a, "users", "only-local", `{"v":1}`)
 	localTip := syncTestMain(t, a)
 
-	result, err := store.Sync(ctx, a, SyncOptions{OnConflict: ConflictOurs})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictOurs})
 	if err != nil {
 		t.Fatalf("sync ours: %v", err)
 	}
 	if got := syncTestConflictLabels(result.Conflicts); len(got) != 2 || got[0] != "users/gone" || got[1] != "users/seed" {
 		t.Fatalf("conflicts = %v", got)
 	}
-	if result.Resolution != ConflictOurs || !result.Pushed {
+	if result.Resolution != domain.ConflictOurs || !result.Pushed {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 	if syncTestMain(t, remote) != syncTestMain(t, a) {
@@ -715,9 +715,9 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	// b's amend commit has no parent, so it is unrelated to the remote tip
 	// as well: the default policy refuses to guess, ours publishes it.
 	syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	_, err := store.Sync(ctx, b, SyncOptions{})
+	_, err := store.Sync(ctx, b, domain.SyncOptions{})
 	_ = syncTestRequireConflict(t, err)
-	if _, err := store.Sync(ctx, b, SyncOptions{OnConflict: ConflictOurs}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{OnConflict: domain.ConflictOurs}); err != nil {
 		t.Fatalf("sync b ours: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote)
@@ -725,7 +725,7 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
 	localTip := syncTestMain(t, a)
 
-	_, err = store.Sync(ctx, a, SyncOptions{})
+	_, err = store.Sync(ctx, a, domain.SyncOptions{})
 	conflict := syncTestRequireConflict(t, err)
 	if got := syncTestConflictLabels(conflict.Conflicts); len(got) != 1 || got[0] != "users/seed" {
 		t.Fatalf("conflicts = %v", got)
@@ -738,7 +738,7 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	}
 
 	// Taking ours publishes the local version on top of the remote tip.
-	if _, err := store.Sync(ctx, a, SyncOptions{OnConflict: ConflictOurs}); err != nil {
+	if _, err := store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictOurs}); err != nil {
 		t.Fatalf("sync a ours: %v", err)
 	}
 	if got := string(syncTestSnapshot(t, store, a, "users", "seed")); got != `{"v":"local"}` {
@@ -772,7 +772,7 @@ func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 	}
 	t.Cleanup(func() { syncBeforePushHook = nil })
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -801,7 +801,7 @@ func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	}
 	t.Cleanup(func() { syncBeforePushHook = nil })
 
-	result, err := store.Sync(ctx, a, SyncOptions{MaxAttempts: 2})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{MaxAttempts: 2})
 	if !errors.Is(err, domain.ErrRemoteChanged) {
 		t.Fatalf("expected ErrRemoteChanged, got %v", err)
 	}
@@ -827,7 +827,7 @@ func TestSyncPushFirst(t *testing.T) {
 	}
 
 	syncTestPut(t, store, a, "users", "alice", `{"v":1}`)
-	result, err := store.Sync(ctx, a, SyncOptions{PushFirst: true})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{PushFirst: true})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -846,11 +846,11 @@ func TestSyncPushFirst(t *testing.T) {
 	} else if !errors.Is(err, domain.ErrSyncConflict) {
 		t.Fatalf("expected ErrSyncConflict from a rejected push, got %v", err)
 	}
-	if _, err := store.Sync(ctx, b, SyncOptions{PushFirst: true}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{PushFirst: true}); err != nil {
 		t.Fatalf("Sync b: %v", err)
 	}
 	syncTestPut(t, store, a, "users", "alice", `{"v":2}`)
-	result, err = store.Sync(ctx, a, SyncOptions{PushFirst: true})
+	result, err = store.Sync(ctx, a, domain.SyncOptions{PushFirst: true})
 	if err != nil {
 		t.Fatalf("Sync a: %v", err)
 	}
@@ -1019,7 +1019,7 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 	signed := NewStoreWithOptions(StoreOptions{SignCommits: true})
 	remote, a, b := syncTestSeededPair(t, plain)
 	syncTestPut(t, plain, b, "users", "bob", `{"v":1}`)
-	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := plain.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 	aliceTx := syncTestPut(t, signed, a, "users", "alice", `{"v":1}`)
@@ -1035,7 +1035,7 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 		t.Skip("git did not sign the commit (ssh signing unsupported)")
 	}
 
-	result, err := signed.Sync(ctx, a, SyncOptions{})
+	result, err := signed.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
@@ -1098,7 +1098,7 @@ func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 
 	// Remote moves, then a writes signed: the sync must replay a's commit.
 	syncTestPut(t, plain, b, "users", "bob", `{"v":1}`)
-	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := plain.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 	aliceTx := syncTestPut(t, signed, a, "users", "alice", `{"v":1}`)
@@ -1109,7 +1109,7 @@ func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 	if original.PGPSignature == "" {
 		t.Skip("git did not sign the commit (ssh signing unsupported)")
 	}
-	result, err := plain.Sync(ctx, a, SyncOptions{})
+	result, err := plain.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
@@ -1129,11 +1129,11 @@ func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 
 	// The same with an unsigned commit: the replay does not sign it.
 	syncTestPut(t, plain, b, "users", "bob", `{"v":2}`)
-	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := plain.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b again: %v", err)
 	}
 	carolTx := syncTestPut(t, plain, a, "users", "carol", `{"v":1}`)
-	if result, err := plain.Sync(ctx, a, SyncOptions{}); err != nil || result.Replayed != 1 {
+	if result, err := plain.Sync(ctx, a, domain.SyncOptions{}); err != nil || result.Replayed != 1 {
 		t.Fatalf("sync a again: %+v %v", result, err)
 	}
 	unsigned, err := repo.CommitObject(syncTestMain(t, a))

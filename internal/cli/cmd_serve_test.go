@@ -18,6 +18,7 @@ import (
 	"time"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
 	"github.com/spf13/cobra"
@@ -380,7 +381,7 @@ func TestServeAutoMaintenanceRunsWhenIdle(t *testing.T) {
 			t.Fatalf("put failed: %+v", put)
 		}
 	}
-	record := filepath.Join(repo, gitrepo.MaintenanceRecordFile)
+	record := filepath.Join(repo, domain.MaintenanceRecordFile)
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		if _, err := os.Stat(record); err == nil {

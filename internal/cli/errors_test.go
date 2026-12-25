@@ -14,7 +14,6 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
 func TestNormalizeError(t *testing.T) {
@@ -78,7 +77,7 @@ func TestNormalizeErrorRetryable(t *testing.T) {
 		{"head changed", domain.ErrHeadChanged, ExitConflict, KindConflict, true, false},
 		{"remote changed", fmt.Errorf("sync: %w", domain.ErrRemoteChanged), ExitConflict, KindConflict, true, false},
 		{"ref lock contention", fmt.Errorf("sync: %w", storage.ErrReferenceHasChanged), ExitConflict, KindConflict, true, false},
-		{"repo busy", gitrepo.ErrRepoBusy, ExitConflict, KindConflict, true, false},
+		{"repo busy", domain.ErrRepoBusy, ExitConflict, KindConflict, true, false},
 		{"push rejected", domain.ErrSyncConflict, ExitConflict, KindConflict, false, false},
 		{"sync conflict", fmt.Errorf("sync: %w", conflict), ExitConflict, KindConflict, false, true},
 		{"commit not found", indexapp.ErrCommitNotFound, ExitConflict, KindConflict, false, false},
@@ -149,8 +148,8 @@ func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
 func TestNormalizeErrorValidationForNewSentinels(t *testing.T) {
 	for _, sentinel := range []error{
 		docapp.ErrSchemaViolation,
-		gitrepo.ErrInvalidDurability,
-		gitrepo.ErrFormatAmbiguous,
+		domain.ErrInvalidDurability,
+		domain.ErrFormatAmbiguous,
 		drapp.ErrSidecarPathRequired,
 	} {
 		got := NormalizeError(fmt.Errorf("wrapped: %w", sentinel))

@@ -151,7 +151,7 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 	if err := ctx.Err(); err != nil {
 		return doc.PutResult{}, "", false, err
 	}
-	durability, err := ParseDurability(string(s.options.Durability))
+	durability, err := domain.ParseDurability(string(s.options.Durability))
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}

@@ -38,7 +38,7 @@ func charStoreOptions(t *testing.T, client *Client) gitrepo.StoreOptions {
 		SignCommits: field("SignCommits").Bool(),
 		SignKey:     field("SignKey").String(),
 		HistoryMode: domain.HistoryMode(field("HistoryMode").String()),
-		Durability:  gitrepo.Durability(field("Durability").String()),
+		Durability:  domain.Durability(field("Durability").String()),
 	}
 }
 
@@ -220,25 +220,25 @@ func TestNewGivesTheStoreTheseOptions(t *testing.T) {
 		want gitrepo.StoreOptions
 	}{
 		{"zero config", Config{RepoPath: appendRepo},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityOrdered}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"default config", DefaultConfig(appendRepo),
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityOrdered}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"blank durability", Config{RepoPath: appendRepo, Durability: "  "},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityOrdered}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"full", Config{RepoPath: appendRepo, Durability: DurabilityFull},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityFull}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityFull}},
 		{"ordered", Config{RepoPath: appendRepo, Durability: DurabilityOrdered},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityOrdered}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"relaxed", Config{RepoPath: appendRepo, Durability: DurabilityRelaxed},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityRelaxed}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityRelaxed}},
 		{"case and spaces", Config{RepoPath: appendRepo, Durability: " FULL "},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityFull}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityFull}},
 		{"amend repository", Config{RepoPath: amendRepo},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAmend, Durability: gitrepo.DurabilityOrdered}},
+			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAmend, Durability: domain.DurabilityOrdered}},
 		{"sign key alone", Config{RepoPath: appendRepo, SignKey: "KEY"},
-			gitrepo.StoreOptions{SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityOrdered}},
+			gitrepo.StoreOptions{SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"signing", Config{RepoPath: appendRepo, SignCommits: true, SignKey: "KEY"},
-			gitrepo.StoreOptions{SignCommits: true, SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: gitrepo.DurabilityOrdered}},
+			gitrepo.StoreOptions{SignCommits: true, SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 	}
 	for _, tc := range cases {
 		client := newFormatTestClient(t, tc.cfg)
@@ -313,7 +313,7 @@ func TestNewRejectsInvalidSettingsWithTheseTexts(t *testing.T) {
 	}
 
 	_, err := New(Config{RepoPath: repoPath, Durability: "fast"})
-	if !errors.Is(err, gitrepo.ErrInvalidDurability) {
+	if !errors.Is(err, domain.ErrInvalidDurability) {
 		t.Fatalf("an invalid durability must wrap gitrepo.ErrInvalidDurability, got %v", err)
 	}
 	for _, sentinel := range []error{ErrManifestMismatch, ErrRepoPathRequired} {

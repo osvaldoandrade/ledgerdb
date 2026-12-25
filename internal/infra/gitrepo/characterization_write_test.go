@@ -477,7 +477,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			const trigger = 24
-			w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, DurabilityRelaxed)
+			w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
 			if background {
 				SetBackgroundCompaction(true)
 				t.Cleanup(func() {

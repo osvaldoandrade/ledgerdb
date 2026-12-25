@@ -29,7 +29,7 @@ func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 	store := NewStore()
 	_, a, b := syncTestSeededPair(t, store)
 	syncTestPut(t, store, b, "users", "from-b", `{"v":1}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 
@@ -52,11 +52,11 @@ func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 	}
 
 	beforeMainMoveHook = nil
-	if _, err := store.Sync(ctx, a, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, a, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
 	if !syncTestVerifyChains(t, b).txs[raced] {
-		if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+		if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 			t.Fatalf("sync b: %v", err)
 		}
 	}
@@ -72,7 +72,7 @@ func TestSyncReplayRacingLocalWrite(t *testing.T) {
 	store := NewStore()
 	remote, a, b := syncTestSeededPair(t, store)
 	syncTestPut(t, store, b, "users", "from-b", `{"v":1}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 	first := syncTestPut(t, store, a, "users", "first", `{"v":1}`)
@@ -85,7 +85,7 @@ func TestSyncReplayRacingLocalWrite(t *testing.T) {
 	}
 	t.Cleanup(func() { beforeMainMoveHook = nil })
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := store.Sync(ctx, a, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -162,7 +162,7 @@ func syncTestWriteAcked(store *Store, repo string, tx domain.Transaction) (strin
 func syncTestRetryable(err error) bool {
 	return errors.Is(err, domain.ErrRemoteChanged) ||
 		errors.Is(err, storage.ErrReferenceHasChanged) ||
-		errors.Is(err, ErrRepoBusy)
+		errors.Is(err, domain.ErrRepoBusy)
 }
 
 // runConcurrentSyncScenario runs rounds in which b publishes first, so a is
@@ -185,7 +185,7 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 			t.Fatalf("round %d: write on b: %v", round, err)
 		}
 		acked.add(bTx, "b:"+bDoc)
-		if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+		if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
 			t.Fatalf("round %d: sync b: %v", round, err)
 		}
 
@@ -221,7 +221,7 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if _, err := store.Sync(ctx, a, SyncOptions{}); err != nil && !syncTestRetryable(err) {
+			if _, err := store.Sync(ctx, a, domain.SyncOptions{}); err != nil && !syncTestRetryable(err) {
 				errs <- fmt.Errorf("sync a: %w", err)
 			}
 		}()
@@ -234,7 +234,7 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 	}
 
 	for _, repo := range []string{a, b, a} {
-		if _, err := store.Sync(ctx, repo, SyncOptions{}); err != nil {
+		if _, err := store.Sync(ctx, repo, domain.SyncOptions{}); err != nil {
 			t.Fatalf("final sync of %s: %v", repo, err)
 		}
 	}

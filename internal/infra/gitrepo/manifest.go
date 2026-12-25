@@ -16,11 +16,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// ManifestFileName is the repository manifest. It lives next to the bare
-// repository's refs and objects, outside git history, so `git clone` never
-// carries it: readers must cope with its absence.
-const ManifestFileName = "db.yaml"
-
 // ManifestSource tells where the manifest returned by ResolveManifest came from.
 type ManifestSource string
 
@@ -206,7 +201,7 @@ func ResolveManifest(ctx context.Context, path string) (domain.Manifest, Manifes
 	if file.Exists {
 		if len(file.Problems) > 0 {
 			return domain.Manifest{}, "", fmt.Errorf("%w (fix %s or rewrite it with `ledgerdb --repo %s repair manifest`)",
-				file.Problems[0], ManifestFileName, path)
+				file.Problems[0], domain.ManifestFileName, path)
 		}
 		return file.Manifest, ManifestSourceFile, nil
 	}
@@ -228,11 +223,11 @@ func inferManifest(ctx context.Context, path string) (domain.Manifest, ManifestS
 		// Not a repository (yet): the command itself reports that, and
 		// commands that need no repository keep working.
 		return manifest, ManifestSourceDefault, nil
-	case errors.Is(err, ErrFormatAmbiguous):
+	case errors.Is(err, domain.ErrFormatAmbiguous):
 		return domain.Manifest{}, "", fmt.Errorf(
 			"%s is missing in %s and %w; choose the format and write it with "+
 				"`ledgerdb --repo %s repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`",
-			ManifestFileName, path, err, path)
+			domain.ManifestFileName, path, err, path)
 	case err != nil:
 		return domain.Manifest{}, "", fmt.Errorf("detect stream format: %w", err)
 	case !format.Found:
@@ -254,7 +249,7 @@ func manifestNameFor(path string) string {
 // ReadManifestFile reads db.yaml leniently. A missing file is not an error
 // (Exists is false); only I/O failures are.
 func ReadManifestFile(path string) (ManifestFile, error) {
-	data, err := os.ReadFile(filepath.Join(path, ManifestFileName))
+	data, err := os.ReadFile(filepath.Join(path, domain.ManifestFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ManifestFile{}, nil
@@ -269,7 +264,7 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 // concurrent readers never observe a torn manifest. With replace false it
 // refuses to touch an existing db.yaml (the error wraps os.ErrExist).
 func WriteManifestFile(path string, manifest domain.Manifest, replace bool) error {
-	target := filepath.Join(path, ManifestFileName)
+	target := filepath.Join(path, domain.ManifestFileName)
 	if !replace {
 		if _, err := os.Lstat(target); err == nil {
 			return fmt.Errorf("write manifest: %s: %w", target, os.ErrExist)

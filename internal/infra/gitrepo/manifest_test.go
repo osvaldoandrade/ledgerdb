@@ -129,7 +129,7 @@ func TestLoadManifestWithoutFileAmbiguousPointsToRepair(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u2")
 
 	_, err := LoadManifest(repoPath)
-	if !errors.Is(err, ErrFormatAmbiguous) {
+	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "ledgerdb") || !strings.Contains(err.Error(), "repair manifest") {

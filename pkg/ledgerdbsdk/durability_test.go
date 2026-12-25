@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 func TestConfigDurabilityValidated(t *testing.T) {
@@ -14,7 +14,7 @@ func TestConfigDurabilityValidated(t *testing.T) {
 			t.Fatalf("durability %q: %v", value, err)
 		}
 	}
-	if _, err := New(Config{RepoPath: dir, Durability: "fast"}); !errors.Is(err, gitrepo.ErrInvalidDurability) {
+	if _, err := New(Config{RepoPath: dir, Durability: "fast"}); !errors.Is(err, domain.ErrInvalidDurability) {
 		t.Fatalf("expected ErrInvalidDurability, got %v", err)
 	}
 }
@@ -26,7 +26,7 @@ func TestDefaultDurabilityIsOrdered(t *testing.T) {
 	if got := sdkDurability(DurabilityFull); got != DurabilityFull {
 		t.Fatalf("explicit full became %q", got)
 	}
-	if got, err := gitrepo.ParseDurability(string(sdkDurability("  "))); err != nil || got != gitrepo.DurabilityOrdered {
+	if got, err := domain.ParseDurability(string(sdkDurability("  "))); err != nil || got != domain.DurabilityOrdered {
 		t.Fatalf("blank durability parsed as %q, %v", got, err)
 	}
 }

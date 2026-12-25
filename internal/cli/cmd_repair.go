@@ -117,7 +117,7 @@ type manifestRepairAdapter struct{}
 
 func (manifestRepairAdapter) DetectFormat(ctx context.Context, path string) (repoapp.DetectedFormat, error) {
 	format, err := gitrepo.DetectStreamFormat(ctx, path)
-	if errors.Is(err, gitrepo.ErrFormatAmbiguous) {
+	if errors.Is(err, domain.ErrFormatAmbiguous) {
 		return repoapp.DetectedFormat{Ambiguous: true, Detail: err.Error()}, nil
 	}
 	if err != nil {
@@ -191,7 +191,7 @@ func toRepairManifestFields(manifest domain.Manifest) repairManifestFields {
 
 func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifestResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
-	manifestPath := filepath.Join(result.Path, gitrepo.ManifestFileName)
+	manifestPath := filepath.Join(result.Path, domain.ManifestFileName)
 	if asJSON {
 		output := repairManifestOutput{
 			Path:         result.Path,

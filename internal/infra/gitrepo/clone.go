@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/transport"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // Clone makes a bare copy of a LedgerDB repository and writes the db.yaml it
@@ -207,7 +208,7 @@ func writeClonedManifest(ctx context.Context, path string) error {
 	}
 	manifest, _, err := inferManifest(ctx, path)
 	if err != nil {
-		if errors.Is(err, ErrFormatAmbiguous) {
+		if errors.Is(err, domain.ErrFormatAmbiguous) {
 			return fmt.Errorf("repository cloned to %s, but %w", path, err)
 		}
 		return err

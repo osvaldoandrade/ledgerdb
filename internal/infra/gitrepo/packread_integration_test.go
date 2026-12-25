@@ -19,7 +19,7 @@ func packedTestRepo(t *testing.T) (string, []string) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ type streamSnapshot struct {
 func readAllStreams(t *testing.T, repoDir string, ids []string) map[string]streamSnapshot {
 	t.Helper()
 	ctx := context.Background()
-	store := newDurabilityStore(DurabilityFull)
+	store := newDurabilityStore(domain.DurabilityFull)
 	out := make(map[string]streamSnapshot)
 	for _, id := range ids {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "runs", id)
@@ -130,7 +130,7 @@ func TestDirectPackReadsMatchGoGit(t *testing.T) {
 func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 	repoDir, ids := packedTestRepo(t)
 	ctx := context.Background()
-	store := newDurabilityStore(DurabilityFull)
+	store := newDurabilityStore(domain.DurabilityFull)
 	put := newTestPutService(store, domain.HistoryModeAppend)
 	for i, id := range ids {
 		if _, err := put.Put(ctx, repoDir, "runs", id, []byte(fmt.Sprintf(`{"after_repack":%d}`, i))); err != nil {
@@ -151,7 +151,7 @@ func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 func TestIsOSFilesystemRecognizesRepositoryStorage(t *testing.T) {
 	requireGit(t)
 	repoDir := t.TempDir()
-	if err := newDurabilityStore(DurabilityRelaxed).Init(context.Background(), repoDir); err != nil {
+	if err := newDurabilityStore(domain.DurabilityRelaxed).Init(context.Background(), repoDir); err != nil {
 		t.Fatal(err)
 	}
 	repo, err := openStableRepo(repoDir)

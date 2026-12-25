@@ -18,7 +18,6 @@ import (
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
 type ErrorKind string
@@ -76,7 +75,7 @@ func NormalizeError(err error) ExitError {
 	case errors.Is(err, domain.ErrHeadChanged),
 		errors.Is(err, domain.ErrRemoteChanged),
 		errors.Is(err, storage.ErrReferenceHasChanged),
-		errors.Is(err, gitrepo.ErrRepoBusy):
+		errors.Is(err, domain.ErrRepoBusy):
 		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err, Retryable: true}
 	case errors.Is(err, domain.ErrSyncConflict):
 		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err, Details: syncConflictDetails(err)}
@@ -128,9 +127,9 @@ func NormalizeError(err error) ExitError {
 		errors.Is(err, docapp.ErrSchemaViolation),
 		errors.Is(err, docapp.ErrInvalidJSON),
 		errors.Is(err, docapp.ErrInvalidPatch),
-		errors.Is(err, gitrepo.ErrInvalidDurability),
-		errors.Is(err, gitrepo.ErrInvalidPrune),
-		errors.Is(err, gitrepo.ErrFormatAmbiguous),
+		errors.Is(err, domain.ErrInvalidDurability),
+		errors.Is(err, domain.ErrInvalidPrune),
+		errors.Is(err, domain.ErrFormatAmbiguous),
 		errors.Is(err, drapp.ErrSidecarPathRequired):
 		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 	case isUsageError(err):

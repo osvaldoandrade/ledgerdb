@@ -23,7 +23,7 @@ type StoreOptions struct {
 	// Durability is DurabilityFull (default when empty), DurabilityOrdered or
 	// DurabilityRelaxed.
 	// Invalid values make writes fail with ErrInvalidDurability.
-	Durability Durability
+	Durability domain.Durability
 }
 
 func NewStore() *Store {

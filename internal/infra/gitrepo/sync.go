@@ -31,25 +31,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-// ConflictPolicy decides what Sync does with documents changed both locally
-// and remotely since the histories diverged.
-type ConflictPolicy string
-
-const (
-	// ConflictFail stops the sync with a *domain.SyncConflictError. Local
-	// main is left untouched and its tip is also saved under
-	// refs/ledgerdb/conflicts/.
-	ConflictFail ConflictPolicy = "fail"
-	// ConflictTheirs keeps the remote version of every conflicting document
-	// and replays the rest of the local work; the local versions stay
-	// reachable from the conflicts ref.
-	ConflictTheirs ConflictPolicy = "theirs"
-	// ConflictOurs replays the non-conflicting local work, then writes a new
-	// transaction on top of the remote head of every conflicting document
-	// with its local final state, so each stream keeps a valid hash chain.
-	ConflictOurs ConflictPolicy = "ours"
-)
-
 const (
 	remoteMainRefName   = "refs/remotes/origin/main"
 	conflictRefPrefix   = "refs/ledgerdb/conflicts/"
@@ -93,51 +74,6 @@ var (
 	beforeMainMoveHook func()
 )
 
-// ParseConflictPolicy validates an --on-conflict value ("" means fail).
-func ParseConflictPolicy(value string) (ConflictPolicy, error) {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", string(ConflictFail):
-		return ConflictFail, nil
-	case string(ConflictTheirs):
-		return ConflictTheirs, nil
-	case string(ConflictOurs):
-		return ConflictOurs, nil
-	}
-	return "", fmt.Errorf("%w: %q", domain.ErrInvalidConflictPolicy, value)
-}
-
-// SyncOptions configures Store.Sync.
-type SyncOptions struct {
-	OnConflict ConflictPolicy
-	// MaxAttempts bounds the fetch→integrate→push cycles retried when origin
-	// moves between fetch and push (default 3).
-	MaxAttempts int
-	// PushFirst tries a plain fast-forward push before fetching. Writers that
-	// fetched right before writing are usually one commit ahead of origin, so
-	// this saves a round trip; a rejected push falls back to the full cycle.
-	PushFirst bool
-}
-
-// SyncResult reports what a sync did.
-type SyncResult struct {
-	// Remote is false when the repository has no origin; nothing else ran.
-	Remote          bool
-	Fetched         bool
-	LocalHeadBefore string
-	LocalHead       string
-	RemoteHead      string
-	FastForwarded   bool
-	// Replayed counts local commits rewritten on top of origin's main.
-	Replayed int
-	Pushed   bool
-	Attempts int
-	// Resolution is the policy applied to Conflicts (theirs or ours); empty
-	// when the sync had no conflicts.
-	Resolution   ConflictPolicy
-	Conflicts    []domain.SyncConflict
-	ConflictsRef string
-}
-
 // Sync publishes local commits and integrates remote ones without ever
 // discarding an acknowledged local commit: it fetches origin's main,
 // integrates it (fast-forward, or replay of the local-only commits on top of
@@ -145,20 +81,20 @@ type SyncResult struct {
 // only moves by compare-and-swap from the value observed under the repository
 // lock. When origin moves between fetch and push, the cycle is retried up to
 // MaxAttempts times.
-func (s *Store) Sync(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
+func (s *Store) Sync(ctx context.Context, repoPath string, opts domain.SyncOptions) (domain.SyncResult, error) {
 	if err := ctx.Err(); err != nil {
-		return SyncResult{}, err
+		return domain.SyncResult{}, err
 	}
-	policy, err := ParseConflictPolicy(string(opts.OnConflict))
+	policy, err := domain.ParseConflictPolicy(string(opts.OnConflict))
 	if err != nil {
-		return SyncResult{}, err
+		return domain.SyncResult{}, err
 	}
 	attempts := opts.MaxAttempts
 	if attempts <= 0 {
 		attempts = defaultSyncAttempts
 	}
 
-	var result SyncResult
+	var result domain.SyncResult
 	if local, err := readMainValue(repoPath); err == nil && !local.IsZero() {
 		result.LocalHeadBefore = local.String()
 		result.LocalHead = local.String()
@@ -194,7 +130,7 @@ func (s *Store) Sync(ctx context.Context, repoPath string, opts SyncOptions) (Sy
 }
 
 // syncOnce runs one fetch→integrate→push cycle.
-func (s *Store) syncOnce(ctx context.Context, repoPath string, policy ConflictPolicy, attempt int, result *SyncResult) error {
+func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.ConflictPolicy, attempt int, result *domain.SyncResult) error {
 	fetched, err := fetchOriginMain(ctx, repoPath)
 	if err != nil {
 		return err
@@ -211,7 +147,7 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy ConflictPo
 		invalidateRepo(repoPath)
 		step, err = s.integrate(ctx, repoPath, fetched.tip, policy)
 	}
-	result.record(step)
+	recordStep(result, step)
 	if err != nil || !step.needPush {
 		return err
 	}
@@ -233,7 +169,7 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy ConflictPo
 // pushFirst pushes local main before fetching (SyncOptions.PushFirst). done is
 // true when nothing else is needed; a rejected push returns done=false so the
 // caller runs the full cycle.
-func pushFirst(ctx context.Context, repoPath string, result *SyncResult) (bool, error) {
+func pushFirst(ctx context.Context, repoPath string, result *domain.SyncResult) (bool, error) {
 	gitDir, err := resolveGitDir(repoPath)
 	if err != nil {
 		return false, err
@@ -266,7 +202,7 @@ func pushFirst(ctx context.Context, repoPath string, result *SyncResult) (bool, 
 	return true, nil
 }
 
-func (r *SyncResult) record(step integrateStep) {
+func recordStep(r *domain.SyncResult, step integrateStep) {
 	if !step.localAfter.IsZero() {
 		r.LocalHead = step.localAfter.String()
 	}
@@ -515,7 +451,7 @@ type integrateStep struct {
 	replayed      int
 	conflicts     []domain.SyncConflict
 	conflictsRef  string
-	resolution    ConflictPolicy
+	resolution    domain.ConflictPolicy
 	needPush      bool
 }
 
@@ -523,7 +459,7 @@ type integrateStep struct {
 // shared (maintenance holds it exclusively, so objects written here cannot be
 // pruned before main references them) and the cached handle, which
 // serializes it with in-process writers.
-func (s *Store) integrate(ctx context.Context, repoPath string, remoteTip plumbing.Hash, policy ConflictPolicy) (integrateStep, error) {
+func (s *Store) integrate(ctx context.Context, repoPath string, remoteTip plumbing.Hash, policy domain.ConflictPolicy) (integrateStep, error) {
 	lock, err := LockRepoShared(ctx, repoPath, syncLockTimeout)
 	if err != nil {
 		return integrateStep{}, err
@@ -603,7 +539,7 @@ func moveMain(gitDir string, expected, next plumbing.Hash, message string) error
 
 // replayLocal rewrites the local-only commits on top of remoteTip and moves
 // main to the result.
-func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath, gitDir string, rel relation, remoteTip plumbing.Hash, policy ConflictPolicy, step integrateStep) (integrateStep, error) {
+func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath, gitDir string, rel relation, remoteTip plumbing.Hash, policy domain.ConflictPolicy, step integrateStep) (integrateStep, error) {
 	commits, err := localOnlyCommits(ctx, repo, rel, step.localBefore)
 	if err != nil {
 		return step, err
@@ -630,7 +566,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath,
 			return step, err
 		}
 		step.conflictsRef = ref
-		if policy == ConflictFail {
+		if policy == domain.ConflictFail {
 			return step, &domain.SyncConflictError{
 				Conflicts:  step.conflicts,
 				Ref:        ref,
@@ -640,7 +576,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, repoPath,
 			}
 		}
 		step.resolution = policy
-		if policy == ConflictOurs {
+		if policy == domain.ConflictOurs {
 			localCommit, err := repo.CommitObject(step.localBefore)
 			if err != nil {
 				return step, fmt.Errorf("read local commit: %w", err)

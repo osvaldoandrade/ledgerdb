@@ -215,7 +215,7 @@ func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LockExclusive: %v", err)
 	}
-	if _, err := LockRepoShared(ctx, repoDir, 30*time.Millisecond); !errors.Is(err, ErrRepoBusy) {
+	if _, err := LockRepoShared(ctx, repoDir, 30*time.Millisecond); !errors.Is(err, domain.ErrRepoBusy) {
 		t.Fatalf("writers must wait for maintenance, got %v", err)
 	}
 	if err := unlock.Unlock(); err != nil {
@@ -250,7 +250,7 @@ func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
 	if err := m.PackRefs(context.Background(), inner); err == nil {
 		t.Fatal("expected pack-refs to refuse a non-repository path")
 	}
-	if _, err := os.Stat(filepath.Join(inner, RepoLockFile)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(inner, domain.RepoLockFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("no lock file may be created in a non-repository, stat err=%v", err)
 	}
 }
@@ -372,7 +372,7 @@ func TestMaintenanceRecordRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(got, record) {
 		t.Fatalf("round trip mismatch:\n got %+v\nwant %+v", got, record)
 	}
-	raw, err := os.ReadFile(filepath.Join(repoDir, MaintenanceRecordFile))
+	raw, err := os.ReadFile(filepath.Join(repoDir, domain.MaintenanceRecordFile))
 	if err != nil || !strings.Contains(string(raw), `"duration_ms": 1500`) {
 		t.Fatalf("record file must carry duration_ms, got %v %s", err, raw)
 	}

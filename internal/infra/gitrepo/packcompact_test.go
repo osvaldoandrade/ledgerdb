@@ -62,7 +62,7 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	if err := newDurabilityStore(DurabilityRelaxed).Init(ctx, repoDir); err != nil {
+	if err := newDurabilityStore(domain.DurabilityRelaxed).Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}
 	// On a failure, report what the direct pack reader handed to go-git and
@@ -245,7 +245,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			store := newDurabilityStore(DurabilityRelaxed)
+			store := newDurabilityStore(domain.DurabilityRelaxed)
 			put := newTestPutService(store, domain.HistoryModeAppend)
 			for i := 0; i < perWriter; i++ {
 				id := fmt.Sprintf("w%d-%d", w, i)
@@ -271,7 +271,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	gitFsck(t, repoDir, "--full", "--strict")
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	for w := 0; w < writers; w++ {
 		for i := 0; i < perWriter; i++ {
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("w%d-%d", w, i))
@@ -301,7 +301,7 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	})
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
+	store := newDurabilityStore(domain.DurabilityRelaxed)
 	if err := store.Init(ctx, repoDir); err != nil {
 		t.Fatal(err)
 	}

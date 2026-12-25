@@ -10,13 +10,12 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // gcLockTimeout bounds how long gc waits for in-flight writes to finish.
 var gcLockTimeout = 2 * time.Minute
-
-// ErrInvalidPrune reports a prune expiry that git does not read as a date.
-var ErrInvalidPrune = errors.New("invalid prune expiry")
 
 // checkPruneExpiry asks git whether it reads prune as an expiry date ("now",
 // "never", "2.weeks.ago", a date), with the parser `git gc --prune` uses. A
@@ -36,7 +35,7 @@ func checkPruneExpiry(ctx context.Context, prune string) error {
 	case ctx.Err() != nil:
 		return ctx.Err()
 	case errors.As(err, &exit):
-		return fmt.Errorf("%w %q: git does not read it as a date (use \"now\", \"never\" or a date such as \"2.weeks.ago\")", ErrInvalidPrune, prune)
+		return fmt.Errorf("%w %q: git does not read it as a date (use \"now\", \"never\" or a date such as \"2.weeks.ago\")", domain.ErrInvalidPrune, prune)
 	default:
 		// git itself did not run: gc below reports that.
 		return nil

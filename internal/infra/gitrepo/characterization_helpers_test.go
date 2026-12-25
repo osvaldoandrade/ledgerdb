@@ -97,7 +97,7 @@ type charWriter struct {
 // for it. An empty durability is the default one; tests that only need a
 // repository to work on pass DurabilityRelaxed, which writes the same bytes
 // without waiting for the disk.
-func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode, durability Durability) *charWriter {
+func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode, durability domain.Durability) *charWriter {
 	t.Helper()
 	ctx := context.Background()
 	repo := t.TempDir()
@@ -469,7 +469,7 @@ const charZeroHash = "0000000000000000000000000000000000000000"
 // that wrote it (relaxed durability) and the repository path.
 func charRepoWithDocs(t *testing.T, docIDs ...string) (*Store, string) {
 	t.Helper()
-	w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, DurabilityRelaxed)
+	w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
 	for i, id := range docIDs {
 		w.at(i + 1)
 		if _, err := w.put.Put(w.ctx, w.repo, "users", id, []byte(`{"id":"`+id+`"}`)); err != nil {

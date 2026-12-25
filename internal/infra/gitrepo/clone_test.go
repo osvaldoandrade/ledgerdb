@@ -138,7 +138,7 @@ func TestCloneOfAmbiguousRepositoryKeepsCloneAndExplains(t *testing.T) {
 
 	dst := filepath.Join(t.TempDir(), "clone")
 	err := NewStore().Clone(context.Background(), src, dst)
-	if !errors.Is(err, ErrFormatAmbiguous) {
+	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "repair manifest") || !strings.Contains(err.Error(), dst) {
@@ -366,11 +366,11 @@ func cloneTestLayout(t *testing.T, path string) map[string]string {
 		section, option, _ := strings.Cut(key, ".")
 		layout[key] = cfg.Raw.Section(section).Option(option)
 	}
-	manifest, err := os.ReadFile(filepath.Join(path, ManifestFileName))
+	manifest, err := os.ReadFile(filepath.Join(path, domain.ManifestFileName))
 	if err != nil {
 		t.Fatalf("db.yaml of %s: %v", path, err)
 	}
-	layout[ManifestFileName] = string(manifest)
+	layout[domain.ManifestFileName] = string(manifest)
 	return layout
 }
 

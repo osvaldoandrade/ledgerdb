@@ -6,8 +6,8 @@ import (
 	"errors"
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
@@ -280,7 +280,7 @@ func (c *Client) withAutoSync(ctx context.Context, fn func() (docapp.PutResult, 
 	if c.cfg.AutoSync {
 		// The write was based on a fresh fetch, so a plain push usually
 		// suffices; Sync falls back to fetch+replay when origin moved.
-		if _, err := c.store.Sync(ctx, c.cfg.RepoPath, gitrepo.SyncOptions{PushFirst: true}); err != nil {
+		if _, err := c.store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{PushFirst: true}); err != nil {
 			return docapp.PutResult{}, mapSyncErr(err)
 		}
 	}

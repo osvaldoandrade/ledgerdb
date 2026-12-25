@@ -17,11 +17,8 @@ import (
 	"time"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
-
-// MaintenanceRecordFile is written to the git directory after every
-// `maintenance run`. It lives outside the tree, so it never reaches commits.
-const MaintenanceRecordFile = "ledgerdb-maintenance.json"
 
 // Repack strategies reported by Maintainer.Repack.
 const (
@@ -281,7 +278,7 @@ func (m *Maintainer) ReadRecord(_ context.Context, repoPath string) (maintenance
 	if err != nil {
 		return maintenanceapp.Record{}, false, err
 	}
-	data, err := os.ReadFile(filepath.Join(gitDir, MaintenanceRecordFile))
+	data, err := os.ReadFile(filepath.Join(gitDir, domain.MaintenanceRecordFile))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return maintenanceapp.Record{}, false, nil
@@ -340,7 +337,7 @@ func (m *Maintainer) WriteRecord(_ context.Context, repoPath string, record main
 	if err != nil {
 		return fmt.Errorf("encode maintenance record: %w", err)
 	}
-	return writeFileAtomic(filepath.Join(gitDir, MaintenanceRecordFile), append(data, '\n'))
+	return writeFileAtomic(filepath.Join(gitDir, domain.MaintenanceRecordFile), append(data, '\n'))
 }
 
 // writeFileAtomic writes data to a temp file next to path, fsyncs it and

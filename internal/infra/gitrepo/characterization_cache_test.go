@@ -40,8 +40,8 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	parent := t.TempDir()
 	repo := filepath.Join(parent, "ledger")
 	first := NewStore()
-	second := NewStoreWithOptions(StoreOptions{Durability: DurabilityRelaxed})
-	third := NewStoreWithOptions(StoreOptions{Durability: DurabilityOrdered})
+	second := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityRelaxed})
+	third := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityOrdered})
 	if err := first.Init(ctx, repo); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 	requireGit(t)
 	started := time.Now()
 	store, repo := charRepoWithDocs(t, "a", "b", "c")
-	other := NewStoreWithOptions(StoreOptions{Durability: DurabilityRelaxed})
+	other := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityRelaxed})
 	heads := map[string]string{}
 	for _, id := range []string{"a", "b", "c"} {
 		heads[id] = charHead(t, store, repo, id)

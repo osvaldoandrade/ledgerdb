@@ -154,8 +154,8 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 			}
 		}
 	}
-	if MaintenanceRecordFile != "ledgerdb-maintenance.json" {
-		t.Fatalf("MaintenanceRecordFile = %q", MaintenanceRecordFile)
+	if domain.MaintenanceRecordFile != "ledgerdb-maintenance.json" {
+		t.Fatalf("MaintenanceRecordFile = %q", domain.MaintenanceRecordFile)
 	}
 
 	// Older and newer writers: missing keys read as empty, unknown keys are
@@ -312,8 +312,8 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 	if _, err := git.PlainInit(checkout, false); err != nil {
 		t.Fatalf("init checkout: %v", err)
 	}
-	if RepoLockFile != "ledgerdb.lock" {
-		t.Fatalf("RepoLockFile = %q", RepoLockFile)
+	if domain.RepoLockFile != "ledgerdb.lock" {
+		t.Fatalf("RepoLockFile = %q", domain.RepoLockFile)
 	}
 	for _, where := range []struct{ repo, gitDir string }{{bare, bare}, {checkout, filepath.Join(checkout, ".git")}} {
 		before := charListing(t, where.gitDir)
@@ -324,7 +324,7 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 		}
 		// Held shared: an exclusive lock with no time to wait is refused at
 		// once, with the sentinel itself.
-		if _, err := LockRepoExclusive(ctx, where.repo, 0); err != ErrRepoBusy {
+		if _, err := LockRepoExclusive(ctx, where.repo, 0); err != domain.ErrRepoBusy {
 			t.Fatalf("LockRepoExclusive while held shared: %v, want ErrRepoBusy itself", err)
 		}
 		if err := shared.Unlock(); err != nil {

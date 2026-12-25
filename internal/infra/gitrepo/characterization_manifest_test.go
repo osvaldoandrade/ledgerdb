@@ -419,13 +419,13 @@ func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
 				putFormatTestDoc(t, repo, doc.layout, doc.mode, doc.collection, "d1")
 			}
 			format, err := DetectStreamFormat(ctx, repo)
-			if !errors.Is(err, ErrFormatAmbiguous) || err.Error() != tc.text || format != (StreamFormat{}) {
+			if !errors.Is(err, domain.ErrFormatAmbiguous) || err.Error() != tc.text || format != (StreamFormat{}) {
 				t.Fatalf("DetectStreamFormat = %+v, %v; want the error %q", format, err, tc.text)
 			}
 			want := "db.yaml is missing in " + repo + " and " + tc.text + "; choose the format and write it with " +
 				"`ledgerdb --repo " + repo + " repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`"
 			manifest, source, err := ResolveManifest(ctx, repo)
-			if !errors.Is(err, ErrFormatAmbiguous) || err.Error() != want || source != "" || !charSameManifest(manifest, domain.Manifest{}) {
+			if !errors.Is(err, domain.ErrFormatAmbiguous) || err.Error() != want || source != "" || !charSameManifest(manifest, domain.Manifest{}) {
 				t.Fatalf("ResolveManifest = %+v from %q, %v; want the error %q", manifest, source, err, want)
 			}
 		})

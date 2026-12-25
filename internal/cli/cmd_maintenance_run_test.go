@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
@@ -88,7 +89,7 @@ func TestMaintenanceRunCommandPacksAndKeepsReadsWorking(t *testing.T) {
 	if fsck, err := exec.Command("git", "-C", repo, "fsck", "--full", "--no-dangling").CombinedOutput(); err != nil {
 		t.Fatalf("git fsck after maintenance: %v: %s", err, fsck)
 	}
-	if _, err := os.Stat(filepath.Join(repo, gitrepo.MaintenanceRecordFile)); err != nil {
+	if _, err := os.Stat(filepath.Join(repo, domain.MaintenanceRecordFile)); err != nil {
 		t.Fatalf("maintenance record missing: %v", err)
 	}
 
@@ -135,7 +136,7 @@ func TestMaintenanceRunIgnoresBrokenManifestAndReportsBusy(t *testing.T) {
 	if code, _, _ := cliInvokeForTest(t, "--repo", notRepo, "--json", "maintenance", "run"); code == 0 {
 		t.Fatal("maintenance of a non-repository must fail")
 	}
-	if _, err := os.Stat(filepath.Join(notRepo, gitrepo.RepoLockFile)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(notRepo, domain.RepoLockFile)); !os.IsNotExist(err) {
 		t.Fatalf("no lock file may be created outside a repository, stat err=%v", err)
 	}
 }

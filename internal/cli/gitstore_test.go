@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // runCLI executes the real command tree in-process.
@@ -41,7 +41,7 @@ func TestDurabilityFlagIsValidatedOnWrite(t *testing.T) {
 
 	_, err := runCLI(t, "--repo", repo, "--sync=false", "--durability", "fsync-always",
 		"doc", "put", "users", "u1", "--payload", `{"a":1}`)
-	if !errors.Is(err, gitrepo.ErrInvalidDurability) {
+	if !errors.Is(err, domain.ErrInvalidDurability) {
 		t.Fatalf("expected ErrInvalidDurability, got %v", err)
 	}
 	if msg := err.Error(); !strings.Contains(msg, "fsync-always") || !strings.Contains(msg, `"full"`) || !strings.Contains(msg, `"relaxed"`) {

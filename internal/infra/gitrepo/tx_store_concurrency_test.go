@@ -177,7 +177,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 			repoDir := t.TempDir()
 			// The ramp measures CAS retries, not durability: relaxed keeps
 			// hundreds of contended writes from queueing on device flushes.
-			store := NewStoreWithOptions(StoreOptions{Durability: DurabilityRelaxed})
+			store := NewStoreWithOptions(StoreOptions{Durability: domain.DurabilityRelaxed})
 			if err := store.Init(ctx, repoDir); err != nil {
 				t.Fatalf("Init returned error: %v", err)
 			}
