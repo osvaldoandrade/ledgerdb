@@ -7,6 +7,33 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+### Fixed
+
+- **The npm package can be published again** (#162). Since v0.3.1 the
+  publish workflow authenticated through npm trusted publishing alone
+  (#144). The package has no trusted publisher on npmjs.com, which only a
+  maintainer with 2FA can set up, so v0.3.1 and v0.3.2 reached GitHub and
+  not npm. `npm-publish.yml` now tries trusted publishing first and, when
+  npm does not accept it, publishes with the `NPM_TOKEN` secret, as it did
+  up to v0.3.0. Both sign npm provenance. The run says which one it used,
+  prints what npm's log says about a failed OIDC exchange and gives the
+  command that sets up the trusted publisher. npm is ending direct
+  publishing with tokens that bypass 2FA (it targets 2027-02-28), so the
+  token is the way in until the trusted publisher exists, not a second way
+  to keep.
+- A release published after a newer one no longer becomes npm's default
+  install: it goes under the `previous` dist-tag instead of `latest`.
+
+### Added
+
+- `gh workflow run npm-publish.yml --ref main -f tag=vX.Y.Z` publishes a
+  release with main's copy of the workflow, for a release whose own copy
+  cannot publish. It refuses unless `npm/ledgerdb` on main is the one at the
+  tag. The provenance of a package published this way names the workflow at
+  main instead of the tag.
+- `scripts/npm-publish.sh` holds the publish logic, and CI tests it against
+  a fake npm (`scripts/npm-publish.test.js`).
+
 ## v0.3.2 — 2026-12-25
 
 ### Upgrading from v0.3.1

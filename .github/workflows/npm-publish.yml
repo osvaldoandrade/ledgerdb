@@ -6,23 +6,52 @@
 # It runs on the release tag. release.yml starts it there once the GitHub
 # release exists, and a failed or missed publish is retried with
 #     gh workflow run npm-publish.yml --ref vX.Y.Z
-# Publishing never rebuilds or replaces release assets, and a version npm
-# already has is left alone, so a re-run is always safe.
+# That runs this file as the tag has it. When the tag's copy cannot publish
+# (v0.3.1 and v0.3.2 carry one that needs a trusted publisher), main's copy
+# publishes the release instead:
+#     gh workflow run npm-publish.yml --ref main -f tag=vX.Y.Z
+# It then publishes the npm/ledgerdb of main, and refuses unless that is, file
+# for file, the one at the tag. Publishing never rebuilds or replaces release
+# assets, and a version npm already has is left alone, so a re-run is always
+# safe.
 #
-# npm trusted publishing authenticates the job with a short-lived OIDC token,
-# so no npm token is stored anywhere, and npm signs provenance that ties the
-# package to this workflow at its tag. On npmjs.com, @osvaldoandrade/ledgerdb
-# trusts GitHub Actions for osvaldoandrade/ledgerdb, workflow npm-publish.yml,
-# with `npm publish` allowed. npm checks the workflow that started the run, so
-# this workflow must run on its own, never through workflow_call.
+# scripts/npm-publish.sh publishes, with one of two identities:
+#
+# 1. npm trusted publishing. npm exchanges the job's OIDC identity for a
+#    short-lived token, so no secret is involved. It needs a trusted publisher
+#    for the package on npmjs.com: GitHub Actions, osvaldoandrade/ledgerdb,
+#    workflow npm-publish.yml, with `npm publish` allowed. A maintainer of the
+#    package sets it up with 2FA, on the site or with
+#        npm trust github @osvaldoandrade/ledgerdb --file npm-publish.yml \
+#          --repository osvaldoandrade/ledgerdb --allow-publish
+#    A new publisher expires unless it publishes within 2 days. npm checks the
+#    workflow that started the run, so this workflow must run on its own,
+#    never through workflow_call.
+# 2. The repository secret NPM_TOKEN, a granular npm token with "Bypass 2FA",
+#    when trusted publishing did not authenticate the run. Only that step sees
+#    the secret. npm is ending direct publishing with such tokens
+#    (https://gh.io/npm-gat-bypass2fa-deprecation), so this is the way in
+#    until the trusted publisher exists, not a second way to keep. Once a run
+#    publishes through trusted publishing, delete the secret: the workflow
+#    needs no change.
+#
+# Either way npm signs provenance that ties the package to this workflow at
+# the ref it ran on: the release tag, or main for a run with the tag input.
 #
 # Pre-releases are published under the `next` dist-tag so they never become
-# the default install.
+# the default install, and a release older than npm's `latest` under
+# `previous`.
 
 name: Publish npm package
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z) to publish from main, when the workflow at the tag cannot. Leave empty on a tag.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,34 +74,69 @@ jobs:
         env:
           REF: ${{ github.ref }}
           REF_TYPE: ${{ github.ref_type }}
-          TAG: ${{ github.ref_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          # The package and its provenance must come from the release commit.
-          if [ "$REF_TYPE" != "tag" ]; then
-            echo "::error::run this workflow on a release tag: gh workflow run npm-publish.yml --ref vX.Y.Z (got $REF)"
+          if [ "$REF_TYPE" = tag ]; then
+            if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "$REF_NAME" ]; then
+              echo "::error::this run is on $REF_NAME, and the tag input names another release ($INPUT_TAG)"
+              exit 1
+            fi
+            tag="$REF_NAME"
+            source=tag
+            retry="gh workflow run npm-publish.yml --ref $tag"
+          elif [ "$REF" = refs/heads/main ] && [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            source=main
+            retry="gh workflow run npm-publish.yml --ref main -f tag=$tag"
+          else
+            echo "::error::run this workflow on a release tag (gh workflow run npm-publish.yml --ref vX.Y.Z), or on main for a release whose own workflow cannot publish (--ref main -f tag=vX.Y.Z); got $REF"
             exit 1
           fi
           # The tag reaches shell commands and npm below: accept only semantic
           # versions.
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::tag $TAG is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag $tag is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])"
             exit 1
           fi
           dist_tag=latest
-          if [[ "$TAG" == *-* ]]; then
+          if [[ "$tag" == *-* ]]; then
             dist_tag=next
           fi
           {
-            echo "tag=$TAG"
-            echo "ver=${TAG#v}"
+            echo "tag=$tag"
+            echo "ver=${tag#v}"
             echo "dist_tag=$dist_tag"
+            echo "source=$source"
+            echo "retry=$retry"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Check that main has the release's package
+        if: steps.vars.outputs.source == 'main'
+        shell: bash
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The provenance of this run names main, not the tag. The package
+          # must still be the release's: refuse unless every file of
+          # npm/ledgerdb that can reach the tarball is the one at the tag.
+          if ! git fetch --quiet --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"; then
+            echo "::error::there is no tag $TAG to publish"
+            exit 1
+          fi
+          if ! git diff --quiet "refs/tags/$TAG" HEAD -- npm/ledgerdb ':(exclude)npm/ledgerdb/test'; then
+            git diff --stat "refs/tags/$TAG" HEAD -- npm/ledgerdb ':(exclude)npm/ledgerdb/test'
+            echo "::error::npm/ledgerdb on main differs from $TAG, so main cannot publish that release's package: cut a new release"
+            exit 1
+          fi
+          echo "npm/ledgerdb on main is the one at $TAG"
 
       - name: Set up Node (npmjs)
         uses: actions/setup-node@v7
@@ -114,27 +178,23 @@ jobs:
             exit 1
           fi
 
-      - name: Publish npm package (npmjs)
+      - name: Publish through npm trusted publishing
+        id: trusted
         shell: bash
-        working-directory: npm/ledgerdb
         env:
           TAG: ${{ steps.vars.outputs.tag }}
-          VER: ${{ steps.vars.outputs.ver }}
           DIST_TAG: ${{ steps.vars.outputs.dist_tag }}
           REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          name="$(node -p 'require("./package.json").name')"
-          # npm never takes the same version twice: if an earlier attempt got
-          # through, there is nothing left to do.
-          published="$(npm view "$name@$VER" version 2>/dev/null || true)"
-          if [ "$published" = "$VER" ]; then
-            echo "$name@$VER is already on npm"
-            exit 0
-          fi
-          npm version "$VER" --no-git-tag-version
-          if ! npm publish --access public --tag "$DIST_TAG" --provenance; then
-            echo "::error::npm publish failed. If npm could not authenticate, check on npmjs.com that $name trusts GitHub Actions for $REPO, workflow npm-publish.yml, with npm publish allowed. Then retry: gh workflow run npm-publish.yml --ref $TAG"
-            exit 1
-          fi
-          echo "Published $name@$VER under the $DIST_TAG dist-tag, with provenance: https://www.npmjs.com/package/$name/v/$VER" >> "$GITHUB_STEP_SUMMARY"
+          RETRY: ${{ steps.vars.outputs.retry }}
+        run: scripts/npm-publish.sh trusted
+
+      - name: Publish with the NPM_TOKEN secret
+        if: steps.trusted.outputs.published != 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+          DIST_TAG: ${{ steps.vars.outputs.dist_tag }}
+          REPO: ${{ github.repository }}
+          RETRY: ${{ steps.vars.outputs.retry }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: scripts/npm-publish.sh token

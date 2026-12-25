@@ -18,9 +18,10 @@
 #    repository), then creates the GitHub release with the files and the
 #    provenance bundle, provenance.sigstore.json.
 # 3. npm: starts npm-publish.yml on the tag and waits for it. That workflow
-#    publishes the npm package through npm trusted publishing, without a token,
-#    and npm adds its own provenance. If only this job fails, re-running it
-#    starts the publish again without rebuilding or replacing the release.
+#    publishes the npm package with npm provenance: through npm trusted
+#    publishing, or with the NPM_TOKEN secret until the package has a trusted
+#    publisher. If only this job fails, re-running it starts the publish again
+#    without rebuilding or replacing the release.
 # 4. wiki: publishes the rendered SDK-CLI-Reference page to the wiki, for
 #    final releases only, so the CLI reference always matches the latest
 #    release. It runs no code from the repository. Re-running it is safe.
