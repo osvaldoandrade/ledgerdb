@@ -18,8 +18,17 @@ what LedgerDB does.
   refs, pack files, the SQLite sidecar schema, backup archives), durability,
   atomicity, ordering and hashes stay as they are. A repository or sidecar
   written by an earlier release opens and reads the same way.
-- **Tests.** No test is deleted, skipped or weakened. A test moves with the
-  code it tests, and its assertions stay.
+- **Tests.** No test is deleted, skipped or weakened, not even a duplicate. A
+  test moves with the code it tests, and its assertions stay. Dead code that
+  only a test pins stays, and says so, unless the test can move to the code
+  that replaces it.
+- **Defects.** A defect found during the refactor is fixed when the current
+  behaviour crashes, corrupts or loses data, leaks a secret, or contradicts
+  the code's own documented contract; every pinned output, CLI text and JSON,
+  exit code, error text, public API and the format on disk stay as they are.
+  Each such fix is a behaviour change in a defect case and is recorded in
+  `REVIEWS.md` with the round that asked for it. Anything else a review
+  reports as a bug is recorded for `main`, not changed here.
 - **Dependencies.** A new module needs a written reason. None is planned.
 - **Speed.** No operation gets slower. `scripts/bench-gate.sh main` compares
   the branch with `main` on the benchmarks of `bench/gate.conf`.
@@ -265,3 +274,37 @@ code. Exported names other packages use are frozen.
 After each round of work the gate runs, the branch is measured against `main`,
 and three independent reviewers read the same commit. Their findings are
 recorded in `REVIEWS.md` and become the next packages.
+
+### Phase 3, round 2: the recommendations of round 1
+
+Round 1 reviewed `4d4ee12`; `REVIEWS.md` holds the three reviews, whose items
+are named here by reviewer and number (A1 is item 1 of reviewer A). Every item
+is implemented, or refused for a reason recorded in `REVIEWS.md` when the
+round closes. Contracts change first, in series (R2-1, then R2-5); the other
+packages run in parallel on disjoint files.
+
+| WP | Items | Files | After |
+| --- | --- | --- | --- |
+| R2-1 path | A5, A21 (path name, clock), B31, C32 (selector rules), B19/C37 (plan references in godoc) | every package that takes a repository path: `internal/app`, `internal/infra/gitrepo` (signatures), `internal/wire`, `internal/cli`, `pkg`, `bench`, `internal/archtest` | round 1 |
+| R2-2 sidecar | B5, C19, C20, C13 (statements), B22, C42 (store.go), A3 (read of one row), C37 (sidecar) | `internal/infra/sqliteindex`, `internal/infra/sqlitemaint` | round 1 |
+| R2-3 packs | C46, C33 (packread), B23 (packread), C42 (packread), B20 (packread) | `internal/infra/packread` | round 1 |
+| R2-4 adapters and tools | C21 (audit adapter), C43 (telemetry), C36, C35 (benchgate), C50 (release), C49 (encoder), B22 (txv3) | `internal/infra/{telemetry,txv3}`, `internal/buildinfo`, `tools` | round 1 |
+| R2-5 contracts | A23, B17, B6, A10, A12, B9, C28, A11, C31, A13, B10, C48 (ports), A16, A22, A9, B12, B5 (fold), A19, B26, C40, C14 (ids), C29 (CLI ports), A2/B7/C24 (index API), A3 (SDK read, spec reader) | ports, types and constructors of `internal/app`, `internal/domain`, `internal/wire`, `pkg/ledgerdbsdk`, `internal/cli/deps.go` and their callers | R2-1..4 |
+| R2-6a git core | A8, B4, C9, A7, B11, C10, C2, C7, C26 (signing, push), B16, A6 (writers, names, hashes) | `internal/infra/gitrepo` but `sync*.go`, `internal/infra/backupfile` | R2-5 |
+| R2-8 SDK | B15, C22, C25, A20, C23, A4/C43 (SDK), A2/B7/C24 (watch loop), C50 (example) | `pkg/ledgerdbsdk` but `doc.go`, `sync.go` | R2-5 |
+| R2-9 CLI | C6, B14, C29, A14, C27, A4/B25/C43 (logger, streams), C45 (serve), B24, B23/C42 (CLI), B22 (CLI), C44 (CLI), C39 (CLI), C48 (scaffold), C21 (CLI), C38 | `internal/cli`, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-5 |
+| R2-10 use cases | C4, C44 (index), C13 (index), C15, C45, C47, C16, B7 (doctor), A16 (remedies), C17, C18, C48 (truncate), A14 (due policy), B28, B8, C28 (doc), C39 (doc), C38 (doc), B29 | `internal/app` | R2-5 |
+| R2-6b git performance | B3, C1, C3, C11, C12, C14, C13 (state walk), B2, C41, C45 (compaction) | `internal/infra/gitrepo` but `sync*.go`, `push.go` | R2-6a |
+| R2-7 sync | A1, B1, C30, A2/B7 (auto-sync), C5, C8, B13, C26 (sync), C45 (sync), C10 (fetch), C12 (fetch), C47 (sync), B19 (sync) | `internal/infra/gitrepo/sync*.go`, `push.go`, a new use case in `internal/app`, `internal/wire/remote.go`, `internal/cli/autosync.go`, `pkg/ledgerdbsdk/{doc,sync}.go` | R2-6a |
+| R2-11 git packages | A6 (split), B16, C41, C42 (gitrepo) | `internal/infra/gitrepo` | R2-6b, R2-7 |
+| R2-12 tests | A18, B30, B31, C33, C34, C35 (benchmarks), C50 (benchmarks), C51 | `*_test.go`, `bench`, `internal/testutil` | R2-11 |
+| R2-13 lint | B32, A17, B27, C44 (wrapping), A15 (rationales), B21/C39 (dead code no test pins), B18, B19, B20, C37, C38 (sweep) | `.golangci.yml` and what it reports | R2-12 |
+
+Refused, for the reasons recorded in `REVIEWS.md`: the parts of A4 and C23
+that add exported names to the SDK (its API is frozen); the part of C43 that
+drops a repository's handles when its last SDK client closes (clients made
+per operation rely on them); the `[]error` table of A19 (it brings back an
+init function measured in the peak memory of every CLI process); every part
+of A13, A15, A18, B21, B30, C34 and C39 that deletes a test; the exit-code
+changes of C44; the stderr warnings and opt-in flags of C49; the configured
+GitHub Enterprise host of C7.
