@@ -20,13 +20,14 @@
 //
 // Invariants: what operators read does not change: the metric names, help
 // texts, types, labels and buckets; every response of the endpoint, byte for
-// byte as client_golang's promhttp handler wrote it; the loopback rule of
-// the endpoint and its errors; the keys, order and timestamp format of each
-// audit line, and when the lines reach their destination. The
-// characterization tests of this package pin them, the differential tests
-// compare the endpoint with client_golang (a test dependency only), and the
-// dashboard test keeps dashboards/grafana/ledgerdb-watch.json in step with
-// the metrics.
+// byte as client_golang's promhttp handler wrote it (a label value that is
+// not valid UTF-8, on which client_golang panicked, is made valid); the
+// loopback rule of the endpoint and its errors; the keys, order and
+// timestamp format of each audit line, and when the lines reach their
+// destination. The characterization tests of this package pin them, the
+// differential tests compare the endpoint with client_golang (a test
+// dependency only), and the dashboard test keeps
+// dashboards/grafana/ledgerdb-watch.json in step with the metrics.
 //
 // Errors: ErrPublicBindRefused, which errors.Is matches, when the endpoint
 // would bind a non-loopback host without ServerConfig.AllowPublic. An empty

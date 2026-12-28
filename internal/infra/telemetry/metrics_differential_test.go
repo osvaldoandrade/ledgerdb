@@ -22,6 +22,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/prometheus/client_golang/prometheus"
@@ -610,31 +611,105 @@ func TestDiffAcceptsGzipMatchesPromhttp(t *testing.T) {
 	}
 }
 
-// TestMetricsPanicLikeClientGolangOnInvalidUTF8 pins the one behaviour of
-// the observer methods besides counting: a label value that is not valid
-// UTF-8 panics with client_golang's error, creates no series, and leaves the
-// Metrics usable (its lock released).
-func TestMetricsPanicLikeClientGolangOnInvalidUTF8(t *testing.T) {
-	mine, ref := NewMetrics(), newPromMetrics(time.Now)
+// TestMetricsMakeInvalidUTF8LabelValuesValid pins what the observer methods
+// do with a label value that is not valid UTF-8, which a collection name
+// may be (domain.IsValidCollectionName): they do not panic, as
+// client_golang did, ending index watch, and they count the value in its
+// valid form, each run of invalid bytes replaced by U+FFFD, in the same
+// series every time; names that differ only in their invalid bytes share
+// it. The Metrics stays usable.
+func TestMetricsMakeInvalidUTF8LabelValuesValid(t *testing.T) {
+	metrics := NewMetrics()
 	panicOf := func(observe func()) (recovered any) {
 		defer func() { recovered = recover() }()
 		observe()
 		return nil
 	}
-	for _, call := range []func(indexapp.Observer){
-		func(o indexapp.Observer) { o.OnTxApplied(indexapp.TxEvent{Collection: "bad\xff"}) },
-		func(o indexapp.Observer) { o.OnSyncError("bad\xfe", "other") },
-		func(o indexapp.Observer) { o.OnSyncError("_", "bad\xfd") },
+	for _, call := range []func(){
+		func() { metrics.OnTxApplied(indexapp.TxEvent{Collection: "bad\xff"}) },
+		func() { metrics.OnTxApplied(indexapp.TxEvent{Collection: "bad\xfe\xfd"}) },
+		func() { metrics.OnTxApplied(indexapp.TxEvent{Collection: "bad\xff"}) },
+		func() { metrics.OnSyncError("bad\xfe", "other") },
+		func() { metrics.OnSyncError("_", "bad\xfd") },
 	} {
-		got, want := panicOf(func() { call(mine) }), panicOf(func() { call(ref) })
-		if fmt.Sprint(got) != fmt.Sprint(want) || want == nil {
-			t.Errorf("panic = %v, client_golang panicked with %v", got, want)
+		if recovered := panicOf(call); recovered != nil {
+			t.Errorf("an observer method panicked on a label value that is not UTF-8: %v", recovered)
 		}
 	}
-	mine.OnTxApplied(indexapp.TxEvent{Collection: "users"})
-	body, _ := charScrape(t, mine)
-	if strings.Contains(body, "bad") || !strings.Contains(body, `ledgerdb_tx_applied_total{collection="users"} 1`) {
-		t.Fatalf("scrape after the panics:\n%s", body)
+	metrics.OnTxApplied(indexapp.TxEvent{Collection: "users"})
+	body, _ := charScrape(t, metrics)
+	for _, line := range []string{
+		"ledgerdb_sync_errors_total{collection=\"_\",reason=\"bad\uFFFD\"} 1\n",
+		"ledgerdb_sync_errors_total{collection=\"bad\uFFFD\",reason=\"other\"} 1\n",
+		"ledgerdb_tx_applied_total{collection=\"bad\uFFFD\"} 3\n",
+		"ledgerdb_tx_applied_total{collection=\"users\"} 1\n",
+	} {
+		if !strings.Contains(body, line) {
+			t.Errorf("the scrape lacks %q:\n%s", line, body)
+		}
+	}
+}
+
+// TestMetricsScrapeStaysValidWithInvalidUTF8Labels serves, through the
+// handler of Server, the metrics of collections and a reason that are not
+// valid UTF-8, some with characters the formats escape, in the text format
+// and in the delimited protobuf format, compressed or not, and reads every
+// response back with Prometheus' own decoders (expfmt), which refuse a
+// label value that is not valid UTF-8. Every label value comes back in its
+// valid form. With client_golang the observer methods panicked before any
+// scrape.
+func TestMetricsScrapeStaysValidWithInvalidUTF8Labels(t *testing.T) {
+	metrics := NewMetrics()
+	for _, collection := range []string{"bad\xff", "\xc3(quote\"d\\\xe2\x82", "ok", "\xed\xa0\x80surrogate"} {
+		metrics.OnTxApplied(indexapp.TxEvent{Collection: collection})
+	}
+	metrics.OnSyncError("bad\xfe", "reason\x80")
+	srv, err := metrics.Server(ServerConfig{Addr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	want := map[string][]string{
+		"ledgerdb_tx_applied_total":  {"collection=bad\uFFFD", "collection=ok", "collection=\uFFFD(quote\"d\\\uFFFD", "collection=\uFFFDsurrogate"},
+		"ledgerdb_sync_errors_total": {"collection=bad\uFFFD reason=reason\uFFFD"},
+	}
+	for _, accept := range []string{"text/plain;version=0.0.4", diffAccepts()[10]} {
+		for _, encoding := range []string{"", "gzip"} {
+			q := diffRequest{http.MethodGet, "/metrics", accept, encoding}
+			rec := serveDiff(srv.Handler, q, -1)
+			if rec.status != http.StatusOK {
+				t.Fatalf("%s: status %d", q, rec.status)
+			}
+			body := []byte(diffBody(t, rec))
+			format := expfmt.Format(rec.sent.Get("Content-Type"))
+			if format.FormatType() == expfmt.TypeTextPlain && !utf8.Valid(body) {
+				t.Errorf("%s: the text is not valid UTF-8:\n%q", q, body)
+			}
+			got := map[string][]string{}
+			decoder := expfmt.NewDecoder(bytes.NewReader(body), format)
+			for {
+				mf := &dto.MetricFamily{}
+				if err := decoder.Decode(mf); errors.Is(err, io.EOF) {
+					break
+				} else if err != nil {
+					t.Fatalf("%s: Prometheus' decoder refuses the scrape: %v", q, err)
+				}
+				if _, labelled := want[mf.GetName()]; !labelled {
+					continue
+				}
+				for _, m := range mf.GetMetric() {
+					var pairs []string
+					for _, pair := range m.GetLabel() {
+						pairs = append(pairs, pair.GetName()+"="+pair.GetValue())
+					}
+					got[mf.GetName()] = append(got[mf.GetName()], strings.Join(pairs, " "))
+				}
+			}
+			for name, series := range want {
+				if !slices.Equal(got[name], series) {
+					t.Errorf("%s: %s has the series\n %q\nwant %q", q, name, got[name], series)
+				}
+			}
+		}
 	}
 }
 

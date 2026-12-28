@@ -14,7 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
@@ -36,7 +35,9 @@ import (
 // label values seen, created on first use), and the formats, headers and
 // status codes of scrape.go. The characterization tests pin the text of a
 // scrape, and the differential tests compare every response with what
-// client_golang serves.
+// client_golang serves. One departure: a label value that is not valid
+// UTF-8, on which client_golang panicked, is reported in a valid form (see
+// inc), so every label value of a scrape is valid UTF-8.
 // Concurrency: safe for concurrent use. mu guards the counters, the gauges
 // and the catch-up time: an observer method holds it for a few field
 // updates, a scrape only while gather copies the series, so neither waits
@@ -133,7 +134,8 @@ func (k kind) String() string {
 // Invariants: name, help and labels are fixed by gather; the names, those of
 // the labels included, are valid in the legacy Prometheus syntax, so no
 // format quotes or escapes them. labels is sorted, as client_golang sorted
-// label pairs by name. series is not empty and is sorted by label values.
+// label pairs by name. series is not empty and is sorted by label values,
+// which are valid UTF-8.
 type family struct {
 	name, help string
 	kind       kind
@@ -213,8 +215,9 @@ func newMetrics(clock func() time.Time) *Metrics {
 
 // OnTxApplied increments ledgerdb_tx_applied_total for the tx's collection,
 // "unknown" when the event has none, so that every series stays queryable.
+// A collection name that is not valid UTF-8 is counted under a valid label
+// value (see inc).
 //
-// Panics: as client_golang's CounterVec did, see inc.
 // Concurrency: safe from any goroutine; it takes mu.
 //
 // Time: O(c) | Space: O(1), plus one series the first time a collection is
@@ -229,9 +232,9 @@ func (m *Metrics) OnTxApplied(event indexapp.TxEvent) {
 
 // OnSyncError increments ledgerdb_sync_errors_total. Empty collection or
 // reason values are normalized to non-empty placeholders ("_" and
-// "unknown") so the metric is always queryable.
+// "unknown") so the metric is always queryable, and values that are not
+// valid UTF-8 are made valid (see inc).
 //
-// Panics: as client_golang's CounterVec did, see inc.
 // Concurrency: safe from any goroutine; it takes mu.
 //
 // Time: O(c + r) | Space: O(1), plus one series the first time a pair of
@@ -249,31 +252,35 @@ func (m *Metrics) OnSyncError(collection, reason string) {
 // inc adds one to the series of c that key names, and creates it first,
 // with the clock's time as its creation, the first time the key is seen.
 //
-// Panics: with the error client_golang's WithLabelValues panicked with,
-// "label value \"<value>\" is not valid UTF-8", when a value of a new key is
-// not valid UTF-8; nothing is created then and mu is released. A key that
-// exists passed this check when it was created.
+// Guarantees: every key of c is valid UTF-8. A key that is not is counted
+// under its valid form, each run of invalid bytes replaced by U+FFFD
+// (strings.ToValidUTF8), so that the exposition stays parseable and one
+// name always lands in one series; names that differ only in their invalid
+// bytes, or from a name with U+FFFD in their place, share it. A valid key
+// is counted as it is.
 // Concurrency: takes mu.
-// Why it panics: the observer methods keep client_golang's behaviour
-// exactly; a collection name that is not UTF-8 is valid in LedgerDB
-// (domain.IsValidCollectionName), so this can end `index watch`, as it did.
+// Why the replacement: a collection name that is not UTF-8 is valid in
+// LedgerDB (domain.IsValidCollectionName), and Prometheus refuses such a
+// label value; client_golang panicked on it, which ended `index watch`.
+// Why only when the key is missing: only valid keys are stored, so a valid
+// key that exists is found at once, and an invalid one never is.
 //
-// Time: O(k) | Space: O(1), plus one series for a new key, where k is the
-// length of the key's values.
+// Time: O(k) | Space: O(1), plus one series for a new key and a copy of
+// the values of an invalid one, where k is the length of the key's values.
 func (m *Metrics) inc(c counters, key [2]string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	s := c[key]
 	if s == nil {
-		for _, value := range key {
-			if !utf8.ValidString(value) {
-				panic(fmt.Errorf("label value %q is not valid UTF-8", value))
-			}
+		for i, value := range key {
+			key[i] = strings.ToValidUTF8(value, "\uFFFD")
 		}
-		s = &counter{created: m.clock()}
-		c[key] = s
+		if s = c[key]; s == nil {
+			s = &counter{created: m.clock()}
+			c[key] = s
+		}
 	}
 	s.value++
+	m.mu.Unlock()
 }
 
 // OnSyncDuration observes a sync iteration's wall time, in seconds (see
