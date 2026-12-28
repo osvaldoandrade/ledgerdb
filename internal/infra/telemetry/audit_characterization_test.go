@@ -334,9 +334,12 @@ func (w charFailingWriter) Write([]byte) (int, error) { return 0, w.err }
 // TestCharAuditWriteErrorsSurfaceOnFlushAndClose pins what happens when the
 // destination cannot be written (a full disk, a closed pipe): writing a
 // record never reports it, because the record only goes to the buffer; Flush
-// and Close return the error of the destination as it is, every time they
-// are called. The watch command ignores the error of the background flush
-// and of Close, so a refactor must not turn it into a panic or a retry loop.
+// and Close return the error of the destination as it is, for the records
+// they failed to write. Those records are dropped with the error, so a
+// second Close, with nothing left to write, returns nil. (It used to return
+// the first error again: the buffer kept the error and dropped every record
+// written after it, review C21.) A refactor must not turn the error into a
+// panic or a retry loop.
 func TestCharAuditWriteErrorsSurfaceOnFlushAndClose(t *testing.T) {
 	full := errors.New("no space left on device")
 	logger, err := NewAuditLogger(AuditOptions{Path: "-", Stdout: charFailingWriter{err: full}})
@@ -348,10 +351,11 @@ func TestCharAuditWriteErrorsSurfaceOnFlushAndClose(t *testing.T) {
 		t.Fatalf("Flush = %v, want the destination's error", err)
 	}
 	logger.OnTxApplied(indexapp.TxEvent{TxID: "t2"})
-	for call := 1; call <= 2; call++ {
-		if err := logger.Close(); err != full {
-			t.Fatalf("Close %d = %v, want the destination's error", call, err)
-		}
+	if err := logger.Close(); err != full {
+		t.Fatalf("Close = %v, want the destination's error", err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil: the records that failed were dropped with the error", err)
 	}
 }
 

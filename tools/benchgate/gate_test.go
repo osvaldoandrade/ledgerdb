@@ -393,3 +393,149 @@ func TestNoisySlowdownJustPastTheLimitIsOnlySuspect(t *testing.T) {
 		t.Fatalf("verdict = %v, want suspect", r.verdict)
 	}
 }
+
+// TestRunReportsArePinned pins both reports of run, byte for byte, for
+// files that give every kind of row and line: a regression in time and one
+// in allocations, an unchanged counter, a slower median latency whose p90-ms
+// and cas_retries go unjudged, a result with too few samples, a benchmark on
+// each side only, and a geometric mean past its limit. The text goes to the
+// job log and the Markdown to the summary of pull requests, so they are the
+// tool's contract; the expected texts are what the tool printed before its
+// flags were validated (review C35), with the default flags.
+func TestRunReportsArePinned(t *testing.T) {
+	dir := t.TempDir()
+	base := writeInput(t, dir, "base.txt", bench("Get", series(1000, 8), "\t 64 B/op\t 2 allocs/op")+
+		bench("Put", series(2000, 8), "\t 1.00 p50-ms\t 2.0 p90-ms\t 3 cas_retries")+
+		bench("Few", []float64{1000, 1000, 1000, 1000}, "")+bench("Old", series(1000, 8), ""))
+	head := writeInput(t, dir, "head.txt", bench("Get", series(1200, 8), "\t 64 B/op\t 3 allocs/op")+
+		bench("Put", series(2100, 8), "\t 1.02 p50-ms\t 2.5 p90-ms\t 4 cas_retries")+
+		bench("Few", []float64{2000, 2000, 1000, 1000}, "")+bench("New", series(1000, 8), ""))
+	summary := filepath.Join(dir, "summary.md")
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"-summary", summary, "-title", "Gate", "-context", "ctx", base, head}, &out, &errOut); code != 1 || errOut.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q; want 1 and nothing", code, errOut.String())
+	}
+	wantText := "benchmark  unit       base         head         delta                   verdict\n" +
+		"bench Get  sec/op     998.7n ± 0%  1.199µ ± 0%  +20.00%  p=0.000 n=8+8  REGRESSION\n" +
+		"bench Get  B/op       64.00 ± 0%   64.00 ± 0%   ~        p=1.000 n=8+8  \n" +
+		"bench Get  allocs/op  2.000 ± 0%   3.000 ± 0%   +50.00%  p=0.000 n=8+8  REGRESSION\n" +
+		"bench Put  p50-ms     1.000 ± 0%   1.020 ± 0%   +2.00%   p=0.000 n=8+8  slower\n" +
+		"bench Few  sec/op     1.000µ ± ∞   1.500µ ± ∞   ~        p=0.429 n=4+4  too few samples\n" +
+		"\n" +
+		"geomean of the time per operation over 2 benchmarks: +10.63%\n" +
+		"not judged: 1 results with fewer than 6 samples on a side\n" +
+		"new (no baseline): bench New\n" +
+		"removed: bench Old\n" +
+		"\n" +
+		"verdict: 2 regression(s), and the geometric mean of the time per operation grew +10.63% (limit +5%)\n"
+	if got := out.String(); got != wantText {
+		t.Errorf("text report =\n%s\nwant\n%s", got, wantText)
+	}
+	wantMarkdown := "## Gate: ❌ 2 regression(s), and the geometric mean of the time per operation grew +10.63% (limit +5%)\n" +
+		"\n" +
+		"ctx\n" +
+		"\n" +
+		"A regression is a result confidently worse (one-sided U test, p < 0.05) than the base grown by 10% in time or 10% in allocations and per-op counters (B/op, allocs/op, */op), or a geometric mean of the time per operation more than 5% above the base's. Time is the median latency (p50-ms) of benchmarks that report it, else the mean (sec/op); tail percentiles are not judged. 🟠 marks a significant slowdown whose median is past the limit without that confidence; it does not fail the gate.\n" +
+		"\n" +
+		"Significant differences:\n" +
+		"\n" +
+		"| | benchmark | unit | base | head | delta | p |\n" +
+		"|---|---|---|--:|--:|--:|---|\n" +
+		"| ❌ | `bench Get` | sec/op | 998.7n ± 0% | 1.199µ ± 0% | +20.00% | p=0.000 n=8+8 |\n" +
+		"| ❌ | `bench Get` | allocs/op | 2.000 ± 0% | 3.000 ± 0% | +50.00% | p=0.000 n=8+8 |\n" +
+		"| 🟡 | `bench Put` | p50-ms | 1.000 ± 0% | 1.020 ± 0% | +2.00% | p=0.000 n=8+8 |\n" +
+		"\n" +
+		"Geometric mean of the time per operation over 2 benchmarks: +10.63%.\n" +
+		"\n" +
+		"Not judged: 1 results with fewer than 6 samples on a side.\n" +
+		"\n" +
+		"New, without a baseline: `bench New`.\n" +
+		"\n" +
+		"Measured on the base only: `bench Old`.\n" +
+		"\n" +
+		"<details><summary>All 5 results</summary>\n" +
+		"\n" +
+		"| | benchmark | unit | base | head | delta | p |\n" +
+		"|---|---|---|--:|--:|--:|---|\n" +
+		"| ❌ | `bench Get` | sec/op | 998.7n ± 0% | 1.199µ ± 0% | +20.00% | p=0.000 n=8+8 |\n" +
+		"|  | `bench Get` | B/op | 64.00 ± 0% | 64.00 ± 0% | ~ | p=1.000 n=8+8 |\n" +
+		"| ❌ | `bench Get` | allocs/op | 2.000 ± 0% | 3.000 ± 0% | +50.00% | p=0.000 n=8+8 |\n" +
+		"| 🟡 | `bench Put` | p50-ms | 1.000 ± 0% | 1.020 ± 0% | +2.00% | p=0.000 n=8+8 |\n" +
+		"| ⚪ | `bench Few` | sec/op | 1.000µ ± ∞ | 1.500µ ± ∞ | ~ | p=0.429 n=4+4 |\n" +
+		"\n" +
+		"</details>\n" +
+		"\n"
+	md, err := os.ReadFile(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(md) != wantMarkdown {
+		t.Errorf("Markdown report =\n%s\nwant\n%s", md, wantMarkdown)
+	}
+}
+
+// TestRunRefusesFlagsOutOfRange checks the ranges of the numeric flags
+// (review C35): -alpha above 0 and below 1, -time, -alloc and -geomean
+// finite percents of 0 or more, -min-samples 1 or more. A value outside
+// ends run with status 2, nothing on stdout, and on stderr the flag
+// package's form of a bad value, then the usage. The flag package checks
+// only that a number is one: -alpha 5 called every difference significant,
+// a negative threshold failed results that did not move, and -min-samples 0
+// judged results of one value. The ends of each range pass.
+func TestRunRefusesFlagsOutOfRange(t *testing.T) {
+	base := writeInput(t, t.TempDir(), "base.txt", bench("Get", series(1000, 8), ""))
+	for _, tc := range []struct {
+		flag, value, shown, want string
+	}{
+		{"alpha", "0", "0", "above 0 and below 1"},
+		{"alpha", "1", "1", "above 0 and below 1"},
+		{"alpha", "5", "5", "above 0 and below 1"},
+		{"alpha", "-0.05", "-0.05", "above 0 and below 1"},
+		{"alpha", "NaN", "NaN", "above 0 and below 1"},
+		{"time", "-1", "-1", "a finite percent, 0 or more"},
+		{"time", "inf", "+Inf", "a finite percent, 0 or more"},
+		{"alloc", "-0.5", "-0.5", "a finite percent, 0 or more"},
+		{"geomean", "NaN", "NaN", "a finite percent, 0 or more"},
+		{"min-samples", "0", "0", "1 or more"},
+		{"min-samples", "-3", "-3", "1 or more"},
+	} {
+		var out, errOut bytes.Buffer
+		code := run([]string{"-" + tc.flag, tc.value, base, base}, &out, &errOut)
+		want := fmt.Sprintf("invalid value %q for flag -%s: must be %s\nusage: benchgate [flags] base.txt head.txt\n", tc.shown, tc.flag, tc.want)
+		if code != 2 || out.Len() != 0 || !strings.HasPrefix(errOut.String(), want) {
+			t.Errorf("-%s %s: exit %d, stdout %q, stderr %q; want 2, nothing and %q", tc.flag, tc.value, code, out.String(), errOut.String(), want)
+		}
+	}
+	for _, args := range [][]string{{"-alpha", "0.999"}, {"-alpha", "1e-9"}, {"-time", "0"}, {"-alloc", "0"}, {"-geomean", "0"}, {"-min-samples", "1"}} {
+		var out, errOut bytes.Buffer
+		if code := run(append(args, base, base), &out, &errOut); code != 0 {
+			t.Errorf("%v: exit %d, want 0\n%s", args, code, errOut.String())
+		}
+	}
+}
+
+// TestIgnoredMedianLeavesTheTimeToTheMean checks that a benchmark reporting
+// p50-ms is judged on its mean when -ignore lists p50-ms (review C35): its
+// sec/op row is back, a slowdown in it is a regression, and the geometric
+// mean counts it. timedByMedian used to drop the sec/op row although the
+// p50-ms row it gave way to was ignored, which left the benchmark with no
+// time row at all, so no slowdown of it could fail the gate.
+func TestIgnoredMedianLeavesTheTimeToTheMean(t *testing.T) {
+	base := mustLoad(t, map[string]string{"m/bench": bench("Put", series(1000, 8), "\t 1.00 p50-ms")})
+	head := mustLoad(t, map[string]string{"m/bench": bench("Put", series(1500, 8), "\t 1.00 p50-ms")})
+	pol := testPolicy
+	pol.ignore = map[string]bool{"cas_retries": true, "p50-ms": true}
+	rep := compare(base, head, pol)
+	if r := find(t, rep, "Put", "sec/op"); r.verdict != regression || !rep.failed() {
+		t.Fatalf("sec/op verdict = %v, want regression", r.verdict)
+	}
+	for _, r := range rep.rows {
+		if r.unit == "p50-ms" {
+			t.Fatal("the ignored p50-ms has a row")
+		}
+	}
+	if rep.geoN != 1 || math.Abs(rep.geomean-0.5) > 0.01 {
+		t.Fatalf("geomean %.3f over %d benchmarks, want +0.5 over 1 (the mean)", rep.geomean, rep.geoN)
+	}
+}

@@ -85,10 +85,13 @@ else
 fi
 mv "$tmp/SHA256SUMS.txt" dist/SHA256SUMS.txt
 
-# SBOMs. tools/release pins cyclonedx-gomod. It takes the goos and goarch of the
-# package URLs from the environment, not from the binary, so GOOS and GOARCH
-# are set to each binary's platform. It is built first, for this machine.
-(cd tools/release && go build -o "$tmp/cyclonedx-gomod" github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod)
+# SBOMs. tools/release pins cyclonedx-gomod with a tool directive of its go.mod.
+# It takes the goos and goarch of the package URLs from the environment, not
+# from the binary, so GOOS and GOARCH are set to each binary's platform. It is
+# therefore built first, for this machine, into $tmp: `go build tool` builds
+# every tool the directives list, so the import path is written once, in go.mod.
+# `go tool cyclonedx-gomod` would build it for the GOOS and GOARCH of each call.
+(cd tools/release && go build -o "$tmp/" tool)
 for platform in "${platforms[@]}"; do
   os="${platform%/*}"
   arch="${platform#*/}"

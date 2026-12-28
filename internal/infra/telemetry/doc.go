@@ -21,9 +21,11 @@
 // would bind a non-loopback host without ServerConfig.AllowPublic. An empty
 // address or path is a plain error ("metrics addr is empty", "audit log path
 // is empty"); the errors of net and os come wrapped with %w behind a prefix
-// that names what failed ("bind metrics endpoint: ..."); Flush returns the
-// destination's error as it is, and Close that error or the one of closing
-// the file.
+// that names what failed ("bind metrics endpoint: ..."). A failed write of
+// the audit log loses the records it held and no others: Flush returns the
+// destination's error as it is, Close the errors of its flush and of closing
+// the file joined, and AuditOptions.OnError receives the errors no caller
+// waits for (the flusher's, and a full buffer's while a record is written).
 //
 // Concurrency: the sync loop calls the observer methods while a scrape or
 // the audit flusher runs on another goroutine; Metrics and AuditLogger each

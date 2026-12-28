@@ -146,8 +146,10 @@ func classify(unit string, ignore map[string]bool) class {
 // policy is what the command line decides: the significance level, the
 // thresholds, the fewest samples a result needs and the units never judged.
 //
-// Invariants: none checked; run passes the flags on as they are.
-// Concurrency: run builds it; afterwards it is only read.
+// Invariants: alpha is above 0 and below 1, the three thresholds are finite
+// and not negative, and minSamples is at least 1; parseFlags refuses any
+// other value.
+// Concurrency: parseFlags builds it; afterwards it is only read.
 type policy struct {
 	// alpha is the significance level of both U tests: the two-sided one
 	// that says whether the sides differ and the one-sided one of beyond.
@@ -269,16 +271,20 @@ func benchmarkOf(k key) key {
 
 // timedByMedian returns the benchmarks whose time is judged on the median
 // latency of their operations (p50-ms) rather than on the mean (sec/op):
-// those that report p50-ms on both sides. A few stalled writes on a shared
-// disk swing the mean of a write benchmark by tens of percent; its median
-// holds.
+// those that report p50-ms on both sides, unless ignore lists p50-ms. A few
+// stalled writes on a shared disk swing the mean of a write benchmark by
+// tens of percent; its median holds.
+//
+// Why ignore counts: compare gives an ignored p50-ms no row, so a benchmark
+// that gave its sec/op way to it would have no time row at all; with p50-ms
+// ignored, its time is judged on sec/op.
 //
 // Time: O(k) | Space: O(m), where k is the number of keys of the head and m
 // the number of benchmarks that report p50-ms.
-func timedByMedian(base, head *results) map[key]bool {
+func timedByMedian(base, head *results, ignore map[string]bool) map[key]bool {
 	byMedian := map[key]bool{}
 	for _, k := range head.keys {
-		if k.unit == "p50-ms" && len(base.values[k]) > 0 {
+		if k.unit == "p50-ms" && !ignore[k.unit] && len(base.values[k]) > 0 {
 			byMedian[benchmarkOf(k)] = true
 		}
 	}
@@ -305,7 +311,7 @@ func timedByMedian(base, head *results) map[key]bool {
 func compare(base, head *results, pol policy) report {
 	th := benchmath.DefaultThresholds
 	th.CompareAlpha = pol.alpha
-	byMedian := timedByMedian(base, head)
+	byMedian := timedByMedian(base, head, pol.ignore)
 	var rep report
 	var logSum float64 // sum of log(head/base) over the time rows the geometric mean counts
 	for _, k := range head.keys {
