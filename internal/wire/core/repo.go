@@ -125,9 +125,11 @@ func (r *Repo) validator() *schema.DocumentValidator {
 // (SyncService.WithIndexSpecReader), the SDK does not.
 // Why no repository path: the sync takes none (it checks none); it reaches
 // the repository only through the store, which is bound to it.
+// Why the monotonic clock: the sync's clock only times syncs for the
+// observer, and a duration must not follow changes of the wall clock.
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) IndexSyncService(sidecar indexapp.Store) *indexapp.SyncService {
 	return indexapp.NewSyncService(r.Store, r.Store, sidecar, canonicaljson.Canonicalizer{}, txv3.Decoder{},
-		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{})
+		jsonpatch.Patcher{}, hash.SHA256{}, platform.MonotonicClock{})
 }

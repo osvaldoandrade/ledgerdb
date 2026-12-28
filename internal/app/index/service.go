@@ -84,9 +84,10 @@ func (s *SyncService) WithIndexSpecReader(reader IndexSpecReader) *SyncService {
 // those of syncHistory and syncState; "count unique violations: <cause>",
 // with the full result of the sync that came before.
 // Concurrency: see SyncService; the observer is called from this goroutine.
-// Why the duration is clamped at zero: the production clock carries no
-// monotonic reading (platform.RealClock), so a clock set back during the
-// sync would give a negative wall time, which no observer can use.
+// Why the duration is clamped at zero: a scripted clock may go backwards;
+// the production one (platform.MonotonicClock) keeps the monotonic reading
+// of the time it returns, so its differences never are negative and do not
+// follow changes of the wall clock.
 //
 // Time: O(c + t·log k) | Space: O(c + k + n), plus the ports' costs, where c
 // is the number of commits a history sync lists, t the number of

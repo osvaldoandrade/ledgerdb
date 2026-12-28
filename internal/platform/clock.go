@@ -26,3 +26,21 @@ type RealClock struct{}
 func (RealClock) Now() time.Time {
 	return time.Now().UTC()
 }
+
+// MonotonicClock is the clock of the use cases that time a step instead of
+// stamping a record (the index sync measures how long a sync took): its Now
+// keeps the monotonic reading Go attaches to time.Now, so the difference of
+// two results is the elapsed time even when the wall clock is set back or
+// forward in between, which RealClock's UTC times cannot promise.
+//
+// Concurrency: the zero value is ready and holds nothing; safe for
+// concurrent use.
+type MonotonicClock struct{}
+
+// Now returns the current time with its monotonic reading, in the local
+// location: a value to subtract from another one, never to store or print.
+//
+// Concurrency: safe from any goroutine.
+func (MonotonicClock) Now() time.Time {
+	return time.Now()
+}
