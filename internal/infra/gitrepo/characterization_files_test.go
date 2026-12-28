@@ -51,7 +51,6 @@ func charSameRecord(got, want maintenanceapp.Record) bool {
 // renaming or reordering a key, or by changing the time format.
 func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 	ctx := context.Background()
-	maintainer := testRuntime.NewMaintainer()
 	// 10:00 at UTC-3 is 13:00 UTC.
 	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.FixedZone("", -3*3600))
 	full := maintenanceapp.Record{
@@ -126,20 +125,21 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 	}
 	for _, where := range []struct{ repo, gitDir string }{{bare, bare}, {checkout, filepath.Join(checkout, ".git")}} {
 		before := charListing(t, where.gitDir)
-		if record, ok, err := maintainer.ReadRecord(ctx, where.repo); err != nil || ok || !charSameRecord(record, maintenanceapp.Record{}) {
+		maintainer := testRuntime.NewMaintainer(where.repo)
+		if record, ok, err := maintainer.ReadRecord(ctx); err != nil || ok || !charSameRecord(record, maintenanceapp.Record{}) {
 			t.Fatalf("ReadRecord before any run = %+v, %v, %v", record, ok, err)
 		}
 		for _, tc := range []struct {
 			record maintenanceapp.Record
 			bytes  string
 		}{{full, fullBytes}, {maintenanceapp.Record{}, zeroBytes}} {
-			if err := maintainer.WriteRecord(ctx, where.repo, tc.record); err != nil {
+			if err := maintainer.WriteRecord(ctx, tc.record); err != nil {
 				t.Fatalf("WriteRecord: %v", err)
 			}
 			if got := charReadFile(t, where.gitDir, "ledgerdb-maintenance.json"); got != tc.bytes {
 				t.Fatalf("ledgerdb-maintenance.json holds %q, want %q", got, tc.bytes)
 			}
-			got, ok, err := maintainer.ReadRecord(ctx, where.repo)
+			got, ok, err := maintainer.ReadRecord(ctx)
 			if err != nil || !ok || !charSameRecord(got, tc.record) {
 				t.Fatalf("ReadRecord = %+v, %v, %v; want %+v", got, ok, err, tc.record)
 			}
@@ -164,7 +164,7 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 	if err := os.WriteFile(recordPath, []byte(`{"version": 1, "status": "ok", "added_by_a_later_release": {"x": 1}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := maintainer.ReadRecord(ctx, bare)
+	got, ok, err := testRuntime.NewMaintainer(bare).ReadRecord(ctx)
 	if err != nil || !ok || !charSameRecord(got, maintenanceapp.Record{Version: 1, Status: "ok"}) {
 		t.Fatalf("ReadRecord of a partial record = %+v, %v, %v", got, ok, err)
 	}
@@ -172,7 +172,7 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 		if err := os.WriteFile(recordPath, []byte(damaged), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got, ok, err := maintainer.ReadRecord(ctx, bare)
+		got, ok, err := testRuntime.NewMaintainer(bare).ReadRecord(ctx)
 		if err == nil || ok || !strings.HasPrefix(err.Error(), "parse maintenance record: ") || !charSameRecord(got, maintenanceapp.Record{}) {
 			t.Fatalf("ReadRecord of %q = %+v, %v, %v", damaged, got, ok, err)
 		}
@@ -196,8 +196,8 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 
 	// A clock that advances a quarter of a second each time it is read.
 	clock := &charTickingClock{step: 250 * time.Millisecond}
-	service := maintenanceapp.NewRunService(testRuntime.NewMaintainer(), nil, clock)
-	result, err := service.Run(ctx, repo, maintenanceapp.RunOptions{Fsck: true})
+	service := maintenanceapp.NewRunService(repo, testRuntime.NewMaintainer(repo), nil, clock)
+	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 		t.Fatalf("record.after = %v", after)
 	}
 
-	got, ok, err := testRuntime.NewMaintainer().ReadRecord(ctx, repo)
+	got, ok, err := testRuntime.NewMaintainer(repo).ReadRecord(ctx)
 	want := maintenanceapp.Record{
 		Version: 1, Status: "ok", Strategy: result.Strategy,
 		StartedAt: result.StartedAt, FinishedAt: result.FinishedAt, LastSuccessAt: result.FinishedAt,
@@ -402,16 +402,16 @@ func TestCharacterizationCheckoutKeepsGitFilesInDotGit(t *testing.T) {
 	gitDir := filepath.Join(checkout, ".git")
 	before := charListing(t, gitDir)
 
-	store := NewStore()
+	store := NewStore(checkout)
 	tx := putTxDoc("checkout", 1)
-	result, err := store.PutTx(ctx, buildTxWrite(t, checkout, "documents/users/DOC_checkout", tx))
+	result, err := store.PutTx(ctx, buildTxWrite(t, "documents/users/DOC_checkout", tx))
 	if err != nil {
 		t.Fatalf("PutTx into a checkout: %v", err)
 	}
-	if err := store.WriteManifest(ctx, checkout, domain.Manifest{Version: 2, Name: "checkout"}); err != nil {
+	if err := store.WriteManifest(ctx, domain.Manifest{Version: 2, Name: "checkout"}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
-	if err := store.WriteSchema(ctx, checkout, "users", []byte(`{}`), nil); err != nil {
+	if err := store.WriteSchema(ctx, "users", []byte(`{}`), nil); err != nil {
 		t.Fatalf("WriteSchema: %v", err)
 	}
 
@@ -435,7 +435,7 @@ func TestCharacterizationCheckoutKeepsGitFilesInDotGit(t *testing.T) {
 	if head, err := ReadMainHead(checkout); err != nil || head != result.CommitHash {
 		t.Fatalf("ReadMainHead = %q, %v; want %s", head, err, result.CommitHash)
 	}
-	status, err := store.LoadStatus(ctx, checkout)
+	status, err := store.LoadStatus(ctx)
 	if err != nil || status.IsBare || !status.HasHead || status.HeadHash != result.CommitHash || !status.HasManifest {
 		t.Fatalf("LoadStatus of a checkout = %+v, %v", status, err)
 	}
@@ -453,7 +453,7 @@ func TestCharacterizationCheckoutKeepsGitFilesInDotGit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if size, err := store.RepoDiskBytes(ctx, checkout); err != nil || size != inGit {
+	if size, err := store.RepoDiskBytes(ctx); err != nil || size != inGit {
 		t.Fatalf("RepoDiskBytes of a checkout = %d, %v; want the %d bytes of .git", size, err, inGit)
 	}
 }
@@ -473,16 +473,16 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a", "b")
 	main := charReadMain(t, repo).hash.String()
-	verify := integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	verify := integrityapp.NewVerifyService(repo, store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
 
 	for _, run := range []struct {
 		deep bool
 		ref  string
 	}{{false, "refs/ledgerdb/verified"}, {true, "refs/ledgerdb/verified-deep"}} {
-		if got, err := store.ReadLedgerRef(ctx, repo, run.ref); err != nil || got != "" {
+		if got, err := store.ReadLedgerRef(ctx, run.ref); err != nil || got != "" {
 			t.Fatalf("ReadLedgerRef(%s) before any verification = %q, %v", run.ref, got, err)
 		}
-		result, err := verify.Verify(ctx, repo, integrityapp.VerifyOptions{Incremental: true, Deep: run.deep})
+		result, err := verify.Verify(ctx, integrityapp.VerifyOptions{Incremental: true, Deep: run.deep})
 		if err != nil || len(result.Issues) != 0 {
 			t.Fatalf("Verify: %+v, %v", result, err)
 		}
@@ -492,7 +492,7 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 		if got := charReadFile(t, repo, run.ref); got != main+"\n" {
 			t.Fatalf("%s holds %q, want %q", run.ref, got, main+"\n")
 		}
-		if got, err := store.ReadLedgerRef(ctx, repo, run.ref); err != nil || got != main {
+		if got, err := store.ReadLedgerRef(ctx, run.ref); err != nil || got != main {
 			t.Fatalf("ReadLedgerRef(%s) = %q, %v", run.ref, got, err)
 		}
 		moves := charReflog(t, repo, run.ref, started)
@@ -500,7 +500,7 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 			t.Fatalf("reflog of %s = %+v", run.ref, moves)
 		}
 		// Nothing changed since: the ref stays, and its reflog too.
-		again, err := verify.Verify(ctx, repo, integrityapp.VerifyOptions{Incremental: true, Deep: run.deep})
+		again, err := verify.Verify(ctx, integrityapp.VerifyOptions{Incremental: true, Deep: run.deep})
 		if err != nil || again.RefUpdated || again.BaseCommit != main {
 			t.Fatalf("second Verify = %+v, %v", again, err)
 		}
@@ -585,7 +585,7 @@ func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
 		t.Setenv("TZ", "LDB5")
 	}
 
-	execution, err := store.Truncate(ctx, repo, charTruncatePlan(), dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, charTruncatePlan(), dr.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
@@ -670,7 +670,7 @@ func TestCharacterizationTruncateWithoutGit(t *testing.T) {
 	listing := charListing(t, repo)
 	t.Setenv("PATH", "")
 
-	execution, err := store.Truncate(ctx, repo, charTruncatePlan(), dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, charTruncatePlan(), dr.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate without git: %v", err)
 	}

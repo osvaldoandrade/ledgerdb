@@ -19,15 +19,16 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-// scanAll runs ScanStreams over repo with opts and returns its result and
-// every stream it reported, by stream path; an error fails the test.
+// scanAll runs ScanStreams over the repository store is bound to, with opts,
+// and returns its result and every stream it reported, by stream path; an
+// error fails the test.
 //
 // Time: O(S) | Space: O(S), where S is the size of the streams scanned:
 // their trees, their transactions and, with IncludeState, their state.
-func scanAll(t *testing.T, store *Store, repo string, opts integrityapp.ScanOptions) (integrityapp.ScanResult, map[string]integrityapp.StreamData) {
+func scanAll(t *testing.T, store *Store, opts integrityapp.ScanOptions) (integrityapp.ScanResult, map[string]integrityapp.StreamData) {
 	t.Helper()
 	got := map[string]integrityapp.StreamData{}
-	result, err := store.ScanStreams(context.Background(), repo, opts, func(data integrityapp.StreamData) error {
+	result, err := store.ScanStreams(context.Background(), opts, func(data integrityapp.StreamData) error {
 		got[data.Path] = data
 		return nil
 	})
@@ -73,11 +74,11 @@ func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
 	b := &walkFixture{t: t, ctx: a.ctx, store: a.store, repo: a.repo, docID: "b", stream: domain.StreamPath(domain.StreamLayoutSharded, "users", "b"), state: true, ts: a.ts}
 	b.put(`{"v":3}`)
 
-	result, got := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{IncludeState: true})
+	result, got := scanAll(t, a.store, integrityapp.ScanOptions{IncludeState: true})
 	if result.Commit != mainCommit(t, a.repo) || result.Since != "" {
 		t.Fatalf("unexpected scan result %+v", result)
 	}
-	listed, err := a.store.ListDocStreams(a.ctx, a.repo)
+	listed, err := a.store.ListDocStreams(a.ctx)
 	if err != nil {
 		t.Fatalf("ListDocStreams: %v", err)
 	}
@@ -93,18 +94,18 @@ func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
 		if data.HeadHash != f.head {
 			t.Fatalf("%s: head %s, want %s", f.stream, data.HeadHash, f.head)
 		}
-		txs, err := f.store.LoadStreamTxs(f.ctx, f.repo, f.stream)
+		txs, err := f.store.LoadStreamTxs(f.ctx, f.stream)
 		if err != nil || len(txs) != len(data.Txs) {
 			t.Fatalf("%s: scan read %d txs, LoadStreamTxs %d (%v)", f.stream, len(data.Txs), len(txs), err)
 		}
-		stateBlob, err := f.store.LoadHeadTx(f.ctx, f.repo, domain.StatePath(domain.StreamLayoutSharded, "users", f.docID))
+		stateBlob, err := f.store.LoadHeadTx(f.ctx, domain.StatePath(domain.StreamLayoutSharded, "users", f.docID))
 		if err != nil || data.State == nil || string(data.State.Bytes) != string(stateBlob.Bytes) || data.State.Path != stateBlob.Path {
 			t.Fatalf("%s: state %+v vs %+v (%v)", f.stream, data.State, stateBlob, err)
 		}
 	}
 
 	// Without IncludeState nothing under state/ is read.
-	_, shallow := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{})
+	_, shallow := scanAll(t, a.store, integrityapp.ScanOptions{})
 	if shallow[a.stream].State != nil {
 		t.Fatal("state must not be read without IncludeState")
 	}
@@ -122,12 +123,12 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	b.put(`{"v":1}`)
 	base := mainCommit(t, a.repo)
 
-	if result, got := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base}); len(got) != 0 || result.Since != base {
+	if result, got := scanAll(t, a.store, integrityapp.ScanOptions{Since: base}); len(got) != 0 || result.Since != base {
 		t.Fatalf("nothing changed since the base, got %v (%+v)", sortedKeys(got), result)
 	}
 
 	a.patch(`[{"op":"replace","path":"/v","value":2}]`)
-	_, got := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base})
+	_, got := scanAll(t, a.store, integrityapp.ScanOptions{Since: base})
 	if strings.Join(sortedKeys(got), ",") != a.stream {
 		t.Fatalf("expected only %s, got %v", a.stream, sortedKeys(got))
 	}
@@ -147,16 +148,16 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	}
 	base = mainCommit(t, a.repo)
 	if _, err := a.store.PutTx(a.ctx, doc.TxWrite{
-		RepoPath: a.repo, StreamPath: dummy, TxBytes: dummyBytes, TxHash: hashBytes(dummyBytes), Tx: dummyTx,
+		StreamPath: dummy, TxBytes: dummyBytes, TxHash: hashBytes(dummyBytes), Tx: dummyTx,
 		StatePath: domain.StatePath(domain.StreamLayoutSharded, "users", "b"), StateTxBytes: staleBytes, StateTxHash: hashBytes(staleBytes), StateTx: stale,
 	}); err != nil {
 		t.Fatalf("PutTx: %v", err)
 	}
-	_, docsOnly := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base})
+	_, docsOnly := scanAll(t, a.store, integrityapp.ScanOptions{Since: base})
 	if strings.Join(sortedKeys(docsOnly), ",") != dummy {
 		t.Fatalf("documents-only scan: %v", sortedKeys(docsOnly))
 	}
-	_, withState := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base, IncludeState: true})
+	_, withState := scanAll(t, a.store, integrityapp.ScanOptions{Since: base, IncludeState: true})
 	want := []string{b.stream, dummy}
 	sort.Strings(want)
 	if strings.Join(sortedKeys(withState), ",") != strings.Join(want, ",") {
@@ -173,18 +174,18 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 // name is accepted as a base.
 func TestScanStreamsUnknownBaseAndEmptyRepo(t *testing.T) {
 	f := newWalkFixture(t, "a")
-	if result, got := scanAll(t, f.store, f.repo, integrityapp.ScanOptions{}); len(got) != 0 || result.Commit != "" {
+	if result, got := scanAll(t, f.store, integrityapp.ScanOptions{}); len(got) != 0 || result.Commit != "" {
 		t.Fatalf("empty repository: %+v %v", result, got)
 	}
 	f.put(`{"v":1}`)
 	for _, since := range []string{strings.Repeat("ab", 20), "no-such-ref"} {
-		_, err := f.store.ScanStreams(f.ctx, f.repo, integrityapp.ScanOptions{Since: since}, func(integrityapp.StreamData) error { return nil })
+		_, err := f.store.ScanStreams(f.ctx, integrityapp.ScanOptions{Since: since}, func(integrityapp.StreamData) error { return nil })
 		if !errors.Is(err, integrityapp.ErrBaseCommitNotFound) {
 			t.Fatalf("since %q: expected ErrBaseCommitNotFound, got %v", since, err)
 		}
 	}
 	// A ref name resolves like a commit.
-	if _, got := scanAll(t, f.store, f.repo, integrityapp.ScanOptions{Since: "main"}); len(got) != 0 {
+	if _, got := scanAll(t, f.store, integrityapp.ScanOptions{Since: "main"}); len(got) != 0 {
 		t.Fatalf("since main: %v", sortedKeys(got))
 	}
 }
@@ -209,7 +210,7 @@ func TestScanStreamsReportsDanglingHead(t *testing.T) {
 		"documents/DOC_col/x/DOC_c": nil, // collection named DOC_col: still a collection
 	})
 
-	_, got := scanAll(t, f.store, f.repo, integrityapp.ScanOptions{})
+	_, got := scanAll(t, f.store, integrityapp.ScanOptions{})
 	broken := got[stream]
 	if broken.HeadErr == nil || !strings.Contains(broken.HeadErr.Error(), "stream tx missing") || len(broken.Txs) != 1 {
 		t.Fatalf("expected a dangling HEAD error, got %+v", broken)
@@ -336,35 +337,35 @@ func TestLedgerRefCompareAndSwap(t *testing.T) {
 	c2 := mainCommit(t, f.repo)
 	const ref = "refs/ledgerdb/verified"
 
-	if got, err := f.store.ReadLedgerRef(f.ctx, f.repo, ref); err != nil || got != "" {
+	if got, err := f.store.ReadLedgerRef(f.ctx, ref); err != nil || got != "" {
 		t.Fatalf("absent ref: %q %v", got, err)
 	}
-	if ok, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, "", c1); err != nil || !ok {
+	if ok, err := f.store.UpdateLedgerRef(f.ctx, ref, "", c1); err != nil || !ok {
 		t.Fatalf("create: %v %v", ok, err)
 	}
-	if got, err := f.store.ReadLedgerRef(f.ctx, f.repo, ref); err != nil || got != c1 {
+	if got, err := f.store.ReadLedgerRef(f.ctx, ref); err != nil || got != c1 {
 		t.Fatalf("after create: %q %v", got, err)
 	}
 	// A stale expectation loses the race without failing.
-	if ok, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, "", c2); err != nil || ok {
+	if ok, err := f.store.UpdateLedgerRef(f.ctx, ref, "", c2); err != nil || ok {
 		t.Fatalf("create-only on an existing ref must not move it: %v %v", ok, err)
 	}
-	if ok, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, c1, c2); err != nil || !ok {
+	if ok, err := f.store.UpdateLedgerRef(f.ctx, ref, c1, c2); err != nil || !ok {
 		t.Fatalf("advance: %v %v", ok, err)
 	}
-	if got, _ := f.store.ReadLedgerRef(f.ctx, f.repo, ref); got != c2 {
+	if got, _ := f.store.ReadLedgerRef(f.ctx, ref); got != c2 {
 		t.Fatalf("after advance: %q", got)
 	}
 
 	for _, bad := range []string{"refs/heads/main", "refs/ledgerdb/", "refs/ledgerdb/../heads/main", "refs/ledgerdb/x.lock"} {
-		if _, err := f.store.ReadLedgerRef(f.ctx, f.repo, bad); err == nil {
+		if _, err := f.store.ReadLedgerRef(f.ctx, bad); err == nil {
 			t.Fatalf("ref %q must be rejected", bad)
 		}
-		if _, err := f.store.UpdateLedgerRef(f.ctx, f.repo, bad, "", c1); err == nil {
+		if _, err := f.store.UpdateLedgerRef(f.ctx, bad, "", c1); err == nil {
 			t.Fatalf("ref %q must be rejected", bad)
 		}
 	}
-	if _, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, c2, "not-a-hash"); err == nil {
+	if _, err := f.store.UpdateLedgerRef(f.ctx, ref, c2, "not-a-hash"); err == nil {
 		t.Fatal("an invalid commit must be rejected")
 	}
 }

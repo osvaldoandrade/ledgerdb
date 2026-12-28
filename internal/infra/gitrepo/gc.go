@@ -45,7 +45,8 @@ func checkPruneExpiry(ctx context.Context, prune string) error {
 	}
 }
 
-// RunGC runs `git gc` under the exclusive repository lock, so it never runs
+// RunGC runs `git gc` on the repository of s under the exclusive repository
+// lock, so it never runs
 // while a write holds objects that are not reachable from refs/heads/main yet
 // (writers hold the lock shared). It returns ErrRepoBusy when writers keep the
 // lock past the gc lock timeout of the runtime (two minutes by default).
@@ -66,7 +67,7 @@ func checkPruneExpiry(ctx context.Context, prune string) error {
 //
 // Time: O(o) | Space: O(o), in git, where o is the number of objects it
 // repacks; plus the wait for the lock.
-func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
+func (s *Store) RunGC(ctx context.Context, prune string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -76,10 +77,10 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 			return err
 		}
 	}
-	if err := requireRepository(repoPath); err != nil {
+	if err := requireRepository(s.repoPath); err != nil {
 		return err
 	}
-	lock, err := LockRepoExclusive(ctx, repoPath, s.rt.gcLockTimeout)
+	lock, err := LockRepoExclusive(ctx, s.repoPath, s.rt.gcLockTimeout)
 	if err != nil {
 		return err
 	}
@@ -88,7 +89,7 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 	// Hold the cached handle (file lock first, like writers) so in-process
 	// readers wait for gc, and close its pack descriptors so gc can delete
 	// replaced packs on Windows.
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return err
 	}
@@ -99,5 +100,5 @@ func (s *Store) RunGC(ctx context.Context, repoPath, prune string) error {
 	if prune != "" {
 		args = append(args, "--prune="+prune)
 	}
-	return runGitInRepo(ctx, repoPath, "git gc", args...)
+	return runGitInRepo(ctx, s.repoPath, "git gc", args...)
 }

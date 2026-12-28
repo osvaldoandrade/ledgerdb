@@ -267,7 +267,11 @@ func (rt *Runtime) WaitBackgroundCompaction() {
 
 // scheduleCompaction runs compactPacksIfDue for repoPath on a background
 // goroutine, at most one per repository: a request while one runs makes it
-// run once more when it finishes.
+// run once more when it finishes. The registry keys on repoPath as given,
+// the path of the store that wrote, like the handle cache (repoCacheKey):
+// the stores of one repository share one spelling, and two compactions that
+// spelled it differently would still exclude each other through the
+// compaction lock.
 //
 // Guarantees: every request is followed by a compaction that starts after
 // it, so the write that made the last request is never left uncompacted.

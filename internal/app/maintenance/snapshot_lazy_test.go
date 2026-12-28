@@ -17,7 +17,9 @@ import (
 )
 
 // walkStore is a single-stream store with real encoded txs that implements
-// doc.StreamWalker, so the snapshot service takes the lazy path. Writes are
+// doc.StreamWalker, so the snapshot service takes the lazy path. Like the
+// git adapter's, it stands for a store bound to the repository of the
+// service, so no call names one. Writes are
 // appended, which lets tests run the service repeatedly. It counts the
 // files a walk visits and the full loads, so a test sees what a run read.
 // Unlike charStore, no test pins the bytes it writes. Not safe for
@@ -86,7 +88,7 @@ func (w *walkStore) store(tx domain.Transaction, data []byte) {
 // LoadStreamHead returns the head; it never fails.
 //
 // Time: O(s) | Space: O(1), as head.
-func (w *walkStore) LoadStreamHead(context.Context, string, string) (string, error) {
+func (w *walkStore) LoadStreamHead(context.Context, string) (string, error) {
 	return w.head(), nil
 }
 
@@ -96,7 +98,7 @@ func (w *walkStore) LoadStreamHead(context.Context, string, string) (string, err
 //
 // Time: O(n) | Space: O(n), where n is the number of files; their bytes are
 // shared, not copied.
-func (w *walkStore) LoadStreamTxs(context.Context, string, string) ([]doc.TxBlob, error) {
+func (w *walkStore) LoadStreamTxs(context.Context, string) ([]doc.TxBlob, error) {
 	w.fullLoads++
 	out := make([]doc.TxBlob, 0, len(w.names))
 	for _, name := range w.names {
@@ -111,7 +113,7 @@ func (w *walkStore) LoadStreamTxs(context.Context, string, string) ([]doc.TxBlob
 // the snapshot service always starts at the HEAD.
 //
 // Time: O(v) | Space: O(1), where v is the number of files visited.
-func (w *walkStore) WalkStreamTxs(_ context.Context, _, _ string, _ doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
+func (w *walkStore) WalkStreamTxs(_ context.Context, _ string, _ doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
 	if len(w.names) == 0 {
 		return doc.ErrDocNotFound
 	}
@@ -147,10 +149,12 @@ func (c *ticker) Now() time.Time {
 }
 
 // newLazySnapshotService wires the production codecs around store, in
-// append mode, with a ticker and a fixed id generator. Its lister lists
-// testStream alone.
+// append mode, with a ticker and a fixed id generator, in a service bound to
+// "repo", which neither it nor its fakes read. Its lister lists testStream
+// alone.
 func newLazySnapshotService(store *walkStore) *SnapshotService {
 	return NewSnapshotService(
+		"repo",
 		fakeStreamLister{streams: []string{testStream}},
 		store, store,
 		canonicaljson.Canonicalizer{},
@@ -183,7 +187,7 @@ func TestSnapshotIsNotRepeatedOnceTheChainIsShort(t *testing.T) {
 	patchN(store, 1, 20)
 	service := newLazySnapshotService(store)
 
-	first, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 5})
+	first, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 5})
 	if err != nil || first.Snapshotted != 1 || len(first.Issues) != 0 {
 		t.Fatalf("first run: %+v %v", first, err)
 	}
@@ -197,7 +201,7 @@ func TestSnapshotIsNotRepeatedOnceTheChainIsShort(t *testing.T) {
 
 	// A second run must not snapshot again: the replay distance is now 1.
 	store.visits = 0
-	second, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 5})
+	second, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 5})
 	if err != nil || second.Snapshotted != 0 || second.Skipped != 1 {
 		t.Fatalf("second run: %+v %v", second, err)
 	}
@@ -220,14 +224,14 @@ func TestSnapshotThresholdCountsTxsSinceNewestSnapshot(t *testing.T) {
 	service := newLazySnapshotService(store)
 
 	// 3 patches + the snapshot = 4 txs to replay.
-	skipped, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 4})
+	skipped, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 4})
 	if err != nil || skipped.Skipped != 1 || skipped.Snapshotted != 0 {
 		t.Fatalf("threshold 4: %+v %v", skipped, err)
 	}
 	if store.visits != 4 {
 		t.Fatalf("expected 4 reads, got %d", store.visits)
 	}
-	planned, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 3, DryRun: true})
+	planned, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 3, DryRun: true})
 	if err != nil || planned.Planned != 1 {
 		t.Fatalf("threshold 3: %+v %v", planned, err)
 	}
@@ -243,7 +247,7 @@ func TestSnapshotHandlesDocumentRecreatedAfterDelete(t *testing.T) {
 	store.append(domain.Transaction{Op: domain.TxOpPut, Snapshot: []byte(`{"n":1}`)})
 	patchN(store, 2, 3)
 
-	result, err := newLazySnapshotService(store).Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 2})
+	result, err := newLazySnapshotService(store).Snapshot(context.Background(), SnapshotOptions{Threshold: 2})
 	if err != nil || result.Snapshotted != 1 || len(result.Issues) != 0 {
 		t.Fatalf("a re-created document must be snapshotted: %+v %v", result, err)
 	}
@@ -276,7 +280,7 @@ func TestSnapshotReportsInvalidTxOnTheReplayedSuffix(t *testing.T) {
 	}
 	store.store(invalid, raw)
 
-	result, err := newLazySnapshotService(store).Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 1})
+	result, err := newLazySnapshotService(store).Snapshot(context.Background(), SnapshotOptions{Threshold: 1})
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}

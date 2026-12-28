@@ -29,11 +29,11 @@ func packedTestRepo(t *testing.T) (string, []string) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	put := newTestPutService(store, domain.HistoryModeAppend)
+	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 	var ids []string
 	for d := 0; d < 8; d++ {
 		ids = append(ids, fmt.Sprintf("run-%d", d))
@@ -49,7 +49,7 @@ func packedTestRepo(t *testing.T) (string, []string) {
 				fmt.Fprintf(&body, `{"step":%d,"status":"done","output":"line %d of run %d"}`, i, i, d)
 			}
 			body.WriteString("]}")
-			if _, err := put.Put(ctx, repoDir, "runs", id, []byte(body.String())); err != nil {
+			if _, err := put.Put(ctx, "runs", id, []byte(body.String())); err != nil {
 				t.Fatalf("Put: %v", err)
 			}
 		}
@@ -75,7 +75,8 @@ type streamSnapshot struct {
 }
 
 // readAllStreams reads the head and every transaction of the stream of each
-// runs/<id> through a store of testRuntime, and returns a snapshot per id.
+// runs/<id> through a store of testRuntime bound to repoDir, and returns a
+// snapshot per id.
 // Fails the test with t.Fatalf on a read error.
 //
 // Time: O(n·k·x) | Space: O(n·k), where n is len(ids), k the number of
@@ -83,15 +84,15 @@ type streamSnapshot struct {
 func readAllStreams(t *testing.T, repoDir string, ids []string) map[string]streamSnapshot {
 	t.Helper()
 	ctx := context.Background()
-	store := newDurabilityStore(domain.DurabilityFull)
+	store := newDurabilityStore(repoDir, domain.DurabilityFull)
 	out := make(map[string]streamSnapshot)
 	for _, id := range ids {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "runs", id)
-		head, err := store.LoadStreamHead(ctx, repoDir, stream)
+		head, err := store.LoadStreamHead(ctx, stream)
 		if err != nil {
 			t.Fatalf("LoadStreamHead(%s): %v", id, err)
 		}
-		txs, err := store.LoadStreamTxs(ctx, repoDir, stream)
+		txs, err := store.LoadStreamTxs(ctx, stream)
 		if err != nil {
 			t.Fatalf("LoadStreamTxs(%s): %v", id, err)
 		}
@@ -166,10 +167,10 @@ func TestDirectPackReadsMatchGoGit(t *testing.T) {
 func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 	repoDir, ids := packedTestRepo(t)
 	ctx := context.Background()
-	store := newDurabilityStore(domain.DurabilityFull)
-	put := newTestPutService(store, domain.HistoryModeAppend)
+	store := newDurabilityStore(repoDir, domain.DurabilityFull)
+	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 	for i, id := range ids {
-		if _, err := put.Put(ctx, repoDir, "runs", id, []byte(fmt.Sprintf(`{"after_repack":%d}`, i))); err != nil {
+		if _, err := put.Put(ctx, "runs", id, []byte(fmt.Sprintf(`{"after_repack":%d}`, i))); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -192,7 +193,7 @@ func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 func TestIsOSFilesystemRecognizesRepositoryStorage(t *testing.T) {
 	requireGit(t)
 	repoDir := t.TempDir()
-	if err := newDurabilityStore(domain.DurabilityRelaxed).Init(context.Background(), repoDir); err != nil {
+	if err := newDurabilityStore(repoDir, domain.DurabilityRelaxed).Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	repo, err := openStableRepo(repoDir)

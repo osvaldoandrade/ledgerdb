@@ -1,11 +1,13 @@
 package archtest
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,32 +33,37 @@ const (
 	leaf                  // buildinfo and the vendored third-party code: import nothing of ours
 )
 
-// rings maps package path prefixes (relative to the module) to their ring;
-// the longest matching prefix wins. Read-only.
+// rings maps package paths (relative to the module) to their ring: an entry
+// holds the package of that path and every package below it, and the
+// longest entry that holds a package wins. Read-only.
 var rings = []struct {
 	prefix string
 	ring   ring
 }{
 	{"internal/domain", domain},
-	{"internal/app/", usecase},
+	{"internal/app", usecase},
 	{"internal/infra", adapter},
 	{"internal/platform", adapter},
 	{"internal/cli", driver},
 	{"internal/wire", root},
 	{"pkg/ledgerdb", root},
 	{"pkg/ledgerdbsdk", root},
-	{"cmd/", root},
+	{"cmd", root},
 	{"internal/buildinfo", leaf},
-	{"internal/thirdparty/", leaf},
+	{"internal/thirdparty", leaf},
 }
 
 // ringOf returns the ring of a package path relative to the module.
+//
+// Guarantees: an entry matches whole path elements only, so internal/cli
+// holds internal/cli/x but not internal/client, and pkg/ledgerdb holds
+// neither pkg/ledgerdbx nor pkg/ledgerdbsdk (which has an entry of its own).
 //
 // Time: O(r) | Space: O(1), where r is len(rings).
 func ringOf(pkg string) ring {
 	best, found := 0, unchecked
 	for _, r := range rings {
-		if (pkg == strings.TrimSuffix(r.prefix, "/") || strings.HasPrefix(pkg, r.prefix)) && len(r.prefix) > best {
+		if hasPrefixIn(pkg, []string{r.prefix}) && len(r.prefix) > best {
 			best, found = len(r.prefix), r.ring
 		}
 	}
@@ -64,28 +71,58 @@ func ringOf(pkg string) ring {
 }
 
 // ioPackages are the standard library packages that reach the operating
-// system, the network or a database. The domain and the use cases do I/O only
-// through ports, so they may import none of them. Read-only.
+// system, the network, a database or the system's entropy source. The domain
+// and the use cases do I/O only through ports, so they may import none of
+// them, nor a package below one. Read-only.
 var ioPackages = []string{
-	"os", "os/exec", "os/signal", "syscall", "io/fs", "net", "database/sql",
-	"archive/", "compress/",
+	"os", "os/exec", "os/signal", "os/user", "syscall", "io/fs", "io/ioutil", "net", "database/sql",
+	"crypto/rand", "archive", "compress",
 }
 
 // isIO reports whether imp is one of ioPackages or below one of them.
 //
 // Time: O(n) | Space: O(1), where n is len(ioPackages).
 func isIO(imp string) bool {
-	for _, p := range ioPackages {
-		if imp == strings.TrimSuffix(p, "/") || strings.HasPrefix(imp, strings.TrimSuffix(p, "/")+"/") {
-			return true
-		}
+	return hasPrefixIn(imp, ioPackages)
+}
+
+// forbiddenCalls are the functions of the standard library that do I/O
+// although their package does not count as an I/O package, because the rest
+// of it is pure and the inner rings use it: resolving a path against the
+// working directory, listing directories, and reading the wall clock. The
+// domain and the use cases may name none of them, called or not; the clock
+// comes from their Clock ports, and a repository path from the driver, which
+// resolved it once. The table maps an import path to the names refused in it.
+// Read-only.
+var forbiddenCalls = map[string][]string{
+	"path/filepath": {"Abs", "Glob", "Walk", "WalkDir"},
+	"time":          {"Now", "Since", "Until"},
+}
+
+// selectorViolation returns why a file of a package in ring from may not
+// name sel of the package imported as imp (the selector imp.sel), or "" when
+// it may.
+//
+// Time: O(n) | Space: O(1), where n is the length of the longest list of
+// forbiddenCalls.
+func selectorViolation(from ring, imp, sel string) string {
+	if (from == domain || from == usecase) && slices.Contains(forbiddenCalls[imp], sel) {
+		return "the domain and the use cases resolve no path, list no directory and read no clock but through a port"
 	}
-	return false
+	return ""
 }
 
 // driverModules are the only third-party modules the driving adapter may
 // import: its command-line framework. Read-only.
 var driverModules = []string{"github.com/spf13/cobra", "github.com/spf13/pflag"}
+
+// sdkForbidden are the modules a program that embeds the SDK must not link:
+// the CLI's command-line framework, and Prometheus, which registers its
+// collectors when a program starts. Read-only.
+var sdkForbidden = append(slices.Clone(driverModules), "github.com/prometheus")
+
+// sdk is the package of the Go SDK, relative to the module.
+const sdk = "pkg/ledgerdbsdk"
 
 // isStd reports whether imp is a standard library package: its first path
 // element has no dot.
@@ -99,7 +136,8 @@ func isStd(imp string) bool {
 // use cases and adapters with the constructors of internal/wire/core; the
 // binary calls the CLI entry. The SDK may not import internal/wire itself:
 // that package links the CLI, cobra and Prometheus, which every program
-// embedding the SDK would then carry. Read-only.
+// embedding the SDK would then carry (TestSDKLinksNeitherCobraNorPrometheus
+// checks the whole graph). Read-only.
 var rootEdges = map[[2]string]bool{
 	{"pkg/ledgerdb", "internal/wire"}:         true,
 	{"internal/wire", "internal/wire/core"}:   true,
@@ -111,6 +149,10 @@ var rootEdges = map[[2]string]bool{
 // (internal/testutil). No package of a ring may import one: production code
 // would then link code written for tests.
 const testHelpers = "internal/testutil"
+
+// cliLeaf is the only leaf package the CLI may import: the version stamped
+// at link time, which `ledgerdb version` and --version print.
+const cliLeaf = "internal/buildinfo"
 
 // violation returns why pkg (in ring from) may not import imp, or "" when it
 // may. imp is a full import path; pkg is relative to the module.
@@ -148,6 +190,8 @@ func violation(pkg string, from ring, imp string) string {
 		}
 	case driver:
 		switch {
+		case own && to == leaf && rel != cliLeaf:
+			return "the CLI imports no leaf package but " + cliLeaf
 		case own && to != domain && to != usecase && to != leaf && rel != "internal/platform":
 			return "the CLI names no adapter and no composition root"
 		case !own && !isStd(imp) && !hasPrefixIn(imp, driverModules):
@@ -167,7 +211,8 @@ func violation(pkg string, from ring, imp string) string {
 	return ""
 }
 
-// hasPrefixIn reports whether imp is one of mods or a package below one.
+// hasPrefixIn reports whether imp is one of mods or a package below one,
+// matching whole path elements.
 //
 // Time: O(m) | Space: O(1), where m is len(mods).
 func hasPrefixIn(imp string, mods []string) bool {
@@ -179,21 +224,87 @@ func hasPrefixIn(imp string, mods []string) bool {
 	return false
 }
 
-// TestImportsPointInwards reads the imports of every non-test Go file of the
-// module (on every platform: build constraints are ignored, so a file for
-// another operating system cannot hide an import) and fails on each import
-// that breaks the layering. Test files are left out: a test may reach across
-// rings to exercise what it tests.
+// linked returns what pkg links: the import paths of every module package
+// it imports, directly or through the first-party packages it reaches,
+// sorted, each once. imports maps a first-party package, relative to the
+// module, to the import paths of its production files.
 //
-// Time: O(f·i) | Space: O(p·i), where f is the number of Go files, p the
-// number of packages and i the number of imports per file.
-func TestImportsPointInwards(t *testing.T) {
+// Guarantees: the walk follows first-party imports only; what a module
+// imports in turn is not in imports and is not followed. A cycle is visited
+// once.
+//
+// Time: O(p·i·log(p·i)) | Space: O(p·i), where p is the number of packages
+// pkg reaches and i the number of imports of each.
+func linked(imports map[string]map[string]bool, pkg string) []string {
+	seen := map[string]bool{pkg: true}
+	modules := map[string]bool{}
+	queue := []string{pkg}
+	for len(queue) > 0 {
+		next := queue[0]
+		queue = queue[1:]
+		for imp := range imports[next] {
+			rel, own := strings.CutPrefix(imp, module)
+			switch {
+			case own && !seen[rel]:
+				seen[rel] = true
+				queue = append(queue, rel)
+			case !own && !isStd(imp):
+				modules[imp] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(modules))
+	for imp := range modules {
+		out = append(out, imp)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// sdkViolations returns the module packages pkg links (see linked) that a
+// program embedding the SDK must not link (sdkForbidden), sorted.
+//
+// Time: as linked, plus O(m·s), where m is the number of module packages
+// linked and s is len(sdkForbidden).
+func sdkViolations(imports map[string]map[string]bool, pkg string) []string {
+	var out []string
+	for _, imp := range linked(imports, pkg) {
+		if hasPrefixIn(imp, sdkForbidden) {
+			out = append(out, imp)
+		}
+	}
+	return out
+}
+
+// moduleFile is one non-test Go file of the module, parsed: imports only,
+// unless its package is in a ring whose selectors are checked
+// (selectorViolation), whose files are parsed whole.
+type moduleFile struct {
+	pkg  string    // its package, relative to the module, slash-separated
+	path string    // the file, relative to the module, as messages and positions name it
+	file *ast.File // the parse
+}
+
+// parseModule parses every non-test Go file of the module, on every
+// platform (build constraints are ignored, so a file for another operating
+// system cannot hide an import or a call), and returns them with the file
+// set of their positions. It fails the test when the module cannot be read
+// or a file does not parse.
+//
+// Why test files are left out: a test may reach across rings, read the
+// clock and use the file system to exercise what it tests.
+//
+// Time: O(b) | Space: O(b), where b is the size of the files parsed; the
+// files of the domain and the use cases are parsed whole, the others up to
+// their imports.
+func parseModule(t *testing.T) (*token.FileSet, []moduleFile) {
+	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	imports := map[string]map[string]bool{} // package -> its imports
 	fset := token.NewFileSet()
+	var files []moduleFile
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -208,36 +319,67 @@ func TestImportsPointInwards(t *testing.T) {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			return nil
 		}
-		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		dir, err := filepath.Rel(root, filepath.Dir(path))
+		pkg := filepath.ToSlash(filepath.Dir(rel))
+		mode := parser.ImportsOnly
+		if r := ringOf(pkg); r == domain || r == usecase {
+			mode = 0
+		}
+		src, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		pkg := filepath.ToSlash(dir)
-		if imports[pkg] == nil {
-			imports[pkg] = map[string]bool{}
+		f, err := parser.ParseFile(fset, rel, src, mode)
+		if err != nil {
+			return err
 		}
-		for _, spec := range f.Imports {
-			imp, err := strconv.Unquote(spec.Path.Value)
-			if err != nil {
-				return err
-			}
-			imports[pkg][imp] = true
-		}
+		files = append(files, moduleFile{pkg: pkg, path: rel, file: f})
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("read the module: %v", err)
 	}
-	if len(imports) < 30 {
-		t.Fatalf("found %d packages under %s: the walk missed the module", len(imports), root)
-	}
+	return fset, files
+}
 
+// importsOf returns the import paths of the production files of every
+// package of files, by package.
+//
+// Time: O(f·i) | Space: O(p·i), where f is the number of files, p the number
+// of packages and i the number of imports per file.
+func importsOf(t *testing.T, files []moduleFile) map[string]map[string]bool {
+	t.Helper()
+	imports := map[string]map[string]bool{}
+	for _, f := range files {
+		if imports[f.pkg] == nil {
+			imports[f.pkg] = map[string]bool{}
+		}
+		for _, spec := range f.file.Imports {
+			imp, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				t.Fatalf("%s: import %s: %v", f.path, spec.Path.Value, err)
+			}
+			imports[f.pkg][imp] = true
+		}
+	}
+	if len(imports) < 30 {
+		t.Fatalf("found %d packages: the walk missed the module", len(imports))
+	}
+	return imports
+}
+
+// TestImportsPointInwards reads the imports of every non-test Go file of the
+// module and fails on each import that breaks the layering (violation).
+//
+// Time: O(b + f·i) | Space: O(b + p·i), with b, f, p and i as in parseModule
+// and importsOf.
+func TestImportsPointInwards(t *testing.T) {
+	_, files := parseModule(t)
 	var problems []string
-	for pkg, imps := range imports {
+	for pkg, imps := range importsOf(t, files) {
 		from := ringOf(pkg)
 		if from == unchecked {
 			continue
@@ -251,6 +393,92 @@ func TestImportsPointInwards(t *testing.T) {
 	sort.Strings(problems)
 	for _, p := range problems {
 		t.Error(p)
+	}
+}
+
+// TestInnerRingsCallNoHiddenIO reads every selector expression of the
+// production files of the domain and the use cases and fails on each one
+// that names a function of forbiddenCalls (selectorViolation): a package
+// that is not an I/O package still has functions that resolve a path
+// against the working directory or read the clock, which the import rule
+// cannot see. A selector names such a function when its left side is the
+// name the file gives the import and nothing in the file redeclares that
+// name. A dot import of a package of forbiddenCalls is refused too, since
+// its functions would then be named without a selector.
+//
+// Time: O(b) | Space: O(b), where b is the size of the files parsed.
+func TestInnerRingsCallNoHiddenIO(t *testing.T) {
+	fset, files := parseModule(t)
+	checked := 0
+	var problems []string
+	for _, f := range files {
+		from := ringOf(f.pkg)
+		if from != domain && from != usecase {
+			continue
+		}
+		checked++
+		names := map[string]string{} // the name a file gives an import -> its path
+		for _, spec := range f.file.Imports {
+			imp, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				t.Fatalf("%s: import %s: %v", f.path, spec.Path.Value, err)
+			}
+			if _, risky := forbiddenCalls[imp]; !risky {
+				continue
+			}
+			name := imp[strings.LastIndex(imp, "/")+1:]
+			if spec.Name != nil {
+				name = spec.Name.Name
+			}
+			if name == "." {
+				problems = append(problems, fset.Position(spec.Pos()).String()+": dot import of "+imp+": "+selectorViolation(from, imp, forbiddenCalls[imp][0]))
+				continue
+			}
+			names[name] = imp
+		}
+		ast.Inspect(f.file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			// A package name is never declared in the file, so its
+			// identifier stays unresolved (Obj == nil); a local variable of
+			// the same name is resolved and is not the package.
+			if x, ok := sel.X.(*ast.Ident); ok && x.Obj == nil {
+				if why := selectorViolation(from, names[x.Name], sel.Sel.Name); why != "" {
+					problems = append(problems, fset.Position(sel.Pos()).String()+": "+x.Name+"."+sel.Sel.Name+": "+why)
+				}
+			}
+			return true
+		})
+	}
+	if checked < 30 {
+		t.Fatalf("checked %d files of the domain and the use cases: the walk missed them", checked)
+	}
+	for _, p := range problems {
+		t.Error(p)
+	}
+}
+
+// TestSDKLinksNeitherCobraNorPrometheus follows the imports of the SDK
+// through every first-party package it reaches and fails on each module
+// package of sdkForbidden it links: a program that embeds the SDK must not
+// carry the CLI's command-line framework, nor Prometheus, whose collectors
+// register themselves when the program starts. The import rule alone sees
+// only the SDK's own imports (rootEdges keeps it off internal/wire, which
+// links both); a package below internal/wire/core that started to import
+// one of them would pass it.
+//
+// Time: O(b + p·i·log(p·i)) | Space: O(b + p·i), with b, p and i as in
+// parseModule and linked.
+func TestSDKLinksNeitherCobraNorPrometheus(t *testing.T) {
+	_, files := parseModule(t)
+	imports := importsOf(t, files)
+	if len(imports[sdk]) == 0 {
+		t.Fatalf("%s has no imports: the walk missed it", sdk)
+	}
+	if bad := sdkViolations(imports, sdk); len(bad) > 0 {
+		t.Errorf("%s links %s: a program that embeds the SDK must link neither cobra nor Prometheus", sdk, strings.Join(bad, ", "))
 	}
 }
 
@@ -315,17 +543,19 @@ func hasProductionGo(dir string) bool {
 	return false
 }
 
-// TestViolationRules checks the rules of violation on imports whose verdict
-// is known, one allowed and one refused per rule at least, so that a rule
-// that stopped refusing anything (a typo in a prefix, a case that no longer
-// matches) fails here instead of letting the layering erode silently: the
-// walk of TestImportsPointInwards passes as well when a rule is broken as
-// when the code obeys it.
+// TestViolationRules checks every rule on cases whose verdict is known, one
+// allowed and one refused per rule at least, so that a rule that stopped
+// refusing anything (a typo in a prefix, a case that no longer matches)
+// fails here instead of letting the layering erode silently: the walks of
+// the other tests pass as well when a rule is broken as when the code obeys
+// it. The rules are those of the imports (violation), of whole path elements
+// (ringOf), of the selectors of the inner rings (selectorViolation) and of
+// what the SDK links (sdkViolations, on a graph made up for the purpose).
 //
 // Time: O(c·n) | Space: O(1), where c is the number of cases and n as in
 // violation.
 func TestViolationRules(t *testing.T) {
-	cases := []struct {
+	imports := []struct {
 		pkg     string
 		imp     string
 		refused bool
@@ -334,25 +564,37 @@ func TestViolationRules(t *testing.T) {
 		{"internal/domain", "os", true},
 		{"internal/domain", module + "internal/app/doc", true},
 		{"internal/domain", "github.com/go-git/go-git/v5", true},
+		{"internal/domain", "crypto/rand", true},
+		{"internal/domain", "crypto/sha256", false},
 		{"internal/app/doc", module + "internal/domain", false},
 		{"internal/app/doc", module + "internal/app/chain", false},
 		{"internal/app/doc", module + "internal/infra/gitrepo", true},
 		{"internal/app/doc", "database/sql", true},
 		{"internal/app/doc", "archive/tar", true},
 		{"internal/app/doc", "github.com/spf13/cobra", true},
+		{"internal/app/doc", "os/user", true},
+		{"internal/app/doc", "io/ioutil", true},
+		{"internal/app/doc", "crypto/rand", true},
+		{"internal/app/doc", "io", false},
+		{"internal/app/doc", "path/filepath", false},
+		{"internal/app/doc", "osx", false}, // whole elements: not os
 		{"internal/infra/gitrepo", "github.com/go-git/go-git/v5", false},
 		{"internal/infra/gitrepo", module + "internal/app/doc", false},
 		{"internal/infra/gitrepo", module + "internal/cli", true},
 		{"internal/infra/gitrepo", module + "internal/wire", true},
+		{"internal/infra/gitrepo", module + "internal/client", false}, // whole elements: not the CLI
 		{"internal/cli", module + "internal/app/doc", false},
 		{"internal/cli", module + "internal/platform", false},
 		{"internal/cli", module + "internal/buildinfo", false},
+		{"internal/cli", module + "internal/thirdparty/jsonschema", true},
 		{"internal/cli", "github.com/spf13/cobra", false},
 		{"internal/cli", module + "internal/infra/gitrepo", true},
 		{"internal/cli", module + "internal/wire", true},
 		{"internal/cli", "github.com/go-git/go-git/v5", true},
 		{"internal/cli", "database/sql", true},
+		{"internal/client", module + "internal/infra/gitrepo", false}, // whole elements: not in the CLI's ring
 		{"pkg/ledgerdb", module + "internal/wire", false},
+		{"pkg/ledgerdbx", module + "internal/wire/core", false}, // whole elements: not a composition root
 		{"internal/wire", module + "internal/wire/core", false},
 		{"pkg/ledgerdbsdk", module + "internal/wire/core", false},
 		{"pkg/ledgerdbsdk", module + "internal/wire", true},
@@ -362,10 +604,73 @@ func TestViolationRules(t *testing.T) {
 		{"internal/app/doc", module + testHelpers + "/apirender", true},
 		{"pkg/ledgerdbsdk", module + testHelpers + "/apirender", true},
 	}
-	for _, c := range cases {
+	for _, c := range imports {
 		why := violation(c.pkg, ringOf(c.pkg), c.imp)
 		if (why != "") != c.refused {
 			t.Errorf("%s importing %s: violation %q, want refused=%v", c.pkg, c.imp, why, c.refused)
 		}
+	}
+
+	for pkg, want := range map[string]ring{
+		"internal/cli":            driver,
+		"internal/cli/sub":        driver,
+		"internal/client":         unchecked,
+		"internal/infrastructure": unchecked,
+		"internal/domainx":        unchecked,
+		"internal/app/doc":        usecase,
+		"internal/application":    unchecked,
+		"pkg/ledgerdb":            root,
+		"pkg/ledgerdbx":           unchecked,
+		"pkg/ledgerdbsdk":         root,
+		"cmd/ledgerdb":            root,
+		"cmdx":                    unchecked,
+		"internal/thirdparty/x":   leaf,
+	} {
+		if got := ringOf(pkg); got != want {
+			t.Errorf("ringOf(%q) = %d, want %d", pkg, got, want)
+		}
+	}
+
+	selectors := []struct {
+		pkg, imp, sel string
+		refused       bool
+	}{
+		{"internal/app/doc", "path/filepath", "Abs", true},
+		{"internal/app/doc", "path/filepath", "Glob", true},
+		{"internal/app/doc", "path/filepath", "Walk", true},
+		{"internal/app/doc", "path/filepath", "WalkDir", true},
+		{"internal/app/doc", "path/filepath", "Join", false},
+		{"internal/app/doc", "path/filepath", "Base", false},
+		{"internal/domain", "time", "Now", true},
+		{"internal/domain", "time", "Since", true},
+		{"internal/app/index", "time", "Until", true},
+		{"internal/app/index", "time", "Duration", false},
+		{"internal/app/index", "time", "Unix", false},
+		{"internal/app/doc", "strings", "Abs", false},
+		{"internal/infra/gitrepo", "path/filepath", "Abs", false},
+		{"internal/cli", "time", "Now", false},
+		{"pkg/ledgerdbsdk", "path/filepath", "Abs", false},
+	}
+	for _, c := range selectors {
+		why := selectorViolation(ringOf(c.pkg), c.imp, c.sel)
+		if (why != "") != c.refused {
+			t.Errorf("%s naming %s.%s: violation %q, want refused=%v", c.pkg, c.imp, c.sel, why, c.refused)
+		}
+	}
+
+	graph := map[string]map[string]bool{
+		"pkg/ledgerdbsdk":    {module + "internal/wire/core": true, "context": true},
+		"internal/wire/core": {module + "internal/infra/a": true, "github.com/go-git/go-git/v5": true},
+		"internal/infra/a":   {module + "internal/wire/core": true, "modernc.org/sqlite": true},
+		"internal/wire":      {"github.com/spf13/cobra": true, "github.com/prometheus/client_golang/prometheus": true},
+	}
+	if bad := sdkViolations(graph, sdk); len(bad) != 0 {
+		t.Errorf("sdkViolations of a clean graph = %v, want none", bad)
+	}
+	graph["internal/infra/a"]["github.com/prometheus/client_golang/prometheus"] = true
+	graph["internal/infra/a"]["github.com/spf13/pflag"] = true
+	want := []string{"github.com/prometheus/client_golang/prometheus", "github.com/spf13/pflag"}
+	if bad := sdkViolations(graph, sdk); !slices.Equal(bad, want) {
+		t.Errorf("sdkViolations of a package below the SDK that links them = %v, want %v", bad, want)
 	}
 }

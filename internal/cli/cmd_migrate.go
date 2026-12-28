@@ -46,7 +46,7 @@ run.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Collections.MigrateService(opts.Config)
 			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Apply(cmd.Context(), opts.RepoPath, f)
+				result, err := service.Apply(cmd.Context(), f)
 				if err != nil {
 					return err
 				}
@@ -77,7 +77,7 @@ func newMigrateStatusCmd(opts *RootOptions) *cobra.Command {
 in the migrations/ directory that are still pending.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			result, err := opts.deps.Collections.MigrateService(opts.Config).Status(cmd.Context(), opts.RepoPath)
+			result, err := opts.deps.Collections.MigrateService(opts.Config).Status(cmd.Context())
 			if err != nil {
 				return err
 			}

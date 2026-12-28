@@ -21,7 +21,7 @@ import (
 func newFormatTestRepo(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode) string {
 	t.Helper()
 	repoPath := filepath.Join(t.TempDir(), "repo")
-	if err := process.Git.NewStore(gitrepo.StoreOptions{}).Init(context.Background(), repoPath); err != nil {
+	if err := process.Git.NewStore(repoPath, gitrepo.StoreOptions{}).Init(context.Background()); err != nil {
 		t.Fatalf("init repo: %v", err)
 	}
 	if layout != "" {
@@ -41,7 +41,7 @@ func writeFormatTestManifest(t *testing.T, repoPath string, layout domain.Stream
 	manifest := domain.NewManifest("test", time.Unix(1700000000, 0))
 	manifest.StreamLayout = layout
 	manifest.HistoryMode = mode
-	if err := process.Git.NewStore(gitrepo.StoreOptions{}).WriteManifest(context.Background(), repoPath, manifest); err != nil {
+	if err := process.Git.NewStore(repoPath, gitrepo.StoreOptions{}).WriteManifest(context.Background(), manifest); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
 }

@@ -11,8 +11,8 @@ import (
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
 )
 
-// ReadBlob returns the content of the blob objectHash names, packed or
-// loose, for `ledgerdb inspect blob`.
+// ReadBlob returns the content of the blob objectHash names in the
+// repository of s, packed or loose, for `ledgerdb inspect blob`.
 //
 // Errors: ctx.Err() before anything is read; inspect.ErrInvalidHash when
 // objectHash is not 40 hex digits; the errors of acquireRepo;
@@ -22,7 +22,7 @@ import (
 //
 // Time: O(p·log p + b) | Space: O(p + b), where p is the number of files in
 // objects/pack (see acquireRepo) and b the size of the blob.
-func (s *Store) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]byte, error) {
+func (s *Store) ReadBlob(ctx context.Context, objectHash string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -30,7 +30,7 @@ func (s *Store) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]by
 		return nil, inspectapp.ErrInvalidHash
 	}
 
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return nil, err
 	}

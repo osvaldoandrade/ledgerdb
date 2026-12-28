@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -19,50 +18,47 @@ type docRef struct {
 
 // locate checks the arguments that name a document, in this order: the
 // collection (trimmed; required, then a valid name), the document id
-// (trimmed; required), check, then the repository path. check is the use
-// case's own check, already evaluated: a missing payload or tx reference, nil
-// when there is none. It returns the absolute repository path and the
+// (trimmed; required), check, then repoPath, the repository path the service
+// is bound to. check is the use case's own check, already evaluated: a
+// missing payload or tx reference, nil when there is none. It returns the
 // document.
 //
 // Guarantees: no port is called, so a call with a mistake never reaches the
 // store.
 // Errors: ErrCollectionRequired, ErrInvalidCollection, ErrDocIDRequired,
-// check itself, then paths.ErrRepoPathRequired or the error resolving a
-// relative path; the first that applies wins.
+// check itself, then domain.ErrRepoPathRequired for a blank repoPath; the
+// first that applies wins.
 // Concurrency: no shared state; safe from any goroutine.
 // Why this order, and why check is a value: the order decides which error a
 // caller with several mistakes sees, and the characterization tests pin it
 // for every use case. A use case's own check is pure and cheap, so it is
 // evaluated up front and returned here in its place; every use case then
 // runs the same sequence instead of repeating it.
-// Why the repository path is not part of docRef: escape analysis does not
-// tell the fields of a struct apart, and the path always flows into a port,
-// so in docRef it would make the reads' collection and document id escape
-// to the heap too.
+// Why the bound path is only checked: the driver resolved it once, before it
+// built the service, and the stores are bound to the same repository, so no
+// port takes it. A blank path, which a driver passes on unresolved, is
+// reported last, the place the characterization tests pin for it.
 //
-// Time: O(n) | Space: O(n), where n is the length of the arguments (a
-// relative repository path also costs a system call for the working
-// directory).
-func locate(layout domain.StreamLayout, repoPath, collection, docID string, check error) (string, docRef, error) {
+// Time: O(n) | Space: O(1), where n is the length of the arguments.
+func locate(layout domain.StreamLayout, repoPath, collection, docID string, check error) (docRef, error) {
 	collection = strings.TrimSpace(collection)
 	if collection == "" {
-		return "", docRef{}, ErrCollectionRequired
+		return docRef{}, ErrCollectionRequired
 	}
 	if !domain.IsValidCollectionName(collection) {
-		return "", docRef{}, ErrInvalidCollection
+		return docRef{}, ErrInvalidCollection
 	}
 	docID = strings.TrimSpace(docID)
 	if docID == "" {
-		return "", docRef{}, ErrDocIDRequired
+		return docRef{}, ErrDocIDRequired
 	}
 	if check != nil {
-		return "", docRef{}, check
+		return docRef{}, check
 	}
-	repo, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
-		return "", docRef{}, err
+	if err := domain.RequireRepoPath(repoPath); err != nil {
+		return docRef{}, err
 	}
-	return repo, docRef{collection: collection, docID: docID, layout: layout}, nil
+	return docRef{collection: collection, docID: docID, layout: layout}, nil
 }
 
 // stream is the tree path of the document's transaction stream.
@@ -85,15 +81,21 @@ func required(payload []byte) error {
 	return nil
 }
 
-// writer is what the write use cases share: the store they write through,
-// the codecs, clock and id generator that make a transaction, the stream
-// layout and the history mode; and the three steps every write repeats:
-// newTx starts the transaction, seal encodes and hashes it, commit hands it
-// to the store.
+// writer is what the write use cases share: the repository path they are
+// bound to, the store they write through, the codecs, clock and id
+// generator that make a transaction, the stream layout and the history
+// mode; and the three steps every write repeats: newTx starts the
+// transaction, seal encodes and hashes it, commit hands it to the store.
 //
+// Invariants: writeStore is bound to the repository at repoPath, which
+// locate only checks for blankness.
 // Concurrency: set by newWriter and never changed, so it may be used from
 // several goroutines at once when its ports allow it.
+// Why the path lives here and not in each service: RevertService writes
+// through a PutService or a DeleteService built on the stack from its
+// writer, and they must be bound to its repository.
 type writer struct {
+	repoPath    string
 	writeStore  WriteStore
 	encoder     Encoder
 	hasher      Hasher
@@ -103,11 +105,12 @@ type writer struct {
 	historyMode domain.HistoryMode  // append or amend
 }
 
-// newWriter builds a writer. A layout or a history mode that is not valid
-// falls back to the default, sharded and append
+// newWriter builds a writer bound to repoPath. A layout or a history mode
+// that is not valid falls back to the default, sharded and append
 // (domain.NormalizeStreamLayout, domain.NormalizeHistoryMode).
-func newWriter(writeStore WriteStore, encoder Encoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) writer {
+func newWriter(repoPath string, writeStore WriteStore, encoder Encoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) writer {
 	return writer{
+		repoPath:    repoPath,
 		writeStore:  writeStore,
 		encoder:     encoder,
 		hasher:      hasher,
@@ -162,11 +165,11 @@ func (w *writer) seal(tx *domain.Transaction) (sealed, error) {
 	return sealed{tx: *tx, data: data, hash: w.hasher.SumHex(data)}, nil
 }
 
-// commit hands the store one write to the repository at repoPath: stream
-// becomes the head of the stream at streamPath, on condition that the
-// stream's head is still head, and state the state entry at statePath. A put,
-// a delete and an amend-mode patch pass one sealed value as both, so git
-// stores one blob for the two paths.
+// commit hands the store one write to its repository: stream becomes the
+// head of the stream at streamPath, on condition that the stream's head is
+// still head, and state the state entry at statePath. A put, a delete and an
+// amend-mode patch pass one sealed value as both, so git stores one blob for
+// the two paths.
 //
 // Requires: stream and state are not nil; head is the hash the writer read
 // (ExpectNoStream when the stream did not exist).
@@ -181,9 +184,8 @@ func (w *writer) seal(tx *domain.Transaction) (sealed, error) {
 // argument of PutTx, and no transaction is copied on the way.
 //
 // Time: O(1) | Space: O(1), plus the store's write.
-func (w *writer) commit(ctx context.Context, repoPath, streamPath, statePath, head string, stream, state *sealed) (PutResult, error) {
+func (w *writer) commit(ctx context.Context, streamPath, statePath, head string, stream, state *sealed) (PutResult, error) {
 	result, err := w.writeStore.PutTx(ctx, TxWrite{
-		RepoPath:           repoPath,
 		StreamPath:         streamPath,
 		TxBytes:            stream.data,
 		TxHash:             stream.hash,
@@ -217,11 +219,12 @@ type PutService struct {
 	schema        SchemaValidator // nil: documents are not validated
 }
 
-// NewPutService builds a PutService over its ports. layout and historyMode
-// are the repository's; a value that is not valid falls back to the default
-// (sharded, append).
-func NewPutService(store WriteStore, canonicalizer Canonicalizer, encoder Encoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *PutService {
-	return &PutService{writer: newWriter(store, encoder, hasher, clock, idGen, layout, historyMode), canonicalizer: canonicalizer}
+// NewPutService builds a PutService bound to the repository at repoPath,
+// over its ports; store must be bound to the same repository. layout and
+// historyMode are the repository's; a value that is not valid falls back to
+// the default (sharded, append).
+func NewPutService(repoPath string, store WriteStore, canonicalizer Canonicalizer, encoder Encoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *PutService {
+	return &PutService{writer: newWriter(repoPath, store, encoder, hasher, clock, idGen, layout, historyMode), canonicalizer: canonicalizer}
 }
 
 // WithSchemaValidator enables schema enforcement for collections that opt
@@ -234,7 +237,7 @@ func (s *PutService) WithSchemaValidator(validator SchemaValidator) *PutService 
 }
 
 // Put writes payload, a JSON document, as the new version of the document
-// collection/docID of the repository at repoPath.
+// collection/docID of the repository the service is bound to.
 //
 // Guarantees: one commit appends a PUT carrying the canonical payload to the
 // stream (chained to the head it read, in append mode) and makes that same
@@ -254,13 +257,13 @@ func (s *PutService) WithSchemaValidator(validator SchemaValidator) *PutService 
 // Time: O(n log n) | Space: O(n), plus the store's two calls and the
 // validator, where n is the size of the arguments, the payload's dominating
 // (canonical JSON sorts the members of every object).
-func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string, payload []byte) (PutResult, error) {
-	repo, ref, err := locate(s.layout, repoPath, collection, docID, required(payload))
+func (s *PutService) Put(ctx context.Context, collection, docID string, payload []byte) (PutResult, error) {
+	ref, err := locate(s.layout, s.repoPath, collection, docID, required(payload))
 	if err != nil {
 		return PutResult{}, err
 	}
 	streamPath := ref.stream()
-	head, err := s.writeStore.LoadStreamHead(ctx, repo, streamPath)
+	head, err := s.writeStore.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -268,7 +271,7 @@ func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string
 	if err != nil {
 		return PutResult{}, invalidInput(ErrInvalidJSON, err)
 	}
-	version, err := validateDocument(ctx, s.schema, repo, ref.collection, canonical)
+	version, err := validateDocument(ctx, s.schema, ref.collection, canonical)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -286,5 +289,5 @@ func (s *PutService) Put(ctx context.Context, repoPath, collection, docID string
 		expected = ExpectNoStream
 	}
 	// The state entry is the stream tx itself (same bytes, parent included).
-	return s.commit(ctx, repo, streamPath, ref.state(), expected, &put, &put)
+	return s.commit(ctx, streamPath, ref.state(), expected, &put, &put)
 }

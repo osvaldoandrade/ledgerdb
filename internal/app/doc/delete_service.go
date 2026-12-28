@@ -17,14 +17,15 @@ type DeleteService struct {
 	decoder   Decoder
 }
 
-// NewDeleteService builds a DeleteService over its ports; layout and
-// historyMode as in NewPutService.
-func NewDeleteService(writeStore WriteStore, readStore ReadStore, encoder Encoder, decoder Decoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *DeleteService {
-	return &DeleteService{writer: newWriter(writeStore, encoder, hasher, clock, idGen, layout, historyMode), readStore: readStore, decoder: decoder}
+// NewDeleteService builds a DeleteService bound to the repository at
+// repoPath, over its ports; both stores must be bound to the same
+// repository. layout and historyMode as in NewPutService.
+func NewDeleteService(repoPath string, writeStore WriteStore, readStore ReadStore, encoder Encoder, decoder Decoder, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *DeleteService {
+	return &DeleteService{writer: newWriter(repoPath, writeStore, encoder, hasher, clock, idGen, layout, historyMode), readStore: readStore, decoder: decoder}
 }
 
 // Delete writes the tombstone of the document collection/docID of the
-// repository at repoPath.
+// repository the service is bound to.
 //
 // Guarantees: one commit appends the DELETE to the stream (chained, in
 // append mode, to the head transaction it read) and makes that same
@@ -41,13 +42,13 @@ func NewDeleteService(writeStore WriteStore, readStore ReadStore, encoder Encode
 //
 // Time: O(h + n) | Space: O(h + n), plus the store's two calls, where h is
 // the size of the head transaction and n the length of the arguments.
-func (s *DeleteService) Delete(ctx context.Context, repoPath, collection, docID string) (PutResult, error) {
-	repo, ref, err := locate(s.layout, repoPath, collection, docID, nil)
+func (s *DeleteService) Delete(ctx context.Context, collection, docID string) (PutResult, error) {
+	ref, err := locate(s.layout, s.repoPath, collection, docID, nil)
 	if err != nil {
 		return PutResult{}, err
 	}
 	streamPath := ref.stream()
-	blob, err := s.readStore.LoadHeadTx(ctx, repo, streamPath)
+	blob, err := s.readStore.LoadHeadTx(ctx, streamPath)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -71,5 +72,5 @@ func (s *DeleteService) Delete(ctx context.Context, repoPath, collection, docID 
 		return PutResult{}, err
 	}
 	// The tombstone is stored once: the state entry is the stream tx itself.
-	return s.commit(ctx, repo, streamPath, ref.state(), head, &tombstone, &tombstone)
+	return s.commit(ctx, streamPath, ref.state(), head, &tombstone, &tombstone)
 }

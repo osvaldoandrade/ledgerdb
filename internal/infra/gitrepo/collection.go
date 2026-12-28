@@ -24,8 +24,8 @@ const (
 )
 
 // WriteSchema stores schema, byte for byte, as the JSON Schema of collection
-// and indexes as its index list, in the repository at repoPath; no index
-// removes the list.
+// and indexes as its index list, in the repository of s; no index removes
+// the list.
 //
 // Requires: collection names a directory below collections/, used as given
 // (a name with a slash nests); one writer per collection at a time, since
@@ -41,11 +41,11 @@ const (
 //
 // Time: O(s + x) | Space: O(x), where s is len(schema) and x the size of the
 // encoded index list.
-func (s *Store) WriteSchema(ctx context.Context, repoPath, collection string, schema []byte, indexes []domain.IndexSpec) error {
+func (s *Store) WriteSchema(ctx context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dir := filepath.Join(repoPath, collectionsDir, collection)
+	dir := filepath.Join(s.repoPath, collectionsDir, collection)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create collection dir: %w", err)
 	}
@@ -70,7 +70,8 @@ func (s *Store) WriteSchema(ctx context.Context, repoPath, collection string, sc
 	return nil
 }
 
-// ReadCollectionIndexes loads the index specs for a collection from disk.
+// ReadCollectionIndexes loads the index specs for a collection of the
+// repository of s from disk.
 // It accepts both the legacy JSON form (an array of strings, each treated
 // as a single-column index) and the current rich form ({name, fields[],
 // unique?}). Returns (nil, nil) if no indexes are defined.
@@ -79,11 +80,11 @@ func (s *Store) WriteSchema(ctx context.Context, repoPath, collection string, sc
 // ("decode indexes: <cause>", "index[<i>]: <cause>").
 //
 // Time: O(x) | Space: O(x), where x is the size of indexes.json.
-func (s *Store) ReadCollectionIndexes(ctx context.Context, repoPath, collection string) ([]domain.IndexSpec, error) {
+func (s *Store) ReadCollectionIndexes(ctx context.Context, collection string) ([]domain.IndexSpec, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Join(repoPath, collectionsDir, collection, collectionIndexesFile))
+	data, err := os.ReadFile(filepath.Join(s.repoPath, collectionsDir, collection, collectionIndexesFile))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -93,7 +94,8 @@ func (s *Store) ReadCollectionIndexes(ctx context.Context, repoPath, collection 
 	return collectionapp.DecodeIndexesJSON(data)
 }
 
-// WriteCollectionPolicy stores the collection's write policy atomically.
+// WriteCollectionPolicy stores the write policy of a collection of the
+// repository of s atomically.
 //
 // Guarantees: policy.json is the policy as JSON indented by two spaces with
 // a final newline, or keeps its old content: it is written to a temporary
@@ -108,11 +110,11 @@ func (s *Store) ReadCollectionIndexes(ctx context.Context, repoPath, collection 
 // Concurrency: no lock: writers race and the last rename wins, whole.
 //
 // Time: O(1) | Space: O(1): a policy has a bounded size.
-func (s *Store) WriteCollectionPolicy(ctx context.Context, repoPath, collection string, policy domain.CollectionPolicy) error {
+func (s *Store) WriteCollectionPolicy(ctx context.Context, collection string, policy domain.CollectionPolicy) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dir := filepath.Join(repoPath, collectionsDir, collection)
+	dir := filepath.Join(s.repoPath, collectionsDir, collection)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create collection dir: %w", err)
 	}
@@ -143,19 +145,20 @@ func (s *Store) WriteCollectionPolicy(ctx context.Context, repoPath, collection 
 	return nil
 }
 
-// ReadCollectionPolicy returns the collection's write policy; a collection
-// without policy.json has the zero policy (no enforcement).
+// ReadCollectionPolicy returns the write policy of a collection of the
+// repository of s; a collection without policy.json has the zero policy (no
+// enforcement).
 //
 // Guarantees: unknown members of the file are ignored.
 // Errors: ctx.Err() itself; "read collection policy: <cause>"; "decode
 // collection policy <collection>: <cause>".
 //
 // Time: O(p) | Space: O(p), where p is the size of policy.json.
-func (s *Store) ReadCollectionPolicy(ctx context.Context, repoPath, collection string) (domain.CollectionPolicy, error) {
+func (s *Store) ReadCollectionPolicy(ctx context.Context, collection string) (domain.CollectionPolicy, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.CollectionPolicy{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(repoPath, collectionsDir, collection, collectionPolicyFile))
+	data, err := os.ReadFile(filepath.Join(s.repoPath, collectionsDir, collection, collectionPolicyFile))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return domain.CollectionPolicy{}, nil
@@ -169,17 +172,18 @@ func (s *Store) ReadCollectionPolicy(ctx context.Context, repoPath, collection s
 	return policy, nil
 }
 
-// ReadCollectionSchema returns the collection's JSON schema bytes.
+// ReadCollectionSchema returns the JSON schema bytes of a collection of the
+// repository of s.
 //
 // Errors: ctx.Err() itself; "read collection schema: <cause>", wrapping
 // os.ErrNotExist for a collection without schema.json.
 //
 // Time: O(s) | Space: O(s), where s is the size of schema.json.
-func (s *Store) ReadCollectionSchema(ctx context.Context, repoPath, collection string) ([]byte, error) {
+func (s *Store) ReadCollectionSchema(ctx context.Context, collection string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Join(repoPath, collectionsDir, collection, collectionSchemaFile))
+	data, err := os.ReadFile(filepath.Join(s.repoPath, collectionsDir, collection, collectionSchemaFile))
 	if err != nil {
 		return nil, fmt.Errorf("read collection schema: %w", err)
 	}

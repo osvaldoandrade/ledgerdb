@@ -26,11 +26,11 @@ import (
 const archiveWriteBuffer = 1 << 20
 
 // RepoFiles returns an archive source for every file under roots of the
-// repository at repoPath, root by root: a root that is a file is itself the
+// repository at f.RepoPath, root by root: a root that is a file is itself the
 // source, a directory is walked in lexical order (filepath.WalkDir, so a
 // directory comes before the files that sort after its name), and a root that
 // does not exist is skipped. name maps the slash-separated path of a file
-// relative to repoPath to its entry name, or refuses it.
+// relative to f.RepoPath to its entry name, or refuses it.
 //
 // Guarantees: a link to a regular file is archived by content under the name
 // of the link; anything else that is not a regular file fails the call
@@ -46,10 +46,10 @@ const archiveWriteBuffer = 1 << 20
 //
 // Time: O(f·log f) | Space: O(f), where f is the number of files and
 // directories under the roots (each directory is read and sorted whole).
-func (Files) RepoFiles(_ context.Context, repoPath string, roots []string, name func(rel string) (string, error)) ([]dr.ArchiveSource, error) {
+func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string) (string, error)) ([]dr.ArchiveSource, error) {
 	var sources []dr.ArchiveSource
 	for _, root := range roots {
-		rootPath := filepath.Join(repoPath, root)
+		rootPath := filepath.Join(f.RepoPath, root)
 		if _, err := os.Lstat(rootPath); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -63,7 +63,7 @@ func (Files) RepoFiles(_ context.Context, repoPath string, roots []string, name 
 			if entry.IsDir() {
 				return nil
 			}
-			source, err := repoFileSource(repoPath, filePath, name)
+			source, err := repoFileSource(f.RepoPath, filePath, name)
 			if err != nil {
 				return err
 			}

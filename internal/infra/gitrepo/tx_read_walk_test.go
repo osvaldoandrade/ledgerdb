@@ -35,7 +35,8 @@ type walkFixture struct {
 }
 
 // newWalkFixture creates a repository in a temporary directory (Init
-// through a store of testRuntime) and a fixture for users/<docID> in it,
+// through a store of testRuntime bound to it) and a fixture for users/<docID>
+// in it,
 // whose writes start 1 µs after 2023-11-14T22:13:20Z. Fails the test with
 // t.Fatalf when Init fails.
 //
@@ -43,8 +44,8 @@ type walkFixture struct {
 func newWalkFixture(t testing.TB, docID string) *walkFixture {
 	t.Helper()
 	repo := t.TempDir()
-	store := NewStore()
-	if err := store.Init(context.Background(), repo); err != nil {
+	store := NewStore(repo)
+	if err := store.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return &walkFixture{
@@ -78,7 +79,7 @@ func (f *walkFixture) writeAt(ts int64, tx domain.Transaction) string {
 	if err != nil {
 		f.t.Fatalf("encode: %v", err)
 	}
-	write := doc.TxWrite{RepoPath: f.repo, StreamPath: f.stream, TxBytes: data, TxHash: hashBytes(data), Tx: tx}
+	write := doc.TxWrite{StreamPath: f.stream, TxBytes: data, TxHash: hashBytes(data), Tx: tx}
 	if f.state {
 		write.StatePath = domain.StatePath(domain.StreamLayoutSharded, "users", f.docID)
 		write.StateTxBytes = data
@@ -132,7 +133,7 @@ func (f *walkFixture) snapshot(docJSON string) string {
 // the size of one.
 func (f *walkFixture) walk(opts doc.WalkOptions, limit int) ([]string, error) {
 	var names []string
-	err := f.store.WalkStreamTxs(f.ctx, f.repo, f.stream, opts, func(blob doc.TxBlob) (bool, error) {
+	err := f.store.WalkStreamTxs(f.ctx, f.stream, opts, func(blob doc.TxBlob) (bool, error) {
 		names = append(names, path.Base(blob.Path))
 		return limit > 0 && len(names) >= limit, nil
 	})
@@ -171,13 +172,13 @@ func TestWalkStreamTxsVisitsHeadThenOlderNames(t *testing.T) {
 	}
 
 	// Paths and bytes match LoadStreamTxs, and stop=true ends the walk.
-	all, err := f.store.LoadStreamTxs(f.ctx, f.repo, f.stream)
+	all, err := f.store.LoadStreamTxs(f.ctx, f.stream)
 	if err != nil {
 		t.Fatalf("LoadStreamTxs: %v", err)
 	}
 	var first doc.TxBlob
 	visits := 0
-	err = f.store.WalkStreamTxs(f.ctx, f.repo, f.stream, doc.WalkOptions{}, func(blob doc.TxBlob) (bool, error) {
+	err = f.store.WalkStreamTxs(f.ctx, f.stream, doc.WalkOptions{}, func(blob doc.TxBlob) (bool, error) {
 		visits++
 		first = blob
 		return true, nil
@@ -238,8 +239,8 @@ func TestWalkStreamTxsStartsAtHeadEvenWhenNotNewest(t *testing.T) {
 	}
 
 	store := &countingStore{Store: f.store}
-	result, err := doc.NewGetService(store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded).
-		Get(f.ctx, f.repo, "users", "doc1")
+	result, err := doc.NewGetService(f.repo, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded).
+		Get(f.ctx, "users", "doc1")
 	if err != nil || string(result.Payload) != `{"a":2}` {
 		t.Fatalf("Get: %s %v", result.Payload, err)
 	}
@@ -289,7 +290,7 @@ func TestWalkStreamTxsMissingStream(t *testing.T) {
 	}
 	f.put(`{"a":0}`)
 	other := domain.StreamPath(domain.StreamLayoutSharded, "users", "other")
-	err := f.store.WalkStreamTxs(f.ctx, f.repo, other, doc.WalkOptions{}, func(doc.TxBlob) (bool, error) { return false, nil })
+	err := f.store.WalkStreamTxs(f.ctx, other, doc.WalkOptions{}, func(doc.TxBlob) (bool, error) { return false, nil })
 	if !errors.Is(err, doc.ErrDocNotFound) {
 		t.Fatalf("missing stream: expected ErrDocNotFound, got %v", err)
 	}
@@ -311,8 +312,8 @@ type countingStore struct {
 // WalkStreamTxs counts every blob the store hands to fn, then passes it on.
 //
 // Time: O(1) | Space: O(1) per blob, on top of the store's walk.
-func (c *countingStore) WalkStreamTxs(ctx context.Context, repoPath, streamPath string, opts doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
-	return c.Store.WalkStreamTxs(ctx, repoPath, streamPath, opts, func(blob doc.TxBlob) (bool, error) {
+func (c *countingStore) WalkStreamTxs(ctx context.Context, streamPath string, opts doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
+	return c.Store.WalkStreamTxs(ctx, streamPath, opts, func(blob doc.TxBlob) (bool, error) {
 		c.visits++
 		return fn(blob)
 	})
@@ -321,9 +322,9 @@ func (c *countingStore) WalkStreamTxs(ctx context.Context, repoPath, streamPath 
 // LoadStreamTxs counts a full load of the stream and forwards it.
 //
 // Time: O(1) | Space: O(1), on top of the store's load.
-func (c *countingStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
+func (c *countingStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
 	c.fullLoads++
-	return c.Store.LoadStreamTxs(ctx, repoPath, streamPath)
+	return c.Store.LoadStreamTxs(ctx, streamPath)
 }
 
 // TestGetServiceReadsOnlyTheSnapshotSuffixFromGit checks the cost of a read
@@ -343,8 +344,8 @@ func TestGetServiceReadsOnlyTheSnapshotSuffixFromGit(t *testing.T) {
 	}
 
 	store := &countingStore{Store: f.store}
-	service := doc.NewGetService(store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
-	result, err := service.Get(f.ctx, f.repo, "users", "doc1")
+	service := doc.NewGetService(f.repo, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
+	result, err := service.Get(f.ctx, "users", "doc1")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}

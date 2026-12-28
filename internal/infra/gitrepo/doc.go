@@ -4,7 +4,24 @@
 // repository (documents, collections, the index, integrity, statistics,
 // sync, backup, truncate, gc); a Maintainer runs the steps of `maintenance
 // run` (repack, prune, connectivity check); an Inspector collects the facts
-// of `doctor`. All of them come from one Runtime.
+// of `doctor`. All of them come from one Runtime, and each is bound to one
+// repository path, which its methods do not take. The operations whose
+// repository is their argument (Clone, RestoreBundle, ForgetRepo, format
+// detection and the manifest resolution) are the runtime's.
+//
+// # Repository paths
+//
+// The adapter resolves no repository path: it opens, locks and runs git on
+// the path it is given, and keys its handles and locks on that spelling. The
+// driver (the CLI's pre-run, each serve request, the SDK's New) resolves the
+// path once, absolute and clean, and the composition root binds its stores
+// to it, so that one repository has one spelling in a process. A blank path
+// is passed on as it is and behaves as it always did: the handle cache
+// refuses it ("open git repo: empty path"), as do maintenance, the doctor's
+// inspection and ReadMainHead ("repository path is required"); what touches
+// the git directory before the cache (the lock a truncate takes first, the
+// network operations) reads the empty path as the working directory, as the
+// system does. Clone alone resolves its target, which no driver resolved.
 //
 // # What it stores where
 //
@@ -66,7 +83,7 @@
 // # Concurrency
 //
 // Within a process, the stores of one Runtime share one handle per
-// repository path (repocache.go). go-git's storage is not safe for
+// repository path, as bound (repocache.go). go-git's storage is not safe for
 // concurrent use, so a local operation holds the handle's mutex from
 // acquireRepo to release, and the operations of one runtime on one
 // repository run one at a time; two runtimes behave like two processes.

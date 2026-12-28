@@ -19,7 +19,8 @@ import (
 )
 
 // LoadHeadTx returns the transaction the HEAD file of streamPath names on
-// main, a stream or a state entry alike, with its path in the tree.
+// main of the repository of s, a stream or a state entry alike, with its
+// path in the tree.
 //
 // Errors: ctx.Err() before anything is read; the errors of acquireRepo;
 // doc.ErrDocNotFound, bare, when main, the HEAD file or the transaction it
@@ -35,12 +36,12 @@ import (
 // Time: O(p·log p + T + x) | Space: O(p + T + x), where p is the number of
 // files in objects/pack (see acquireRepo), T the size of the trees on the
 // path to the stream and x the size of the transaction.
-func (s *Store) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (doc.TxBlob, error) {
+func (s *Store) LoadHeadTx(ctx context.Context, streamPath string) (doc.TxBlob, error) {
 	if err := ctx.Err(); err != nil {
 		return doc.TxBlob{}, err
 	}
 
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return doc.TxBlob{}, err
 	}
@@ -79,7 +80,7 @@ func (s *Store) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (do
 }
 
 // LoadStreamTxs returns every transaction file of the stream's tx/
-// directory on main, in the tree's order (by name, as git sorts entries),
+// directory on main of the repository of s, in the tree's order (by name, as git sorts entries),
 // each with its path in the tree. Subdirectories and files without the .txpb
 // extension are skipped.
 //
@@ -92,12 +93,12 @@ func (s *Store) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (do
 // Time: O(p·log p + T + X) | Space: O(T + X), where p is the number of files
 // in objects/pack, T the size of the trees on the path to tx/ and X the
 // total size of the transactions.
-func (s *Store) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
+func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -149,11 +150,12 @@ func (s *Store) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) 
 	return blobs, nil
 }
 
-// WalkStreamTxs implements doc.StreamWalker. It resolves main once, then
-// reads the stream's tx blobs newest first inside a single repository
-// acquisition and stops as soon as fn asks to, so a reader that only needs the
-// txs after the newest snapshot never touches older blobs. The visiting order
-// is documented on doc.StreamWalker; fn must not call back into the store.
+// WalkStreamTxs implements doc.StreamWalker on the repository of s. It
+// resolves main once, then reads the stream's tx blobs newest first inside a
+// single repository acquisition and stops as soon as fn asks to, so a reader
+// that only needs the txs after the newest snapshot never touches older
+// blobs. The visiting order is documented on doc.StreamWalker; fn must not
+// call back into the store.
 //
 // Errors: ctx.Err(), checked before the read and before each blob; "invalid
 // walk start ..." for an opts.From that could leave tx/; the errors of
@@ -171,7 +173,7 @@ func (s *Store) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) 
 // number of files in objects/pack, T the size of the trees on the path to
 // tx/, n the number of transaction files, X the total size of the ones
 // visited and x the largest of them.
-func (s *Store) WalkStreamTxs(ctx context.Context, repoPath, streamPath string, opts doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
+func (s *Store) WalkStreamTxs(ctx context.Context, streamPath string, opts doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -180,7 +182,7 @@ func (s *Store) WalkStreamTxs(ctx context.Context, repoPath, streamPath string, 
 		return fmt.Errorf("invalid walk start %q", opts.From)
 	}
 
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return err
 	}

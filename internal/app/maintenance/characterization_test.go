@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
@@ -60,8 +59,10 @@ func charCosts() map[string]time.Duration {
 }
 
 // charMaintainer is a RepoMaintainer that records every call with its
-// arguments, moves the clock, and fails where the test says. Not safe for
-// concurrent use; RunService calls it from one goroutine.
+// arguments, moves the clock, and fails where the test says. Like the git
+// adapter's, it stands for a maintainer bound to the repository of the
+// service, so no call names one. Not safe for concurrent use; RunService
+// calls it from one goroutine.
 type charMaintainer struct {
 	// clock stands still unless a port works: reading it any number of
 	// times gives the same instant, so the timestamps and durations of a
@@ -81,7 +82,6 @@ type charMaintainer struct {
 	onRepack func()
 
 	calls         []string
-	repoPaths     map[string]bool
 	statsCalls    int
 	locked        bool
 	written       []Record
@@ -97,17 +97,10 @@ func newCharMaintainer(stats ...ObjectStats) *charMaintainer {
 	return &charMaintainer{clock: &fakeClock{now: charStart}, costs: charCosts(), stats: stats, strategy: "geometric", fail: map[string]error{}}
 }
 
-// work is the body of every port call: it logs call, notes repoPath (blank
-// for a call that takes none), moves the clock by the cost of key, and
-// returns the error fail scripts for key.
-func (m *charMaintainer) work(key, call, repoPath string) error {
+// work is the body of every port call: it logs call, moves the clock by the
+// cost of key, and returns the error fail scripts for key.
+func (m *charMaintainer) work(key, call string) error {
 	m.calls = append(m.calls, call)
-	if m.repoPaths == nil {
-		m.repoPaths = map[string]bool{}
-	}
-	if repoPath != "" {
-		m.repoPaths[repoPath] = true
-	}
 	m.clock.now = m.clock.now.Add(m.costs[key])
 	return m.fail[key]
 }
@@ -120,13 +113,13 @@ type charUnlocker struct{ m *charMaintainer }
 // through work.
 func (u charUnlocker) Unlock() error {
 	u.m.locked = false
-	return u.m.work("unlock", "unlock", "")
+	return u.m.work("unlock", "unlock")
 }
 
 // LockExclusive logs the timeout it was given and, unless "lock" fails,
 // marks the repository locked.
-func (m *charMaintainer) LockExclusive(_ context.Context, repoPath string, timeout time.Duration) (Unlocker, error) {
-	if err := m.work("lock", "lock "+timeout.String(), repoPath); err != nil {
+func (m *charMaintainer) LockExclusive(_ context.Context, timeout time.Duration) (Unlocker, error) {
+	if err := m.work("lock", "lock "+timeout.String()); err != nil {
 		return nil, err
 	}
 	m.locked = true
@@ -135,9 +128,9 @@ func (m *charMaintainer) LockExclusive(_ context.Context, repoPath string, timeo
 
 // ObjectStats returns the next scripted count. "stats" in fail fails every
 // count, "stats#n" only the n-th.
-func (m *charMaintainer) ObjectStats(_ context.Context, repoPath string) (ObjectStats, error) {
+func (m *charMaintainer) ObjectStats(context.Context) (ObjectStats, error) {
 	m.statsCalls++
-	if err := m.work("stats", "stats", repoPath); err != nil {
+	if err := m.work("stats", "stats"); err != nil {
 		return ObjectStats{}, err
 	}
 	if err := m.fail[fmt.Sprintf("stats#%d", m.statsCalls)]; err != nil {
@@ -150,20 +143,20 @@ func (m *charMaintainer) ObjectStats(_ context.Context, repoPath string) (Object
 }
 
 // PackRefs is a port call without arguments to log or result to return.
-func (m *charMaintainer) PackRefs(_ context.Context, repoPath string) error {
-	return m.work("pack-refs", "pack-refs", repoPath)
+func (m *charMaintainer) PackRefs(context.Context) error {
+	return m.work("pack-refs", "pack-refs")
 }
 
 // ExpireReflogs logs the expiry it was given.
-func (m *charMaintainer) ExpireReflogs(_ context.Context, repoPath, expire string) error {
-	return m.work("reflog-expire", "reflog-expire "+expire, repoPath)
+func (m *charMaintainer) ExpireReflogs(_ context.Context, expire string) error {
+	return m.work("reflog-expire", "reflog-expire "+expire)
 }
 
 // Repack logs whether the repack is full and the expiry of unreachable
 // objects, runs onRepack (a test cancels its context there), and returns
 // the scripted strategy.
-func (m *charMaintainer) Repack(_ context.Context, repoPath string, full bool, unreachableExpire string) (string, error) {
-	err := m.work("repack", fmt.Sprintf("repack full=%v expire=%s", full, unreachableExpire), repoPath)
+func (m *charMaintainer) Repack(_ context.Context, full bool, unreachableExpire string) (string, error) {
+	err := m.work("repack", fmt.Sprintf("repack full=%v expire=%s", full, unreachableExpire))
 	if m.onRepack != nil {
 		m.onRepack()
 	}
@@ -173,26 +166,26 @@ func (m *charMaintainer) Repack(_ context.Context, repoPath string, full bool, u
 
 // RemoveOrphanPacks logs the minimum age and returns the scripted count,
 // also together with its error: the service keeps the count either way.
-func (m *charMaintainer) RemoveOrphanPacks(_ context.Context, repoPath string, minAge time.Duration) (int, error) {
-	return m.orphans, m.work("orphans", "orphans "+minAge.String(), repoPath)
+func (m *charMaintainer) RemoveOrphanPacks(_ context.Context, minAge time.Duration) (int, error) {
+	return m.orphans, m.work("orphans", "orphans "+minAge.String())
 }
 
 // PruneLoose logs the expiry it was given.
-func (m *charMaintainer) PruneLoose(_ context.Context, repoPath, expire string) error {
-	return m.work("prune", "prune "+expire, repoPath)
+func (m *charMaintainer) PruneLoose(_ context.Context, expire string) error {
+	return m.work("prune", "prune "+expire)
 }
 
 // CheckConnectivity returns the scripted report, also together with its
 // error.
-func (m *charMaintainer) CheckConnectivity(_ context.Context, repoPath string) (FsckReport, error) {
-	return m.fsck, m.work("fsck", "fsck", repoPath)
+func (m *charMaintainer) CheckConnectivity(context.Context) (FsckReport, error) {
+	return m.fsck, m.work("fsck", "fsck")
 }
 
 // ReadRecord notes whether its context was already cancelled and returns
 // the previous record, when a test set one.
-func (m *charMaintainer) ReadRecord(ctx context.Context, repoPath string) (Record, bool, error) {
+func (m *charMaintainer) ReadRecord(ctx context.Context) (Record, bool, error) {
 	m.recordCtxErrs = append(m.recordCtxErrs, ctx.Err())
-	if err := m.work("read-record", "read-record", repoPath); err != nil {
+	if err := m.work("read-record", "read-record"); err != nil {
 		return Record{}, false, err
 	}
 	if m.previous == nil {
@@ -203,9 +196,9 @@ func (m *charMaintainer) ReadRecord(ctx context.Context, repoPath string) (Recor
 
 // WriteRecord notes whether its context was already cancelled and keeps
 // record, unless "write-record" fails.
-func (m *charMaintainer) WriteRecord(ctx context.Context, repoPath string, record Record) error {
+func (m *charMaintainer) WriteRecord(ctx context.Context, record Record) error {
 	m.recordCtxErrs = append(m.recordCtxErrs, ctx.Err())
-	if err := m.work("write-record", "write-record", repoPath); err != nil {
+	if err := m.work("write-record", "write-record"); err != nil {
 		return err
 	}
 	m.written = append(m.written, record)
@@ -225,7 +218,7 @@ type charSidecar struct {
 // from err alone: an entry "sqlite" in fail is ignored.
 func (s *charSidecar) Maintain(_ context.Context, dbPath string) (SidecarReport, error) {
 	s.lockedDuring = s.m.locked
-	_ = s.m.work("sqlite", "sqlite "+dbPath, "")
+	_ = s.m.work("sqlite", "sqlite "+dbPath)
 	return s.report, s.err
 }
 
@@ -242,8 +235,9 @@ func charSteps(steps []StepResult) []string {
 	return out
 }
 
-// charAbs returns the absolute form of path, the one the services hand to
-// their ports, and fails the test when there is none.
+// charAbs returns the absolute form of path, the one a driver resolves a
+// repository path to before it binds the services, and fails the test when
+// there is none.
 //
 // Time: O(p) | Space: O(p), where p is the length of the absolute path; a
 // relative path costs one os.Getwd as well.
@@ -290,12 +284,12 @@ func TestCharRunConstants(t *testing.T) {
 
 // TestCharRunFullResultAndRecord pins a complete run with every optional step
 // (full repack, prune, fsck, sidecar): the port calls in order with their
-// arguments, the whole result and the whole record. The timestamps say when
-// the clock is read: the start before the lock is taken, the end after the
-// sidecar step and before the record is written; each step lasts exactly its
-// own port calls (the repack step includes the removal of orphan packs, and
-// counting objects belongs to no step). The sidecar runs after the lock is
-// released.
+// arguments, the whole result (it names the bound repository path) and the
+// whole record. The timestamps say when the clock is read: the start before
+// the lock is taken, the end after the sidecar step and before the record is
+// written; each step lasts exactly its own port calls (the repack step
+// includes the removal of orphan packs, and counting objects belongs to no
+// step). The sidecar runs after the lock is released.
 func TestCharRunFullResultAndRecord(t *testing.T) {
 	before := ObjectStats{LooseObjects: 900, LooseBytes: 9000, Packs: 7, PackBytes: 70000, IdxBytes: 700, PendingObjects: 950}
 	afterRepack := ObjectStats{LooseObjects: 40, LooseBytes: 400, Packs: 2, PackBytes: 60000, IdxBytes: 600, PendingObjects: 40}
@@ -305,10 +299,9 @@ func TestCharRunFullResultAndRecord(t *testing.T) {
 	repo.fsck = FsckReport{OK: true, Output: "checked 1000 objects"}
 	sidecarReport := SidecarReport{Path: "/data/index.db", LogFrames: 12, CheckpointedFrames: 12, Optimized: true}
 	sidecar := &charSidecar{m: repo, report: sidecarReport}
-	target := t.TempDir()
-	abs := charAbs(t, target)
+	repoPath := charAbs(t, t.TempDir())
 
-	result, err := NewRunService(repo, sidecar, repo.clock).Run(context.Background(), " "+target+" ", RunOptions{
+	result, err := NewRunService(repoPath, repo, sidecar, repo.clock).Run(context.Background(), RunOptions{
 		Full: true, Fsck: true, DBPath: "  /data/index.db\n", LockTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -333,9 +326,6 @@ func TestCharRunFullResultAndRecord(t *testing.T) {
 	if !reflect.DeepEqual(repo.calls, wantCalls) {
 		t.Fatalf("calls\n got %q\nwant %q", repo.calls, wantCalls)
 	}
-	if !reflect.DeepEqual(repo.repoPaths, map[string]bool{abs: true}) {
-		t.Fatalf("ports got the paths %v, want only %q", repo.repoPaths, abs)
-	}
 	if sidecar.lockedDuring {
 		t.Fatal("the sidecar must be maintained after the repository lock is released")
 	}
@@ -344,7 +334,7 @@ func TestCharRunFullResultAndRecord(t *testing.T) {
 	// + stats 2 + prune 64 + stats 2 + fsck 128 + unlock 256 + sqlite 512.
 	finished := charStart.Add(1027 * time.Second)
 	wantResult := RunResult{
-		RepoPath:   abs,
+		RepoPath:   repoPath,
 		Status:     "ok",
 		Strategy:   "full-cruft",
 		StartedAt:  charStart,
@@ -396,9 +386,9 @@ func TestCharRunDefaultResult(t *testing.T) {
 	before := ObjectStats{LooseObjects: 6000, Packs: 3}
 	after := ObjectStats{Packs: 1}
 	repo := newCharMaintainer(before, after)
-	target := t.TempDir()
+	repoPath := charAbs(t, t.TempDir())
 
-	result, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), target, RunOptions{})
+	result, err := NewRunService(repoPath, repo, nil, repo.clock).Run(context.Background(), RunOptions{})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -413,7 +403,7 @@ func TestCharRunDefaultResult(t *testing.T) {
 	// + stats 2 + unlock 256.
 	finished := charStart.Add(321 * time.Second)
 	wantResult := RunResult{
-		RepoPath:   charAbs(t, target),
+		RepoPath:   repoPath,
 		Status:     "ok",
 		Strategy:   "geometric",
 		StartedAt:  charStart,
@@ -443,7 +433,7 @@ func TestCharRunDefaultResult(t *testing.T) {
 		time.Hour:        "lock 1h0m0s",
 	} {
 		repo := newCharMaintainer(before, after)
-		if _, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), target, RunOptions{LockTimeout: timeout}); err != nil {
+		if _, err := NewRunService(repoPath, repo, nil, repo.clock).Run(context.Background(), RunOptions{LockTimeout: timeout}); err != nil {
 			t.Fatalf("timeout %v: %v", timeout, err)
 		}
 		if repo.calls[0] != want {
@@ -500,7 +490,7 @@ func TestCharRunPortErrors(t *testing.T) {
 			repo.fail[tc.fail] = boom
 			sidecar := &charSidecar{m: repo}
 
-			result, err := NewRunService(repo, sidecar, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{Fsck: true, DBPath: "/data/index.db"})
+			result, err := NewRunService(t.TempDir(), repo, sidecar, repo.clock).Run(context.Background(), RunOptions{Fsck: true, DBPath: "/data/index.db"})
 			if err == nil || err.Error() != tc.errText || !errors.Is(err, boom) {
 				t.Fatalf("error %q, want %q wrapping the cause", err, tc.errText)
 			}
@@ -553,7 +543,7 @@ func TestCharRunFsckOutcomes(t *testing.T) {
 			repo.fsck = FsckReport{OK: false, Output: tc.output}
 			sidecar := &charSidecar{m: repo}
 
-			result, err := NewRunService(repo, sidecar, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{Fsck: true, DBPath: "/data/index.db"})
+			result, err := NewRunService(t.TempDir(), repo, sidecar, repo.clock).Run(context.Background(), RunOptions{Fsck: true, DBPath: "/data/index.db"})
 			if err == nil || err.Error() != tc.errText || !errors.Is(err, ErrFsckFailed) || tc.same != (err == ErrFsckFailed) {
 				t.Fatalf("error %q (sentinel itself: %v), want %q", err, err == ErrFsckFailed, tc.errText)
 			}
@@ -574,20 +564,20 @@ func TestCharRunFsckOutcomes(t *testing.T) {
 // TestCharRunLockFailure pins the run that cannot take the repository lock:
 // the error names the lock and keeps the cause (the CLI maps the adapter's
 // "repository busy" to its own exit code through it), nothing else is called,
-// no record is written, and the result carries only the path and the start
-// time, without a status.
+// no record is written, and the result carries only the bound path and the
+// start time, without a status.
 func TestCharRunLockFailure(t *testing.T) {
 	busy := errors.New("repository is busy")
 	repo := newCharMaintainer(ObjectStats{})
 	repo.fail["lock"] = busy
 	sidecar := &charSidecar{m: repo}
-	target := t.TempDir()
+	repoPath := charAbs(t, t.TempDir())
 
-	result, err := NewRunService(repo, sidecar, repo.clock).Run(context.Background(), target, RunOptions{Fsck: true, DBPath: "/data/index.db"})
+	result, err := NewRunService(repoPath, repo, sidecar, repo.clock).Run(context.Background(), RunOptions{Fsck: true, DBPath: "/data/index.db"})
 	if err == nil || err.Error() != "lock repository for maintenance: repository is busy" || !errors.Is(err, busy) {
 		t.Fatalf("error %q", err)
 	}
-	if want := (RunResult{RepoPath: charAbs(t, target), StartedAt: charStart}); !reflect.DeepEqual(result, want) {
+	if want := (RunResult{RepoPath: repoPath, StartedAt: charStart}); !reflect.DeepEqual(result, want) {
 		t.Fatalf("result\n got %+v\nwant %+v", result, want)
 	}
 	if !reflect.DeepEqual(repo.calls, []string{"lock 2m0s"}) || len(repo.written) != 0 {
@@ -605,7 +595,7 @@ func TestCharRunUnlockErrors(t *testing.T) {
 	repo := newCharMaintainer(ObjectStats{LooseObjects: 1}, ObjectStats{})
 	repo.fail["unlock"] = unlockErr
 	sidecar := &charSidecar{m: repo}
-	result, err := NewRunService(repo, sidecar, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{DBPath: "/data/index.db"})
+	result, err := NewRunService(t.TempDir(), repo, sidecar, repo.clock).Run(context.Background(), RunOptions{DBPath: "/data/index.db"})
 	if err == nil || err.Error() != "unlock repository: remove lock file: permission denied" || !errors.Is(err, unlockErr) {
 		t.Fatalf("error %q", err)
 	}
@@ -623,7 +613,7 @@ func TestCharRunUnlockErrors(t *testing.T) {
 	repo = newCharMaintainer(ObjectStats{LooseObjects: 1})
 	repo.fail["repack"] = errors.New("disk full")
 	repo.fail["unlock"] = unlockErr
-	_, err = NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{})
+	_, err = NewRunService(t.TempDir(), repo, nil, repo.clock).Run(context.Background(), RunOptions{})
 	if err == nil || err.Error() != "maintenance repack: disk full" || errors.Is(err, unlockErr) {
 		t.Fatalf("error %q, want the step's error alone", err)
 	}
@@ -667,11 +657,12 @@ func TestCharRunSidecarOutcomes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := newCharMaintainer(ObjectStats{})
-			service := NewRunService(repo, nil, repo.clock)
+			repoPath := t.TempDir()
+			service := NewRunService(repoPath, repo, nil, repo.clock)
 			if !tc.noSidecar {
-				service = NewRunService(repo, &charSidecar{m: repo, report: tc.report, err: tc.err}, repo.clock)
+				service = NewRunService(repoPath, repo, &charSidecar{m: repo, report: tc.report, err: tc.err}, repo.clock)
 			}
-			result, err := service.Run(context.Background(), t.TempDir(), RunOptions{DBPath: tc.dbPath})
+			result, err := service.Run(context.Background(), RunOptions{DBPath: tc.dbPath})
 
 			wantStatus := "ok"
 			if tc.errText != "" {
@@ -718,7 +709,7 @@ func TestCharRunRecord(t *testing.T) {
 		repo := newCharMaintainer(ObjectStats{})
 		repo.fail["repack"] = diskFull
 		repo.previous = &Record{Version: 1, Status: RunOK, Strategy: "full-cruft", LastSuccessAt: lastSuccess, FsckRan: true, FsckOK: true}
-		if _, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{}); err == nil {
+		if _, err := NewRunService(t.TempDir(), repo, nil, repo.clock).Run(context.Background(), RunOptions{}); err == nil {
 			t.Fatal("expected the repack failure")
 		}
 		// Only the last success is carried over; the rest describes this run.
@@ -735,7 +726,7 @@ func TestCharRunRecord(t *testing.T) {
 				repo.previous = &Record{LastSuccessAt: lastSuccess}
 				repo.fail["read-record"] = readErr
 			}
-			_, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{})
+			_, err := NewRunService(t.TempDir(), repo, nil, repo.clock).Run(context.Background(), RunOptions{})
 			if err == nil || err.Error() != "maintenance repack: disk full" {
 				t.Fatalf("read error %v: run error %q", readErr, err)
 			}
@@ -748,7 +739,7 @@ func TestCharRunRecord(t *testing.T) {
 	t.Run("a clean run does not read the previous record", func(t *testing.T) {
 		repo := newCharMaintainer(ObjectStats{})
 		repo.previous = &Record{LastSuccessAt: lastSuccess}
-		result, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{})
+		result, err := NewRunService(t.TempDir(), repo, nil, repo.clock).Run(context.Background(), RunOptions{})
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -765,7 +756,7 @@ func TestCharRunRecord(t *testing.T) {
 	t.Run("record write fails after a clean run", func(t *testing.T) {
 		repo := newCharMaintainer(ObjectStats{})
 		repo.fail["write-record"] = diskFull
-		result, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{})
+		result, err := NewRunService(t.TempDir(), repo, nil, repo.clock).Run(context.Background(), RunOptions{})
 		if err == nil || err.Error() != "write maintenance record: disk full" || !errors.Is(err, diskFull) {
 			t.Fatalf("error %q", err)
 		}
@@ -778,7 +769,7 @@ func TestCharRunRecord(t *testing.T) {
 		repo := newCharMaintainer(ObjectStats{})
 		repo.fail["pack-refs"] = errors.New("boom")
 		repo.fail["write-record"] = diskFull
-		result, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{})
+		result, err := NewRunService(t.TempDir(), repo, nil, repo.clock).Run(context.Background(), RunOptions{})
 		if err == nil || err.Error() != "maintenance pack-refs: boom" || errors.Is(err, diskFull) || result.Status != "failed" {
 			t.Fatalf("error %q status %q", err, result.Status)
 		}
@@ -790,7 +781,7 @@ func TestCharRunRecord(t *testing.T) {
 		repo := newCharMaintainer(ObjectStats{})
 		repo.onRepack = cancel
 		repo.fail["repack"] = context.Canceled
-		result, err := NewRunService(repo, nil, repo.clock).Run(ctx, t.TempDir(), RunOptions{})
+		result, err := NewRunService(t.TempDir(), repo, nil, repo.clock).Run(ctx, RunOptions{})
 		if err == nil || err.Error() != "maintenance repack: context canceled" || !errors.Is(err, context.Canceled) {
 			t.Fatalf("error %q", err)
 		}
@@ -804,26 +795,26 @@ func TestCharRunRecord(t *testing.T) {
 }
 
 // TestCharRunRejectsBadSetup pins the two errors that stop a run before any
-// port is called, and their order: a blank path first, then a service built
-// without repository port or clock. The result is the zero value.
+// port is called, and their order: a blank bound path first, then a service
+// built without repository port or clock. The result is the zero value.
 func TestCharRunRejectsBadSetup(t *testing.T) {
 	ctx := context.Background()
 	repo := newCharMaintainer(ObjectStats{})
 
 	for name, service := range map[string]*RunService{
-		"complete service": NewRunService(repo, nil, repo.clock),
-		"without ports":    NewRunService(nil, nil, nil),
+		"complete service": NewRunService(" \t", repo, nil, repo.clock),
+		"without ports":    NewRunService(" \t", nil, nil, nil),
 	} {
-		result, err := service.Run(ctx, " \t", RunOptions{})
-		if err != paths.ErrRepoPathRequired || !reflect.DeepEqual(result, RunResult{}) {
+		result, err := service.Run(ctx, RunOptions{})
+		if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(result, RunResult{}) {
 			t.Fatalf("%s: result %+v, err %v", name, result, err)
 		}
 	}
 	for name, service := range map[string]*RunService{
-		"without repository": NewRunService(nil, nil, repo.clock),
-		"without clock":      NewRunService(repo, nil, nil),
+		"without repository": NewRunService(t.TempDir(), nil, nil, repo.clock),
+		"without clock":      NewRunService(t.TempDir(), repo, nil, nil),
 	} {
-		result, err := service.Run(ctx, t.TempDir(), RunOptions{})
+		result, err := service.Run(ctx, RunOptions{})
 		if err == nil || err.Error() != "maintenance: missing dependencies" || !reflect.DeepEqual(result, RunResult{}) {
 			t.Fatalf("%s: result %+v, err %v", name, result, err)
 		}
@@ -840,7 +831,7 @@ func TestCharRunRejectsBadSetup(t *testing.T) {
 func TestCharRunDurations(t *testing.T) {
 	repo := newCharMaintainer(ObjectStats{})
 	repo.costs["pack-refs"] = -10 * time.Second
-	result, err := NewRunService(repo, nil, repo.clock).Run(context.Background(), t.TempDir(), RunOptions{})
+	result, err := NewRunService(t.TempDir(), repo, nil, repo.clock).Run(context.Background(), RunOptions{})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -870,23 +861,23 @@ func TestCharRunDurations(t *testing.T) {
 // GC
 // ---------------------------------------------------------------------------
 
-// TestCharGCErrors pins that GC stops on a blank path before the executor is
-// called and that the executor's error is returned as it is: the CLI maps
-// the adapter's "repository busy" and usage errors to exit codes by
+// TestCharGCErrors pins that GC stops on a blank bound path before the
+// executor is called and that the executor's error is returned as it is: the
+// CLI maps the adapter's "repository busy" and usage errors to exit codes by
 // identity, so a wrapper added here would change them.
 func TestCharGCErrors(t *testing.T) {
-	executor := &fakeGCExecutor{repo: "untouched"}
-	for _, path := range []string{"", " \t"} {
-		if err := NewGCService(executor).GC(context.Background(), path, GCOptions{Prune: "now"}); err != paths.ErrRepoPathRequired {
-			t.Fatalf("path %q: error %v", path, err)
+	executor := &fakeGCExecutor{prune: "untouched"}
+	for _, repoPath := range []string{"", " \t"} {
+		if err := NewGCService(repoPath, executor).GC(context.Background(), GCOptions{Prune: "now"}); err != domain.ErrRepoPathRequired {
+			t.Fatalf("path %q: error %v", repoPath, err)
 		}
 	}
-	if executor.repo != "untouched" {
-		t.Fatalf("the executor was called with %q", executor.repo)
+	if executor.prune != "untouched" {
+		t.Fatalf("the executor was called with the expiry %q", executor.prune)
 	}
 
 	busy := errors.New("repository is busy")
-	if err := NewGCService(&fakeGCExecutor{err: busy}).GC(context.Background(), t.TempDir(), GCOptions{}); err != busy {
+	if err := NewGCService(t.TempDir(), &fakeGCExecutor{err: busy}).GC(context.Background(), GCOptions{}); err != busy {
 		t.Fatalf("error %v, want the executor's error itself", err)
 	}
 }
@@ -915,8 +906,9 @@ type charStream struct {
 // streams of real TxV3 transactions: a snapshot run loads each of its
 // streams whole, chain.Load's fallback for a store that cannot walk. It
 // records the writes it receives and runs onWrite after each one (a test
-// cancels its context there). Not safe for concurrent use; the service
-// visits the streams one at a time.
+// cancels its context there). Like the git adapter's, it stands for a store
+// bound to the repository of the service, so no call names one. Not safe
+// for concurrent use; the service visits the streams one at a time.
 type charStore struct {
 	t       *testing.T
 	streams map[string]*charStream
@@ -974,7 +966,7 @@ func (s *charStore) fill(streamPath string, patches int) {
 
 // LoadStreamHead returns the stream's head, or "" for a stream the store
 // does not hold, which the service reports as head_missing.
-func (s *charStore) LoadStreamHead(_ context.Context, _, streamPath string) (string, error) {
+func (s *charStore) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
 	stream := s.streams[streamPath]
 	if stream == nil {
 		return "", nil
@@ -984,7 +976,7 @@ func (s *charStore) LoadStreamHead(_ context.Context, _, streamPath string) (str
 
 // LoadStreamTxs returns the stream's files, oldest first, or none for a
 // stream the store does not hold.
-func (s *charStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]doc.TxBlob, error) {
+func (s *charStore) LoadStreamTxs(_ context.Context, streamPath string) ([]doc.TxBlob, error) {
 	stream := s.streams[streamPath]
 	if stream == nil {
 		return nil, nil
@@ -1004,10 +996,11 @@ func (s *charStore) PutTx(_ context.Context, write doc.TxWrite) (doc.PutResult, 
 }
 
 // charRealSnapshotService wires the production codecs around store, with a
-// fixed clock and id generator (charSnapshotNanos, charSnapshotID); its
-// lister lists streams in the given order.
-func charRealSnapshotService(store *charStore, streams []string, mode domain.HistoryMode) *SnapshotService {
+// fixed clock and id generator (charSnapshotNanos, charSnapshotID), in a
+// service bound to repoPath; its lister lists streams in the given order.
+func charRealSnapshotService(repoPath string, store *charStore, streams []string, mode domain.HistoryMode) *SnapshotService {
 	return NewSnapshotService(
+		repoPath,
 		fakeStreamLister{streams: streams},
 		store, store,
 		canonicaljson.Canonicalizer{},
@@ -1051,9 +1044,11 @@ func TestCharSnapshotErrorTextsAndIssueCodes(t *testing.T) {
 // version of the head transaction, the id and time of the injected
 // generator and clock, and the head as its parent. In amend mode the parent
 // is empty. In every mode the write is conditional on the head that was read
-// and carries no state entry. The bytes and the hash are those of the TxV3
-// encoding of that transaction; the hash of the append-mode snapshot is
-// pinned as a constant so that a change in any codec on the way shows up.
+// and carries no state entry; it names no repository, since the store it
+// goes to is bound to the one of the service. The bytes and the hash are
+// those of the TxV3 encoding of that transaction; the hash of the
+// append-mode snapshot is pinned as a constant so that a change in any codec
+// on the way shows up.
 func TestCharSnapshotWritesExactTransaction(t *testing.T) {
 	const stream = "documents/users/DOC_deadbeef"
 	build := func(t *testing.T) *charStore {
@@ -1077,9 +1072,8 @@ func TestCharSnapshotWritesExactTransaction(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := build(t)
 			head := store.streams[stream].head
-			target := t.TempDir()
 
-			result, err := charRealSnapshotService(store, []string{stream}, tc.mode).Snapshot(context.Background(), " "+target+" ", SnapshotOptions{Threshold: 1})
+			result, err := charRealSnapshotService(charAbs(t, t.TempDir()), store, []string{stream}, tc.mode).Snapshot(context.Background(), SnapshotOptions{Threshold: 1})
 			if err != nil {
 				t.Fatalf("Snapshot: %v", err)
 			}
@@ -1104,7 +1098,6 @@ func TestCharSnapshotWritesExactTransaction(t *testing.T) {
 				t.Fatalf("encode: %v", err)
 			}
 			wantWrite := doc.TxWrite{
-				RepoPath:           charAbs(t, target),
 				StreamPath:         stream,
 				TxBytes:            wantBytes,
 				TxHash:             hash.SHA256{}.SumHex(wantBytes),
@@ -1174,7 +1167,7 @@ func TestCharSnapshotCounts(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := build(t)
-			result, err := charRealSnapshotService(store, tc.streams, domain.HistoryModeAppend).Snapshot(context.Background(), t.TempDir(), tc.opts)
+			result, err := charRealSnapshotService(t.TempDir(), store, tc.streams, domain.HistoryModeAppend).Snapshot(context.Background(), tc.opts)
 			if err != nil {
 				t.Fatalf("Snapshot: %v", err)
 			}
@@ -1195,14 +1188,15 @@ func TestCharSnapshotCounts(t *testing.T) {
 // charWalkerStore is a single-stream store whose lazy walk always fails.
 // It is a doc.StreamWalker, so the service walks it instead of loading the
 // stream, and walkErr alone decides the issue; the embedded, empty
-// fakeSnapshotStore only completes the ReadStore.
+// fakeSnapshotStore only completes the ReadStore. Like it, it stands for a
+// store bound to the repository of the service.
 type charWalkerStore struct {
 	fakeSnapshotStore
 	walkErr error
 }
 
 // WalkStreamTxs fails with walkErr without visiting anything.
-func (s *charWalkerStore) WalkStreamTxs(context.Context, string, string, doc.WalkOptions, func(doc.TxBlob) (bool, error)) error {
+func (s *charWalkerStore) WalkStreamTxs(context.Context, string, doc.WalkOptions, func(doc.TxBlob) (bool, error)) error {
 	return s.walkErr
 }
 
@@ -1296,6 +1290,7 @@ func TestCharSnapshotIssues(t *testing.T) {
 				s.reader = s.store
 				tc.mutate(s)
 				service := NewSnapshotService(
+					t.TempDir(),
 					fakeStreamLister{streams: []string{testStream}},
 					s.reader, s.store,
 					s.canonicalizer, s.encoder, s.decoder, s.patcher,
@@ -1303,7 +1298,7 @@ func TestCharSnapshotIssues(t *testing.T) {
 					fakeClock{now: time.Unix(0, 123)}, s.idGen, domain.HistoryModeAppend,
 				)
 
-				result, err := service.Snapshot(context.Background(), t.TempDir(), SnapshotOptions{Threshold: 1, DryRun: dryRun})
+				result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, DryRun: dryRun})
 				if err != nil {
 					t.Fatalf("Snapshot: %v", err)
 				}
@@ -1321,27 +1316,27 @@ func TestCharSnapshotIssues(t *testing.T) {
 }
 
 // TestCharSnapshotValidatesOptionsInOrder pins the errors for bad input and
-// their order: the threshold first, then the maximum, then the repository
-// path, each before the streams are listed; and that a failing lister ends
-// the run with its own error and a zero result.
+// their order: the threshold first, then the maximum, then the bound
+// repository path, each before the streams are listed; and that a failing
+// lister ends the run with its own error and a zero result.
 func TestCharSnapshotValidatesOptionsInOrder(t *testing.T) {
 	listErr := errors.New("list streams: boom")
 	lister := fakeStreamLister{err: listErr}
-	service := NewSnapshotService(lister, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
 	cases := []struct {
-		name string
-		path string
-		opts SnapshotOptions
-		want error
+		name     string
+		repoPath string
+		opts     SnapshotOptions
+		want     error
 	}{
 		{"zero threshold wins over everything", "", SnapshotOptions{Threshold: 0, Max: -1}, ErrInvalidThreshold},
 		{"negative threshold", "repo", SnapshotOptions{Threshold: -5}, ErrInvalidThreshold},
 		{"negative max wins over the path", " ", SnapshotOptions{Threshold: 1, Max: -1}, ErrInvalidMax},
-		{"blank path", " \t", SnapshotOptions{Threshold: 1}, paths.ErrRepoPathRequired},
+		{"blank path", " \t", SnapshotOptions{Threshold: 1}, domain.ErrRepoPathRequired},
 		{"lister fails", "repo", SnapshotOptions{Threshold: 1}, listErr},
 	}
 	for _, tc := range cases {
-		result, err := service.Snapshot(context.Background(), tc.path, tc.opts)
+		service := NewSnapshotService(tc.repoPath, lister, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
+		result, err := service.Snapshot(context.Background(), tc.opts)
 		if err != tc.want || !reflect.DeepEqual(result, SnapshotResult{}) {
 			t.Errorf("%s: result %+v, err %v; want a zero result and %v", tc.name, result, err, tc.want)
 		}
@@ -1364,7 +1359,7 @@ func TestCharSnapshotCancellation(t *testing.T) {
 	store.fill(a, 2)
 	store.fill(b, 2)
 	store.onWrite = cancel
-	result, err := charRealSnapshotService(store, []string{a, b}, domain.HistoryModeAppend).Snapshot(ctx, t.TempDir(), SnapshotOptions{Threshold: 1})
+	result, err := charRealSnapshotService(t.TempDir(), store, []string{a, b}, domain.HistoryModeAppend).Snapshot(ctx, SnapshotOptions{Threshold: 1})
 	if err != context.Canceled || !reflect.DeepEqual(result, SnapshotResult{}) {
 		t.Fatalf("result %+v, err %v; want a zero result and context.Canceled", result, err)
 	}
@@ -1374,7 +1369,7 @@ func TestCharSnapshotCancellation(t *testing.T) {
 
 	cancelled, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	result, err = charRealSnapshotService(newCharStore(t), nil, domain.HistoryModeAppend).Snapshot(cancelled, t.TempDir(), SnapshotOptions{Threshold: 1})
+	result, err = charRealSnapshotService(t.TempDir(), newCharStore(t), nil, domain.HistoryModeAppend).Snapshot(cancelled, SnapshotOptions{Threshold: 1})
 	if err != nil || !reflect.DeepEqual(result, SnapshotResult{}) {
 		t.Fatalf("no streams: result %+v, err %v", result, err)
 	}

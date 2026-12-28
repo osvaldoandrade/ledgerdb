@@ -20,7 +20,7 @@ const statsSampleStreams = 256
 // collection its documents and sampled chain depths, and how far main is
 // from origin's (writeStatsResult).
 //
-// Errors: paths.ErrRepoPathRequired, exit 2; the store's errors, exit 1.
+// Errors: domain.ErrRepoPathRequired, exit 2; the store's errors, exit 1.
 // Concurrency: see RootOptions.
 //
 // Time: O(c) | Space: O(c) for the command, where c is the number of
@@ -40,7 +40,7 @@ maintenance snapshot". Many loose objects or packs call for "ledgerdb
 maintenance run"; "ledgerdb doctor" checks both.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			result, err := opts.deps.Inspect.StatsService(opts.Config).Stats(cmd.Context(), opts.RepoPath, f)
+			result, err := opts.deps.Inspect.StatsService(opts.Config).Stats(cmd.Context(), f)
 			if err != nil {
 				return err
 			}

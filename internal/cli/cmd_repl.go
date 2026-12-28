@@ -80,7 +80,7 @@ end.`,
 func runRepl(cmd *cobra.Command, opts *RootOptions, input io.Reader, interactive bool) error {
 	out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
 	prompt := "ledgerdb> "
-	if repo := strings.TrimSpace(opts.RepoPath); repo != "" && repo != "." {
+	if repo := strings.TrimSpace(opts.RepoFlag); repo != "" && repo != "." {
 		prompt = repo + "> "
 	}
 	if interactive {
@@ -139,13 +139,16 @@ lines:
 // Concurrency: lines run one after the other, on the REPL's goroutine.
 // Why a fresh tree per line: a tree keeps the flags it parsed, so a line
 // must not see those of the line before.
+// Why the --repo of the REPL as given, not the path its pre-run resolved:
+// the tree of the line resolves it in its own pre-run, and what derives from
+// the flag (the advice of a damaged db.yaml) quotes it as the user wrote it.
 //
 // Time: O(c + n) | Space: O(c + n), plus the command, where c is the size of
 // the command tree and n is len(args).
 func dispatchReplCommand(parent *cobra.Command, opts *RootOptions, args []string) error {
 	line := make([]string, 0, len(args)+3)
-	if !lineSetsFlag(args, "--repo") && strings.TrimSpace(opts.RepoPath) != "" {
-		line = append(line, "--repo", opts.RepoPath)
+	if !lineSetsFlag(args, "--repo") && strings.TrimSpace(opts.RepoFlag) != "" {
+		line = append(line, "--repo", opts.RepoFlag)
 	}
 	if opts.JSONOutput && !lineSetsFlag(args, "--json") {
 		line = append(line, "--json")

@@ -54,7 +54,9 @@ type RestoreService struct {
 }
 
 // NewRestoreService builds a RestoreService over its ports. restorer may
-// also implement RepoForgetter.
+// also implement RepoForgetter. Unlike the other services of the package it
+// is bound to no repository: every call decides its target and hands it to
+// restorer and verifier.
 func NewRestoreService(restorer BundleRestorer, verifier IntegrityVerifier, files RestoreFiles, clock Clock) *RestoreService {
 	return &RestoreService{restorer: restorer, verifier: verifier, files: files, clock: clock}
 }

@@ -12,7 +12,9 @@
 // Invariants: every store, maintainer and inspector of a Process comes from
 // its one git runtime, so the commands of an invocation, the lines of a REPL
 // and the requests of serve, which all run on the Deps of one Process, share
-// repository handles, compaction, fetch locks and the schema cache.
+// repository handles, compaction, fetch locks and the schema cache. Each is
+// bound to cfg.RepoPath, the repository the pre-run of the command resolved,
+// which it takes as it is, and so is every use case built on it.
 // Errors: a method returns the errors of the adapter or use case it calls as
 // they are, so the CLI classifies them by the domain sentinels they match.
 // Concurrency: every method of a Process may be called from any goroutine at
@@ -85,16 +87,26 @@ func (p *Process) Deps() cli.Deps {
 	}
 }
 
-// repo returns a store of p with the settings of cfg: its signing, history
-// mode and durability, which the store validates when it writes. The stream
-// layout is not a setting of the store: each use case takes it.
+// repo returns a store of p bound to the repository of cfg, with the
+// settings of cfg (storeOptions).
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) repo(cfg cli.Config) core.Repo {
-	return p.shared().Repo(core.StoreOptions{
+	return p.shared().Repo(cfg.RepoPath, storeOptions(cfg))
+}
+
+// storeOptions returns the settings of a store of cfg: its signing, history
+// mode and durability, which the store validates when it writes. The stream
+// layout is not a setting of the store: each use case takes it. The stores
+// of the repository of cfg (repo) and of a restored one (RestoreService)
+// take them.
+//
+// Concurrency: pure; safe from any goroutine.
+func storeOptions(cfg cli.Config) core.StoreOptions {
+	return core.StoreOptions{
 		SignCommits: cfg.SignCommits,
 		SignKey:     cfg.SignKey,
 		HistoryMode: cfg.HistoryMode,
 		Durability:  cfg.Durability,
-	})
+	}
 }

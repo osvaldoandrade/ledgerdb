@@ -39,8 +39,8 @@ func (m mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 // TestLogRequiresCollection checks that a log with a blank collection fails
 // with ErrCollectionRequired.
 func TestLogRequiresCollection(t *testing.T) {
-	service := NewLogService(&fakeStore{}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
-	_, err := service.Log(context.Background(), "repo", " ", "doc")
+	service := NewLogService("repo", &fakeStore{}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
+	_, err := service.Log(context.Background(), " ", "doc")
 	if !errors.Is(err, ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
@@ -49,8 +49,8 @@ func TestLogRequiresCollection(t *testing.T) {
 // TestLogNotFound checks that the log of a document whose stream has no head
 // is ErrDocNotFound.
 func TestLogNotFound(t *testing.T) {
-	service := NewLogService(&fakeStore{head: ""}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
-	_, err := service.Log(context.Background(), "repo", "users", "doc")
+	service := NewLogService("repo", &fakeStore{head: ""}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
+	_, err := service.Log(context.Background(), "users", "doc")
 	if !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
@@ -79,10 +79,10 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 		blobs[i] = TxBlob{Bytes: []byte(key)}
 	}
 	store := &fakeStore{head: "hash5", txs: blobs}
-	service := NewLogService(store, mapDecoder{values: decoderValues}, mapHasher{values: hasherValues}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", store, mapDecoder{values: decoderValues}, mapHasher{values: hasherValues}, domain.StreamLayoutFlat)
 
 	// Page 1 of 2 (limit 2, expect 2 entries + next cursor).
-	page, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2})
+	page, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2})
 	if err != nil {
 		t.Fatalf("page1: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	}
 
 	// Page 2.
-	page2, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2, Cursor: page.NextCursor})
+	page2, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2, Cursor: page.NextCursor})
 	if err != nil {
 		t.Fatalf("page2: %v", err)
 	}
@@ -112,7 +112,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	}
 
 	// Page 3 (last).
-	page3, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2, Cursor: page2.NextCursor})
+	page3, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2, Cursor: page2.NextCursor})
 	if err != nil {
 		t.Fatalf("page3: %v", err)
 	}
@@ -135,13 +135,13 @@ func TestLogPaginatedRejectsInvalidCursor(t *testing.T) {
 		head: "hash1",
 		txs:  []TxBlob{{Bytes: []byte("tx1")}},
 	}
-	service := NewLogService(store,
+	service := NewLogService("repo", store,
 		mapDecoder{values: map[string]domain.Transaction{"tx1": tx1}},
 		mapHasher{values: map[string]string{"tx1": "hash1"}},
 		domain.StreamLayoutFlat,
 	)
 
-	_, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Cursor: "not-a-cursor!"})
+	_, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Cursor: "not-a-cursor!"})
 	if !errors.Is(err, ErrInvalidCursor) {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
 	}
@@ -177,9 +177,9 @@ func TestLogOrdersByParentChain(t *testing.T) {
 			{Bytes: []byte("tx3")},
 		},
 	}
-	service := NewLogService(store, decoder, hasher, domain.StreamLayoutFlat)
+	service := NewLogService("repo", store, decoder, hasher, domain.StreamLayoutFlat)
 
-	entries, err := service.Log(context.Background(), "repo", "users", "doc")
+	entries, err := service.Log(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Log returned error: %v", err)
 	}

@@ -2,40 +2,44 @@ package index
 
 import (
 	"context"
+	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // The ports of SyncService. The git adapter (internal/infra/gitrepo)
-// implements the fetcher, the commit source and the spec reader; the SQLite
-// adapter (internal/infra/sqliteindex) the store; internal/infra the codecs;
-// internal/infra/telemetry the observers. An implementation must be safe for
-// the concurrent use its caller makes of the service; the codecs are pure.
+// implements the fetcher, the commit source and the spec reader, each bound
+// to the repository whose sidecar the service syncs, so none takes a
+// repository path; the SQLite adapter (internal/infra/sqliteindex) the
+// store; internal/infra the codecs; internal/infra/telemetry the observers;
+// internal/platform the clock. An implementation must be safe for the
+// concurrent use its caller makes of the service; the codecs are pure.
 // Every port's error reaches the caller of Sync as it is, unless the method
 // that calls it says otherwise.
 
-// Fetcher brings the commits of the remote into the local repository before
+// Fetcher brings the commits of the remote into its local repository before
 // a sync that asks for it (SyncOptions.Fetch).
 type Fetcher interface {
-	Fetch(ctx context.Context, repoPath string) error
+	Fetch(ctx context.Context) error
 }
 
 // StateBatchFunc consumes one state batch. Returning an error stops the
 // stream and is returned by StateTxsSince.
 type StateBatchFunc func(batch StateBatch) error
 
-// CommitSource reads the transactions of the main branch of a repository.
+// CommitSource reads the transactions of the main branch of the repository
+// it is bound to.
 type CommitSource interface {
 	// ListCommitHashes returns the hashes of the commits of main after
 	// sinceHash, oldest first: all of them when sinceHash is empty, none when
 	// main does not exist. It fails with ErrCommitNotFound when sinceHash is
 	// not in the history of main.
-	ListCommitHashes(ctx context.Context, repoPath, sinceHash string) ([]string, error)
+	ListCommitHashes(ctx context.Context, sinceHash string) ([]string, error)
 	// CommitTxs returns the transaction files of the documents root that the
 	// commit added or changed (all of them for a commit without parent), in
 	// any order. A commit with more than one parent fails with
 	// ErrMergeCommitUnsupported.
-	CommitTxs(ctx context.Context, repoPath, commitHash string) ([]CommitTx, error)
+	CommitTxs(ctx context.Context, commitHash string) ([]CommitTx, error)
 	// StateTxsSince streams the state transactions that changed between state
 	// and the head of main in batches bounded by limits, so memory does not
 	// grow with the size of the state. When main exists fn is called at least
@@ -43,14 +47,20 @@ type CommitSource interface {
 	// not called and the zero result is returned. Setup errors such as
 	// ErrCommitNotFound and ErrStateUnavailable are returned before the first
 	// call. fn must not call back into the source.
-	StateTxsSince(ctx context.Context, repoPath string, state State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error)
+	StateTxsSince(ctx context.Context, state State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error)
 }
 
 // IndexSpecReader loads the materialization specs for a collection from
-// the repository working tree. Implementations should return (nil, nil)
-// when no spec is declared.
+// the working tree of the repository it is bound to. Implementations should
+// return (nil, nil) when no spec is declared.
 type IndexSpecReader interface {
-	ReadCollectionIndexes(ctx context.Context, repoPath, collection string) ([]domain.IndexSpec, error)
+	ReadCollectionIndexes(ctx context.Context, collection string) ([]domain.IndexSpec, error)
+}
+
+// Clock reports the current time, which times a sync for the observer;
+// tests inject a fixed or scripted one.
+type Clock interface {
+	Now() time.Time
 }
 
 // Store is the sidecar outside a transaction.
@@ -137,8 +147,9 @@ type Observer interface {
 	// OnSyncError fires once per failed sync, after OnSyncDuration, with an
 	// empty collection and the reason of classifyErr.
 	OnSyncError(collection, reason string)
-	// OnSyncDuration fires once per sync, with its wall time, before
-	// OnSyncError or OnSyncSuccess.
+	// OnSyncDuration fires once per sync, with its wall time as the
+	// service's clock measures it (never negative; 0 without a clock),
+	// before OnSyncError or OnSyncSuccess.
 	OnSyncDuration(seconds float64)
 	// OnSyncSuccess fires after a sync finished and the index caught up with
 	// the head it observed.

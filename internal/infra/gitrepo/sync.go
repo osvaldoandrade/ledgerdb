@@ -76,8 +76,8 @@ var (
 	errStaleRepoView = errors.New("cached repository view is stale")
 )
 
-// Sync publishes local commits and integrates remote ones without ever
-// discarding an acknowledged local commit. A pass fetches origin's main,
+// Sync publishes the local commits of the repository of s and integrates
+// remote ones without ever discarding an acknowledged local commit. A pass fetches origin's main,
 // integrates it into local main (a fast-forward, or a replay of the
 // local-only commits on top of the remote tip with per-document conflict
 // detection, under opts.OnConflict) and pushes the result as a fast-forward.
@@ -86,7 +86,7 @@ var (
 // opts.MaxAttempts passes. With opts.PushFirst, a plain push is tried before
 // the first fetch.
 //
-// Requires: repoPath is a LedgerDB repository. Without an origin remote
+// Requires: the path of s is a LedgerDB repository. Without an origin remote
 // nothing runs, and the result reports Remote false.
 // Guarantees: local main only moves by compare-and-swap from the value the
 // pass read under the repository lock, and origin's main only by
@@ -118,7 +118,7 @@ var (
 // the commits relateHistories walks, r the local commits replayed and s the
 // entries of the directories along the paths one of them changes; the waits
 // between passes add up to less than syncBackoffBase·2^(a−1).
-func (s *Store) Sync(ctx context.Context, repoPath string, opts domain.SyncOptions) (domain.SyncResult, error) {
+func (s *Store) Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncResult, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.SyncResult{}, err
 	}
@@ -132,12 +132,12 @@ func (s *Store) Sync(ctx context.Context, repoPath string, opts domain.SyncOptio
 	}
 
 	result := domain.SyncResult{Attempts: 1}
-	if local, err := readMainValue(repoPath); err == nil && !local.IsZero() {
+	if local, err := readMainValue(s.repoPath); err == nil && !local.IsZero() {
 		result.LocalHeadBefore = local.String()
 		result.LocalHead = result.LocalHeadBefore
 	}
 	if opts.PushFirst {
-		if done, err := s.rt.pushFirst(ctx, repoPath, &result); err != nil || done {
+		if done, err := s.rt.pushFirst(ctx, s.repoPath, &result); err != nil || done {
 			return result, err
 		}
 	}
@@ -150,7 +150,7 @@ func (s *Store) Sync(ctx context.Context, repoPath string, opts domain.SyncOptio
 				return result, err
 			}
 		}
-		err := s.syncOnce(ctx, repoPath, policy, attempt, &result)
+		err := s.syncOnce(ctx, policy, attempt, &result)
 		if err == nil {
 			return result, nil
 		}
@@ -183,8 +183,8 @@ func (s *Store) Sync(ctx context.Context, repoPath string, opts domain.SyncOptio
 //
 // Time: O(t + d + r·s·log s) | Space: O(t + d + r·s), with the variables of
 // Sync.
-func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.ConflictPolicy, attempt int, result *domain.SyncResult) error {
-	fetched, err := s.rt.fetchOriginMain(ctx, repoPath)
+func (s *Store) syncOnce(ctx context.Context, policy domain.ConflictPolicy, attempt int, result *domain.SyncResult) error {
+	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath)
 	if err != nil {
 		return err
 	}
@@ -195,10 +195,10 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.Con
 	result.Fetched = true
 	result.RemoteHead = hashString(fetched.tip)
 
-	step, err := s.integrate(ctx, repoPath, fetched.tip, policy)
+	step, err := s.integrate(ctx, fetched.tip, policy)
 	if errors.Is(err, errStaleRepoView) {
-		s.rt.invalidateRepo(repoPath)
-		step, err = s.integrate(ctx, repoPath, fetched.tip, policy)
+		s.rt.invalidateRepo(s.repoPath)
+		step, err = s.integrate(ctx, fetched.tip, policy)
 	}
 	recordStep(result, step)
 	if err != nil || !step.needPush {
@@ -207,7 +207,7 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.Con
 	if hook := s.rt.hooks.beforePush; hook != nil {
 		hook(attempt)
 	}
-	outcome, err := pushMain(ctx, repoPath, fetched.tip)
+	outcome, err := pushMain(ctx, s.repoPath, fetched.tip)
 	if err != nil {
 		return err
 	}
@@ -215,7 +215,7 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.Con
 	// same commit first; nothing was transferred by this one.
 	result.Pushed = result.Pushed || !outcome.upToDate
 	result.RemoteHead = step.localAfter.String()
-	s.rt.advanceTrackingRef(repoPath, fetched.tip, step.localAfter)
+	s.rt.advanceTrackingRef(s.repoPath, fetched.tip, step.localAfter)
 	return nil
 }
 
@@ -227,18 +227,15 @@ func (s *Store) syncOnce(ctx context.Context, repoPath string, policy domain.Con
 //
 // Guarantees: result is written only when done; the tracking ref follows a
 // push that transferred something.
-// Errors: those of resolveGitDir, of reading the two refs, and of pushMain
-// except a rejection.
+// Errors: those of reading the two refs, and of pushMain except a
+// rejection.
 // Concurrency: the refs are read without a lock (a ref is replaced
 // atomically); see Sync.
 //
 // Time: O(t + p) | Space: O(t), where t is the size of what the push
 // transfers and p the size of packed-refs (see readMainValue).
 func (rt *Runtime) pushFirst(ctx context.Context, repoPath string, result *domain.SyncResult) (bool, error) {
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		return false, err
-	}
+	gitDir := resolveGitDir(repoPath)
 	local, err := readRefValue(gitDir, plumbing.ReferenceName(mainRefName))
 	if err != nil || local.IsZero() {
 		return false, err
@@ -329,11 +326,7 @@ func syncBackoff(ctx context.Context, attempt int) error {
 // Time: O(p) | Space: O(1), where p is the size of packed-refs, which the
 // swap reads when the ref is not a loose file.
 func (rt *Runtime) advanceTrackingRef(repoPath string, expected, next plumbing.Hash) {
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		return
-	}
-	_ = rt.updateRefCAS(gitDir, refUpdate{
+	_ = rt.updateRefCAS(resolveGitDir(repoPath), refUpdate{
 		Name:     plumbing.ReferenceName(remoteMainRefName),
 		Expected: expected,
 		Next:     next,
@@ -345,19 +338,14 @@ func (rt *Runtime) advanceTrackingRef(repoPath string, expected, next plumbing.H
 // zero hash when main does not exist, from the files of the git directory,
 // without opening the repository.
 //
-// Errors: those of resolveGitDir and readRefValue (an unreadable,
-// symbolic or invalid ref).
+// Errors: those of readRefValue (an unreadable, symbolic or invalid ref).
 // Concurrency: no lock: a ref is replaced atomically, so the value is one
 // main had.
 //
 // Time: O(p) | Space: O(1), where p is the size of packed-refs, read when
 // main is not a loose file.
 func readMainValue(repoPath string) (plumbing.Hash, error) {
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		return plumbing.ZeroHash, err
-	}
-	return readRefValue(gitDir, plumbing.ReferenceName(mainRefName))
+	return readRefValue(resolveGitDir(repoPath), plumbing.ReferenceName(mainRefName))
 }
 
 // hashString formats h as SyncResult holds heads: the empty string for the

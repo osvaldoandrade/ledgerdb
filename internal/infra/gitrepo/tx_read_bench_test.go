@@ -33,16 +33,16 @@ func BenchmarkGetFallbackGit(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			repo := b.TempDir()
-			store := NewStore()
-			if err := store.Init(context.Background(), repo); err != nil {
+			store := NewStore(repo)
+			if err := store.Init(context.Background()); err != nil {
 				b.Fatalf("Init: %v", err)
 			}
 			commitFiles(b, repo, patchStreamFiles(b, "doc", 1000, tc.snapshotAt))
 
 			counting := &countingStore{Store: store}
-			service := doc.NewGetService(counting, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
+			service := doc.NewGetService(repo, counting, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
 			ctx := context.Background()
-			if _, err := service.Get(ctx, repo, "users", "doc"); err != nil { // warm the handle
+			if _, err := service.Get(ctx, "users", "doc"); err != nil { // warm the handle
 				b.Fatalf("Get: %v", err)
 			}
 
@@ -50,7 +50,7 @@ func BenchmarkGetFallbackGit(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				counting.visits = 0
-				if _, err := service.Get(ctx, repo, "users", "doc"); err != nil {
+				if _, err := service.Get(ctx, "users", "doc"); err != nil {
 					b.Fatalf("Get: %v", err)
 				}
 			}

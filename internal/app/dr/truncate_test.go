@@ -3,6 +3,7 @@ package dr
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -12,13 +13,15 @@ import (
 )
 
 // The fakes of the truncate ports below never fail and record nothing; no
-// call changes them, so calls may run at once.
+// call changes them, so calls may run at once. Like the git adapter's, they
+// stand for ports bound to the repository of the service, so no call names
+// one.
 
 // fakeLister is a TruncateStreamLister that lists the scripted streams.
 type fakeLister struct{ streams []string }
 
 // ListDocStreams returns the scripted streams.
-func (f fakeLister) ListDocStreams(context.Context, string) ([]string, error) {
+func (f fakeLister) ListDocStreams(context.Context) ([]string, error) {
 	return f.streams, nil
 }
 
@@ -30,12 +33,12 @@ type fakeReadStore struct {
 }
 
 // LoadStreamHead returns the scripted head of stream, "" when it has none.
-func (f fakeReadStore) LoadStreamHead(_ context.Context, _, stream string) (string, error) {
+func (f fakeReadStore) LoadStreamHead(_ context.Context, stream string) (string, error) {
 	return f.head[stream], nil
 }
 
 // LoadStreamTxs returns the scripted tx files of stream.
-func (f fakeReadStore) LoadStreamTxs(_ context.Context, _, stream string) ([]doc.TxBlob, error) {
+func (f fakeReadStore) LoadStreamTxs(_ context.Context, stream string) ([]doc.TxBlob, error) {
 	return f.blobs[stream], nil
 }
 
@@ -122,8 +125,8 @@ func TestParseThresholdRejectsInvalid(t *testing.T) {
 // dry run nor confirmed fails with ErrTruncateConfirmation: recording a plan
 // and safety branches must be asked for explicitly.
 func TestTruncateRequiresConfirmation(t *testing.T) {
-	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
-	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "2026-01-01"})
+	svc := NewTruncateService(t.TempDir(), fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
+	_, err := svc.Truncate(context.Background(), TruncateOptions{Before: "2026-01-01"})
 	if !errors.Is(err, ErrTruncateConfirmation) {
 		t.Fatalf("expected ErrTruncateConfirmation, got %v", err)
 	}
@@ -132,10 +135,45 @@ func TestTruncateRequiresConfirmation(t *testing.T) {
 // TestTruncateRequiresThreshold checks that a truncate without a threshold
 // fails with ErrTruncateThresholdRequired, even as a dry run.
 func TestTruncateRequiresThreshold(t *testing.T) {
-	svc := NewTruncateService(fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
-	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{DryRun: true})
+	svc := NewTruncateService(t.TempDir(), fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
+	_, err := svc.Truncate(context.Background(), TruncateOptions{DryRun: true})
 	if !errors.Is(err, ErrTruncateThresholdRequired) {
 		t.Fatalf("expected ErrTruncateThresholdRequired, got %v", err)
+	}
+}
+
+// panicLister is a TruncateStreamLister that must not be reached: a check
+// that fails before the listing ends the call first.
+type panicLister struct{}
+
+// ListDocStreams panics: the test that installs it expects no listing.
+func (panicLister) ListDocStreams(context.Context) ([]string, error) {
+	panic("the streams were listed although a check failed")
+}
+
+// TestTruncateChecksOptionsBeforeTheRepositoryPath checks the order of the
+// errors of a request that cannot start, which the CLI reports one at a
+// time: a missing threshold, then the missing confirmation, then a blank
+// repository path, ErrRepoPathRequired itself, each before any port is
+// called and with a zero result. A service bound to a blank path must fail
+// instead of planning on the working directory.
+func TestTruncateChecksOptionsBeforeTheRepositoryPath(t *testing.T) {
+	cases := []struct {
+		repoPath string
+		opts     TruncateOptions
+		want     error
+	}{
+		{"", TruncateOptions{}, ErrTruncateThresholdRequired},
+		{" \t", TruncateOptions{Before: "2026-01-01"}, ErrTruncateConfirmation},
+		{"", TruncateOptions{Before: "2026-01-01", DryRun: true}, domain.ErrRepoPathRequired},
+		{" \t", TruncateOptions{Before: "2026-01-01", Yes: true}, domain.ErrRepoPathRequired},
+	}
+	for _, tc := range cases {
+		svc := NewTruncateService(tc.repoPath, panicLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
+		result, err := svc.Truncate(context.Background(), tc.opts)
+		if err != tc.want || !reflect.DeepEqual(result, TruncateResult{}) {
+			t.Fatalf("repo %q, %+v: result %+v, err %v; want a zero result and %v", tc.repoPath, tc.opts, result, err, tc.want)
+		}
 	}
 }
 
@@ -224,13 +262,13 @@ func twoTxStream(stream string) (fakeReadStore, fakeDecoder) {
 func TestTruncatePlansDropForOlderTxs(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
-	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
+	svc := NewTruncateService(t.TempDir(), fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
 
 	// The same instant in seconds, milliseconds and nanoseconds (2022-04-15).
 	// Before the magnitude fix, "1650000000" was read as nanoseconds (1970)
 	// and the plan silently dropped nothing.
 	for _, before := range []string{"1650000000", "1650000000000", "1650000000000000000", "2022-04-15T05:20:00Z"} {
-		result, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: before, DryRun: true})
+		result, err := svc.Truncate(context.Background(), TruncateOptions{Before: before, DryRun: true})
 		if err != nil {
 			t.Fatalf("%s: truncate: %v", before, err)
 		}
@@ -248,7 +286,7 @@ func TestTruncatePlansDropForOlderTxs(t *testing.T) {
 	}
 
 	// A threshold (in seconds) older than both txs drops nothing.
-	result, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "1500000000", DryRun: true})
+	result, err := svc.Truncate(context.Background(), TruncateOptions{Before: "1500000000", DryRun: true})
 	if err != nil || len(result.Plan.Streams) != 0 {
 		t.Fatalf("expected an empty plan, got %+v (%v)", result.Plan, err)
 	}
@@ -261,9 +299,9 @@ func TestTruncateRejectsDuplicateTxContent(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
 	store.blobs[stream] = append(store.blobs[stream], doc.TxBlob{Path: "copy", Bytes: []byte("tx1")})
-	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
+	svc := NewTruncateService(t.TempDir(), fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
 
-	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "1650000000", DryRun: true})
+	_, err := svc.Truncate(context.Background(), TruncateOptions{Before: "1650000000", DryRun: true})
 	if !errors.Is(err, chain.ErrDuplicateHash) || !strings.Contains(err.Error(), stream) {
 		t.Fatalf("expected a duplicate hash error naming the stream, got %v", err)
 	}
@@ -275,9 +313,9 @@ func TestTruncateRejectsBrokenChain(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
 	store.blobs[stream] = store.blobs[stream][1:] // drop the parent
-	svc := NewTruncateService(fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
+	svc := NewTruncateService(t.TempDir(), fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
 
-	_, err := svc.Truncate(context.Background(), t.TempDir(), TruncateOptions{Before: "1650000000", DryRun: true})
+	_, err := svc.Truncate(context.Background(), TruncateOptions{Before: "1650000000", DryRun: true})
 	if !errors.Is(err, chain.ErrMissingTx) {
 		t.Fatalf("expected a missing tx error, got %v", err)
 	}

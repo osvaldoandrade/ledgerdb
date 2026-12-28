@@ -42,8 +42,9 @@ func (u fakeRunUnlocker) Unlock() error {
 // records: a git call made without the lock adds "UNLOCKED:<call>" to the
 // log, and a call given an expiry other than the package's constant fails,
 // so a test that compares the log also proves the lock discipline and the
-// expiries. Not safe for concurrent use; RunService calls it from one
-// goroutine.
+// expiries. Like the git adapter's, it stands for a maintainer bound to the
+// repository of the service, so no call names one. Not safe for concurrent
+// use; RunService calls it from one goroutine.
 type fakeRunMaintainer struct {
 	calls      []string
 	locked     bool
@@ -70,7 +71,7 @@ func (f *fakeRunMaintainer) requireLock(name string) {
 
 // LockExclusive logs "lock" and locks the repository, unless lockErr fails
 // it.
-func (f *fakeRunMaintainer) LockExclusive(context.Context, string, time.Duration) (Unlocker, error) {
+func (f *fakeRunMaintainer) LockExclusive(context.Context, time.Duration) (Unlocker, error) {
 	f.calls = append(f.calls, "lock")
 	if f.lockErr != nil {
 		return nil, f.lockErr
@@ -84,7 +85,7 @@ func (f *fakeRunMaintainer) LockExclusive(context.Context, string, time.Duration
 //
 // Requires: stats is not empty; a count without one panics, and only a run
 // that stops before counting may leave it empty.
-func (f *fakeRunMaintainer) ObjectStats(context.Context, string) (ObjectStats, error) {
+func (f *fakeRunMaintainer) ObjectStats(context.Context) (ObjectStats, error) {
 	f.requireLock("stats")
 	idx := f.statsCalls
 	f.statsCalls++
@@ -95,13 +96,13 @@ func (f *fakeRunMaintainer) ObjectStats(context.Context, string) (ObjectStats, e
 }
 
 // PackRefs checks the lock and succeeds.
-func (f *fakeRunMaintainer) PackRefs(context.Context, string) error {
+func (f *fakeRunMaintainer) PackRefs(context.Context) error {
 	f.requireLock(StepPackRefs)
 	return nil
 }
 
 // ExpireReflogs checks the lock and fails unless expire is ReflogExpire.
-func (f *fakeRunMaintainer) ExpireReflogs(_ context.Context, _ string, expire string) error {
+func (f *fakeRunMaintainer) ExpireReflogs(_ context.Context, expire string) error {
 	f.requireLock(StepReflogExpire)
 	if expire != ReflogExpire {
 		return errors.New("unexpected reflog expiry " + expire)
@@ -114,7 +115,7 @@ func (f *fakeRunMaintainer) ExpireReflogs(_ context.Context, _ string, expire st
 // the strategy git would choose: "full-cruft" for a full repack,
 // "geometric" otherwise. Unlike the git adapter it names no strategy when it
 // fails; no test here reads one after a failure.
-func (f *fakeRunMaintainer) Repack(_ context.Context, _ string, full bool, unreachable string) (string, error) {
+func (f *fakeRunMaintainer) Repack(_ context.Context, full bool, unreachable string) (string, error) {
 	f.requireLock(StepRepack)
 	f.full = full
 	if unreachable != UnreachableExpire {
@@ -133,7 +134,7 @@ func (f *fakeRunMaintainer) Repack(_ context.Context, _ string, full bool, unrea
 // belongs to the repack step and has no step name of its own), fails unless
 // minAge is OrphanPackExpire, and returns the scripted count with
 // orphansErr.
-func (f *fakeRunMaintainer) RemoveOrphanPacks(_ context.Context, _ string, minAge time.Duration) (int, error) {
+func (f *fakeRunMaintainer) RemoveOrphanPacks(_ context.Context, minAge time.Duration) (int, error) {
 	f.requireLock("orphans")
 	if minAge != OrphanPackExpire {
 		return 0, fmt.Errorf("unexpected orphan pack expiry %v", minAge)
@@ -142,7 +143,7 @@ func (f *fakeRunMaintainer) RemoveOrphanPacks(_ context.Context, _ string, minAg
 }
 
 // PruneLoose checks the lock and fails unless expire is UnreachableExpire.
-func (f *fakeRunMaintainer) PruneLoose(_ context.Context, _ string, expire string) error {
+func (f *fakeRunMaintainer) PruneLoose(_ context.Context, expire string) error {
 	f.requireLock(StepPrune)
 	if expire != UnreachableExpire {
 		return errors.New("unexpected prune expiry " + expire)
@@ -151,14 +152,14 @@ func (f *fakeRunMaintainer) PruneLoose(_ context.Context, _ string, expire strin
 }
 
 // CheckConnectivity checks the lock and returns the scripted report.
-func (f *fakeRunMaintainer) CheckConnectivity(context.Context, string) (FsckReport, error) {
+func (f *fakeRunMaintainer) CheckConnectivity(context.Context) (FsckReport, error) {
 	f.requireLock(StepFsck)
 	return f.fsck, nil
 }
 
 // ReadRecord returns the previous record, when a test set one. It is not
 // logged: these tests do not order it.
-func (f *fakeRunMaintainer) ReadRecord(context.Context, string) (Record, bool, error) {
+func (f *fakeRunMaintainer) ReadRecord(context.Context) (Record, bool, error) {
 	if f.previous == nil {
 		return Record{}, false, nil
 	}
@@ -166,7 +167,7 @@ func (f *fakeRunMaintainer) ReadRecord(context.Context, string) (Record, bool, e
 }
 
 // WriteRecord logs "record" and keeps a copy of record; it never fails.
-func (f *fakeRunMaintainer) WriteRecord(_ context.Context, _ string, record Record) error {
+func (f *fakeRunMaintainer) WriteRecord(_ context.Context, record Record) error {
 	f.calls = append(f.calls, "record")
 	f.written = &record
 	return nil
@@ -215,9 +216,9 @@ func runStepNames(steps []StepResult) []string {
 // success carries the end of the run, and the run lasts a positive time.
 func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 6000}, {LooseObjects: 0, Packs: 1}}}
-	service := NewRunService(repo, nil, &runTestClock{})
+	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
 
-	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{})
+	result, err := service.Run(context.Background(), RunOptions{})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -248,9 +249,9 @@ func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
 // and counted again, so After describes the repository after the prune.
 func TestRunServicePrunesRemainingLooseObjectsAndRecounts(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 900}, {LooseObjects: 500}, {LooseObjects: 12}}}
-	service := NewRunService(repo, nil, &runTestClock{})
+	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
 
-	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{Full: true})
+	result, err := service.Run(context.Background(), RunOptions{Full: true})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -281,7 +282,7 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 	}
 	for _, tc := range cases {
 		repo := &fakeRunMaintainer{stats: []ObjectStats{{Packs: 7}, {Packs: 4}}, orphans: tc.orphans}
-		result, err := NewRunService(repo, nil, &runTestClock{}).Run(context.Background(), t.TempDir(), RunOptions{})
+		result, err := NewRunService(t.TempDir(), repo, nil, &runTestClock{}).Run(context.Background(), RunOptions{})
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -297,7 +298,7 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 	// A failed repack leaves the pack directory alone; a failed removal
 	// fails the step like the repack itself.
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{}}, repackErr: errors.New("disk full")}
-	if _, err := NewRunService(repo, nil, &runTestClock{}).Run(context.Background(), t.TempDir(), RunOptions{}); err == nil {
+	if _, err := NewRunService(t.TempDir(), repo, nil, &runTestClock{}).Run(context.Background(), RunOptions{}); err == nil {
 		t.Fatal("expected the repack failure")
 	}
 	for _, call := range repo.calls {
@@ -306,7 +307,7 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 		}
 	}
 	repo = &fakeRunMaintainer{stats: []ObjectStats{{}}, orphansErr: errors.New("read pack directory: permission denied")}
-	result, err := NewRunService(repo, nil, &runTestClock{}).Run(context.Background(), t.TempDir(), RunOptions{})
+	result, err := NewRunService(t.TempDir(), repo, nil, &runTestClock{}).Run(context.Background(), RunOptions{})
 	if err == nil || result.Status != RunFailed {
 		t.Fatalf("expected a failed run, got err=%v status=%q", err, result.Status)
 	}
@@ -323,9 +324,9 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 func TestRunServiceLockBusyRunsNothing(t *testing.T) {
 	busy := errors.New("repository is busy")
 	repo := &fakeRunMaintainer{lockErr: busy, stats: []ObjectStats{{}}}
-	service := NewRunService(repo, nil, &runTestClock{})
+	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
 
-	_, err := service.Run(context.Background(), t.TempDir(), RunOptions{LockTimeout: time.Millisecond})
+	_, err := service.Run(context.Background(), RunOptions{LockTimeout: time.Millisecond})
 	if !errors.Is(err, busy) {
 		t.Fatalf("expected busy error, got %v", err)
 	}
@@ -345,9 +346,9 @@ func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
 		stats:     []ObjectStats{{LooseObjects: 10}},
 		previous:  &Record{Status: RunOK, LastSuccessAt: lastSuccess},
 	}
-	service := NewRunService(repo, nil, &runTestClock{})
+	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
 
-	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{})
+	result, err := service.Run(context.Background(), RunOptions{})
 	if err == nil || result.Status != RunFailed {
 		t.Fatalf("expected failure, got err=%v status=%q", err, result.Status)
 	}
@@ -373,9 +374,9 @@ func TestRunServiceFsckFailureIsReported(t *testing.T) {
 		stats: []ObjectStats{{LooseObjects: 1}, {}},
 		fsck:  FsckReport{OK: false, Output: "missing blob 1234"},
 	}
-	service := NewRunService(repo, nil, &runTestClock{})
+	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
 
-	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{Fsck: true})
+	result, err := service.Run(context.Background(), RunOptions{Fsck: true})
 	if !errors.Is(err, ErrFsckFailed) {
 		t.Fatalf("expected ErrFsckFailed, got %v", err)
 	}
@@ -397,9 +398,9 @@ func TestRunServiceFsckFailureIsReported(t *testing.T) {
 func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}, fsck: FsckReport{OK: true}}
 	sidecar := &fakeRunSidecar{m: repo, report: SidecarReport{Path: "/x/index.db", LogFrames: 3, CheckpointedFrames: 3, Optimized: true}}
-	service := NewRunService(repo, sidecar, &runTestClock{})
+	service := NewRunService(t.TempDir(), repo, sidecar, &runTestClock{})
 
-	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{DBPath: " /x/index.db ", Fsck: true})
+	result, err := service.Run(context.Background(), RunOptions{DBPath: " /x/index.db ", Fsck: true})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -422,9 +423,9 @@ func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
 func TestRunServiceSidecarSkippedIsNotAnError(t *testing.T) {
 	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}}
 	sidecar := &fakeRunSidecar{report: SidecarReport{Skipped: true, Reason: "database not found"}}
-	service := NewRunService(repo, sidecar, &runTestClock{})
+	service := NewRunService(t.TempDir(), repo, sidecar, &runTestClock{})
 
-	result, err := service.Run(context.Background(), t.TempDir(), RunOptions{DBPath: "/missing.db"})
+	result, err := service.Run(context.Background(), RunOptions{DBPath: "/missing.db"})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -440,8 +441,8 @@ func TestRunServiceSidecarSkippedIsNotAnError(t *testing.T) {
 // TestRunServiceRequiresRepoPath checks that a blank repository path is
 // refused.
 func TestRunServiceRequiresRepoPath(t *testing.T) {
-	service := NewRunService(&fakeRunMaintainer{}, nil, &runTestClock{})
-	if _, err := service.Run(context.Background(), "  ", RunOptions{}); err == nil {
+	service := NewRunService("  ", &fakeRunMaintainer{}, nil, &runTestClock{})
+	if _, err := service.Run(context.Background(), RunOptions{}); err == nil {
 		t.Fatal("expected an error for an empty repo path")
 	}
 }

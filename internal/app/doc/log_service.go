@@ -17,10 +17,11 @@ const DefaultLogPageLimit = 100
 //
 // Concurrency: see the package comment.
 type LogService struct {
-	store   ReadStore
-	decoder Decoder
-	hasher  Hasher
-	layout  domain.StreamLayout // flat or sharded
+	repoPath string // the repository store is bound to; only checked (see locate)
+	store    ReadStore
+	decoder  Decoder
+	hasher   Hasher
+	layout   domain.StreamLayout // flat or sharded
 }
 
 // LogOptions configures cursor-based pagination for LogService.LogPaginated.
@@ -42,13 +43,15 @@ type LogPage struct {
 	NextCursor string
 }
 
-// NewLogService builds a LogService over its ports; a layout that is not
-// valid falls back to sharded.
-func NewLogService(store ReadStore, decoder Decoder, hasher Hasher, layout domain.StreamLayout) *LogService {
-	return &LogService{store: store, decoder: decoder, hasher: hasher, layout: domain.NormalizeStreamLayout(layout)}
+// NewLogService builds a LogService bound to the repository at repoPath,
+// over its ports; store must be bound to the same repository. A layout that
+// is not valid falls back to sharded.
+func NewLogService(repoPath string, store ReadStore, decoder Decoder, hasher Hasher, layout domain.StreamLayout) *LogService {
+	return &LogService{repoPath: repoPath, store: store, decoder: decoder, hasher: hasher, layout: domain.NormalizeStreamLayout(layout)}
 }
 
-// Log returns the full transaction history for a document, head-first.
+// Log returns the full transaction history for a document of the repository
+// the service is bound to, head-first.
 //
 // Guarantees: one entry per transaction of the head chain, down to the root:
 // snapshots and tombstones end a replay, not a history. A store that walks
@@ -59,13 +62,13 @@ func NewLogService(store ReadStore, decoder Decoder, hasher Hasher, layout domai
 //
 // Time: O(b) | Space: O(b), where b is the bytes read: the head chain's
 // transactions when the store walks, every transaction file otherwise.
-func (s *LogService) Log(ctx context.Context, repoPath, collection, docID string) ([]LogEntry, error) {
-	repo, ref, err := locate(s.layout, repoPath, collection, docID, nil)
+func (s *LogService) Log(ctx context.Context, collection, docID string) ([]LogEntry, error) {
+	ref, err := locate(s.layout, s.repoPath, collection, docID, nil)
 	if err != nil {
 		return nil, err
 	}
 	never := func([]chain.Entry) bool { return false }
-	entries, err := chain.Load(ctx, NewChainSource(s.store, repo, ref.stream()), s.decoder, s.hasher, chain.LoadOptions{Until: never})
+	entries, err := chain.Load(ctx, NewChainSource(s.store, ref.stream()), s.decoder, s.hasher, chain.LoadOptions{Until: never})
 	if err != nil {
 		return nil, mapChainErr(err)
 	}
@@ -96,7 +99,7 @@ func (s *LogService) Log(ctx context.Context, repoPath, collection, docID string
 // Time: O(b) | Space: O(b), where b is the bytes read: the page's
 // transactions and its anchor when the store walks and the cursor names a
 // file, the whole stream otherwise.
-func (s *LogService) LogPaginated(ctx context.Context, repoPath, collection, docID string, opts LogOptions) (LogPage, error) {
+func (s *LogService) LogPaginated(ctx context.Context, collection, docID string, opts LogOptions) (LogPage, error) {
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = DefaultLogPageLimit
@@ -104,7 +107,7 @@ func (s *LogService) LogPaginated(ctx context.Context, repoPath, collection, doc
 	if limit == math.MaxInt {
 		limit-- // a resumed page links limit+1 entries (the anchor first)
 	}
-	repo, ref, err := locate(s.layout, repoPath, collection, docID, nil)
+	ref, err := locate(s.layout, s.repoPath, collection, docID, nil)
 	if err != nil {
 		return LogPage{}, err
 	}
@@ -113,7 +116,7 @@ func (s *LogService) LogPaginated(ctx context.Context, repoPath, collection, doc
 	if err != nil {
 		// The historical precedence: a missing document is reported before
 		// a malformed cursor.
-		head, headErr := s.store.LoadStreamHead(ctx, repo, streamPath)
+		head, headErr := s.store.LoadStreamHead(ctx, streamPath)
 		switch {
 		case headErr != nil:
 			return LogPage{}, headErr
@@ -123,11 +126,11 @@ func (s *LogService) LogPaginated(ctx context.Context, repoPath, collection, doc
 		return LogPage{}, err
 	}
 	if walker, ok := s.store.(StreamWalker); ok {
-		if page, done, err := s.pageLazy(ctx, walker, repo, streamPath, anchor, limit); err != nil || done {
+		if page, done, err := s.pageLazy(ctx, walker, streamPath, anchor, limit); err != nil || done {
 			return page, err
 		}
 	}
-	return s.pageFull(ctx, repo, streamPath, anchor, limit)
+	return s.pageFull(ctx, streamPath, anchor, limit)
 }
 
 // pageLazy cuts the page from a walk of the stream: from the head without a
@@ -144,7 +147,7 @@ func (s *LogService) LogPaginated(ctx context.Context, repoPath, collection, doc
 // Time: O(b) | Space: O(b), where b is the bytes of the blobs the walk
 // visits: the page's transactions and its anchor, and any visited out of
 // order.
-func (s *LogService) pageLazy(ctx context.Context, walker StreamWalker, repoPath, streamPath string, anchor logCursor, limit int) (LogPage, bool, error) {
+func (s *LogService) pageLazy(ctx context.Context, walker StreamWalker, streamPath string, anchor logCursor, limit int) (LogPage, bool, error) {
 	head, from, skip := "", "", 0
 	if anchor.TxHash != "" {
 		if anchor.Name == "" {
@@ -156,7 +159,7 @@ func (s *LogService) pageLazy(ctx context.Context, walker StreamWalker, repoPath
 	}
 	n := limit + skip
 	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Head: head, Until: func(entries []chain.Entry) bool { return len(entries) >= n }})
-	if err := walkChain(ctx, walker, repoPath, streamPath, WalkOptions{From: from}, f); err != nil {
+	if err := walkChain(ctx, walker, streamPath, WalkOptions{From: from}, f); err != nil {
 		return LogPage{}, false, mapChainErr(err)
 	}
 	if !f.Complete() {
@@ -176,8 +179,8 @@ func (s *LogService) pageLazy(ctx context.Context, walker StreamWalker, repoPath
 //
 // Time: O(b + h) | Space: O(b + h), where b is the bytes of the stream's
 // transactions and h the length of the head chain.
-func (s *LogService) pageFull(ctx context.Context, repoPath, streamPath string, anchor logCursor, limit int) (LogPage, error) {
-	index, head, err := loadStream(ctx, s.store, s.decoder, s.hasher, repoPath, streamPath)
+func (s *LogService) pageFull(ctx context.Context, streamPath string, anchor logCursor, limit int) (LogPage, error) {
+	index, head, err := loadStream(ctx, s.store, s.decoder, s.hasher, streamPath)
 	if err != nil {
 		return LogPage{}, err
 	}

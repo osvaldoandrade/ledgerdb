@@ -61,9 +61,8 @@ type versionEntry struct {
 // their keys.
 // Concurrency: owned by one integration, which holds the handle repo.
 type replayer struct {
-	store      *Store                // signing and history mode of the writes
+	store      *Store                // signing, history mode and repository of the writes
 	repo       *git.Repository       // the cached handle the integration holds
-	repoPath   string                // where `git commit-tree` runs for signed commits
 	trees      *treeReader           // decoded trees, shared by every write of the replay
 	tip        plumbing.Hash         // the last commit written
 	tipTree    plumbing.Hash         // the tree of tip
@@ -74,18 +73,18 @@ type replayer struct {
 	seen       map[string]struct{}   // the keys of conflicted
 }
 
-// newReplayer returns a replayer of the commits of s whose tip is remote.
+// newReplayer returns a replayer of the commits of s whose tip is remote;
+// its signed commits are written in the repository of s.
 //
 // Time: O(1) | Space: O(1).
-func (s *Store) newReplayer(repo *git.Repository, repoPath string, remote *object.Commit) *replayer {
+func (s *Store) newReplayer(repo *git.Repository, remote *object.Commit) *replayer {
 	return &replayer{
-		store:    s,
-		repo:     repo,
-		repoPath: repoPath,
-		trees:    newTreeReader(repo.Storer),
-		tip:      remote.Hash,
-		tipTree:  remote.TreeHash,
-		seen:     make(map[string]struct{}),
+		store:   s,
+		repo:    repo,
+		trees:   newTreeReader(repo.Storer),
+		tip:     remote.Hash,
+		tipTree: remote.TreeHash,
+		seen:    make(map[string]struct{}),
 	}
 }
 
@@ -298,7 +297,7 @@ func (rp *replayer) commitResolution(ctx context.Context, tree plumbing.Hash, tx
 // Time: O(1) | Space: O(1): one git process.
 func (rp *replayer) signedCommit(ctx context.Context, tree plumbing.Hash, txID string) (plumbing.Hash, error) {
 	parent := plumbing.NewHashReference(plumbing.ReferenceName(mainRefName), rp.tip)
-	hash, err := rp.store.writeSignedCommit(ctx, rp.repoPath, tree, parent, txID)
+	hash, err := rp.store.writeSignedCommit(ctx, tree, parent, txID)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}

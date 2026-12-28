@@ -22,11 +22,12 @@ type PatchService struct {
 	schema        SchemaValidator // nil: documents are not validated
 }
 
-// NewPatchService builds a PatchService over its ports; layout and
-// historyMode as in NewPutService.
-func NewPatchService(writeStore WriteStore, readStore ReadStore, canonicalizer Canonicalizer, encoder Encoder, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *PatchService {
+// NewPatchService builds a PatchService bound to the repository at
+// repoPath, over its ports; both stores must be bound to the same
+// repository. layout and historyMode as in NewPutService.
+func NewPatchService(repoPath string, writeStore WriteStore, readStore ReadStore, canonicalizer Canonicalizer, encoder Encoder, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *PatchService {
 	return &PatchService{
-		writer:        newWriter(writeStore, encoder, hasher, clock, idGen, layout, historyMode),
+		writer:        newWriter(repoPath, writeStore, encoder, hasher, clock, idGen, layout, historyMode),
 		readStore:     readStore,
 		canonicalizer: canonicalizer,
 		decoder:       decoder,
@@ -44,8 +45,8 @@ func (s *PatchService) WithSchemaValidator(validator SchemaValidator) *PatchServ
 }
 
 // Patch applies patch, JSON Patch operations, to the current version of the
-// document collection/docID of the repository at repoPath, and writes the
-// result.
+// document collection/docID of the repository the service is bound to, and
+// writes the result.
 //
 // Guarantees: the write is conditional on the head the patch was computed
 // from, in both history modes. In append mode one commit appends a PATCH
@@ -71,13 +72,13 @@ func (s *PatchService) WithSchemaValidator(validator SchemaValidator) *PatchServ
 // patcher and the validator, where m is the size of the document and the
 // patch, and r the cost of rebuild when the state entry cannot answer (zero
 // otherwise).
-func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID string, patch []byte) (PutResult, error) {
-	repo, ref, err := locate(s.layout, repoPath, collection, docID, required(patch))
+func (s *PatchService) Patch(ctx context.Context, collection, docID string, patch []byte) (PutResult, error) {
+	ref, err := locate(s.layout, s.repoPath, collection, docID, required(patch))
 	if err != nil {
 		return PutResult{}, err
 	}
 	streamPath := ref.stream()
-	head, err := s.readStore.LoadStreamHead(ctx, repo, streamPath)
+	head, err := s.readStore.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -85,7 +86,7 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 		return PutResult{}, ErrDocNotFound
 	}
 	statePath := ref.state()
-	doc, err := s.currentDoc(ctx, repo, streamPath, statePath, head)
+	doc, err := s.currentDoc(ctx, streamPath, statePath, head)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -100,7 +101,7 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 	if err != nil {
 		return PutResult{}, invalidInput(ErrInvalidPatch, err)
 	}
-	version, err := validateDocument(ctx, s.schema, repo, ref.collection, patched)
+	version, err := validateDocument(ctx, s.schema, ref.collection, patched)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -117,7 +118,7 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 		if err != nil {
 			return PutResult{}, err
 		}
-		return s.commit(ctx, repo, streamPath, statePath, head, &merge, &merge)
+		return s.commit(ctx, streamPath, statePath, head, &merge, &merge)
 	}
 	patchTx, err := s.seal(&tx)
 	if err != nil {
@@ -127,7 +128,7 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 	if err != nil {
 		return PutResult{}, err
 	}
-	return s.commit(ctx, repo, streamPath, statePath, head, &patchTx, &merge)
+	return s.commit(ctx, streamPath, statePath, head, &patchTx, &merge)
 }
 
 // currentDoc returns the document the patch applies to: the snapshot the
@@ -145,8 +146,8 @@ func (s *PatchService) Patch(ctx context.Context, repoPath, collection, docID st
 //
 // Time: O(s) | Space: O(s) when the state entry answers, where s is its
 // size; rebuild's otherwise.
-func (s *PatchService) currentDoc(ctx context.Context, repoPath, streamPath, statePath, head string) ([]byte, error) {
-	blob, err := s.readStore.LoadHeadTx(ctx, repoPath, statePath)
+func (s *PatchService) currentDoc(ctx context.Context, streamPath, statePath, head string) ([]byte, error) {
+	blob, err := s.readStore.LoadHeadTx(ctx, statePath)
 	if err != nil && !errors.Is(err, ErrDocNotFound) {
 		return nil, err
 	}
@@ -161,7 +162,7 @@ func (s *PatchService) currentDoc(ctx context.Context, repoPath, streamPath, sta
 			return tx.Snapshot, nil
 		}
 	}
-	doc, _, err := rebuild(ctx, s.readStore, s.decoder, s.hasher, s.patcher, repoPath, streamPath, head)
+	doc, _, err := rebuild(ctx, s.readStore, s.decoder, s.hasher, s.patcher, streamPath, head)
 	return doc, err
 }
 

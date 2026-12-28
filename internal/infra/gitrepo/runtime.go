@@ -14,13 +14,17 @@ import (
 // the git binary, the lock timeouts, the flush primitives of writes and the
 // hooks that only tests set.
 //
-// A composition root creates one per process with NewRuntime and makes every
-// Store, Maintainer and Inspector from it. Two values made from one runtime
-// that work on one path share one handle, and are put in line by it, exactly
-// as one process requires (see repoHandle); two runtimes on one path behave
-// like two processes. The state used to live in package variables, which
-// gave a store made anywhere in the process the same cache; a runtime makes
-// that sharing explicit and lets each test build the process it needs.
+// A composition root creates one per process with NewRuntime and makes from
+// it every Store, Maintainer and Inspector, each bound to one repository
+// path. Two values made from one runtime and bound to one path share one
+// handle, and are put in line by it, exactly as one process requires (see
+// repoHandle); two runtimes on one path behave like two processes. The
+// operations whose repository is an argument, not a bound path (Clone,
+// RestoreBundle, ForgetRepo, DetectStreamFormat, ResolveManifest), are
+// methods of the runtime itself. The state used to live in package
+// variables, which gave a store made anywhere in the process the same cache;
+// a runtime makes that sharing explicit and lets each test build the process
+// it needs.
 //
 // Invariants: a runtime comes from NewRuntime, which makes its maps and sets
 // its timeouts and flush primitives: in the zero value the first handle
@@ -35,8 +39,8 @@ import (
 // primitives and the hooks are plain fields: a test sets them before it
 // starts the operations that read them, and restores them with t.Cleanup.
 type Runtime struct {
-	// handles maps the absolute, cleaned path of a repository to its handle
-	// (see repoCacheKey).
+	// handles maps the path of a repository, as the stores were given it
+	// (the driver resolved it), to its handle (see repoCacheKey).
 	handles struct {
 		sync.Mutex
 		byPath map[string]*repoHandle
@@ -44,7 +48,8 @@ type Runtime struct {
 
 	// background makes writes schedule their pack compaction on a goroutine
 	// instead of running it inline (SetBackgroundCompaction); compactions
-	// is the registry of the scheduled ones (scheduleCompaction).
+	// is the registry of the scheduled ones, by repository path as given
+	// (scheduleCompaction).
 	background  atomic.Bool
 	compactions struct {
 		sync.Mutex
@@ -57,8 +62,8 @@ type Runtime struct {
 	// releases it (SetClosePackFilesWhenIdle).
 	closeIdle atomic.Bool
 
-	// fetchLocks maps a repository path to the *sync.Mutex that serializes
-	// its fetches (lockFetch).
+	// fetchLocks maps a repository path, as given, to the *sync.Mutex that
+	// serializes its fetches (lockFetch).
 	fetchLocks sync.Map
 
 	// versionCache holds the first `git version` that succeeded

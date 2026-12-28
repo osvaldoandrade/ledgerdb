@@ -29,8 +29,8 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // charBundlePayload is what the bundler of the archive file cases writes as
@@ -75,7 +75,7 @@ func charAssertErrIs(t *testing.T, err error, is ...error) {
 		{"ErrTruncateThresholdRequired", dr.ErrTruncateThresholdRequired},
 		{"ErrTruncateConfirmation", dr.ErrTruncateConfirmation},
 		{"ErrInvalidThreshold", dr.ErrInvalidThreshold},
-		{"paths.ErrRepoPathRequired", paths.ErrRepoPathRequired},
+		{"domain.ErrRepoPathRequired", domain.ErrRepoPathRequired},
 		{"chain.ErrDecode", chain.ErrDecode},
 		{"chain.ErrDuplicateHash", chain.ErrDuplicateHash},
 		{"chain.ErrCycle", chain.ErrCycle},
@@ -204,17 +204,20 @@ func charWriteRepo(t *testing.T) string {
 	return repoDir
 }
 
-// charBackupService builds the backup use case over files, with a bundler
-// that writes payload and no sidecar snapshotter.
-func charBackupService(payload []byte, files Files, clock dr.Clock) *dr.BackupService {
-	return dr.NewBackupService(&fakeBundler{payload: payload}, nil, files, clock, buildinfo.ResolvedVersion())
+// charBackupService builds the backup use case of the repository at
+// repoDir over files, which it binds to the same repository as a composition
+// root does, with a bundler that writes payload and no sidecar snapshotter.
+func charBackupService(repoDir string, payload []byte, files Files, clock dr.Clock) *dr.BackupService {
+	files.RepoPath = repoDir
+	return dr.NewBackupService(repoDir, &fakeBundler{payload: payload}, nil, files, clock, buildinfo.ResolvedVersion())
 }
 
 // charFailedBackup runs a backup that must fail over a previous archive and
 // checks what every failure guarantees: the zero result, the previous archive
 // untouched, no temporary file next to it and no staging directory left.
-// build makes the service from the repository and output directories of the
-// case; the error is returned for the caller to check. It isolates the
+// build makes the service, bound to the repository directory of the case,
+// from that directory and the output directory; the error is returned for
+// the caller to check. It isolates the
 // temporary directory (charIsolateTemp), so the test must not be parallel.
 //
 // Time: O(1), plus the backup of the fixed repository | Space: O(1).
@@ -227,7 +230,7 @@ func charFailedBackup(t *testing.T, ctx context.Context, opts dr.BackupOptions, 
 	charWriteFile(t, out, "previous archive")
 
 	opts.OutputPath = out
-	result, err := build(repoDir, outDir).Backup(ctx, repoDir, opts)
+	result, err := build(repoDir, outDir).Backup(ctx, opts)
 	if err == nil {
 		t.Fatal("expected the backup to fail")
 	}
@@ -266,16 +269,16 @@ func charIncompressible(n int) []byte {
 // then rename" contract the archive port keeps since S2.
 func TestCharBackupArchiveFileFailures(t *testing.T) {
 	clock := fakeClock{now: charClockTime}
-	small := func(files Files) *dr.BackupService {
-		return charBackupService([]byte(charBundlePayload), files, clock)
+	small := func(repoDir string, files Files) *dr.BackupService {
+		return charBackupService(repoDir, []byte(charBundlePayload), files, clock)
 	}
 
 	t.Run("temporary file cannot be created", func(t *testing.T) {
 		createErr := errors.New("no inodes left")
 		var gotDir, gotPattern, wantDir string
-		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(_, outDir string) *dr.BackupService {
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(repoDir, outDir string) *dr.BackupService {
 			wantDir = outDir
-			return small(Files{createTemp: func(dir, pattern string) (archiveFile, error) {
+			return small(repoDir, Files{createTemp: func(dir, pattern string) (archiveFile, error) {
 				gotDir, gotPattern = dir, pattern
 				return nil, createErr
 			}})
@@ -290,8 +293,8 @@ func TestCharBackupArchiveFileFailures(t *testing.T) {
 		// More incompressible data than the write buffer holds, so the
 		// buffer is flushed, and fails, while the bundle is being copied.
 		payload := charIncompressible(3 * archiveWriteBuffer)
-		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(string, string) *dr.BackupService {
-			return charBackupService(payload, Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = archiveWriteBuffer + 1 })}, clock)
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(repoDir, _ string) *dr.BackupService {
+			return charBackupService(repoDir, payload, Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = archiveWriteBuffer + 1 })}, clock)
 		})
 		charAssertErr(t, err, "archive repo.bundle: injected write failure: no space left on device")
 	})
@@ -299,24 +302,24 @@ func TestCharBackupArchiveFileFailures(t *testing.T) {
 	t.Run("write fails when the stream is flushed", func(t *testing.T) {
 		// A small archive reaches the file in one write, after the tar and
 		// gzip streams were finished in memory.
-		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(string, string) *dr.BackupService {
-			return small(Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = 64 })})
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(repoDir, _ string) *dr.BackupService {
+			return small(repoDir, Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.failWriteAfter = 64 })})
 		})
 		charAssertErr(t, err, "write backup archive: injected write failure: no space left on device")
 	})
 
 	t.Run("sync fails", func(t *testing.T) {
 		syncErr := errors.New("injected EIO on fsync")
-		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(string, string) *dr.BackupService {
-			return small(Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.syncErr = syncErr })})
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(repoDir, _ string) *dr.BackupService {
+			return small(repoDir, Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.syncErr = syncErr })})
 		})
 		charAssertErr(t, err, "sync backup archive: injected EIO on fsync", syncErr)
 	})
 
 	t.Run("close fails", func(t *testing.T) {
 		closeErr := errors.New("injected EDQUOT on close")
-		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(string, string) *dr.BackupService {
-			return small(Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.closeErr = closeErr })})
+		err := charFailedBackup(t, context.Background(), dr.BackupOptions{}, func(repoDir, _ string) *dr.BackupService {
+			return small(repoDir, Files{createTemp: faultyCreateTemp(func(f *faultyFile) { f.closeErr = closeErr })})
 		})
 		charAssertErr(t, err, "close backup archive: injected EDQUOT on close", closeErr)
 	})

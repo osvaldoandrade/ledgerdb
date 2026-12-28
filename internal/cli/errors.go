@@ -11,7 +11,6 @@ import (
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -130,7 +129,7 @@ var errorClasses = []errorClass{
 		&drapp.ErrIntegrityFailed,
 	}},
 	{code: ExitInvalid, kind: KindValidation, sentinels: []*error{
-		&paths.ErrRepoPathRequired,
+		&domain.ErrRepoPathRequired,
 		&repoapp.ErrRepoURLRequired,
 		&repoapp.ErrClonePathRequired,
 		&collectionapp.ErrCollectionRequired,

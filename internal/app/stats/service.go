@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -19,20 +18,25 @@ const (
 
 // Service computes the summary of `ledgerdb stats`.
 //
-// Invariants: built by NewService; it holds its two ports and nothing else.
+// Invariants: built by NewService; it holds the repository path it is bound
+// to and its two ports, and nothing else; the store is bound to the same
+// repository.
 // Concurrency: safe for concurrent use when its ports are; it adds no lock.
 type Service struct {
-	store   StatsStore
-	decoder Decoder
+	repoPath string
+	store    StatsStore
+	decoder  Decoder
 }
 
-// NewService returns a Service over store and decoder.
+// NewService returns a Service bound to the repository at repoPath, over a
+// store bound to the same repository and decoder. A blank repoPath is kept
+// as it is and refused by Stats.
 //
-// Requires: neither is nil; they are not checked here, so a nil port panics
-// at the first call that needs it.
+// Requires: neither port is nil; they are not checked here, so a nil port
+// panics at the first call that needs it.
 // Concurrency: safe from any goroutine.
-func NewService(store StatsStore, decoder Decoder) *Service {
-	return &Service{store: store, decoder: decoder}
+func NewService(repoPath string, store StatsStore, decoder Decoder) *Service {
+	return &Service{repoPath: repoPath, store: store, decoder: decoder}
 }
 
 // Options narrows what a Stats call looks at.
@@ -47,56 +51,55 @@ type Options struct {
 	SampleStreams int
 }
 
-// Stats sums up the repository at repoPath: its manifest and head as the
-// store loads them, its size on disk, git's object counts, the figures of
-// each collection (see CollectionStat and Options), and how far the local
-// main is ahead of and behind origin's main.
+// Stats sums up the repository the service is bound to: its manifest and
+// head as the store loads them, its size on disk, git's object counts, the
+// figures of each collection (see CollectionStat and Options), and how far
+// the local main is ahead of and behind origin's main.
 //
-// Guarantees: the store is asked in a fixed order, LoadStatus,
-// RepoDiskBytes, CountObjects, ListDocStreams, LoadStreamTxs for each
-// sampled stream (collections by name, streams in listing order),
-// AheadBehind, so the first step that fails decides the error. HasRemote is
-// always true, also without a remote: AheadBehind returns zeros both when
-// origin's main is missing and when the branches match, so Stats cannot
-// tell, and the renderer prints the zeros. That is kept on purpose, for
-// compatibility.
-// Errors: paths.ErrRepoPathRequired, or the error resolving the path,
-// before the store is reached; any port's error, unchanged; the context's
-// error when it ends while the streams are grouped or read. The result is
-// the zero value with any error.
+// Guarantees: the result names the bound path. The store is asked in a
+// fixed order, LoadStatus, RepoDiskBytes, CountObjects, ListDocStreams,
+// LoadStreamTxs for each sampled stream (collections by name, streams in
+// listing order), AheadBehind, so the first step that fails decides the
+// error. HasRemote is always true, also without a remote: AheadBehind
+// returns zeros both when origin's main is missing and when the branches
+// match, so Stats cannot tell, and the renderer prints the zeros. That is
+// kept on purpose, for compatibility.
+// Errors: domain.ErrRepoPathRequired for a blank bound path, before the
+// store is reached; any port's error, unchanged; the context's error when it
+// ends while the streams are grouped or read. The result is the zero value
+// with any error.
 // Concurrency: as safe as the ports; it keeps no state between calls.
 //
 // Time: O(n + c·log c + B) | Space: O(n + b), where n is the number of
 // streams ListDocStreams returns, c the number of collections, B the total
 // size of the tx files of the sampled streams and b the largest total size
 // of the tx files of one stream; plus what the ports cost.
-func (s *Service) Stats(ctx context.Context, repoPath string, opts Options) (Result, error) {
-	abs, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
+func (s *Service) Stats(ctx context.Context, opts Options) (Result, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return Result{}, err
 	}
-	status, err := s.store.LoadStatus(ctx, abs)
+	status, err := s.store.LoadStatus(ctx)
 	if err != nil {
 		return Result{}, err
 	}
 	res := Result{
-		RepoPath:    abs,
+		RepoPath:    s.repoPath,
 		Manifest:    status.Manifest,
 		HasManifest: status.HasManifest,
 		HasHead:     status.HasHead,
 		HeadHash:    status.HeadHash,
 		HasRemote:   true,
 	}
-	if res.DiskBytes, err = s.store.RepoDiskBytes(ctx, abs); err != nil {
+	if res.DiskBytes, err = s.store.RepoDiskBytes(ctx); err != nil {
 		return Result{}, err
 	}
-	if res.CountObjects, err = s.store.CountObjects(ctx, abs); err != nil {
+	if res.CountObjects, err = s.store.CountObjects(ctx); err != nil {
 		return Result{}, err
 	}
-	if res.Collections, err = s.collectionStats(ctx, abs, opts); err != nil {
+	if res.Collections, err = s.collectionStats(ctx, opts); err != nil {
 		return Result{}, err
 	}
-	if res.Ahead, res.Behind, err = s.store.AheadBehind(ctx, abs, localMain, originMain); err != nil {
+	if res.Ahead, res.Behind, err = s.store.AheadBehind(ctx, localMain, originMain); err != nil {
 		return Result{}, err
 	}
 	return res, nil
@@ -112,8 +115,8 @@ func (s *Service) Stats(ctx context.Context, repoPath string, opts Options) (Res
 // error, checked at every stream while grouping.
 //
 // Time: O(n + c·log c + B) | Space: O(n + b), as Stats.
-func (s *Service) collectionStats(ctx context.Context, repoPath string, opts Options) ([]CollectionStat, error) {
-	streams, err := s.store.ListDocStreams(ctx, repoPath)
+func (s *Service) collectionStats(ctx context.Context, opts Options) ([]CollectionStat, error) {
+	streams, err := s.store.ListDocStreams(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +132,7 @@ func (s *Service) collectionStats(ctx context.Context, repoPath string, opts Opt
 	}
 	out := make([]CollectionStat, 0, len(byName))
 	for _, name := range slices.Sorted(maps.Keys(byName)) {
-		stat, err := s.collectionStat(ctx, repoPath, name, byName[name], opts.SampleStreams)
+		stat, err := s.collectionStat(ctx, name, byName[name], opts.SampleStreams)
 		if err != nil {
 			return nil, err
 		}
@@ -150,7 +153,7 @@ func (s *Service) collectionStats(ctx context.Context, repoPath string, opts Opt
 //
 // Time: O(m + B) | Space: O(b), where m is len(streams) and B and b are as
 // in Stats, for this collection.
-func (s *Service) collectionStat(ctx context.Context, repoPath, name string, streams []string, sample int) (CollectionStat, error) {
+func (s *Service) collectionStat(ctx context.Context, name string, streams []string, sample int) (CollectionStat, error) {
 	stat := CollectionStat{Name: name, DocCount: len(streams)}
 	total := 0
 	for i, stream := range streams {
@@ -160,7 +163,7 @@ func (s *Service) collectionStat(ctx context.Context, repoPath, name string, str
 		if sample > 0 && i >= sample {
 			break
 		}
-		depth, last, err := s.streamDepth(ctx, repoPath, stream)
+		depth, last, err := s.streamDepth(ctx, stream)
 		if err != nil {
 			return CollectionStat{}, err
 		}
@@ -187,8 +190,8 @@ func (s *Service) collectionStat(ctx context.Context, repoPath, name string, str
 // each decode, so a cancellation during the read ends the call.
 //
 // Time: O(b) | Space: O(b), where b is the size of the stream's tx files.
-func (s *Service) streamDepth(ctx context.Context, repoPath, streamPath string) (int, int64, error) {
-	blobs, err := s.store.LoadStreamTxs(ctx, repoPath, streamPath)
+func (s *Service) streamDepth(ctx context.Context, streamPath string) (int, int64, error) {
+	blobs, err := s.store.LoadStreamTxs(ctx, streamPath)
 	if err != nil {
 		return 0, 0, err
 	}

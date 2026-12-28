@@ -22,11 +22,12 @@
 // continue from. Unique indexes are reported, not enforced: a duplicate key
 // is recorded in ledger_index_violations and never fails a sync.
 //
-// The package does no I/O itself. The repository (internal/infra/gitrepo),
-// the sidecar (internal/infra/sqliteindex), the codecs and the observers
-// (internal/infra/telemetry) are reached through the ports of ports.go, which
-// the composition roots, the CLI and the SDK, fill; the tests fill them with
-// fakes.
+// The package does no I/O itself. The repository (internal/infra/gitrepo,
+// bound to one repository), the sidecar (internal/infra/sqliteindex), the
+// codecs, the observers (internal/infra/telemetry) and the clock that times
+// a sync (internal/platform) are reached through the ports of ports.go,
+// which the composition roots, the CLI and the SDK, fill; the tests fill
+// them with fakes.
 //
 // Errors: the sentinels of errors.go can be matched with errors.Is. The CLI
 // prints their texts and maps them to exit codes, and a failed sync reports

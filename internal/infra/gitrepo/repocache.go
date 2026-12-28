@@ -23,8 +23,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
 )
 
-// repoHandle is a go-git repository bound to one path, shared by every store
-// of a runtime.
+// repoHandle is a go-git repository bound to one path, shared by every
+// store, maintainer and inspector of a runtime bound to that path.
 //
 // go-git decodes every pack index (.idx) into memory the first time it reads a
 // packed object, which made every call pay O(total objects in the repository);
@@ -60,6 +60,9 @@ type repoHandle struct {
 // by the caller. release must be called exactly once when the caller no
 // longer touches the repository or any object read through it.
 //
+// Requires: repoPath is spelled as every other caller on the repository
+// spells it (the path the driver resolved): the cache keys on the path as
+// given (repoCacheKey).
 // Guarantees: the handle sees the packs on disk as they are now: a handle
 // opened earlier reloads its pack indexes when the set of pack files changed
 // since its last operation (refreshPacks).
@@ -506,9 +509,11 @@ func fsStorageOf(repo *git.Repository) (*filesystem.Storage, bool) {
 // invalidateRepo drops the handle rt caches for repoPath. Use it after
 // replacing or deleting a repository directory (restore, re-clone).
 //
+// Requires: repoPath is spelled as the stores of the repository spell it:
+// another spelling of the same directory names no handle (repoCacheKey).
 // Guarantees: the next acquireRepo of the path opens the repository again;
-// the files the old handle kept open are closed. A path that has no cache key
-// (blank, or unresolvable) has no handle, and is ignored.
+// the files the old handle kept open are closed. A blank path has no cache
+// key, hence no handle, and is ignored.
 // Concurrency: takes the cache lock of rt for the lookup, then the handle's
 // mutex, so it waits for the operation in progress on the path; never both
 // at once.
@@ -535,27 +540,29 @@ func (rt *Runtime) invalidateRepo(repoPath string) {
 	handle.mu.Unlock()
 }
 
-// repoCacheKey returns the key of repoPath in the handle cache: the
-// absolute, cleaned path, trimmed of surrounding blanks.
+// repoCacheKey returns the key of repoPath in the handle cache: the path as
+// given.
 //
-// Guarantees: two spellings of one directory share a key when they resolve
-// to the same absolute path; symbolic links are not resolved, so a link and
-// its target are two keys, and two handles.
-// Errors: "open git repo: empty path" for a blank path; "open git repo: ..."
-// wrapping the error of filepath.Abs.
+// Guarantees: the key is repoPath itself, neither trimmed, resolved nor
+// cleaned, so two spellings of one directory are two keys, and two handles.
+// The driver resolves the path once (filepath.Abs, which also cleans it, and
+// keeps symbolic links), so the stores of one repository are given one
+// spelling and share one key: the absolute, cleaned path, the key the cache
+// computed itself before the drivers did. A link and its target stay two
+// keys.
+// Errors: "open git repo: empty path" for a blank path (white space only, as
+// strings.TrimSpace defines it): no repository is opened there, whatever
+// the working directory holds.
+// Why no resolution here: the adapter would otherwise ask for the working
+// directory on every operation; the driver does it once per command, request
+// or client.
 //
-// Time: O(l) | Space: O(l), where l is len(repoPath); a relative path costs
-// one getcwd.
+// Time: O(l) | Space: O(1), where l is len(repoPath): the blank check.
 func repoCacheKey(repoPath string) (string, error) {
-	repoPath = strings.TrimSpace(repoPath)
-	if repoPath == "" {
+	if strings.TrimSpace(repoPath) == "" {
 		return "", errors.New("open git repo: empty path")
 	}
-	abs, err := filepath.Abs(repoPath)
-	if err != nil {
-		return "", fmt.Errorf("open git repo: %w", err)
-	}
-	return filepath.Clean(abs), nil
+	return repoPath, nil
 }
 
 // storagePackStamp returns a cheap signature of the pack files on disk: name,

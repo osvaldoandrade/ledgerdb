@@ -30,9 +30,10 @@ type fetchResult struct {
 	tip plumbing.Hash
 }
 
-// fetchAndFastForward backs Store.Fetch: it fetches origin's main into its
-// remote-tracking ref, then fast-forwards local main to it when that cannot
-// discard anything. moved reports that local main moved.
+// fetchAndFastForward backs Store.Fetch: it fetches origin's main into the
+// remote-tracking ref of the repository of s, then fast-forwards local main
+// to it when that cannot discard anything. moved reports that local main
+// moved.
 //
 // Guarantees: local main moves only from nothing, or from an ancestor of
 // origin's main, to origin's main; diverged and unpublished local commits
@@ -45,15 +46,15 @@ type fetchResult struct {
 //
 // Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
 // transfers and d the commits relateHistories walks.
-func (s *Store) fetchAndFastForward(ctx context.Context, repoPath string) (fetchResult, bool, error) {
-	fetched, err := s.rt.fetchOriginMain(ctx, repoPath)
+func (s *Store) fetchAndFastForward(ctx context.Context) (fetchResult, bool, error) {
+	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath)
 	if err != nil || !fetched.hasOrigin || fetched.tip.IsZero() {
 		return fetched, false, err
 	}
-	moved, err := s.rt.fastForwardMain(ctx, repoPath, fetched.tip)
+	moved, err := s.rt.fastForwardMain(ctx, s.repoPath, fetched.tip)
 	if errors.Is(err, errStaleRepoView) {
-		s.rt.invalidateRepo(repoPath)
-		moved, err = s.rt.fastForwardMain(ctx, repoPath, fetched.tip)
+		s.rt.invalidateRepo(s.repoPath)
+		moved, err = s.rt.fastForwardMain(ctx, s.repoPath, fetched.tip)
 	}
 	return fetched, moved, err
 }
@@ -61,9 +62,10 @@ func (s *Store) fetchAndFastForward(ctx context.Context, repoPath string) (fetch
 // lockFetch takes the fetch lock of rt for the repository at repoPath and
 // returns the function that releases it.
 //
-// Guarantees: two fetches of one repository through rt never overlap. The
-// key is the cleaned absolute path (repoCacheKey), or repoPath as given when
-// it has none, so two spellings of one path share a lock.
+// Guarantees: two fetches of one repository through rt never overlap when
+// they spell its path alike. The key is repoPath as given, like the key of
+// the handle cache (repoCacheKey): the driver resolved the path once, so the
+// stores of one repository share a lock.
 // Concurrency: blocks until the lock is free. A lock lives as long as rt:
 // one mutex per repository ever fetched.
 // Why: concurrent fetches of the same objects write the same pack name, and
@@ -72,11 +74,7 @@ func (s *Store) fetchAndFastForward(ctx context.Context, repoPath string) (fetch
 //
 // Time: O(1), plus the wait | Space: O(1).
 func (rt *Runtime) lockFetch(repoPath string) func() {
-	key, err := repoCacheKey(repoPath)
-	if err != nil {
-		key = repoPath
-	}
-	value, _ := rt.fetchLocks.LoadOrStore(key, &sync.Mutex{})
+	value, _ := rt.fetchLocks.LoadOrStore(repoPath, &sync.Mutex{})
 	mu := value.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock

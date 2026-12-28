@@ -9,29 +9,29 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// ChainStore is the part of a read store the chain loader needs. ReadStore and
-// the read ports of maintenance, integrity and dr all satisfy it.
+// ChainStore is the part of a read store the chain loader needs, bound to
+// one repository like every store. ReadStore and the read ports of
+// maintenance, integrity and dr all satisfy it.
 type ChainStore interface {
 	// LoadStreamHead is ReadStore.LoadStreamHead.
-	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
+	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
 	// LoadStreamTxs is ReadStore.LoadStreamTxs.
-	LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]TxBlob, error)
+	LoadStreamTxs(ctx context.Context, streamPath string) ([]TxBlob, error)
 }
 
-// NewChainSource adapts store to chain.Source for one stream. The lazy walk is
-// used when store also implements StreamWalker; otherwise chain.Load reads the
-// whole stream.
+// NewChainSource adapts store to chain.Source for the stream at streamPath of
+// the repository store is bound to. The lazy walk is used when store also
+// implements StreamWalker; otherwise chain.Load reads the whole stream.
 //
 // Concurrency: the source keeps only its arguments, so it is as safe for
 // concurrent use as store.
-func NewChainSource(store ChainStore, repoPath, streamPath string) chain.Source {
-	return chainSource{store: store, repoPath: repoPath, streamPath: streamPath}
+func NewChainSource(store ChainStore, streamPath string) chain.Source {
+	return chainSource{store: store, streamPath: streamPath}
 }
 
 // chainSource is the chain.Source of the stream at streamPath of a store.
 type chainSource struct {
 	store      ChainStore
-	repoPath   string
 	streamPath string
 }
 
@@ -49,7 +49,7 @@ func (c chainSource) Walk(ctx context.Context, visit func(path string, data []by
 	if !ok {
 		return chain.ErrWalkUnsupported
 	}
-	return walker.WalkStreamTxs(ctx, c.repoPath, c.streamPath, WalkOptions{}, func(blob TxBlob) (bool, error) {
+	return walker.WalkStreamTxs(ctx, c.streamPath, WalkOptions{}, func(blob TxBlob) (bool, error) {
 		return visit(blob.Path, blob.Bytes)
 	})
 }
@@ -57,7 +57,7 @@ func (c chainSource) Walk(ctx context.Context, visit func(path string, data []by
 // Head returns the content hash of the transaction the stream's HEAD names,
 // "" when there is none, or the store's error as it is.
 func (c chainSource) Head(ctx context.Context) (string, error) {
-	return c.store.LoadStreamHead(ctx, c.repoPath, c.streamPath)
+	return c.store.LoadStreamHead(ctx, c.streamPath)
 }
 
 // All visits every transaction of the stream in the store's order, and stops
@@ -66,7 +66,7 @@ func (c chainSource) Head(ctx context.Context) (string, error) {
 // Time: O(b) | Space: O(b), where b is the bytes of the stream's
 // transactions, which the store loads at once.
 func (c chainSource) All(ctx context.Context, visit func(path string, data []byte) error) error {
-	blobs, err := c.store.LoadStreamTxs(ctx, c.repoPath, c.streamPath)
+	blobs, err := c.store.LoadStreamTxs(ctx, c.streamPath)
 	if err != nil {
 		return err
 	}
@@ -96,8 +96,8 @@ func (c chainSource) All(ctx context.Context, visit func(path string, data []byt
 // replayed (those since the newest self-contained one), b the bytes loaded
 // (those k when the store can walk, the whole stream otherwise) and d the
 // size of the document.
-func rebuild(ctx context.Context, store ChainStore, decoder Decoder, hasher Hasher, patcher Patcher, repoPath, streamPath, head string) ([]byte, chain.Entry, error) {
-	entries, err := chain.Load(ctx, NewChainSource(store, repoPath, streamPath), decoder, hasher, chain.LoadOptions{Head: head})
+func rebuild(ctx context.Context, store ChainStore, decoder Decoder, hasher Hasher, patcher Patcher, streamPath, head string) ([]byte, chain.Entry, error) {
+	entries, err := chain.Load(ctx, NewChainSource(store, streamPath), decoder, hasher, chain.LoadOptions{Head: head})
 	if err != nil {
 		return nil, chain.Entry{}, mapChainErr(err)
 	}
@@ -143,15 +143,15 @@ func rehydrateHead(ctx context.Context, entries []chain.Entry, patcher Patcher) 
 //
 // Time: O(b) | Space: O(b), where b is the bytes of the stream's
 // transactions.
-func loadStream(ctx context.Context, store ChainStore, decoder Decoder, hasher Hasher, repoPath, streamPath string) (*chain.Index, string, error) {
-	head, err := store.LoadStreamHead(ctx, repoPath, streamPath)
+func loadStream(ctx context.Context, store ChainStore, decoder Decoder, hasher Hasher, streamPath string) (*chain.Index, string, error) {
+	head, err := store.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return nil, "", err
 	}
 	if head == "" {
 		return nil, "", ErrDocNotFound
 	}
-	blobs, err := store.LoadStreamTxs(ctx, repoPath, streamPath)
+	blobs, err := store.LoadStreamTxs(ctx, streamPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -174,8 +174,8 @@ func loadStream(ctx context.Context, store ChainStore, decoder Decoder, hasher H
 // while it runs.
 //
 // Time: O(b) | Space: O(b), where b is the bytes of the blobs visited.
-func walkChain(ctx context.Context, walker StreamWalker, repoPath, streamPath string, opts WalkOptions, f *chain.Follow) error {
-	return walker.WalkStreamTxs(ctx, repoPath, streamPath, opts, func(blob TxBlob) (bool, error) {
+func walkChain(ctx context.Context, walker StreamWalker, streamPath string, opts WalkOptions, f *chain.Follow) error {
+	return walker.WalkStreamTxs(ctx, streamPath, opts, func(blob TxBlob) (bool, error) {
 		return f.Visit(blob.Path, blob.Bytes)
 	})
 }

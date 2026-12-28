@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -243,15 +244,15 @@ type charSource struct {
 }
 
 // ListCommitHashes logs the call and answers with list.
-func (s *charSource) ListCommitHashes(_ context.Context, repoPath, sinceHash string) ([]string, error) {
-	s.log.add("source.ListCommitHashes %s since=%q", repoPath, sinceHash)
+func (s *charSource) ListCommitHashes(_ context.Context, sinceHash string) ([]string, error) {
+	s.log.add("source.ListCommitHashes since=%q", sinceHash)
 	return s.list(sinceHash)
 }
 
 // CommitTxs logs the call, fails it when CommitTxs is scripted to, and
 // returns the commit's files, none for an unknown commit.
-func (s *charSource) CommitTxs(_ context.Context, repoPath, commitHash string) ([]CommitTx, error) {
-	s.log.add("source.CommitTxs %s %s", repoPath, commitHash)
+func (s *charSource) CommitTxs(_ context.Context, commitHash string) ([]CommitTx, error) {
+	s.log.add("source.CommitTxs %s", commitHash)
 	if err := s.failures.check("CommitTxs"); err != nil {
 		return nil, err
 	}
@@ -261,9 +262,9 @@ func (s *charSource) CommitTxs(_ context.Context, repoPath, commitHash string) (
 // StateTxsSince counts and logs the call, with the indexed state and the
 // limits it was given, and answers with state, which also gets the number
 // of the call, 1 for the first, so that a reset's second stream can differ.
-func (s *charSource) StateTxsSince(_ context.Context, repoPath string, indexed State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error) {
+func (s *charSource) StateTxsSince(_ context.Context, indexed State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error) {
 	s.stateCalls++
-	s.log.add("source.StateTxsSince %s indexed=%q/%q limits=%d/%d", repoPath, indexed.LastCommit, indexed.LastStateTree, limits.MaxTxs, limits.MaxBytes)
+	s.log.add("source.StateTxsSince indexed=%q/%q limits=%d/%d", indexed.LastCommit, indexed.LastStateTree, limits.MaxTxs, limits.MaxBytes)
 	return s.state(s.stateCalls, indexed, fn)
 }
 
@@ -282,8 +283,8 @@ type charSpecs struct {
 
 // ReadCollectionIndexes logs the call and returns the specs of collection
 // with err.
-func (r *charSpecs) ReadCollectionIndexes(_ context.Context, repoPath, collection string) ([]domain.IndexSpec, error) {
-	r.log.add("specs.ReadCollectionIndexes %s %s", repoPath, collection)
+func (r *charSpecs) ReadCollectionIndexes(_ context.Context, collection string) ([]domain.IndexSpec, error) {
+	r.log.add("specs.ReadCollectionIndexes %s", collection)
 	return r.specs[collection], r.err
 }
 
@@ -295,13 +296,14 @@ type charFetcher struct {
 }
 
 // Fetch logs the call and returns err.
-func (f *charFetcher) Fetch(_ context.Context, repoPath string) error {
-	f.log.add("fetcher.Fetch %s", repoPath)
+func (f *charFetcher) Fetch(_ context.Context) error {
+	f.log.add("fetcher.Fetch")
 	return f.err
 }
 
 // charSyncObserver logs the callbacks. The duration is measured with the
-// real clock, so only its sign is checked.
+// fixture's clock, which moves forward on every reading, so only its sign
+// is checked.
 type charSyncObserver struct {
 	t   *testing.T
 	log *charLog
@@ -392,8 +394,22 @@ func charBlobs(decoder mapDecoder, txs ...domain.Transaction) []CommitTx {
 	return blobs
 }
 
+// charClock is a Clock that moves forward one millisecond on every reading,
+// from the Unix epoch, so a sync always lasts a positive time.
+//
+// Concurrency: not safe for concurrent use; a sync reads it from one
+// goroutine.
+type charClock struct{ readings int64 }
+
+// Now returns the next instant.
+func (c *charClock) Now() time.Time {
+	c.readings++
+	return time.Unix(0, c.readings*int64(time.Millisecond))
+}
+
 // charFixture is one sync service on logged fakes, for one test or sub-test.
 type charFixture struct {
+	clock    *charClock
 	log      *charLog
 	store    *charStore
 	source   *charSource
@@ -406,13 +422,14 @@ type charFixture struct {
 }
 
 // newCharFixture builds the fixture: every fake logs to one charLog, and
-// the service has every port and the observer, which reports a negative
-// duration through t, but no spec reader: a test that wants one adds
-// f.specs with WithIndexSpecReader.
+// the service has every port, the clock and the observer, which reports a
+// negative duration through t, but no spec reader: a test that wants one
+// adds f.specs with WithIndexSpecReader.
 func newCharFixture(t *testing.T) *charFixture {
 	t.Helper()
 	log := &charLog{}
 	f := &charFixture{
+		clock:    &charClock{},
 		log:      log,
 		store:    newCharStore(log),
 		source:   &charSource{log: log, txs: map[string][]CommitTx{}},
@@ -422,7 +439,7 @@ func newCharFixture(t *testing.T) *charFixture {
 		decoder:  mapDecoder{txs: map[string]domain.Transaction{}},
 		observer: &charSyncObserver{t: t, log: log},
 	}
-	f.service = NewSyncService(f.fetcher, f.source, f.store, charCanon{}, f.decoder, f.patcher, testHasher{})
+	f.service = NewSyncService(f.fetcher, f.source, f.store, charCanon{}, f.decoder, f.patcher, testHasher{}, f.clock)
 	f.service.SetObserver(f.observer)
 	return f
 }
@@ -482,7 +499,7 @@ func TestCharSyncHistoryCallSequence(t *testing.T) {
 	)
 	f.store.state = State{LastCommit: "c0", LastStateTree: "s0"}
 
-	result, err := f.service.Sync(context.Background(), "the/repo", SyncOptions{Fetch: true})
+	result, err := f.service.Sync(context.Background(), SyncOptions{Fetch: true})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -491,18 +508,18 @@ func TestCharSyncHistoryCallSequence(t *testing.T) {
 		t.Fatalf("result = %+v, want %+v", result, wantResult)
 	}
 	charEqualLog(t, f.log.entries, []string{
-		"fetcher.Fetch the/repo",
+		"fetcher.Fetch",
 		"store.GetState",
-		`source.ListCommitHashes the/repo since="c0"`,
+		`source.ListCommitHashes since="c0"`,
 
 		"store.Begin",
-		"source.CommitTxs the/repo c1",
+		"source.CommitTxs c1",
 		"tx.EnsureCollection orders",
-		"specs.ReadCollectionIndexes the/repo orders",
+		"specs.ReadCollectionIndexes orders",
 		"tx.RefreshUniqueViolations orders [] full",
 		"tx.UpsertDoc orders/o1 put",
 		"tx.EnsureCollection users",
-		"specs.ReadCollectionIndexes the/repo users",
+		"specs.ReadCollectionIndexes users",
 		"tx.EnsureIndexes users [by_email(unique) by_org]",
 		"tx.RefreshUniqueViolations users [by_email(unique)] full",
 		"tx.UpsertDoc users/u1 put",
@@ -513,7 +530,7 @@ func TestCharSyncHistoryCallSequence(t *testing.T) {
 		"observer.OnTxApplied tx2 users/u1 put",
 
 		"store.Begin",
-		"source.CommitTxs the/repo c2",
+		"source.CommitTxs c2",
 		"tx.EnsureCollection users",
 		"tx.GetDoc users/u1",
 		"tx.UpsertDoc users/u1 patch",
@@ -571,7 +588,7 @@ func TestCharSyncStateCallSequence(t *testing.T) {
 		return snapshot, nil
 	}
 
-	result, err := f.service.Sync(context.Background(), "the/repo", SyncOptions{Mode: ModeState, StateBatchSize: 2})
+	result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState, StateBatchSize: 2})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -581,11 +598,11 @@ func TestCharSyncStateCallSequence(t *testing.T) {
 	}
 	charEqualLog(t, f.log.entries, []string{
 		"store.GetState",
-		`source.StateTxsSince the/repo indexed="c0"/"s0" limits=2/33554432`,
+		`source.StateTxsSince indexed="c0"/"s0" limits=2/33554432`,
 
 		"store.Begin",
 		"tx.EnsureCollection users",
-		"specs.ReadCollectionIndexes the/repo users",
+		"specs.ReadCollectionIndexes users",
 		"tx.EnsureIndexes users [by_email(unique)]",
 		"tx.RefreshUniqueViolations users [by_email(unique)] full",
 		"tx.UpsertDoc users/u1 put",
@@ -654,7 +671,7 @@ func TestCharSyncStoresOneRecordPerOperation(t *testing.T) {
 	all := []string{"c1", "c2", "c3", "c4", "c5"}
 	for _, s := range steps {
 		f.source.list = charCommits(all[s.batch-1])
-		if _, err := f.service.Sync(context.Background(), "repo", SyncOptions{}); err != nil {
+		if _, err := f.service.Sync(context.Background(), SyncOptions{}); err != nil {
 			t.Fatalf("sync of c%d: %v", s.batch, err)
 		}
 		got := f.store.collections["users"][s.doc]
@@ -697,12 +714,12 @@ func TestCharSyncTxErrors(t *testing.T) {
 		{name: "merge patch of a missing document", tx: mergePatch, want: ErrMissingDocument, reason: "missing_document", rollbacks: 1},
 		{name: "patch without a patcher", before: []domain.Transaction{seed}, tx: patch, want: ErrPatchUnsupported, reason: "patch_unsupported", rollbacks: 1,
 			arrange: func(f *charFixture) {
-				f.service = NewSyncService(nil, f.source, f.store, charCanon{}, f.decoder, nil, testHasher{})
+				f.service = NewSyncService(nil, f.source, f.store, charCanon{}, f.decoder, nil, testHasher{}, f.clock)
 				f.service.SetObserver(f.observer)
 			}},
 		{name: "merge patch without a patcher", before: []domain.Transaction{seed}, tx: mergePatch, want: ErrPatchUnsupported, reason: "patch_unsupported", rollbacks: 1,
 			arrange: func(f *charFixture) {
-				f.service = NewSyncService(nil, f.source, f.store, charCanon{}, f.decoder, nil, testHasher{})
+				f.service = NewSyncService(nil, f.source, f.store, charCanon{}, f.decoder, nil, testHasher{}, f.clock)
 				f.service.SetObserver(f.observer)
 			}},
 		{name: "patcher failure", before: []domain.Transaction{seed}, tx: patch, want: boom, reason: "other", rollbacks: 1,
@@ -711,7 +728,7 @@ func TestCharSyncTxErrors(t *testing.T) {
 			arrange: func(f *charFixture) { f.patcher.err = boom }},
 		{name: "canonicalizer failure", tx: charPut("tx1", 3, "users", "u9", `{`), want: boom, reason: "other", rollbacks: 1,
 			arrange: func(f *charFixture) {
-				f.service = NewSyncService(nil, f.source, f.store, charCanon{err: boom}, f.decoder, f.patcher, testHasher{})
+				f.service = NewSyncService(nil, f.source, f.store, charCanon{err: boom}, f.decoder, f.patcher, testHasher{}, f.clock)
 				f.service.SetObserver(f.observer)
 			}},
 		{name: "tx without id", tx: domain.Transaction{Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}, want: domain.ErrTxIDRequired, reason: "other", rollbacks: 1},
@@ -724,7 +741,7 @@ func TestCharSyncTxErrors(t *testing.T) {
 			if len(tc.before) > 0 {
 				f.source.list = charCommits("c0")
 				f.commit("c0", tc.before...)
-				if _, err := f.service.Sync(context.Background(), "repo", SyncOptions{}); err != nil {
+				if _, err := f.service.Sync(context.Background(), SyncOptions{}); err != nil {
 					t.Fatalf("arrange: %v", err)
 				}
 			}
@@ -737,7 +754,7 @@ func TestCharSyncTxErrors(t *testing.T) {
 			}
 			f.log.entries = nil
 
-			result, err := f.service.Sync(context.Background(), "repo", SyncOptions{})
+			result, err := f.service.Sync(context.Background(), SyncOptions{})
 			if err != tc.want {
 				t.Fatalf("Sync = %v, want the error %v itself", err, tc.want)
 			}
@@ -769,15 +786,15 @@ func TestCharSyncUndecodableTxFailsBeforeTheStoreIsWritten(t *testing.T) {
 	history := newCharFixture(t)
 	history.source.list = charCommits("c1")
 	history.source.txs["c1"] = garbage
-	result, err := history.service.Sync(context.Background(), "repo", SyncOptions{})
+	result, err := history.service.Sync(context.Background(), SyncOptions{})
 	if err == nil || err.Error() != "unknown tx" || result != (SyncResult{Commits: 1}) {
 		t.Fatalf("history: Sync = %+v, %v", result, err)
 	}
 	charEqualLog(t, history.log.entries, []string{
 		"store.GetState",
-		`source.ListCommitHashes repo since=""`,
+		`source.ListCommitHashes since=""`,
 		"store.Begin",
-		"source.CommitTxs repo c1",
+		"source.CommitTxs c1",
 		"tx.Rollback",
 		"observer.OnSyncDuration",
 		`observer.OnSyncError "" "other"`,
@@ -788,13 +805,13 @@ func TestCharSyncUndecodableTxFailsBeforeTheStoreIsWritten(t *testing.T) {
 		snapshot := StateTxsResult{HeadHash: "c1", StateHash: "s1"}
 		return snapshot, fn(StateBatch{HeadHash: "c1", StateHash: "s1", Txs: garbage, Last: true})
 	}
-	result, err = state.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+	result, err = state.service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 	if err == nil || err.Error() != "unknown tx" || result != (SyncResult{}) {
 		t.Fatalf("state: Sync = %+v, %v", result, err)
 	}
 	charEqualLog(t, state.log.entries, []string{
 		"store.GetState",
-		`source.StateTxsSince repo indexed=""/"" limits=2000/33554432`,
+		`source.StateTxsSince indexed=""/"" limits=2000/33554432`,
 		"observer.OnSyncDuration",
 		`observer.OnSyncError "" "other"`,
 	})
@@ -856,7 +873,7 @@ func TestCharSyncPortErrors(t *testing.T) {
 				f.specs.err = boom
 			}
 
-			result, err := f.service.Sync(context.Background(), "repo", SyncOptions{})
+			result, err := f.service.Sync(context.Background(), SyncOptions{})
 			if err == nil || err.Error() != tc.wantErr || !errors.Is(err, boom) {
 				t.Fatalf("Sync = %v, want %q wrapping the port's error", err, tc.wantErr)
 			}
@@ -918,7 +935,7 @@ func TestCharSyncStatePortErrors(t *testing.T) {
 		t.Run(tc.call, func(t *testing.T) {
 			f := arrange(t)
 			f.store.failures = charFailOn(tc.call, boom)
-			result, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+			result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 			if err == nil || err.Error() != tc.wantErr || !errors.Is(err, boom) {
 				t.Fatalf("Sync = %v, want %q wrapping the port's error", err, tc.wantErr)
 			}
@@ -932,24 +949,24 @@ func TestCharSyncStatePortErrors(t *testing.T) {
 		f := arrange(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		result, err := f.service.Sync(ctx, "repo", SyncOptions{Mode: ModeState})
+		result, err := f.service.Sync(ctx, SyncOptions{Mode: ModeState})
 		if err != context.Canceled || result != (SyncResult{}) || f.store.state != indexed {
 			t.Fatalf("Sync = %+v, %v; state = %+v", result, err, f.store.state)
 		}
 		charEqualLog(t, f.log.entries, []string{
-			"store.GetState", `source.StateTxsSince repo indexed="c1"/"s1" limits=2000/33554432`, "store.Begin", "tx.Rollback",
+			"store.GetState", `source.StateTxsSince indexed="c1"/"s1" limits=2000/33554432`, "store.Begin", "tx.Rollback",
 		})
 	})
 
 	// The same batch, with nothing failing.
 	f := arrange(t)
-	result, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+	result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 	want := SyncResult{Commits: 1, TxsApplied: 2, DocsUpserted: 2, Collections: 1, LastCommit: "c2", Batches: 1}
 	if err != nil || result != want {
 		t.Fatalf("Sync = %+v, %v; want %+v", result, err, want)
 	}
 	charEqualLog(t, f.log.entries, []string{
-		"store.GetState", `source.StateTxsSince repo indexed="c1"/"s1" limits=2000/33554432`,
+		"store.GetState", `source.StateTxsSince indexed="c1"/"s1" limits=2000/33554432`,
 		"store.Begin",
 		"tx.EnsureCollection users", "tx.UpsertDoc users/u1 put",
 		"tx.EnsureCollection users", "tx.GetDoc users/u1", "tx.UpsertDoc users/u1 merge",
@@ -961,7 +978,9 @@ func TestCharSyncStatePortErrors(t *testing.T) {
 // TestCharSyncMissingDependencies pins the guard of a service built without
 // one of its required ports: the error "missing dependencies", returned
 // before the fetch and before any port is called. The fetcher and the
-// patcher are optional and have errors of their own.
+// patcher are optional and have errors of their own; the clock is optional
+// too (without one the observer gets syncs of 0 seconds, and these services
+// have an observer).
 func TestCharSyncMissingDependencies(t *testing.T) {
 	log := &charLog{}
 	source := &charSource{log: log, list: charCommits()}
@@ -969,15 +988,15 @@ func TestCharSyncMissingDependencies(t *testing.T) {
 	fetcher := &charFetcher{log: log}
 	decoder := mapDecoder{}
 	for name, service := range map[string]*SyncService{
-		"no source":        NewSyncService(fetcher, nil, store, charCanon{}, decoder, nil, testHasher{}),
-		"no store":         NewSyncService(fetcher, source, nil, charCanon{}, decoder, nil, testHasher{}),
-		"no canonicalizer": NewSyncService(fetcher, source, store, nil, decoder, nil, testHasher{}),
-		"no decoder":       NewSyncService(fetcher, source, store, charCanon{}, nil, nil, testHasher{}),
-		"no hasher":        NewSyncService(fetcher, source, store, charCanon{}, decoder, nil, nil),
+		"no source":        NewSyncService(fetcher, nil, store, charCanon{}, decoder, nil, testHasher{}, nil),
+		"no store":         NewSyncService(fetcher, source, nil, charCanon{}, decoder, nil, testHasher{}, nil),
+		"no canonicalizer": NewSyncService(fetcher, source, store, nil, decoder, nil, testHasher{}, nil),
+		"no decoder":       NewSyncService(fetcher, source, store, charCanon{}, nil, nil, testHasher{}, nil),
+		"no hasher":        NewSyncService(fetcher, source, store, charCanon{}, decoder, nil, nil, nil),
 	} {
 		observer := &recordingObserver{}
 		service.SetObserver(observer)
-		result, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: true})
+		result, err := service.Sync(context.Background(), SyncOptions{Fetch: true})
 		if err == nil || err.Error() != "missing dependencies" || result != (SyncResult{}) {
 			t.Errorf("%s: Sync = %+v, %v", name, result, err)
 		}
@@ -989,9 +1008,9 @@ func TestCharSyncMissingDependencies(t *testing.T) {
 		t.Fatalf("a service without its dependencies called %q", log.entries)
 	}
 
-	// Without a fetcher and a patcher an ordinary sync works.
-	bare := NewSyncService(nil, source, store, charCanon{}, decoder, nil, testHasher{})
-	if _, err := bare.Sync(context.Background(), "repo", SyncOptions{}); err != nil {
+	// Without a fetcher, a patcher and a clock an ordinary sync works.
+	bare := NewSyncService(nil, source, store, charCanon{}, decoder, nil, testHasher{}, nil)
+	if _, err := bare.Sync(context.Background(), SyncOptions{}); err != nil {
 		t.Fatalf("sync without the optional ports: %v", err)
 	}
 }
@@ -1020,14 +1039,14 @@ func TestCharSyncHistoryResetRules(t *testing.T) {
 			name:       "idle",
 			list:       charCommits(),
 			wantResult: SyncResult{LastCommit: "c-old"},
-			wantCalls:  []string{"store.GetState", `source.ListCommitHashes repo since="c-old"`, "store.UniqueViolationCount"},
+			wantCalls:  []string{"store.GetState", `source.ListCommitHashes since="c-old"`, "store.UniqueViolationCount"},
 			wantState:  State{LastCommit: "c-old", LastStateTree: "s-old"},
 		},
 		{
 			name:      "commit not found, reset not allowed",
 			list:      func(string) ([]string, error) { return nil, rewritten },
 			wantErr:   rewritten,
-			wantCalls: []string{"store.GetState", `source.ListCommitHashes repo since="c-old"`},
+			wantCalls: []string{"store.GetState", `source.ListCommitHashes since="c-old"`},
 			wantState: State{LastCommit: "c-old", LastStateTree: "s-old"},
 		},
 		{
@@ -1035,7 +1054,7 @@ func TestCharSyncHistoryResetRules(t *testing.T) {
 			allowReset: true,
 			list:       func(string) ([]string, error) { return nil, boom },
 			wantErr:    boom,
-			wantCalls:  []string{"store.GetState", `source.ListCommitHashes repo since="c-old"`},
+			wantCalls:  []string{"store.GetState", `source.ListCommitHashes since="c-old"`},
 			wantState:  State{LastCommit: "c-old", LastStateTree: "s-old"},
 		},
 		{
@@ -1048,8 +1067,8 @@ func TestCharSyncHistoryResetRules(t *testing.T) {
 				return nil, nil
 			},
 			wantResult: SyncResult{Reset: true},
-			wantCalls: []string{"store.GetState", `source.ListCommitHashes repo since="c-old"`, "store.Reset",
-				`source.ListCommitHashes repo since=""`, "store.UniqueViolationCount"},
+			wantCalls: []string{"store.GetState", `source.ListCommitHashes since="c-old"`, "store.Reset",
+				`source.ListCommitHashes since=""`, "store.UniqueViolationCount"},
 		},
 		{
 			name:       "commit not found, reset allowed, second listing fails",
@@ -1061,7 +1080,7 @@ func TestCharSyncHistoryResetRules(t *testing.T) {
 				return nil, boom
 			},
 			wantErr:   boom,
-			wantCalls: []string{"store.GetState", `source.ListCommitHashes repo since="c-old"`, "store.Reset", `source.ListCommitHashes repo since=""`},
+			wantCalls: []string{"store.GetState", `source.ListCommitHashes since="c-old"`, "store.Reset", `source.ListCommitHashes since=""`},
 		},
 		{
 			name:       "commit not found, reset fails",
@@ -1069,7 +1088,7 @@ func TestCharSyncHistoryResetRules(t *testing.T) {
 			list:       func(string) ([]string, error) { return nil, ErrCommitNotFound },
 			resetErr:   boom,
 			wantErr:    boom,
-			wantCalls:  []string{"store.GetState", `source.ListCommitHashes repo since="c-old"`, "store.Reset"},
+			wantCalls:  []string{"store.GetState", `source.ListCommitHashes since="c-old"`, "store.Reset"},
 			wantState:  State{LastCommit: "c-old", LastStateTree: "s-old"},
 		},
 	}
@@ -1082,7 +1101,7 @@ func TestCharSyncHistoryResetRules(t *testing.T) {
 			if tc.resetErr != nil {
 				f.store.failures = charFailOn("Reset", tc.resetErr)
 			}
-			result, err := f.service.Sync(context.Background(), "repo", SyncOptions{AllowReset: tc.allowReset})
+			result, err := f.service.Sync(context.Background(), SyncOptions{AllowReset: tc.allowReset})
 			if err != tc.wantErr || result != tc.wantResult {
 				t.Fatalf("Sync = %+v, %v; want %+v, %v", result, err, tc.wantResult, tc.wantErr)
 			}
@@ -1117,7 +1136,7 @@ func TestCharSyncHistoryBatches(t *testing.T) {
 		for i, hash := range []string{"c1", "c2", "c3", "c4"} { // c5 holds no tx
 			f.commit(hash, charPut(fmt.Sprintf("tx%d", i+1), int64(i+1), "users", fmt.Sprintf("u%d", i+1), `{}`))
 		}
-		result, err := f.service.Sync(context.Background(), "repo", SyncOptions{BatchCommits: tc.batchCommits})
+		result, err := f.service.Sync(context.Background(), SyncOptions{BatchCommits: tc.batchCommits})
 		if err != nil {
 			t.Fatalf("BatchCommits %d: %v", tc.batchCommits, err)
 		}
@@ -1157,7 +1176,7 @@ func TestCharSyncStateResetRules(t *testing.T) {
 	}
 	old := State{LastCommit: "c-old", LastStateTree: "s-old"}
 	stateCall := func(indexed State) string {
-		return fmt.Sprintf(`source.StateTxsSince repo indexed=%q/%q limits=2000/33554432`, indexed.LastCommit, indexed.LastStateTree)
+		return fmt.Sprintf(`source.StateTxsSince indexed=%q/%q limits=2000/33554432`, indexed.LastCommit, indexed.LastStateTree)
 	}
 	applied := []string{"store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", `tx.SetState "c1" "s1"`, "tx.Commit"}
 
@@ -1254,7 +1273,7 @@ func TestCharSyncStateResetRules(t *testing.T) {
 			// Possible bug: the index was reset, and Reset is false.
 			wantResult: SyncResult{},
 			wantCalls: []string{"store.GetState", stateCall(old), "store.Reset", stateCall(State{}),
-				"store.GetState", `source.ListCommitHashes repo since=""`, "store.UniqueViolationCount"},
+				"store.GetState", `source.ListCommitHashes since=""`, "store.UniqueViolationCount"},
 		},
 	}
 	for _, tc := range cases {
@@ -1268,7 +1287,7 @@ func TestCharSyncStateResetRules(t *testing.T) {
 			if tc.resetErr != nil {
 				f.store.failures = charFailOn("Reset", tc.resetErr)
 			}
-			result, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState, AllowReset: tc.allowReset})
+			result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState, AllowReset: tc.allowReset})
 			if err != tc.wantErr || result != tc.wantResult {
 				t.Fatalf("Sync = %+v, %v; want %+v, %v", result, err, tc.wantResult, tc.wantErr)
 			}
@@ -1327,11 +1346,11 @@ func TestCharSyncStateBatchRules(t *testing.T) {
 				snapshot := StateTxsResult{HeadHash: tc.head, StateHash: tc.stateTree}
 				return snapshot, fn(StateBatch{HeadHash: tc.head, StateHash: tc.stateTree, Txs: txs, Last: tc.last})
 			}
-			result, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+			result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 			if err != nil || result != tc.want {
 				t.Fatalf("Sync = %+v, %v; want %+v", result, err, tc.want)
 			}
-			wantCalls := append([]string{"store.GetState", `source.StateTxsSince repo indexed="c1"/"s1" limits=2000/33554432`}, tc.wantCalls...)
+			wantCalls := append([]string{"store.GetState", `source.StateTxsSince indexed="c1"/"s1" limits=2000/33554432`}, tc.wantCalls...)
 			charEqualLog(t, f.log.entries, append(wantCalls, "store.UniqueViolationCount"))
 			if f.store.state != tc.wantState {
 				t.Fatalf("stored state = %+v, want %+v", f.store.state, tc.wantState)
@@ -1352,18 +1371,18 @@ func TestCharSyncStateBatchRules(t *testing.T) {
 func TestCharSyncStateModeEdges(t *testing.T) {
 	boom := errors.New("boom")
 	indexed := State{LastCommit: "c1", LastStateTree: "s1"}
-	const stateCall = `source.StateTxsSince repo indexed="c1"/"s1" limits=2000/33554432`
+	const stateCall = `source.StateTxsSince indexed="c1"/"s1" limits=2000/33554432`
 
 	t.Run("no main branch", func(t *testing.T) {
 		f := newCharFixture(t)
 		f.service.SetObserver(nil)
 		f.store.state = indexed
 		f.source.state = func(int, State, StateBatchFunc) (StateTxsResult, error) { return StateTxsResult{}, nil }
-		result, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState, Fetch: true})
+		result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState, Fetch: true})
 		if err != nil || result != (SyncResult{Fetched: true, LastCommit: "c1"}) {
 			t.Fatalf("Sync = %+v, %v", result, err)
 		}
-		charEqualLog(t, f.log.entries, []string{"fetcher.Fetch repo", "store.GetState", stateCall, "store.UniqueViolationCount"})
+		charEqualLog(t, f.log.entries, []string{"fetcher.Fetch", "store.GetState", stateCall, "store.UniqueViolationCount"})
 	})
 
 	t.Run("no state tree falls back to history", func(t *testing.T) {
@@ -1375,15 +1394,15 @@ func TestCharSyncStateModeEdges(t *testing.T) {
 		}
 		f.source.list = charCommits("c2")
 		f.commit("c2", charPut("tx1", 1, "users", "u1", `{}`))
-		result, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+		result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 		want := SyncResult{Commits: 1, TxsApplied: 1, DocsUpserted: 1, Collections: 1, LastCommit: "c2", Batches: 1}
 		if err != nil || result != want {
 			t.Fatalf("Sync = %+v, %v; want %+v", result, err, want)
 		}
 		charEqualLog(t, f.log.entries, []string{
 			"store.GetState", stateCall,
-			"store.GetState", `source.ListCommitHashes repo since="c1"`,
-			"store.Begin", "source.CommitTxs repo c2", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", `tx.SetState "c2" ""`, "tx.Commit",
+			"store.GetState", `source.ListCommitHashes since="c1"`,
+			"store.Begin", "source.CommitTxs c2", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", `tx.SetState "c2" ""`, "tx.Commit",
 			"store.UniqueViolationCount",
 		})
 	})
@@ -1400,7 +1419,7 @@ func TestCharSyncStateModeEdges(t *testing.T) {
 				}
 				return StateTxsResult{}, sourceErr
 			}
-			result, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+			result, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 			want := SyncResult{TxsApplied: 1, DocsUpserted: 1, Collections: 1, Batches: 1}
 			if err != sourceErr || result != want {
 				t.Fatalf("Sync = %+v, %v; want %+v, %v", result, err, want, sourceErr)
@@ -1416,7 +1435,7 @@ func TestCharSyncStateModeEdges(t *testing.T) {
 		for size, want := range map[int]string{0: "limits=2000/33554432", -7: "limits=2000/33554432", 1: "limits=1/33554432", 5000: "limits=5000/33554432"} {
 			f := newCharFixture(t)
 			f.source.state = func(int, State, StateBatchFunc) (StateTxsResult, error) { return StateTxsResult{}, nil }
-			if _, err := f.service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState, StateBatchSize: size}); err != nil {
+			if _, err := f.service.Sync(context.Background(), SyncOptions{Mode: ModeState, StateBatchSize: size}); err != nil {
 				t.Fatalf("size %d: %v", size, err)
 			}
 			if !strings.HasSuffix(f.log.entries[1], want) {
@@ -1470,20 +1489,20 @@ func TestCharSyncUniqueViolationBookkeeping(t *testing.T) {
 	}
 	arrange(with)
 	with.store.violations["left"] = map[string]int{"by_old": 3}
-	result, err := with.service.Sync(context.Background(), "repo", SyncOptions{})
+	result, err := with.service.Sync(context.Background(), SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	charEqualLog(t, refreshes(with.log.entries), []string{
-		"specs.ReadCollectionIndexes repo zebras",
+		"specs.ReadCollectionIndexes zebras",
 		"tx.EnsureIndexes zebras [by_tag(unique)]",
 		"tx.RefreshUniqueViolations zebras [by_tag(unique)] full",
-		"specs.ReadCollectionIndexes repo plain",
+		"specs.ReadCollectionIndexes plain",
 		"tx.RefreshUniqueViolations plain [] full",
-		"specs.ReadCollectionIndexes repo apes",
+		"specs.ReadCollectionIndexes apes",
 		"tx.EnsureIndexes apes [by_tag(unique)]",
 		"tx.RefreshUniqueViolations apes [by_tag(unique)] full",
-		"specs.ReadCollectionIndexes repo indexed",
+		"specs.ReadCollectionIndexes indexed",
 		"tx.EnsureIndexes indexed [by_tag]",
 		"tx.RefreshUniqueViolations indexed [] full",
 		"tx.RefreshUniqueViolations apes [by_tag(unique)] docs=[a1]",
@@ -1500,7 +1519,7 @@ func TestCharSyncUniqueViolationBookkeeping(t *testing.T) {
 	without := newCharFixture(t)
 	arrange(without)
 	without.store.violations["left"] = map[string]int{"by_old": 2}
-	result, err = without.service.Sync(context.Background(), "repo", SyncOptions{})
+	result, err = without.service.Sync(context.Background(), SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync without a spec reader: %v", err)
 	}
@@ -1531,7 +1550,7 @@ func TestCharSyncObserverProtocol(t *testing.T) {
 	failing.source.list = charCommits("c1", "c2")
 	failing.commit("c1", charPut("tx1", 1, "users", "u1", `{}`), charPut("tx2", 2, "users", "u2", `{}`))
 	failing.commit("c2", charPut("tx3", 3, "users", "u3", `{}`), charPatch("tx4", 4, "users", "missing", `[p]`))
-	if _, err := failing.service.Sync(context.Background(), "repo", SyncOptions{}); !errors.Is(err, ErrMissingDocument) {
+	if _, err := failing.service.Sync(context.Background(), SyncOptions{}); !errors.Is(err, ErrMissingDocument) {
 		t.Fatalf("Sync = %v", err)
 	}
 	charEqualLog(t, observed(failing.log.entries), []string{
@@ -1545,15 +1564,15 @@ func TestCharSyncObserverProtocol(t *testing.T) {
 
 	fetch := newCharFixture(t)
 	fetch.fetcher.err = errors.New("remote unreachable")
-	if _, err := fetch.service.Sync(context.Background(), "repo", SyncOptions{Fetch: true}); err != fetch.fetcher.err {
+	if _, err := fetch.service.Sync(context.Background(), SyncOptions{Fetch: true}); err != fetch.fetcher.err {
 		t.Fatalf("Sync = %v", err)
 	}
-	charEqualLog(t, fetch.log.entries, []string{"fetcher.Fetch repo", "observer.OnSyncDuration", `observer.OnSyncError "" "other"`})
+	charEqualLog(t, fetch.log.entries, []string{"fetcher.Fetch", "observer.OnSyncDuration", `observer.OnSyncError "" "other"`})
 
 	noFetcher := newCharFixture(t)
-	noFetcher.service = NewSyncService(nil, noFetcher.source, noFetcher.store, charCanon{}, noFetcher.decoder, nil, testHasher{})
+	noFetcher.service = NewSyncService(nil, noFetcher.source, noFetcher.store, charCanon{}, noFetcher.decoder, nil, testHasher{}, noFetcher.clock)
 	noFetcher.service.SetObserver(noFetcher.observer)
-	if _, err := noFetcher.service.Sync(context.Background(), "repo", SyncOptions{Fetch: true}); err != ErrFetchUnavailable {
+	if _, err := noFetcher.service.Sync(context.Background(), SyncOptions{Fetch: true}); err != ErrFetchUnavailable {
 		t.Fatalf("Sync = %v", err)
 	}
 	charEqualLog(t, noFetcher.log.entries, []string{"observer.OnSyncDuration", `observer.OnSyncError "" "fetch_unavailable"`})
@@ -1564,19 +1583,19 @@ func TestCharSyncObserverProtocol(t *testing.T) {
 	cancelled.commit("c1", charPut("tx1", 1, "users", "u1", `{}`))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	result, err := cancelled.service.Sync(ctx, "repo", SyncOptions{})
+	result, err := cancelled.service.Sync(ctx, SyncOptions{})
 	if err != context.Canceled || result != (SyncResult{Commits: 1}) {
 		t.Fatalf("Sync with a cancelled context = %+v, %v", result, err)
 	}
 	charEqualLog(t, cancelled.log.entries, []string{
-		"store.GetState", `source.ListCommitHashes repo since=""`, "store.Begin", "tx.Rollback",
+		"store.GetState", `source.ListCommitHashes since=""`, "store.Begin", "tx.Rollback",
 		"observer.OnSyncDuration", `observer.OnSyncError "" "canceled"`,
 	})
 
 	// With nothing to apply, the service itself never looks at the context.
 	idle := newCharFixture(t)
 	idle.source.list = charCommits()
-	if _, err := idle.service.Sync(ctx, "repo", SyncOptions{}); err != nil {
+	if _, err := idle.service.Sync(ctx, SyncOptions{}); err != nil {
 		t.Fatalf("idle sync with a cancelled context: %v", err)
 	}
 }

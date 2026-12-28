@@ -15,7 +15,7 @@ type fakeReader struct {
 }
 
 // ReadBlob returns the scripted bytes.
-func (f fakeReader) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]byte, error) {
+func (f fakeReader) ReadBlob(ctx context.Context, objectHash string) ([]byte, error) {
 	return f.data, nil
 }
 
@@ -44,8 +44,8 @@ func (f fakeHasher) SumHex(data []byte) string {
 // TestInspectRequiresHash checks that a blank object id fails with
 // ErrHashRequired, which the CLI reports as invalid input.
 func TestInspectRequiresHash(t *testing.T) {
-	service := NewService(fakeReader{}, fakeDecoder{}, fakeHasher{})
-	_, err := service.InspectBlob(context.Background(), "repo", " ")
+	service := NewService("repo", fakeReader{}, fakeDecoder{}, fakeHasher{})
+	_, err := service.InspectBlob(context.Background(), " ")
 	if !errors.Is(err, ErrHashRequired) {
 		t.Fatalf("expected ErrHashRequired, got %v", err)
 	}
@@ -54,8 +54,8 @@ func TestInspectRequiresHash(t *testing.T) {
 // TestInspectRejectsInvalidHash checks that an object id that is not 40
 // hexadecimal digits fails with ErrInvalidHash.
 func TestInspectRejectsInvalidHash(t *testing.T) {
-	service := NewService(fakeReader{}, fakeDecoder{}, fakeHasher{})
-	_, err := service.InspectBlob(context.Background(), "repo", "nope")
+	service := NewService("repo", fakeReader{}, fakeDecoder{}, fakeHasher{})
+	_, err := service.InspectBlob(context.Background(), "nope")
 	if !errors.Is(err, ErrInvalidHash) {
 		t.Fatalf("expected ErrInvalidHash, got %v", err)
 	}
@@ -66,9 +66,9 @@ func TestInspectRejectsInvalidHash(t *testing.T) {
 // transaction.
 func TestInspectReadsAndDecodes(t *testing.T) {
 	tx := domain.Transaction{TxID: "01HINSPECT", Op: domain.TxOpPut}
-	service := NewService(fakeReader{data: []byte("tx")}, fakeDecoder{tx: tx}, fakeHasher{sum: "hash"})
+	service := NewService("repo", fakeReader{data: []byte("tx")}, fakeDecoder{tx: tx}, fakeHasher{sum: "hash"})
 
-	result, err := service.InspectBlob(context.Background(), "repo", "8ab686eafeb1f44702738c8b0f24f2567c36da6d")
+	result, err := service.InspectBlob(context.Background(), "8ab686eafeb1f44702738c8b0f24f2567c36da6d")
 	if err != nil {
 		t.Fatalf("InspectBlob returned error: %v", err)
 	}

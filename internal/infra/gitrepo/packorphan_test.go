@@ -34,11 +34,11 @@ func packedRepoForGoGit(t *testing.T) (*Store, string, string, plumbing.Hash) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	writeDocs(t, ctx, store, repoDir, 3, "doc")
+	writeDocs(t, ctx, store, 3, "doc")
 	head, err := readRefValue(repoDir, plumbing.ReferenceName(mainRefName))
 	if err != nil || head.IsZero() {
 		t.Fatalf("main = %v, %v", head, err)
@@ -114,7 +114,7 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 	// and merges every pack into one, deleting the others.
 	compact := func(prefix string) {
 		t.Helper()
-		writeDocs(t, ctx, store, repoDir, 1, prefix)
+		writeDocs(t, ctx, store, 1, prefix)
 		packs, err := listPacks(packDir)
 		if err != nil {
 			t.Fatal(err)
@@ -242,14 +242,14 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var ids []string
 	write := func(id string) {
 		t.Helper()
-		writeDocs(t, ctx, store, repoDir, 1, id)
+		writeDocs(t, ctx, store, 1, id)
 		ids = append(ids, id+"-0")
 	}
 	held := "" // the pack whose .pack file compaction cannot delete
@@ -274,8 +274,8 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Compare names: held comes from the store's resolved path, and on macOS
-	// t.TempDir() is under /var, a symlink to /private/var.
+	// Compare names: held comes from the git directory the store opened, and
+	// on macOS t.TempDir() is under /var, a symlink to /private/var.
 	listed := false
 	for _, p := range packs {
 		listed = listed || filepath.Base(p.base) == filepath.Base(held)
@@ -302,7 +302,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	testRuntime.invalidateRepo(repoDir)
 	for _, id := range ids {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "users", id)
-		if head, err := store.LoadStreamHead(ctx, repoDir, stream); err != nil || head == "" {
+		if head, err := store.LoadStreamHead(ctx, stream); err != nil || head == "" {
 			t.Fatalf("%s lost: head=%q err=%v", id, head, err)
 		}
 	}
@@ -320,15 +320,15 @@ func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	docs := maintTestWriteDocs(t, store, repoDir, "orphans", 0, 30)
-	service := maintenanceapp.NewRunService(testRuntime.NewMaintainer(), nil, platform.RealClock{})
+	docs := maintTestWriteDocs(t, store, "orphans", 0, 30)
+	service := maintenanceapp.NewRunService(repoDir, testRuntime.NewMaintainer(repoDir), nil, platform.RealClock{})
 	// A first run consolidates the packs: the run under test has nothing to
 	// repack, so every file it removes is one it found without an index.
-	if result, err := service.Run(ctx, repoDir, maintenanceapp.RunOptions{}); err != nil || result.OrphanPacksRemoved != 0 {
+	if result, err := service.Run(ctx, maintenanceapp.RunOptions{}); err != nil || result.OrphanPacksRemoved != 0 {
 		t.Fatalf("first maintenance run: removed %d orphaned packs, err %v", result.OrphanPacksRemoved, err)
 	}
 
@@ -371,7 +371,7 @@ func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 	}
 	before := dirNames(t, packDir)
 
-	result, err := service.Run(ctx, repoDir, maintenanceapp.RunOptions{Fsck: true})
+	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
 	}

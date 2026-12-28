@@ -23,11 +23,12 @@ type RevertService struct {
 	schema        SchemaValidator // nil: documents are not validated
 }
 
-// NewRevertService builds a RevertService over its ports; layout and
-// historyMode as in NewPutService.
-func NewRevertService(readStore ReadStore, writeStore WriteStore, canonical Canonicalizer, encoder Encoder, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *RevertService {
+// NewRevertService builds a RevertService bound to the repository at
+// repoPath, over its ports; both stores must be bound to the same
+// repository. layout and historyMode as in NewPutService.
+func NewRevertService(repoPath string, readStore ReadStore, writeStore WriteStore, canonical Canonicalizer, encoder Encoder, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *RevertService {
 	return &RevertService{
-		writer:        newWriter(writeStore, encoder, hasher, clock, idGen, layout, historyMode),
+		writer:        newWriter(repoPath, writeStore, encoder, hasher, clock, idGen, layout, historyMode),
 		readStore:     readStore,
 		canonicalizer: canonical,
 		decoder:       decoder,
@@ -44,8 +45,8 @@ func (s *RevertService) WithSchemaValidator(validator SchemaValidator) *RevertSe
 	return s
 }
 
-// Revert restores the document collection/docID of the repository at
-// repoPath to what it was at the transaction opts names.
+// Revert restores the document collection/docID of the repository the
+// service is bound to, to what it was at the transaction opts names.
 //
 // Guarantees: every transaction stays in the stream; the restore is a new
 // transaction on top of the current head, written by PutService.Put (the
@@ -67,7 +68,7 @@ func (s *RevertService) WithSchemaValidator(validator SchemaValidator) *RevertSe
 // Time: O(b + k·d) | Space: O(b + d), plus the write's, where b is the bytes
 // read to find the target (see resolve), k the number of transactions
 // replayed and d the size of the document.
-func (s *RevertService) Revert(ctx context.Context, repoPath, collection, docID string, opts RevertOptions) (PutResult, error) {
+func (s *RevertService) Revert(ctx context.Context, collection, docID string, opts RevertOptions) (PutResult, error) {
 	id, hash := strings.TrimSpace(opts.TxID), strings.TrimSpace(opts.TxHash)
 	want := txRef{key: hash, byHash: true}
 	var check error
@@ -79,26 +80,27 @@ func (s *RevertService) Revert(ctx context.Context, repoPath, collection, docID 
 	case id != "":
 		want = txRef{key: id}
 	}
-	repo, ref, err := locate(s.layout, repoPath, collection, docID, check)
+	ref, err := locate(s.layout, s.repoPath, collection, docID, check)
 	if err != nil {
 		return PutResult{}, err
 	}
-	target, history, err := s.resolve(ctx, repo, ref.stream(), want)
+	target, history, err := s.resolve(ctx, ref.stream(), want)
 	if err != nil {
 		return PutResult{}, err
 	}
 	// The write is an ordinary put or delete: a service of the same ports,
-	// built on the stack.
+	// bound to the same repository (the writer carries it), built on the
+	// stack.
 	if target.Tx.Op == domain.TxOpDelete {
 		del := DeleteService{writer: s.writer, readStore: s.readStore, decoder: s.decoder}
-		return del.Delete(ctx, repo, ref.collection, ref.docID)
+		return del.Delete(ctx, ref.collection, ref.docID)
 	}
 	doc, _, err := rehydrateHead(ctx, history, s.patcher)
 	if err != nil {
 		return PutResult{}, err
 	}
 	put := PutService{writer: s.writer, canonicalizer: s.canonicalizer, schema: s.schema}
-	return put.Put(ctx, repo, ref.collection, ref.docID, doc)
+	return put.Put(ctx, ref.collection, ref.docID, doc)
 }
 
 // resolve finds the transaction want names in the stream at streamPath, and
@@ -119,13 +121,13 @@ func (s *RevertService) Revert(ctx context.Context, repoPath, collection, docID 
 // Time: O(b) | Space: O(b), where b is the bytes read: from the head to the
 // target's history when the walk answers, the whole stream (and what the
 // walk read) otherwise.
-func (s *RevertService) resolve(ctx context.Context, repoPath, streamPath string, want txRef) (chain.Entry, []chain.Entry, error) {
+func (s *RevertService) resolve(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, error) {
 	if walker, ok := s.readStore.(StreamWalker); ok {
-		if target, history, found, err := s.resolveLazy(ctx, walker, repoPath, streamPath, want); err != nil || found {
+		if target, history, found, err := s.resolveLazy(ctx, walker, streamPath, want); err != nil || found {
 			return target, history, err
 		}
 	}
-	return s.resolveFull(ctx, repoPath, streamPath, want)
+	return s.resolveFull(ctx, streamPath, want)
 }
 
 // resolveLazy is resolve over a walk of the stream from its head. found
@@ -140,7 +142,7 @@ func (s *RevertService) resolve(ctx context.Context, repoPath, streamPath string
 // Time: O(b + k·c) | Space: O(b), where b is the bytes of the blobs the walk
 // visits, k the number of entries linked and c the number of them that are
 // self-contained (the stop condition scans the entries at each of those).
-func (s *RevertService) resolveLazy(ctx context.Context, walker StreamWalker, repoPath, streamPath string, want txRef) (chain.Entry, []chain.Entry, bool, error) {
+func (s *RevertService) resolveLazy(ctx context.Context, walker StreamWalker, streamPath string, want txRef) (chain.Entry, []chain.Entry, bool, error) {
 	// Stop once the target is linked and the walk reached a tx replay can
 	// start from (the target itself when it is a snapshot or a tombstone).
 	until := func(entries []chain.Entry) bool {
@@ -155,7 +157,7 @@ func (s *RevertService) resolveLazy(ctx context.Context, walker StreamWalker, re
 		return false
 	}
 	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Until: until})
-	if err := walkChain(ctx, walker, repoPath, streamPath, WalkOptions{}, f); err != nil {
+	if err := walkChain(ctx, walker, streamPath, WalkOptions{}, f); err != nil {
 		return chain.Entry{}, nil, false, mapChainErr(err)
 	}
 	if !f.Complete() {
@@ -179,8 +181,8 @@ func (s *RevertService) resolveLazy(ctx context.Context, walker StreamWalker, re
 //
 // Time: O(b + n) | Space: O(b + n), where b is the bytes of the stream's
 // transactions and n their number.
-func (s *RevertService) resolveFull(ctx context.Context, repoPath, streamPath string, want txRef) (chain.Entry, []chain.Entry, error) {
-	index, _, err := loadStream(ctx, s.readStore, s.decoder, s.hasher, repoPath, streamPath)
+func (s *RevertService) resolveFull(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, error) {
+	index, _, err := loadStream(ctx, s.readStore, s.decoder, s.hasher, streamPath)
 	if err != nil {
 		return chain.Entry{}, nil, err
 	}

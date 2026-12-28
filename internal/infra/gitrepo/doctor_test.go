@@ -14,14 +14,15 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// doctorTestCommits writes count single-document commits and returns their
-// commit hashes, oldest first. Each is a put of a new document doctor/d<i>
+// doctorTestCommits writes count single-document commits through store, into
+// the repository it is bound to, and returns their commit hashes, oldest
+// first. Each is a put of a new document doctor/d<i>
 // (sharded layout) without a state entry, at timestamp i+1; a failed write
 // fails the test.
 //
 // Time: O(n·w) | Space: O(n), where n is count and w the cost of one write
 // through the store (PutTx).
-func doctorTestCommits(t *testing.T, store *Store, repoPath string, count int) []string {
+func doctorTestCommits(t *testing.T, store *Store, count int) []string {
 	t.Helper()
 	commits := make([]string, 0, count)
 	for i := 0; i < count; i++ {
@@ -34,7 +35,7 @@ func doctorTestCommits(t *testing.T, store *Store, repoPath string, count int) [
 			Snapshot:   []byte(fmt.Sprintf(`{"i":%d}`, i)),
 		}
 		stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-		result, err := store.PutTx(context.Background(), buildTxWrite(t, repoPath, stream, tx))
+		result, err := store.PutTx(context.Background(), buildTxWrite(t, stream, tx))
 		if err != nil {
 			t.Fatalf("PutTx: %v", err)
 		}
@@ -50,9 +51,10 @@ func doctorTestCommits(t *testing.T, store *Store, repoPath string, count int) [
 // is left out: it is always there), and no maintenance record.
 func TestInspectorCollectsLocalFacts(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := initFormatTestRepo(t), NewStore()
-	commits := doctorTestCommits(t, store, repoDir, 2)
-	if err := store.WriteManifest(ctx, repoDir, domain.Manifest{Version: 2, Name: "doc", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}); err != nil {
+	repoDir := initFormatTestRepo(t)
+	store := NewStore(repoDir)
+	commits := doctorTestCommits(t, store, 2)
+	if err := store.WriteManifest(ctx, domain.Manifest{Version: 2, Name: "doc", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
 	config, err := os.ReadFile(filepath.Join(repoDir, "config"))
@@ -73,7 +75,7 @@ func TestInspectorCollectsLocalFacts(t *testing.T) {
 		}
 	}
 
-	facts, err := testRuntime.NewInspector().Inspect(ctx, repoDir)
+	facts, err := testRuntime.NewInspector(repoDir).Inspect(ctx)
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
@@ -110,14 +112,15 @@ func TestInspectorCollectsLocalFacts(t *testing.T) {
 // does not have.
 func TestInspectorReportsBrokenMainRef(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := initFormatTestRepo(t), NewStore()
-	doctorTestCommits(t, store, repoDir, 1)
+	repoDir := initFormatTestRepo(t)
+	store := NewStore(repoDir)
+	doctorTestCommits(t, store, 1)
 	mainPath := filepath.Join(repoDir, "refs", "heads", "main")
 
 	if err := os.WriteFile(mainPath, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	facts, err := testRuntime.NewInspector().Inspect(ctx, repoDir)
+	facts, err := testRuntime.NewInspector(repoDir).Inspect(ctx)
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
@@ -128,7 +131,7 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 	if err := os.WriteFile(mainPath, []byte(strings.Repeat("e", 40)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	facts, err = testRuntime.NewInspector().Inspect(ctx, repoDir)
+	facts, err = testRuntime.NewInspector(repoDir).Inspect(ctx)
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
@@ -143,14 +146,14 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 // it; and that a directory that is not a repository is an error.
 func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
 	repoDir := newBareRepo(t)
-	facts, err := testRuntime.NewInspector().Inspect(context.Background(), repoDir)
+	facts, err := testRuntime.NewInspector(repoDir).Inspect(context.Background())
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
 	if facts.Main.Exists || facts.Main.Error != "" || facts.Manifest.Present || facts.GCAuto.Set {
 		t.Fatalf("unexpected facts for an empty repository: %+v", facts)
 	}
-	if _, err := testRuntime.NewInspector().Inspect(context.Background(), t.TempDir()); err == nil {
+	if _, err := testRuntime.NewInspector(t.TempDir()).Inspect(context.Background()); err == nil {
 		t.Fatal("expected an error for a directory that is not a repository")
 	}
 }
@@ -162,39 +165,40 @@ func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
 // ReadMainHead with and without main.
 func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := initFormatTestRepo(t), NewStore()
-	commits := doctorTestCommits(t, store, repoDir, 3)
-	inspector := testRuntime.NewInspector()
+	repoDir := initFormatTestRepo(t)
+	store := NewStore(repoDir)
+	commits := doctorTestCommits(t, store, 3)
+	inspector := testRuntime.NewInspector(repoDir)
 
-	remote, err := inspector.Remote(ctx, repoDir, commits[2])
+	remote, err := inspector.Remote(ctx, commits[2])
 	if err != nil || remote.Present {
 		t.Fatalf("no tracking ref expected, got %+v err=%v", remote, err)
 	}
 	if err := testRuntime.updateRefCAS(repoDir, refUpdate{Name: doctorTrackingRef, Expected: plumbing.ZeroHash, Next: plumbing.NewHash(commits[0])}); err != nil {
 		t.Fatalf("set tracking ref: %v", err)
 	}
-	remote, err = inspector.Remote(ctx, repoDir, commits[2])
+	remote, err = inspector.Remote(ctx, commits[2])
 	if err != nil || !remote.Present || remote.Ahead != 2 || remote.Behind != 0 {
 		t.Fatalf("expected 2 ahead, got %+v err=%v", remote, err)
 	}
-	remote, err = inspector.Remote(ctx, repoDir, commits[0])
+	remote, err = inspector.Remote(ctx, commits[0])
 	if err != nil || remote.Ahead != 0 || remote.Behind != 0 {
 		t.Fatalf("equal refs must compare without walking, got %+v err=%v", remote, err)
 	}
-	remote, err = inspector.Remote(ctx, repoDir, "")
+	remote, err = inspector.Remote(ctx, "")
 	if err != nil || !remote.LocalMissing {
 		t.Fatalf("missing local main must be reported, got %+v err=%v", remote, err)
 	}
 
-	lag, err := inspector.CommitsBehind(ctx, repoDir, commits[0], commits[2], 100)
+	lag, err := inspector.CommitsBehind(ctx, commits[0], commits[2], 100)
 	if err != nil || !lag.Found || lag.Commits != 2 || !lag.AncestorKnown {
 		t.Fatalf("expected 2 commits behind, got %+v err=%v", lag, err)
 	}
-	lag, err = inspector.CommitsBehind(ctx, repoDir, commits[0], commits[2], 1)
+	lag, err = inspector.CommitsBehind(ctx, commits[0], commits[2], 1)
 	if err != nil || lag.Found || !lag.Truncated {
 		t.Fatalf("expected a truncated walk, got %+v err=%v", lag, err)
 	}
-	lag, err = inspector.CommitsBehind(ctx, repoDir, strings.Repeat("d", 40), commits[2], 100)
+	lag, err = inspector.CommitsBehind(ctx, strings.Repeat("d", 40), commits[2], 100)
 	if err != nil || lag.AncestorKnown || lag.Found {
 		t.Fatalf("expected an unknown ancestor, got %+v err=%v", lag, err)
 	}
@@ -216,8 +220,9 @@ func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 // maintenance are ok.
 func TestDoctorServiceOnCraftedRepository(t *testing.T) {
 	ctx := context.Background()
-	repoDir, store := initFormatTestRepo(t), NewStore()
-	doctorTestCommits(t, store, repoDir, 1)
+	repoDir := initFormatTestRepo(t)
+	store := NewStore(repoDir)
+	doctorTestCommits(t, store, 1)
 	maintTestGarbage(t, repoDir, doctorapp.LooseObjectsWarn)
 	lock := filepath.Join(repoDir, "refs", "heads", "main.lock")
 	if err := os.WriteFile(lock, nil, 0o644); err != nil {
@@ -228,7 +233,7 @@ func TestDoctorServiceOnCraftedRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	report, err := doctorapp.NewService(testRuntime.NewInspector(), nil, doctorTestClock{}).Diagnose(ctx, repoDir, doctorapp.Options{})
+	report, err := doctorapp.NewService(repoDir, testRuntime.NewInspector(repoDir), nil, doctorTestClock{}).Diagnose(ctx, doctorapp.Options{})
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}

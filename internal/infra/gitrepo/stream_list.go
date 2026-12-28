@@ -18,7 +18,7 @@ import (
 )
 
 // ListDocStreams returns the path of every document stream on
-// refs/heads/main of the repository at repoPath, e.g.
+// refs/heads/main of the repository of s, e.g.
 // "documents/users/DOC_<hash>", sorted.
 //
 // Guarantees: nil, without error, for a repository without commits (or with
@@ -29,18 +29,18 @@ import (
 // Errors: ctx.Err() itself, checked before each collection and each entry;
 // the handle cache's; loadMainTree's; "read documents tree: <cause>"; "read
 // collection tree <name>: <cause>"; collectDocStreams'.
-// Concurrency: holds the handle of repoPath for the whole call, so it waits
-// for a maintenance run of the same runtime; it takes no repository lock, so
+// Concurrency: holds the handle of the repository for the whole call, so it
+// waits for a maintenance run of the same runtime; it takes no repository lock, so
 // writers and maintenance in other processes do not block it.
 //
 // Time: O(t + s·log s) | Space: O(s + w), where t is the number of entries
 // of the trees below documents/ down to the streams, s the number of
 // streams and w the size of the largest tree read.
-func (s *Store) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
+func (s *Store) ListDocStreams(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -116,10 +116,11 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, strea
 	return streams, nil
 }
 
-// ScanStreams implements integrity.StreamScanner. It resolves main once and
-// walks documents/ (and state/ when opts.IncludeState) in a single pass inside
-// one repository acquisition, instead of re-opening the repository and
-// re-resolving main twice per stream.
+// ScanStreams implements integrity.StreamScanner on the repository of s. It
+// resolves main once and walks documents/ (and state/ when
+// opts.IncludeState) in a single pass inside one repository acquisition,
+// instead of re-opening the repository and re-resolving main twice per
+// stream.
 //
 // With opts.Since, documents/ and state/ are compared with the trees of that
 // commit while descending: a subtree whose hash did not change is skipped
@@ -136,18 +137,19 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, strea
 // <since>: <cause>", for an opts.Since that resolves to no commit;
 // rootSubtrees' and descend's; fn's, as it is. Each comes with the zero
 // result.
-// Concurrency: holds the handle of repoPath for the whole scan, fn included,
-// so fn must not call back into the store of this runtime on repoPath.
+// Concurrency: holds the handle of the repository for the whole scan, fn
+// included, so fn must not call back into a store of this runtime bound to
+// the same path.
 //
 // Time: O(t + b) | Space: O(depth·w + B), where t is the number of tree
 // entries visited (only those of changed subtrees with opts.Since), b the
 // bytes of the streams delivered, depth that of the trees, w the size of the
 // largest tree read and B the bytes of the largest stream.
-func (s *Store) ScanStreams(ctx context.Context, repoPath string, opts integrityapp.ScanOptions, fn func(integrityapp.StreamData) error) (integrityapp.ScanResult, error) {
+func (s *Store) ScanStreams(ctx context.Context, opts integrityapp.ScanOptions, fn func(integrityapp.StreamData) error) (integrityapp.ScanResult, error) {
 	if err := ctx.Err(); err != nil {
 		return integrityapp.ScanResult{}, err
 	}
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return integrityapp.ScanResult{}, err
 	}

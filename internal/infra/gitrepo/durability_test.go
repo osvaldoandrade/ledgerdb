@@ -416,8 +416,8 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityFull)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityFull)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	// The state HEAD blob is the same in every write.
@@ -432,11 +432,11 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	}
 	testRuntime.invalidateRepo(repoDir)
 
-	put := newTestPutService(store, domain.HistoryModeAppend)
-	if _, err := put.Put(ctx, repoDir, "users", "u1", []byte(`{"ok":true}`)); err != nil {
+	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
+	if _, err := put.Put(ctx, "users", "u1", []byte(`{"ok":true}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	got, err := newTestGetService(store).Get(ctx, repoDir, "users", "u1")
+	got, err := newTestGetService(repoDir, store).Get(ctx, "users", "u1")
 	if err != nil || string(got.Payload) != `{"ok":true}` {
 		t.Fatalf("Get = %s, %v", got.Payload, err)
 	}
@@ -492,35 +492,38 @@ func TestObjectBatchDiscardAndRollback(t *testing.T) {
 	_ = dropped
 }
 
-// newDurabilityStore returns a store of testRuntime in the append history
-// mode with durability mode. An invalid mode is kept as it is: the store
-// fails at its first write (see TestPutTxRejectsInvalidDurability).
-func newDurabilityStore(mode domain.Durability) *Store {
-	return testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: mode})
+// newDurabilityStore returns a store of testRuntime bound to repoPath, in the
+// append history mode with durability mode. An invalid mode is kept as it
+// is: the store fails at its first write (see
+// TestPutTxRejectsInvalidDurability).
+func newDurabilityStore(repoPath string, mode domain.Durability) *Store {
+	return testRuntime.NewStore(repoPath, StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: mode})
 }
 
 // runDocLifecycle writes seven transactions through the real use cases, in
-// the append mode: a put and a patch of each of doc-0, doc-1 and doc-2 of
-// users, then a delete of doc-0. Fails the test with t.Fatalf on any error.
+// the append mode, into the repository store is bound to: a put and a patch
+// of each of doc-0, doc-1 and doc-2 of users, then a delete of doc-0. Fails
+// the test with t.Fatalf on any error.
 //
 // Time: O(k·w) | Space: O(1), where k is the seven writes and w the cost of
 // one write through store (PutTx).
-func runDocLifecycle(t *testing.T, ctx context.Context, store *Store, repoDir string) {
+func runDocLifecycle(t *testing.T, ctx context.Context, store *Store) {
 	t.Helper()
-	put := newTestPutService(store, domain.HistoryModeAppend)
-	patch := newTestPatchService(store, store, domain.HistoryModeAppend)
-	del := doc.NewDeleteService(store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
+	repoDir := store.repoPath
+	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
+	patch := newTestPatchService(repoDir, store, store, domain.HistoryModeAppend)
+	del := doc.NewDeleteService(repoDir, store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
 		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	for i := 0; i < 3; i++ {
 		id := fmt.Sprintf("doc-%d", i)
-		if _, err := put.Put(ctx, repoDir, "users", id, []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
+		if _, err := put.Put(ctx, "users", id, []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		if _, err := patch.Patch(ctx, repoDir, "users", id, []byte(`[{"op":"add","path":"/p","value":true}]`)); err != nil {
+		if _, err := patch.Patch(ctx, "users", id, []byte(`[{"op":"add","path":"/p","value":true}]`)); err != nil {
 			t.Fatalf("Patch: %v", err)
 		}
 	}
-	if _, err := del.Delete(ctx, repoDir, "users", "doc-0"); err != nil {
+	if _, err := del.Delete(ctx, "users", "doc-0"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 }
@@ -540,11 +543,11 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 			counter := installSyncCounter(t)
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := newDurabilityStore(mode)
-			if err := store.Init(ctx, repoDir); err != nil {
+			store := newDurabilityStore(repoDir, mode)
+			if err := store.Init(ctx); err != nil {
 				t.Fatal(err)
 			}
-			runDocLifecycle(t, ctx, store, repoDir)
+			runDocLifecycle(t, ctx, store)
 
 			gitFsck(t, repoDir, "--full", "--strict")
 			if left := stagedTempFiles(t, repoDir); len(left) != 0 {
@@ -555,7 +558,7 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 			if err != nil || strings.Count(string(reflog), "ledgerdb tx ") != writes {
 				t.Fatalf("expected %d reflog entries, got %q (%v)", writes, reflog, err)
 			}
-			got, err := newTestGetService(store).Get(ctx, repoDir, "users", "doc-1")
+			got, err := newTestGetService(repoDir, store).Get(ctx, "users", "doc-1")
 			if err != nil || string(got.Payload) != `{"n":1,"p":true}` {
 				t.Fatalf("Get = %s, %v", got.Payload, err)
 			}
@@ -587,8 +590,8 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityFull)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityFull)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	counter := installSyncCounter(t)
@@ -598,7 +601,7 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 
 	tx := domain.Transaction{TxID: "01HORDER", Timestamp: 1, Collection: "users", DocID: "o", Op: domain.TxOpPut, Snapshot: []byte(`{"o":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	write := buildTxWrite(t, repoDir, stream, tx)
+	write := buildTxWrite(t, stream, tx)
 	write.ExpectedStreamHead = doc.ExpectNoStream
 	if _, err := store.PutTx(ctx, write); err != nil {
 		t.Fatal(err)
@@ -620,8 +623,8 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityOrdered)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityOrdered)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	counter := installSyncCounter(t)
@@ -630,7 +633,7 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 	testRuntime.durability = counter.ops()
 	tx := domain.Transaction{TxID: "01HORDERED", Timestamp: 1, Collection: "users", DocID: "o", Op: domain.TxOpPut, Snapshot: []byte(`{"o":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); err != nil {
+	if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil {
 		t.Fatal(err)
 	}
 	switch {
@@ -653,13 +656,13 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 func TestPutTxRejectsInvalidDurability(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	if err := NewStore().Init(ctx, repoDir); err != nil {
+	if err := NewStore(repoDir).Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	store := newDurabilityStore("fsync-always")
+	store := newDurabilityStore(repoDir, "fsync-always")
 	tx := domain.Transaction{TxID: "01HDUR", Timestamp: 1, Collection: "users", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	_, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx))
+	_, err := store.PutTx(ctx, buildTxWrite(t, stream, tx))
 	if !errors.Is(err, domain.ErrInvalidDurability) || !strings.Contains(err.Error(), "fsync-always") {
 		t.Fatalf("expected ErrInvalidDurability naming the value, got %v", err)
 	}
@@ -683,8 +686,8 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 	counter := installSyncCounter(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := testRuntime.NewStore(StoreOptions{SignCommits: true, Durability: domain.DurabilityFull})
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := testRuntime.NewStore(repoDir, StoreOptions{SignCommits: true, Durability: domain.DurabilityFull})
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for _, kv := range [][2]string{{"gpg.format", "ssh"}, {"user.signingkey", key}} {
@@ -695,7 +698,7 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 
 	tx := domain.Transaction{TxID: "01HSIGNED", Timestamp: 1, Collection: "users", DocID: "s", Op: domain.TxOpPut, Snapshot: []byte(`{"s":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	res, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx))
+	res, err := store.PutTx(ctx, buildTxWrite(t, stream, tx))
 	if err != nil {
 		t.Fatalf("PutTx (signed): %v", err)
 	}
@@ -738,8 +741,8 @@ func BenchmarkPutTxDurability(b *testing.B) {
 func benchmarkPutTx(b *testing.B, mode domain.Durability, size int) {
 	ctx := context.Background()
 	repoDir := b.TempDir()
-	store := newDurabilityStore(mode)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, mode)
+	if err := store.Init(ctx); err != nil {
 		b.Fatal(err)
 	}
 	payload := benchmarkPayload(size)
@@ -754,7 +757,7 @@ func benchmarkPutTx(b *testing.B, mode domain.Durability, size int) {
 			DocID: fmt.Sprintf("doc-%d", i), Op: domain.TxOpPut, Snapshot: canonical,
 		}
 		stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-		write := buildTxWrite(b, repoDir, stream, tx)
+		write := buildTxWrite(b, stream, tx)
 		write.StatePath = domain.StatePath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 		write.StateTxBytes = write.TxBytes
 		write.StateTxHash = write.TxHash

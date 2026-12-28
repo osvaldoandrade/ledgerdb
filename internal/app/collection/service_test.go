@@ -34,7 +34,7 @@ type fakeCollectionStore struct {
 
 // WriteSchema keeps the call's collection, schema and indexes, and returns
 // err.
-func (f *fakeCollectionStore) WriteSchema(ctx context.Context, repoPath, collection string, schema []byte, indexes []domain.IndexSpec) error {
+func (f *fakeCollectionStore) WriteSchema(ctx context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error {
 	f.collection = collection
 	f.schema = schema
 	f.indexes = indexes
@@ -55,8 +55,8 @@ func (f fakeSchemaValidator) Validate(ctx context.Context, schema []byte) error 
 // TestServiceRequiresName checks that a blank collection name is
 // ErrCollectionRequired.
 func TestServiceRequiresName(t *testing.T) {
-	service := NewService(&fakeCollectionStore{}, &fakeSchemaSource{}, fakeSchemaValidator{})
-	err := service.Apply(context.Background(), "repo", " ", "schema.json", nil)
+	service := NewService("repo", &fakeCollectionStore{}, &fakeSchemaSource{}, fakeSchemaValidator{})
+	err := service.Apply(context.Background(), " ", "schema.json", nil)
 	if !errors.Is(err, ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
@@ -66,8 +66,8 @@ func TestServiceRequiresName(t *testing.T) {
 // component, users/../etc here, is ErrInvalidCollectionName: the name
 // becomes a directory under collections/, which it must not escape.
 func TestServiceRejectsInvalidName(t *testing.T) {
-	service := NewService(&fakeCollectionStore{}, &fakeSchemaSource{}, fakeSchemaValidator{})
-	err := service.Apply(context.Background(), "repo", "users/../etc", "schema.json", nil)
+	service := NewService("repo", &fakeCollectionStore{}, &fakeSchemaSource{}, fakeSchemaValidator{})
+	err := service.Apply(context.Background(), "users/../etc", "schema.json", nil)
 	if !errors.Is(err, ErrInvalidCollectionName) {
 		t.Fatalf("expected ErrInvalidCollectionName, got %v", err)
 	}
@@ -76,8 +76,8 @@ func TestServiceRejectsInvalidName(t *testing.T) {
 // TestServiceRequiresSchemaPath checks that a blank schema path is
 // ErrSchemaPathRequired.
 func TestServiceRequiresSchemaPath(t *testing.T) {
-	service := NewService(&fakeCollectionStore{}, &fakeSchemaSource{}, fakeSchemaValidator{})
-	err := service.Apply(context.Background(), "repo", "users", " ", nil)
+	service := NewService("repo", &fakeCollectionStore{}, &fakeSchemaSource{}, fakeSchemaValidator{})
+	err := service.Apply(context.Background(), "users", " ", nil)
 	if !errors.Is(err, ErrSchemaPathRequired) {
 		t.Fatalf("expected ErrSchemaPathRequired, got %v", err)
 	}
@@ -86,8 +86,8 @@ func TestServiceRequiresSchemaPath(t *testing.T) {
 // TestServiceValidatesJSON checks that a schema file that is not JSON is
 // ErrSchemaInvalidJSON.
 func TestServiceValidatesJSON(t *testing.T) {
-	service := NewService(&fakeCollectionStore{}, &fakeSchemaSource{data: []byte("{")}, fakeSchemaValidator{})
-	err := service.Apply(context.Background(), "repo", "users", "schema.json", nil)
+	service := NewService("repo", &fakeCollectionStore{}, &fakeSchemaSource{data: []byte("{")}, fakeSchemaValidator{})
+	err := service.Apply(context.Background(), "users", "schema.json", nil)
 	if !errors.Is(err, ErrSchemaInvalidJSON) {
 		t.Fatalf("expected ErrSchemaInvalidJSON, got %v", err)
 	}
@@ -98,8 +98,8 @@ func TestServiceValidatesJSON(t *testing.T) {
 // name dropped, and the list sorted by name.
 func TestServiceNormalizesIndexes(t *testing.T) {
 	store := &fakeCollectionStore{}
-	service := NewService(store, &fakeSchemaSource{data: []byte(`{"type":"object"}`)}, fakeSchemaValidator{})
-	err := service.Apply(context.Background(), "repo", "users", "schema.json", []domain.IndexSpec{
+	service := NewService("repo", store, &fakeSchemaSource{data: []byte(`{"type":"object"}`)}, fakeSchemaValidator{})
+	err := service.Apply(context.Background(), "users", "schema.json", []domain.IndexSpec{
 		{Name: " ", Fields: []string{"email"}},
 		{Name: "role", Fields: []string{"role"}},
 		{Name: "email", Fields: []string{"email"}},
@@ -121,8 +121,8 @@ func TestServiceNormalizesIndexes(t *testing.T) {
 // composite spec reach the store as given.
 func TestServiceAcceptsCompositeUnique(t *testing.T) {
 	store := &fakeCollectionStore{}
-	service := NewService(store, &fakeSchemaSource{data: []byte(`{"type":"object"}`)}, fakeSchemaValidator{})
-	err := service.Apply(context.Background(), "repo", "users", "schema.json", []domain.IndexSpec{
+	service := NewService("repo", store, &fakeSchemaSource{data: []byte(`{"type":"object"}`)}, fakeSchemaValidator{})
+	err := service.Apply(context.Background(), "users", "schema.json", []domain.IndexSpec{
 		{Name: "by_email", Fields: []string{"email"}, Unique: true},
 		{Name: "by_org_status", Fields: []string{"org_id", "status"}},
 	})
@@ -142,9 +142,9 @@ func TestServiceAcceptsCompositeUnique(t *testing.T) {
 // returned, so a schema the document validation cannot compile is refused.
 func TestServiceRunsSchemaValidator(t *testing.T) {
 	validatorErr := errors.New("invalid schema")
-	service := NewService(&fakeCollectionStore{}, &fakeSchemaSource{data: []byte(`{"type":"object"}`)}, fakeSchemaValidator{err: validatorErr})
+	service := NewService("repo", &fakeCollectionStore{}, &fakeSchemaSource{data: []byte(`{"type":"object"}`)}, fakeSchemaValidator{err: validatorErr})
 
-	err := service.Apply(context.Background(), "repo", "users", "schema.json", nil)
+	err := service.Apply(context.Background(), "users", "schema.json", nil)
 	if !errors.Is(err, validatorErr) {
 		t.Fatalf("expected validator error, got %v", err)
 	}

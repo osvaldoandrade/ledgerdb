@@ -10,11 +10,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 )
 
-// The document use cases are built as the SDK builds them (core.Repo), on a
-// store with the settings of cfg and with its stream layout and history
-// mode; put, patch and revert validate the documents of the collections
-// that enforce their schema. Repo's methods take a pointer, hence the local
-// variable.
+// The document use cases are built as the SDK builds them (core.Repo),
+// bound to the repository of cfg, on a store with the settings of cfg and
+// with its stream layout and history mode; put, patch and revert validate
+// the documents of the collections that enforce their schema. Repo's methods
+// take a pointer, hence the local variable.
 
 // PutService implements cli.Documents: `doc put` in the repository of cfg.
 //
@@ -67,31 +67,34 @@ func (p *Process) LogService(cfg cli.Config) *docapp.LogService {
 	return repo.LogService(cfg.StreamLayout)
 }
 
-// CollectionService implements cli.Collections: `collection apply` on the
-// store of cfg, which is also the policy store of its --enforce-schema.
+// CollectionService implements cli.Collections: `collection apply` of the
+// repository of cfg, on a store of cfg, which is also the policy store of
+// its --enforce-schema.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) CollectionService(cfg cli.Config) (*collectionapp.Service, collectionapp.PolicyStore) {
 	store := p.repo(cfg).Store
-	return collectionService(store), store
+	return collectionService(cfg.RepoPath, store), store
 }
 
 // MigrateService implements cli.Collections: the migrations of the
 // repository of cfg, read from its migrations directory and applied as
-// collection applies on its store, which also keeps the applied ones in
+// collection applies on a store of cfg, which also keeps the applied ones in
 // db.yaml.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) MigrateService(cfg cli.Config) *migrateapp.Service {
 	store := p.repo(cfg).Store
-	return migrateapp.NewService(collectionService(store), store, filesystem.MigrationFiles{})
+	return migrateapp.NewService(cfg.RepoPath, collectionService(cfg.RepoPath, store), store,
+		filesystem.MigrationFiles{RepoPath: cfg.RepoPath})
 }
 
-// collectionService returns the collection use case on store: it reads a
-// schema from its file and checks that it compiles before storing it. Both
-// collection apply and every migration build it.
+// collectionService returns the collection use case of the repository at
+// repoPath, on store, bound to the same repository: it reads a schema from
+// its file and checks that it compiles before storing it. Both collection
+// apply and every migration build it.
 //
 // Time: O(1) | Space: O(1).
-func collectionService(store *gitrepo.Store) *collectionapp.Service {
-	return collectionapp.NewService(store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
+func collectionService(repoPath string, store *gitrepo.Store) *collectionapp.Service {
+	return collectionapp.NewService(repoPath, store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
 }

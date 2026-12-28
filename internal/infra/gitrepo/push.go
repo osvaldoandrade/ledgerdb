@@ -48,9 +48,10 @@ type pushOutcome struct {
 	upToDate bool
 }
 
-// Push sends local main to origin as a fast-forward; a repository without
-// origin is a no-op. When go-git fails in a way the git binary may not
-// (systemGitMayRecover), the push runs again with git.
+// Push sends local main of the repository of s to origin as a
+// fast-forward; a repository without origin is a no-op. When go-git fails
+// in a way the git binary may not (systemGitMayRecover), the push runs
+// again with git.
 //
 // Errors: domain.ErrSyncConflict, bare, when origin's main moved or is not
 // an ancestor of local main: run Sync to integrate it first; the other
@@ -60,8 +61,8 @@ type pushOutcome struct {
 // refuses one, which then returns domain.ErrSyncConflict.
 //
 // Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
-func (s *Store) Push(ctx context.Context, repoPath string) error {
-	_, err := pushMain(ctx, repoPath, plumbing.ZeroHash)
+func (s *Store) Push(ctx context.Context) error {
+	_, err := pushMain(ctx, s.repoPath, plumbing.ZeroHash)
 	if errors.Is(err, errPushRejected) {
 		return domain.ErrSyncConflict
 	}
@@ -452,34 +453,37 @@ func runSystemGit(ctx context.Context, repoPath string, args ...string) (systemG
 // A checkout whose .git is a file (linked worktree, submodule) keeps
 // go-git's own resolution, without the tolerant listing.
 //
+// Requires: repoPath is the path the caller was bound to (the driver
+// resolved it); nothing here resolves it.
+// Guarantees: repoPath is cleaned as text only (filepath.Clean, no system
+// call), so a relative path is opened relative to the working directory and
+// the empty path, which Fetch, Push and Sync pass on as the user gave it,
+// names the working directory itself ("."), the directory it always named.
 // Errors: "open git repo: ..." wrapping git.ErrRepositoryNotExists when
 // repoPath does not exist, or else the error of os or go-git.
 // Concurrency: the handle belongs to the caller: go-git's storage is not
 // safe for concurrent use.
 //
-// Time: O(g) | Space: O(g), where g is the size of the git configuration,
-// which go-git reads when it opens.
+// Time: O(g + l) | Space: O(g + l), where g is the size of the git
+// configuration, which go-git reads when it opens, and l is len(repoPath).
 func openStableRepo(repoPath string) (*git.Repository, error) {
-	abs, err := filepath.Abs(repoPath)
-	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
-	}
-	dotGit := filepath.Join(abs, git.GitDirName)
+	dir := filepath.Clean(repoPath)
+	dotGit := filepath.Join(dir, git.GitDirName)
 	var dot, worktree billy.Filesystem
 	switch info, err := os.Stat(dotGit); {
 	case err == nil && info.IsDir():
-		dot, worktree = osfs.New(dotGit), osfs.New(abs)
+		dot, worktree = osfs.New(dotGit), osfs.New(dir)
 	case err == nil:
 		// A .git file (linked worktree, submodule): keep go-git's resolution.
-		repo, err := git.PlainOpen(abs)
+		repo, err := git.PlainOpen(dir)
 		if err != nil {
 			return nil, fmt.Errorf("open git repo: %w", err)
 		}
 		return repo, nil
 	default:
-		dot = osfs.New(abs)
+		dot = osfs.New(dir)
 	}
-	if _, err := os.Stat(abs); err != nil {
+	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
 		}

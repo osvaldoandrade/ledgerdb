@@ -20,7 +20,8 @@ func newMaintenanceCmd(*RootOptions) *cobra.Command {
 //
 // Errors: domain.ErrInvalidPrune for a --prune git does not read as a date,
 // exit 2; domain.ErrRepoBusy when writers keep the lock, exit 4 and
-// retryable; paths.ErrRepoPathRequired, exit 2; git's other failures, exit 1.
+// retryable; domain.ErrRepoPathRequired, exit 2; git's other failures,
+// exit 1.
 // Concurrency: see RootOptions; the lock makes writers of every process wait
 // for the gc.
 //
@@ -37,7 +38,7 @@ func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Maintenance.GCService(opts.Config)
 			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running git gc", func() error {
-				return service.GC(cmd.Context(), opts.RepoPath, f)
+				return service.GC(cmd.Context(), f)
 			})
 			if err != nil {
 				return err
@@ -85,7 +86,7 @@ afterwards (see --sync).`,
 			return runWithAutoSync(cmd, opts, func() error {
 				var result maintenanceapp.SnapshotResult
 				err := spin(cmd, opts.JSONOutput, renderer.accent, "Creating snapshots", func() (err error) {
-					result, err = service.Snapshot(cmd.Context(), opts.RepoPath, f)
+					result, err = service.Snapshot(cmd.Context(), f)
 					return err
 				})
 				if err != nil {

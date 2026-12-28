@@ -72,7 +72,7 @@ and alerting can act on the exit code.`,
 			service := opts.deps.Inspect.VerifyService(opts.Config)
 			var result integrityapp.VerifyResult
 			err := spin(cmd, opts.JSONOutput, renderer.accent, "Verifying integrity", func() (err error) {
-				result, err = service.Verify(cmd.Context(), opts.RepoPath, f.VerifyOptions)
+				result, err = service.Verify(cmd.Context(), f.VerifyOptions)
 				return err
 			})
 			if errors.Is(err, integrityapp.ErrBaseCommitNotFound) {

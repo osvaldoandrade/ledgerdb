@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -28,13 +29,13 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	ctx := context.Background()
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
-	wantHead, err := NewStore().LoadStreamHead(ctx, src, domain.StreamPath(domain.StreamLayoutSharded, "users", "u1"))
+	wantHead, err := NewStore(src).LoadStreamHead(ctx, domain.StreamPath(domain.StreamLayoutSharded, "users", "u1"))
 	if err != nil || wantHead == "" {
 		t.Fatalf("source head: %q, %v", wantHead, err)
 	}
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err := NewStore().Clone(ctx, src, dst); err != nil {
+	if err := testRuntime.Clone(ctx, src, dst); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 
@@ -53,7 +54,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
-	gotHead, err := NewStore().LoadStreamHead(ctx, dst, domain.StreamPath(manifest.StreamLayout, "users", "u1"))
+	gotHead, err := NewStore(dst).LoadStreamHead(ctx, domain.StreamPath(manifest.StreamLayout, "users", "u1"))
 	if err != nil {
 		t.Fatalf("LoadStreamHead on clone: %v", err)
 	}
@@ -72,7 +73,7 @@ func TestCloneOfFlatAmendRepositoryWritesDetectedManifest(t *testing.T) {
 	putFormatTestDoc(t, src, domain.StreamLayoutFlat, domain.HistoryModeAmend, "users", "u1")
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err := NewStore().Clone(context.Background(), src, dst); err != nil {
+	if err := testRuntime.Clone(context.Background(), src, dst); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	file, err := ReadManifestFile(dst)
@@ -95,7 +96,7 @@ func TestCloneCreatesMainWhenRemoteDefaultBranchDiffers(t *testing.T) {
 
 	srcMain := cloneTestRefHash(t, src, mainRefName)
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err := NewStore().Clone(ctx, src, dst); err != nil {
+	if err := testRuntime.Clone(ctx, src, dst); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	if got := cloneTestRefHash(t, dst, mainRefName); got != srcMain {
@@ -115,7 +116,7 @@ func TestCloneOfRemoteWithoutMainFallsBackToItsHead(t *testing.T) {
 	setCloneTestHead(t, src, "refs/heads/other")
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err := NewStore().Clone(context.Background(), src, dst); err != nil {
+	if err := testRuntime.Clone(context.Background(), src, dst); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	if got := cloneTestRefHash(t, dst, "refs/heads/other"); got != other {
@@ -136,12 +137,115 @@ func TestCloneOfRemoteWithoutMainFallsBackToItsHead(t *testing.T) {
 // a half-made clone.
 func TestCloneOfMissingRemoteLeavesNothingBehind(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err := NewStore().Clone(context.Background(), filepath.Join(t.TempDir(), "missing"), dst); err == nil {
+	if err := testRuntime.Clone(context.Background(), filepath.Join(t.TempDir(), "missing"), dst); err == nil {
 		t.Fatal("expected an error cloning a missing remote")
 	}
 	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no clone directory after a failed clone, got %v", err)
 	}
+}
+
+// TestCloneResolvesRelativeTarget checks how Clone reads its target, the
+// path the clone use case passes as the user wrote it (trimmed, or the last
+// component of the URL): a relative path is resolved against the working
+// directory of the process and cleaned ("." and ".." elements, doubled and
+// trailing separators), and the clone, its db.yaml and its handle use the
+// absolute path; "." and ".." resolve to directories that exist, which a
+// clone refuses (a URL ending in "/." or "/.." derives them). The clone use
+// case resolved the target before the adapter did; this pins the same
+// results where the resolution now happens.
+func TestCloneResolvesRelativeTarget(t *testing.T) {
+	ctx := context.Background()
+	src := initFormatTestRepo(t)
+	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
+	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
+	wantHead, err := NewStore(src).LoadStreamHead(ctx, stream)
+	if err != nil || wantHead == "" {
+		t.Fatalf("source head: %q, %v", wantHead, err)
+	}
+	wd := t.TempDir()
+	t.Chdir(wd)
+
+	for _, tc := range []struct{ target, dir string }{
+		{"clone", "clone"},
+		{"." + string(filepath.Separator) + "nested" + string(filepath.Separator) + ".." + string(filepath.Separator) + "copy" + string(filepath.Separator), "copy"},
+	} {
+		if err := testRuntime.Clone(ctx, src, tc.target); err != nil {
+			t.Fatalf("Clone into %q: %v", tc.target, err)
+		}
+		dst := filepath.Join(wd, tc.dir)
+		if file, err := ReadManifestFile(dst); err != nil || !file.Exists || file.Manifest.Name != tc.dir {
+			t.Fatalf("db.yaml of the clone into %q = %+v, %v; want one named %q in %s", tc.target, file, err, tc.dir, dst)
+		}
+		if got, err := NewStore(dst).LoadStreamHead(ctx, stream); err != nil || got != wantHead {
+			t.Fatalf("head read in %s = %q, %v; want %q", dst, got, err, wantHead)
+		}
+		if bundleTestHandleOpen(t, tc.target) {
+			t.Fatalf("Clone into %q cached a handle under the relative spelling", tc.target)
+		}
+	}
+	charEqualStrings(t, "working directory after the clones", cloneTestEntries(t, wd), []string{"clone/", "copy/"})
+
+	for _, target := range []string{".", ".."} {
+		if err := testRuntime.Clone(ctx, src, target); !errors.Is(err, os.ErrExist) || err.Error() != "clone path already exists: file already exists" {
+			t.Fatalf("Clone into %q: %v; want the existing directory refused", target, err)
+		}
+	}
+}
+
+// TestCloneWithoutWorkingDirectory checks the one error of resolving the
+// target: when the working directory cannot be named (here it was removed),
+// a relative target fails with "resolve repo path: <cause>", the cause
+// wrapped, before anything is created. Where the system still names a
+// removed working directory (macOS does) the failure cannot be produced and
+// the test is skipped; Windows does not let a process remove its working
+// directory.
+func TestCloneWithoutWorkingDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not let a process remove its working directory")
+	}
+	ctx := context.Background()
+	src := initFormatTestRepo(t)
+	gone := filepath.Join(t.TempDir(), "gone")
+	if err := os.Mkdir(gone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(gone)
+	if err := os.Remove(gone); err != nil {
+		t.Skipf("cannot remove the working directory: %v", err)
+	}
+	_, cause := os.Getwd()
+	if cause == nil {
+		t.Skip("this system still names a removed working directory")
+	}
+	err := testRuntime.Clone(ctx, src, "clone")
+	if want := "resolve repo path: " + cause.Error(); err == nil || err.Error() != want || errors.Unwrap(err) == nil {
+		t.Fatalf("Clone without a working directory: %v; want %q, wrapping its cause", err, want)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(gone)); err != nil || len(entries) != 0 {
+		t.Fatalf("a clone that could not resolve its target created %v (%v)", entries, err)
+	}
+}
+
+// cloneTestEntries lists the entries right below dir, sorted, directories with
+// a trailing "/"; a directory that cannot be read fails the test.
+//
+// Time: O(e·log e) | Space: O(e), where e is the number of entries.
+func cloneTestEntries(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() {
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // TestCloneOfAmbiguousRepositoryKeepsCloneAndExplains checks a clone of a
@@ -155,7 +259,7 @@ func TestCloneOfAmbiguousRepositoryKeepsCloneAndExplains(t *testing.T) {
 	putFormatTestDoc(t, src, domain.StreamLayoutFlat, domain.HistoryModeAppend, "orders", "o1")
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	err := NewStore().Clone(context.Background(), src, dst)
+	err := testRuntime.Clone(context.Background(), src, dst)
 	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
@@ -226,7 +330,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 			url := cloneTestFileURL(src)
 
 			want := filepath.Join(t.TempDir(), "clone")
-			if err := NewStore().Clone(ctx, url, want); err != nil {
+			if err := testRuntime.Clone(ctx, url, want); err != nil {
 				t.Fatalf("Clone through go-git: %v", err)
 			}
 
@@ -247,7 +351,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 			t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
 
 			got := filepath.Join(t.TempDir(), "clone")
-			if err := NewStore().Clone(ctx, url, got); err != nil {
+			if err := testRuntime.Clone(ctx, url, got); err != nil {
 				t.Fatalf("Clone through the git fallback: %v", err)
 			}
 			if partial == "" {
@@ -275,7 +379,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 
 			if tc.docHead {
 				streamPath := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
-				wantHead, err := NewStore().LoadStreamHead(ctx, src, streamPath)
+				wantHead, err := NewStore(src).LoadStreamHead(ctx, streamPath)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -283,7 +387,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 				if err != nil || manifest.StreamLayout != domain.StreamLayoutSharded {
 					t.Fatalf("manifest %+v, %v", manifest, err)
 				}
-				gotHead, err := NewStore().LoadStreamHead(ctx, got, streamPath)
+				gotHead, err := NewStore(got).LoadStreamHead(ctx, streamPath)
 				if err != nil || gotHead != wantHead {
 					t.Fatalf("document head %q (%v), want %q", gotHead, err, wantHead)
 				}
@@ -303,7 +407,7 @@ func TestCloneDoesNotFallBackOnNetworkFailure(t *testing.T) {
 	t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	err := NewStore().Clone(context.Background(), cloneTestFileURL(src), dst)
+	err := testRuntime.Clone(context.Background(), cloneTestFileURL(src), dst)
 	if !errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), "fallback") {
 		t.Fatalf("expected the go-git error alone, got %v", err)
 	}
@@ -325,7 +429,7 @@ func TestCloneFallbackFailureLeavesNothingBehind(t *testing.T) {
 	t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	err := NewStore().Clone(context.Background(), cloneTestFileURL(filepath.Join(t.TempDir(), "missing")), dst)
+	err := testRuntime.Clone(context.Background(), cloneTestFileURL(filepath.Join(t.TempDir(), "missing")), dst)
 	if err == nil || !strings.Contains(err.Error(), "knownhosts: key is unknown") || !strings.Contains(err.Error(), "git clone fallback: git clone:") {
 		t.Fatalf("expected both failures, got %v", err)
 	}

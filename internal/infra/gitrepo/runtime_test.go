@@ -24,9 +24,12 @@ import (
 // closing pack files when idle before any test runs.
 var testRuntime = NewRuntime()
 
-// NewStore returns a store of testRuntime with the default options, so that
-// the tests written before stores came from a runtime read as they did.
-func NewStore() *Store { return testRuntime.NewStore(StoreOptions{}) }
+// NewStore returns a store of testRuntime bound to repoPath with the default
+// options, so that the tests written before stores came from a runtime read
+// as they did. repoPath is used as given, as a composition root binds the
+// path its driver resolved: a test that spells one repository several ways
+// resolves each spelling first (filepath.Abs), as the drivers do.
+func NewStore(repoPath string) *Store { return testRuntime.NewStore(repoPath, StoreOptions{}) }
 
 // TestNewRuntimeBehavesAsThePackageDid pins the configuration of a new
 // runtime: what the package variables it replaces held when nothing changed
@@ -56,9 +59,9 @@ func TestRuntimesDoNotShareHandles(t *testing.T) {
 	ctx := context.Background()
 	first, second := NewRuntime(), NewRuntime()
 	store, repo := charRepoWithDocs(t, "a")
-	written := charHead(t, store, repo, "a")
+	written := charHead(t, store, "a")
 
-	if got := charHead(t, first.NewStore(StoreOptions{}), repo, "a"); got != written {
+	if got := charHead(t, first.NewStore(repo, StoreOptions{}), "a"); got != written {
 		t.Fatalf("a store of another runtime reads head %q, want %q", got, written)
 	}
 	cached := func(rt *Runtime) bool {
@@ -79,11 +82,11 @@ func TestRuntimesDoNotShareHandles(t *testing.T) {
 	if !cached(first) {
 		t.Fatal("Close forgot the handle")
 	}
-	later := charPut(t, first.NewStore(StoreOptions{Durability: domain.DurabilityRelaxed}), repo, "a", 2)
-	if got := charHead(t, store, repo, "a"); got != later {
+	later := charPut(t, first.NewStore(repo, StoreOptions{Durability: domain.DurabilityRelaxed}), "a", 2)
+	if got := charHead(t, store, "a"); got != later {
 		t.Fatalf("after Close the runtime wrote head %q, the test runtime reads %q", later, got)
 	}
-	if streams, err := first.NewStore(StoreOptions{}).ListDocStreams(ctx, repo); err != nil || len(streams) != 1 {
+	if streams, err := first.NewStore(repo, StoreOptions{}).ListDocStreams(ctx); err != nil || len(streams) != 1 {
 		t.Fatalf("ListDocStreams after Close = %v, %v", streams, err)
 	}
 	first.Close()

@@ -17,11 +17,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// charAbs is the absolute form the services must hand to their ports. It
+// charAbs is the absolute form a driver makes of a path before it binds the
+// services to it (the services check the path, they do not resolve it). It
 // fails the test when path has none.
 //
 // Time: O(p) | Space: O(p), where p is the length of the absolute path; a
@@ -57,17 +57,18 @@ func TestCharErrorTextsAndActions(t *testing.T) {
 }
 
 // TestCharInitWritesTheDefaultManifest pins the manifest a plain init writes,
-// field by field: version 2, the directory name, the creation time of the
-// injected clock converted to UTC, sharded layout, append history, no
-// migrations. It also pins the calls: the repository is created, then the
-// manifest written, both with the absolute path, and no remote is set.
+// field by field: version 2, the name of the directory the service is bound
+// to, the creation time of the injected clock converted to UTC, sharded
+// layout, append history, no migrations. It also pins the calls: the
+// repository is created, then the manifest written, both by the store bound
+// to that directory, and no remote is set.
 func TestCharInitWritesTheDefaultManifest(t *testing.T) {
 	// 09:00 at -03:00 is 12:00 UTC.
 	local := time.Date(2026, 1, 11, 9, 0, 0, 123, time.FixedZone("BRT", -3*3600))
 	store := &fakeRepoStore{}
 	target := filepath.Join(t.TempDir(), "ledger-repo")
 
-	if err := NewInitService(store, fakeClock{now: local}).Init(context.Background(), "  "+target+"\n", InitOptions{}); err != nil {
+	if err := NewInitService(charAbs(t, target), store, fakeClock{now: local}).Init(context.Background(), InitOptions{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	want := domain.Manifest{
@@ -83,9 +84,8 @@ func TestCharInitWritesTheDefaultManifest(t *testing.T) {
 	if store.manifest.CreatedAt.Location() != time.UTC {
 		t.Fatalf("CreatedAt must be in UTC, got %v", store.manifest.CreatedAt.Location())
 	}
-	abs := charAbs(t, target)
-	if !reflect.DeepEqual(store.calls, []string{"init", "manifest"}) || store.initPath != abs || store.manifestPath != abs {
-		t.Fatalf("calls %v, init path %q, manifest path %q; want init and manifest on %q", store.calls, store.initPath, store.manifestPath, abs)
+	if !reflect.DeepEqual(store.calls, []string{"init", "manifest"}) {
+		t.Fatalf("calls %v; want init and manifest", store.calls)
 	}
 }
 
@@ -134,7 +134,7 @@ func TestCharInitOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeRepoStore{}
 			target := filepath.Join(t.TempDir(), "ledger-repo")
-			if err := NewInitService(store, fakeClock{now: now}).Init(context.Background(), target, tc.opts); err != nil {
+			if err := NewInitService(target, store, fakeClock{now: now}).Init(context.Background(), tc.opts); err != nil {
 				t.Fatalf("Init: %v", err)
 			}
 			if !reflect.DeepEqual(store.manifest, tc.want) {
@@ -146,8 +146,8 @@ func TestCharInitOptions(t *testing.T) {
 			if tc.remoteURL == "" {
 				return
 			}
-			if store.remotePath != charAbs(t, target) || store.remoteName != "origin" || store.remoteURL != tc.remoteURL {
-				t.Fatalf("remote: path %q name %q url %q", store.remotePath, store.remoteName, store.remoteURL)
+			if store.remoteName != "origin" || store.remoteURL != tc.remoteURL {
+				t.Fatalf("remote: name %q url %q", store.remoteName, store.remoteURL)
 			}
 		})
 	}
@@ -171,7 +171,7 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := NewInitService(tc.store, fakeClock{now: time.Unix(0, 0)}).Init(context.Background(), t.TempDir(), opts)
+			err := NewInitService(t.TempDir(), tc.store, fakeClock{now: time.Unix(0, 0)}).Init(context.Background(), opts)
 			if err != boom {
 				t.Fatalf("error %v, want the store's error", err)
 			}
@@ -182,15 +182,16 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 	}
 
 	store := &fakeRepoStore{}
-	if err := NewInitService(store, fakeClock{}).Init(context.Background(), " \t", opts); err != paths.ErrRepoPathRequired || len(store.calls) != 0 {
+	if err := NewInitService(" \t", store, fakeClock{}).Init(context.Background(), opts); err != domain.ErrRepoPathRequired || len(store.calls) != 0 {
 		t.Fatalf("blank path: error %v, calls %v", err, store.calls)
 	}
 }
 
 // TestCharCloneDefaultDirectory pins the directory `ledgerdb clone <url>`
 // creates when no path is given: the last component of the URL, after "/" or
-// ":", without one trailing slash and without one ".git" suffix; and which
-// URLs have no usable last component.
+// ":", without one trailing slash and without one ".git" suffix, handed to
+// the cloner as it is (the git adapter's cloner resolves it against the
+// working directory); and which URLs have no usable last component.
 //
 // Two results look like bugs and are pinned as they are: a URL ending in
 // "/.." (or "/.") clones into the parent (or current) directory, and a URL
@@ -240,7 +241,7 @@ func TestCharCloneDefaultDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Clone: %v", err)
 			}
-			if want := charAbs(t, tc.dir); cloner.calledPath != want {
+			if want := tc.dir; cloner.calledPath != want {
 				t.Fatalf("clone directory %q, want %q", cloner.calledPath, want)
 			}
 		})
@@ -248,11 +249,12 @@ func TestCharCloneDefaultDirectory(t *testing.T) {
 }
 
 // TestCharCloneArguments pins what reaches the cloner and what stops before
-// it: the URL and the explicit path are trimmed and the path made absolute;
-// a blank URL is ErrRepoURLRequired whatever the path; the cloner's error is
-// returned as it is. The composition root (internal/wire) hands this
-// service the git adapter's cloner; a cloner that got the raw arguments
-// would create a directory named with spaces.
+// it: the URL and the explicit path are trimmed, and the path is otherwise
+// handed over as it is (the git adapter's cloner makes a relative one
+// absolute); a blank URL is ErrRepoURLRequired whatever the path; the
+// cloner's error is returned as it is. The composition root (internal/wire)
+// hands this service the git adapter's cloner; a cloner that got the raw
+// arguments would create a directory named with spaces.
 func TestCharCloneArguments(t *testing.T) {
 	ctx := context.Background()
 	target := filepath.Join(t.TempDir(), "copy")
@@ -261,7 +263,7 @@ func TestCharCloneArguments(t *testing.T) {
 	if err := NewCloneService(cloner).Clone(ctx, "\thttps://example.com/org/repo.git ", "  "+target+"\n"); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
-	if cloner.calledURL != "https://example.com/org/repo.git" || cloner.calledPath != charAbs(t, target) {
+	if cloner.calledURL != "https://example.com/org/repo.git" || cloner.calledPath != target {
 		t.Fatalf("cloner got url %q path %q", cloner.calledURL, cloner.calledPath)
 	}
 
@@ -279,8 +281,9 @@ func TestCharCloneArguments(t *testing.T) {
 }
 
 // TestCharStatusResult pins that Status returns the store's status unchanged
-// except for Path, which is always the absolute path that was asked about,
-// and that a store error comes back as it is with a zero status.
+// except for Path, which is always the path the service is bound to (the
+// absolute path a driver makes of the one asked about), and that a store
+// error comes back as it is with a zero status.
 func TestCharStatusResult(t *testing.T) {
 	created := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 	stored := domain.RepoStatus{
@@ -291,27 +294,27 @@ func TestCharStatusResult(t *testing.T) {
 		HasManifest: true,
 		Manifest:    domain.Manifest{Version: 2, Name: "shop", CreatedAt: created, StreamLayout: domain.StreamLayoutFlat, HistoryMode: domain.HistoryModeAmend, AppliedMigrations: []string{"0001_init"}},
 	}
-	target := t.TempDir()
+	target := charAbs(t, t.TempDir())
 	store := &fakeStatusStore{status: stored}
 
-	got, err := NewStatusService(store).Status(context.Background(), " "+target+" ")
+	got, err := NewStatusService(target, store).Status(context.Background())
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
 	want := stored
-	want.Path = charAbs(t, target)
-	if !reflect.DeepEqual(got, want) || store.calledPath != want.Path {
-		t.Fatalf("status\n got %+v\nwant %+v\n(store asked about %q)", got, want, store.calledPath)
+	want.Path = target
+	if !reflect.DeepEqual(got, want) || store.calls != 1 {
+		t.Fatalf("status\n got %+v\nwant %+v\n(store asked %d times)", got, want, store.calls)
 	}
 
 	boom := errors.New("not a git repository")
-	got, err = NewStatusService(&fakeStatusStore{status: stored, err: boom}).Status(context.Background(), target)
+	got, err = NewStatusService(target, &fakeStatusStore{status: stored, err: boom}).Status(context.Background())
 	if err != boom || !reflect.DeepEqual(got, domain.RepoStatus{}) {
 		t.Fatalf("store error: status %+v, err %v", got, err)
 	}
 
-	got, err = NewStatusService(store).Status(context.Background(), "")
-	if err != paths.ErrRepoPathRequired || !reflect.DeepEqual(got, domain.RepoStatus{}) {
+	got, err = NewStatusService("", store).Status(context.Background())
+	if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(got, domain.RepoStatus{}) {
 		t.Fatalf("blank path: status %+v, err %v", got, err)
 	}
 }
@@ -552,7 +555,7 @@ func TestCharRepairScenarios(t *testing.T) {
 			target := filepath.Join(t.TempDir(), "ledger-repo")
 			abs := charAbs(t, target)
 
-			got, err := NewRepairManifestService(store).Repair(context.Background(), " "+target+" ", tc.opts)
+			got, err := NewRepairManifestService(abs, store).Repair(context.Background(), tc.opts)
 			if tc.errIs == nil && err != nil {
 				t.Fatalf("Repair: %v", err)
 			}
@@ -567,9 +570,9 @@ func TestCharRepairScenarios(t *testing.T) {
 			if !reflect.DeepEqual(store.written, tc.written) {
 				t.Fatalf("written manifest %+v, want %+v", store.written, tc.written)
 			}
-			wantCalls := []string{"detect " + abs, "read " + abs}
+			wantCalls := []string{"detect", "read"}
 			if tc.written != nil {
-				wantCalls = append(wantCalls, "replace "+abs)
+				wantCalls = append(wantCalls, "replace")
 			}
 			if !reflect.DeepEqual(store.calls, wantCalls) {
 				t.Fatalf("store calls %q, want %q", store.calls, wantCalls)
@@ -585,7 +588,7 @@ func TestCharRepairScenarios(t *testing.T) {
 // `repair manifest` writes.
 func TestCharRepairCreatedManifestHasNoCreationTime(t *testing.T) {
 	store := &fakeManifestRepairStore{detected: charDetected(domain.StreamLayoutSharded, domain.HistoryModeAppend)}
-	result, err := NewRepairManifestService(store).Repair(context.Background(), t.TempDir(), RepairManifestOptions{})
+	result, err := NewRepairManifestService(t.TempDir(), store).Repair(context.Background(), RepairManifestOptions{})
 	if err != nil || store.written == nil {
 		t.Fatalf("Repair: %v (written %v)", err, store.written)
 	}
@@ -595,8 +598,8 @@ func TestCharRepairCreatedManifestHasNoCreationTime(t *testing.T) {
 }
 
 // TestCharRepairInputValidation pins the errors for bad input and their
-// order: the path first, then the layout, then the history mode, each before
-// the repository is looked at. The two option errors are plain texts, not
+// order: the path the service is bound to first, then the layout, then the
+// history mode, each before the repository is looked at. The two option errors are plain texts, not
 // sentinels (the CLI validates its flags before calling).
 func TestCharRepairInputValidation(t *testing.T) {
 	cases := []struct {
@@ -606,7 +609,7 @@ func TestCharRepairInputValidation(t *testing.T) {
 		same    error
 		errText string
 	}{
-		{"blank path", " \t", RepairManifestOptions{StreamLayout: "diagonal", HistoryMode: "rewrite"}, paths.ErrRepoPathRequired, "repo path is required"},
+		{"blank path", " \t", RepairManifestOptions{StreamLayout: "diagonal", HistoryMode: "rewrite"}, domain.ErrRepoPathRequired, "repo path is required"},
 		{"unknown layout", "repo", RepairManifestOptions{StreamLayout: "diagonal", HistoryMode: "rewrite"}, nil, "invalid stream layout: diagonal"},
 		{"unknown history mode", "repo", RepairManifestOptions{StreamLayout: domain.StreamLayoutFlat, HistoryMode: "rewrite"}, nil, "invalid history mode: rewrite"},
 		{"layout in another case", "repo", RepairManifestOptions{StreamLayout: "Flat"}, nil, "invalid stream layout: Flat"},
@@ -614,7 +617,7 @@ func TestCharRepairInputValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeManifestRepairStore{}
-			result, err := NewRepairManifestService(store).Repair(context.Background(), tc.path, tc.opts)
+			result, err := NewRepairManifestService(tc.path, store).Repair(context.Background(), tc.opts)
 			if err == nil || err.Error() != tc.errText || (tc.same != nil && err != tc.same) {
 				t.Fatalf("error %q, want %q", err, tc.errText)
 			}
@@ -639,19 +642,19 @@ func TestCharRepairStoreErrors(t *testing.T) {
 	detected := charDetected(domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
 	store := &fakeManifestRepairStore{detected: detected, detectErr: boom}
-	result, err := NewRepairManifestService(store).Repair(context.Background(), target, RepairManifestOptions{})
-	if err != boom || !reflect.DeepEqual(result, RepairManifestResult{}) || !reflect.DeepEqual(store.calls, []string{"detect " + abs}) {
+	result, err := NewRepairManifestService(abs, store).Repair(context.Background(), RepairManifestOptions{})
+	if err != boom || !reflect.DeepEqual(result, RepairManifestResult{}) || !reflect.DeepEqual(store.calls, []string{"detect"}) {
 		t.Fatalf("detect: result %+v, err %v, calls %q", result, err, store.calls)
 	}
 
 	store = &fakeManifestRepairStore{detected: detected, readErr: boom}
-	result, err = NewRepairManifestService(store).Repair(context.Background(), target, RepairManifestOptions{})
-	if err != boom || !reflect.DeepEqual(result, RepairManifestResult{}) || !reflect.DeepEqual(store.calls, []string{"detect " + abs, "read " + abs}) {
+	result, err = NewRepairManifestService(abs, store).Repair(context.Background(), RepairManifestOptions{})
+	if err != boom || !reflect.DeepEqual(result, RepairManifestResult{}) || !reflect.DeepEqual(store.calls, []string{"detect", "read"}) {
 		t.Fatalf("read: result %+v, err %v, calls %q", result, err, store.calls)
 	}
 
 	store = &fakeManifestRepairStore{detected: detected, writeErr: boom}
-	result, err = NewRepairManifestService(store).Repair(context.Background(), target, RepairManifestOptions{})
+	result, err = NewRepairManifestService(abs, store).Repair(context.Background(), RepairManifestOptions{})
 	want := RepairManifestResult{
 		Path:     abs,
 		Manifest: domain.Manifest{Version: 2, Name: "ledger-repo", StreamLayout: domain.StreamLayoutFlat, HistoryMode: domain.HistoryModeAppend},

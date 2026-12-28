@@ -39,15 +39,15 @@ func sdkSyncRemote(t *testing.T) string {
 }
 
 // sdkSyncManifest writes the db.yaml of the team repository, sharded/append,
-// into dir through store: the first repository needs one, and a clone needs
-// its own, since db.yaml is not versioned. It records the name "team" and
+// into the repository store is bound to: the first repository needs one, and
+// a clone needs its own, since db.yaml is not versioned. It records the name "team" and
 // the current time where writeFormatTestManifest records a fixed name and
 // time; no sync test reads either, and merging the two would change the
 // files these tests write, so both stay. It fails the test when the write
 // fails.
 //
 // Time: O(1) | Space: O(1).
-func sdkSyncManifest(t *testing.T, store *gitrepo.Store, dir string) {
+func sdkSyncManifest(t *testing.T, store *gitrepo.Store) {
 	t.Helper()
 	manifest := domain.Manifest{
 		Version:      domain.ManifestVersion,
@@ -56,7 +56,7 @@ func sdkSyncManifest(t *testing.T, store *gitrepo.Store, dir string) {
 		StreamLayout: domain.StreamLayoutSharded,
 		HistoryMode:  domain.HistoryModeAppend,
 	}
-	if err := store.WriteManifest(context.Background(), dir, manifest); err != nil {
+	if err := store.WriteManifest(context.Background(), manifest); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -70,13 +70,13 @@ func sdkSyncManifest(t *testing.T, store *gitrepo.Store, dir string) {
 func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	t.Helper()
 	ctx := context.Background()
-	store := process.Git.NewStore(gitrepo.StoreOptions{})
 	a := filepath.Join(t.TempDir(), "a")
-	if err := store.Init(ctx, a); err != nil {
+	store := process.Git.NewStore(a, gitrepo.StoreOptions{})
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	sdkSyncManifest(t, store, a)
-	if err := store.SetRemote(ctx, a, "origin", remote); err != nil {
+	sdkSyncManifest(t, store)
+	if err := store.SetRemote(ctx, "origin", remote); err != nil {
 		t.Fatal(err)
 	}
 	client := sdkSyncClient(t, a, true)
@@ -85,10 +85,10 @@ func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	}
 
 	b := filepath.Join(t.TempDir(), "b")
-	if err := store.Clone(ctx, remote, b); err != nil {
+	if err := process.Git.Clone(ctx, remote, b); err != nil {
 		t.Fatal(err)
 	}
-	sdkSyncManifest(t, store, b)
+	sdkSyncManifest(t, process.Git.NewStore(b, gitrepo.StoreOptions{}))
 	return a, b
 }
 

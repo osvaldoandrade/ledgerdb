@@ -40,7 +40,7 @@ collection apply".`,
 			if strings.TrimSpace(args[0]) == "" {
 				return usageError{err: errors.New("sql query is required")}
 			}
-			plan, err := opts.deps.Index.ExplainQueryPlan(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoPath), args[0])
+			plan, err := opts.deps.Index.ExplainQueryPlan(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoFlag), args[0])
 			if err != nil {
 				return err
 			}
@@ -51,19 +51,22 @@ collection apply".`,
 	return cmd
 }
 
-// resolveSidecarPath returns the sidecar query explain reads: flag (--db)
-// when it is not blank, else index.db in the repository directory, or in the
-// working directory when repoPath is blank.
+// resolveSidecarPath returns the sidecar query explain reads: dbFlag (--db)
+// when it is not blank, else index.db in the directory of repoFlag (--repo
+// as given), or in the working directory when repoFlag is blank.
 //
 // Concurrency: pure; safe from any goroutine.
-func resolveSidecarPath(flag, repoPath string) string {
-	if strings.TrimSpace(flag) != "" {
-		return flag
+// Why the flag as given, not the resolved repository: the default has always
+// been joined to --repo as written, untrimmed, and the resolved path would
+// name another file for a --repo with surrounding spaces.
+func resolveSidecarPath(dbFlag, repoFlag string) string {
+	if strings.TrimSpace(dbFlag) != "" {
+		return dbFlag
 	}
-	if strings.TrimSpace(repoPath) == "" {
+	if strings.TrimSpace(repoFlag) == "" {
 		return "index.db"
 	}
-	return filepath.Join(repoPath, "index.db")
+	return filepath.Join(repoFlag, "index.db")
 }
 
 // writeExplainResult prints a query plan on the stdout of cmd: with asJSON

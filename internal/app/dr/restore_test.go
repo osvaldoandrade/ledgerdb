@@ -104,7 +104,7 @@ func backupFixture(t *testing.T) (string, map[string]string) {
 	t.Helper()
 	repoDir, files := writeRepoFixture(t)
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	if _, err := newTestBackupService([]byte("bundle-payload")).Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out}); err != nil {
+	if _, err := newTestBackupService(repoDir, []byte("bundle-payload")).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 	return out, files
@@ -514,6 +514,45 @@ func TestRestoreSkipVerify(t *testing.T) {
 	}
 	if !result.IntegritySkipped {
 		t.Fatalf("expected integrity skipped flag")
+	}
+}
+
+// TestRestoreVerifiesThroughIntegrityVerifierFunc checks the adapter the
+// composition root verifies a restore with, since a verify use case is bound
+// to one repository and a restore names its target per call: the function
+// receives the context of the restore, the absolute target and a deep
+// verify, its result reaches the restore result, and its error comes back
+// from Verify as it is.
+func TestRestoreVerifiesThroughIntegrityVerifierFunc(t *testing.T) {
+	archive, _ := backupFixture(t)
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "marker")
+	var gotCtx context.Context
+	var gotTarget string
+	var gotOpts integrityapp.VerifyOptions
+	verify := dr.IntegrityVerifierFunc(func(ctx context.Context, repoPath string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error) {
+		gotCtx, gotTarget, gotOpts = ctx, repoPath, opts
+		return integrityapp.VerifyResult{Streams: 2, Valid: 2}, nil
+	})
+	target := filepath.Join(t.TempDir(), "restored")
+	result, err := newRestoreService(&fakeRestorer{}, verify, fakeClock{now: backupTestTime}).
+		Restore(ctx, dr.RestoreOptions{InputPath: archive, TargetPath: target})
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if gotCtx == nil || gotCtx.Value(ctxKey{}) != "marker" || gotTarget != target || !gotOpts.Deep {
+		t.Fatalf("function got target %q and options %+v", gotTarget, gotOpts)
+	}
+	if result.TargetPath != target || result.Streams != 2 || result.IntegrityValid != 2 {
+		t.Fatalf("unexpected result %+v", result)
+	}
+
+	unreadable := errors.New("open repository: permission denied")
+	failing := dr.IntegrityVerifierFunc(func(context.Context, string, integrityapp.VerifyOptions) (integrityapp.VerifyResult, error) {
+		return integrityapp.VerifyResult{Streams: 1}, unreadable
+	})
+	if got, err := failing.Verify(ctx, target, integrityapp.VerifyOptions{}); err != unreadable || got.Streams != 1 {
+		t.Fatalf("Verify returned %+v, %v; want the result and the error of the function", got, err)
 	}
 }
 

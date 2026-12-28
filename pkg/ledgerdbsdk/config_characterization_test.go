@@ -281,6 +281,45 @@ func TestNewAndOpenRequireARepoPath(t *testing.T) {
 	}
 }
 
+// TestNewResolvesARelativePathOnce pins that New resolves a relative
+// repository path once, against the working directory of that moment: the
+// client works on the absolute path for its whole life, also after the
+// process changed directory, while RepoPath and the default sidecar path
+// keep the path as configured. The git adapter keys its handles on the path
+// it is given and the use cases resolve nothing, so a client that handed
+// them the path as configured would work on another repository, or none,
+// once the working directory changed.
+func TestNewResolvesARelativePathOnce(t *testing.T) {
+	ctx := context.Background()
+	repo := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	parent, name := filepath.Split(repo)
+	t.Chdir(parent)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	client := newFormatTestClient(t, offlineTestConfig(name))
+	resolved := filepath.Join(wd, name)
+	if client.RepoPath() != name || client.repoPath != resolved {
+		t.Fatalf("RepoPath() = %q and the client works on %q; want %q, as configured, and %q", client.RepoPath(), client.repoPath, name, resolved)
+	}
+	if got, want := client.cfg.Index.DBPath, filepath.Join(name, "index.db"); got != want {
+		t.Fatalf("default index path = %q, want %q, from the path as configured", got, want)
+	}
+	put, err := client.Put(ctx, "users", "u1", []byte(`{"a":1}`))
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	t.Chdir(t.TempDir())
+	if doc, err := client.Get(ctx, "users", "u1"); err != nil || doc.TxHash != put.TxHash {
+		t.Fatalf("Get after a change of directory = %+v, %v; want the document written, tx %s", doc, err, put.TxHash)
+	}
+	if report, err := client.Doctor(ctx); err != nil || report.RepoPath != resolved {
+		t.Fatalf("Doctor after a change of directory: repository %q, error %v; want %q", report.RepoPath, err, resolved)
+	}
+}
+
 // TestNewRejectsInvalidSettingsWithTheseTexts pins the error of every
 // setting New validates and the order of the checks: the stream layout, then
 // the history mode (each first as a value, then against the repository), and

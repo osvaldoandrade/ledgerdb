@@ -11,11 +11,17 @@ import (
 )
 
 // Files implements dr.BackupFiles and dr.RestoreFiles on the local file
-// system. The zero value is ready to use.
+// system. The zero value is ready to use for a restore; a backup sets
+// RepoPath.
 //
-// Concurrency: the only field is a test seam, set before the value is used
-// and never changed; see the package comment.
+// Concurrency: the fields are set before the value is used and never
+// changed; see the package comment.
 type Files struct {
+	// RepoPath is the repository whose files RepoFiles archives: the path
+	// the driver resolved, which the backup use case is bound to too. A
+	// restore leaves it empty, since it never calls RepoFiles; with it
+	// empty, RepoFiles reads its roots relative to the working directory.
+	RepoPath string
 	// createTemp creates the temporary file WriteArchive writes an archive
 	// to; nil means os.CreateTemp. Tests set it to inject write, sync and
 	// close failures.

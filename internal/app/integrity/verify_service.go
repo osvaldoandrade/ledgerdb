@@ -11,7 +11,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -29,32 +28,36 @@ var addIssueKinds = [...]struct {
 // VerifyService verifies the document streams of a repository; the package
 // comment says what makes a stream valid.
 //
+// Invariants: the lister and the store are bound to repoPath too; the
+// composition root builds them from the path the driver resolved.
 // Concurrency: the fields are set by NewVerifyService and never change, so
 // Verify may run from several goroutines at once when the ports allow it.
 // Two incremental runs never both move the verified ref from one commit:
 // each move is conditional on the commit its run read.
 type VerifyService struct {
-	lister  StreamLister
-	store   ReadStore
-	decoder Decoder
-	hasher  Hasher
+	repoPath string
+	lister   StreamLister
+	store    ReadStore
+	decoder  Decoder
+	hasher   Hasher
 	// patcher may be nil: a deep verify then reports a stream that holds a
 	// patch as IssueRehydrate.
 	patcher Patcher
 }
 
-// NewVerifyService builds a VerifyService over its ports. The optional
-// capabilities are looked up on store first (StreamScanner, RefStore,
-// LoadHeadTx), then StreamScanner on lister; patcher may be nil when no deep
-// verify is asked.
-func NewVerifyService(lister StreamLister, store ReadStore, decoder Decoder, hasher Hasher, patcher Patcher) *VerifyService {
-	return &VerifyService{lister: lister, store: store, decoder: decoder, hasher: hasher, patcher: patcher}
+// NewVerifyService builds a VerifyService bound to the repository at
+// repoPath, over a lister and a store bound to the same repository. A blank
+// repoPath is kept as it is and refused by Verify. The optional capabilities
+// are looked up on store first (StreamScanner, RefStore, LoadHeadTx), then
+// StreamScanner on lister; patcher may be nil when no deep verify is asked.
+func NewVerifyService(repoPath string, lister StreamLister, store ReadStore, decoder Decoder, hasher Hasher, patcher Patcher) *VerifyService {
+	return &VerifyService{repoPath: repoPath, lister: lister, store: store, decoder: decoder, hasher: hasher, patcher: patcher}
 }
 
-// Verify checks every stream of the repository at repoPath, or with
-// opts.Incremental or opts.Since only the streams changed since a commit,
-// and reports the problems it finds as issues: a broken stream does not fail
-// the call.
+// Verify checks every stream of the repository the service is bound to, or
+// with opts.Incremental or opts.Since only the streams changed since a
+// commit, and reports the problems it finds as issues: a broken stream does
+// not fail the call.
 //
 // Requires: for opts.Incremental a store with StreamScanner and RefStore,
 // for opts.Since one with StreamScanner.
@@ -65,8 +68,8 @@ func NewVerifyService(lister StreamLister, store ReadStore, decoder Decoder, has
 // instead. It moves its ref to the verified commit only when it found no
 // issue and that commit is not the recorded one; RefUpdated is false when a
 // concurrent run moved the ref first. A full or since verify writes nothing.
-// Errors: ErrConflictingOptions and paths.ErrRepoPathRequired (or "resolve
-// repo path: <cause>"), tested in this order before any port is called;
+// Errors: ErrConflictingOptions and domain.ErrRepoPathRequired for a blank
+// bound path, tested in this order before any port is called;
 // ErrIncrementalUnsupported for a mode the store cannot serve; "read <ref>:
 // <cause>" and "advance <ref>: <cause>" for the verified ref; the scan's
 // error as it is, among them an error wrapping ErrBaseCommitNotFound for an
@@ -81,12 +84,12 @@ func NewVerifyService(lister StreamLister, store ReadStore, decoder Decoder, has
 // issues and w the number of workers; for one stream, b is the size of its
 // transactions, k their number and d the size of its document (0 unless
 // deep), and B is the largest b.
-func (s *VerifyService) Verify(ctx context.Context, repoPath string, opts VerifyOptions) (VerifyResult, error) {
+func (s *VerifyService) Verify(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 	since := strings.TrimSpace(opts.Since)
 	if opts.Incremental && since != "" {
 		return VerifyResult{}, ErrConflictingOptions
 	}
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
+	err := domain.RequireRepoPath(s.repoPath)
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -106,7 +109,7 @@ func (s *VerifyService) Verify(ctx context.Context, repoPath string, opts Verify
 		if opts.Deep {
 			result.VerifiedRef = VerifiedDeepRef
 		}
-		if recorded, err = refs.ReadLedgerRef(ctx, absRepoPath, result.VerifiedRef); err != nil {
+		if recorded, err = refs.ReadLedgerRef(ctx, result.VerifiedRef); err != nil {
 			return VerifyResult{}, fmt.Errorf("read %s: %w", result.VerifiedRef, err)
 		}
 		scan.Since = recorded
@@ -117,11 +120,11 @@ func (s *VerifyService) Verify(ctx context.Context, repoPath string, opts Verify
 		result.Mode, scan.Since = ModeSince, since
 	}
 
-	scanned, outcomes, err := s.verifyStreams(ctx, scanner, absRepoPath, scan, opts)
+	scanned, outcomes, err := s.verifyStreams(ctx, scanner, scan, opts)
 	if opts.Incremental && errors.Is(err, ErrBaseCommitNotFound) {
 		// The recorded commit is gone: verify everything, then re-anchor.
 		scan.Since = ""
-		scanned, outcomes, err = s.verifyStreams(ctx, scanner, absRepoPath, scan, opts)
+		scanned, outcomes, err = s.verifyStreams(ctx, scanner, scan, opts)
 	}
 	if err != nil {
 		return VerifyResult{}, err
@@ -136,7 +139,7 @@ func (s *VerifyService) Verify(ctx context.Context, repoPath string, opts Verify
 		result.Issues = append(result.Issues, outcome.issues...)
 	}
 	if opts.Incremental && len(result.Issues) == 0 && scanned.Commit != "" && scanned.Commit != recorded {
-		if result.RefUpdated, err = refs.UpdateLedgerRef(ctx, absRepoPath, result.VerifiedRef, recorded, scanned.Commit); err != nil {
+		if result.RefUpdated, err = refs.UpdateLedgerRef(ctx, result.VerifiedRef, recorded, scanned.Commit); err != nil {
 			return VerifyResult{}, fmt.Errorf("advance %s: %w", result.VerifiedRef, err)
 		}
 	}
@@ -173,7 +176,7 @@ type streamOutcome struct {
 //
 // Time: O(R + Σ(b + k·d) + S·log S) | Space: O(S + I + w·B), with R, b, k,
 // d, S, I, w and B as in Verify.
-func (s *VerifyService) verifyStreams(ctx context.Context, scanner StreamScanner, repoPath string, scan ScanOptions, opts VerifyOptions) (ScanResult, []streamOutcome, error) {
+func (s *VerifyService) verifyStreams(ctx context.Context, scanner StreamScanner, scan ScanOptions, opts VerifyOptions) (ScanResult, []streamOutcome, error) {
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
@@ -200,7 +203,7 @@ func (s *VerifyService) verifyStreams(ctx context.Context, scanner StreamScanner
 		}()
 	}
 
-	scanned, err := scanner.ScanStreams(ctx, repoPath, scan, func(data StreamData) error {
+	scanned, err := scanner.ScanStreams(ctx, scan, func(data StreamData) error {
 		select {
 		case jobs <- data:
 			return nil
@@ -239,7 +242,7 @@ func (s *VerifyService) scanner() (StreamScanner, bool) {
 // reads state/ entries with: LoadHeadTx returns the transaction the HEAD of
 // streamPath names, or doc.ErrDocNotFound when there is none.
 type headTxReader interface {
-	LoadHeadTx(ctx context.Context, repoPath, streamPath string) (doc.TxBlob, error)
+	LoadHeadTx(ctx context.Context, streamPath string) (doc.TxBlob, error)
 }
 
 // eachStream is the StreamScanner of a store that has none: it reads the
@@ -263,8 +266,8 @@ type eachStream struct {
 //
 // Time: O(S + Σb) | Space: O(S + B), where S is the number of streams, b the
 // size of the transactions of one stream and B the largest b.
-func (e eachStream) ScanStreams(ctx context.Context, repoPath string, opts ScanOptions, fn func(StreamData) error) (ScanResult, error) {
-	streams, err := e.lister.ListDocStreams(ctx, repoPath)
+func (e eachStream) ScanStreams(ctx context.Context, opts ScanOptions, fn func(StreamData) error) (ScanResult, error) {
+	streams, err := e.lister.ListDocStreams(ctx)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -274,12 +277,12 @@ func (e eachStream) ScanStreams(ctx context.Context, repoPath string, opts ScanO
 			return ScanResult{}, err
 		}
 		data := StreamData{Path: streamPath}
-		data.HeadHash, data.HeadErr = e.store.LoadStreamHead(ctx, repoPath, streamPath)
+		data.HeadHash, data.HeadErr = e.store.LoadStreamHead(ctx, streamPath)
 		if data.HeadErr == nil && data.HeadHash != "" {
-			data.Txs, data.TxsErr = e.store.LoadStreamTxs(ctx, repoPath, streamPath)
+			data.Txs, data.TxsErr = e.store.LoadStreamTxs(ctx, streamPath)
 		}
 		if opts.IncludeState && stateReader != nil {
-			blob, err := stateReader.LoadHeadTx(ctx, repoPath, statePathOf(streamPath))
+			blob, err := stateReader.LoadHeadTx(ctx, statePathOf(streamPath))
 			switch {
 			case err == nil:
 				data.State = &blob

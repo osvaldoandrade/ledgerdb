@@ -265,7 +265,7 @@ func TestRunInvocationReportsCommandAndRepo(t *testing.T) {
 		Stderr: &stderr,
 		Deps:   ownTestDeps(),
 	})
-	if result.Code != 0 || result.Command != "doc get" || result.RepoPath != repo {
+	if result.Code != 0 || result.Command != "doc get" || result.RepoFlag != repo {
 		t.Fatalf("unexpected result %+v (stderr %q)", result, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), `"a": 1`) {

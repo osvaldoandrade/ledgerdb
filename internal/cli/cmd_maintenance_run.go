@@ -17,12 +17,13 @@ import (
 //
 // Errors: maintenanceapp.ErrFsckFailed becomes a conflict (exit 4) after the
 // result is printed; domain.ErrRepoBusy in the chain when writers held the
-// lock past --lock-timeout, exit 4 and retryable; paths.ErrRepoPathRequired,
-// exit 2; the first failure of a step, wrapped, exit 1.
+// lock past --lock-timeout, exit 4 and retryable; domain.ErrRepoPathRequired
+// for a blank --repo, exit 2; the first failure of a step, wrapped, exit 1.
 // Concurrency: see RootOptions; the lock makes writers of every process wait
 // for the git steps.
-// Why its own pre-run (configure): maintenance must run on a repository
-// whose db.yaml is damaged or missing, so it does not load it.
+// Why its own pre-run (bind): maintenance must run on a repository whose
+// db.yaml is damaged or missing, so it resolves --repo but does not load the
+// manifest.
 //
 // Time: O(s) | Space: O(s) for the command, where s is the number of steps,
 // plus the git commands.
@@ -50,12 +51,12 @@ Unreachable objects younger than ` + maintenanceapp.UnreachableExpire + ` are al
 is recorded in <git dir>/` + domain.MaintenanceRecordFile + ` (read by "ledgerdb doctor").
 A failing fsck exits with code 4 after printing the result.`,
 		Args:              noArgs,
-		PersistentPreRunE: opts.configure,
+		PersistentPreRunE: opts.bind,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := opts.deps.Maintenance.RunService()
+			service := opts.deps.Maintenance.RunService(opts.Config)
 			var result maintenanceapp.RunResult
 			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running maintenance", func() (err error) {
-				result, err = service.Run(cmd.Context(), opts.RepoPath, f)
+				result, err = service.Run(cmd.Context(), f)
 				return err
 			})
 			// The result explains what fsck found; the exit code flags it like

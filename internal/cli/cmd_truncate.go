@@ -48,7 +48,7 @@ plan without recording anything.`,
 			}
 			var result drapp.TruncateResult
 			err := spin(cmd, opts.JSONOutput, renderer.accent, label, func() (err error) {
-				result, err = service.Truncate(cmd.Context(), opts.RepoPath, f)
+				result, err = service.Truncate(cmd.Context(), f)
 				return err
 			})
 			if err != nil {

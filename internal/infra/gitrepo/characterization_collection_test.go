@@ -64,19 +64,19 @@ func charModeOf(t *testing.T, mode os.FileMode) os.FileMode {
 // newline, or by writing them somewhere else.
 func TestCharacterizationCollectionFiles(t *testing.T) {
 	ctx := context.Background()
-	store := NewStore()
 	// The directory does not exist yet: writing a schema creates it.
 	repo := filepath.Join(t.TempDir(), "repo")
+	store := NewStore(repo)
 	schema := []byte("{\n  \"type\": \"object\",\n  \"required\": [\"email\"]\n}")
 	indexes := []domain.IndexSpec{
 		{Name: "email", Fields: []string{"email"}, Unique: true},
 		{Name: "by_name_age", Fields: []string{"name", "age"}},
 	}
 
-	if err := store.WriteSchema(ctx, repo, "users", schema, indexes); err != nil {
+	if err := store.WriteSchema(ctx, "users", schema, indexes); err != nil {
 		t.Fatalf("WriteSchema: %v", err)
 	}
-	if err := store.WriteCollectionPolicy(ctx, repo, "users", domain.CollectionPolicy{EnforceSchema: true}); err != nil {
+	if err := store.WriteCollectionPolicy(ctx, "users", domain.CollectionPolicy{EnforceSchema: true}); err != nil {
 		t.Fatalf("WriteCollectionPolicy: %v", err)
 	}
 	charEqualStrings(t, "files of the collection", charListing(t, repo), []string{
@@ -121,15 +121,15 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 		}
 	}
 
-	gotSchema, err := store.ReadCollectionSchema(ctx, repo, "users")
+	gotSchema, err := store.ReadCollectionSchema(ctx, "users")
 	if err != nil || string(gotSchema) != string(schema) {
 		t.Fatalf("ReadCollectionSchema = %q, %v", gotSchema, err)
 	}
-	gotIndexes, err := store.ReadCollectionIndexes(ctx, repo, "users")
+	gotIndexes, err := store.ReadCollectionIndexes(ctx, "users")
 	if err != nil || !reflect.DeepEqual(gotIndexes, indexes) {
 		t.Fatalf("ReadCollectionIndexes = %+v, %v; want %+v", gotIndexes, err, indexes)
 	}
-	gotPolicy, err := store.ReadCollectionPolicy(ctx, repo, "users")
+	gotPolicy, err := store.ReadCollectionPolicy(ctx, "users")
 	if err != nil || gotPolicy != (domain.CollectionPolicy{EnforceSchema: true}) {
 		t.Fatalf("ReadCollectionPolicy = %+v, %v", gotPolicy, err)
 	}
@@ -137,10 +137,10 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 	// A new schema replaces the old one; no index (nil or empty) removes
 	// indexes.json; the policy is left alone.
 	for _, none := range [][]domain.IndexSpec{nil, {}} {
-		if err := store.WriteSchema(ctx, repo, "users", []byte(`{}`), indexes); err != nil {
+		if err := store.WriteSchema(ctx, "users", []byte(`{}`), indexes); err != nil {
 			t.Fatalf("WriteSchema: %v", err)
 		}
-		if err := store.WriteSchema(ctx, repo, "users", []byte(`{}`), none); err != nil {
+		if err := store.WriteSchema(ctx, "users", []byte(`{}`), none); err != nil {
 			t.Fatalf("WriteSchema without indexes: %v", err)
 		}
 		charEqualStrings(t, "files of the collection without indexes", charListing(t, repo), []string{
@@ -149,7 +149,7 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 			"collections/users/policy.json",
 			"collections/users/schema.json",
 		})
-		gotIndexes, err := store.ReadCollectionIndexes(ctx, repo, "users")
+		gotIndexes, err := store.ReadCollectionIndexes(ctx, "users")
 		if err != nil || gotIndexes != nil {
 			t.Fatalf("ReadCollectionIndexes without indexes.json = %#v, %v; want nil", gotIndexes, err)
 		}
@@ -157,7 +157,7 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 	if got := charReadFile(t, repo, "collections/users/schema.json"); got != "{}" {
 		t.Fatalf("schema.json holds %q after the second WriteSchema", got)
 	}
-	if err := store.WriteCollectionPolicy(ctx, repo, "users", domain.CollectionPolicy{}); err != nil {
+	if err := store.WriteCollectionPolicy(ctx, "users", domain.CollectionPolicy{}); err != nil {
 		t.Fatalf("WriteCollectionPolicy: %v", err)
 	}
 	if got := charReadFile(t, repo, "collections/users/policy.json"); got != "{\n  \"enforce_schema\": false\n}\n" {
@@ -166,7 +166,7 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 
 	// The collection name is a path below collections/, used as it is given:
 	// the adapter does not check it.
-	if err := store.WriteSchema(ctx, repo, "audit/2026", []byte(`{}`), nil); err != nil {
+	if err := store.WriteSchema(ctx, "audit/2026", []byte(`{}`), nil); err != nil {
 		t.Fatalf("WriteSchema of a name with a slash: %v", err)
 	}
 	if got := charReadFile(t, repo, "collections/audit/2026/schema.json"); got != "{}" {
@@ -189,8 +189,8 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 // stricter or differently worded reader is a behaviour change.
 func TestCharacterizationCollectionFilesReadLeniently(t *testing.T) {
 	ctx := context.Background()
-	store := NewStore()
 	repo := t.TempDir()
+	store := NewStore(repo)
 	write := func(name, content string) {
 		t.Helper()
 		path := filepath.Join(repo, "collections", "users", name)
@@ -202,19 +202,19 @@ func TestCharacterizationCollectionFilesReadLeniently(t *testing.T) {
 		}
 	}
 
-	if policy, err := store.ReadCollectionPolicy(ctx, repo, "users"); err != nil || policy != (domain.CollectionPolicy{}) {
+	if policy, err := store.ReadCollectionPolicy(ctx, "users"); err != nil || policy != (domain.CollectionPolicy{}) {
 		t.Fatalf("ReadCollectionPolicy without file = %+v, %v", policy, err)
 	}
-	if indexes, err := store.ReadCollectionIndexes(ctx, repo, "users"); err != nil || indexes != nil {
+	if indexes, err := store.ReadCollectionIndexes(ctx, "users"); err != nil || indexes != nil {
 		t.Fatalf("ReadCollectionIndexes without file = %#v, %v", indexes, err)
 	}
-	schema, err := store.ReadCollectionSchema(ctx, repo, "users")
+	schema, err := store.ReadCollectionSchema(ctx, "users")
 	if schema != nil || !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "read collection schema: ") {
 		t.Fatalf("ReadCollectionSchema without file = %q, %v", schema, err)
 	}
 
 	write("indexes.json", `["email", {"name": "by_name_age", "fields": ["name", "age"], "unique": true}, " city "]`)
-	indexes, err := store.ReadCollectionIndexes(ctx, repo, "users")
+	indexes, err := store.ReadCollectionIndexes(ctx, "users")
 	want := []domain.IndexSpec{
 		{Name: "email", Fields: []string{"email"}},
 		{Name: "by_name_age", Fields: []string{"name", "age"}, Unique: true},
@@ -224,20 +224,20 @@ func TestCharacterizationCollectionFilesReadLeniently(t *testing.T) {
 		t.Fatalf("ReadCollectionIndexes of the older form = %+v, %v; want %+v", indexes, err, want)
 	}
 	write("indexes.json", `{"email": true}`)
-	if indexes, err := store.ReadCollectionIndexes(ctx, repo, "users"); indexes != nil || err == nil || !strings.HasPrefix(err.Error(), "decode indexes: ") {
+	if indexes, err := store.ReadCollectionIndexes(ctx, "users"); indexes != nil || err == nil || !strings.HasPrefix(err.Error(), "decode indexes: ") {
 		t.Fatalf("ReadCollectionIndexes of an object = %+v, %v", indexes, err)
 	}
 	write("indexes.json", `["email", ""]`)
-	if indexes, err := store.ReadCollectionIndexes(ctx, repo, "users"); indexes != nil || err == nil || err.Error() != "index[1]: empty field" {
+	if indexes, err := store.ReadCollectionIndexes(ctx, "users"); indexes != nil || err == nil || err.Error() != "index[1]: empty field" {
 		t.Fatalf("ReadCollectionIndexes with an empty name = %+v, %v", indexes, err)
 	}
 
 	write("policy.json", `{"enforce_schema": true, "added_by_a_later_release": 1}`)
-	if policy, err := store.ReadCollectionPolicy(ctx, repo, "users"); err != nil || !policy.EnforceSchema {
+	if policy, err := store.ReadCollectionPolicy(ctx, "users"); err != nil || !policy.EnforceSchema {
 		t.Fatalf("ReadCollectionPolicy with an unknown member = %+v, %v", policy, err)
 	}
 	write("policy.json", `{bad`)
-	policy, err := store.ReadCollectionPolicy(ctx, repo, "users")
+	policy, err := store.ReadCollectionPolicy(ctx, "users")
 	if policy != (domain.CollectionPolicy{}) || err == nil || !strings.HasPrefix(err.Error(), "decode collection policy users: ") {
 		t.Fatalf("ReadCollectionPolicy of a damaged file = %+v, %v", policy, err)
 	}
@@ -246,12 +246,13 @@ func TestCharacterizationCollectionFilesReadLeniently(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	other := filepath.Join(t.TempDir(), "untouched")
+	untouched := NewStore(other)
 	for name, call := range map[string]func() error{
-		"WriteSchema":           func() error { return store.WriteSchema(cancelled, other, "users", []byte(`{}`), nil) },
-		"WriteCollectionPolicy": func() error { return store.WriteCollectionPolicy(cancelled, other, "users", domain.CollectionPolicy{}) },
-		"ReadCollectionSchema":  func() error { _, err := store.ReadCollectionSchema(cancelled, repo, "users"); return err },
-		"ReadCollectionIndexes": func() error { _, err := store.ReadCollectionIndexes(cancelled, repo, "users"); return err },
-		"ReadCollectionPolicy":  func() error { _, err := store.ReadCollectionPolicy(cancelled, repo, "users"); return err },
+		"WriteSchema":           func() error { return untouched.WriteSchema(cancelled, "users", []byte(`{}`), nil) },
+		"WriteCollectionPolicy": func() error { return untouched.WriteCollectionPolicy(cancelled, "users", domain.CollectionPolicy{}) },
+		"ReadCollectionSchema":  func() error { _, err := store.ReadCollectionSchema(cancelled, "users"); return err },
+		"ReadCollectionIndexes": func() error { _, err := store.ReadCollectionIndexes(cancelled, "users"); return err },
+		"ReadCollectionPolicy":  func() error { _, err := store.ReadCollectionPolicy(cancelled, "users"); return err },
 	} {
 		if err := call(); !errors.Is(err, context.Canceled) {
 			t.Fatalf("%s with a cancelled context: %v", name, err)

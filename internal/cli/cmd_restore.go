@@ -20,8 +20,8 @@ import (
 // verify, exit 4; the other errors of the restore, exit 1. On a failure
 // after the checks the restore removes what it created.
 // Concurrency: see RootOptions.
-// Why it has a pre-run of its own (configure, without the manifest load): it
-// creates the repository.
+// Why it has a pre-run of its own (configure, which neither resolves --repo
+// nor loads a manifest): it creates the repository, at --target.
 // Why the flags write into drapp.RestoreOptions: they are its fields.
 //
 // Time: O(f) | Space: O(f) for the command, where f is the number of files

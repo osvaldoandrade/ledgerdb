@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -24,57 +23,57 @@ func (f fakeClock) Now() time.Time {
 
 // fakeRepoStore is a Store that logs the order of its calls ("init",
 // "manifest", "remote"), keeps the arguments of each, and fails a call
-// whose error a test sets. Not safe for concurrent use.
+// whose error a test sets. Like the store it stands for, it is bound to one
+// repository, so no call names one. Not safe for concurrent use.
 type fakeRepoStore struct {
-	initPath     string
-	manifestPath string
-	manifest     domain.Manifest
-	remotePath   string
-	remoteName   string
-	remoteURL    string
-	initErr      error
-	manifestErr  error
-	remoteErr    error
-	calls        []string
+	manifest    domain.Manifest
+	remoteName  string
+	remoteURL   string
+	initErr     error
+	manifestErr error
+	remoteErr   error
+	calls       []string
 }
 
-// Init logs the call, keeps path and returns initErr.
-func (f *fakeRepoStore) Init(ctx context.Context, path string) error {
+// Init logs the call and returns initErr.
+func (f *fakeRepoStore) Init(ctx context.Context) error {
 	f.calls = append(f.calls, "init")
-	f.initPath = path
 	return f.initErr
 }
 
-// WriteManifest logs the call, keeps path and manifest (also when it fails)
-// and returns manifestErr.
-func (f *fakeRepoStore) WriteManifest(ctx context.Context, path string, manifest domain.Manifest) error {
+// WriteManifest logs the call, keeps manifest (also when it fails) and
+// returns manifestErr.
+func (f *fakeRepoStore) WriteManifest(ctx context.Context, manifest domain.Manifest) error {
 	f.calls = append(f.calls, "manifest")
-	f.manifestPath = path
 	f.manifest = manifest
 	return f.manifestErr
 }
 
 // SetRemote logs the call, keeps its arguments and returns remoteErr.
-func (f *fakeRepoStore) SetRemote(ctx context.Context, path, name, url string) error {
+func (f *fakeRepoStore) SetRemote(ctx context.Context, name, url string) error {
 	f.calls = append(f.calls, "remote")
-	f.remotePath = path
 	f.remoteName = name
 	f.remoteURL = url
 	return f.remoteErr
 }
 
 // TestInitDefaultsName checks that a repository created without a name is
-// named after its directory, and that the manifest is dated by the clock.
+// named after the directory the service is bound to (the absolute path a
+// driver makes of "repo"), and that the manifest is dated by the clock.
 func TestInitDefaultsName(t *testing.T) {
 	store := &fakeRepoStore{}
 	now := time.Date(2026, 1, 11, 9, 0, 0, 0, time.UTC)
-	svc := NewInitService(store, fakeClock{now: now})
+	repoPath, err := filepath.Abs("repo")
+	if err != nil {
+		t.Fatalf("failed to build abs path: %v", err)
+	}
+	svc := NewInitService(repoPath, store, fakeClock{now: now})
 
-	if err := svc.Init(context.Background(), "repo", InitOptions{}); err != nil {
+	if err := svc.Init(context.Background(), InitOptions{}); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
-	expectedBase := filepath.Base(store.initPath)
+	expectedBase := filepath.Base(repoPath)
 	if store.manifest.Name != expectedBase {
 		t.Fatalf("expected manifest name %q, got %q", expectedBase, store.manifest.Name)
 	}
@@ -88,9 +87,9 @@ func TestInitDefaultsName(t *testing.T) {
 func TestInitUsesProvidedName(t *testing.T) {
 	store := &fakeRepoStore{}
 	now := time.Date(2026, 1, 11, 9, 0, 0, 0, time.UTC)
-	svc := NewInitService(store, fakeClock{now: now})
+	svc := NewInitService("repo", store, fakeClock{now: now})
 
-	if err := svc.Init(context.Background(), "repo", InitOptions{Name: "ledgerdb"}); err != nil {
+	if err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb"}); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
@@ -99,14 +98,14 @@ func TestInitUsesProvidedName(t *testing.T) {
 	}
 }
 
-// TestInitRequiresPath checks that a blank path is refused with
-// paths.ErrRepoPathRequired.
+// TestInitRequiresPath checks that a service bound to a blank path refuses
+// it with domain.ErrRepoPathRequired.
 func TestInitRequiresPath(t *testing.T) {
 	store := &fakeRepoStore{}
-	svc := NewInitService(store, fakeClock{now: time.Now().UTC()})
+	svc := NewInitService("  ", store, fakeClock{now: time.Now().UTC()})
 
-	err := svc.Init(context.Background(), "  ", InitOptions{Name: "ledgerdb"})
-	if !errors.Is(err, paths.ErrRepoPathRequired) {
+	err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb"})
+	if !errors.Is(err, domain.ErrRepoPathRequired) {
 		t.Fatalf("expected ErrRepoPathRequired, got %v", err)
 	}
 }
@@ -116,9 +115,9 @@ func TestInitRequiresPath(t *testing.T) {
 func TestInitStopsOnInitError(t *testing.T) {
 	initErr := errors.New("init failed")
 	store := &fakeRepoStore{initErr: initErr}
-	svc := NewInitService(store, fakeClock{now: time.Now().UTC()})
+	svc := NewInitService("repo", store, fakeClock{now: time.Now().UTC()})
 
-	err := svc.Init(context.Background(), "repo", InitOptions{Name: "ledgerdb"})
+	err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb"})
 	if !errors.Is(err, initErr) {
 		t.Fatalf("expected init error, got %v", err)
 	}
@@ -131,9 +130,9 @@ func TestInitStopsOnInitError(t *testing.T) {
 // the manifest, as the remote "origin".
 func TestInitSetsRemote(t *testing.T) {
 	store := &fakeRepoStore{}
-	svc := NewInitService(store, fakeClock{now: time.Now().UTC()})
+	svc := NewInitService("repo", store, fakeClock{now: time.Now().UTC()})
 
-	err := svc.Init(context.Background(), "repo", InitOptions{Name: "ledgerdb", RemoteURL: "https://github.com/org/repo.git"})
+	err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb", RemoteURL: "https://github.com/org/repo.git"})
 	if err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}

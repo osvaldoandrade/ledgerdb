@@ -30,9 +30,9 @@ func (r *recordingPatcher) Apply(ctx context.Context, doc, patch []byte) ([]byte
 // ErrPayloadRequired.
 func TestPatchRequiresPayload(t *testing.T) {
 	store := &fakeStore{}
-	service := NewPatchService(store, store, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, &recordingPatcher{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPatchService("repo", store, store, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, &recordingPatcher{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	_, err := service.Patch(context.Background(), "repo", "users", "doc", nil)
+	_, err := service.Patch(context.Background(), "users", "doc", nil)
 	if !errors.Is(err, ErrPayloadRequired) {
 		t.Fatalf("expected ErrPayloadRequired, got %v", err)
 	}
@@ -69,8 +69,8 @@ func TestPatchWritesTx(t *testing.T) {
 	idGen := fakeIDGen{id: "01HPATCH"}
 	canonicalizer := fakeCanonicalizer{out: []byte(`[{"op":"replace","path":"/a","value":2}]`)}
 
-	service := NewPatchService(store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	result, err := service.Patch(context.Background(), "repo", "users", "doc", []byte(`[]`))
+	service := NewPatchService("repo", store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)
 	}
@@ -119,8 +119,8 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 	idGen := fakeIDGen{id: "01HPATCH"}
 	canonicalizer := fakeCanonicalizer{out: []byte(`{"a":2}`)}
 
-	service := NewPatchService(store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
-	result, err := service.Patch(context.Background(), "repo", "users", "doc", []byte(`[]`))
+	service := NewPatchService("repo", store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
+	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)
 	}

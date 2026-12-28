@@ -20,7 +20,7 @@ import (
 // newGet returns a GetService over store with the production codecs, in the
 // sharded layout.
 func newGet(store ReadStore) *GetService {
-	return NewGetService(store, realDecoder, realHasher, realPatcher, domain.StreamLayoutSharded)
+	return NewGetService("repo", store, realDecoder, realHasher, realPatcher, domain.StreamLayoutSharded)
 }
 
 // seedLongStream writes a PUT, `before` patches, a MERGE snapshot and `after`
@@ -52,7 +52,7 @@ func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 	store := newMemStore()
 	seedLongStream(t, store, "doc", 40, 5)
 
-	result, err := newGet(store).Get(context.Background(), "repo", "users", "doc")
+	result, err := newGet(store).Get(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 	}
 
 	// The full path (store without StreamWalker) returns the same answer.
-	full, err := newGet(plainStore{store}).Get(context.Background(), "repo", "users", "doc")
+	full, err := newGet(plainStore{store}).Get(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Get (full): %v", err)
 	}
@@ -88,7 +88,7 @@ func TestGetFallsBackWhenWalkCannotLinkTheChain(t *testing.T) {
 	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
 	store.hide = map[string]bool{parent: true}
 
-	result, err := newGet(store).Get(context.Background(), "repo", "users", "doc")
+	result, err := newGet(store).Get(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestGetReadsDocumentRecreatedAfterDelete(t *testing.T) {
 	w.put(`{"v":2}`)
 
 	for name, reader := range map[string]ReadStore{"lazy": store, "full": plainStore{store}} {
-		result, err := newGet(reader).Get(context.Background(), "repo", "users", "doc")
+		result, err := newGet(reader).Get(context.Background(), "users", "doc")
 		if err != nil {
 			t.Fatalf("%s: a document put again after a delete must be readable: %v", name, err)
 		}
@@ -127,7 +127,7 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 	w := newStreamWriter(t, deleted, "doc")
 	w.put(`{"v":1}`)
 	w.del()
-	if _, err := newGet(deleted).Get(context.Background(), "repo", "users", "doc"); !errors.Is(err, ErrDocDeleted) {
+	if _, err := newGet(deleted).Get(context.Background(), "users", "doc"); !errors.Is(err, ErrDocDeleted) {
 		t.Fatalf("expected ErrDocDeleted, got %v", err)
 	}
 
@@ -137,7 +137,7 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 	w.put(`{"v":1}`)
 	w.del()
 	w.patch(`[{"op":"add","path":"/v","value":2}]`)
-	if _, err := newGet(patched).Get(context.Background(), "repo", "users", "doc"); !errors.Is(err, ErrDocDeleted) {
+	if _, err := newGet(patched).Get(context.Background(), "users", "doc"); !errors.Is(err, ErrDocDeleted) {
 		t.Fatalf("expected ErrDocDeleted, got %v", err)
 	}
 
@@ -145,14 +145,14 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 	baseless := newMemStore()
 	w = newStreamWriter(t, baseless, "doc")
 	w.patch(`[{"op":"add","path":"/v","value":2}]`)
-	if _, err := newGet(baseless).Get(context.Background(), "repo", "users", "doc"); !errors.Is(err, ErrPatchUnsupported) {
+	if _, err := newGet(baseless).Get(context.Background(), "users", "doc"); !errors.Is(err, ErrPatchUnsupported) {
 		t.Fatalf("expected ErrPatchUnsupported, got %v", err)
 	}
 
-	if _, err := newGet(newMemStore()).Get(context.Background(), "repo", "users", "missing"); !errors.Is(err, ErrDocNotFound) {
+	if _, err := newGet(newMemStore()).Get(context.Background(), "users", "missing"); !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
-	if _, err := newGet(plainStore{newMemStore()}).Get(context.Background(), "repo", "users", "missing"); !errors.Is(err, ErrDocNotFound) {
+	if _, err := newGet(plainStore{newMemStore()}).Get(context.Background(), "users", "missing"); !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("full path: expected ErrDocNotFound, got %v", err)
 	}
 }
@@ -161,7 +161,7 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 // production codecs, a tickClock and seqIDs, in the sharded layout and
 // append mode.
 func newPatch(store *memStore) *PatchService {
-	return NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	return NewPatchService("repo", store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 }
 
 // TestPatchCurrentDocIsBoundedBySnapshot checks that a patch of a document
@@ -172,12 +172,12 @@ func newPatch(store *memStore) *PatchService {
 func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
 	store := newMemStore()
 	w := seedLongStream(t, store, "doc", 30, 3)
-	head, err := store.LoadStreamHead(context.Background(), "", w.stream)
+	head, err := store.LoadStreamHead(context.Background(), w.stream)
 	if err != nil {
 		t.Fatalf("head: %v", err)
 	}
 
-	if _, err := newPatch(store).Patch(context.Background(), "repo", "users", "doc", []byte(`[{"op":"add","path":"/x","value":true}]`)); err != nil {
+	if _, err := newPatch(store).Patch(context.Background(), "users", "doc", []byte(`[{"op":"add","path":"/x","value":true}]`)); err != nil {
 		t.Fatalf("Patch: %v", err)
 	}
 	if store.walkVisits != 4 || store.fullLoads != 0 {
@@ -203,7 +203,7 @@ func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
 // sharded layout and append mode. Two stores, so a test can read through a
 // plainStore and still write to the memStore under it.
 func newRevert(store ReadStore, write WriteStore) *RevertService {
-	return NewRevertService(store, write, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	return NewRevertService("repo", store, write, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 }
 
 // revertedSnapshot decodes the head transaction of stream, the one a revert
@@ -234,7 +234,7 @@ func TestRevertLazyReadsFromHeadToTargetBase(t *testing.T) {
 		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
 
-	if _, err := newRevert(store, store).Revert(context.Background(), "repo", "users", "doc", RevertOptions{TxHash: target}); err != nil {
+	if _, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxHash: target}); err != nil {
 		t.Fatalf("Revert: %v", err)
 	}
 	// head..target (5 txs) plus the snapshot below the target.
@@ -260,7 +260,7 @@ func TestRevertByTxIDMatchesFullPath(t *testing.T) {
 		if mode == "full" {
 			reader = plainStore{store}
 		}
-		if _, err := newRevert(reader, store).Revert(context.Background(), "repo", "users", "doc", RevertOptions{TxID: "01TX0000000000000000000002"}); err != nil {
+		if _, err := newRevert(reader, store).Revert(context.Background(), "users", "doc", RevertOptions{TxID: "01TX0000000000000000000002"}); err != nil {
 			t.Fatalf("%s: Revert: %v", mode, err)
 		}
 		if tx := revertedSnapshot(t, store, w.stream); string(tx.Snapshot) != `{"n":1}` {
@@ -284,7 +284,7 @@ func TestRevertOrphanTargetUsesFullLoad(t *testing.T) {
 	name, orphanHash := other.put(`{"orphan":true}`)
 	store.streams[w.stream].files[name] = other.store.streams[other.stream].files[name]
 
-	if _, err := newRevert(store, store).Revert(context.Background(), "repo", "users", "doc", RevertOptions{TxHash: orphanHash}); err != nil {
+	if _, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxHash: orphanHash}); err != nil {
 		t.Fatalf("Revert: %v", err)
 	}
 	if store.fullLoads != 1 {
@@ -294,7 +294,7 @@ func TestRevertOrphanTargetUsesFullLoad(t *testing.T) {
 		t.Fatalf("unexpected revert snapshot %s", tx.Snapshot)
 	}
 
-	if _, err := newRevert(store, store).Revert(context.Background(), "repo", "users", "doc", RevertOptions{TxHash: "nope"}); !errors.Is(err, ErrTxNotFound) {
+	if _, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxHash: "nope"}); !errors.Is(err, ErrTxNotFound) {
 		t.Fatalf("expected ErrTxNotFound, got %v", err)
 	}
 }
@@ -308,7 +308,7 @@ func TestRevertToDeleteTargetDeletes(t *testing.T) {
 	_, deleted := w.del()
 	w.put(`{"n":1}`)
 
-	if _, err := newRevert(store, store).Revert(context.Background(), "repo", "users", "doc", RevertOptions{TxHash: deleted}); err != nil {
+	if _, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxHash: deleted}); err != nil {
 		t.Fatalf("Revert: %v", err)
 	}
 	if tx := revertedSnapshot(t, store, w.stream); tx.Op != domain.TxOpDelete {
@@ -326,7 +326,7 @@ func TestRevertAmbiguousTxIDOnTheWalkedChain(t *testing.T) {
 	w.seq = 0 // the next tx reuses tx id ...0001
 	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
 
-	_, err := newRevert(store, store).Revert(context.Background(), "repo", "users", "doc", RevertOptions{TxID: "01TX0000000000000000000001"})
+	_, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxID: "01TX0000000000000000000001"})
 	if !errors.Is(err, ErrTxReferenceAmbiguous) {
 		t.Fatalf("expected ErrTxReferenceAmbiguous, got %v", err)
 	}
@@ -335,7 +335,7 @@ func TestRevertAmbiguousTxIDOnTheWalkedChain(t *testing.T) {
 // newLog returns a LogService over store with the production codecs, in the
 // sharded layout.
 func newLog(store ReadStore) *LogService {
-	return NewLogService(store, realDecoder, realHasher, domain.StreamLayoutSharded)
+	return NewLogService("repo", store, realDecoder, realHasher, domain.StreamLayoutSharded)
 }
 
 // TestLogPaginatedReadsOnePagePerCall checks that paging a log of 95
@@ -350,7 +350,7 @@ func TestLogPaginatedReadsOnePagePerCall(t *testing.T) {
 		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
 
-	all, err := newLog(store).Log(context.Background(), "repo", "users", "doc")
+	all, err := newLog(store).Log(context.Background(), "users", "doc")
 	if err != nil || len(all) != 95 {
 		t.Fatalf("Log: %d entries, %v", len(all), err)
 	}
@@ -359,7 +359,7 @@ func TestLogPaginatedReadsOnePagePerCall(t *testing.T) {
 	cursor := ""
 	for page := 0; ; page++ {
 		store.walkVisits, store.fullLoads = 0, 0
-		got, err := newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 10, Cursor: cursor})
+		got, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 10, Cursor: cursor})
 		if err != nil {
 			t.Fatalf("page %d: %v", page, err)
 		}
@@ -394,18 +394,18 @@ func TestLogPaginatedAcceptsV1Cursor(t *testing.T) {
 	for i := 1; i < 8; i++ {
 		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
-	first, err := newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 3})
+	first, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 3})
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
 	last := first.Entries[len(first.Entries)-1]
 	v1 := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"v":1,"ts":%d,"h":%q}`, last.Timestamp, last.TxHash)))
 
-	fromV1, err := newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 3, Cursor: v1})
+	fromV1, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 3, Cursor: v1})
 	if err != nil {
 		t.Fatalf("v1 page: %v", err)
 	}
-	fromV2, err := newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 3, Cursor: first.NextCursor})
+	fromV2, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 3, Cursor: first.NextCursor})
 	if err != nil {
 		t.Fatalf("v2 page: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 	w.put(`{"n":0}`)
 	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
 	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
-	page, err := newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 1})
+	page, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 1})
 	if err != nil || page.NextCursor == "" {
 		t.Fatalf("page 1: %+v %v", page, err)
 	}
@@ -444,7 +444,7 @@ func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 		t.Fatalf("encode: %v", err)
 	}
 	s.files[s.head] = rewritten
-	_, err = newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 1, Cursor: page.NextCursor})
+	_, err = newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 1, Cursor: page.NextCursor})
 	if !errors.Is(err, ErrInvalidCursor) {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
 	}
@@ -454,14 +454,14 @@ func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 // a malformed cursor: for a document that does not exist the error is
 // ErrDocNotFound, and only an existing one gets ErrInvalidCursor.
 func TestLogPaginatedReportsMissingDocBeforeBadCursor(t *testing.T) {
-	_, err := newLog(newMemStore()).LogPaginated(context.Background(), "repo", "users", "missing", LogOptions{Cursor: "!!"})
+	_, err := newLog(newMemStore()).LogPaginated(context.Background(), "users", "missing", LogOptions{Cursor: "!!"})
 	if !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
 
 	store := newMemStore()
 	newStreamWriter(t, store, "doc").put(`{"n":0}`)
-	_, err = newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Cursor: "!!"})
+	_, err = newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Cursor: "!!"})
 	if !errors.Is(err, ErrInvalidCursor) || !strings.Contains(err.Error(), "invalid cursor") {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
 	}
@@ -476,11 +476,11 @@ func TestLogPaginatedHugeLimit(t *testing.T) {
 	w.put(`{"n":0}`)
 	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
 	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
-	first, err := newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 1})
+	first, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 1})
 	if err != nil {
 		t.Fatalf("page 1: %v", err)
 	}
-	rest, err := newLog(store).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: math.MaxInt, Cursor: first.NextCursor})
+	rest, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: math.MaxInt, Cursor: first.NextCursor})
 	if err != nil || len(rest.Entries) != 2 || rest.NextCursor != "" {
 		t.Fatalf("expected the two remaining entries, got %+v (%v)", rest, err)
 	}

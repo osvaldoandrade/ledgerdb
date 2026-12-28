@@ -44,7 +44,7 @@ Check an archive with "ledgerdb backup verify <file>".`,
 			service := opts.deps.Recovery.BackupService(opts.Config)
 			var result drapp.BackupResult
 			err := spin(cmd, opts.JSONOutput, renderer.accent, "Creating backup", func() (err error) {
-				result, err = service.Backup(cmd.Context(), opts.RepoPath, f)
+				result, err = service.Backup(cmd.Context(), f)
 				return err
 			})
 			if err != nil {

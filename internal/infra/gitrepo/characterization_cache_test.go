@@ -24,12 +24,19 @@ import (
 // may open several SDK clients on one path):
 //
 //   - each sees at once what another wrote, whatever its own options and
-//     whichever way the path is spelled (trailing separator, "." and ".."
-//     segments, relative to the working directory);
+//     whichever way the user spelled the path (trailing separator, "." and
+//     ".." segments, relative to the working directory);
 //   - all those spellings are one entry of the handle cache;
 //   - writers running at the same time, through different stores, are put in
 //     line by that one handle: every write succeeds, and none of them even
 //     has to retry its compare-and-swap of refs/heads/main.
+//
+// The driver resolves the path the user wrote once (filepath.Abs) and binds
+// the stores to what it resolved; the cache keys on the path it is given.
+// The test does what a driver does: it resolves each spelling with charAbs
+// before it binds a store to it, and checks that every spelling, so
+// resolved, finds the one handle. Before the drivers resolved, the cache
+// resolved each spelling itself.
 //
 // The cache belongs to the runtime the stores are made from, one per process.
 // A refactor that gives each store, or each use case, a cache of its own
@@ -40,24 +47,24 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	ctx := context.Background()
 	parent := t.TempDir()
 	repo := filepath.Join(parent, "ledger")
-	first := NewStore()
-	second := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityRelaxed})
-	third := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityOrdered})
-	if err := first.Init(ctx, repo); err != nil {
+	first := NewStore(repo)
+	second := testRuntime.NewStore(repo, StoreOptions{Durability: domain.DurabilityRelaxed})
+	third := testRuntime.NewStore(repo, StoreOptions{Durability: domain.DurabilityOrdered})
+	if err := first.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 
 	// Each store builds on what the previous one wrote.
-	v1 := charPut(t, first, repo, "shared", 1)
-	if got := charHead(t, second, repo, "shared"); got != v1 {
+	v1 := charPut(t, first, "shared", 1)
+	if got := charHead(t, second, "shared"); got != v1 {
 		t.Fatalf("the second store reads head %q after the first wrote %q", got, v1)
 	}
-	v2 := charPut(t, second, repo, "shared", 2)
-	if got := charHead(t, third, repo, "shared"); got != v2 {
+	v2 := charPut(t, second, "shared", 2)
+	if got := charHead(t, third, "shared"); got != v2 {
 		t.Fatalf("the third store reads head %q after the second wrote %q", got, v2)
 	}
-	v3 := charPut(t, third, repo, "shared", 3)
-	if got := charHead(t, first, repo, "shared"); got != v3 {
+	v3 := charPut(t, third, "shared", 3)
+	if got := charHead(t, first, "shared"); got != v3 {
 		t.Fatalf("the first store reads head %q after the third wrote %q", got, v3)
 	}
 
@@ -74,21 +81,22 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	if abs, err := filepath.Abs("ledger"); err == nil && abs == repo {
 		spellings = append(spellings, "ledger", "."+separator+"ledger")
 	}
-	first.ForgetRepo(repo)
+	testRuntime.ForgetRepo(repo)
 	for i, spelling := range spellings {
-		if open := bundleTestHandleOpen(t, spelling); open != (i > 0) {
+		resolved := charAbs(t, spelling)
+		if open := bundleTestHandleOpen(t, resolved); open != (i > 0) {
 			t.Fatalf("handle of %q open = %v before spelling %d was used", spelling, open, i)
 		}
-		if got := charHead(t, second, spelling, "shared"); got != v3 {
+		if got := charHead(t, testRuntime.NewStore(resolved, second.options), "shared"); got != v3 {
 			t.Fatalf("head read through %q = %q, want %q", spelling, got, v3)
 		}
 		id := fmt.Sprintf("spelled-%d", i)
-		written := charPut(t, third, spelling, id, int64(10+i))
-		if got := charHead(t, first, repo, id); got != written {
+		written := charPut(t, testRuntime.NewStore(resolved, third.options), id, int64(10+i))
+		if got := charHead(t, first, id); got != written {
 			t.Fatalf("head of %s written through %q reads %q through the plain path, want %q", id, spelling, got, written)
 		}
 		for _, other := range append([]string{repo}, spellings...) {
-			if !bundleTestHandleOpen(t, other) {
+			if !bundleTestHandleOpen(t, charAbs(t, other)) {
 				t.Fatalf("no open handle for %q after %q was used: they must be one cache entry", other, spelling)
 			}
 		}
@@ -103,7 +111,7 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	writes := make([]doc.TxWrite, writers)
 	for i := range writes {
 		tx := putTxDoc(fmt.Sprintf("concurrent-%d", i), int64(100+i))
-		writes[i] = buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
+		writes[i] = buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
 		writes[i].ExpectedStreamHead = doc.ExpectNoStream
 	}
 	var wg sync.WaitGroup
@@ -127,18 +135,19 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	if got := countMainCommits(t, repo); got != before+writers {
 		t.Fatalf("main has %d commits, want %d: one per write, in one chain", got, before+writers)
 	}
-	streams, err := first.ListDocStreams(ctx, repo)
+	streams, err := first.ListDocStreams(ctx)
 	if err != nil || len(streams) != 1+len(spellings)+writers {
 		t.Fatalf("ListDocStreams = %d streams, %v; want %d", len(streams), err, 1+len(spellings)+writers)
 	}
 }
 
 // TestCharacterizationSymlinkedPathIsAnotherHandle pins how the cache names
-// a repository: by the cleaned absolute path as written, without resolving
-// links. A repository reached through a symbolic link is therefore another
-// cache entry, with another handle, on the same files; and still each side
-// reads what the other wrote, because refs are read from disk and the pack
-// list is refreshed when the files change.
+// a repository: by the path the stores are bound to, which the driver
+// resolved without resolving links (filepath.Abs). A repository reached
+// through a symbolic link is therefore another cache entry, with another
+// handle, on the same files; and still each side reads what the other
+// wrote, because refs are read from disk and the pack list is refreshed when
+// the files change.
 //
 // A refactor that resolves links for the key merges the two entries, which is
 // harmless; one that caches refs or the pack list per handle makes the two
@@ -149,29 +158,30 @@ func TestCharacterizationSymlinkedPathIsAnotherHandle(t *testing.T) {
 	if err := os.Symlink(repo, link); err != nil {
 		t.Skipf("cannot create a symbolic link here: %v", err)
 	}
-	store.ForgetRepo(repo)
-	store.ForgetRepo(link)
+	linked := testRuntime.NewStore(link, store.options)
+	testRuntime.ForgetRepo(repo)
+	testRuntime.ForgetRepo(link)
 
-	viaRepo := charPut(t, store, repo, "one", 1)
+	viaRepo := charPut(t, store, "one", 1)
 	if bundleTestHandleOpen(t, link) {
 		t.Fatal("using the repository opened a handle for the link too")
 	}
-	if got := charHead(t, store, link, "one"); got != viaRepo {
+	if got := charHead(t, linked, "one"); got != viaRepo {
 		t.Fatalf("head read through the link = %q, want %q", got, viaRepo)
 	}
 	if !bundleTestHandleOpen(t, link) || !bundleTestHandleOpen(t, repo) {
 		t.Fatal("expected one open handle for the repository and one for the link")
 	}
 	// Both handles are warm now: each must notice the other's next write.
-	viaLink := charPut(t, store, link, "two", 2)
-	if got := charHead(t, store, repo, "two"); got != viaLink {
+	viaLink := charPut(t, linked, "two", 2)
+	if got := charHead(t, store, "two"); got != viaLink {
 		t.Fatalf("head written through the link reads %q through the repository, want %q", got, viaLink)
 	}
-	updated := charPut(t, store, repo, "two", 3)
-	if got := charHead(t, store, link, "two"); got != updated {
+	updated := charPut(t, store, "two", 3)
+	if got := charHead(t, linked, "two"); got != updated {
 		t.Fatalf("head written through the repository reads %q through the link, want %q", got, updated)
 	}
-	store.ForgetRepo(link)
+	testRuntime.ForgetRepo(link)
 	if bundleTestHandleOpen(t, link) || !bundleTestHandleOpen(t, repo) {
 		t.Fatal("ForgetRepo of the link must drop the handle of the link only")
 	}
@@ -191,10 +201,10 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 	requireGit(t)
 	started := time.Now()
 	store, repo := charRepoWithDocs(t, "a", "b", "c")
-	other := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityRelaxed})
+	other := testRuntime.NewStore(repo, StoreOptions{Durability: domain.DurabilityRelaxed})
 	heads := map[string]string{}
 	for _, id := range []string{"a", "b", "c"} {
-		heads[id] = charHead(t, store, repo, id)
+		heads[id] = charHead(t, store, id)
 	}
 	mainBefore := charReadMain(t, repo).hash
 	packsBefore := charPacks(t, repo)
@@ -218,15 +228,15 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 	}
 
 	for id, want := range heads {
-		if got := charHead(t, store, repo, id); got != want {
+		if got := charHead(t, store, id); got != want {
 			t.Fatalf("head of %s after the repack = %q, want %q", id, got, want)
 		}
 	}
 	if head, err := ReadMainHead(repo); err != nil || head != mainBefore.String() {
 		t.Fatalf("ReadMainHead with main in packed-refs = %q, %v; want %s", head, err, mainBefore)
 	}
-	written := charPut(t, store, repo, "a", 9)
-	if got := charHead(t, other, repo, "a"); got != written {
+	written := charPut(t, store, "a", 9)
+	if got := charHead(t, other, "a"); got != written {
 		t.Fatalf("head of a after a write on the repacked history = %q, want %q", got, written)
 	}
 	main := charReadMain(t, repo)
@@ -246,7 +256,7 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 		if id == "a" {
 			continue
 		}
-		if got := charHead(t, other, repo, id); got != want {
+		if got := charHead(t, other, id); got != want {
 			t.Fatalf("head of %s after the write = %q, want %q", id, got, want)
 		}
 	}
@@ -265,12 +275,14 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 //
 // Restore calls it after replacing a repository (Clone drops the handle the
 // same way); with the cache moved into an explicit value, ForgetRepo must
-// reach the cache the stores of the process actually use.
+// reach the cache the stores of the process actually use. It forgets the
+// path it is given: a caller with another spelling resolves it first, as the
+// restore use case does, and the test resolves its trailing separator so.
 func TestCharacterizationForgetRepo(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "old")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "old")
-	if head := charHead(t, store, repo, "old"); head == "" || !bundleTestHandleOpen(t, repo) {
+	if head := charHead(t, store, "old"); head == "" || !bundleTestHandleOpen(t, repo) {
 		t.Fatalf("expected a document and an open handle before the directory is removed (head %q)", head)
 	}
 	if err := os.RemoveAll(repo); err != nil {
@@ -278,21 +290,21 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 	}
 
 	// The stale handle: reads see an empty repository.
-	if head, err := store.LoadStreamHead(ctx, repo, stream); err != nil || head != "" {
+	if head, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
 		t.Errorf("LoadStreamHead through the stale handle = %q, %v; want \"\" and no error", head, err)
 	}
-	if _, err := store.LoadHeadTx(ctx, repo, stream); err != doc.ErrDocNotFound {
+	if _, err := store.LoadHeadTx(ctx, stream); err != doc.ErrDocNotFound {
 		t.Errorf("LoadHeadTx through the stale handle: %v; want doc.ErrDocNotFound", err)
 	}
-	if streams, err := store.ListDocStreams(ctx, repo); err != nil || streams != nil {
+	if streams, err := store.ListDocStreams(ctx); err != nil || streams != nil {
 		t.Errorf("ListDocStreams through the stale handle = %v, %v; want nil", streams, err)
 	}
-	if status, err := store.LoadStatus(ctx, repo); err != nil || !reflect.DeepEqual(status, domain.RepoStatus{IsBare: true}) {
+	if status, err := store.LoadStatus(ctx); err != nil || !reflect.DeepEqual(status, domain.RepoStatus{IsBare: true}) {
 		t.Errorf("LoadStatus through the stale handle = %+v, %v; want a bare repository without head", status, err)
 	}
 	// Writes check the directory first.
 	tx := putTxDoc("new", 1)
-	_, err := store.PutTx(ctx, buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx))
+	_, err := store.PutTx(ctx, buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx))
 	if !errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Errorf("PutTx into a removed repository: %v; want git.ErrRepositoryNotExists", err)
 	}
@@ -300,29 +312,29 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 		t.Fatalf("an operation on the removed repository recreated its directory: %v", err)
 	}
 
-	store.ForgetRepo(repo + string(filepath.Separator))
+	testRuntime.ForgetRepo(charAbs(t, repo+string(filepath.Separator)))
 	if bundleTestHandleOpen(t, repo) {
 		t.Fatal("ForgetRepo left the handle open")
 	}
-	if _, err := store.LoadStreamHead(ctx, repo, stream); err == nil || err.Error() != "open git repo: repository does not exist" {
+	if _, err := store.LoadStreamHead(ctx, stream); err == nil || err.Error() != "open git repo: repository does not exist" {
 		t.Fatalf("LoadStreamHead after ForgetRepo: %v; want \"open git repo: repository does not exist\"", err)
 	}
 
 	// Another repository at the same path.
-	if err := store.Init(ctx, repo); err != nil {
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init at the same path: %v", err)
 	}
-	written := charPut(t, store, repo, "new", 1)
-	if got := charHead(t, NewStore(), repo, "new"); got != written {
+	written := charPut(t, store, "new", 1)
+	if got := charHead(t, NewStore(repo), "new"); got != written {
 		t.Fatalf("head of the new repository = %q, want %q", got, written)
 	}
-	if got := charHead(t, store, repo, "old"); got != "" {
+	if got := charHead(t, store, "old"); got != "" {
 		t.Fatalf("the new repository still shows the old document (head %q)", got)
 	}
 
 	// Paths the cache does not know.
-	store.ForgetRepo("")
-	store.ForgetRepo(filepath.Join(repo, "never", "opened"))
+	testRuntime.ForgetRepo("")
+	testRuntime.ForgetRepo(filepath.Join(repo, "never", "opened"))
 	if bundleTestHandleOpen(t, filepath.Join(repo, "never", "opened")) || !bundleTestHandleOpen(t, repo) {
 		t.Fatal("ForgetRepo of an unknown path changed the cache")
 	}
@@ -341,7 +353,7 @@ func TestCharacterizationClosePackFilesWhenIdle(t *testing.T) {
 	previous := testRuntime.closeIdle.Load()
 	t.Cleanup(func() { testRuntime.SetClosePackFilesWhenIdle(previous) })
 	store, repo := charRepoWithDocs(t, "a", "b")
-	heads := map[string]string{"a": charHead(t, store, repo, "a"), "b": charHead(t, store, repo, "b")}
+	heads := map[string]string{"a": charHead(t, store, "a"), "b": charHead(t, store, "b")}
 
 	testRuntime.SetClosePackFilesWhenIdle(true)
 	if !testRuntime.closeIdle.Load() {
@@ -349,16 +361,16 @@ func TestCharacterizationClosePackFilesWhenIdle(t *testing.T) {
 	}
 	for round := 0; round < 3; round++ {
 		for id, want := range heads {
-			if got := charHead(t, store, repo, id); got != want {
+			if got := charHead(t, store, id); got != want {
 				t.Fatalf("round %d: head of %s = %q, want %q", round, id, got, want)
 			}
 		}
-		heads["a"] = charPut(t, store, repo, "a", int64(10+round))
-		if got := charHead(t, NewStore(), repo, "a"); got != heads["a"] {
+		heads["a"] = charPut(t, store, "a", int64(10+round))
+		if got := charHead(t, NewStore(repo), "a"); got != heads["a"] {
 			t.Fatalf("round %d: head of a through another store = %q, want %q", round, got, heads["a"])
 		}
 	}
-	if streams, err := store.ListDocStreams(context.Background(), repo); err != nil || len(streams) != 2 {
+	if streams, err := store.ListDocStreams(context.Background()); err != nil || len(streams) != 2 {
 		t.Fatalf("ListDocStreams = %v, %v", streams, err)
 	}
 }

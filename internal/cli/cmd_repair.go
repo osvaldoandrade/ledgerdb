@@ -14,12 +14,13 @@ import (
 // newRepairCmd builds `repair`, the group of the commands that fix
 // repository metadata.
 //
-// Why its own pre-run (configure), which its subcommands inherit: the root's
-// loads db.yaml and fails when it is damaged, or missing while the documents
-// mix formats, which is exactly what these commands fix.
+// Why its own pre-run (bind), which its subcommands inherit: they resolve
+// --repo, but the root's pre-run also loads db.yaml and fails when it is
+// damaged, or missing while the documents mix formats, which is exactly what
+// these commands fix.
 func newRepairCmd(opts *RootOptions) *cobra.Command {
 	cmd := groupCmd("repair", "Repair repository metadata")
-	cmd.PersistentPreRunE = opts.configure
+	cmd.PersistentPreRunE = opts.bind
 	return cmd
 }
 
@@ -32,7 +33,8 @@ func newRepairCmd(opts *RootOptions) *cobra.Command {
 // does not exist, before the repository is read; repoapp.ErrRepairNeedsFormat,
 // exit 2, and repoapp.ErrRepairNeedsForce, exit 4, each with the flags that
 // would resolve it appended to the message (repairManifestError);
-// paths.ErrRepoPathRequired, exit 2; the store's errors, exit 1.
+// domain.ErrRepoPathRequired for a blank --repo, exit 2; the store's
+// errors, exit 1.
 // Concurrency: see RootOptions.
 //
 // Time: O(w) | Space: O(w) for the command, where w is the number of
@@ -68,7 +70,7 @@ written with --force; when collections disagree on the format, pass both
 					return validationError(err)
 				}
 			}
-			result, err := opts.deps.Repo.RepairManifestService().Repair(cmd.Context(), opts.RepoPath, repairOpts)
+			result, err := opts.deps.Repo.RepairManifestService(opts.Config).Repair(cmd.Context(), repairOpts)
 			if err != nil {
 				return repairManifestError(err)
 			}

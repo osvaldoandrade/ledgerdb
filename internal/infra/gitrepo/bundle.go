@@ -13,15 +13,15 @@ import (
 )
 
 // Bundle creates a single-file git bundle at bundlePath capturing every ref of
-// the repository at repoPath. go-git/v5 does not expose `git bundle create`,
-// so we shell out to the system git binary.
+// the repository of s. go-git/v5 does not expose `git bundle create`, so we
+// shell out to the system git binary.
 //
-// Requires: repoPath is a repository. Nothing here checks it: git runs with
-// -C repoPath and, from a directory that is not a repository, bundles the
+// Requires: the path of s is a repository. Nothing here checks it: git runs
+// with -C <path> and, from a directory that is not a repository, bundles the
 // one that encloses it, if any.
 // Guarantees: the parent directory of bundlePath is created (0755) when
 // missing; a relative bundlePath is resolved against the working directory
-// of this process, not repoPath.
+// of this process, not the repository.
 // Errors: ctx.Err() itself; "resolve bundle path: <cause>"; "create bundle
 // dir: <cause>"; "git binary not available for bundle: <cause>", wrapping
 // exec.ErrNotFound; runGitInRepo's "git bundle: <cause>: <stderr>".
@@ -31,12 +31,14 @@ import (
 //
 // Time: O(R) | Space: O(1), plus git's, where R is the size of the objects
 // the refs reach, which git writes into the bundle.
-func (s *Store) Bundle(ctx context.Context, repoPath, bundlePath string) error {
+func (s *Store) Bundle(ctx context.Context, bundlePath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// git resolves a relative bundle path against -C, not our working
 	// directory; make it absolute so the bundle lands where the caller asked.
+	// It is a file the caller names, not a repository path, which the store
+	// takes as bound.
 	absBundle, err := filepath.Abs(bundlePath)
 	if err != nil {
 		return fmt.Errorf("resolve bundle path: %w", err)
@@ -47,34 +49,39 @@ func (s *Store) Bundle(ctx context.Context, repoPath, bundlePath string) error {
 	if _, err := exec.LookPath("git"); err != nil {
 		return fmt.Errorf("git binary not available for bundle: %w", err)
 	}
-	return runGitInRepo(ctx, repoPath, "git bundle", "bundle", "create", absBundle, "--all")
+	return runGitInRepo(ctx, s.repoPath, "git bundle", "bundle", "create", absBundle, "--all")
 }
 
 // RestoreBundle initialises a bare repository at repoPath and fetches every
 // ref from the bundle at bundlePath into it.
 //
-// The repository is created through Store.Init so a restored repository gets
-// the same configuration as one created by `ledgerdb init`. Whatever happens,
-// the handle the runtime caches for repoPath is dropped at the end: the
-// directory now holds different data than any handle opened before.
+// The repository is created by initRepo, as Store.Init creates one, so a
+// restored repository gets the same configuration as one created by
+// `ledgerdb init`. Whatever happens, the handle rt caches for repoPath is
+// dropped at the end: the directory now holds different data than any
+// handle opened before.
 //
 // Requires: nothing else uses repoPath meanwhile (the restore service checks
-// that it is absent or an empty directory).
+// that it is absent or an empty directory); repoPath is spelled as the
+// stores that will open the restored repository spell it (the restore use
+// case passes the absolute target), or the handle dropped is another one.
 // Guarantees: every ref of the bundle, under its own name; HEAD points at
 // refs/heads/main when git could set it, a failure there being ignored, since
 // LedgerDB reads main by name and HEAD only matters to plain git tools.
 // Errors: ctx.Err() itself; "git binary not available for restore: <cause>",
 // wrapping exec.ErrNotFound; "resolve bundle path: <cause>"; "init restore
-// repo: <cause>", for any error of Init but an existing repository; "verify
-// bundle: <cause>: <stderr>" for a damaged bundle; "fetch from bundle:
-// <cause>: <stderr>".
+// repo: <cause>", for any error of initRepo but an existing repository;
+// "verify bundle: <cause>: <stderr>" for a damaged bundle; "fetch from
+// bundle: <cause>: <stderr>".
 // Concurrency: no lock: the directory belongs to the restore until it
 // returns.
+// Why on the runtime: the repository is the target of the operation, which
+// the restore decides, not one a store is bound to.
 //
 // Time: O(R) | Space: O(1), plus git's, where R is the size of the bundle,
 // which git verifies and then unpacks.
-func (s *Store) RestoreBundle(ctx context.Context, bundlePath, repoPath string) error {
-	defer s.rt.invalidateRepo(repoPath)
+func (rt *Runtime) RestoreBundle(ctx context.Context, bundlePath, repoPath string) error {
+	defer rt.invalidateRepo(repoPath)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -85,7 +92,7 @@ func (s *Store) RestoreBundle(ctx context.Context, bundlePath, repoPath string) 
 	if err != nil {
 		return fmt.Errorf("resolve bundle path: %w", err)
 	}
-	if err := s.Init(ctx, repoPath); err != nil && !errors.Is(err, git.ErrRepositoryAlreadyExists) {
+	if err := initRepo(ctx, repoPath); err != nil && !errors.Is(err, git.ErrRepositoryAlreadyExists) {
 		return fmt.Errorf("init restore repo: %w", err)
 	}
 
@@ -99,18 +106,23 @@ func (s *Store) RestoreBundle(ctx context.Context, bundlePath, repoPath string) 
 	return nil
 }
 
-// ForgetRepo drops the handle the store's runtime caches for repoPath, for
-// every store of that runtime. Callers use it after deleting a repository
+// ForgetRepo drops the handle rt caches for repoPath, for every store,
+// maintainer and inspector of rt. Callers use it after deleting a repository
 // directory, so a long-lived process never reuses a handle for data that no
 // longer exists.
 //
+// Requires: repoPath is spelled as the stores of the repository spell it
+// (the path the driver resolved): the cache keys on the path as given, so
+// another spelling drops nothing (see repoCacheKey).
 // Concurrency: waits for the operation that holds the handle, if any, to
 // release it (see Runtime.invalidateRepo).
+// Why on the runtime: the repository is the one the caller deleted, not one
+// a store is bound to.
 //
 // Time: O(f) | Space: O(1), where f is the number of files the handle keeps
 // open, which are closed.
-func (s *Store) ForgetRepo(repoPath string) {
-	s.rt.invalidateRepo(repoPath)
+func (rt *Runtime) ForgetRepo(repoPath string) {
+	rt.invalidateRepo(repoPath)
 }
 
 // runGitInRepo runs git -C repoPath with args, the local plumbing of

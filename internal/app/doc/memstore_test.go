@@ -74,7 +74,7 @@ func (m *memStore) put(streamPath, name string, data []byte) {
 // stream without HEAD.
 //
 // Time: O(b) | Space: O(1), where b is the size of the head file.
-func (m *memStore) LoadStreamHead(_ context.Context, _, streamPath string) (string, error) {
+func (m *memStore) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
 	s, ok := m.streams[streamPath]
 	if !ok || s.head == "" {
 		return "", nil
@@ -85,7 +85,7 @@ func (m *memStore) LoadStreamHead(_ context.Context, _, streamPath string) (stri
 // LoadHeadTx returns the file HEAD names, with its tree path; ErrDocNotFound
 // for a stream without HEAD, as the git store answers for a missing state
 // entry.
-func (m *memStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob, error) {
+func (m *memStore) LoadHeadTx(_ context.Context, streamPath string) (TxBlob, error) {
 	s, ok := m.streams[streamPath]
 	if !ok || s.head == "" {
 		return TxBlob{}, ErrDocNotFound
@@ -98,7 +98,7 @@ func (m *memStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob, 
 //
 // Time: O(n log n) | Space: O(n), where n is the number of files of the
 // stream (the bytes are shared, not copied).
-func (m *memStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]TxBlob, error) {
+func (m *memStore) LoadStreamTxs(_ context.Context, streamPath string) ([]TxBlob, error) {
 	m.fullLoads++
 	s, ok := m.streams[streamPath]
 	if !ok {
@@ -126,7 +126,7 @@ func (m *memStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]TxB
 // Time: O(n log n + v·c) | Space: O(n), where n is the number of files of
 // the stream, v the number of blobs visited and c the cost of one call of
 // fn.
-func (m *memStore) WalkStreamTxs(_ context.Context, _, streamPath string, opts WalkOptions, fn func(TxBlob) (bool, error)) error {
+func (m *memStore) WalkStreamTxs(_ context.Context, streamPath string, opts WalkOptions, fn func(TxBlob) (bool, error)) error {
 	s, ok := m.streams[streamPath]
 	if !ok || s.head == "" {
 		return ErrDocNotFound
@@ -229,18 +229,18 @@ func (m *memStore) PutTx(_ context.Context, write TxWrite) (PutResult, error) {
 type plainStore struct{ m *memStore }
 
 // LoadStreamHead is memStore.LoadStreamHead.
-func (p plainStore) LoadStreamHead(ctx context.Context, repo, stream string) (string, error) {
-	return p.m.LoadStreamHead(ctx, repo, stream)
+func (p plainStore) LoadStreamHead(ctx context.Context, stream string) (string, error) {
+	return p.m.LoadStreamHead(ctx, stream)
 }
 
 // LoadHeadTx is memStore.LoadHeadTx.
-func (p plainStore) LoadHeadTx(ctx context.Context, repo, stream string) (TxBlob, error) {
-	return p.m.LoadHeadTx(ctx, repo, stream)
+func (p plainStore) LoadHeadTx(ctx context.Context, stream string) (TxBlob, error) {
+	return p.m.LoadHeadTx(ctx, stream)
 }
 
 // LoadStreamTxs is memStore.LoadStreamTxs, so it counts a full load.
-func (p plainStore) LoadStreamTxs(ctx context.Context, repo, stream string) ([]TxBlob, error) {
-	return p.m.LoadStreamTxs(ctx, repo, stream)
+func (p plainStore) LoadStreamTxs(ctx context.Context, stream string) ([]TxBlob, error) {
+	return p.m.LoadStreamTxs(ctx, stream)
 }
 
 // streamWriter appends real (txv3 + sha256) transactions to one stream of a
@@ -289,7 +289,7 @@ func (w *streamWriter) write(tx domain.Transaction) (string, string) {
 	tx.Timestamp = w.ts
 	tx.Collection = w.collection
 	tx.DocID = w.docID
-	head, err := w.store.LoadStreamHead(context.Background(), "", w.stream)
+	head, err := w.store.LoadStreamHead(context.Background(), w.stream)
 	if err != nil {
 		w.t.Fatalf("head: %v", err)
 	}

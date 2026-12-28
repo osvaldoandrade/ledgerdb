@@ -78,8 +78,10 @@ func (l *RepoLock) Unlock() error {
 // its lock, exclusive or shared, trying again after a wait that doubles from
 // 5 ms to 320 ms until timeout has passed.
 //
-// Guarantees: the lock file is created empty when missing and never
-// truncated; on error it is closed and no lock is held.
+// Guarantees: the lock file, in the git directory resolveGitDir names, is
+// created empty when missing and never truncated; on error it is closed and
+// no lock is held. The lock belongs to the file, not to the spelling of its
+// path: two spellings of one repository exclude each other.
 // Errors: "open repository lock: ..." wrapping the error of the open
 // (os.ErrNotExist for a path that does not exist); "lock repository: ..."
 // wrapping a failure of the lock call itself; domain.ErrRepoBusy, bare, when
@@ -94,11 +96,7 @@ func (l *RepoLock) Unlock() error {
 // Time: O(a) | Space: O(1), where a ≤ 8 + timeout/320ms is the number of
 // attempts, each one system call.
 func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time.Duration) (*RepoLock, error) {
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(filepath.Join(gitDir, domain.RepoLockFile), os.O_RDWR|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(filepath.Join(resolveGitDir(repoPath), domain.RepoLockFile), os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open repository lock: %w", err)
 	}
@@ -133,20 +131,18 @@ func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time
 // resolveGitDir returns the git directory for a bare repository path or a
 // checkout containing .git.
 //
-// Guarantees: <abs>/.git when that is a directory, otherwise the absolute
-// path itself, whether or not it holds a repository; a .git file (linked
-// worktree, submodule) is not followed.
-// Errors: "resolve repository path: ..." wrapping the error of filepath.Abs.
+// Guarantees: <repoPath>/.git when that is a directory, otherwise repoPath
+// as given, whether or not it holds a repository; a .git file (linked
+// worktree, submodule) is not followed. Nothing is resolved: a relative
+// repoPath gives a git directory relative to the working directory, and the
+// empty path the working directory itself, which is how every file
+// operation then reads them.
 //
 // Time: O(l) | Space: O(l), where l is len(repoPath); one stat call.
-func resolveGitDir(repoPath string) (string, error) {
-	abs, err := filepath.Abs(repoPath)
-	if err != nil {
-		return "", fmt.Errorf("resolve repository path: %w", err)
-	}
-	dotGit := filepath.Join(abs, ".git")
+func resolveGitDir(repoPath string) string {
+	dotGit := filepath.Join(repoPath, ".git")
 	if info, err := os.Stat(dotGit); err == nil && info.IsDir() {
-		return dotGit, nil
+		return dotGit
 	}
-	return abs, nil
+	return repoPath
 }

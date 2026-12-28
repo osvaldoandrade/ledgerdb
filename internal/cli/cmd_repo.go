@@ -15,12 +15,12 @@ import (
 // prints nothing.
 //
 // Errors: a usage error (exit 2) for a --layout or --history-mode that does
-// not exist, before anything is created; paths.ErrRepoPathRequired for an
+// not exist, before anything is created; domain.ErrRepoPathRequired for an
 // empty --repo, exit 2; the store's errors, exit 1 ("repository already
 // exists" among them, as the characterization pins).
 // Concurrency: see RootOptions.
-// Why it has a pre-run of its own (configure, without the manifest load): it
-// is the command that writes the manifest.
+// Why it has a pre-run of its own (bind, without the manifest load): it is
+// the command that writes the manifest.
 //
 // Time: O(1) | Space: O(1) for the command, plus the writes.
 func newInitCmd(opts *RootOptions) *cobra.Command {
@@ -47,7 +47,7 @@ LedgerDB writes; "ledgerdb maintenance run" does that work. With --remote,
 origin is configured, and writes then fetch from it and push to it (see
 --sync).`,
 		Args:              noArgs,
-		PersistentPreRunE: opts.configure,
+		PersistentPreRunE: opts.bind,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			layout, err := domain.ParseStreamLayout(f.layout)
 			if err != nil {
@@ -57,7 +57,7 @@ origin is configured, and writes then fetch from it and push to it (see
 			if err != nil {
 				return usageError{err: err}
 			}
-			return opts.deps.Repo.InitService(opts.Config).Init(cmd.Context(), opts.RepoPath, repoapp.InitOptions{
+			return opts.deps.Repo.InitService(opts.Config).Init(cmd.Context(), repoapp.InitOptions{
 				Name:         f.name,
 				StreamLayout: layout,
 				HistoryMode:  history,
@@ -82,8 +82,9 @@ origin is configured, and writes then fetch from it and push to it (see
 // cloner's errors, exit 1, among them the one asking for `repair manifest`
 // when the documents do not settle the format (the clone is kept).
 // Concurrency: see RootOptions.
-// Why it has a pre-run of its own (configure, without the manifest load):
-// the repository does not exist yet.
+// Why it has a pre-run of its own (configure, which neither resolves --repo
+// nor loads a manifest): the repository it creates is at path, not at
+// --repo, and does not exist yet.
 //
 // Time: O(1) | Space: O(1) for the command, plus the clone.
 func newCloneCmd(opts *RootOptions) *cobra.Command {
@@ -136,7 +137,7 @@ There is no head before the first write, and the manifest is reported
 missing when db.yaml does not exist.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			status, err := opts.deps.Repo.StatusService(opts.Config).Status(cmd.Context(), opts.RepoPath)
+			status, err := opts.deps.Repo.StatusService(opts.Config).Status(cmd.Context())
 			if err != nil {
 				return err
 			}

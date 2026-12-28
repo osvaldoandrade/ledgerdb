@@ -15,8 +15,10 @@ import (
 //
 // Invariants: the store, the source, the decoder, the canonicalizer and the
 // hasher are required, and Sync fails without them; the fetcher, the
-// patcher, the spec reader and the observer are optional, and each one's
-// absence has a defined outcome (see the fields).
+// patcher, the spec reader, the observer and the clock are optional, and
+// each one's absence has a defined outcome (see the fields). The service has
+// no repository path: its fetcher, source and spec reader are bound to the
+// repository, and its store to the sidecar.
 // Concurrency: the fields are set by NewSyncService, SetObserver and
 // WithIndexSpecReader, which are part of building the service, and never
 // change afterwards; Sync only reads them, so it may run from several
@@ -31,12 +33,14 @@ type SyncService struct {
 	hasher        Hasher
 	specReader    IndexSpecReader // nil: no indexes, no duplicate keys re-checked
 	observer      Observer        // nil: nothing is reported
+	clock         Clock           // nil: the observer gets syncs of 0 seconds
 }
 
-// NewSyncService builds a SyncService over its ports. The fetcher and the
-// patcher may be nil (see SyncService). A missing required port is reported
-// by Sync, because a constructor without an error result cannot.
-func NewSyncService(fetcher Fetcher, source CommitSource, store Store, canonicalizer Canonicalizer, decoder Decoder, patcher Patcher, hasher Hasher) *SyncService {
+// NewSyncService builds a SyncService over its ports. The fetcher, the
+// patcher and the clock may be nil (see SyncService). A missing required
+// port is reported by Sync, because a constructor without an error result
+// cannot.
+func NewSyncService(fetcher Fetcher, source CommitSource, store Store, canonicalizer Canonicalizer, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock) *SyncService {
 	return &SyncService{
 		fetcher:       fetcher,
 		source:        source,
@@ -45,6 +49,7 @@ func NewSyncService(fetcher Fetcher, source CommitSource, store Store, canonical
 		decoder:       decoder,
 		patcher:       patcher,
 		hasher:        hasher,
+		clock:         clock,
 	}
 }
 
@@ -64,11 +69,12 @@ func (s *SyncService) WithIndexSpecReader(reader IndexSpecReader) *SyncService {
 	return s
 }
 
-// Sync brings the sidecar of the repository at repoPath up to date with the
-// head of main as opts says: an optional fetch, a state or a history sync
-// (syncMode), then the count of the duplicate keys of unique specs. With an
-// observer, every call reports its wall time and then its result or the
-// reason of its failure (classifyErr).
+// Sync brings the sidecar up to date with the head of main of the
+// repository its source is bound to, as opts says: an optional fetch, a
+// state or a history sync (syncMode), then the count of the duplicate keys
+// of unique specs. With an observer, every call reports its wall time, read
+// from the clock, and then its result or the reason of its failure
+// (classifyErr).
 //
 // Guarantees: what a sync committed stays committed when a later step
 // fails, and the result counts it; the recorded state always names the
@@ -78,18 +84,21 @@ func (s *SyncService) WithIndexSpecReader(reader IndexSpecReader) *SyncService {
 // those of syncHistory and syncState; "count unique violations: <cause>",
 // with the full result of the sync that came before.
 // Concurrency: see SyncService; the observer is called from this goroutine.
+// Why the duration is clamped at zero: the production clock carries no
+// monotonic reading (platform.RealClock), so a clock set back during the
+// sync would give a negative wall time, which no observer can use.
 //
 // Time: O(c + t·log k) | Space: O(c + k + n), plus the ports' costs, where c
 // is the number of commits a history sync lists, t the number of
 // transactions applied, k the most transactions decoded at once (a commit in
 // history mode, a batch in state mode) and n the number of collections met.
-func (s *SyncService) Sync(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
+func (s *SyncService) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	if s.observer == nil {
-		return s.sync(ctx, repoPath, opts)
+		return s.sync(ctx, opts)
 	}
-	start := time.Now()
-	result, err := s.sync(ctx, repoPath, opts)
-	s.observer.OnSyncDuration(time.Since(start).Seconds())
+	start := s.now()
+	result, err := s.sync(ctx, opts)
+	s.observer.OnSyncDuration(max(0, s.now().Sub(start)).Seconds())
 	if err != nil {
 		s.observer.OnSyncError("", classifyErr(err))
 	} else {
@@ -98,11 +107,22 @@ func (s *SyncService) Sync(ctx context.Context, repoPath string, opts SyncOption
 	return result, err
 }
 
+// now reads the clock that times a sync; without one it reads the zero
+// time, so every sync lasts 0 seconds and nothing panics.
+//
+// Concurrency: as the clock.
+func (s *SyncService) now() time.Time {
+	if s.clock == nil {
+		return time.Time{}
+	}
+	return s.clock.Now()
+}
+
 // sync is Sync without the observer's callbacks; see Sync for its
 // guarantees and errors. Concurrency: see SyncService.
 //
 // Time: O(c + t·log k) | Space: O(c + k + n), as Sync.
-func (s *SyncService) sync(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
+func (s *SyncService) sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	if s.store == nil || s.source == nil || s.decoder == nil || s.canonicalizer == nil || s.hasher == nil {
 		return SyncResult{}, errors.New("missing dependencies")
 	}
@@ -110,11 +130,11 @@ func (s *SyncService) sync(ctx context.Context, repoPath string, opts SyncOption
 		if s.fetcher == nil {
 			return SyncResult{}, ErrFetchUnavailable
 		}
-		if err := s.fetcher.Fetch(ctx, repoPath); err != nil {
+		if err := s.fetcher.Fetch(ctx); err != nil {
 			return SyncResult{}, err
 		}
 	}
-	result, err := s.syncMode(ctx, repoPath, opts)
+	result, err := s.syncMode(ctx, opts)
 	if err != nil {
 		return result, err
 	}
@@ -137,14 +157,14 @@ func (s *SyncService) sync(ctx context.Context, repoPath string, opts SyncOption
 // Concurrency: see SyncService.
 //
 // Time: O(c + t·log k) | Space: O(c + k + n), as Sync.
-func (s *SyncService) syncMode(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
+func (s *SyncService) syncMode(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	if NormalizeMode(opts.Mode) == ModeState {
-		result, err := s.syncState(ctx, repoPath, opts)
+		result, err := s.syncState(ctx, opts)
 		if !errors.Is(err, ErrStateUnavailable) || result.Batches > 0 {
 			return result, err
 		}
 	}
-	return s.syncHistory(ctx, repoPath, opts)
+	return s.syncHistory(ctx, opts)
 }
 
 // syncErrorReasons names the reason Observer.OnSyncError receives for the
@@ -223,25 +243,25 @@ func resettable(err error, allowed bool, batches int) bool {
 // Concurrency: see SyncService.
 //
 // Time: O(c + t·log k) | Space: O(c + k + n), as Sync.
-func (s *SyncService) syncHistory(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
+func (s *SyncService) syncHistory(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	indexed, err := s.store.GetState(ctx)
 	if err != nil {
 		return SyncResult{}, err
 	}
-	commits, err := s.source.ListCommitHashes(ctx, repoPath, indexed.LastCommit)
+	commits, err := s.source.ListCommitHashes(ctx, indexed.LastCommit)
 	reset := resettable(err, opts.AllowReset, 0)
 	if reset {
 		if err := s.store.Reset(ctx); err != nil {
 			return SyncResult{}, err
 		}
 		indexed = State{}
-		commits, err = s.source.ListCommitHashes(ctx, repoPath, "")
+		commits, err = s.source.ListCommitHashes(ctx, "")
 	}
 	if err != nil {
 		return SyncResult{}, err
 	}
 
-	run := newSyncRun(repoPath, opts.Fetch)
+	run := newSyncRun(opts.Fetch)
 	run.result.Reset = reset
 	run.result.Commits = len(commits)
 	size := max(opts.BatchCommits, 1)
@@ -304,7 +324,7 @@ func (s *SyncService) applyCommit(ctx context.Context, run *syncRun, unit *txUni
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	blobs, err := s.source.CommitTxs(ctx, run.repoPath, hash)
+	blobs, err := s.source.CommitTxs(ctx, hash)
 	if err != nil {
 		return err
 	}
@@ -336,22 +356,22 @@ func (s *SyncService) applyCommit(ctx context.Context, run *syncRun, unit *txUni
 // this goroutine.
 //
 // Time: O(t·log k) | Space: O(k + n), as Sync.
-func (s *SyncService) syncState(ctx context.Context, repoPath string, opts SyncOptions) (SyncResult, error) {
+func (s *SyncService) syncState(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	indexed, err := s.store.GetState(ctx)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	limits := BatchLimits{MaxTxs: opts.StateBatchSize}.Normalize()
-	run := newSyncRun(repoPath, opts.Fetch)
-	snapshot, err := s.source.StateTxsSince(ctx, repoPath, indexed, limits, s.stateBatchApplier(ctx, run, indexed))
+	run := newSyncRun(opts.Fetch)
+	snapshot, err := s.source.StateTxsSince(ctx, indexed, limits, s.stateBatchApplier(ctx, run, indexed))
 	if resettable(err, opts.AllowReset, run.result.Batches) {
 		if err := s.store.Reset(ctx); err != nil {
 			return SyncResult{}, err
 		}
 		indexed = State{}
-		run = newSyncRun(repoPath, opts.Fetch)
+		run = newSyncRun(opts.Fetch)
 		run.result.Reset = true
-		snapshot, err = s.source.StateTxsSince(ctx, repoPath, indexed, limits, s.stateBatchApplier(ctx, run, indexed))
+		snapshot, err = s.source.StateTxsSince(ctx, indexed, limits, s.stateBatchApplier(ctx, run, indexed))
 	}
 
 	result := run.result
@@ -410,23 +430,21 @@ func (s *SyncService) stateBatchApplier(ctx context.Context, run *syncRun, index
 }
 
 // syncRun is what the SQLite transactions of one sync path share: the
-// repository, the collections met so far and the result.
+// collections met so far and the result.
 //
 // Invariants: result counts only transactions that committed; a collection
 // is in collections from its first transaction on, with its unique specs
 // (nil when it has none), and its entry never changes during the run.
 // Concurrency: owned by the goroutine of one Sync call.
 type syncRun struct {
-	repoPath    string
 	collections map[string][]domain.IndexSpec
 	result      SyncResult
 }
 
 // newSyncRun starts the run of one sync path; fetched is reported in its
 // result.
-func newSyncRun(repoPath string, fetched bool) *syncRun {
+func newSyncRun(fetched bool) *syncRun {
 	return &syncRun{
-		repoPath:    repoPath,
 		collections: make(map[string][]domain.IndexSpec),
 		result:      SyncResult{Fetched: fetched},
 	}
@@ -633,7 +651,7 @@ func (s *SyncService) collectionIndexes(ctx context.Context, run *syncRun, unit 
 		run.collections[collection] = nil
 		return nil, nil
 	}
-	specs, err := s.specReader.ReadCollectionIndexes(ctx, run.repoPath, collection)
+	specs, err := s.specReader.ReadCollectionIndexes(ctx, collection)
 	if err != nil {
 		return nil, err
 	}

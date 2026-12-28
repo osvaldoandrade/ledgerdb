@@ -18,15 +18,16 @@ import (
 )
 
 // TestAcquireRepoReusesHandleAndSerializes checks the handle cache: two
-// spellings of one path (with and without a trailing separator) get the same
-// handle, and 16 writers that write through one store at once all succeed,
-// because the handle puts them in line instead of letting them race on main
-// until they run out of compare-and-swap attempts.
+// spellings of one path (with and without a trailing separator), each
+// resolved as a driver resolves it (charAbs: the cache keys on the path it
+// is given), get the same handle, and 16 writers that write through one
+// store at once all succeed, because the handle puts them in line instead of
+// letting them race on main until they run out of compare-and-swap attempts.
 func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 
@@ -35,7 +36,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 		t.Fatalf("acquireRepo: %v", err)
 	}
 	release()
-	second, release2, err := testRuntime.acquireRepo(repoDir + "/")
+	second, release2, err := testRuntime.acquireRepo(charAbs(t, repoDir+"/"))
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -66,7 +67,6 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 				return
 			}
 			_, err = store.PutTx(ctx, doc.TxWrite{
-				RepoPath:   repoDir,
 				StreamPath: domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 				TxBytes:    txBytes,
 				TxHash:     hash.SHA256{}.SumHex(txBytes),
@@ -83,7 +83,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 		}
 	}
 
-	streams, err := store.ListDocStreams(ctx, repoDir)
+	streams, err := store.ListDocStreams(ctx)
 	if err != nil {
 		t.Fatalf("ListDocStreams: %v", err)
 	}
@@ -102,17 +102,17 @@ func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	_, _, txBytes := writeTx(t, ctx, store, repoDir, domain.Transaction{
+	_, _, txBytes := writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HREPACK1", Timestamp: 1, Collection: "c", DocID: "d1",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
 	// Warm the cache, then repack from another process: loose objects move
 	// into a new pack the cached handle has not indexed yet.
-	if _, err := store.LoadHeadTx(ctx, repoDir, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1")); err != nil {
+	if _, err := store.LoadHeadTx(ctx, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1")); err != nil {
 		t.Fatalf("LoadHeadTx: %v", err)
 	}
 	if out, err := exec.Command("git", "-C", repoDir, "repack", "-a", "-d", "-q").CombinedOutput(); err != nil {
@@ -121,7 +121,7 @@ func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 	if out, err := exec.Command("git", "-C", repoDir, "prune-packed").CombinedOutput(); err != nil {
 		t.Fatalf("git prune-packed: %v: %s", err, out)
 	}
-	blob, err := store.LoadHeadTx(ctx, repoDir, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1"))
+	blob, err := store.LoadHeadTx(ctx, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1"))
 	if err != nil {
 		t.Fatalf("LoadHeadTx after repack: %v", err)
 	}
@@ -137,12 +137,12 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	// One packed object so go-git loads (and caches) the pack indexes.
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HMIDOP01", Timestamp: 1, Collection: "c", DocID: "d1",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
@@ -150,7 +150,7 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 		t.Fatalf("git repack: %v: %s", err, out)
 	}
 	// A second write leaves new loose objects that the warm handle reads.
-	_, _, txBytes := writeTx(t, ctx, store, repoDir, domain.Transaction{
+	_, _, txBytes := writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HMIDOP02", Timestamp: 2, Collection: "c", DocID: "d2",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"b":2}`),
 	})

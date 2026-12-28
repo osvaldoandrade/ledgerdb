@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -47,9 +46,9 @@ func (v *charValidator) Validate(_ context.Context, schema []byte) error {
 }
 
 // charWrite is one WriteSchema call as charStore records it: the
-// repository, the collection, the schema as text and the index specs.
+// collection, the schema as text and the index specs (the store is bound to
+// its repository, so no path is given).
 type charWrite struct {
-	repo       string
 	collection string
 	schema     string
 	indexes    []domain.IndexSpec
@@ -62,8 +61,8 @@ type charStore struct {
 }
 
 // WriteSchema records the call, also when it fails, and returns err.
-func (s *charStore) WriteSchema(_ context.Context, repoPath, collection string, schema []byte, indexes []domain.IndexSpec) error {
-	s.writes = append(s.writes, charWrite{repo: repoPath, collection: collection, schema: string(schema), indexes: indexes})
+func (s *charStore) WriteSchema(_ context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error {
+	s.writes = append(s.writes, charWrite{collection: collection, schema: string(schema), indexes: indexes})
 	return s.err
 }
 
@@ -75,22 +74,22 @@ type charPolicies struct {
 	log      []string
 }
 
-// ReadCollectionPolicy logs "read <repo> <collection>" and returns the
-// scripted policy and readErr.
-func (p *charPolicies) ReadCollectionPolicy(_ context.Context, repoPath, collection string) (domain.CollectionPolicy, error) {
-	p.log = append(p.log, fmt.Sprintf("read %s %s", repoPath, collection))
+// ReadCollectionPolicy logs "read <collection>" and returns the scripted
+// policy and readErr.
+func (p *charPolicies) ReadCollectionPolicy(_ context.Context, collection string) (domain.CollectionPolicy, error) {
+	p.log = append(p.log, fmt.Sprintf("read %s", collection))
 	return p.policy, p.readErr
 }
 
-// WriteCollectionPolicy logs "write <repo> <collection> <policy>" and
-// returns writeErr.
-func (p *charPolicies) WriteCollectionPolicy(_ context.Context, repoPath, collection string, policy domain.CollectionPolicy) error {
-	p.log = append(p.log, fmt.Sprintf("write %s %s %+v", repoPath, collection, policy))
+// WriteCollectionPolicy logs "write <collection> <policy>" and returns
+// writeErr.
+func (p *charPolicies) WriteCollectionPolicy(_ context.Context, collection string, policy domain.CollectionPolicy) error {
+	p.log = append(p.log, fmt.Sprintf("write %s %+v", collection, policy))
 	return p.writeErr
 }
 
-// charAbs returns path made absolute the way the service resolves the
-// repository and schema paths, and fails the test when the working
+// charAbs returns path made absolute the way a driver resolves the --repo
+// flag before it binds the service, and fails the test when the working
 // directory cannot be read.
 //
 // Time: O(n) | Space: O(n), where n is the length of path; a relative path
@@ -122,8 +121,9 @@ func TestCharCollectionErrorTexts(t *testing.T) {
 // TestCharApplyArgumentChecks pins the checks `collection apply` runs
 // before it reads anything, their order and their errors: the collection
 // (trimmed; required, then a valid name), the schema path (trimmed;
-// required), the repository path. Neither the schema source, nor the
-// validator, nor the store is reached.
+// required), the repository path the service is bound to (a driver binds a
+// blank path as it is). Neither the schema source, nor the validator, nor
+// the store is reached.
 func TestCharApplyArgumentChecks(t *testing.T) {
 	for _, tc := range []struct {
 		repo, collection, schemaPath string
@@ -135,14 +135,14 @@ func TestCharApplyArgumentChecks(t *testing.T) {
 		{"repo", "..", "schema.json", ErrInvalidCollectionName},
 		{"repo", "users", "", ErrSchemaPathRequired},
 		{"repo", "users", "  ", ErrSchemaPathRequired},
-		{"", "users", "schema.json", paths.ErrRepoPathRequired},
-		{"  ", "users", "schema.json", paths.ErrRepoPathRequired},
+		{"", "users", "schema.json", domain.ErrRepoPathRequired},
+		{"  ", "users", "schema.json", domain.ErrRepoPathRequired},
 		{"", "", "", ErrCollectionRequired},
 		{"", "a/b", "", ErrInvalidCollectionName},
 		{"", "users", "", ErrSchemaPathRequired},
 	} {
 		source, validator, store := &charSource{data: []byte(`{}`)}, &charValidator{}, &charStore{}
-		err := NewService(store, source, validator).Apply(context.Background(), tc.repo, tc.collection, tc.schemaPath, nil)
+		err := NewService(tc.repo, store, source, validator).Apply(context.Background(), tc.collection, tc.schemaPath, nil)
 		if err != tc.want {
 			t.Errorf("Apply(repo %q, collection %q, schema %q) = %v, want %v", tc.repo, tc.collection, tc.schemaPath, err, tc.want)
 		}
@@ -153,31 +153,32 @@ func TestCharApplyArgumentChecks(t *testing.T) {
 }
 
 // TestCharApplyWritesTheSchemaAsRead pins what a successful apply hands to
-// its ports: the schema source gets the absolute schema path; the validator
+// its ports: the schema source gets the trimmed schema path, which it
+// resolves itself (the file system adapter's tests pin that); the validator
 // and the store get the schema with the surrounding whitespace removed and
 // nothing else changed (the order of keys and the inner spacing are the
-// author's); the store gets the absolute repository path, the trimmed
+// author's); the store, bound to the repository, gets the trimmed
 // collection, and the index specs normalised and sorted by name, as an
 // empty list rather than nil when there are none. The schema bytes end up in
 // the repository, so a refactor that re-encodes them changes what is
-// committed.
+// committed. The service is bound to the absolute path a driver gives.
 func TestCharApplyWritesTheSchemaAsRead(t *testing.T) {
 	const written = "{ \"type\": \"object\",\n  \"required\": [\"z\", \"a\"] }"
 	source, validator, store := &charSource{data: []byte("\n\t" + written + " \r\n")}, &charValidator{}, &charStore{}
-	err := NewService(store, source, validator).Apply(context.Background(), " the/repo ", " users ", " schemas/users.json ", []domain.IndexSpec{
+	err := NewService(charAbs(t, "the/repo"), store, source, validator).Apply(context.Background(), " users ", " schemas/users.json ", []domain.IndexSpec{
 		{Name: "by_org", Fields: []string{"org", "status"}},
 		{Fields: []string{" email "}, Unique: true},
 	})
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if want := []string{charAbs(t, "schemas/users.json")}; !reflect.DeepEqual(source.paths, want) {
+	if want := []string{"schemas/users.json"}; !reflect.DeepEqual(source.paths, want) {
 		t.Fatalf("schema read from %q, want %q", source.paths, want)
 	}
 	if want := []string{written}; !reflect.DeepEqual(validator.schemas, want) {
 		t.Fatalf("validator saw %q, want %q", validator.schemas, want)
 	}
-	want := []charWrite{{repo: charAbs(t, "the/repo"), collection: "users", schema: written, indexes: []domain.IndexSpec{
+	want := []charWrite{{collection: "users", schema: written, indexes: []domain.IndexSpec{
 		{Name: "by_org", Fields: []string{"org", "status"}},
 		{Name: "email", Fields: []string{"email"}, Unique: true},
 	}}}
@@ -188,7 +189,7 @@ func TestCharApplyWritesTheSchemaAsRead(t *testing.T) {
 	// No indexes: an empty list, not nil. An absolute schema path is kept.
 	absSchema := charAbs(t, "elsewhere/schema.json")
 	source, store = &charSource{data: []byte(`{}`)}, &charStore{}
-	if err := NewService(store, source, nil).Apply(context.Background(), "repo", "users", absSchema, nil); err != nil {
+	if err := NewService("repo", store, source, nil).Apply(context.Background(), "users", absSchema, nil); err != nil {
 		t.Fatalf("Apply without validator: %v", err)
 	}
 	if len(store.writes) != 1 || store.writes[0].indexes == nil || len(store.writes[0].indexes) != 0 || !reflect.DeepEqual(source.paths, []string{absSchema}) {
@@ -204,14 +205,14 @@ func TestCharApplyWritesTheSchemaAsRead(t *testing.T) {
 func TestCharApplySchemaMustBeJSON(t *testing.T) {
 	for _, content := range []string{"", " \n\t", "{", `{'type':'object'}`, `{} {}`, `{"type":"object"},`, "\ufeff{}"} {
 		source, validator, store := &charSource{data: []byte(content)}, &charValidator{}, &charStore{}
-		err := NewService(store, source, validator).Apply(context.Background(), "repo", "users", "schema.json", nil)
+		err := NewService("repo", store, source, validator).Apply(context.Background(), "users", "schema.json", nil)
 		if err != ErrSchemaInvalidJSON || len(validator.schemas) != 0 || len(store.writes) != 0 {
 			t.Errorf("schema %q: Apply = %v (validator calls %d, writes %d)", content, err, len(validator.schemas), len(store.writes))
 		}
 	}
 	for _, content := range []string{`{}`, `true`, `null`, `42`, `"text"`, `[]`} {
 		store := &charStore{}
-		if err := NewService(store, &charSource{data: []byte(content)}, nil).Apply(context.Background(), "repo", "users", "schema.json", nil); err != nil {
+		if err := NewService("repo", store, &charSource{data: []byte(content)}, nil).Apply(context.Background(), "users", "schema.json", nil); err != nil {
 			t.Errorf("schema %q without a validator: %v", content, err)
 		}
 		if len(store.writes) != 1 || store.writes[0].schema != content {
@@ -245,7 +246,7 @@ func TestCharApplyErrorPrecedence(t *testing.T) {
 		{"the store", charSource{data: []byte("{}")}, charValidator{}, nil, errWrite, errWrite, "write failed", true},
 	} {
 		source, validator, store := tc.source, tc.validator, &charStore{err: tc.storeErr}
-		err := NewService(store, &source, &validator).Apply(context.Background(), "repo", "users", "schema.json", tc.indexes)
+		err := NewService("repo", store, &source, &validator).Apply(context.Background(), "users", "schema.json", tc.indexes)
 		if err == nil || err.Error() != tc.wantText || (tc.want != nil && err != tc.want) {
 			t.Errorf("%s: Apply = %v, want %q", tc.name, err, tc.wantText)
 		}
@@ -262,24 +263,24 @@ func TestCharApplyErrorPrecedence(t *testing.T) {
 // had that value. It does not look for a schema: its comment requires one,
 // but neither it nor the git store checks, since the CLI calls it right
 // after the apply that wrote one. The errors of the store come back as they
-// are.
+// are. The service is bound to the absolute path a driver gives, and the
+// policy store to the same repository.
 func TestCharSetSchemaEnforcement(t *testing.T) {
 	ctx := context.Background()
-	service := NewService(nil, nil, nil)
-	repo := charAbs(t, "the/repo")
+	service := NewService(charAbs(t, "the/repo"), nil, nil, nil)
 
 	for _, tc := range []struct {
 		start   bool
 		enforce bool
 		wantLog []string
 	}{
-		{false, true, []string{"read " + repo + " users", "write " + repo + " users {EnforceSchema:true}"}},
-		{true, true, []string{"read " + repo + " users", "write " + repo + " users {EnforceSchema:true}"}},
-		{true, false, []string{"read " + repo + " users", "write " + repo + " users {EnforceSchema:false}"}},
-		{false, false, []string{"read " + repo + " users", "write " + repo + " users {EnforceSchema:false}"}},
+		{false, true, []string{"read users", "write users {EnforceSchema:true}"}},
+		{true, true, []string{"read users", "write users {EnforceSchema:true}"}},
+		{true, false, []string{"read users", "write users {EnforceSchema:false}"}},
+		{false, false, []string{"read users", "write users {EnforceSchema:false}"}},
 	} {
 		policies := &charPolicies{policy: domain.CollectionPolicy{EnforceSchema: tc.start}}
-		if err := service.SetSchemaEnforcement(ctx, policies, " the/repo ", " users ", tc.enforce); err != nil {
+		if err := service.SetSchemaEnforcement(ctx, policies, " users ", tc.enforce); err != nil {
 			t.Fatalf("SetSchemaEnforcement(%v -> %v): %v", tc.start, tc.enforce, err)
 		}
 		if !reflect.DeepEqual(policies.log, tc.wantLog) {
@@ -294,22 +295,22 @@ func TestCharSetSchemaEnforcement(t *testing.T) {
 		{"repo", "", ErrCollectionRequired},
 		{"repo", "  ", ErrCollectionRequired},
 		{"repo", "a/b", ErrInvalidCollectionName},
-		{"", "users", paths.ErrRepoPathRequired},
+		{"", "users", domain.ErrRepoPathRequired},
 		{"", "", ErrCollectionRequired},
 	} {
 		policies := &charPolicies{}
-		if err := service.SetSchemaEnforcement(ctx, policies, tc.repo, tc.collection, true); err != tc.want || len(policies.log) != 0 {
+		if err := NewService(tc.repo, nil, nil, nil).SetSchemaEnforcement(ctx, policies, tc.collection, true); err != tc.want || len(policies.log) != 0 {
 			t.Errorf("SetSchemaEnforcement(repo %q, collection %q) = %v (calls %q), want %v", tc.repo, tc.collection, err, policies.log, tc.want)
 		}
 	}
 
 	errRead, errWrite := errors.New("collection has no schema"), errors.New("write failed")
 	policies := &charPolicies{readErr: errRead, writeErr: errWrite}
-	if err := service.SetSchemaEnforcement(ctx, policies, "repo", "users", true); err != errRead || len(policies.log) != 1 {
+	if err := service.SetSchemaEnforcement(ctx, policies, "users", true); err != errRead || len(policies.log) != 1 {
 		t.Fatalf("a failed read = %v (calls %q)", err, policies.log)
 	}
 	policies = &charPolicies{writeErr: errWrite}
-	if err := service.SetSchemaEnforcement(ctx, policies, "repo", "users", true); err != errWrite || len(policies.log) != 2 {
+	if err := service.SetSchemaEnforcement(ctx, policies, "users", true); err != errWrite || len(policies.log) != 2 {
 		t.Fatalf("a failed write = %v (calls %q)", err, policies.log)
 	}
 }

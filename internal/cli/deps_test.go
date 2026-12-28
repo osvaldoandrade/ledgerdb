@@ -53,12 +53,13 @@ type probeDeps struct {
 	repos []string // the base names of the repositories loaded, in order
 }
 
-// LoadManifest records the base name of repoPath and returns the zero
-// manifest for a repository named "repl", else an error that names it.
+// LoadManifest records the base name of the repository of cfg, the path the
+// pre-run resolved, and returns the zero manifest for a repository named
+// "repl", else an error that names it.
 //
-// Time: O(l) | Space: O(l), where l is the length of repoPath.
-func (p *probeDeps) LoadManifest(_ context.Context, repoPath string) (domain.Manifest, error) {
-	name := filepath.Base(repoPath)
+// Time: O(l) | Space: O(l), where l is the length of cfg.RepoPath.
+func (p *probeDeps) LoadManifest(_ context.Context, cfg Config, _ string) (domain.Manifest, error) {
+	name := filepath.Base(cfg.RepoPath)
 	p.mu.Lock()
 	p.repos = append(p.repos, name)
 	p.mu.Unlock()

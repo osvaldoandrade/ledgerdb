@@ -104,8 +104,8 @@ type charWriter struct {
 }
 
 // newCharWriter creates a repository in a temporary directory of t, with a
-// store of testRuntime, and a writer for it; it fails the test when Init
-// fails. An empty durability is the default one; tests that only need a
+// store of testRuntime bound to it, and a writer for it, whose use cases are
+// bound to it too; it fails the test when Init fails. An empty durability is the default one; tests that only need a
 // repository to work on pass domain.DurabilityRelaxed, which writes the same
 // bytes without waiting for the disk.
 //
@@ -114,8 +114,8 @@ func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.History
 	t.Helper()
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := testRuntime.NewStore(StoreOptions{HistoryMode: mode, Durability: durability})
-	if err := store.Init(ctx, repo); err != nil {
+	store := testRuntime.NewStore(repo, StoreOptions{HistoryMode: mode, Durability: durability})
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	clock, ids := &charClock{}, &charIDs{}
@@ -127,10 +127,10 @@ func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.History
 		repo:     repo,
 		clock:    clock,
 		ids:      ids,
-		put:      doc.NewPutService(store, canonical, encoder, hasher, clock, ids, layout, mode),
-		patch:    doc.NewPatchService(store, store, canonical, encoder, decoder, patcher, hasher, clock, ids, layout, mode),
-		delete:   doc.NewDeleteService(store, store, encoder, decoder, hasher, clock, ids, layout, mode),
-		snapshot: maintenanceapp.NewSnapshotService(store, store, store, canonical, encoder, decoder, patcher, hasher, clock, ids, mode),
+		put:      doc.NewPutService(repo, store, canonical, encoder, hasher, clock, ids, layout, mode),
+		patch:    doc.NewPatchService(repo, store, store, canonical, encoder, decoder, patcher, hasher, clock, ids, layout, mode),
+		delete:   doc.NewDeleteService(repo, store, store, encoder, decoder, hasher, clock, ids, layout, mode),
+		snapshot: maintenanceapp.NewSnapshotService(repo, store, store, store, canonical, encoder, decoder, patcher, hasher, clock, ids, mode),
 	}
 }
 
@@ -518,7 +518,7 @@ const charZeroHash = "0000000000000000000000000000000000000000"
 
 // charRepoWithDocs creates a repository holding one put per document id, in
 // the default format (sharded layout, append history), and returns the store
-// that wrote it (relaxed durability) and the repository path. The puts go
+// that wrote it (relaxed durability), bound to it, and the repository path. The puts go
 // through the put use case into collection users, as the transactions 1, 2,
 // ... of a charWriter, so their bytes are the same on every run. With no id
 // the repository has no commit.
@@ -530,7 +530,7 @@ func charRepoWithDocs(t *testing.T, docIDs ...string) (*Store, string) {
 	w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
 	for i, id := range docIDs {
 		w.at(i + 1)
-		if _, err := w.put.Put(w.ctx, w.repo, "users", id, []byte(`{"id":"`+id+`"}`)); err != nil {
+		if _, err := w.put.Put(w.ctx, "users", id, []byte(`{"id":"`+id+`"}`)); err != nil {
 			t.Fatalf("Put %s: %v", id, err)
 		}
 	}
@@ -538,25 +538,25 @@ func charRepoWithDocs(t *testing.T, docIDs ...string) (*Store, string) {
 }
 
 // charPut writes a put of document users/<id> (sharded layout) through
-// store, chained to the head the same store reads, and returns the
-// transaction hash. The transaction is putTxDoc's with the id
+// store, into the repository it is bound to, chained to the head the same
+// store reads, and returns the transaction hash. The transaction is putTxDoc's with the id
 // "01CHAR<id><timestamp>", written without a state entry; a failed read or
 // write fails the test.
 //
 // Time: O(w) | Space: O(w), where w is the cost of one write through the
 // store (PutTx) and of the stream head it reads first.
-func charPut(t *testing.T, store *Store, repo, id string, timestamp int64) string {
+func charPut(t *testing.T, store *Store, id string, timestamp int64) string {
 	t.Helper()
 	ctx := context.Background()
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", id)
-	head, err := store.LoadStreamHead(ctx, repo, stream)
+	head, err := store.LoadStreamHead(ctx, stream)
 	if err != nil {
 		t.Fatalf("LoadStreamHead(%s): %v", id, err)
 	}
 	tx := putTxDoc(id, timestamp)
 	tx.TxID = fmt.Sprintf("01CHAR%s%d", id, timestamp)
 	tx.ParentHash = head
-	write := buildTxWrite(t, repo, stream, tx)
+	write := buildTxWrite(t, stream, tx)
 	if _, err := store.PutTx(ctx, write); err != nil {
 		t.Fatalf("PutTx(%s): %v", id, err)
 	}
@@ -564,15 +564,34 @@ func charPut(t *testing.T, store *Store, repo, id string, timestamp int64) strin
 }
 
 // charHead is the head hash of document users/<id> (sharded layout) as store
-// reads it: "" when the document has no stream. A read error fails the test.
+// reads it in the repository it is bound to: "" when the document has no
+// stream. A read error fails the test.
 // The sync tests use it too: every document they check is in users.
 //
 // Time: O(r) | Space: O(r), where r is the cost of one LoadStreamHead.
-func charHead(t *testing.T, store *Store, repo, id string) string {
+func charHead(t *testing.T, store *Store, id string) string {
 	t.Helper()
-	head, err := store.LoadStreamHead(context.Background(), repo, domain.StreamPath(domain.StreamLayoutSharded, "users", id))
+	head, err := store.LoadStreamHead(context.Background(), domain.StreamPath(domain.StreamLayoutSharded, "users", id))
 	if err != nil {
 		t.Fatalf("LoadStreamHead(%s): %v", id, err)
 	}
 	return head
+}
+
+// charAbs resolves path the way the drivers resolve a repository path before
+// they bind a store to it (filepath.Abs: against the working directory,
+// cleaned, links kept), and fails the test when it cannot. The tests that
+// spell one repository several ways resolve each spelling with it: the
+// handle cache keys on the path it is given, so spellings share a handle
+// because they resolve to one path.
+//
+// Time: O(l) | Space: O(l), where l is len(path); a relative path costs one
+// getcwd.
+func charAbs(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatalf("resolve %q: %v", path, err)
+	}
+	return abs
 }

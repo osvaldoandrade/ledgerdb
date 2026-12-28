@@ -11,7 +11,6 @@ import (
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -30,7 +29,7 @@ func TestNormalizeError(t *testing.T) {
 		{err: domain.ErrSyncConflict, wantCode: ExitConflict, wantKind: KindConflict},
 		{err: indexapp.ErrCommitNotFound, wantCode: ExitConflict, wantKind: KindConflict},
 		{err: indexapp.ErrMissingDocument, wantCode: ExitConflict, wantKind: KindConflict},
-		{err: paths.ErrRepoPathRequired, wantCode: ExitInvalid, wantKind: KindValidation},
+		{err: domain.ErrRepoPathRequired, wantCode: ExitInvalid, wantKind: KindValidation},
 		{err: maintenanceapp.ErrInvalidThreshold, wantCode: ExitInvalid, wantKind: KindValidation},
 		{err: maintenanceapp.ErrInvalidMax, wantCode: ExitInvalid, wantKind: KindValidation},
 		{err: indexapp.ErrMergeCommitUnsupported, wantCode: ExitInvalid, wantKind: KindValidation},

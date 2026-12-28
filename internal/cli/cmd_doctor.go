@@ -25,11 +25,12 @@ const (
 // Errors: an exitStatusError of code doctorExitWarn or doctorExitCritical
 // once the report is printed, which the executor turns into the exit code
 // without printing anything else; those of Diagnose when the repository
-// cannot be inspected at all (paths.ErrRepoPathRequired, exit 2; the
-// inspector's, exit 1), with no report.
+// cannot be inspected at all (domain.ErrRepoPathRequired for a blank
+// --repo, exit 2; the inspector's, exit 1), with no report.
 // Concurrency: see RootOptions.
-// Why its own pre-run (configure): doctor diagnoses a db.yaml that is
-// damaged or missing, so it must not load it as the root's pre-run does.
+// Why its own pre-run (bind): doctor diagnoses a db.yaml that is damaged or
+// missing, so it resolves --repo but must not load the manifest as the
+// root's pre-run does.
 // Why the help text is built at run time: it prints the thresholds of the
 // doctor package, so they cannot drift apart.
 //
@@ -56,9 +57,9 @@ The report status is the worst check status. Exit code: 0 ok, 1 warn,
 2 critical. When the repository cannot be inspected at all, an error is
 printed on stderr (JSON with --json) and the usual error exit code is used.`,
 		Args:              noArgs,
-		PersistentPreRunE: opts.configure,
+		PersistentPreRunE: opts.bind,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			report, err := opts.deps.Maintenance.DoctorService().Diagnose(cmd.Context(), opts.RepoPath, f)
+			report, err := opts.deps.Maintenance.DoctorService(opts.Config).Diagnose(cmd.Context(), f)
 			if err != nil {
 				return err
 			}

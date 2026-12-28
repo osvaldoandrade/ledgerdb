@@ -14,7 +14,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -29,21 +28,21 @@ const charObjectHash = "8ab686eafeb1f44702738c8b0f24f2567c36da6d"
 type charContextKey struct{}
 
 // charReader records what the service asks the blob store for. Like the
-// other char fakes it takes no lock: one goroutine per fake.
+// store it stands for, it is bound to one repository, so no call names one.
+// Like the other char fakes it takes no lock: one goroutine per fake.
 type charReader struct {
 	data  []byte
 	err   error
 	calls int
 	ctx   context.Context
-	repo  string
 	hash  string
 }
 
 // ReadBlob counts the call, keeps its arguments and returns the scripted
 // bytes and error.
-func (r *charReader) ReadBlob(ctx context.Context, repoPath, objectHash string) ([]byte, error) {
+func (r *charReader) ReadBlob(ctx context.Context, objectHash string) ([]byte, error) {
 	r.calls++
-	r.ctx, r.repo, r.hash = ctx, repoPath, objectHash
+	r.ctx, r.hash = ctx, objectHash
 	return r.data, r.err
 }
 
@@ -142,9 +141,9 @@ func TestCharInspectBlobDecodesFixedTransactions(t *testing.T) {
 				t.Fatalf("fixture: %v", err)
 			}
 			reader := &charReader{data: blob}
-			service := NewService(reader, txv3.Decoder{}, hash.SHA256{})
+			service := NewService(t.TempDir(), reader, txv3.Decoder{}, hash.SHA256{})
 
-			got, err := service.InspectBlob(context.Background(), t.TempDir(), charObjectHash)
+			got, err := service.InspectBlob(context.Background(), charObjectHash)
 			if err != nil {
 				t.Fatalf("InspectBlob: %v", err)
 			}
@@ -157,11 +156,12 @@ func TestCharInspectBlobDecodesFixedTransactions(t *testing.T) {
 }
 
 // TestCharInspectBlobCallsItsPorts pins what the service hands to its ports:
-// the caller's context, the absolute repository path and the trimmed object
-// hash to the reader; the blob bytes, unchanged, to both the decoder and the
-// hasher. The composition root wires the ports (internal/wire,
-// Process.InspectService); a port that got another path or other bytes would
-// read the wrong object or print a wrong tx hash.
+// the caller's context and the trimmed object hash to the reader, which is
+// bound to the repository of the service; the blob bytes, unchanged, to both
+// the decoder and the hasher. The composition root wires the ports
+// (internal/wire, Process.InspectService) and binds them and the service to
+// the path the driver resolved; a port that got another object or other
+// bytes would read the wrong object or print a wrong tx hash.
 func TestCharInspectBlobCallsItsPorts(t *testing.T) {
 	tx := domain.Transaction{TxID: "01HINSPECT", Timestamp: 7, Collection: "users", DocID: "doc", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
 	reader := &charReader{data: []byte("blob bytes")}
@@ -169,21 +169,21 @@ func TestCharInspectBlobCallsItsPorts(t *testing.T) {
 	hasher := &charHasher{sum: "sum-of-blob"}
 	ctx := context.WithValue(context.Background(), charContextKey{}, "caller")
 
-	// A relative path with white space around it: nothing is read from disk,
-	// the reader is a fake.
-	got, err := NewService(reader, decoder, hasher).InspectBlob(ctx, "  some/repo  ", "\t"+charObjectHash+" \n")
+	// The absolute path a driver makes of a relative --repo: nothing is read
+	// from disk, the reader is a fake.
+	repoPath, err := filepath.Abs("some/repo")
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	got, err := NewService(repoPath, reader, decoder, hasher).InspectBlob(ctx, "\t"+charObjectHash+" \n")
 	if err != nil {
 		t.Fatalf("InspectBlob: %v", err)
 	}
 	if want := (BlobResult{ObjectHash: charObjectHash, TxHash: "sum-of-blob", Tx: tx}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("result %+v, want %+v", got, want)
 	}
-	wantRepo, err := filepath.Abs("some/repo")
-	if err != nil {
-		t.Fatalf("Abs: %v", err)
-	}
-	if reader.calls != 1 || reader.repo != wantRepo || reader.hash != charObjectHash {
-		t.Fatalf("reader got %d call(s), repo %q, hash %q; want 1, %q, %q", reader.calls, reader.repo, reader.hash, wantRepo, charObjectHash)
+	if reader.calls != 1 || reader.hash != charObjectHash {
+		t.Fatalf("reader got %d call(s), hash %q; want 1, %q", reader.calls, reader.hash, charObjectHash)
 	}
 	if reader.ctx.Value(charContextKey{}) != "caller" {
 		t.Fatal("the reader must receive the caller's context")
@@ -224,7 +224,7 @@ func TestCharInspectBlobValidatesTheObjectHash(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &charReader{data: []byte("blob")}
-			got, err := NewService(reader, &charDecoder{}, &charHasher{sum: "sum"}).InspectBlob(context.Background(), t.TempDir(), tc.input)
+			got, err := NewService(t.TempDir(), reader, &charDecoder{}, &charHasher{sum: "sum"}).InspectBlob(context.Background(), tc.input)
 			if err != tc.err {
 				t.Fatalf("error %v, want %v", err, tc.err)
 			}
@@ -242,9 +242,9 @@ func TestCharInspectBlobValidatesTheObjectHash(t *testing.T) {
 }
 
 // TestCharInspectBlobChecksInOrder pins the order of the checks: the hash is
-// validated before the repository path, and the path before anything is
-// read. With several mistakes at once the caller sees the same error as
-// today.
+// validated before the repository path the service is bound to (a driver
+// binds a blank path as it is), and the path before anything is read. With
+// several mistakes at once the caller sees the same error as today.
 func TestCharInspectBlobChecksInOrder(t *testing.T) {
 	cases := []struct {
 		name, repo, hash string
@@ -252,12 +252,12 @@ func TestCharInspectBlobChecksInOrder(t *testing.T) {
 	}{
 		{"no hash, no repository", "", "", ErrHashRequired},
 		{"bad hash, no repository", " ", "nope", ErrInvalidHash},
-		{"good hash, no repository", " \t", charObjectHash, paths.ErrRepoPathRequired},
+		{"good hash, no repository", " \t", charObjectHash, domain.ErrRepoPathRequired},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &charReader{}
-			got, err := NewService(reader, &charDecoder{}, &charHasher{}).InspectBlob(context.Background(), tc.repo, tc.hash)
+			got, err := NewService(tc.repo, reader, &charDecoder{}, &charHasher{}).InspectBlob(context.Background(), tc.hash)
 			if err != tc.want {
 				t.Fatalf("error %v, want %v", err, tc.want)
 			}
@@ -278,7 +278,7 @@ func TestCharInspectBlobPortErrors(t *testing.T) {
 		for _, readErr := range []error{ErrBlobNotFound, errors.New("open repository: boom")} {
 			reader := &charReader{err: readErr}
 			decoder, hasher := &charDecoder{}, &charHasher{}
-			got, err := NewService(reader, decoder, hasher).InspectBlob(context.Background(), t.TempDir(), charObjectHash)
+			got, err := NewService(t.TempDir(), reader, decoder, hasher).InspectBlob(context.Background(), charObjectHash)
 			if err != readErr {
 				t.Fatalf("error %v, want the reader's error %v", err, readErr)
 			}
@@ -291,7 +291,7 @@ func TestCharInspectBlobPortErrors(t *testing.T) {
 	t.Run("decoder", func(t *testing.T) {
 		cause := errors.New("not a transaction")
 		decoder, hasher := &charDecoder{err: cause}, &charHasher{}
-		got, err := NewService(&charReader{data: []byte("blob")}, decoder, hasher).InspectBlob(context.Background(), t.TempDir(), charObjectHash)
+		got, err := NewService(t.TempDir(), &charReader{data: []byte("blob")}, decoder, hasher).InspectBlob(context.Background(), charObjectHash)
 		if err == nil || err.Error() != "decode tx: not a transaction" || !errors.Is(err, cause) {
 			t.Fatalf("error %q, want %q wrapping the cause", err, "decode tx: not a transaction")
 		}
@@ -306,7 +306,7 @@ func TestCharInspectBlobPortErrors(t *testing.T) {
 		if cause == nil {
 			t.Fatal("the fixture must not decode")
 		}
-		_, err := NewService(&charReader{data: garbage}, txv3.Decoder{}, hash.SHA256{}).InspectBlob(context.Background(), t.TempDir(), charObjectHash)
+		_, err := NewService(t.TempDir(), &charReader{data: garbage}, txv3.Decoder{}, hash.SHA256{}).InspectBlob(context.Background(), charObjectHash)
 		// protobuf-go varies the spelling of its own messages on purpose, so
 		// the expected text is built from the decoder's error of this run.
 		if want := "decode tx: " + cause.Error(); err == nil || err.Error() != want {

@@ -32,9 +32,9 @@ func (dataHasher) SumHex(data []byte) string {
 // id nor a tx hash fails with ErrTxReferenceRequired.
 func TestRevertRequiresReference(t *testing.T) {
 	store := &fakeStore{}
-	service := NewRevertService(store, store, passCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, nil, dataHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewRevertService("repo", store, store, passCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, nil, dataHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	_, err := service.Revert(context.Background(), "repo", "users", "u1", RevertOptions{})
+	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{})
 	if !errors.Is(err, ErrTxReferenceRequired) {
 		t.Fatalf("expected ErrTxReferenceRequired, got %v", err)
 	}
@@ -77,9 +77,9 @@ func TestRevertUsesTargetSnapshot(t *testing.T) {
 	clock := fakeClock{now: time.Unix(1, 0).UTC()}
 	idGen := fakeIDGen{id: "01HREV"}
 
-	service := NewRevertService(store, store, passCanonicalizer{}, encoder, decoder, nil, dataHasher{}, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewRevertService("repo", store, store, passCanonicalizer{}, encoder, decoder, nil, dataHasher{}, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	_, err := service.Revert(context.Background(), "repo", "users", "u1", RevertOptions{TxID: "tx1"})
+	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{TxID: "tx1"})
 	if err != nil {
 		t.Fatalf("expected revert to succeed: %v", err)
 	}

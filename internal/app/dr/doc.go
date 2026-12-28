@@ -8,6 +8,13 @@
 // restored (VerifyBackup). TruncateService plans the truncation of old
 // history and records the plan without removing anything.
 //
+// BackupService and TruncateService are bound to one repository, the path
+// their constructor takes first, which the driver resolved; their ports are
+// bound to it too, and a blank path is refused (domain.ErrRepoPathRequired)
+// when the service runs. RestoreService is bound to none: a restore creates
+// the repository it writes, at a target each call decides, and hands that
+// target to its ports.
+//
 // The package does no I/O itself. It decides what an archive holds and in
 // which order, the layout versions and backup.json, the checks every entry
 // must pass and where it is staged, which repository files may be restored,
@@ -21,11 +28,11 @@
 // what lets an adapter change while the archives it writes stay the same
 // byte for byte.
 //
-// Concurrency: a service holds only the ports and values it was built with
-// and never changes them, so it is safe for concurrent use whenever its ports
-// are, as long as two operations do not share an output path or a restore
-// target. The package starts no goroutine: every unexported method runs on
-// the goroutine of the operation that calls it, and every function that is
-// not a method reads only its arguments and the package's read-only tables,
-// so any goroutine may call it.
+// Concurrency: a service holds only the path, ports and values it was built
+// with and never changes them, so it is safe for concurrent use whenever its
+// ports are, as long as two operations do not share an output path or a
+// restore target. The package starts no goroutine: every unexported method
+// runs on the goroutine of the operation that calls it, and every function
+// that is not a method reads only its arguments and the package's read-only
+// tables, so any goroutine may call it.
 package dr

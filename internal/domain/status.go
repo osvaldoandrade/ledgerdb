@@ -5,8 +5,9 @@ package domain
 //
 // Invariants: HeadHash is a full hexadecimal commit hash when HasHead is
 // true and empty otherwise; Manifest is the parsed db.yaml when HasManifest
-// is true and the zero value otherwise. Path is the absolute path the status
-// service resolved; the store leaves it empty.
+// is true and the zero value otherwise. Path is the repository path the
+// status service is bound to, which the driver resolved; the store leaves it
+// empty.
 // Concurrency: a plain value, read-only once returned; safe to share.
 type RepoStatus struct {
 	Path        string

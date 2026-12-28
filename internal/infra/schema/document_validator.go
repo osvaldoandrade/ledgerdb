@@ -21,8 +21,9 @@ import (
 // counts the rest: enough to fix a document, short enough for one line.
 const maxCauses = 5
 
-// CollectionSource reads what DocumentValidator needs of a collection; the
-// git adapter (internal/infra/gitrepo) implements it.
+// CollectionSource reads what DocumentValidator needs of a collection of the
+// repository it is bound to; the git adapter's store (internal/infra/gitrepo)
+// implements it.
 //
 // Errors: ValidateDocument returns ReadCollectionPolicy's error unchanged
 // and wraps ReadCollectionSchema's with the collection's name.
@@ -31,10 +32,10 @@ const maxCauses = 5
 type CollectionSource interface {
 	// ReadCollectionPolicy returns the collection's write policy; the zero
 	// policy, which enforces nothing, when the collection has none.
-	ReadCollectionPolicy(ctx context.Context, repoPath, collection string) (domain.CollectionPolicy, error)
+	ReadCollectionPolicy(ctx context.Context, collection string) (domain.CollectionPolicy, error)
 	// ReadCollectionSchema returns the collection's schema exactly as
 	// stored: the version a transaction records is the hash of these bytes.
-	ReadCollectionSchema(ctx context.Context, repoPath, collection string) ([]byte, error)
+	ReadCollectionSchema(ctx context.Context, collection string) ([]byte, error)
 }
 
 // DocumentValidator implements docapp.SchemaValidator: collections whose
@@ -52,10 +53,12 @@ type DocumentValidator struct {
 }
 
 // NewDocumentValidator returns a validator reading policies and schemas from
-// source and keeping what it compiles in cache.
+// source, and so from the repository source is bound to, and keeping what
+// it compiles in cache.
 //
 // Requires: source and cache are not nil; they are not checked here, so a
-// nil one panics at the first call that needs it.
+// nil one panics at the first call that needs it. source is bound to the
+// repository of the write services the validator is given to.
 // Concurrency: safe from any goroutine.
 // Why the cache is passed in: the CLI and the SDK build a validator for
 // every put, patch and revert, so what is compiled must outlive the
@@ -93,8 +96,8 @@ func NewCache() *Cache {
 }
 
 // ValidateDocument implements docapp.SchemaValidator: it validates
-// document, about to be written to collection in the repository at
-// repoPath, when the collection enforces its schema, and returns the
+// document, about to be written to collection in the repository the source
+// is bound to, when the collection enforces its schema, and returns the
 // version of the schema that accepted it, which the transaction records.
 //
 // Requires: document is one JSON value; the document services pass
@@ -123,15 +126,15 @@ func NewCache() *Cache {
 // the size of the document and v the cost of validating it (linear in d for
 // most schemas); plus the source's reads, and compile's cost the first time
 // a version is seen.
-func (v *DocumentValidator) ValidateDocument(ctx context.Context, repoPath, collection string, document []byte) (string, error) {
-	policy, err := v.source.ReadCollectionPolicy(ctx, repoPath, collection)
+func (v *DocumentValidator) ValidateDocument(ctx context.Context, collection string, document []byte) (string, error) {
+	policy, err := v.source.ReadCollectionPolicy(ctx, collection)
 	if err != nil {
 		return "", err
 	}
 	if !policy.EnforceSchema {
 		return "", nil
 	}
-	raw, err := v.source.ReadCollectionSchema(ctx, repoPath, collection)
+	raw, err := v.source.ReadCollectionSchema(ctx, collection)
 	if err != nil {
 		return "", fmt.Errorf("collection %s enforces its schema but it cannot be read: %w", collection, err)
 	}

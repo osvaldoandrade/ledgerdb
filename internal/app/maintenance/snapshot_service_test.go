@@ -14,14 +14,16 @@ import (
 const testStream = "documents/users/DOC_deadbeef"
 
 // fakeStreamLister is a StreamLister that lists streams, in their order, or
-// fails with err.
+// fails with err. Like the git adapter's, it and the stores below stand for
+// ports bound to the repository of the service, so no call names one; the
+// services of this file are bound to "repo", which they never read.
 type fakeStreamLister struct {
 	streams []string
 	err     error
 }
 
 // ListDocStreams returns the scripted streams, or err when it is set.
-func (f fakeStreamLister) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
+func (f fakeStreamLister) ListDocStreams(ctx context.Context) ([]string, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -43,7 +45,7 @@ type fakeSnapshotStore struct {
 }
 
 // LoadStreamHead returns head, or headErr when it is set.
-func (f *fakeSnapshotStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
+func (f *fakeSnapshotStore) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
 	if f.headErr != nil {
 		return "", f.headErr
 	}
@@ -51,7 +53,7 @@ func (f *fakeSnapshotStore) LoadStreamHead(ctx context.Context, repoPath, stream
 }
 
 // LoadStreamTxs returns blobs, or blobErr when it is set.
-func (f *fakeSnapshotStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
+func (f *fakeSnapshotStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
 	if f.blobErr != nil {
 		return nil, f.blobErr
 	}
@@ -174,8 +176,8 @@ func (f fakeIDGen) NewID() (string, error) {
 // with ErrInvalidThreshold: every read replays at least the head, so such a
 // threshold would snapshot every stream again on every run.
 func TestSnapshotInvalidThreshold(t *testing.T) {
-	service := NewSnapshotService(fakeStreamLister{}, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
-	_, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 0})
+	service := NewSnapshotService("repo", fakeStreamLister{}, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
+	_, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 0})
 	if !errors.Is(err, ErrInvalidThreshold) {
 		t.Fatalf("expected ErrInvalidThreshold, got %v", err)
 	}
@@ -184,8 +186,8 @@ func TestSnapshotInvalidThreshold(t *testing.T) {
 // TestSnapshotInvalidMax checks that a negative Max is refused with
 // ErrInvalidMax; zero means no limit.
 func TestSnapshotInvalidMax(t *testing.T) {
-	service := NewSnapshotService(fakeStreamLister{}, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
-	_, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 1, Max: -1})
+	service := NewSnapshotService("repo", fakeStreamLister{}, &fakeSnapshotStore{}, &fakeSnapshotStore{}, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, fakePatcher{}, mapHasher{}, fakeClock{}, fakeIDGen{}, domain.HistoryModeAppend)
+	_, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, Max: -1})
 	if !errors.Is(err, ErrInvalidMax) {
 		t.Fatalf("expected ErrInvalidMax, got %v", err)
 	}
@@ -230,6 +232,7 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 	encoder := &fakeEncoder{out: []byte("encoded")}
 
 	service := NewSnapshotService(
+		"repo",
 		fakeStreamLister{streams: []string{testStream}},
 		store,
 		store,
@@ -243,7 +246,7 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 		domain.HistoryModeAppend,
 	)
 
-	result, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 1})
+	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1})
 	if err != nil {
 		t.Fatalf("Snapshot returned error: %v", err)
 	}
@@ -291,6 +294,7 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 	}}
 
 	service := NewSnapshotService(
+		"repo",
 		fakeStreamLister{streams: []string{testStream}},
 		store,
 		store,
@@ -304,7 +308,7 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 		domain.HistoryModeAppend,
 	)
 
-	result, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 2})
+	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 2})
 	if err != nil {
 		t.Fatalf("Snapshot returned error: %v", err)
 	}
@@ -347,6 +351,7 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 	}}
 
 	service := NewSnapshotService(
+		"repo",
 		fakeStreamLister{streams: []string{testStream}},
 		store,
 		store,
@@ -360,7 +365,7 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 		domain.HistoryModeAppend,
 	)
 
-	result, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 1})
+	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1})
 	if err != nil {
 		t.Fatalf("Snapshot returned error: %v", err)
 	}
@@ -405,6 +410,7 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 	}}
 
 	service := NewSnapshotService(
+		"repo",
 		fakeStreamLister{streams: []string{testStream}},
 		store,
 		store,
@@ -418,7 +424,7 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 		domain.HistoryModeAppend,
 	)
 
-	result, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 1, DryRun: true})
+	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, DryRun: true})
 	if err != nil {
 		t.Fatalf("Snapshot returned error: %v", err)
 	}
@@ -467,6 +473,7 @@ func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 	}}
 
 	service := NewSnapshotService(
+		"repo",
 		fakeStreamLister{streams: []string{testStream, testStream + "_2"}},
 		store,
 		store,
@@ -480,7 +487,7 @@ func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 		domain.HistoryModeAppend,
 	)
 
-	result, err := service.Snapshot(context.Background(), "repo", SnapshotOptions{Threshold: 1, Max: 1})
+	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, Max: 1})
 	if err != nil {
 		t.Fatalf("Snapshot returned error: %v", err)
 	}

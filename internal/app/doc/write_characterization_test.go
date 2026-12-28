@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -74,14 +73,14 @@ type charStore struct {
 }
 
 // LoadStreamHead logs the call and returns the scripted head and error.
-func (s *charStore) LoadStreamHead(_ context.Context, _, streamPath string) (string, error) {
+func (s *charStore) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
 	s.calls = append(s.calls, "LoadStreamHead "+streamPath)
 	return s.head, s.headErr
 }
 
 // LoadHeadTx logs the call and returns the scripted state entry and error
 // for a path under state/, the scripted stream head tx and error otherwise.
-func (s *charStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob, error) {
+func (s *charStore) LoadHeadTx(_ context.Context, streamPath string) (TxBlob, error) {
 	s.calls = append(s.calls, "LoadHeadTx "+streamPath)
 	if strings.HasPrefix(streamPath, domain.StateRoot+"/") {
 		return s.state, s.stateErr
@@ -90,7 +89,7 @@ func (s *charStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob,
 }
 
 // LoadStreamTxs logs the call and returns the scripted tx files and error.
-func (s *charStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]TxBlob, error) {
+func (s *charStore) LoadStreamTxs(_ context.Context, streamPath string) ([]TxBlob, error) {
 	s.calls = append(s.calls, "LoadStreamTxs "+streamPath)
 	return s.txs, s.txsErr
 }
@@ -111,19 +110,19 @@ type charUntouchedStore struct {
 }
 
 // LoadStreamHead fails the test t.
-func (s charUntouchedStore) LoadStreamHead(context.Context, string, string) (string, error) {
+func (s charUntouchedStore) LoadStreamHead(context.Context, string) (string, error) {
 	s.t.Error("the store was asked for a stream head")
 	return "", nil
 }
 
 // LoadHeadTx fails the test t.
-func (s charUntouchedStore) LoadHeadTx(context.Context, string, string) (TxBlob, error) {
+func (s charUntouchedStore) LoadHeadTx(context.Context, string) (TxBlob, error) {
 	s.t.Error("the store was asked for a head tx")
 	return TxBlob{}, nil
 }
 
 // LoadStreamTxs fails the test t.
-func (s charUntouchedStore) LoadStreamTxs(context.Context, string, string) ([]TxBlob, error) {
+func (s charUntouchedStore) LoadStreamTxs(context.Context, string) ([]TxBlob, error) {
 	s.t.Error("the store was asked for the txs of a stream")
 	return nil, nil
 }
@@ -141,10 +140,11 @@ type charSchema struct {
 	calls   []string
 }
 
-// ValidateDocument logs "<repo> <collection> <document>" and returns the
-// scripted version and error.
-func (s *charSchema) ValidateDocument(_ context.Context, repoPath, collection string, document []byte) (string, error) {
-	s.calls = append(s.calls, repoPath+" "+collection+" "+string(document))
+// ValidateDocument logs "<collection> <document>" and returns the scripted
+// version and error. It takes no repository path: a validator is bound to
+// the repository of the services it is given to.
+func (s *charSchema) ValidateDocument(_ context.Context, collection string, document []byte) (string, error) {
+	s.calls = append(s.calls, collection+" "+string(document))
 	return s.version, s.err
 }
 
@@ -184,9 +184,9 @@ func (e *charEncoderAt) Encode(tx domain.Transaction) ([]byte, error) {
 	return realEncoder.Encode(tx)
 }
 
-// charAbs returns path made absolute against the working directory, as the
-// services resolve a relative repository path; it fails the test t when the
-// working directory cannot be named.
+// charAbs returns path made absolute against the working directory, as a
+// driver resolves the --repo flag once before it binds the services to the
+// result; it fails the test t when the working directory cannot be named.
 //
 // Time: O(n) | Space: O(n), where n is len(path), plus the system call that
 // names the working directory.
@@ -254,46 +254,50 @@ func TestCharDocErrorTexts(t *testing.T) {
 // arguments before it touches the store, their order, and the exact error
 // of each: collection (trimmed; required, then a valid name), document id
 // (trimmed; required), then what only some use cases need (a payload, a tx
-// reference), and the repository path last. The order decides which error a
+// reference), and the repository path the service is bound to last (a
+// driver binds a blank path as it is). The order decides which error a
 // caller with several mistakes sees, and the store must not be reached.
 func TestCharArgumentValidation(t *testing.T) {
 	ctx := context.Background()
 	store := charUntouchedStore{t: t}
-	put := NewPutService(store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "")
-	patch := NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
-	del := NewDeleteService(store, store, realEncoder, realDecoder, realHasher, guardClock{}, guardIDs{}, "", "")
-	revert := NewRevertService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
-	get := NewGetService(store, realDecoder, realHasher, realPatcher, "")
-	log := NewLogService(store, realDecoder, realHasher, "")
+	newPut := func(repo string) *PutService {
+		return NewPutService(repo, store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "")
+	}
+	newPatch := func(repo string) *PatchService {
+		return NewPatchService(repo, store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
+	}
+	newRevert := func(repo string) *RevertService {
+		return NewRevertService(repo, store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
+	}
 
 	useCases := map[string]func(repo, collection, docID string) error{
 		"put": func(repo, collection, docID string) error {
-			_, err := put.Put(ctx, repo, collection, docID, []byte(`{}`))
+			_, err := newPut(repo).Put(ctx, collection, docID, []byte(`{}`))
 			return err
 		},
 		"patch": func(repo, collection, docID string) error {
-			_, err := patch.Patch(ctx, repo, collection, docID, []byte(`[]`))
+			_, err := newPatch(repo).Patch(ctx, collection, docID, []byte(`[]`))
 			return err
 		},
 		"delete": func(repo, collection, docID string) error {
-			_, err := del.Delete(ctx, repo, collection, docID)
+			_, err := NewDeleteService(repo, store, store, realEncoder, realDecoder, realHasher, guardClock{}, guardIDs{}, "", "").Delete(ctx, collection, docID)
 			return err
 		},
 		"revert": func(repo, collection, docID string) error {
-			_, err := revert.Revert(ctx, repo, collection, docID, RevertOptions{TxID: "01H"})
+			_, err := newRevert(repo).Revert(ctx, collection, docID, RevertOptions{TxID: "01H"})
 			return err
 		},
 		"get": func(repo, collection, docID string) error {
-			_, err := get.Get(ctx, repo, collection, docID)
+			_, err := NewGetService(repo, store, realDecoder, realHasher, realPatcher, "").Get(ctx, collection, docID)
 			return err
 		},
 		"log": func(repo, collection, docID string) error {
-			_, err := log.Log(ctx, repo, collection, docID)
+			_, err := NewLogService(repo, store, realDecoder, realHasher, "").Log(ctx, collection, docID)
 			return err
 		},
 		"log page": func(repo, collection, docID string) error {
 			// A malformed cursor is only looked at after these checks.
-			_, err := log.LogPaginated(ctx, repo, collection, docID, LogOptions{Cursor: "!!!"})
+			_, err := NewLogService(repo, store, realDecoder, realHasher, "").LogPaginated(ctx, collection, docID, LogOptions{Cursor: "!!!"})
 			return err
 		},
 	}
@@ -309,8 +313,8 @@ func TestCharArgumentValidation(t *testing.T) {
 		{"repo", strings.Repeat("x", domain.MaxCollectionNameBytes+1), "u1", ErrInvalidCollection},
 		{"repo", "users", "", ErrDocIDRequired},
 		{"repo", "users", "  ", ErrDocIDRequired},
-		{"", "users", "u1", paths.ErrRepoPathRequired},
-		{" ", "users", "u1", paths.ErrRepoPathRequired},
+		{"", "users", "u1", domain.ErrRepoPathRequired},
+		{" ", "users", "u1", domain.ErrRepoPathRequired},
 		// Several mistakes at once: the first check wins.
 		{"", "", "", ErrCollectionRequired},
 		{"", "a/b", "", ErrInvalidCollection},
@@ -323,20 +327,21 @@ func TestCharArgumentValidation(t *testing.T) {
 			}
 		}
 	}
-	if paths.ErrRepoPathRequired.Error() != "repo path is required" {
-		t.Fatalf("ErrRepoPathRequired = %q", paths.ErrRepoPathRequired)
+	if domain.ErrRepoPathRequired.Error() != "repo path is required" {
+		t.Fatalf("ErrRepoPathRequired = %q", domain.ErrRepoPathRequired)
 	}
 
 	// What only some use cases need comes after the document id and before
 	// the repository path.
+	put, patch, revert := newPut(""), newPatch(""), newRevert("")
 	for _, payload := range [][]byte{nil, {}} {
-		if _, err := put.Put(ctx, "", "users", "u1", payload); err != ErrPayloadRequired {
+		if _, err := put.Put(ctx, "users", "u1", payload); err != ErrPayloadRequired {
 			t.Errorf("put without payload = %v", err)
 		}
-		if _, err := patch.Patch(ctx, "", "users", "u1", payload); err != ErrPayloadRequired {
+		if _, err := patch.Patch(ctx, "users", "u1", payload); err != ErrPayloadRequired {
 			t.Errorf("patch without payload = %v", err)
 		}
-		if _, err := put.Put(ctx, "", "users", " ", payload); err != ErrDocIDRequired {
+		if _, err := put.Put(ctx, "users", " ", payload); err != ErrDocIDRequired {
 			t.Errorf("put without doc id and payload = %v", err)
 		}
 	}
@@ -348,10 +353,10 @@ func TestCharArgumentValidation(t *testing.T) {
 		{RevertOptions{TxID: " ", TxHash: "\t"}, ErrTxReferenceRequired},
 		{RevertOptions{TxID: "01H", TxHash: "abc"}, ErrTxReferenceAmbiguous},
 	} {
-		if _, err := revert.Revert(ctx, "", "users", "u1", tc.opts); err != tc.want {
+		if _, err := revert.Revert(ctx, "users", "u1", tc.opts); err != tc.want {
 			t.Errorf("revert %+v = %v, want %v", tc.opts, err, tc.want)
 		}
-		if _, err := revert.Revert(ctx, "", "users", "", tc.opts); err != ErrDocIDRequired {
+		if _, err := revert.Revert(ctx, "users", "", tc.opts); err != ErrDocIDRequired {
 			t.Errorf("revert %+v without doc id = %v", tc.opts, err)
 		}
 	}
@@ -373,8 +378,8 @@ func TestCharPutWritesOneTxForStreamAndState(t *testing.T) {
 	const newHash = "ecf4247119eb67e2ac988b4385b7754a6e156687172463629285a3af1be2ffe6"
 
 	store := &charStore{}
-	service := NewPutService(store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "no-such-layout", "no-such-mode")
-	result, err := service.Put(context.Background(), "the-repo", " users ", "\tu1\n", []byte(" {\"b\":2, \"a\":1} \n"))
+	service := NewPutService(repo, store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "no-such-layout", "no-such-mode")
+	result, err := service.Put(context.Background(), " users ", "\tu1\n", []byte(" {\"b\":2, \"a\":1} \n"))
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -385,7 +390,7 @@ func TestCharPutWritesOneTxForStreamAndState(t *testing.T) {
 		t.Fatalf("store calls = %q, want %q", store.calls, want)
 	}
 	charEqualWrite(t, store.written[0], TxWrite{
-		RepoPath: repo, StreamPath: charStreamU1, TxBytes: newBytes, TxHash: newHash, Tx: newTx,
+		StreamPath: charStreamU1, TxBytes: newBytes, TxHash: newHash, Tx: newTx,
 		ExpectedStreamHead: "<none>",
 		StatePath:          charStateU1, StateTxBytes: newBytes, StateTxHash: newHash, StateTx: newTx,
 	})
@@ -399,15 +404,15 @@ func TestCharPutWritesOneTxForStreamAndState(t *testing.T) {
 		{domain.HistoryModeAmend, "", "efed8ac2f19678c49572f850fc2ae58408e5bf50b77df28001c258577e20f7cf"},
 	} {
 		store := &charStore{head: charSeedHash}
-		service := NewPutService(store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, tc.mode)
-		result, err := service.Put(context.Background(), "the-repo", "users", "u1", []byte(`{"a":2}`))
+		service := NewPutService(repo, store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, tc.mode)
+		result, err := service.Put(context.Background(), "users", "u1", []byte(`{"a":2}`))
 		if err != nil || result != (PutResult{TxHash: tc.wantHash, TxID: "01HGUARD"}) {
 			t.Fatalf("%s: Put = %+v, %v", tc.mode, result, err)
 		}
 		tx := domain.Transaction{TxID: "01HGUARD", Timestamp: 1700000000000000000, Collection: "users", DocID: "u1", Op: domain.TxOpPut, Snapshot: []byte(`{"a":2}`), ParentHash: tc.wantParent}
 		encoded := charEncode(t, tx)
 		charEqualWrite(t, store.written[0], TxWrite{
-			RepoPath: repo, StreamPath: charStreamU1, TxBytes: encoded, TxHash: tc.wantHash, Tx: tx,
+			StreamPath: charStreamU1, TxBytes: encoded, TxHash: tc.wantHash, Tx: tx,
 			ExpectedStreamHead: charSeedHash,
 			StatePath:          charStateU1, StateTxBytes: encoded, StateTxHash: tc.wantHash, StateTx: tx,
 		})
@@ -415,8 +420,8 @@ func TestCharPutWritesOneTxForStreamAndState(t *testing.T) {
 
 	// The flat layout only changes the two paths.
 	flat := &charStore{}
-	if _, err := NewPutService(flat, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutFlat, domain.HistoryModeAppend).
-		Put(context.Background(), "the-repo", "users", "u1", []byte(`{"a":1,"b":2}`)); err != nil {
+	if _, err := NewPutService(repo, flat, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutFlat, domain.HistoryModeAppend).
+		Put(context.Background(), "users", "u1", []byte(`{"a":1,"b":2}`)); err != nil {
 		t.Fatalf("Put (flat): %v", err)
 	}
 	const doc = "DOC_bffe964c6e7645a5d25261ce1f5215e691e19d592abf0db1193d93f7fc7b75db"
@@ -456,21 +461,21 @@ func TestCharWriteResultComesFromTheStore(t *testing.T) {
 		}
 
 		store := newStore()
-		result, err := NewPutService(store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "").Put(ctx, "repo", "users", "u1", []byte(`{"a":2}`))
+		result, err := NewPutService("repo", store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "").Put(ctx, "users", "u1", []byte(`{"a":2}`))
 		check("put", store, result, err)
 
 		store = newStore()
-		result, err = NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
-			Patch(ctx, "repo", "users", "u1", []byte(`[{"op":"add","path":"/b","value":1}]`))
+		result, err = NewPatchService("repo", store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
+			Patch(ctx, "users", "u1", []byte(`[{"op":"add","path":"/b","value":1}]`))
 		check("patch", store, result, err)
 
 		store = newStore()
-		result, err = NewDeleteService(store, store, realEncoder, realDecoder, realHasher, guardClock{}, guardIDs{}, "", "").Delete(ctx, "repo", "users", "u1")
+		result, err = NewDeleteService("repo", store, store, realEncoder, realDecoder, realHasher, guardClock{}, guardIDs{}, "", "").Delete(ctx, "users", "u1")
 		check("delete", store, result, err)
 
 		store = newStore()
-		result, err = NewRevertService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
-			Revert(ctx, "repo", "users", "u1", RevertOptions{TxHash: charSeedHash})
+		result, err = NewRevertService("repo", store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
+			Revert(ctx, "users", "u1", RevertOptions{TxHash: charSeedHash})
 		check("revert", store, result, err)
 	}
 }
@@ -520,8 +525,8 @@ func TestCharPutErrorPrecedence(t *testing.T) {
 		if tc.failing.put {
 			store.putErr = errPut
 		}
-		service := NewPutService(store, canon, encoder, realHasher, guardClock{}, ids, "", "").WithSchemaValidator(schema)
-		result, err := service.Put(context.Background(), "repo", "users", "u1", []byte(`{"a":1}`))
+		service := NewPutService("repo", store, canon, encoder, realHasher, guardClock{}, ids, "", "").WithSchemaValidator(schema)
+		result, err := service.Put(context.Background(), "users", "u1", []byte(`{"a":1}`))
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || result != (PutResult{}) {
 			t.Errorf("%s: Put = %+v, %v; want %q", tc.name, result, err, tc.wantText)
 		}
@@ -539,8 +544,8 @@ func TestCharPutErrorPrecedence(t *testing.T) {
 
 	for _, cancelled := range []error{context.Canceled, context.DeadlineExceeded, fmt.Errorf("canonicalize: %w", context.Canceled)} {
 		store := &charStore{}
-		service := NewPutService(store, &charCanonAt{failAt: 1, err: cancelled}, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "")
-		if _, err := service.Put(context.Background(), "repo", "users", "u1", []byte(`{"a":1}`)); err != cancelled || errors.Is(err, ErrInvalidJSON) {
+		service := NewPutService("repo", store, &charCanonAt{failAt: 1, err: cancelled}, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "")
+		if _, err := service.Put(context.Background(), "users", "u1", []byte(`{"a":1}`)); err != cancelled || errors.Is(err, ErrInvalidJSON) {
 			t.Errorf("a canonicalization ended by %v = %v, want the context error as it is", cancelled, err)
 		}
 	}
@@ -548,11 +553,12 @@ func TestCharPutErrorPrecedence(t *testing.T) {
 
 // TestCharWritesRecordTheSchemaVersion pins the contract with the schema
 // validator for the three use cases that have one: it is asked once, with
-// the absolute repository path, the trimmed collection and the document
-// that is about to be stored (canonical for a put, the patched document for
-// a patch, the restored document for a revert), and the version it returns
-// is recorded in the stream tx and in the state tx. Without a validator the
-// version is empty. A delete never asks.
+// the trimmed collection and the document that is about to be stored
+// (canonical for a put, the patched document for a patch, the restored
+// document for a revert), and the version it returns is recorded in the
+// stream tx and in the state tx. Without a validator the version is empty.
+// A delete never asks. The services are bound to the absolute path a driver
+// gives; the validator, bound to the same repository, is not told it.
 func TestCharWritesRecordTheSchemaVersion(t *testing.T) {
 	ctx := context.Background()
 	repo := charAbs(t, "repo")
@@ -565,7 +571,7 @@ func TestCharWritesRecordTheSchemaVersion(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if want := []string{repo + " users " + wantDoc}; !reflect.DeepEqual(schema.calls, want) {
+		if want := []string{"users " + wantDoc}; !reflect.DeepEqual(schema.calls, want) {
 			t.Errorf("%s: validator calls = %q, want %q", name, schema.calls, want)
 		}
 		if w := store.written[0]; w.Tx.SchemaVersion != "sha256:0123456789abcdef" || w.StateTx.SchemaVersion != "sha256:0123456789abcdef" {
@@ -574,41 +580,41 @@ func TestCharWritesRecordTheSchemaVersion(t *testing.T) {
 	}
 
 	store, schema := newStore(), &charSchema{version: "sha256:0123456789abcdef"}
-	put := NewPutService(store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "")
+	put := NewPutService(repo, store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "")
 	if put.WithSchemaValidator(schema) != put {
 		t.Fatal("WithSchemaValidator must return the service it was called on")
 	}
-	_, err := put.Put(ctx, "repo", " users ", "u1", []byte(`{ "b":2, "a":1 }`))
+	_, err := put.Put(ctx, " users ", "u1", []byte(`{ "b":2, "a":1 }`))
 	check("put", store, schema, err, `{"a":1,"b":2}`)
 
 	store, schema = newStore(), &charSchema{version: "sha256:0123456789abcdef"}
-	patch := NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
+	patch := NewPatchService(repo, store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
 	if patch.WithSchemaValidator(schema) != patch {
 		t.Fatal("WithSchemaValidator must return the service it was called on")
 	}
-	_, err = patch.Patch(ctx, "repo", " users ", "u1", []byte(`[{"op":"add","path":"/b","value":2}]`))
+	_, err = patch.Patch(ctx, " users ", "u1", []byte(`[{"op":"add","path":"/b","value":2}]`))
 	check("patch", store, schema, err, `{"a":1,"b":2}`)
 
 	store, schema = newStore(), &charSchema{version: "sha256:0123456789abcdef"}
-	revert := NewRevertService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
+	revert := NewRevertService(repo, store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
 	if revert.WithSchemaValidator(schema) != revert {
 		t.Fatal("WithSchemaValidator must return the service it was called on")
 	}
-	_, err = revert.Revert(ctx, "repo", " users ", "u1", RevertOptions{TxHash: charSeedHash})
+	_, err = revert.Revert(ctx, " users ", "u1", RevertOptions{TxHash: charSeedHash})
 	check("revert", store, schema, err, `{"a":1}`)
 
 	// A violation stops the write and comes back as the validator returned it.
 	violation := fmt.Errorf("%w (users): /: missing properties: 'title'", ErrSchemaViolation)
 	store, schema = newStore(), &charSchema{err: violation}
-	if _, err := NewRevertService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
-		WithSchemaValidator(schema).Revert(ctx, "repo", "users", "u1", RevertOptions{TxHash: charSeedHash}); err != violation || len(store.written) != 0 {
+	if _, err := NewRevertService(repo, store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
+		WithSchemaValidator(schema).Revert(ctx, "users", "u1", RevertOptions{TxHash: charSeedHash}); err != violation || len(store.written) != 0 {
 		t.Fatalf("revert of a document the schema rejects = %v (writes: %d)", err, len(store.written))
 	}
 
 	// No validator: no version.
 	store = newStore()
-	if _, err := NewPutService(store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "").WithSchemaValidator(nil).
-		Put(ctx, "repo", "users", "u1", []byte(`{}`)); err != nil || store.written[0].Tx.SchemaVersion != "" {
+	if _, err := NewPutService(repo, store, realCanon, realEncoder, realHasher, guardClock{}, guardIDs{}, "", "").WithSchemaValidator(nil).
+		Put(ctx, "users", "u1", []byte(`{}`)); err != nil || store.written[0].Tx.SchemaVersion != "" {
 		t.Fatalf("put without a validator: %v, version %q", err, store.written[0].Tx.SchemaVersion)
 	}
 }
@@ -638,8 +644,8 @@ func TestCharPatchWritesStreamAndStateTxs(t *testing.T) {
 		{domain.HistoryModeAmend, stateTx, stateHash},
 	} {
 		store := &charStore{head: charSeedHash, state: seed}
-		service := NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, tc.mode)
-		result, err := service.Patch(context.Background(), "the-repo", " users ", " u1 ", []byte(` [ {"value":2, "path":"/a", "op":"replace"} ] `))
+		service := NewPatchService(repo, store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, tc.mode)
+		result, err := service.Patch(context.Background(), " users ", " u1 ", []byte(` [ {"value":2, "path":"/a", "op":"replace"} ] `))
 		if err != nil || result != (PutResult{TxHash: tc.wantHash, TxID: "01HGUARD"}) {
 			t.Fatalf("%s: Patch = %+v, %v", tc.mode, result, err)
 		}
@@ -647,7 +653,7 @@ func TestCharPatchWritesStreamAndStateTxs(t *testing.T) {
 			t.Fatalf("%s: store calls = %q, want %q", tc.mode, store.calls, want)
 		}
 		charEqualWrite(t, store.written[0], TxWrite{
-			RepoPath: repo, StreamPath: charStreamU1, TxBytes: charEncode(t, tc.wantTx), TxHash: tc.wantHash, Tx: tc.wantTx,
+			StreamPath: charStreamU1, TxBytes: charEncode(t, tc.wantTx), TxHash: tc.wantHash, Tx: tc.wantTx,
 			ExpectedStreamHead: charSeedHash,
 			StatePath:          charStateU1, StateTxBytes: charEncode(t, stateTx), StateTxHash: stateHash, StateTx: stateTx,
 		})
@@ -697,8 +703,8 @@ func TestCharPatchBaseDocument(t *testing.T) {
 		{name: "state read failure", stateErr: boom, wantErr: boom},
 	} {
 		store := &charStore{head: secondHash, state: tc.state, stateErr: tc.stateErr, txs: stream}
-		service := NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
-		_, err := service.Patch(context.Background(), "repo", "users", "u1", []byte(`[{"op":"add","path":"/patched","value":true}]`))
+		service := NewPatchService("repo", store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
+		_, err := service.Patch(context.Background(), "users", "u1", []byte(`[{"op":"add","path":"/patched","value":true}]`))
 		if err != tc.wantErr {
 			t.Errorf("%s: Patch = %v, want %v", tc.name, err, tc.wantErr)
 			continue
@@ -736,8 +742,8 @@ func TestCharPatchBaseDocument(t *testing.T) {
 		{"stream without txs", secondHash, nil, nil, "no tx blobs found"},
 	} {
 		store := &charStore{head: tc.head, stateErr: ErrDocNotFound, txs: tc.txs}
-		service := NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
-		_, err := service.Patch(context.Background(), "repo", "users", "u1", []byte(`[]`))
+		service := NewPatchService("repo", store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "")
+		_, err := service.Patch(context.Background(), "users", "u1", []byte(`[]`))
 		if err == nil || err.Error() != tc.wantText || (tc.want != nil && !errors.Is(err, tc.want)) || len(store.written) != 0 {
 			t.Errorf("%s: Patch = %v, want %q", tc.name, err, tc.wantText)
 		}
@@ -806,10 +812,10 @@ func TestCharPatchErrorPrecedence(t *testing.T) {
 		if k.amend {
 			mode = domain.HistoryModeAmend
 		}
-		service := NewPatchService(store, store, &charCanonAt{failAt: k.canonAt, err: errCanon}, &charEncoderAt{failAt: k.encodeAt, err: errEncode},
+		service := NewPatchService("repo", store, store, &charCanonAt{failAt: k.canonAt, err: errCanon}, &charEncoderAt{failAt: k.encodeAt, err: errEncode},
 			realDecoder, patcher, realHasher, guardClock{}, fakeIDGen{id: "01H", err: k.idErr}, "", mode).
 			WithSchemaValidator(&charSchema{err: k.schemaErr})
-		result, err := service.Patch(context.Background(), "repo", "users", "u1", []byte(`[{"op":"replace","path":"/a","value":2}]`))
+		result, err := service.Patch(context.Background(), "users", "u1", []byte(`[{"op":"replace","path":"/a","value":2}]`))
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || result != (PutResult{}) {
 			t.Errorf("%s: Patch = %+v, %v; want %q", tc.name, result, err, tc.wantText)
 			continue
@@ -832,8 +838,8 @@ func TestCharPatchErrorPrecedence(t *testing.T) {
 
 	// A patch application ended by its context is not an invalid patch.
 	store := &charStore{head: charSeedHash, state: seed}
-	service := NewPatchService(store, store, realCanon, realEncoder, realDecoder, fakePatcher{err: context.DeadlineExceeded}, realHasher, guardClock{}, guardIDs{}, "", "")
-	if _, err := service.Patch(context.Background(), "repo", "users", "u1", []byte(`[]`)); err != context.DeadlineExceeded {
+	service := NewPatchService("repo", store, store, realCanon, realEncoder, realDecoder, fakePatcher{err: context.DeadlineExceeded}, realHasher, guardClock{}, guardIDs{}, "", "")
+	if _, err := service.Patch(context.Background(), "users", "u1", []byte(`[]`)); err != context.DeadlineExceeded {
 		t.Fatalf("a patch ended by its context = %v", err)
 	}
 }
@@ -856,8 +862,8 @@ func TestCharDeleteWritesOneTombstone(t *testing.T) {
 		{domain.HistoryModeAmend, "", "06b4c55666d410309dcc1cbc0bd0ff0531bda608f8f4c485b80fbdad42c7d428"},
 	} {
 		store := &charStore{stream: seed}
-		service := NewDeleteService(store, store, realEncoder, realDecoder, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, tc.mode)
-		result, err := service.Delete(context.Background(), "the-repo", " users ", " u1 ")
+		service := NewDeleteService(repo, store, store, realEncoder, realDecoder, realHasher, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, tc.mode)
+		result, err := service.Delete(context.Background(), " users ", " u1 ")
 		if err != nil || result != (PutResult{TxHash: tc.wantHash, TxID: "01HGUARD"}) {
 			t.Fatalf("%s: Delete = %+v, %v", tc.mode, result, err)
 		}
@@ -867,7 +873,7 @@ func TestCharDeleteWritesOneTombstone(t *testing.T) {
 		tx := domain.Transaction{TxID: "01HGUARD", Timestamp: 1700000000000000000, Collection: "users", DocID: "u1", Op: domain.TxOpDelete, ParentHash: tc.wantParent}
 		encoded := charEncode(t, tx)
 		charEqualWrite(t, store.written[0], TxWrite{
-			RepoPath: repo, StreamPath: charStreamU1, TxBytes: encoded, TxHash: tc.wantHash, Tx: tx,
+			StreamPath: charStreamU1, TxBytes: encoded, TxHash: tc.wantHash, Tx: tx,
 			ExpectedStreamHead: charSeedHash,
 			StatePath:          charStateU1, StateTxBytes: encoded, StateTxHash: tc.wantHash, StateTx: tx,
 		})
@@ -909,8 +915,8 @@ func TestCharDeleteErrorPrecedence(t *testing.T) {
 		if tc.decodeErr != nil {
 			decoder = fakeDecoder{err: tc.decodeErr}
 		}
-		service := NewDeleteService(store, store, &charEncoderAt{failAt: tc.encodeAt, err: errEncode}, decoder, realHasher, guardClock{}, fakeIDGen{id: "01H", err: tc.idErr}, "", "")
-		result, err := service.Delete(context.Background(), "repo", "users", "u1")
+		service := NewDeleteService("repo", store, store, &charEncoderAt{failAt: tc.encodeAt, err: errEncode}, decoder, realHasher, guardClock{}, fakeIDGen{id: "01H", err: tc.idErr}, "", "")
+		result, err := service.Delete(context.Background(), "users", "u1")
 		if err != tc.want || result != (PutResult{}) {
 			t.Errorf("%s: Delete = %+v, %v; want %v", tc.name, result, err, tc.want)
 		}
@@ -960,7 +966,7 @@ func TestCharRevertWritesANewPut(t *testing.T) {
 			if !lazy {
 				reader = plainStore{store}
 			}
-			result, err := newRevert(reader, store).Revert(context.Background(), "repo", "users", "doc", tc.opts(hashes))
+			result, err := newRevert(reader, store).Revert(context.Background(), "users", "doc", tc.opts(hashes))
 			if err != nil {
 				t.Fatalf("%s (lazy=%v): Revert: %v", tc.name, lazy, err)
 			}
@@ -996,13 +1002,13 @@ func TestCharRevertErrors(t *testing.T) {
 		}
 
 		empty := newMemStore()
-		if _, err := newRevert(reader(empty), empty).Revert(ctx, "repo", "users", "doc", RevertOptions{TxID: "01TX"}); err != ErrDocNotFound {
+		if _, err := newRevert(reader(empty), empty).Revert(ctx, "users", "doc", RevertOptions{TxID: "01TX"}); err != ErrDocNotFound {
 			t.Errorf("lazy=%v: revert of a missing document = %v", lazy, err)
 		}
 
 		store, _, _ := charRevertStream(t)
 		for _, opts := range []RevertOptions{{TxHash: "0000"}, {TxID: "01TX9999999999999999999999"}} {
-			if _, err := newRevert(reader(store), store).Revert(ctx, "repo", "users", "doc", opts); err != ErrTxNotFound {
+			if _, err := newRevert(reader(store), store).Revert(ctx, "users", "doc", opts); err != ErrTxNotFound {
 				t.Errorf("lazy=%v: revert to %+v = %v, want ErrTxNotFound", lazy, opts, err)
 			}
 		}
@@ -1010,20 +1016,20 @@ func TestCharRevertErrors(t *testing.T) {
 		twins, w, _ := charRevertStream(t)
 		w.seq = 1 // the next tx reuses the id of the second
 		w.patch(`[{"op":"replace","path":"/n","value":3}]`)
-		if _, err := newRevert(reader(twins), twins).Revert(ctx, "repo", "users", "doc", RevertOptions{TxID: "01TX0000000000000000000002"}); err != ErrTxReferenceAmbiguous {
+		if _, err := newRevert(reader(twins), twins).Revert(ctx, "users", "doc", RevertOptions{TxID: "01TX0000000000000000000002"}); err != ErrTxReferenceAmbiguous {
 			t.Errorf("lazy=%v: revert to a repeated tx id = %v, want ErrTxReferenceAmbiguous", lazy, err)
 		}
 
 		deleted, w, _ := charRevertStream(t)
 		_, tombstone := w.del()
-		if _, err := newRevert(reader(deleted), deleted).Revert(ctx, "repo", "users", "doc", RevertOptions{TxHash: tombstone}); err != ErrDocDeleted {
+		if _, err := newRevert(reader(deleted), deleted).Revert(ctx, "users", "doc", RevertOptions{TxHash: tombstone}); err != ErrDocDeleted {
 			t.Errorf("lazy=%v: revert of a deleted document to its tombstone = %v, want ErrDocDeleted", lazy, err)
 		}
 
 		baseless := newMemStore()
 		bw := newStreamWriter(t, baseless, "doc")
 		_, orphanPatch := bw.patch(`[{"op":"add","path":"/n","value":1}]`)
-		_, err := newRevert(reader(baseless), baseless).Revert(ctx, "repo", "users", "doc", RevertOptions{TxHash: orphanPatch})
+		_, err := newRevert(reader(baseless), baseless).Revert(ctx, "users", "doc", RevertOptions{TxHash: orphanPatch})
 		if !errors.Is(err, ErrPatchUnsupported) || err.Error() != "patch operations not supported: patch without base document (tx "+orphanPatch+")" {
 			t.Errorf("lazy=%v: revert to a patch without base = %v", lazy, err)
 		}
@@ -1043,7 +1049,7 @@ func TestCharRevertFallsBackToTheFullStream(t *testing.T) {
 	hidden, target := w.patch(`[{"op":"replace","path":"/n","value":1}]`)
 	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
 	store.hide = map[string]bool{hidden: true}
-	if _, err := newRevert(store, store).Revert(ctx, "repo", "users", "doc", RevertOptions{TxHash: target}); err != nil {
+	if _, err := newRevert(store, store).Revert(ctx, "users", "doc", RevertOptions{TxHash: target}); err != nil {
 		t.Fatalf("Revert over a walk that cannot link: %v", err)
 	}
 	if tx := revertedSnapshot(t, store, w.stream); string(tx.Snapshot) != `{"n":1}` || store.fullLoads != 1 {
@@ -1069,8 +1075,8 @@ func TestCharRevertFallsBackToTheFullStream(t *testing.T) {
 			RevertOptions{TxHash: childHash}, chain.ErrMissingTx, "missing tx feed"},
 	} {
 		plain := tc.store
-		result, err := NewRevertService(&plain, &plain, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
-			Revert(ctx, "repo", "users", "u1", tc.opts)
+		result, err := NewRevertService("repo", &plain, &plain, realCanon, realEncoder, realDecoder, realPatcher, realHasher, guardClock{}, guardIDs{}, "", "").
+			Revert(ctx, "users", "u1", tc.opts)
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || result != (PutResult{}) || len(plain.written) != 0 {
 			t.Errorf("%s: Revert = %+v, %v; want %q", tc.name, result, err, tc.wantText)
 		}

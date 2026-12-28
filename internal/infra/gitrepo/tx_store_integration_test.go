@@ -21,8 +21,8 @@ import (
 func TestPutTxAndReadBack(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
@@ -34,9 +34,9 @@ func TestPutTxAndReadBack(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":1}`),
 	}
-	streamPath, txHash, txBytes := writeTx(t, ctx, store, repoDir, tx)
+	streamPath, txHash, txBytes := writeTx(t, ctx, store, tx)
 
-	headHash, err := store.LoadStreamHead(ctx, repoDir, streamPath)
+	headHash, err := store.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		t.Fatalf("LoadStreamHead returned error: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestPutTxAndReadBack(t *testing.T) {
 		t.Fatalf("expected head hash %s, got %s", txHash, headHash)
 	}
 
-	headTx, err := store.LoadHeadTx(ctx, repoDir, streamPath)
+	headTx, err := store.LoadHeadTx(ctx, streamPath)
 	if err != nil {
 		t.Fatalf("LoadHeadTx returned error: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestPutTxAndReadBack(t *testing.T) {
 		t.Fatalf("unexpected head tx bytes")
 	}
 
-	txs, err := store.LoadStreamTxs(ctx, repoDir, streamPath)
+	txs, err := store.LoadStreamTxs(ctx, streamPath)
 	if err != nil {
 		t.Fatalf("LoadStreamTxs returned error: %v", err)
 	}
@@ -71,12 +71,12 @@ func TestPutTxAndReadBack(t *testing.T) {
 func TestListDocStreams(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID:       "01HINT1",
 		Timestamp:  1,
 		Collection: "users",
@@ -84,7 +84,7 @@ func TestListDocStreams(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":1}`),
 	})
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID:       "01HINT2",
 		Timestamp:  2,
 		Collection: "users",
@@ -92,7 +92,7 @@ func TestListDocStreams(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":2}`),
 	})
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID:       "01HINT3",
 		Timestamp:  3,
 		Collection: "orders",
@@ -101,7 +101,7 @@ func TestListDocStreams(t *testing.T) {
 		Snapshot:   []byte(`{"b":1}`),
 	})
 
-	streams, err := store.ListDocStreams(ctx, repoDir)
+	streams, err := store.ListDocStreams(ctx)
 	if err != nil {
 		t.Fatalf("ListDocStreams returned error: %v", err)
 	}
@@ -124,8 +124,8 @@ func TestListDocStreams(t *testing.T) {
 func TestReadBlob(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
@@ -137,7 +137,7 @@ func TestReadBlob(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":1}`),
 	}
-	streamPath, _, txBytes := writeTx(t, ctx, store, repoDir, tx)
+	streamPath, _, txBytes := writeTx(t, ctx, store, tx)
 
 	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
@@ -157,7 +157,7 @@ func TestReadBlob(t *testing.T) {
 		t.Fatalf("FindEntry returned error: %v", err)
 	}
 
-	data, err := store.ReadBlob(ctx, repoDir, entry.Hash.String())
+	data, err := store.ReadBlob(ctx, entry.Hash.String())
 	if err != nil {
 		t.Fatalf("ReadBlob returned error: %v", err)
 	}
@@ -172,12 +172,12 @@ func TestReadBlob(t *testing.T) {
 // path, the SHA-256 of the transaction (the next transaction's ParentHash)
 // and its bytes.
 //
-// Requires: a repository at repoPath made by Init. Fails the test with
+// Requires: store is bound to a repository made by Init. Fails the test with
 // t.Fatalf when encoding or the write fails.
 //
 // Time: O(x + w) | Space: O(x), where x is the size of the transaction and
 // w the cost of one write through the store (PutTx).
-func writeTx(t testing.TB, ctx context.Context, store *Store, repoPath string, tx domain.Transaction) (string, string, []byte) {
+func writeTx(t testing.TB, ctx context.Context, store *Store, tx domain.Transaction) (string, string, []byte) {
 	t.Helper()
 
 	encoder := txv3.Encoder{}
@@ -190,7 +190,6 @@ func writeTx(t testing.TB, ctx context.Context, store *Store, repoPath string, t
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 
 	_, err = store.PutTx(ctx, doc.TxWrite{
-		RepoPath:   repoPath,
 		StreamPath: streamPath,
 		TxBytes:    txBytes,
 		TxHash:     txHash,

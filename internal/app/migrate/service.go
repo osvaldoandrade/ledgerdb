@@ -9,14 +9,16 @@
 //
 // The package does no I/O itself: the migration files are reached through
 // MigrationFiles (internal/infra/filesystem implements it), the manifest and
-// the collection use case through ManifestStore and CollectionApplier.
+// the collection use case through ManifestStore and CollectionApplier. A
+// Service is bound to one repository, the path the driver resolved once, and
+// so are its ports: no method or port takes a repository path.
 //
 // Errors: the sentinels below can be matched with errors.Is. The CLI prints
 // their texts and reports them as invalid input, so the texts never change.
 //
-// Concurrency: a Service holds only its ports and never changes them, so it
-// is safe for concurrent use whenever its ports are; two applies on one
-// repository are not coordinated here.
+// Concurrency: a Service holds only its bound path and its ports and never
+// changes them, so it is safe for concurrent use whenever its ports are; two
+// applies on one repository are not coordinated here.
 package migrate
 
 import (
@@ -31,7 +33,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -55,33 +56,34 @@ var (
 // regexp is safe for concurrent use; read-only.
 var migrationFilePattern = regexp.MustCompile(`^([0-9]{4,})_([A-Za-z0-9][A-Za-z0-9_-]*)\.json$`)
 
-// CollectionApplier executes a single migration step (collection apply).
+// CollectionApplier executes a single migration step (collection apply) on
+// the repository it is bound to, the service's.
 type CollectionApplier interface {
-	Apply(ctx context.Context, repoPath, collection, schemaPath string, indexes []domain.IndexSpec) error
+	Apply(ctx context.Context, collection, schemaPath string, indexes []domain.IndexSpec) error
 }
 
-// ManifestStore reads and writes the repository manifest.
+// ManifestStore reads and writes the manifest of the repository it is bound
+// to.
 //
-// Why LoadManifest takes no context: the CLI adapts the git adapter's
-// LoadManifest, a function that reads one small file and takes none; the
-// cancellation of a migration is noticed by the collection applier and by
-// WriteManifest.
+// Why LoadManifest takes no context: the git adapter's store reads one
+// small file through a function that takes none; the cancellation of a
+// migration is noticed by the collection applier and by WriteManifest.
 type ManifestStore interface {
-	LoadManifest(repoPath string) (domain.Manifest, error)
-	WriteManifest(ctx context.Context, repoPath string, manifest domain.Manifest) error
+	LoadManifest() (domain.Manifest, error)
+	WriteManifest(ctx context.Context, manifest domain.Manifest) error
 }
 
-// MigrationFiles is the file side of migrations: the migration files of a
-// repository, and the temporary file a migration's schema travels in to the
-// collection applier, which reads a schema from a path. An implementation
-// must be safe for concurrent use.
+// MigrationFiles is the file side of migrations: the migration files of the
+// repository it is bound to, and the temporary file a migration's schema
+// travels in to the collection applier, which reads a schema from a path.
+// An implementation must be safe for concurrent use.
 type MigrationFiles interface {
-	// List returns the migrations directory of the repository at repoPath
-	// and the names of the files in it, in name order; directories are left
-	// out, whatever their name. A repository without that directory has no
+	// List returns the migrations directory of the repository and the
+	// names of the files in it, in name order; directories are left out,
+	// whatever their name. A repository without that directory has no
 	// files: no names and no error. The error of a directory that cannot be
 	// read is returned unwrapped.
-	List(ctx context.Context, repoPath string) (dir string, names []string, err error)
+	List(ctx context.Context) (dir string, names []string, err error)
 	// Read returns the content of the migration file at path, a name List
 	// returned joined to its directory. Its error is unwrapped.
 	Read(ctx context.Context, path string) ([]byte, error)
@@ -92,19 +94,24 @@ type MigrationFiles interface {
 	WithSchemaFile(ctx context.Context, schema []byte, use func(path string) error) error
 }
 
-// Service runs and reports on ordered migrations.
+// Service runs and reports on the ordered migrations of one repository.
 //
-// Concurrency: the ports are set by NewService and never change; see the
+// Invariants: repoPath is the repository the service is bound to, which the
+// driver resolved; the ports are bound to the same repository, so the
+// service only checks that it is not blank.
+// Concurrency: the fields are set by NewService and never change; see the
 // package comment.
 type Service struct {
+	repoPath string
 	applier  CollectionApplier
 	manifest ManifestStore
 	files    MigrationFiles
 }
 
-// NewService constructs a migration Service over its ports.
-func NewService(applier CollectionApplier, manifest ManifestStore, files MigrationFiles) *Service {
-	return &Service{applier: applier, manifest: manifest, files: files}
+// NewService constructs a migration Service bound to the repository at
+// repoPath, over its ports, which must be bound to the same repository.
+func NewService(repoPath string, applier CollectionApplier, manifest ManifestStore, files MigrationFiles) *Service {
+	return &Service{repoPath: repoPath, applier: applier, manifest: manifest, files: files}
 }
 
 // Migration is a single migration file descriptor. Name, the file name
@@ -113,7 +120,7 @@ type Migration struct {
 	Name     string // e.g. "0001_users"
 	Number   int    // the leading digits as a number: 1
 	Slug     string // the rest of the name: "users"
-	FullPath string // absolute path to the .json file
+	FullPath string // the .json file: the directory List returned, joined with the name
 }
 
 // MigrationPayload is the on-disk shape for a migration file. Schema is kept
@@ -171,8 +178,8 @@ type StatusResult struct {
 // Time: O(n + m·log m + a) | Space: O(n + a), plus the ports' costs, where n
 // is the number of files listed, m the number of migrations among them and
 // a the number of names the manifest lists.
-func (s *Service) Apply(ctx context.Context, repoPath string, opts ApplyOptions) (ApplyResult, error) {
-	repo, manifest, migrations, err := s.load(ctx, repoPath)
+func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
+	manifest, migrations, err := s.load(ctx)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -196,13 +203,13 @@ func (s *Service) Apply(ctx context.Context, repoPath string, opts ApplyOptions)
 	// A copy: the slice the store returned may be shared, and it grows here.
 	applied := append([]string(nil), manifest.AppliedMigrations...)
 	for _, m := range pending {
-		if err := s.applyOne(ctx, repo, m); err != nil {
+		if err := s.applyOne(ctx, m); err != nil {
 			return result, fmt.Errorf("apply %s: %w", m.Name, err)
 		}
 		applied = append(applied, m.Name)
 		result.Applied = append(result.Applied, m.Name)
 		manifest.AppliedMigrations = applied
-		if err := s.manifest.WriteManifest(ctx, repo, manifest); err != nil {
+		if err := s.manifest.WriteManifest(ctx, manifest); err != nil {
 			return result, fmt.Errorf("persist manifest after %s: %w", m.Name, err)
 		}
 	}
@@ -220,8 +227,8 @@ func (s *Service) Apply(ctx context.Context, repoPath string, opts ApplyOptions)
 // Concurrency: see the package comment.
 //
 // Time: O(n + m·log m + a) | Space: O(n + a), as Apply.
-func (s *Service) Status(ctx context.Context, repoPath string) (StatusResult, error) {
-	_, manifest, migrations, err := s.load(ctx, repoPath)
+func (s *Service) Status(ctx context.Context) (StatusResult, error) {
+	manifest, migrations, err := s.load(ctx)
 	if err != nil {
 		return StatusResult{}, err
 	}
@@ -236,33 +243,33 @@ func (s *Service) Status(ctx context.Context, repoPath string) (StatusResult, er
 	return result, nil
 }
 
-// load makes repoPath absolute and reads what Apply and Status start from:
-// the manifest, then the migrations on disk in the order they apply.
+// load checks the bound repository path and reads what Apply and Status
+// start from: the manifest, then the migrations on disk in the order they
+// apply.
 //
-// Errors: paths.ErrRepoPathRequired or the error resolving a relative path,
-// before any port is called; the manifest store's error as it is; those of
+// Errors: domain.ErrRepoPathRequired for a blank bound path, before any
+// port is called; the manifest store's error as it is; those of
 // discoverMigrations.
 // Concurrency: see the package comment.
 //
 // Time: O(n + m·log m) | Space: O(n), plus the ports' costs, as
 // discoverMigrations.
-func (s *Service) load(ctx context.Context, repoPath string) (string, domain.Manifest, []Migration, error) {
-	repo, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
-		return "", domain.Manifest{}, nil, err
+func (s *Service) load(ctx context.Context) (domain.Manifest, []Migration, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
+		return domain.Manifest{}, nil, err
 	}
-	manifest, err := s.manifest.LoadManifest(repo)
+	manifest, err := s.manifest.LoadManifest()
 	if err != nil {
-		return "", domain.Manifest{}, nil, err
+		return domain.Manifest{}, nil, err
 	}
-	migrations, err := discoverMigrations(ctx, s.files, repo)
+	migrations, err := discoverMigrations(ctx, s.files)
 	if err != nil {
-		return "", domain.Manifest{}, nil, err
+		return domain.Manifest{}, nil, err
 	}
-	return repo, manifest, migrations, nil
+	return manifest, migrations, nil
 }
 
-// applyOne applies the migration m to the repository at repoPath: it reads
+// applyOne applies the migration m to the bound repository: it reads
 // and parses the migration file, then calls the collection applier with the
 // trimmed collection, the schema exactly as the file holds it (in a
 // temporary file, since the applier reads a schema from a path) and one
@@ -278,7 +285,7 @@ func (s *Service) load(ctx context.Context, repoPath string) (string, domain.Man
 //
 // Time: O(b + i) | Space: O(b + i), where b is the size of the migration file
 // and i the number of its indexes, plus what the applier costs.
-func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) error {
+func (s *Service) applyOne(ctx context.Context, m Migration) error {
 	data, err := s.files.Read(ctx, m.FullPath)
 	if err != nil {
 		return fmt.Errorf("read migration: %w", err)
@@ -301,17 +308,17 @@ func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) er
 		}
 	}
 	return s.files.WithSchemaFile(ctx, payload.Schema, func(schemaPath string) error {
-		return s.applier.Apply(ctx, repoPath, collection, schemaPath, specs)
+		return s.applier.Apply(ctx, collection, schemaPath, specs)
 	})
 }
 
-// discoverMigrations returns the migrations of the repository at repoPath in
-// the order they apply. Among the files of its migrations directory, those
-// named <4 or more digits>_<slug>.json are migrations, the slug made of
-// ASCII letters, digits, "-" and "_" and starting with a letter or a digit;
-// they are sorted by the number as a number (so 10000 comes after 9999 and
-// 00002 equals 0002), then by name. Other files ending in ".json", in that
-// exact case, are errors; every other file is ignored.
+// discoverMigrations returns the migrations of the repository files is
+// bound to, in the order they apply. Among the files of its migrations
+// directory, those named <4 or more digits>_<slug>.json are migrations, the
+// slug made of ASCII letters, digits, "-" and "_" and starting with a letter
+// or a digit; they are sorted by the number as a number (so 10000 comes
+// after 9999 and 00002 equals 0002), then by name. Other files ending in
+// ".json", in that exact case, are errors; every other file is ignored.
 //
 // Errors: "read migrations dir: <cause>" when the directory cannot be
 // listed; ErrInvalidMigrationName, followed by the file name, for the first
@@ -321,8 +328,8 @@ func (s *Service) applyOne(ctx context.Context, repoPath string, m Migration) er
 //
 // Time: O(m·log m + n) | Space: O(n), where n is the number of files listed
 // and m the number of migrations among them.
-func discoverMigrations(ctx context.Context, files MigrationFiles, repoPath string) ([]Migration, error) {
-	dir, names, err := files.List(ctx, repoPath)
+func discoverMigrations(ctx context.Context, files MigrationFiles) ([]Migration, error) {
+	dir, names, err := files.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read migrations dir: %w", err)
 	}

@@ -35,11 +35,12 @@ type CollectionStat struct {
 
 // Result is the summary `ledgerdb stats` prints.
 //
-// Invariants: RepoPath is absolute; Manifest, HasManifest, HasHead and
-// HeadHash are the store's status as loaded; Collections is sorted by name
-// and never nil; Ahead and Behind count the commits of the local main that
-// origin's main lacks and the reverse, both zero when either branch is
-// missing. HasRemote is always true (see Service.Stats).
+// Invariants: RepoPath is the repository path the service is bound to,
+// which the driver resolved to an absolute path; Manifest, HasManifest,
+// HasHead and HeadHash are the store's status as loaded; Collections is
+// sorted by name and never nil; Ahead and Behind count the commits of the
+// local main that origin's main lacks and the reverse, both zero when either
+// branch is missing. HasRemote is always true (see Service.Stats).
 type Result struct {
 	RepoPath     string
 	Manifest     domain.Manifest

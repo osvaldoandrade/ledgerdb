@@ -16,8 +16,8 @@ import (
 // truncateLockTimeout bounds how long truncate waits for in-flight writes.
 const truncateLockTimeout = 2 * time.Minute
 
-// Truncate records a truncate plan. It does NOT rewrite history and removes
-// no data:
+// Truncate records a truncate plan in the repository of s. It does NOT
+// rewrite history and removes no data:
 //
 //   - refs/heads/ledgerdb-backup-pretruncate-<utc> is created at main's tip as
 //     a safety branch;
@@ -39,15 +39,16 @@ const truncateLockTimeout = 2 * time.Minute
 // without commits; "write backup ref: <cause>" and "write truncated ref:
 // <cause>", whose cause matches domain.ErrRefChanged when the branch exists;
 // writeTruncatePlanCommit's. The lock is taken before anything checks that
-// repoPath is a repository, so a directory that is not one is left with a
-// ledgerdb.lock (pinned by TestCharacterizationTruncateOutsideRepository).
+// the path of s is a repository, so a directory that is not one is left with
+// a ledgerdb.lock, and the empty path leaves one in the working directory
+// (pinned by TestCharacterizationTruncateOutsideRepository).
 // Concurrency: holds the repository lock exclusively, and the runtime's
 // handle, for the whole call: it waits for the writes in flight and keeps
 // new writes and gc out.
 //
 // Time: O(s) | Space: O(1), plus one run of git and the wait for the lock,
 // where s is the number of streams in the plan, which the message totals.
-func (s *Store) Truncate(ctx context.Context, repoPath string, plan dr.TruncatePlan, _ dr.TruncateOptions) (dr.TruncateExecution, error) {
+func (s *Store) Truncate(ctx context.Context, plan dr.TruncatePlan, _ dr.TruncateOptions) (dr.TruncateExecution, error) {
 	if err := ctx.Err(); err != nil {
 		return dr.TruncateExecution{}, err
 	}
@@ -56,13 +57,13 @@ func (s *Store) Truncate(ctx context.Context, repoPath string, plan dr.TruncateP
 	// its branch exists, so gc/prune must not run in between. The lock is
 	// taken before the in-process handle, like every writer, to keep lock
 	// ordering consistent.
-	lock, err := LockRepoExclusive(ctx, repoPath, truncateLockTimeout)
+	lock, err := LockRepoExclusive(ctx, s.repoPath, truncateLockTimeout)
 	if err != nil {
 		return dr.TruncateExecution{}, err
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return dr.TruncateExecution{}, err
 	}
@@ -94,7 +95,7 @@ func (s *Store) Truncate(ctx context.Context, repoPath string, plan dr.TruncateP
 
 	planCommit := mainRef.Hash()
 	if _, err := exec.LookPath("git"); err == nil {
-		planCommit, err = writeTruncatePlanCommit(ctx, repo, repoPath, buildTruncateMessage(plan), mainRef.Hash())
+		planCommit, err = writeTruncatePlanCommit(ctx, repo, s.repoPath, buildTruncateMessage(plan), mainRef.Hash())
 		if err != nil {
 			return dr.TruncateExecution{}, err
 		}

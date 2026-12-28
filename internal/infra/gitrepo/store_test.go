@@ -21,13 +21,13 @@ import (
 func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 	// Later config writes through go-git (e.g. adding the remote) must keep
 	// the settings.
-	if err := store.SetRemote(ctx, repoDir, "origin", "https://example.com/repo.git"); err != nil {
+	if err := store.SetRemote(ctx, "origin", "https://example.com/repo.git"); err != nil {
 		t.Fatalf("SetRemote returned error: %v", err)
 	}
 
@@ -72,8 +72,8 @@ func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 func TestInitPointsHEADAtMain(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, dir); err != nil {
+	store := NewStore(dir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "HEAD"))
@@ -92,16 +92,16 @@ func TestCloneAppliesRepoDefaults(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	src := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, src); err != nil {
+	store := NewStore(src)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	writeTx(t, ctx, store, src, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HCLONEDEF", Timestamp: 1, Collection: "c", DocID: "d",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err := store.Clone(ctx, src, dst); err != nil {
+	if err := testRuntime.Clone(ctx, src, dst); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	out, err := exec.Command("git", "-C", dst, "config", "--get", "gc.auto").Output()
@@ -117,19 +117,19 @@ func TestCloneAppliesRepoDefaults(t *testing.T) {
 func TestStatusReportsMainWhenLegacyHEADPointsAtMaster(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, dir); err != nil {
+	store := NewStore(dir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	// Simulate a repository created by an older release.
 	if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/master\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	writeTx(t, ctx, store, dir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HSTATUS01", Timestamp: 1, Collection: "c", DocID: "d",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
-	status, err := store.LoadStatus(ctx, dir)
+	status, err := store.LoadStatus(ctx)
 	if err != nil {
 		t.Fatalf("LoadStatus: %v", err)
 	}

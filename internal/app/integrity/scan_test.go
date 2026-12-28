@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +19,9 @@ import (
 // scanStore is a StreamScanner + RefStore fake over prepared streams. It is
 // also the service's StreamLister and ReadStore, and those methods fail: a
 // store that can scan must never be read stream by stream. It records the
-// options of every scan and counts the ref updates.
+// options of every scan and counts the ref updates. Like the git adapter's,
+// it stands for a store bound to the repository of the service, so no call
+// names one.
 //
 // Concurrency: VerifyService calls a store from the goroutine of Verify
 // only. ScanStreams still records under mu; the ref methods take no lock.
@@ -35,17 +38,17 @@ type scanStore struct {
 }
 
 // LoadStreamHead fails: a scanner store must not be read per stream.
-func (s *scanStore) LoadStreamHead(context.Context, string, string) (string, error) {
+func (s *scanStore) LoadStreamHead(context.Context, string) (string, error) {
 	return "", errors.New("scanner stores must not be read per stream")
 }
 
 // LoadStreamTxs fails: a scanner store must not be read per stream.
-func (s *scanStore) LoadStreamTxs(context.Context, string, string) ([]doc.TxBlob, error) {
+func (s *scanStore) LoadStreamTxs(context.Context, string) ([]doc.TxBlob, error) {
 	return nil, errors.New("scanner stores must not be read per stream")
 }
 
 // ListDocStreams fails: a scanner store must not be listed.
-func (s *scanStore) ListDocStreams(context.Context, string) ([]string, error) {
+func (s *scanStore) ListDocStreams(context.Context) ([]string, error) {
 	return nil, errors.New("scanner stores must not be listed")
 }
 
@@ -56,7 +59,7 @@ func (s *scanStore) ListDocStreams(context.Context, string) ([]string, error) {
 //
 // Time: O(S) | Space: O(1), where S is the number of prepared streams, plus
 // what fn costs.
-func (s *scanStore) ScanStreams(_ context.Context, _ string, opts ScanOptions, fn func(StreamData) error) (ScanResult, error) {
+func (s *scanStore) ScanStreams(_ context.Context, opts ScanOptions, fn func(StreamData) error) (ScanResult, error) {
 	s.mu.Lock()
 	s.scans = append(s.scans, opts)
 	s.mu.Unlock()
@@ -79,13 +82,13 @@ func (s *scanStore) ScanStreams(_ context.Context, _ string, opts ScanOptions, f
 
 // ReadLedgerRef returns the commit refs holds for name, "" when it holds
 // none.
-func (s *scanStore) ReadLedgerRef(_ context.Context, _ string, name string) (string, error) {
+func (s *scanStore) ReadLedgerRef(_ context.Context, name string) (string, error) {
 	return s.refs[name], nil
 }
 
 // UpdateLedgerRef counts the call and moves name to next when it still
 // holds expected, as a compare-and-swap; it reports false when it does not.
-func (s *scanStore) UpdateLedgerRef(_ context.Context, _ string, name, expected, next string) (bool, error) {
+func (s *scanStore) UpdateLedgerRef(_ context.Context, name, expected, next string) (bool, error) {
 	s.updates++
 	if s.refs[name] != expected {
 		return false, nil
@@ -189,10 +192,10 @@ func stateSnapshot(docJSON string) *domain.Transaction {
 	return &domain.Transaction{Op: domain.TxOpMerge, Snapshot: []byte(docJSON)}
 }
 
-// newScanVerifier builds a VerifyService over store, as lister and reader,
-// with the production codecs, so only the store is fake.
-func newScanVerifier(store *scanStore) *VerifyService {
-	return NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+// newScanVerifier builds a VerifyService bound to repoPath over store, as
+// lister and reader, with the production codecs, so only the store is fake.
+func newScanVerifier(repoPath string, store *scanStore) *VerifyService {
+	return NewVerifyService(repoPath, store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
 }
 
 // codes renders each issue as "<stream path>:<code>", in order, for a
@@ -228,7 +231,7 @@ func TestVerifyScannerReportsIssuesInPathOrder(t *testing.T) {
 		store.streams = append(store.streams, data)
 	}
 
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Workers: 8})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Workers: 8})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -307,7 +310,7 @@ func TestVerifyDeepComparesStateWithRebuiltDocument(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &scanStore{commit: "c1", streams: []StreamData{tc.build(t)}}
-			result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Deep: true})
+			result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Deep: true})
 			if err != nil {
 				t.Fatalf("Verify: %v", err)
 			}
@@ -330,7 +333,7 @@ func TestVerifyDeepComparesStateWithRebuiltDocument(t *testing.T) {
 func TestVerifyShallowIgnoresState(t *testing.T) {
 	data := newStreamBuilder(t, "doc").put(`{"a":1}`).data(stateSnapshot(`{"a":"different"}`))
 	store := &scanStore{commit: "c1", streams: []StreamData{data}}
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{})
 	if err != nil || len(result.Issues) != 0 || result.Valid != 1 {
 		t.Fatalf("shallow verify must not compare state: %+v %v", result, err)
 	}
@@ -350,7 +353,7 @@ func twoStreams(t *testing.T) []StreamData {
 // stream and records the scanned commit in VerifiedRef.
 func TestVerifyIncrementalFirstRunVerifiesEverythingAndRecordsTheCommit(t *testing.T) {
 	store := &scanStore{commit: "c1", streams: twoStreams(t), refs: map[string]string{}}
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -369,7 +372,7 @@ func TestVerifyIncrementalFirstRunVerifiesEverythingAndRecordsTheCommit(t *testi
 func TestVerifyIncrementalVerifiesOnlyChangesSinceTheRecordedCommit(t *testing.T) {
 	streams := twoStreams(t)
 	store := &scanStore{commit: "c2", streams: streams, refs: map[string]string{VerifiedRef: "c1"}, changed: map[string]bool{streams[1].Path: true}}
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -383,7 +386,7 @@ func TestVerifyIncrementalVerifiesOnlyChangesSinceTheRecordedCommit(t *testing.T
 	// Nothing changed since: no stream, no ref move.
 	store.changed = nil
 	store.refs[VerifiedRef] = "c2"
-	again, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true})
+	again, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true})
 	if err != nil || again.Streams != 0 || again.RefUpdated {
 		t.Fatalf("unchanged repository: %+v %v", again, err)
 	}
@@ -396,7 +399,7 @@ func TestVerifyIncrementalKeepsTheRefOnIssues(t *testing.T) {
 	streams := twoStreams(t)
 	streams[0].HeadHash = ""
 	store := &scanStore{commit: "c2", streams: streams, refs: map[string]string{VerifiedRef: "c1"}, changed: map[string]bool{streams[0].Path: true}}
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true})
 	if err != nil || len(result.Issues) != 1 || result.RefUpdated || store.refs[VerifiedRef] != "c1" || store.updates != 0 {
 		t.Fatalf("a failing incremental verify must not advance the ref: %+v %v %v", result, err, store.refs)
 	}
@@ -407,7 +410,7 @@ func TestVerifyIncrementalKeepsTheRefOnIssues(t *testing.T) {
 // lets it skip streams whose documents were never rebuilt.
 func TestVerifyIncrementalDeepUsesItsOwnRef(t *testing.T) {
 	store := &scanStore{commit: "c2", streams: twoStreams(t), refs: map[string]string{VerifiedRef: "c2"}}
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true, Deep: true})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true, Deep: true})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -432,7 +435,7 @@ func TestVerifyIncrementalRecoversFromAMissingBase(t *testing.T) {
 		refs:     map[string]string{VerifiedRef: "gone"},
 		sinceErr: fmt.Errorf("%w: gone", ErrBaseCommitNotFound),
 	}
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -451,7 +454,7 @@ func TestVerifyIncrementalRecoversFromAMissingBase(t *testing.T) {
 func TestVerifySinceIsReadOnly(t *testing.T) {
 	streams := twoStreams(t)
 	store := &scanStore{commit: "c2", streams: streams, refs: map[string]string{}, changed: map[string]bool{streams[0].Path: true}}
-	result, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Since: " c1 "})
+	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Since: " c1 "})
 	if err != nil || result.Mode != ModeSince || result.Streams != 1 || store.scans[0].Since != "c1" {
 		t.Fatalf("unexpected since run %+v %v (scans %+v)", result, err, store.scans)
 	}
@@ -460,7 +463,7 @@ func TestVerifySinceIsReadOnly(t *testing.T) {
 	}
 
 	store.sinceErr = fmt.Errorf("%w: c1", ErrBaseCommitNotFound)
-	if _, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Since: "c1"}); !errors.Is(err, ErrBaseCommitNotFound) {
+	if _, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Since: "c1"}); !errors.Is(err, ErrBaseCommitNotFound) {
 		t.Fatalf("an unknown --since commit is an error, got %v", err)
 	}
 }
@@ -470,14 +473,40 @@ func TestVerifySinceIsReadOnly(t *testing.T) {
 // refs answers both modes with ErrIncrementalUnsupported.
 func TestVerifyOptionValidation(t *testing.T) {
 	store := &scanStore{refs: map[string]string{}}
-	if _, err := newScanVerifier(store).Verify(context.Background(), t.TempDir(), VerifyOptions{Incremental: true, Since: "c1"}); !errors.Is(err, ErrConflictingOptions) {
+	if _, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true, Since: "c1"}); !errors.Is(err, ErrConflictingOptions) {
 		t.Fatalf("expected ErrConflictingOptions, got %v", err)
 	}
 
-	legacy := NewVerifyService(fakeLister{}, fakeStore{}, mapDecoder{}, mapHasher{}, nil)
+	legacy := NewVerifyService(t.TempDir(), fakeLister{}, fakeStore{}, mapDecoder{}, mapHasher{}, nil)
 	for _, opts := range []VerifyOptions{{Incremental: true}, {Since: "c1"}} {
-		if _, err := legacy.Verify(context.Background(), t.TempDir(), opts); !errors.Is(err, ErrIncrementalUnsupported) {
+		if _, err := legacy.Verify(context.Background(), opts); !errors.Is(err, ErrIncrementalUnsupported) {
 			t.Fatalf("%+v on a plain store: expected ErrIncrementalUnsupported, got %v", opts, err)
+		}
+	}
+}
+
+// TestVerifyChecksOptionsBeforeTheRepositoryPath checks the order of the
+// errors of a verify that cannot start: Incremental with Since is
+// ErrConflictingOptions even from a service bound to a blank path, and
+// otherwise a blank bound path is ErrRepoPathRequired itself, before any
+// port is called (no scan, no ref read or moved) and with a zero result. A
+// service bound to a blank path must fail instead of verifying the working
+// directory.
+func TestVerifyChecksOptionsBeforeTheRepositoryPath(t *testing.T) {
+	for _, repoPath := range []string{"", " \t"} {
+		store := &scanStore{commit: "c1", streams: twoStreams(t), refs: map[string]string{VerifiedRef: "c0"}}
+		svc := newScanVerifier(repoPath, store)
+		if _, err := svc.Verify(context.Background(), VerifyOptions{Incremental: true, Since: "c1"}); err != ErrConflictingOptions {
+			t.Fatalf("repo %q: conflicting options gave %v, want ErrConflictingOptions", repoPath, err)
+		}
+		for _, opts := range []VerifyOptions{{}, {Deep: true}, {Incremental: true}, {Since: "c1"}} {
+			result, err := svc.Verify(context.Background(), opts)
+			if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(result, VerifyResult{}) {
+				t.Fatalf("repo %q, %+v: result %+v, err %v; want a zero result and ErrRepoPathRequired", repoPath, opts, result, err)
+			}
+		}
+		if len(store.scans) != 0 || store.updates != 0 || store.refs[VerifiedRef] != "c0" {
+			t.Fatalf("repo %q: the store was used: scans %+v, updates %d, refs %v", repoPath, store.scans, store.updates, store.refs)
 		}
 	}
 }
@@ -489,7 +518,7 @@ func TestVerifyHonoursCancellation(t *testing.T) {
 	store := &scanStore{commit: "c1", streams: twoStreams(t)}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := newScanVerifier(store).Verify(ctx, t.TempDir(), VerifyOptions{}); !errors.Is(err, context.Canceled) {
+	if _, err := newScanVerifier(t.TempDir(), store).Verify(ctx, VerifyOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
@@ -504,7 +533,7 @@ type stateStore struct {
 
 // LoadHeadTx returns the tx the table holds for the state entry at
 // streamPath, and doc.ErrDocNotFound when it holds none.
-func (s stateStore) LoadHeadTx(_ context.Context, _, streamPath string) (doc.TxBlob, error) {
+func (s stateStore) LoadHeadTx(_ context.Context, streamPath string) (doc.TxBlob, error) {
 	blob, ok := s.state[streamPath]
 	if !ok {
 		return doc.TxBlob{}, doc.ErrDocNotFound
@@ -522,8 +551,8 @@ func TestVerifyDeepReadsStateFromPlainStores(t *testing.T) {
 		fakeStore: fakeStore{head: data.HeadHash, txs: data.Txs},
 		state:     map[string]doc.TxBlob{"state/users/DOC_doc": *data.State},
 	}
-	service := NewVerifyService(fakeLister{streams: []string{data.Path}}, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
-	result, err := service.Verify(context.Background(), t.TempDir(), VerifyOptions{Deep: true})
+	service := NewVerifyService(t.TempDir(), fakeLister{streams: []string{data.Path}}, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	result, err := service.Verify(context.Background(), VerifyOptions{Deep: true})
 	if err != nil || len(result.Issues) != 1 || result.Issues[0].Code != IssueStateMismatch {
 		t.Fatalf("expected a state mismatch, got %+v %v", result, err)
 	}

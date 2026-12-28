@@ -11,24 +11,26 @@ import (
 // The ports of VerifyService and the vocabulary of its results. The git
 // adapter implements the stores and their optional capabilities
 // (StreamScanner, RefStore, LoadHeadTx), internal/infra the codecs. The
-// stores are called from the goroutine that runs Verify only; the codecs are
-// called from several workers at once and must be safe for that.
+// stores are bound to the repository the service is bound to, so none of
+// their methods takes a repository path. The stores are called from the
+// goroutine that runs Verify only; the codecs are called from several
+// workers at once and must be safe for that.
 
-// StreamLister lists the document streams of a repository.
+// StreamLister lists the document streams of its repository.
 type StreamLister interface {
 	// ListDocStreams returns the path of every document stream on the main
-	// branch of repoPath (e.g. "documents/users/DOC_<hash>"); an empty
-	// repository has none.
-	ListDocStreams(ctx context.Context, repoPath string) ([]string, error)
+	// branch (e.g. "documents/users/DOC_<hash>"); an empty repository has
+	// none.
+	ListDocStreams(ctx context.Context) ([]string, error)
 }
 
-// ReadStore reads one document stream.
+// ReadStore reads one document stream of its repository.
 type ReadStore interface {
 	// LoadStreamHead returns the content hash of the transaction the stream's
 	// HEAD names, or "" when the stream has no HEAD.
-	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
+	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
 	// LoadStreamTxs returns every transaction file of the stream.
-	LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error)
+	LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error)
 }
 
 // StreamScanner is an optional store capability: read every stream (or only
@@ -43,7 +45,7 @@ type StreamScanner interface {
 	// must not call back into the store; it may block (VerifyService hands
 	// streams to a worker pool through it). fn's error ends the scan and is
 	// returned as it is.
-	ScanStreams(ctx context.Context, repoPath string, opts ScanOptions, fn func(StreamData) error) (ScanResult, error)
+	ScanStreams(ctx context.Context, opts ScanOptions, fn func(StreamData) error) (ScanResult, error)
 }
 
 // ScanOptions selects the streams a scan delivers.
@@ -93,10 +95,10 @@ type StreamData struct {
 type RefStore interface {
 	// ReadLedgerRef returns the commit a refs/ledgerdb/* ref points to, or ""
 	// when it does not exist.
-	ReadLedgerRef(ctx context.Context, repoPath, name string) (string, error)
+	ReadLedgerRef(ctx context.Context, name string) (string, error)
 	// UpdateLedgerRef moves the ref from expected ("" = must not exist) to
 	// next. It returns false without error when another writer moved it first.
-	UpdateLedgerRef(ctx context.Context, repoPath, name, expected, next string) (bool, error)
+	UpdateLedgerRef(ctx context.Context, name, expected, next string) (bool, error)
 }
 
 // Decoder turns stored transaction bytes (TxV3) back into a transaction.

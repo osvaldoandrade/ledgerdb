@@ -129,7 +129,7 @@ func TestCharacterizationManifestBytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			byStore, byFile := t.TempDir(), t.TempDir()
-			if err := NewStore().WriteManifest(ctx, byStore, tc.manifest); err != nil {
+			if err := NewStore(byStore).WriteManifest(ctx, tc.manifest); err != nil {
 				t.Fatalf("WriteManifest: %v", err)
 			}
 			if err := WriteManifestFile(byFile, tc.manifest, false); err != nil {
@@ -260,7 +260,7 @@ func TestCharacterizationManifestLenientReading(t *testing.T) {
 			}
 			charProblems(t, file.Problems, tc.problems)
 
-			resolved, source, err := testRuntime.ResolveManifest(context.Background(), dir)
+			resolved, source, err := testRuntime.ResolveManifest(context.Background(), dir, dir)
 			loaded, loadErr := testRuntime.LoadManifest(dir)
 			if len(tc.problems) == 0 {
 				if err != nil || source != ManifestSourceFile || !charSameManifest(resolved, tc.manifest) {
@@ -296,16 +296,16 @@ func TestCharacterizationManifestLenientReading(t *testing.T) {
 //   - Store.WriteManifest replaces an existing file without asking.
 func TestCharacterizationManifestFileErrors(t *testing.T) {
 	ctx := context.Background()
-	store := NewStore()
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing")
+	store := NewStore(dir)
 
 	file, err := ReadManifestFile(missing)
 	if err != nil || file.Exists || file.Problems != nil || !charSameManifest(file.Manifest, domain.Manifest{}) {
 		t.Fatalf("ReadManifestFile without db.yaml = %+v, %v; want the zero value", file, err)
 	}
 	for name, write := range map[string]func() error{
-		"Store.WriteManifest": func() error { return store.WriteManifest(ctx, missing, domain.Manifest{}) },
+		"Store.WriteManifest": func() error { return NewStore(missing).WriteManifest(ctx, domain.Manifest{}) },
 		"WriteManifestFile":   func() error { return WriteManifestFile(missing, domain.Manifest{}, true) },
 	} {
 		err := write()
@@ -319,7 +319,7 @@ func TestCharacterizationManifestFileErrors(t *testing.T) {
 
 	first := domain.Manifest{Version: 2, Name: "first"}
 	second := domain.Manifest{Version: 2, Name: "second"}
-	if err := store.WriteManifest(ctx, dir, first); err != nil {
+	if err := store.WriteManifest(ctx, first); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
 	err = WriteManifestFile(dir, second, false)
@@ -327,7 +327,7 @@ func TestCharacterizationManifestFileErrors(t *testing.T) {
 	if !errors.Is(err, os.ErrExist) || err.Error() != want {
 		t.Fatalf("WriteManifestFile over an existing db.yaml: %v; want %q", err, want)
 	}
-	if err := store.WriteManifest(ctx, dir, second); err != nil {
+	if err := store.WriteManifest(ctx, second); err != nil {
 		t.Fatalf("WriteManifest over an existing db.yaml: %v", err)
 	}
 	if got := charReadFile(t, dir, "db.yaml"); got != "version: 2\nname: second\nstream_layout: sharded\nhistory_mode: append\n" {
@@ -343,7 +343,7 @@ func TestCharacterizationManifestFileErrors(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), "read manifest: ") || file.Exists {
 		t.Fatalf("ReadManifestFile of a directory = %+v, %v", file, err)
 	}
-	if _, _, resolveErr := testRuntime.ResolveManifest(ctx, blocked); resolveErr == nil || resolveErr.Error() != err.Error() {
+	if _, _, resolveErr := testRuntime.ResolveManifest(ctx, blocked, blocked); resolveErr == nil || resolveErr.Error() != err.Error() {
 		t.Fatalf("ResolveManifest of a directory: %v; want %v", resolveErr, err)
 	}
 	if err := WriteManifestFile(blocked, first, false); !errors.Is(err, os.ErrExist) {
@@ -386,7 +386,7 @@ func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, path := range []string{empty, notARepository, filepath.Join(notARepository, "missing")} {
-			manifest, source, err := testRuntime.ResolveManifest(ctx, path)
+			manifest, source, err := testRuntime.ResolveManifest(ctx, path, path)
 			want := domain.Manifest{Version: 2, Name: filepath.Base(path), StreamLayout: sharded, HistoryMode: appendMode}
 			if err != nil || source != ManifestSourceDefault || !charSameManifest(manifest, want) {
 				t.Fatalf("ResolveManifest(%s) = %+v from %q, %v; want %+v from %q", path, manifest, source, err, want, ManifestSourceDefault)
@@ -430,7 +430,7 @@ func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
 			}
 			want := "db.yaml is missing in " + repo + " and " + tc.text + "; choose the format and write it with " +
 				"`ledgerdb --repo " + repo + " repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`"
-			manifest, source, err := testRuntime.ResolveManifest(ctx, repo)
+			manifest, source, err := testRuntime.ResolveManifest(ctx, repo, repo)
 			if !errors.Is(err, domain.ErrFormatAmbiguous) || err.Error() != want || source != "" || !charSameManifest(manifest, domain.Manifest{}) {
 				t.Fatalf("ResolveManifest = %+v from %q, %v; want the error %q", manifest, source, err, want)
 			}

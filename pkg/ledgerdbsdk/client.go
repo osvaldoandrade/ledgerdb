@@ -4,15 +4,19 @@
 // the repository in sync, once or with a watch, and queries it; and it
 // syncs, maintains and diagnoses the repository.
 //
-// The package is a composition root (docs/refactor/PLAN.md, section 4): it
-// builds its use cases and adapters with the constructors it shares with the
-// CLI (internal/wire/core), so a client writes exactly what the CLI writes,
-// and a program that embeds it links neither cobra nor Prometheus.
+// The package is a composition root: it builds the use cases and adapters
+// of its clients with the constructors it shares with the CLI
+// (internal/wire/core), so a client writes exactly what the CLI writes; and
+// it never imports the CLI or the CLI's composition root (internal/wire), so
+// a program that embeds it links neither cobra nor Prometheus.
 //
 // Invariants: every client of a process works on the git runtime of the
 // process (see process), so clients of one repository share its handle, its
-// pack compaction and its fetch lock. A client writes in the format of its
-// repository, which New reads and which never changes afterwards.
+// pack compaction and its fetch lock. New resolves the repository path once,
+// and every store and use case of the client is bound to the absolute path
+// it resolved, so two spellings of one path share one handle too. A client
+// writes in the format of its repository, which New reads and which never
+// changes afterwards.
 // Errors: the Err* variables of errors.go are the sentinels a caller can
 // match with errors.Is; any other error carries the text of the use case or
 // adapter that failed, as the CLI prints it.
@@ -27,6 +31,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -52,28 +58,33 @@ import (
 var process = core.NewProcess()
 
 // Client is an open repository: the configuration New normalized, the
-// format of the repository, the git store every use case of the client is
-// built on, and, once opened, the SQLite sidecar and the index watch.
+// repository path New resolved, the format of the repository, the git store
+// every use case of the client is built on, and, once opened, the SQLite
+// sidecar and the index watch.
 //
-// Invariants: cfg, layout, historyMode and repo are set by New and never
-// change, and cfg.StreamLayout and cfg.HistoryMode name layout and
-// historyMode. indexStore and db are both nil (before OpenIndex, after
-// Close) or db is the database handle of indexStore. watch is nil or the
-// last watch started.
+// Invariants: cfg, repoPath, layout, historyMode and repo are set by New and
+// never change; cfg.StreamLayout and cfg.HistoryMode name layout and
+// historyMode, and repo is bound to repoPath. indexStore and db are both nil
+// (before OpenIndex, after Close) or db is the database handle of
+// indexStore. watch is nil or the last watch started.
 // Concurrency: see the package comment. mu guards indexStore and db, watchMu
 // guards watch; StartIndexWatch takes mu while it holds watchMu, and nothing
 // takes the two in the other order.
 type Client struct {
 	// cfg is the configuration as New normalized it: defaults applied, and
-	// the format of the repository in StreamLayout and HistoryMode.
+	// the format of the repository in StreamLayout and HistoryMode. Its
+	// RepoPath stays as configured.
 	cfg Config
+	// repoPath is cfg.RepoPath trimmed and made absolute by New, once: the
+	// repository every store and use case of the client works on.
+	repoPath string
 	// layout and historyMode are the format of the repository: its
 	// manifest's, or the configured one when there is nothing to detect.
 	layout      domain.StreamLayout
 	historyMode domain.HistoryMode
-	// repo is the git store of the client, with its signing and durability,
-	// on the runtime of the process: every use case of the client is built
-	// on it.
+	// repo is the git store of the client, bound to repoPath, with its
+	// signing and durability, on the runtime of the process: every use case
+	// of the client is built on it.
 	repo core.Repo
 
 	mu         sync.Mutex
@@ -86,24 +97,32 @@ type Client struct {
 
 // New returns a client of the repository at cfg.RepoPath, without opening
 // the sidecar or starting a watch. It applies the defaults of the settings
-// cfg leaves at zero (see Config), reads the format of the repository
-// (db.yaml; without it, the format of its documents; without documents, the
-// defaults) and checks the configured format and durability. A path that is
-// not a repository yet is accepted: every operation then fails with the
-// error of its adapter.
+// cfg leaves at zero (see Config), resolves the path once, trimmed and made
+// absolute against the working directory (cleaned, nothing expanded, a
+// symbolic link kept), reads the format of the repository (db.yaml; without
+// it, the format of its documents; without documents, the defaults) and
+// checks the configured format and durability. A path that is not a
+// repository yet is accepted: every operation then fails with the error of
+// its adapter.
 //
 // Guarantees: nothing is written. Once the path is set, the writes of every
 // client of the process merge their packs in the background, even if New
-// then fails.
-// Errors, in this order: ErrRepoPathRequired for a blank path; those of
-// reading the manifest, among them an error wrapping ErrFormatAmbiguous when
-// db.yaml is missing and the documents disagree; those of
-// resolveManifestOverrides; an error that quotes the durability and lists
-// the accepted ones when it is not full, ordered or relaxed (case and
+// then fails. The client works on the resolved path for its whole life,
+// whatever the working directory later is; RepoPath and the default
+// sidecar path (Config.Index.DBPath) keep the path as configured.
+// Errors, in this order: ErrRepoPathRequired for a blank path; "resolve repo
+// path: <cause>" when a relative path meets a working directory that cannot
+// be named; those of reading the manifest, among them an error wrapping
+// ErrFormatAmbiguous when db.yaml is missing and the documents disagree;
+// those of resolveManifestOverrides; an error that quotes the durability and
+// lists the accepted ones when it is not full, ordered or relaxed (case and
 // surrounding spaces do not matter).
-// Concurrency: safe from any goroutine.
+// Concurrency: safe from any goroutine, as long as the process does not
+// change its working directory meanwhile.
 // Why background compaction: a client lives as long as its process, so no
 // write needs to wait for the merge of packs it triggers.
+// Why the path is resolved here: the git adapter keys its handles and locks
+// on the path it is given, and the use cases do no I/O of their own.
 // Why no context: the signature is the public API; the format is detected
 // under context.Background().
 //
@@ -115,10 +134,14 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	process.Git.SetBackgroundCompaction(true)
+	repoPath, err := filepath.Abs(strings.TrimSpace(normalized.RepoPath))
+	if err != nil {
+		return nil, fmt.Errorf("resolve repo path: %w", err)
+	}
 	// The manifest as the CLI resolves it: db.yaml, which is not versioned,
 	// so a clone lacks it; else the format detected from the documents;
-	// else the defaults.
-	manifest, source, err := process.Git.ResolveManifest(context.Background(), normalized.RepoPath)
+	// else the defaults. db.yaml is read through the path as configured.
+	manifest, source, err := process.Git.ResolveManifest(context.Background(), repoPath, normalized.RepoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -133,9 +156,10 @@ func New(cfg Config) (*Client, error) {
 	}
 	return &Client{
 		cfg:         normalized,
+		repoPath:    repoPath,
 		layout:      layout,
 		historyMode: historyMode,
-		repo: process.Repo(core.StoreOptions{
+		repo: process.Repo(repoPath, core.StoreOptions{
 			SignCommits: normalized.SignCommits,
 			SignKey:     normalized.SignKey,
 			HistoryMode: historyMode,
@@ -199,7 +223,8 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// RepoPath returns the repository path of the client, as configured.
+// RepoPath returns the repository path of the client, as configured, not as
+// New resolved it.
 func (c *Client) RepoPath() string {
 	return c.cfg.RepoPath
 }

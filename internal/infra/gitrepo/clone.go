@@ -15,8 +15,13 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Clone makes a bare copy of a LedgerDB repository and writes the db.yaml it
-// needs (db.yaml is not versioned, so a clone never receives it).
+// Clone makes a bare copy of a LedgerDB repository at path and writes the
+// db.yaml it needs (db.yaml is not versioned, so a clone never receives it).
+//
+// path is resolved first: a relative one against the working directory of
+// the process, and "." and ".." elements, doubled and trailing separators as
+// text (filepath.Abs); nothing is expanded and links are kept. The clone, its
+// db.yaml and the texts of its errors then use the absolute path.
 //
 // When go-git fails in a way the git binary may not (systemGitMayRecover:
 // it could not authenticate, for one), the clone is retried once with git,
@@ -26,26 +31,38 @@ import (
 // db.yaml is written and the returned error (wrapping ErrFormatAmbiguous)
 // explains how to choose one with `ledgerdb repair manifest`.
 //
-// Requires: nothing exists at path; its parent directories are created.
+// Requires: nothing exists at path; its parent directories are created. The
+// clone use case trims path and derives it from url when it is blank, so it
+// is never empty here (the empty path would resolve to the working
+// directory, which exists).
 // Guarantees: the clone has the git configuration of `ledgerdb init`
 // (applyRepoDefaults) and, unless the format is ambiguous, a db.yaml. When
 // the copy itself fails, nothing is left at path.
-// Errors: the context's error; "clone path already exists" and "clone path
-// is a file", wrapping os.ErrExist, and the other errors of ensureClonePath;
-// those of the credentials (authForURL); "clone git repo: ..." wrapping
-// go-git's error, with git's error appended as text when the fallback
-// failed too; "open cloned repo: ..."; those of applyRepoDefaults;
-// "repository cloned to <path>, but ..." wrapping domain.ErrFormatAmbiguous;
-// those of reading and writing db.yaml.
+// Errors: the context's error; "resolve repo path: <cause>" when the working
+// directory a relative path needs cannot be named; "clone path already
+// exists" and "clone path is a file", wrapping os.ErrExist, and the other
+// errors of ensureClonePath; those of the credentials (authForURL); "clone
+// git repo: ..." wrapping go-git's error, with git's error appended as text
+// when the fallback failed too; "open cloned repo: ..."; those of
+// applyRepoDefaults; "repository cloned to <path>, but ..." wrapping
+// domain.ErrFormatAmbiguous; those of reading and writing db.yaml.
 // Concurrency: safe from any goroutine for distinct paths. It drops the
-// handle the runtime may cache for path, so that a long-lived process (SDK,
-// serve) that knew a repository deleted before the clone reads the new one.
+// handle rt may cache for the absolute path, so that a long-lived process
+// (SDK, serve) that knew a repository deleted before the clone reads the new
+// one.
+// Why on the runtime, and why it resolves: the target is an argument of the
+// operation, not a repository a store is bound to, and no driver resolved
+// it; the clone use case, in the use-case ring, does no I/O.
 //
 // Time: O(t + m) | Space: O(t), where t is the size of the repository
 // transferred and m the cost of inferring its manifest (inferManifest).
-func (s *Store) Clone(ctx context.Context, url, path string) error {
+func (rt *Runtime) Clone(ctx context.Context, url, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve repo path: %w", err)
 	}
 	if err := ensureClonePath(path); err != nil {
 		return err
@@ -55,7 +72,7 @@ func (s *Store) Clone(ctx context.Context, url, path string) error {
 		return err
 	}
 
-	if err := s.rt.cloneMain(ctx, url, path, auth); err != nil {
+	if err := rt.cloneMain(ctx, url, path, auth); err != nil {
 		if !systemGitMayRecover(err) {
 			return fmt.Errorf("clone git repo: %w", err)
 		}
@@ -63,7 +80,7 @@ func (s *Store) Clone(ctx context.Context, url, path string) error {
 			return fmt.Errorf("clone git repo: %w (git clone fallback: %v)", err, fallbackErr)
 		}
 	}
-	s.rt.invalidateRepo(path)
+	rt.invalidateRepo(path)
 
 	// Same git configuration as `ledgerdb init` (no automatic gc racing
 	// writers, reflogs for every ref move).
@@ -74,7 +91,7 @@ func (s *Store) Clone(ctx context.Context, url, path string) error {
 	if err := applyRepoDefaults(repo); err != nil {
 		return err
 	}
-	return s.rt.writeClonedManifest(ctx, path)
+	return rt.writeClonedManifest(ctx, path)
 }
 
 // cloneMain clones with refs/heads/main as the branch to set up locally.
@@ -227,10 +244,13 @@ func adoptGoGitCloneLayout(path string) error {
 }
 
 // writeClonedManifest stores the manifest LoadManifest infers for the fresh
-// clone (detected format, or defaults when there are no documents yet), so
-// the repository no longer depends on detection. A db.yaml already there is
-// kept: WriteManifestFile refuses to replace it (os.ErrExist, ignored here).
+// clone at path (detected format, or defaults when there are no documents
+// yet), so the repository no longer depends on detection. A db.yaml already
+// there is kept: WriteManifestFile refuses to replace it (os.ErrExist,
+// ignored here).
 //
+// Requires: path is absolute (Clone resolved it); it is both the repository
+// and the path the errors quote.
 // Errors: those of ReadManifestFile and WriteManifestFile; "repository
 // cloned to <path>, but ..." wrapping domain.ErrFormatAmbiguous when the
 // documents do not share one format; the other errors of inferManifest.
@@ -247,7 +267,7 @@ func (rt *Runtime) writeClonedManifest(ctx context.Context, path string) error {
 	if file.Exists {
 		return nil
 	}
-	manifest, _, err := rt.inferManifest(ctx, path)
+	manifest, _, err := rt.inferManifest(ctx, path, path)
 	if err != nil {
 		if errors.Is(err, domain.ErrFormatAmbiguous) {
 			return fmt.Errorf("repository cloned to %s, but %w", path, err)

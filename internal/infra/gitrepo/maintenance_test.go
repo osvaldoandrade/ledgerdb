@@ -23,8 +23,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
-// maintTestWriteDocs writes count documents through PutTx and returns the
-// tx bytes keyed by stream path.
+// maintTestWriteDocs writes count documents through PutTx, into the
+// repository store is bound to, and returns the tx bytes keyed by stream
+// path.
 //
 // The documents are doc-<from> to doc-<from+count-1> of collection, in the
 // sharded layout, each a single put of {"n":i,"pad":"..."} (i%50 bytes of
@@ -33,7 +34,7 @@ import (
 //
 // Time: O(c·w) | Space: O(c·x), where c is count, w the cost of one write
 // through the store (PutTx) and x the size of one transaction.
-func maintTestWriteDocs(t *testing.T, store *Store, repoPath, collection string, from, count int) map[string][]byte {
+func maintTestWriteDocs(t *testing.T, store *Store, collection string, from, count int) map[string][]byte {
 	t.Helper()
 	written := make(map[string][]byte, count)
 	for i := from; i < from+count; i++ {
@@ -51,7 +52,6 @@ func maintTestWriteDocs(t *testing.T, store *Store, repoPath, collection string,
 		}
 		streamPath := domain.StreamPath(domain.StreamLayoutSharded, collection, tx.DocID)
 		if _, err := store.PutTx(context.Background(), doc.TxWrite{
-			RepoPath:   repoPath,
 			StreamPath: streamPath,
 			TxBytes:    txBytes,
 			TxHash:     hash.SHA256{}.SumHex(txBytes),
@@ -161,16 +161,16 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	docs := maintTestWriteDocs(t, store, repoDir, "maint", 0, 40)
+	docs := maintTestWriteDocs(t, store, "maint", 0, 40)
 	maintTestGarbage(t, repoDir, 600)
 	maintTestReadViaCache(t, repoDir, docs)
 
-	service := maintenanceapp.NewRunService(testRuntime.NewMaintainer(), nil, platform.RealClock{})
-	result, err := service.Run(ctx, repoDir, maintenanceapp.RunOptions{Fsck: true})
+	service := maintenanceapp.NewRunService(repoDir, testRuntime.NewMaintainer(repoDir), nil, platform.RealClock{})
+	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
 	}
@@ -191,11 +191,11 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	// The cached handle now has the pack index loaded; a full repack replaces
 	// that pack, so stale indexes must be detected (pack dir stamp).
 	maintTestReadViaCache(t, repoDir, docs)
-	more := maintTestWriteDocs(t, store, repoDir, "maint", 40, 10)
+	more := maintTestWriteDocs(t, store, "maint", 40, 10)
 	for k, v := range more {
 		docs[k] = v
 	}
-	full, err := service.Run(ctx, repoDir, maintenanceapp.RunOptions{Full: true})
+	full, err := service.Run(ctx, maintenanceapp.RunOptions{Full: true})
 	if err != nil {
 		t.Fatalf("full maintenance run: %v", err)
 	}
@@ -209,14 +209,14 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	gitFsck(t, repoDir, "--full")
 
 	// Writes keep working on top of packed refs and packed objects.
-	after := maintTestWriteDocs(t, store, repoDir, "maint", 50, 3)
+	after := maintTestWriteDocs(t, store, "maint", 50, 3)
 	for k, v := range after {
 		docs[k] = v
 	}
 	maintTestReadViaCache(t, repoDir, docs)
 	gitFsck(t, repoDir, "--full")
 
-	record, ok, err := testRuntime.NewMaintainer().ReadRecord(ctx, repoDir)
+	record, ok, err := testRuntime.NewMaintainer(repoDir).ReadRecord(ctx)
 	if err != nil || !ok {
 		t.Fatalf("ReadRecord: ok=%v err=%v", ok, err)
 	}
@@ -233,9 +233,9 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 	ctx := context.Background()
 	repoDir := newBareRepo(t)
-	m := testRuntime.NewMaintainer()
+	m := testRuntime.NewMaintainer(repoDir)
 
-	unlock, err := m.LockExclusive(ctx, repoDir, time.Second)
+	unlock, err := m.LockExclusive(ctx, time.Second)
 	if err != nil {
 		t.Fatalf("LockExclusive: %v", err)
 	}
@@ -272,11 +272,11 @@ func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
 	if err := os.MkdirAll(inner, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m := testRuntime.NewMaintainer()
-	if _, err := m.LockExclusive(context.Background(), inner, time.Second); err == nil {
+	m := testRuntime.NewMaintainer(inner)
+	if _, err := m.LockExclusive(context.Background(), time.Second); err == nil {
 		t.Fatal("expected an error for a non-repository path")
 	}
-	if err := m.PackRefs(context.Background(), inner); err == nil {
+	if err := m.PackRefs(context.Background()); err == nil {
 		t.Fatal("expected pack-refs to refuse a non-repository path")
 	}
 	if _, err := os.Stat(filepath.Join(inner, domain.RepoLockFile)); !errors.Is(err, os.ErrNotExist) {
@@ -293,16 +293,16 @@ func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
 func TestMaintenanceGitIgnoresRedirectingEnvironment(t *testing.T) {
 	requireGitOnPath(t)
 	target := t.TempDir()
-	store := NewStore()
-	if err := store.Init(context.Background(), target); err != nil {
+	store := NewStore(target)
+	if err := store.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	maintTestWriteDocs(t, store, target, "env", 0, 1)
+	maintTestWriteDocs(t, store, "env", 0, 1)
 	other := newBareRepo(t)
 	t.Setenv("GIT_DIR", other)
 	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(other, "objects"))
 
-	if err := testRuntime.NewMaintainer().PackRefs(context.Background(), target); err != nil {
+	if err := testRuntime.NewMaintainer(target).PackRefs(context.Background()); err != nil {
 		t.Fatalf("PackRefs: %v", err)
 	}
 	packed, err := os.ReadFile(filepath.Join(target, "packed-refs"))
@@ -399,8 +399,8 @@ func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 // would misreport the state of maintenance.
 func TestMaintenanceRecordRoundTrip(t *testing.T) {
 	repoDir := newBareRepo(t)
-	m := testRuntime.NewMaintainer()
-	if _, ok, err := m.ReadRecord(context.Background(), repoDir); err != nil || ok {
+	m := testRuntime.NewMaintainer(repoDir)
+	if _, ok, err := m.ReadRecord(context.Background()); err != nil || ok {
 		t.Fatalf("expected no record yet, ok=%v err=%v", ok, err)
 	}
 	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -417,10 +417,10 @@ func TestMaintenanceRecordRoundTrip(t *testing.T) {
 		FsckOK:        false,
 		LastSuccessAt: start.Add(-time.Hour),
 	}
-	if err := m.WriteRecord(context.Background(), repoDir, record); err != nil {
+	if err := m.WriteRecord(context.Background(), record); err != nil {
 		t.Fatalf("WriteRecord: %v", err)
 	}
-	got, ok, err := m.ReadRecord(context.Background(), repoDir)
+	got, ok, err := m.ReadRecord(context.Background())
 	if err != nil || !ok {
 		t.Fatalf("ReadRecord: ok=%v err=%v", ok, err)
 	}

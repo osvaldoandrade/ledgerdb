@@ -12,21 +12,29 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Store is the git adapter of the use cases: it reads and writes the
-// repositories at the paths it is given, with its options, through the
+// Store is the git adapter of the use cases for one repository: it reads
+// and writes the repository at repoPath, with its options, through the
 // handles of its runtime.
 //
-// Invariants: rt is never nil, and options never change once NewStore
-// returned.
-// Concurrency: safe for concurrent use. A store keeps no state of its own:
-// every operation goes through the handle of its path in rt, which puts the
-// operations of one process on one repository in line (see repoHandle).
-// Why options per store and state per runtime: a composition root chooses
-// the options (history mode, durability, signing) for each repository it
-// serves, while the handles must be shared by every store of the process.
+// Invariants: rt is never nil, and repoPath and options never change once
+// NewStore returned. repoPath is used as given: the composition root binds
+// the path its driver resolved once (absolute and clean), so the handle
+// cache, the locks and the git commands key on it as it is and resolve
+// nothing (see repoCacheKey).
+// Concurrency: safe for concurrent use. A store keeps no mutable state of
+// its own: every operation goes through the handle of repoPath in rt, which
+// puts the operations of one process on one repository in line (see
+// repoHandle).
+// Why a store per repository and state per runtime: a composition root
+// builds the stores of the repository a command or a client works on, with
+// the options (history mode, durability, signing) it chose for it, while
+// the handles must be shared by every store of the process. The operations
+// whose repository is an argument (Clone, RestoreBundle, ForgetRepo) are
+// the runtime's.
 type Store struct {
-	rt      *Runtime
-	options StoreOptions
+	rt       *Runtime
+	repoPath string
+	options  StoreOptions
 }
 
 // StoreOptions are what a composition root chooses for the writes of a
@@ -48,41 +56,58 @@ type StoreOptions struct {
 	Durability domain.Durability
 }
 
-// NewStore returns a store with options that works through the handles of
-// rt, so that it shares them with every other store, maintainer and
-// inspector of rt (see Runtime). There is no store without a runtime: one
-// made on its own would silently get a cache of its own.
+// NewStore returns a store bound to the repository at repoPath, with
+// options, that works through the handles of rt, so that it shares them
+// with every other store, maintainer and inspector of rt (see Runtime).
+// There is no store without a runtime: one made on its own would silently
+// get a cache of its own.
 //
+// Requires: repoPath is the path the driver resolved (absolute and clean)
+// or, to let an operation fail as it always did, the blank path the user
+// gave; nothing here resolves or checks it.
 // Concurrency: safe from any goroutine; it reads nothing of rt.
-func (rt *Runtime) NewStore(options StoreOptions) *Store {
-	return &Store{rt: rt, options: options}
+//
+// Time: O(1) | Space: O(1).
+func (rt *Runtime) NewStore(repoPath string, options StoreOptions) *Store {
+	return &Store{rt: rt, repoPath: repoPath, options: options}
 }
 
-// Init creates a bare repository at path, and the missing directories
-// above it, with HEAD naming refs/heads/main and the git configuration
-// LedgerDB relies on (applyRepoDefaults). It writes no manifest and no
-// commit: main appears with the first write.
+// Init creates a bare repository at the path of s; see initRepo.
+//
+// Errors and concurrency: those of initRepo.
+//
+// Time: O(1) | Space: O(1): a fixed set of directories and files.
+func (s *Store) Init(ctx context.Context) error {
+	return initRepo(ctx, s.repoPath)
+}
+
+// initRepo creates a bare repository at repoPath, and the missing
+// directories above it, with HEAD naming refs/heads/main and the git
+// configuration LedgerDB relies on (applyRepoDefaults). It writes no
+// manifest and no commit: main appears with the first write. Store.Init and
+// Runtime.RestoreBundle share it, so that a restored repository is
+// configured as one `ledgerdb init` created.
 //
 // Errors: ctx.Err() before anything is created; "create repo dir: ..." when
 // a directory cannot be made; "repository already exists: ..." wrapping
-// git.ErrRepositoryAlreadyExists, which callers match, when path already
+// git.ErrRepositoryAlreadyExists, which callers match, when repoPath already
 // holds a repository; "init git repo: ...", "set HEAD: ..." and the errors
 // of applyRepoDefaults otherwise, each wrapping its cause.
 // Concurrency: takes no lock, since no other operation can use a repository
-// that does not exist yet; two Inits of one path race in go-git, and one of
+// that does not exist yet; two inits of one path race in go-git, and one of
 // them reports the repository as existing.
 //
 // Time: O(1) | Space: O(1): a fixed set of directories and files.
-func (s *Store) Init(ctx context.Context, path string) error {
+func initRepo(ctx context.Context, repoPath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	if err := os.MkdirAll(path, 0o755); err != nil {
+	if err := os.MkdirAll(repoPath, 0o755); err != nil {
 		return fmt.Errorf("create repo dir: %w", err)
 	}
 
-	repo, err := git.PlainInitWithOptions(path, &git.PlainInitOptions{Bare: true})
+	repo, err := git.PlainInitWithOptions(repoPath, &git.PlainInitOptions{Bare: true})
 	if err != nil {
 		if errors.Is(err, git.ErrRepositoryAlreadyExists) {
 			return fmt.Errorf("repository already exists: %w", err)
@@ -113,8 +138,8 @@ func (s *Store) Init(ctx context.Context, path string) error {
 // Errors: "read git config: ..." or "write git config: ...", wrapping
 // go-git's error.
 // Concurrency: the caller makes sure no other process rewrites the
-// configuration at the same time: Init and Clone run it on a repository they
-// have just created.
+// configuration at the same time: initRepo and Runtime.Clone run it on a
+// repository they have just created.
 //
 // Time: O(c) | Space: O(c), where c is the size of the configuration.
 func applyRepoDefaults(repo *git.Repository) error {
@@ -131,21 +156,23 @@ func applyRepoDefaults(repo *git.Repository) error {
 	return nil
 }
 
-// LoadManifest is Runtime.LoadManifest for the runtime of s. With
-// WriteManifest it lets a store read and write db.yaml for the migrations.
+// LoadManifest is Runtime.LoadManifest of the repository of s, for the
+// runtime of s. With WriteManifest it lets a store read and write db.yaml
+// for the migrations.
 //
 // Errors and concurrency: those of Runtime.LoadManifest.
 // Why it forwards: the migrate use case takes one port that reads and
-// writes the manifest, and a store is what the composition root has at hand.
+// writes the manifest of its repository, and a store is what the
+// composition root has at hand.
 //
 // Time: O(m) | Space: O(m), where m is the size of db.yaml; without one,
 // the cost of detecting the layout (see Runtime.ResolveManifest).
-func (s *Store) LoadManifest(path string) (domain.Manifest, error) {
-	return s.rt.LoadManifest(path)
+func (s *Store) LoadManifest() (domain.Manifest, error) {
+	return s.rt.LoadManifest(s.repoPath)
 }
 
-// WriteManifest writes db.yaml, rendered from manifest, at the repository
-// path (outside .git in a checkout), replacing the file that is there.
+// WriteManifest writes db.yaml, rendered from manifest, at the path of s
+// (outside .git in a checkout), replacing the file that is there.
 //
 // Guarantees: the bytes renderManifest gives, with mode 0644 for a new file.
 // The file is written in place, without a temporary file and without an
@@ -157,12 +184,12 @@ func (s *Store) LoadManifest(path string) (domain.Manifest, error) {
 // can read part of it.
 //
 // Time: O(m) | Space: O(m), where m is the size of the manifest.
-func (s *Store) WriteManifest(ctx context.Context, path string, manifest domain.Manifest) error {
+func (s *Store) WriteManifest(ctx context.Context, manifest domain.Manifest) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	manifestPath := filepath.Join(path, domain.ManifestFileName)
+	manifestPath := filepath.Join(s.repoPath, domain.ManifestFileName)
 	payload := renderManifest(manifest)
 	if err := os.WriteFile(manifestPath, []byte(payload), 0o644); err != nil {
 		return fmt.Errorf("write manifest: %w", err)

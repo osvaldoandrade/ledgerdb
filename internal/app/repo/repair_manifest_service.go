@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -57,7 +56,8 @@ const (
 
 // RepairManifestResult reports the outcome of a repair.
 type RepairManifestResult struct {
-	// Path is the absolute path of the repository.
+	// Path is the repository path the service is bound to, which the driver
+	// resolved.
 	Path string
 	// Action is empty when the repair was refused or the write failed.
 	Action RepairAction
@@ -75,16 +75,20 @@ type RepairManifestResult struct {
 // RepairManifestService writes db.yaml for repositories that lack it (every
 // git clone) or whose db.yaml is damaged or wrong.
 //
-// Concurrency: the store is set by NewRepairManifestService and never
-// changes, so Repair may run from any goroutine; the store replaces db.yaml
+// Invariants: repoPath is the repository the service is bound to, which the
+// driver resolved; the store is bound to the same path.
+// Concurrency: the fields are set by NewRepairManifestService and never
+// change, so Repair may run from any goroutine; the store replaces db.yaml
 // atomically, so two repairs leave one manifest or the other, never a mix.
 type RepairManifestService struct {
-	store ManifestRepairStore
+	repoPath string
+	store    ManifestRepairStore
 }
 
-// NewRepairManifestService builds a RepairManifestService over store.
-func NewRepairManifestService(store ManifestRepairStore) *RepairManifestService {
-	return &RepairManifestService{store: store}
+// NewRepairManifestService builds a RepairManifestService bound to the
+// repository at repoPath, over store, which must be bound to the same path.
+func NewRepairManifestService(repoPath string, store ManifestRepairStore) *RepairManifestService {
+	return &RepairManifestService{repoPath: repoPath, store: store}
 }
 
 // Repair resolves each of layout and history mode from, in order: the
@@ -92,16 +96,16 @@ func NewRepairManifestService(store ManifestRepairStore) *RepairManifestService 
 // db.yaml, the current default; and writes db.yaml unless it already
 // declares exactly that.
 //
-// Requires: path is not blank; the options' layout and history mode are
-// empty or valid.
+// Requires: the options' layout and history mode are empty or valid.
 // Guarantees: a rewrite keeps the name, creation time and applied migrations
 // of db.yaml (losing applied_migrations would make `migrate apply` replay
 // migrations) and raises its version to domain.ManifestVersion at least. A
-// db.yaml created from nothing is named after the directory and has no
-// creation time: the service has no clock. A refused or failed repair still
-// returns the planned result, without Action, so the caller can show what
-// would have been written.
-// Errors, in the order they are tested: paths.ErrRepoPathRequired, then
+// db.yaml created from nothing is named after the bound directory and has
+// no creation time: the service has no clock. A refused or failed repair
+// still returns the planned result, without Action, so the caller can show
+// what would have been written.
+// Errors, in the order they are tested: domain.ErrRepoPathRequired for a
+// blank bound path, then
 // "invalid stream layout: <value>" and "invalid history mode: <value>"
 // (plain texts, not sentinels: the CLI validates its flags first), each
 // before the store is called and with a zero result; the store's errors as
@@ -115,9 +119,8 @@ func NewRepairManifestService(store ManifestRepairStore) *RepairManifestService 
 //
 // Time: O(P), plus the store's reads and write | Space: O(P), where P is the
 // number of unreadable fields of db.yaml.
-func (s *RepairManifestService) Repair(ctx context.Context, path string, opts RepairManifestOptions) (RepairManifestResult, error) {
-	absPath, err := paths.NormalizeRepoPath(path)
-	if err != nil {
+func (s *RepairManifestService) Repair(ctx context.Context, opts RepairManifestOptions) (RepairManifestResult, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return RepairManifestResult{}, err
 	}
 	if opts.StreamLayout != "" && !opts.StreamLayout.IsValid() {
@@ -126,17 +129,17 @@ func (s *RepairManifestService) Repair(ctx context.Context, path string, opts Re
 	if opts.HistoryMode != "" && !opts.HistoryMode.IsValid() {
 		return RepairManifestResult{}, fmt.Errorf("invalid history mode: %s", opts.HistoryMode)
 	}
-	detected, err := s.store.DetectFormat(ctx, absPath)
+	detected, err := s.store.DetectFormat(ctx)
 	if err != nil {
 		return RepairManifestResult{}, err
 	}
-	file, err := s.store.ReadManifestFile(ctx, absPath)
+	file, err := s.store.ReadManifestFile(ctx)
 	if err != nil {
 		return RepairManifestResult{}, err
 	}
 
-	plan := planManifestRepair(absPath, detected, file, opts)
-	result := RepairManifestResult{Path: absPath, Detected: detected, Manifest: plan.manifest}
+	plan := planManifestRepair(s.repoPath, detected, file, opts)
+	result := RepairManifestResult{Path: s.repoPath, Detected: detected, Manifest: plan.manifest}
 	if file.Exists {
 		previous := file.Manifest
 		result.Previous = &previous
@@ -151,7 +154,7 @@ func (s *RepairManifestService) Repair(ctx context.Context, path string, opts Re
 	if len(plan.conflicts) > 0 && !opts.Force {
 		return result, fmt.Errorf("%w: %s", ErrRepairNeedsForce, strings.Join(plan.conflicts, "; "))
 	}
-	if err := s.store.ReplaceManifest(ctx, absPath, plan.manifest); err != nil {
+	if err := s.store.ReplaceManifest(ctx, plan.manifest); err != nil {
 		return result, err
 	}
 	result.Action = RepairCreated
@@ -176,15 +179,16 @@ type manifestRepairPlan struct {
 	dropped []string
 }
 
-// planManifestRepair decides the manifest Repair writes and what stands in
-// its way. A contradiction names the resolved values and those of the
-// documents or db.yaml; a field of db.yaml that did not parse reads
+// planManifestRepair decides the manifest Repair writes to the repository at
+// repoPath, whose directory names a manifest that has no name, and what
+// stands in its way. A contradiction names the resolved values and those of
+// the documents or db.yaml; a field of db.yaml that did not parse reads
 // "unreadable", and contradicts nothing.
 //
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(P) | Space: O(P), with P as in Repair.
-func planManifestRepair(absPath string, detected DetectedFormat, file ManifestFile, opts RepairManifestOptions) manifestRepairPlan {
+func planManifestRepair(repoPath string, detected DetectedFormat, file ManifestFile, opts RepairManifestOptions) manifestRepairPlan {
 	var declared domain.Manifest
 	if file.Exists {
 		declared = file.Manifest
@@ -215,7 +219,7 @@ func planManifestRepair(absPath string, detected DetectedFormat, file ManifestFi
 
 	plan.manifest = declared
 	if strings.TrimSpace(plan.manifest.Name) == "" {
-		plan.manifest.Name = filepath.Base(absPath)
+		plan.manifest.Name = filepath.Base(repoPath)
 	}
 	plan.manifest.Version = max(plan.manifest.Version, domain.ManifestVersion)
 	plan.manifest.StreamLayout, plan.manifest.HistoryMode = layout, mode

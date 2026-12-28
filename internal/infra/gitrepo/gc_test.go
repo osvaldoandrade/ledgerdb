@@ -28,8 +28,8 @@ func shortenLockTimeout(tb testing.TB, target *time.Duration) {
 }
 
 // newRepoWithDoc creates a repository in a temporary directory with a store
-// of testRuntime and puts one document, users/u ({"a":1}); it returns the
-// store and the path. It differs from newBundleTestRepo (bundle_test.go) in
+// of testRuntime bound to it and puts one document, users/u ({"a":1}); it
+// returns the store and the path. It differs from newBundleTestRepo (bundle_test.go) in
 // the transaction it writes and in making the store itself. Fails the test
 // with t.Fatalf when Init or the write fails.
 //
@@ -38,11 +38,11 @@ func newRepoWithDoc(t *testing.T) (*Store, string) {
 	t.Helper()
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HGC", Timestamp: 1, Collection: "users", DocID: "u", Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
 	return store, repoDir
@@ -63,13 +63,13 @@ func TestRunGCWaitsForInFlightWriters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RunGC(ctx, repoDir, "now"); !errors.Is(err, domain.ErrRepoBusy) {
+	if err := store.RunGC(ctx, "now"); !errors.Is(err, domain.ErrRepoBusy) {
 		t.Fatalf("expected ErrRepoBusy while a writer holds the lock, got %v", err)
 	}
 	if err := writer.Unlock(); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RunGC(ctx, repoDir, "now"); err != nil {
+	if err := store.RunGC(ctx, "now"); err != nil {
 		t.Fatalf("RunGC after the writer finished: %v", err)
 	}
 	gitFsck(t, repoDir, "--connectivity-only")
@@ -97,14 +97,14 @@ func TestRunGCDefaultPruneKeepsRecentUnreachableObjects(t *testing.T) {
 
 	// Default: git's own expiry (2 weeks) applies, so an object a concurrent
 	// writer may be about to reference survives.
-	if err := store.RunGC(ctx, repoDir, ""); err != nil {
+	if err := store.RunGC(ctx, ""); err != nil {
 		t.Fatalf("RunGC(default): %v", err)
 	}
 	if !exists() {
 		t.Fatal("default gc pruned a recent unreachable object")
 	}
 	// Explicit "now" still prunes immediately (safe under the exclusive lock).
-	if err := store.RunGC(ctx, repoDir, "now"); err != nil {
+	if err := store.RunGC(ctx, "now"); err != nil {
 		t.Fatalf("RunGC(now): %v", err)
 	}
 	if exists() {
@@ -119,7 +119,7 @@ func TestRunGCDefaultPruneKeepsRecentUnreachableObjects(t *testing.T) {
 // lock file in whatever directory a mistyped --repo names.
 func TestRunGCOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	dir := t.TempDir()
-	if err := NewStore().RunGC(context.Background(), dir, ""); err == nil {
+	if err := NewStore(dir).RunGC(context.Background(), ""); err == nil {
 		t.Fatal("expected an error for a directory that is not a repository")
 	}
 	if _, err := os.Stat(filepath.Join(dir, domain.RepoLockFile)); !os.IsNotExist(err) {
@@ -142,7 +142,7 @@ func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LockRepoShared: %v", err)
 	}
-	err = store.RunGC(ctx, repoDir, "bogus")
+	err = store.RunGC(ctx, "bogus")
 	if unlockErr := held.Unlock(); unlockErr != nil {
 		t.Fatalf("Unlock: %v", unlockErr)
 	}
@@ -151,7 +151,7 @@ func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
 	}
 
 	for _, prune := range []string{"now", "never", "2.weeks.ago", "2026-01-01", " now "} {
-		if err := store.RunGC(ctx, repoDir, prune); err != nil {
+		if err := store.RunGC(ctx, prune); err != nil {
 			t.Fatalf("RunGC with prune %q: %v", prune, err)
 		}
 	}

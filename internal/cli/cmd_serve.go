@@ -128,7 +128,7 @@ the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
 			}
 			// The logger is the one the pre-run configured from the flags
 			// of serve; every request reconfigures its own.
-			srv, err := newServer(opts.RepoPath, so, opts.log, opts.deps)
+			srv, err := newServer(opts.RepoFlag, opts.Config, so, opts.log, opts.deps)
 			if err != nil {
 				return err
 			}
@@ -203,11 +203,15 @@ type serveResponse struct {
 
 // server is the state of one serve process.
 //
-// Invariants: repoPath and indexDB are absolute ("" for no sidecar); deps
-// and prepare are set once.
+// Invariants: cfg.RepoPath and indexDB are absolute (indexDB "" for no
+// sidecar); cfg, deps and prepare are set once.
 // Concurrency: only the goroutine of the request loop (run) touches it.
 type server struct {
-	repoPath       string           // the serve --repo
+	// cfg is the Config of the serve invocation bound to the serve
+	// repository: cfg.RepoPath is the serve --repo, made absolute once, which
+	// every request without a --repo of its own gets, and on which serve
+	// reads main and runs maintenance itself.
+	cfg            Config
 	indexDB        string           // --index-db
 	autoMaintain   bool             // --auto-maintenance
 	looseThreshold int64            // --maintenance-loose-threshold
@@ -243,17 +247,25 @@ type server struct {
 }
 
 // newServer returns the state of a serve process on the repository at
-// repoPath, which logs to logger and runs every request on deps.
+// repoFlag, the serve --repo as given, with the settings of cfg, which logs
+// to logger and runs every request on deps.
 //
 // Guarantees: deps is not called here; the counts and runs of maintenance
 // reach it only when idle maintenance is due.
 // Errors: "resolve repository path: " and "resolve index path: " with the
 // cause, when a path cannot be made absolute.
-func newServer(repoPath string, so serveOptions, logger *slog.Logger, deps Deps) (*server, error) {
-	absRepo, err := filepath.Abs(strings.TrimSpace(repoPath))
+// Why serve resolves its --repo itself, and even a blank one (the working
+// directory): its pre-run is configure, not bind, and the absolute path is
+// what it passes to every request and compares with theirs.
+//
+// Time: O(n) | Space: O(n), where n is the length of the two paths, plus
+// that of the working directory for a relative one.
+func newServer(repoFlag string, cfg Config, so serveOptions, logger *slog.Logger, deps Deps) (*server, error) {
+	repoPath, err := filepath.Abs(strings.TrimSpace(repoFlag))
 	if err != nil {
 		return nil, fmt.Errorf("resolve repository path: %w", err)
 	}
+	cfg.RepoPath = repoPath
 	indexDB := strings.TrimSpace(so.indexDB)
 	if indexDB != "" {
 		if indexDB, err = filepath.Abs(indexDB); err != nil {
@@ -261,7 +273,7 @@ func newServer(repoPath string, so serveOptions, logger *slog.Logger, deps Deps)
 		}
 	}
 	s := &server{
-		repoPath:       absRepo,
+		cfg:            cfg,
 		indexDB:        indexDB,
 		autoMaintain:   so.autoMaintenance,
 		looseThreshold: int64(so.looseThreshold),
@@ -272,11 +284,11 @@ func newServer(repoPath string, so serveOptions, logger *slog.Logger, deps Deps)
 		prepare:        disableUnsupportedCommands,
 	}
 	s.pendingObjects = func(ctx context.Context) (int64, error) {
-		stats, err := s.deps.Resident.ObjectStats(ctx, s.repoPath)
+		stats, err := s.deps.Resident.ObjectStats(ctx, s.cfg)
 		return stats.PendingObjects, err
 	}
 	s.maintain = func(ctx context.Context) (maintenanceapp.RunResult, error) {
-		return s.deps.Maintenance.RunService().Run(ctx, s.repoPath, maintenanceapp.RunOptions{
+		return s.deps.Maintenance.RunService(s.cfg).Run(ctx, maintenanceapp.RunOptions{
 			DBPath:      s.indexDB,
 			LockTimeout: autoMaintenanceLockTimeout,
 		})
@@ -476,7 +488,7 @@ func (s *server) execute(ctx context.Context, req serveRequest) serveResponse {
 	if req.Stdin != nil {
 		stdin = *req.Stdin
 	}
-	args := append([]string{"--repo", s.repoPath}, req.Args...)
+	args := append([]string{"--repo", s.cfg.RepoPath}, req.Args...)
 	var stdout, stderr bytes.Buffer
 	result := s.invoke(ctx, args, strings.NewReader(stdin), &stdout, &stderr)
 
@@ -530,7 +542,7 @@ func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, std
 // serve") instead of running; a path root lacks is skipped.
 //
 // Why the pre-run too: the rejection must come before the root's pre-run,
-// which would load the manifest of --repo first.
+// which would resolve --repo and load its manifest first.
 //
 // Time: O(u·d) | Space: O(u), where u is the number of unsupported commands
 // and d the depth of their paths.
@@ -597,10 +609,10 @@ func encodeStream(data []byte) (string, string) {
 // length of the repository paths.
 func (s *server) needsIndexSync(ctx context.Context, result invocationResult) bool {
 	// An unreadable main counts as no commit: nothing to bring the sidecar to.
-	if head, err := s.deps.Resident.MainHead(ctx, s.repoPath); err == nil && head != "" && head != s.indexedHead {
+	if head, err := s.deps.Resident.MainHead(ctx, s.cfg); err == nil && head != "" && head != s.indexedHead {
 		return true
 	}
-	return result.Code == 0 && slices.Contains(serveMutatingCommands, result.Command) && sameDir(result.RepoPath, s.repoPath)
+	return result.Code == 0 && slices.Contains(serveMutatingCommands, result.Command) && sameDir(result.RepoFlag, s.cfg.RepoPath)
 }
 
 // sameDir reports whether the paths a and b, trimmed and made absolute, name
@@ -624,7 +636,7 @@ func sameDir(a, b string) bool {
 // output.
 func (s *server) syncIndex(ctx context.Context) *serveIndexSync {
 	args := []string{
-		"--repo", s.repoPath, "--json",
+		"--repo", s.cfg.RepoPath, "--json",
 		"index", "sync", "--db", s.indexDB, "--mode", "state", "--fetch=false", "--fast", "--batch-commits", "200",
 	}
 	var stdout, stderr bytes.Buffer
@@ -670,7 +682,7 @@ func (s *server) maybeMaintain(ctx context.Context) {
 	}
 	pending, err := s.pendingObjects(ctx)
 	if err != nil {
-		s.log.Debug("serve: auto-maintenance check skipped", "repo", s.repoPath, "error", err)
+		s.log.Debug("serve: auto-maintenance check skipped", "repo", s.cfg.RepoPath, "error", err)
 		return
 	}
 	s.pendingAfterLastRun = min(s.pendingAfterLastRun, pending) // lower once another process packed
@@ -682,13 +694,13 @@ func (s *server) maybeMaintain(ctx context.Context) {
 		s.failures++
 		backoff := min(autoMaintenanceMinBackoff<<min(s.failures-1, 6), autoMaintenanceMaxBackoff)
 		s.nextAttempt = s.now().Add(backoff)
-		s.log.Warn("serve: auto-maintenance failed", "repo", s.repoPath, "error", err, "retry_in", backoff)
+		s.log.Warn("serve: auto-maintenance failed", "repo", s.cfg.RepoPath, "error", err, "retry_in", backoff)
 		return
 	}
 	s.failures = 0
 	s.nextAttempt = time.Time{}
 	s.pendingAfterLastRun = result.After.PendingObjects
-	s.log.Info("serve: auto-maintenance complete", "repo", s.repoPath, "strategy", result.Strategy,
+	s.log.Info("serve: auto-maintenance complete", "repo", s.cfg.RepoPath, "strategy", result.Strategy,
 		"pending_before", result.Before.PendingObjects, "pending_after", result.After.PendingObjects,
 		"duration", result.Duration())
 }

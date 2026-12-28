@@ -29,7 +29,7 @@ import (
 const charOrderDir = "DOC_2b7ffb64b093968cc483b9569856622d9c45936b34bc7afd77a361af9a7fa934"
 
 // charHistory is a repository with four commits on main, one per write, and
-// what the tree of each added.
+// what the tree of each added; store is bound to repo.
 type charHistory struct {
 	store   *Store
 	repo    string
@@ -57,16 +57,16 @@ func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 		write      func() (doc.PutResult, error)
 	}{
 		{users, "put", func() (doc.PutResult, error) {
-			return w.put.Put(w.ctx, w.repo, "users", "u1", []byte(`{"name":"Ada","n":1}`))
+			return w.put.Put(w.ctx, "users", "u1", []byte(`{"name":"Ada","n":1}`))
 		}},
 		{orders, "put", func() (doc.PutResult, error) {
-			return w.put.Put(w.ctx, w.repo, "orders", "o1", []byte(`{"total":10}`))
+			return w.put.Put(w.ctx, "orders", "o1", []byte(`{"total":10}`))
 		}},
 		{users, "patch", func() (doc.PutResult, error) {
-			return w.patch.Patch(w.ctx, w.repo, "users", "u1", []byte(`[{"op":"replace","path":"/n","value":2}]`))
+			return w.patch.Patch(w.ctx, "users", "u1", []byte(`[{"op":"replace","path":"/n","value":2}]`))
 		}},
 		{orders, "delete", func() (doc.PutResult, error) {
-			return w.delete.Delete(w.ctx, w.repo, "orders", "o1")
+			return w.delete.Delete(w.ctx, "orders", "o1")
 		}},
 	}
 	for i, step := range steps {
@@ -122,7 +122,7 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 
 	list := func(since string) []string {
 		t.Helper()
-		commits, err := store.ListCommitHashes(ctx, repo, since)
+		commits, err := store.ListCommitHashes(ctx, since)
 		if err != nil {
 			t.Fatalf("ListCommitHashes(%q): %v", since, err)
 		}
@@ -136,7 +136,7 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 
 	inRange := func(from, to string) []string {
 		t.Helper()
-		commits, err := store.CommitsInRange(ctx, repo, from, to)
+		commits, err := store.CommitsInRange(ctx, from, to)
 		if err != nil {
 			t.Fatalf("CommitsInRange(%q, %q): %v", from, to, err)
 		}
@@ -152,12 +152,12 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 	}
 
 	for i, commit := range c {
-		txs, err := store.CommitTxs(ctx, repo, commit)
+		txs, err := store.CommitTxs(ctx, commit)
 		if err != nil {
 			t.Fatalf("CommitTxs(commit %d): %v", i+1, err)
 		}
 		charEqualStrings(t, "CommitTxs", charTxPaths(txs), []string{h.txPaths[i]})
-		stateTxs, err := store.commitTxsForRoot(ctx, repo, commit, domain.StateRoot)
+		stateTxs, err := store.commitTxsForRoot(ctx, commit, domain.StateRoot)
 		if err != nil {
 			t.Fatalf("commitTxsForRoot(state, commit %d): %v", i+1, err)
 		}
@@ -187,7 +187,7 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 		{record("orders", "o1", domain.TxOpDelete, 3, h.txPaths[3]), record("orders", "o1", domain.TxOpDelete, 3, h.statePaths[3])},
 	}
 	for i, commit := range c {
-		records, err := store.CollectCommitTxs(ctx, repo, commit)
+		records, err := store.CollectCommitTxs(ctx, commit)
 		if err != nil || !reflect.DeepEqual(records, wantRecords[i]) {
 			t.Fatalf("CollectCommitTxs(commit %d) = %+v, %v; want %+v", i+1, records, err, wantRecords[i])
 		}
@@ -198,7 +198,7 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 
 	// A name, a full id and the start of an id all resolve to the commit.
 	for _, ref := range []string{"HEAD", "main", "refs/heads/main", c[3], c[3][:8]} {
-		if got, err := store.ResolveRefHash(ctx, repo, ref); err != nil || got != c[3] {
+		if got, err := store.ResolveRefHash(ctx, ref); err != nil || got != c[3] {
 			t.Fatalf("ResolveRefHash(%q) = %q, %v; want %s", ref, got, err, c[3])
 		}
 	}
@@ -212,7 +212,7 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 		{"refs/heads/main", "refs/remotes/origin/main", 0, 0}, // no such ref: zeros, not an error
 		{"refs/remotes/origin/main", "refs/heads/main", 0, 0},
 	} {
-		ahead, behind, err := store.AheadBehind(ctx, repo, tc.local, tc.remote)
+		ahead, behind, err := store.AheadBehind(ctx, tc.local, tc.remote)
 		if err != nil || ahead != tc.ahead || behind != tc.behind {
 			t.Fatalf("AheadBehind(%s, %s) = %d, %d, %v; want %d, %d", tc.local, tc.remote, ahead, behind, err, tc.ahead, tc.behind)
 		}
@@ -221,10 +221,10 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 	// A commit with two parents, as only another tool can make: the index
 	// refuses it, the stats read its whole tree.
 	merge := charCommitWithParents(t, repo, main.commit.TreeHash, main.hash, plumbing.NewHash(c[2]))
-	if txs, err := store.CommitTxs(ctx, repo, merge); err != indexapp.ErrMergeCommitUnsupported || txs != nil {
+	if txs, err := store.CommitTxs(ctx, merge); err != indexapp.ErrMergeCommitUnsupported || txs != nil {
 		t.Fatalf("CommitTxs of a merge commit = %v, %v; want index.ErrMergeCommitUnsupported itself", txs, err)
 	}
-	records, err := store.CollectCommitTxs(ctx, repo, merge)
+	records, err := store.CollectCommitTxs(ctx, merge)
 	if err != nil || len(records) != len(main.paths)-4 {
 		t.Fatalf("CollectCommitTxs of a merge commit = %d records, %v; want one per transaction file of the tree, %d", len(records), err, len(main.paths)-4)
 	}
@@ -241,40 +241,40 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
 	ctx := context.Background()
 	h := newCharHistory(t, domain.HistoryModeAmend)
-	store, repo, c := h.store, h.repo, h.commits
+	store, c := h.store, h.commits
 	tip := c[3]
 
-	commits, err := store.ListCommitHashes(ctx, repo, "")
+	commits, err := store.ListCommitHashes(ctx, "")
 	if err != nil {
 		t.Fatalf("ListCommitHashes: %v", err)
 	}
 	charEqualStrings(t, "ListCommitHashes", commits, []string{tip})
-	if _, err := store.ListCommitHashes(ctx, repo, c[2]); err != indexapp.ErrCommitNotFound {
+	if _, err := store.ListCommitHashes(ctx, c[2]); err != indexapp.ErrCommitNotFound {
 		t.Fatalf("ListCommitHashes after the commit main had before: %v; want index.ErrCommitNotFound itself", err)
 	}
-	inRange, err := store.CommitsInRange(ctx, repo, c[2], tip)
+	inRange, err := store.CommitsInRange(ctx, c[2], tip)
 	if err != nil {
 		t.Fatalf("CommitsInRange: %v", err)
 	}
 	charEqualStrings(t, "CommitsInRange after the commit main had before", inRange, []string{tip})
-	if ahead, behind, err := store.AheadBehind(ctx, repo, tip, c[2]); err != nil || ahead != 1 || behind != 1 {
+	if ahead, behind, err := store.AheadBehind(ctx, tip, c[2]); err != nil || ahead != 1 || behind != 1 {
 		t.Fatalf("AheadBehind(tip, previous tip) = %d, %d, %v; want 1, 1: unrelated commits", ahead, behind, err)
 	}
 
 	// Every commit is a root: its transactions are all those of its tree, in
 	// tree order (orders before users).
 	orders, users := "orders/2b/7f/"+charOrderDir+"/tx/"+charCurrentTx, "users/bf/fe/"+charDocDir+"/tx/"+charCurrentTx
-	txs, err := store.CommitTxs(ctx, repo, tip)
+	txs, err := store.CommitTxs(ctx, tip)
 	if err != nil {
 		t.Fatalf("CommitTxs: %v", err)
 	}
 	charEqualStrings(t, "CommitTxs of the tip", charTxPaths(txs), []string{"documents/" + orders, "documents/" + users})
-	stateTxs, err := store.commitTxsForRoot(ctx, repo, tip, domain.StateRoot)
+	stateTxs, err := store.commitTxsForRoot(ctx, tip, domain.StateRoot)
 	if err != nil {
 		t.Fatalf("commitTxsForRoot(state): %v", err)
 	}
 	charEqualStrings(t, "commitTxsForRoot(state) of the tip", charTxPaths(stateTxs), []string{"state/" + orders, "state/" + users})
-	first, err := store.CommitTxs(ctx, repo, c[0])
+	first, err := store.CommitTxs(ctx, c[0])
 	if err != nil {
 		t.Fatalf("CommitTxs of the first commit: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestCharacterizationStatsRecordsOfUnusualTransactions(t *testing.T) {
 		"elsewhere/DOC_a/tx/5_put.txpb":        unnamed,
 	}
 	commitFiles(t, repo, files)
-	records, err := store.CollectCommitTxs(ctx, repo, charReadMain(t, repo).hash.String())
+	records, err := store.CollectCommitTxs(ctx, charReadMain(t, repo).hash.String())
 	record := statsapp.TxRecord{DocID: "a", Op: domain.TxOpPut, TxHash: hashBytes(unnamed), Timestamp: 5}
 	inLegacy := record
 	inLegacy.Collection = "legacy"
@@ -320,7 +320,7 @@ func TestCharacterizationStatsRecordsOfUnusualTransactions(t *testing.T) {
 
 	files["documents/legacy/DOC_b/tx/6_put.txpb"] = []byte("\xff not a transaction")
 	commitFiles(t, repo, files)
-	records, err = store.CollectCommitTxs(ctx, repo, charReadMain(t, repo).hash.String())
+	records, err = store.CollectCommitTxs(ctx, charReadMain(t, repo).hash.String())
 	if records != nil || err == nil || !strings.HasPrefix(err.Error(), "decode tx documents/legacy/DOC_b/tx/6_put.txpb: ") {
 		t.Fatalf("CollectCommitTxs over a file that is not a transaction = %+v, %v", records, err)
 	}
@@ -432,15 +432,15 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a", "b", "c")
-	maintainer := testRuntime.NewMaintainer()
-	if err := store.WriteManifest(ctx, repo, domain.Manifest{Version: 2, Name: "counted"}); err != nil {
+	maintainer := testRuntime.NewMaintainer(repo)
+	if err := store.WriteManifest(ctx, domain.Manifest{Version: 2, Name: "counted"}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
-	if err := store.WriteSchema(ctx, repo, "users", []byte(`{"type":"object"}`), nil); err != nil {
+	if err := store.WriteSchema(ctx, "users", []byte(`{"type":"object"}`), nil); err != nil {
 		t.Fatalf("WriteSchema: %v", err)
 	}
 	all := func(string) bool { return true }
-	if size, err := store.RepoDiskBytes(ctx, repo); err != nil || size != charDirBytes(t, repo, all) {
+	if size, err := store.RepoDiskBytes(ctx); err != nil || size != charDirBytes(t, repo, all) {
 		t.Fatalf("RepoDiskBytes = %d, %v; want every file of the directory, %d bytes", size, err, charDirBytes(t, repo, all))
 	}
 
@@ -457,7 +457,7 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 		return strings.HasPrefix(rel, "objects/pack/") && strings.HasSuffix(rel, ".idx")
 	})
 	want := maintenanceapp.ObjectStats{Packs: 3, PackBytes: packBytes, IdxBytes: idxBytes, PendingObjects: objects - largest}
-	if stats, err := maintainer.ObjectStats(ctx, repo); err != nil || stats != want {
+	if stats, err := maintainer.ObjectStats(ctx); err != nil || stats != want {
 		t.Fatalf("ObjectStats = %+v, %v; want %+v", stats, err, want)
 	}
 
@@ -467,10 +467,10 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 		return strings.HasPrefix(rel, "objects/") && !strings.HasPrefix(rel, "objects/pack/") && !strings.HasPrefix(rel, "objects/info/")
 	})
 	want.LooseObjects, want.LooseBytes, want.PendingObjects = 2, looseBytes, want.PendingObjects+2
-	if stats, err := maintainer.ObjectStats(ctx, repo); err != nil || stats != want {
+	if stats, err := maintainer.ObjectStats(ctx); err != nil || stats != want {
 		t.Fatalf("ObjectStats with loose objects = %+v, %v; want %+v", stats, err, want)
 	}
-	counted, err := store.CountObjects(ctx, repo)
+	counted, err := store.CountObjects(ctx)
 	if err != nil {
 		t.Fatalf("CountObjects: %v", err)
 	}
@@ -481,17 +481,17 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 		t.Fatalf("CountObjects = %+v; want 2 loose objects, 3 packs of %d KiB with their indexes, and a loose size in whole KiB", counted, (packBytes+idxBytes)/1024)
 	}
 
-	if err := maintainer.PruneLoose(ctx, repo, "now"); err != nil {
+	if err := maintainer.PruneLoose(ctx, "now"); err != nil {
 		t.Fatalf("PruneLoose: %v", err)
 	}
 	want.LooseObjects, want.LooseBytes, want.PendingObjects = 0, 0, want.PendingObjects-2
-	if stats, err := maintainer.ObjectStats(ctx, repo); err != nil || stats != want {
+	if stats, err := maintainer.ObjectStats(ctx); err != nil || stats != want {
 		t.Fatalf("ObjectStats after PruneLoose = %+v, %v; want %+v", stats, err, want)
 	}
-	if counted, err := store.CountObjects(ctx, repo); err != nil || counted.LooseObjects != 0 || counted.SizeBytes != 0 || counted.PackCount != 3 {
+	if counted, err := store.CountObjects(ctx); err != nil || counted.LooseObjects != 0 || counted.SizeBytes != 0 || counted.PackCount != 3 {
 		t.Fatalf("CountObjects after PruneLoose = %+v, %v", counted, err)
 	}
-	if streams, err := store.ListDocStreams(ctx, repo); err != nil || len(streams) != 3 {
+	if streams, err := store.ListDocStreams(ctx); err != nil || len(streams) != 3 {
 		t.Fatalf("ListDocStreams after PruneLoose = %v, %v", streams, err)
 	}
 
@@ -571,7 +571,7 @@ func TestCharacterizationStorageFindsPackedAndLooseObjects(t *testing.T) {
 	}
 	release()
 
-	if data, err := store.ReadBlob(ctx, repoDir, id); err != nil || string(data) != "a loose blob" {
+	if data, err := store.ReadBlob(ctx, id); err != nil || string(data) != "a loose blob" {
 		t.Fatalf("ReadBlob of a loose blob = %q, %v", data, err)
 	}
 }
@@ -585,19 +585,19 @@ func TestCharacterizationLoadStatus(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t)
 
-	status, err := store.LoadStatus(ctx, repo)
+	status, err := store.LoadStatus(ctx)
 	if err != nil || !reflect.DeepEqual(status, domain.RepoStatus{IsBare: true}) {
 		t.Fatalf("LoadStatus of a new repository = %+v, %v; want only IsBare", status, err)
 	}
 
-	head := charPut(t, store, repo, "a", 1)
+	head := charPut(t, store, "a", 1)
 	main := charReadMain(t, repo).hash.String()
 	manifest := domain.Manifest{Version: 2, Name: "ledger", StreamLayout: domain.StreamLayoutFlat, HistoryMode: domain.HistoryModeAmend,
 		AppliedMigrations: []string{"0001_users"}}
-	if err := store.WriteManifest(ctx, repo, manifest); err != nil {
+	if err := store.WriteManifest(ctx, manifest); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
-	status, err = store.LoadStatus(ctx, repo)
+	status, err = store.LoadStatus(ctx)
 	want := domain.RepoStatus{IsBare: true, HasHead: true, HeadHash: main, HasManifest: true, Manifest: manifest}
 	if err != nil || !reflect.DeepEqual(status, want) {
 		t.Fatalf("LoadStatus = %+v, %v; want %+v", status, err, want)
@@ -607,7 +607,7 @@ func TestCharacterizationLoadStatus(t *testing.T) {
 	}
 
 	writeManifestTestFile(t, repo, "version: 2\nstream_layout: shardd\n")
-	status, err = store.LoadStatus(ctx, repo)
+	status, err = store.LoadStatus(ctx)
 	if err == nil || err.Error() != "parse manifest stream_layout: invalid stream layout: shardd" || !reflect.DeepEqual(status, domain.RepoStatus{}) {
 		t.Fatalf("LoadStatus with a damaged db.yaml = %+v, %v", status, err)
 	}
@@ -626,14 +626,14 @@ func TestCharacterizationSetRemote(t *testing.T) {
 	store, repo := charRepoWithDocs(t)
 	initial := charReadFile(t, repo, "config")
 
-	if err := store.SetRemote(ctx, repo, "origin", " \t"); err != nil {
+	if err := store.SetRemote(ctx, "origin", " \t"); err != nil {
 		t.Fatalf("SetRemote with an empty URL: %v", err)
 	}
 	if got := charReadFile(t, repo, "config"); got != initial {
 		t.Fatalf("SetRemote with an empty URL rewrote the config: %q", got)
 	}
 
-	if err := store.SetRemote(ctx, repo, " ", " https://example.com/org/ledger "); err != nil {
+	if err := store.SetRemote(ctx, " ", " https://example.com/org/ledger "); err != nil {
 		t.Fatalf("SetRemote: %v", err)
 	}
 	const section = "[remote \"origin\"]\n\turl = https://example.com/org/ledger.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
@@ -668,7 +668,7 @@ func TestCharacterizationSetRemote(t *testing.T) {
 		{"origin", "/srv/git/ledger", "origin", "/srv/git/ledger"},
 		{" mirror ", "file:///srv/git/mirror", "mirror", "file:///srv/git/mirror"},
 	} {
-		if err := store.SetRemote(ctx, repo, tc.name, tc.url); err != nil {
+		if err := store.SetRemote(ctx, tc.name, tc.url); err != nil {
 			t.Fatalf("SetRemote(%q, %q): %v", tc.name, tc.url, err)
 		}
 		charEqualStrings(t, "URLs of remote "+tc.remote+" after SetRemote("+tc.url+")", urls(tc.remote), []string{tc.stored})
@@ -755,7 +755,7 @@ func TestCharacterizationRemoteCredentialsFromEnvironment(t *testing.T) {
 func TestCharacterizationWithoutGitProgram(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
-	maintainer := testRuntime.NewMaintainer()
+	maintainer := testRuntime.NewMaintainer(repo)
 	out := t.TempDir()
 	bundle := filepath.Join(out, "backups", "today", "ledger.bundle")
 	restored := filepath.Join(out, "restored")
@@ -766,15 +766,15 @@ func TestCharacterizationWithoutGitProgram(t *testing.T) {
 		prefix string
 		call   func() error
 	}{
-		{"Bundle", "git binary not available for bundle: ", func() error { return store.Bundle(ctx, repo, bundle) }},
-		{"RestoreBundle", "git binary not available for restore: ", func() error { return store.RestoreBundle(ctx, bundle, restored) }},
-		{"RunGC", "git gc: ", func() error { return store.RunGC(ctx, repo, "") }},
-		{"RunGC with an unreadable expiry", "git gc: ", func() error { return store.RunGC(ctx, repo, "next tuesday-ish") }},
-		{"CountObjects", "git count-objects: ", func() error { _, err := store.CountObjects(ctx, repo); return err }},
-		{"Maintainer.PackRefs", "git pack-refs: ", func() error { return maintainer.PackRefs(ctx, repo) }},
-		{"Maintainer.ExpireReflogs", "git reflog: ", func() error { return maintainer.ExpireReflogs(ctx, repo, "90.days.ago") }},
-		{"Maintainer.PruneLoose", "git prune: ", func() error { return maintainer.PruneLoose(ctx, repo, "now") }},
-		{"Maintainer.CheckConnectivity", "git fsck: ", func() error { _, err := maintainer.CheckConnectivity(ctx, repo); return err }},
+		{"Bundle", "git binary not available for bundle: ", func() error { return store.Bundle(ctx, bundle) }},
+		{"RestoreBundle", "git binary not available for restore: ", func() error { return testRuntime.RestoreBundle(ctx, bundle, restored) }},
+		{"RunGC", "git gc: ", func() error { return store.RunGC(ctx, "") }},
+		{"RunGC with an unreadable expiry", "git gc: ", func() error { return store.RunGC(ctx, "next tuesday-ish") }},
+		{"CountObjects", "git count-objects: ", func() error { _, err := store.CountObjects(ctx); return err }},
+		{"Maintainer.PackRefs", "git pack-refs: ", func() error { return maintainer.PackRefs(ctx) }},
+		{"Maintainer.ExpireReflogs", "git reflog: ", func() error { return maintainer.ExpireReflogs(ctx, "90.days.ago") }},
+		{"Maintainer.PruneLoose", "git prune: ", func() error { return maintainer.PruneLoose(ctx, "now") }},
+		{"Maintainer.CheckConnectivity", "git fsck: ", func() error { _, err := maintainer.CheckConnectivity(ctx); return err }},
 	} {
 		err := tc.call()
 		if !errors.Is(err, exec.ErrNotFound) || !strings.HasPrefix(err.Error(), tc.prefix) {
@@ -784,7 +784,7 @@ func TestCharacterizationWithoutGitProgram(t *testing.T) {
 	charEqualStrings(t, "what Bundle and RestoreBundle left behind", charListing(t, out), []string{"backups/", "backups/today/"})
 	// The repository itself is as it was, and still readable without git.
 	charEqualStrings(t, "repository directory after the failed calls", charListing(t, repo), charWrittenListing())
-	if streams, err := store.ListDocStreams(ctx, repo); err != nil || len(streams) != 1 {
+	if streams, err := store.ListDocStreams(ctx); err != nil || len(streams) != 1 {
 		t.Fatalf("ListDocStreams without git = %v, %v", streams, err)
 	}
 }
@@ -803,14 +803,14 @@ func TestCharacterizationBundleCarriesEveryRefAndNothingElse(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a", "b")
 	main := charReadMain(t, repo).hash.String()
-	if err := store.WriteManifest(ctx, repo, domain.Manifest{Version: 2, Name: "source"}); err != nil {
+	if err := store.WriteManifest(ctx, domain.Manifest{Version: 2, Name: "source"}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
-	if err := store.WriteSchema(ctx, repo, "users", []byte(`{}`), nil); err != nil {
+	if err := store.WriteSchema(ctx, "users", []byte(`{}`), nil); err != nil {
 		t.Fatalf("WriteSchema: %v", err)
 	}
 	for _, ref := range []string{"refs/ledgerdb/verified", "refs/ledgerdb/conflicts/20261225T101500.000000001Z"} {
-		if moved, err := store.UpdateLedgerRef(ctx, repo, ref, "", main); err != nil || !moved {
+		if moved, err := store.UpdateLedgerRef(ctx, ref, "", main); err != nil || !moved {
 			t.Fatalf("UpdateLedgerRef(%s): %v, %v", ref, moved, err)
 		}
 	}
@@ -821,11 +821,11 @@ func TestCharacterizationBundleCarriesEveryRefAndNothingElse(t *testing.T) {
 
 	out := t.TempDir()
 	bundle := filepath.Join(out, "ledger.bundle")
-	if err := store.Bundle(ctx, repo, bundle); err != nil {
+	if err := store.Bundle(ctx, bundle); err != nil {
 		t.Fatalf("Bundle: %v", err)
 	}
 	restored := filepath.Join(out, "restored")
-	if err := store.RestoreBundle(ctx, bundle, restored); err != nil {
+	if err := testRuntime.RestoreBundle(ctx, bundle, restored); err != nil {
 		t.Fatalf("RestoreBundle: %v", err)
 	}
 	charEqualStrings(t, "refs of the restored repository", charRefs(t, restored), refs)
@@ -841,7 +841,7 @@ func TestCharacterizationBundleCarriesEveryRefAndNothingElse(t *testing.T) {
 		}
 	}
 	for _, id := range []string{"a", "b"} {
-		if got, want := charHead(t, store, restored, id), charHead(t, store, repo, id); got == "" || got != want {
+		if got, want := charHead(t, testRuntime.NewStore(restored, store.options), id), charHead(t, store, id); got == "" || got != want {
 			t.Fatalf("head of %s in the restored repository = %q, want %q", id, got, want)
 		}
 	}

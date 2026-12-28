@@ -166,14 +166,14 @@ func (w *charWriter) run(t *testing.T, op string, n int) doc.PutResult {
 	var err error
 	switch op {
 	case "put":
-		result, err = w.put.Put(w.ctx, w.repo, "users", "u1", []byte(`{"name":"Ada","n":1}`))
+		result, err = w.put.Put(w.ctx, "users", "u1", []byte(`{"name":"Ada","n":1}`))
 	case "patch":
-		result, err = w.patch.Patch(w.ctx, w.repo, "users", "u1", []byte(`[{"op":"replace","path":"/n","value":2}]`))
+		result, err = w.patch.Patch(w.ctx, "users", "u1", []byte(`[{"op":"replace","path":"/n","value":2}]`))
 	case "delete":
-		result, err = w.delete.Delete(w.ctx, w.repo, "users", "u1")
+		result, err = w.delete.Delete(w.ctx, "users", "u1")
 	case "snapshot":
 		var snapshot maintenanceapp.SnapshotResult
-		snapshot, err = w.snapshot.Snapshot(w.ctx, w.repo, maintenanceapp.SnapshotOptions{Threshold: 1})
+		snapshot, err = w.snapshot.Snapshot(w.ctx, maintenanceapp.SnapshotOptions{Threshold: 1})
 		if err == nil && len(snapshot.Issues) > 0 {
 			err = fmt.Errorf("snapshot issues: %+v", snapshot.Issues)
 		}
@@ -292,7 +292,7 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 			if err != nil || format != wantFormat {
 				t.Fatalf("DetectStreamFormat = %+v, %v; want %+v", format, err, wantFormat)
 			}
-			manifest, source, err := testRuntime.ResolveManifest(w.ctx, w.repo)
+			manifest, source, err := testRuntime.ResolveManifest(w.ctx, w.repo, w.repo)
 			if err != nil || source != ManifestSourceDetected || manifest.Version != 2 || manifest.Name != filepath.Base(w.repo) ||
 				manifest.StreamLayout != tc.layout || manifest.HistoryMode != tc.mode ||
 				!manifest.CreatedAt.IsZero() || manifest.AppliedMigrations != nil {
@@ -475,16 +475,16 @@ func (r *charWriteRun) checkReadBack(t *testing.T, step charWriteStep, main char
 	t.Helper()
 	w := r.w
 	headPath, statePath := r.stream+"/tx/"+step.headTx, r.state+"/tx/"+charCurrentTx
-	if got, err := w.store.LoadStreamHead(w.ctx, w.repo, r.stream); err != nil || got != txHash {
+	if got, err := w.store.LoadStreamHead(w.ctx, r.stream); err != nil || got != txHash {
 		t.Fatalf("%s: LoadStreamHead = %q, %v; want %q", step.op, got, err, txHash)
 	}
 	for _, read := range []struct{ dir, path string }{{r.stream, headPath}, {r.state, statePath}} {
-		blob, err := w.store.LoadHeadTx(w.ctx, w.repo, read.dir)
+		blob, err := w.store.LoadHeadTx(w.ctx, read.dir)
 		if err != nil || blob.Path != read.path || string(blob.Bytes) != main.contents[read.path] {
 			t.Fatalf("%s: LoadHeadTx(%s) = %q (%d bytes), %v; want %q", step.op, read.dir, blob.Path, len(blob.Bytes), err, read.path)
 		}
 	}
-	blobs, err := w.store.LoadStreamTxs(w.ctx, w.repo, r.stream)
+	blobs, err := w.store.LoadStreamTxs(w.ctx, r.stream)
 	if err != nil {
 		t.Fatalf("%s: LoadStreamTxs: %v", step.op, err)
 	}
@@ -536,7 +536,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 				t.Helper()
 				id := fmt.Sprintf("d%02d", n)
 				w.at(n)
-				result, err := w.put.Put(w.ctx, w.repo, "users", id, []byte(fmt.Sprintf(`{"n":%d}`, n)))
+				result, err := w.put.Put(w.ctx, "users", id, []byte(fmt.Sprintf(`{"n":%d}`, n)))
 				if err != nil {
 					t.Fatalf("put %s: %v", id, err)
 				}
@@ -602,7 +602,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 				t.Fatalf("ledgerdb-compact.lock holds %q, want an empty file", got)
 			}
 			for id, want := range heads {
-				if got := charHead(t, w.store, w.repo, id); got != want {
+				if got := charHead(t, w.store, id); got != want {
 					t.Fatalf("head of %s after the merge = %q, want %q", id, got, want)
 				}
 			}
@@ -631,9 +631,9 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 // leaving HEAD at go-git's default refs/heads/master.
 func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 	ctx := context.Background()
-	store := NewStore()
 	repo := filepath.Join(t.TempDir(), "not", "yet", "there")
-	if err := store.Init(ctx, repo); err != nil {
+	store := NewStore(repo)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init below missing directories: %v", err)
 	}
 	charEqualStrings(t, "repository directory after Init", charListing(t, repo), charInitListing())
@@ -645,7 +645,7 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 		t.Fatalf("config holds %q, want %q", got, wantConfig)
 	}
 
-	err := store.Init(ctx, repo)
+	err := store.Init(ctx)
 	if err == nil || err.Error() != "repository already exists: repository already exists" {
 		t.Fatalf("Init of an existing repository: %v", err)
 	}
@@ -657,7 +657,7 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	untouched := filepath.Join(t.TempDir(), "untouched")
-	if err := store.Init(cancelled, untouched); !errors.Is(err, context.Canceled) {
+	if err := NewStore(untouched).Init(cancelled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Init with a cancelled context: %v", err)
 	}
 	if entries := charListing(t, filepath.Dir(untouched)); len(entries) != 0 {
@@ -684,13 +684,12 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repo); err != nil {
+	store := NewStore(repo)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	raw := []byte("not a transaction")
 	result, err := store.PutTx(ctx, doc.TxWrite{
-		RepoPath:   repo,
 		StreamPath: `./documents\raw\DOC_x`,
 		TxBytes:    raw,
 		TxHash:     "not-the-hash",
@@ -721,16 +720,16 @@ func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 	}
 	sum := sha256.Sum256(raw)
 	for _, streamPath := range []string{"documents/raw/DOC_x", `documents\raw\DOC_x`, "./documents/raw/DOC_x"} {
-		head, err := store.LoadStreamHead(ctx, repo, streamPath)
+		head, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil || head != hex.EncodeToString(sum[:]) {
 			t.Fatalf("LoadStreamHead(%q) = %q, %v; want the SHA-256 of the stored bytes", streamPath, head, err)
 		}
-		blob, err := store.LoadHeadTx(ctx, repo, streamPath)
+		blob, err := store.LoadHeadTx(ctx, streamPath)
 		if err != nil || blob.Path != "documents/raw/DOC_x/tx/0_unknown.txpb" || string(blob.Bytes) != string(raw) {
 			t.Fatalf("LoadHeadTx(%q) = %q %q, %v", streamPath, blob.Path, blob.Bytes, err)
 		}
 	}
-	streams, err := store.ListDocStreams(ctx, repo)
+	streams, err := store.ListDocStreams(ctx)
 	if err != nil {
 		t.Fatalf("ListDocStreams: %v", err)
 	}
@@ -759,8 +758,8 @@ func TestCharacterizationSignedWriteLeavesLooseCommit(t *testing.T) {
 	}
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := testRuntime.NewStore(StoreOptions{SignCommits: true})
-	if err := store.Init(ctx, repo); err != nil {
+	store := testRuntime.NewStore(repo, StoreOptions{SignCommits: true})
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	// git config reads '\' as an escape: a Windows path goes in with '/'.
@@ -771,7 +770,7 @@ func TestCharacterizationSignedWriteLeavesLooseCommit(t *testing.T) {
 	}
 	tx := domain.Transaction{TxID: "01CHARSIGNED", Timestamp: 1, Collection: "users", DocID: "s", Op: domain.TxOpPut, Snapshot: []byte(`{"s":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	result, err := store.PutTx(ctx, buildTxWrite(t, repo, stream, tx))
+	result, err := store.PutTx(ctx, buildTxWrite(t, stream, tx))
 	if err != nil {
 		t.Fatalf("PutTx (signed): %v", err)
 	}

@@ -39,6 +39,45 @@ func TestSyncSentinelTexts(t *testing.T) {
 	}
 }
 
+// TestErrRepoPathRequiredText pins the text of the error for a missing
+// repository path. Every use case returns it for a blank path, and the CLI
+// prints it (`ledgerdb init --repo ""` ends with "repo path is required") and
+// picks the exit code by matching the value with errors.Is. A refactor that
+// reworded it, or replaced it by an error of another package, would change
+// the output and the exit code. (Moved here, with the sentinel, from the
+// removed internal/app/paths.)
+func TestErrRepoPathRequiredText(t *testing.T) {
+	if got, want := ErrRepoPathRequired.Error(), "repo path is required"; got != want {
+		t.Fatalf("ErrRepoPathRequired = %q, want %q", got, want)
+	}
+}
+
+// TestRequireRepoPathRejectsBlank pins the check a use case makes of the path
+// it is bound to: an empty path, and one made only of white space (Unicode
+// spaces included, as strings.TrimSpace defines them), gives
+// ErrRepoPathRequired itself, not a wrapper; any other path passes, whether
+// or not it is absolute, since the driver resolved it. A refactor that let a
+// blank path through would make a use case work on the working directory, or
+// on nothing, instead of failing. (The blank half of the test of the removed
+// internal/app/paths; the other half, that a driver never resolves a blank
+// path, is pinned in internal/cli.)
+func TestRequireRepoPathRejectsBlank(t *testing.T) {
+	for _, in := range []string{"", " ", "   ", "\t", "\n", " \t\r\n ", "\u00a0", "\u3000"} {
+		err := RequireRepoPath(in)
+		if err != ErrRepoPathRequired {
+			t.Errorf("RequireRepoPath(%q) = %v, want ErrRepoPathRequired itself", in, err)
+		}
+		if !errors.Is(err, ErrRepoPathRequired) {
+			t.Errorf("RequireRepoPath(%q): errors.Is(err, ErrRepoPathRequired) = false", in)
+		}
+	}
+	for _, in := range []string{"/abs/repo", "repo", ".", " repo ", "~", "/"} {
+		if err := RequireRepoPath(in); err != nil {
+			t.Errorf("RequireRepoPath(%q) = %v, want nil", in, err)
+		}
+	}
+}
+
 // TestSyncConflictLabel pins the short name of a conflict: "collection/doc"
 // when both are known, the stream path otherwise, even when one of the two is
 // set, and "" when nothing is. The label goes into the sync error and the

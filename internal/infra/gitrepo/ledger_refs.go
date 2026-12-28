@@ -15,26 +15,27 @@ import (
 // as branches, and they keep the commits they name reachable across gc.
 const ledgerRefPrefix = "refs/ledgerdb/"
 
-// ReadLedgerRef returns the commit a refs/ledgerdb/* ref points to, or "" when
-// it does not exist. It only reads files: no lock is taken.
+// ReadLedgerRef returns the commit a refs/ledgerdb/* ref of the repository
+// of s points to, or "" when it does not exist. It only reads files: no lock
+// is taken.
 //
 // Errors: ctx.Err() before anything is read; "invalid ledgerdb ref ..." for
-// a name checkLedgerRefName refuses; the errors of acquireRepo when repoPath
-// holds no repository; those of readRefValue for a ref that cannot be read.
+// a name checkLedgerRefName refuses; the errors of acquireRepo when the path
+// of s holds no repository; those of readRefValue for a ref that cannot be read.
 // Concurrency: holds the handle of the path only to find the git directory;
 // a ref that moves meanwhile is read before or after the move, whole.
 //
 // Time: O(p·log p + r) | Space: O(p), where p is the number of files in
 // objects/pack (see acquireRepo) and r the size of packed-refs, read only
 // when the loose ref is missing.
-func (s *Store) ReadLedgerRef(ctx context.Context, repoPath, name string) (string, error) {
+func (s *Store) ReadLedgerRef(ctx context.Context, name string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if err := checkLedgerRefName(name); err != nil {
 		return "", err
 	}
-	gitDir, err := s.rt.gitDirForPath(repoPath)
+	gitDir, err := s.rt.gitDirForPath(s.repoPath)
 	if err != nil {
 		return "", err
 	}
@@ -48,8 +49,9 @@ func (s *Store) ReadLedgerRef(ctx context.Context, repoPath, name string) (strin
 	return value.String(), nil
 }
 
-// UpdateLedgerRef moves a refs/ledgerdb/* ref from expected ("" = the ref must
-// not exist) to next with git's lockfile protocol (updateRefCAS). It returns
+// UpdateLedgerRef moves a refs/ledgerdb/* ref of the repository of s from
+// expected ("" = the ref must not exist) to next with git's lockfile
+// protocol (updateRefCAS). It returns
 // false without error when another writer moved or locked the ref first.
 //
 // Guarantees: the move is logged in the reflog as "ledgerdb: integrity
@@ -63,7 +65,7 @@ func (s *Store) ReadLedgerRef(ctx context.Context, repoPath, name string) (strin
 // ref, in any process; it takes no repository lock.
 //
 // Time: O(p·log p + r) | Space: O(p), as for ReadLedgerRef.
-func (s *Store) UpdateLedgerRef(ctx context.Context, repoPath, name, expected, next string) (bool, error) {
+func (s *Store) UpdateLedgerRef(ctx context.Context, name, expected, next string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -81,7 +83,7 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, repoPath, name, expected, n
 		expectedHash = plumbing.NewHash(expected)
 	}
 
-	gitDir, err := s.rt.gitDirForPath(repoPath)
+	gitDir, err := s.rt.gitDirForPath(s.repoPath)
 	if err != nil {
 		return false, err
 	}

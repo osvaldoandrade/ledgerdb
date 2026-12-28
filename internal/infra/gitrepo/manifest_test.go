@@ -100,7 +100,7 @@ func TestLoadManifestWithoutFileDetectsFlatAmend(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAmend, "users", "u1")
 
-	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath)
+	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath, repoPath)
 	if err != nil {
 		t.Fatalf("ResolveManifest: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestLoadManifestWithoutFileDetectsFlatAmend(t *testing.T) {
 func TestLoadManifestWithoutFileOrDocumentsUsesCurrentDefaults(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 
-	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath)
+	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath, repoPath)
 	if err != nil {
 		t.Fatalf("ResolveManifest: %v", err)
 	}
@@ -164,13 +164,50 @@ func TestLoadManifestWithoutFileAmbiguousPointsToRepair(t *testing.T) {
 	}
 }
 
+// TestResolveManifestKeepsTheGivenPathApart checks the two paths
+// ResolveManifest takes: db.yaml is read through the path as the user gave it
+// and the advice of every error quotes that path, so the user reads back the
+// --repo they typed (here "." in the repository); format detection opens the
+// resolved path, which keys the handle, and an inferred manifest is named
+// after the resolved path, not after ".".
+func TestResolveManifestKeepsTheGivenPathApart(t *testing.T) {
+	ctx := context.Background()
+	repoPath := initFormatTestRepo(t)
+	t.Chdir(repoPath)
+	testRuntime.ForgetRepo(repoPath)
+
+	manifest, source, err := testRuntime.ResolveManifest(ctx, repoPath, ".")
+	want := domain.Manifest{Version: domain.ManifestVersion, Name: filepath.Base(repoPath), StreamLayout: domain.DefaultStreamLayout, HistoryMode: domain.DefaultHistoryMode}
+	if err != nil || source != ManifestSourceDefault || !charSameManifest(manifest, want) {
+		t.Fatalf("ResolveManifest without db.yaml = %+v from %q, %v; want %+v from %q", manifest, source, err, want, ManifestSourceDefault)
+	}
+	if !bundleTestHandleOpen(t, repoPath) || bundleTestHandleOpen(t, ".") {
+		t.Fatal("detection must open the resolved path, not the given one")
+	}
+
+	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
+	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "orders", "o1")
+	_, _, err = testRuntime.ResolveManifest(ctx, repoPath, ".")
+	const ambiguous = "db.yaml is missing in . and stream format is ambiguous: collections disagree: flat/append (orders); sharded/append (users); " +
+		"choose the format and write it with `ledgerdb --repo . repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`"
+	if !errors.Is(err, domain.ErrFormatAmbiguous) || err.Error() != ambiguous {
+		t.Fatalf("ResolveManifest of an ambiguous repository: %v; want %q", err, ambiguous)
+	}
+
+	writeManifestTestFile(t, repoPath, "version: 2\nstream_layout: shardd\n")
+	_, _, err = testRuntime.ResolveManifest(ctx, repoPath, ".")
+	if err == nil || !strings.HasSuffix(err.Error(), " (fix db.yaml or rewrite it with `ledgerdb --repo . repair manifest`)") {
+		t.Fatalf("ResolveManifest of a damaged db.yaml: %v; want the advice to quote --repo .", err)
+	}
+}
+
 // db.yaml stays authoritative: detection only runs when it is missing.
 func TestLoadManifestFileWinsOverDetection(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	writeManifestTestFile(t, repoPath, "version: 2\nname: x\nstream_layout: flat\nhistory_mode: append\n")
 
-	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath)
+	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath, repoPath)
 	if err != nil {
 		t.Fatalf("ResolveManifest: %v", err)
 	}

@@ -28,7 +28,7 @@ var formatTestClock atomic.Int64
 
 // putFormatTestDoc writes one document the way the doc services do (stream
 // tx + HEAD + state entry) using the given layout and history mode, through a
-// new store of testRuntime with that mode. The state entry is the stream tx
+// new store of testRuntime with that mode, bound to repoPath. The state entry is the stream tx
 // itself, as a put writes it; in append mode the tx is chained to the stream
 // head. A failure fails the test.
 //
@@ -37,12 +37,12 @@ var formatTestClock atomic.Int64
 func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout, mode domain.HistoryMode, collection, docID string) {
 	t.Helper()
 	ctx := context.Background()
-	store := testRuntime.NewStore(StoreOptions{HistoryMode: mode})
+	store := testRuntime.NewStore(repoPath, StoreOptions{HistoryMode: mode})
 	streamPath := domain.StreamPath(layout, collection, docID)
 
 	parent := ""
 	if mode != domain.HistoryModeAmend {
-		head, err := store.LoadStreamHead(ctx, repoPath, streamPath)
+		head, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil {
 			t.Fatalf("LoadStreamHead: %v", err)
 		}
@@ -63,7 +63,6 @@ func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout,
 	}
 	txHash := hash.SHA256{}.SumHex(txBytes)
 	if _, err := store.PutTx(ctx, doc.TxWrite{
-		RepoPath:     repoPath,
 		StreamPath:   streamPath,
 		TxBytes:      txBytes,
 		TxHash:       txHash,
@@ -85,7 +84,7 @@ func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout,
 func initFormatTestRepo(t testing.TB) string {
 	t.Helper()
 	repoPath := t.TempDir()
-	if err := NewStore().Init(context.Background(), repoPath); err != nil {
+	if err := NewStore(repoPath).Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	return repoPath

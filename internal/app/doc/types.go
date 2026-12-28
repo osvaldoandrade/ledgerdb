@@ -41,11 +41,9 @@ const ExpectNoStream = "<none>"
 //
 // Invariants (as the services build it): TxHash is the hex SHA-256 of
 // TxBytes and TxBytes encodes Tx; the same holds for the three State*
-// fields. Paths are tree paths ('/'-separated) relative to the repository
-// root.
+// fields. Paths are tree paths ('/'-separated) relative to the root of the
+// repository the store is bound to; the write names no repository.
 type TxWrite struct {
-	// RepoPath is the absolute path of the repository.
-	RepoPath string
 	// StreamPath is the tree path of the document's stream.
 	StreamPath string
 	TxBytes    []byte

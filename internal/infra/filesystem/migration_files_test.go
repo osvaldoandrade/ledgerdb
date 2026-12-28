@@ -12,8 +12,8 @@ import (
 	"testing"
 )
 
-// TestMigrationFilesList pins what List returns: <repo>/migrations and the
-// name of every entry of it that is not a directory, in the order of the
+// TestMigrationFilesList pins what List returns: <RepoPath>/migrations and
+// the name of every entry of it that is not a directory, in the order of the
 // names, no names for a repository without the directory, and the operating
 // system's error, unwrapped, for a directory that cannot be listed. The
 // migration use case picks the migrations among these names, orders them
@@ -42,13 +42,13 @@ func TestMigrationFilesList(t *testing.T) {
 		}
 		want = []string{".gitkeep", "0001_a.json", "0002_b.json", "0004_link.json", "README.md"}
 	}
-	gotDir, got, err := MigrationFiles{}.List(context.Background(), repo)
+	gotDir, got, err := MigrationFiles{RepoPath: repo}.List(context.Background())
 	if err != nil || gotDir != dir || !reflect.DeepEqual(got, want) {
 		t.Fatalf("List = %s, %q, %v; want %s, %q", gotDir, got, err, dir, want)
 	}
 
 	bare := t.TempDir()
-	if gotDir, got, err := (MigrationFiles{}).List(context.Background(), bare); gotDir != filepath.Join(bare, "migrations") || got != nil || err != nil {
+	if gotDir, got, err := (MigrationFiles{RepoPath: bare}).List(context.Background()); gotDir != filepath.Join(bare, "migrations") || got != nil || err != nil {
 		t.Fatalf("List without migrations/ = %s, %q, %v; want no names", gotDir, got, err)
 	}
 
@@ -56,10 +56,31 @@ func TestMigrationFilesList(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(blocked, "migrations"), []byte("a file"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = MigrationFiles{}.List(context.Background(), blocked)
+	_, _, err = MigrationFiles{RepoPath: blocked}.List(context.Background())
 	var pathErr *fs.PathError
 	if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("List with a file named migrations = %v", err)
+	}
+}
+
+// TestMigrationFilesZeroValueListsTheWorkingDirectory pins what the zero
+// value lists, as its comment says: an empty RepoPath names the working
+// directory, so List returns the relative directory "migrations" and the
+// files in it. The composition roots always set RepoPath to the path the
+// driver resolved; a refactor that made the zero value fail, or list
+// something else, would break the documented contract. The test changes the
+// working directory (t.Chdir), so it cannot run in parallel.
+func TestMigrationFilesZeroValueListsTheWorkingDirectory(t *testing.T) {
+	work := t.TempDir()
+	if err := os.Mkdir(filepath.Join(work, "migrations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "migrations", "0001_a.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(work)
+	if dir, names, err := (MigrationFiles{}).List(context.Background()); dir != "migrations" || !reflect.DeepEqual(names, []string{"0001_a.json"}) || err != nil {
+		t.Fatalf("zero value List = %s, %q, %v; want migrations, [0001_a.json]", dir, names, err)
 	}
 }
 

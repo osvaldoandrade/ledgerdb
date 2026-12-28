@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 )
 
-// CloneService copies a remote repository into a local directory.
+// CloneService copies a remote repository into a local directory. Unlike
+// the other services of the package it is not bound to a repository: the
+// clone's target is an argument.
 //
 // Concurrency: the cloner is set by NewCloneService and never changes, so
 // Clone may run from any goroutine when the cloner allows it.
@@ -27,12 +27,17 @@ func NewCloneService(cloner Cloner) *CloneService {
 // defaultCloneDir).
 //
 // Requires: url is not blank.
-// Guarantees: the cloner gets the trimmed url and an absolute path, and is
-// not called when an argument is rejected.
+// Guarantees: the cloner gets the trimmed url and the trimmed path, or the
+// derived directory, as they are, never blank: the cloner resolves a
+// relative one against the working directory. It is not called when an
+// argument is rejected.
 // Errors: ErrRepoURLRequired, whatever the path; ErrClonePathRequired, bare
 // or wrapped, when no directory can be derived from url; the cloner's error
-// as it is.
+// as it is (from the git adapter, "resolve repo path: <cause>" when the
+// working directory a relative path needs cannot be named).
 // Concurrency: see CloneService.
+// Why the path is not resolved here: naming the working directory is I/O,
+// which the use cases leave to their ports.
 //
 // Time: O(u + p), plus the clone | Space: O(u + p), where u is the length of
 // url and p that of path.
@@ -48,11 +53,7 @@ func (s *CloneService) Clone(ctx context.Context, url, path string) error {
 		}
 		path = dir
 	}
-	absPath, err := paths.NormalizeRepoPath(path)
-	if err != nil {
-		return err
-	}
-	return s.cloner.Clone(ctx, url, absPath)
+	return s.cloner.Clone(ctx, url, path)
 }
 
 // defaultCloneDir derives the clone directory from url: its last component,

@@ -33,7 +33,7 @@ reachable from it. Counts are always complete; --limit caps the documents
 listed per category and collection.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			result, err := opts.deps.Inspect.DiffService(opts.Config).Diff(cmd.Context(), opts.RepoPath, args[0], args[1], f)
+			result, err := opts.deps.Inspect.DiffService(opts.Config).Diff(cmd.Context(), args[0], args[1], f)
 			if err != nil {
 				return err
 			}

@@ -45,18 +45,20 @@ func (f fakeClock) Now() time.Time { return f.now }
 // must agree on it; nothing writes it.
 var backupTestTime = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-// newBackupService builds a BackupService the way the CLI does: over the real
-// archive and file adapter, recording the version of the running binary
-// unless the options override it.
-func newBackupService(bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clock dr.Clock) *dr.BackupService {
-	return dr.NewBackupService(bundler, snapshotter, backupfile.Files{}, clock, buildinfo.ResolvedVersion())
+// newBackupService builds a BackupService the way the CLI does: bound to the
+// repository at repoPath, over the real archive and file adapter bound to the
+// same repository, recording the version of the running binary unless the
+// options override it. The fake bundler and snapshotter ignore the binding.
+func newBackupService(repoPath string, bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clock dr.Clock) *dr.BackupService {
+	return dr.NewBackupService(repoPath, bundler, snapshotter, backupfile.Files{RepoPath: repoPath}, clock, buildinfo.ResolvedVersion())
 }
 
-// newTestBackupService builds a BackupService over a bundler that writes
-// bundle, a snapshotter that writes "snapshot" and a clock stopped at
-// backupTestTime, recording the version of the running binary.
-func newTestBackupService(bundle []byte) *dr.BackupService {
-	return newBackupService(&charBundler{payload: bundle}, &charSnapshotter{payload: []byte("snapshot")}, fakeClock{now: backupTestTime})
+// newTestBackupService builds a BackupService bound to the repository at
+// repoPath, over a bundler that writes bundle, a snapshotter that writes
+// "snapshot" and a clock stopped at backupTestTime, recording the version of
+// the running binary.
+func newTestBackupService(repoPath string, bundle []byte) *dr.BackupService {
+	return newBackupService(repoPath, &charBundler{payload: bundle}, &charSnapshotter{payload: []byte("snapshot")}, fakeClock{now: backupTestTime})
 }
 
 // writeRepoFixture creates, in a new temporary directory, the untracked
@@ -198,8 +200,8 @@ func TestBackupWritesManifestAndBundle(t *testing.T) {
 	}
 
 	out := filepath.Join(t.TempDir(), "backup.tar.gz")
-	svc := newTestBackupService([]byte("bundle-data"))
-	result, err := svc.Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out, LedgerDBVersion: "v9.9.9"})
+	svc := newTestBackupService(repoDir, []byte("bundle-data"))
+	result, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out, LedgerDBVersion: "v9.9.9"})
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
@@ -242,7 +244,7 @@ func TestBackupWritesManifestAndBundle(t *testing.T) {
 func TestBackupRecordsRunningBinaryVersion(t *testing.T) {
 	repoDir := t.TempDir()
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	if _, err := newTestBackupService([]byte("b")).Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out}); err != nil {
+	if _, err := newTestBackupService(repoDir, []byte("b")).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
 		t.Fatal(err)
 	}
 	manifest := readBackupManifest(t, readTarball(t, out))
@@ -258,7 +260,7 @@ func TestBackupRecordsRunningBinaryVersion(t *testing.T) {
 func TestBackupV2ArchivesRepositoryFilesWithHashes(t *testing.T) {
 	repoDir, fixture := writeRepoFixture(t)
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	result, err := newTestBackupService([]byte("bundle")).Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out})
+	result, err := newTestBackupService(repoDir, []byte("bundle")).Backup(context.Background(), dr.BackupOptions{OutputPath: out})
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
@@ -310,10 +312,10 @@ func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 	}
 	var log []string
 	snapshotter := &charSnapshotter{payload: []byte("consistent snapshot"), log: &log}
-	svc := newBackupService(&charBundler{payload: []byte("bundle"), log: &log}, snapshotter, fakeClock{now: backupTestTime})
+	svc := newBackupService(repoDir, &charBundler{payload: []byte("bundle"), log: &log}, snapshotter, fakeClock{now: backupTestTime})
 
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	result, err := svc.Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: sidecar})
+	result, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: sidecar})
 	if err != nil {
 		t.Fatalf("backup: %v", err)
 	}
@@ -342,7 +344,7 @@ func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 // usage error, and writes no archive.
 func TestBackupSidecarRequiresPath(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	_, err := newTestBackupService([]byte("b")).Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true})
+	_, err := newTestBackupService(t.TempDir(), []byte("b")).Backup(context.Background(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true})
 	if !errors.Is(err, dr.ErrSidecarPathRequired) {
 		t.Fatalf("expected ErrSidecarPathRequired, got %v", err)
 	}
@@ -355,9 +357,9 @@ func TestBackupSidecarRequiresPath(t *testing.T) {
 // sidecar fails when the service was built without a snapshotter, instead
 // of writing an archive without it.
 func TestBackupSidecarWithoutSnapshotterFails(t *testing.T) {
-	svc := newBackupService(&charBundler{payload: []byte("b")}, nil, fakeClock{now: backupTestTime})
+	svc := newBackupService(t.TempDir(), &charBundler{payload: []byte("b")}, nil, fakeClock{now: backupTestTime})
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	_, err := svc.Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: "x.db"})
+	_, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: "x.db"})
 	if err == nil {
 		t.Fatal("expected error without snapshotter")
 	}
@@ -372,7 +374,7 @@ func TestBackupFailsWhenOutputIsADirectory(t *testing.T) {
 	if err := os.Mkdir(out, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := newTestBackupService([]byte("b")).Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out})
+	_, err := newTestBackupService(t.TempDir(), []byte("b")).Backup(context.Background(), dr.BackupOptions{OutputPath: out})
 	if err == nil {
 		t.Fatal("expected rename onto a directory to fail")
 	}
@@ -398,7 +400,7 @@ func TestBackupUnwritableOutputDirectory(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(outDir, 0o755) })
 
 	out := filepath.Join(outDir, "b.tgz")
-	_, err := newTestBackupService([]byte("b")).Backup(context.Background(), t.TempDir(), dr.BackupOptions{OutputPath: out})
+	_, err := newTestBackupService(t.TempDir(), []byte("b")).Backup(context.Background(), dr.BackupOptions{OutputPath: out})
 	if err == nil {
 		t.Fatal("expected error for unwritable output directory")
 	}
@@ -416,7 +418,7 @@ func TestBackupHonorsCanceledContext(t *testing.T) {
 	outDir := t.TempDir()
 	out := filepath.Join(outDir, "b.tgz")
 	repoDir, _ := writeRepoFixture(t)
-	_, err := newTestBackupService([]byte("bundle")).Backup(ctx, repoDir, dr.BackupOptions{OutputPath: out})
+	_, err := newTestBackupService(repoDir, []byte("bundle")).Backup(ctx, dr.BackupOptions{OutputPath: out})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
@@ -442,7 +444,7 @@ func TestBackupRejectsRepositoryFileNamesRestoreWouldRefuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	if _, err := newTestBackupService([]byte("b")).Backup(context.Background(), repoDir, dr.BackupOptions{OutputPath: out}); err == nil {
+	if _, err := newTestBackupService(repoDir, []byte("b")).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err == nil {
 		t.Fatal("expected backup to refuse a name restore cannot extract safely")
 	}
 }

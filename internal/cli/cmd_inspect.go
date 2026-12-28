@@ -34,7 +34,7 @@ timestamp, collection, doc_id, op, parent_hash, schema_version, and the
 snapshot or the patch.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			result, err := opts.deps.Inspect.InspectService(opts.Config).InspectBlob(cmd.Context(), opts.RepoPath, args[0])
+			result, err := opts.deps.Inspect.InspectService(opts.Config).InspectBlob(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}

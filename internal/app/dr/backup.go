@@ -8,18 +8,22 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // BackupService writes a single gzip-compressed tar holding a git bundle of
-// the repository, the repository files git does not track (db.yaml,
-// collections/, migrations/), an optional snapshot of the SQLite sidecar and a
-// backup.json manifest that records the sha256 of every archived file.
+// the repository it is bound to, the repository files git does not track
+// (db.yaml, collections/, migrations/), an optional snapshot of the SQLite
+// sidecar and a backup.json manifest that records the sha256 of every
+// archived file.
 //
+// Invariants: the bundler and the file side are bound to repoPath too; the
+// composition root builds all three from the path the driver resolved.
 // Concurrency: the fields are set by NewBackupService and never change, so
 // Backup may run from several goroutines at once when the ports allow it, as
 // long as the runs do not share an output path.
 type BackupService struct {
+	repoPath    string // the repository backed up; backup.json records it
 	bundler     Bundler
 	snapshotter SidecarSnapshotter // nil: sidecar backups fail
 	files       BackupFiles
@@ -27,30 +31,33 @@ type BackupService struct {
 	version     string // recorded in backup.json unless the options override it
 }
 
-// NewBackupService builds a BackupService over its ports. snapshotter may be
-// nil when sidecar backups are not needed; requesting one then fails. version
-// is what backup.json records as ledgerdb_version: the composition root
-// passes the version of the running binary, so the use case does not read
-// link-time build information itself.
-func NewBackupService(bundler Bundler, snapshotter SidecarSnapshotter, files BackupFiles, clock Clock, version string) *BackupService {
-	return &BackupService{bundler: bundler, snapshotter: snapshotter, files: files, clock: clock, version: version}
+// NewBackupService builds a BackupService bound to the repository at
+// repoPath, over ports bound to the same repository. A blank repoPath is
+// kept as it is and refused by Backup. snapshotter may be nil when sidecar
+// backups are not needed; requesting one then fails. version is what
+// backup.json records as ledgerdb_version: the composition root passes the
+// version of the running binary, so the use case does not read link-time
+// build information itself.
+func NewBackupService(repoPath string, bundler Bundler, snapshotter SidecarSnapshotter, files BackupFiles, clock Clock, version string) *BackupService {
+	return &BackupService{repoPath: repoPath, bundler: bundler, snapshotter: snapshotter, files: files, clock: clock, version: version}
 }
 
-// Backup writes the archive of the repository at repoPath at opts.OutputPath
-// (default ledgerdb-backup-<utc>.tar.gz in the working directory), in this
-// order: the bundle, db.yaml and the files of collections/ and migrations/ as
-// repo/<path> in walk order, the sidecar snapshot, and backup.json last, so
-// that its file list describes exactly the bytes archived. The sidecar is
-// snapshotted and the repository bundled into a private staging directory
-// first, then the archive is written whole.
+// Backup writes the archive of the repository the service is bound to at
+// opts.OutputPath (default ledgerdb-backup-<utc>.tar.gz in the working
+// directory), in this order: the bundle, db.yaml and the files of
+// collections/ and migrations/ as repo/<path> in walk order, the sidecar
+// snapshot, and backup.json last, so that its file list describes exactly
+// the bytes archived. The sidecar is snapshotted and the repository bundled
+// into a private staging directory first, then the archive is written whole.
 //
 // Requires: with opts.IncludeSidecar, a sidecar path and a snapshotter.
 // Guarantees: the clock is read once: backup.json and the result record that
 // time in UTC, the default name carries it to the second and the tar entries
-// to the nearest second. The archive appears at the output path complete or
-// not at all, and a previous archive there survives any failure; the staging
+// to the nearest second. backup.json records the bound path as
+// source_repo_path. The archive appears at the output path complete or not
+// at all, and a previous archive there survives any failure; the staging
 // directory is removed in every case.
-// Errors: paths.ErrRepoPathRequired (or "resolve repo path: <cause>"),
+// Errors: domain.ErrRepoPathRequired for a blank bound path,
 // ErrSidecarPathRequired and "sidecar snapshotter not configured", tested
 // in this order before anything is touched; "resolve output path: <cause>";
 // "create staging dir: <cause>"; "snapshot sidecar: <cause>"; the bundler's
@@ -62,9 +69,8 @@ func NewBackupService(bundler Bundler, snapshotter SidecarSnapshotter, files Bac
 // Time: O(R + B) | Space: O(f), where R is the size of the repository the
 // bundler reads, B the bytes archived (bundle, repository files, snapshot)
 // and f the number of archived files (backup.json lists them).
-func (s *BackupService) Backup(ctx context.Context, repoPath string, opts BackupOptions) (BackupResult, error) {
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
+func (s *BackupService) Backup(ctx context.Context, opts BackupOptions) (BackupResult, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return BackupResult{}, err
 	}
 	sidecarPath := strings.TrimSpace(opts.SidecarPath)
@@ -93,7 +99,7 @@ func (s *BackupService) Backup(ctx context.Context, repoPath string, opts Backup
 	}
 	defer removeStaging()
 
-	sources, err := s.stageSources(ctx, absRepoPath, stagingDir, opts.IncludeSidecar, sidecarPath)
+	sources, err := s.stageSources(ctx, stagingDir, opts.IncludeSidecar, sidecarPath)
 	if err != nil {
 		return BackupResult{}, err
 	}
@@ -105,7 +111,7 @@ func (s *BackupService) Backup(ctx context.Context, repoPath string, opts Backup
 	manifest := BackupManifest{
 		FormatVersion:   BackupFormatVersion,
 		CreatedAt:       now,
-		SourceRepoPath:  absRepoPath,
+		SourceRepoPath:  s.repoPath,
 		LedgerDBVersion: version,
 		IncludesSidecar: opts.IncludeSidecar,
 	}
@@ -126,19 +132,20 @@ func (s *BackupService) Backup(ctx context.Context, repoPath string, opts Backup
 }
 
 // stageSources produces everything the archive will contain, in archive
-// order: the bundle, the repository files, the sidecar snapshot. The sidecar
-// is snapshotted before the repository is bundled: main only moves forward,
-// so every commit the snapshot has indexed is then also in the bundle and the
-// pair stays usable together.
+// order: the bundle, the repository files, the sidecar snapshot, all of the
+// repository the ports are bound to. The sidecar is snapshotted before the
+// repository is bundled: main only moves forward, so every commit the
+// snapshot has indexed is then also in the bundle and the pair stays usable
+// together.
 //
-// Requires: repoPath is absolute; stagingDir is private to this backup; with
-// includeSidecar, a snapshotter and a non-blank sidecarPath.
+// Requires: stagingDir is private to this backup; with includeSidecar, a
+// snapshotter and a non-blank sidecarPath.
 // Errors: "snapshot sidecar: <cause>"; the bundler's error as it is; the
 // error of BackupFiles.RepoFiles as it is.
 //
 // Time: O(R + S + f) | Space: O(f), where R is the size of the repository,
 // S that of the sidecar and f the number of repository files.
-func (s *BackupService) stageSources(ctx context.Context, repoPath, stagingDir string, includeSidecar bool, sidecarPath string) ([]ArchiveSource, error) {
+func (s *BackupService) stageSources(ctx context.Context, stagingDir string, includeSidecar bool, sidecarPath string) ([]ArchiveSource, error) {
 	var sidecar *ArchiveSource
 	if includeSidecar {
 		snapshotPath := filepath.Join(stagingDir, "sidecar.db")
@@ -149,10 +156,10 @@ func (s *BackupService) stageSources(ctx context.Context, repoPath, stagingDir s
 	}
 
 	bundlePath := filepath.Join(stagingDir, BackupBundleName)
-	if err := s.bundler.Bundle(ctx, repoPath, bundlePath); err != nil {
+	if err := s.bundler.Bundle(ctx, bundlePath); err != nil {
 		return nil, err
 	}
-	repoFiles, err := s.files.RepoFiles(ctx, repoPath, repoArchiveRoots, repoEntryName)
+	repoFiles, err := s.files.RepoFiles(ctx, repoArchiveRoots, repoEntryName)
 	if err != nil {
 		return nil, err
 	}

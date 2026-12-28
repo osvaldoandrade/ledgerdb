@@ -29,7 +29,9 @@ const mainHash = "1111111111111111111111111111111111111111"
 // fakeInspector is a RepoInspector with scripted facts and errors. It
 // differs from charInspector of the characterization tests in two ways:
 // CommitsBehind fails for any head but mainHash, so a test notices a
-// sidecar lag measured from the wrong commit, and it records no call.
+// sidecar lag measured from the wrong commit, and it records no call. Like
+// the git adapter's, it stands for an inspector bound to the repository of
+// the service, so no call names one.
 //
 // Concurrency: Service calls it from the goroutine of Diagnose; each test
 // owns its inspector.
@@ -43,24 +45,24 @@ type fakeInspector struct {
 }
 
 // Inspect returns the scripted facts and their error.
-func (f *fakeInspector) Inspect(context.Context, string) (RepoFacts, error) {
+func (f *fakeInspector) Inspect(context.Context) (RepoFacts, error) {
 	return f.facts, f.inspectErr
 }
 
 // DetectFormat returns the scripted format facts and their error.
-func (f *fakeInspector) DetectFormat(context.Context, string) (FormatFacts, error) {
+func (f *fakeInspector) DetectFormat(context.Context) (FormatFacts, error) {
 	return f.format, f.formatErr
 }
 
 // Remote returns the scripted remote facts; it never fails.
-func (f *fakeInspector) Remote(context.Context, string, string) (RemoteFacts, error) {
+func (f *fakeInspector) Remote(context.Context, string) (RemoteFacts, error) {
 	return f.remote, nil
 }
 
 // CommitsBehind returns the scripted lag for a walk from mainHash, and an
 // error naming head for a walk from any other commit. A failed walk is
 // pinned by charInspector of the characterization tests.
-func (f *fakeInspector) CommitsBehind(_ context.Context, _ string, _ string, head string, _ int) (LagFacts, error) {
+func (f *fakeInspector) CommitsBehind(_ context.Context, _ string, head string, _ int) (LagFacts, error) {
 	if head != mainHash {
 		return LagFacts{}, errors.New("unexpected head " + head)
 	}
@@ -101,15 +103,15 @@ func checkByName(t *testing.T, report Report, name string) Check {
 	return Check{}
 }
 
-// diagnose runs a diagnosis with the fixed clock over a new temporary
-// directory, which the fakes never read, and fails the test when Diagnose
-// returns an error.
+// diagnose runs a diagnosis with the fixed clock by a service bound to a new
+// temporary directory, which the fakes never read, and fails the test when
+// Diagnose returns an error.
 //
 // Time: O(L·log L), plus one temporary directory | Space: O(L), where L is
 // the number of lock files the inspector reports.
 func diagnose(t *testing.T, inspector *fakeInspector, probe SidecarProbe, opts Options) Report {
 	t.Helper()
-	report, err := NewService(inspector, probe, fixedClock{}).Diagnose(context.Background(), t.TempDir(), opts)
+	report, err := NewService(t.TempDir(), inspector, probe, fixedClock{}).Diagnose(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}
@@ -263,16 +265,16 @@ func TestDiagnoseSidecarLag(t *testing.T) {
 }
 
 // TestDiagnoseFailsOnlyWhenRepositoryCannotBeInspected checks the two ways
-// Diagnose itself fails: a repository the inspector cannot inspect and an
-// empty path. Every other problem must become a check, so that `doctor`
-// still prints a report for a damaged repository.
+// Diagnose itself fails: a repository the inspector cannot inspect and a
+// service bound to an empty path. Every other problem must become a check,
+// so that `doctor` still prints a report for a damaged repository.
 func TestDiagnoseFailsOnlyWhenRepositoryCannotBeInspected(t *testing.T) {
 	inspector := healthy()
 	inspector.inspectErr = errors.New("not a git repository")
-	if _, err := NewService(inspector, nil, fixedClock{}).Diagnose(context.Background(), t.TempDir(), Options{}); err == nil {
+	if _, err := NewService(t.TempDir(), inspector, nil, fixedClock{}).Diagnose(context.Background(), Options{}); err == nil {
 		t.Fatal("expected an error")
 	}
-	if _, err := NewService(healthy(), nil, fixedClock{}).Diagnose(context.Background(), "", Options{}); err == nil {
+	if _, err := NewService("", healthy(), nil, fixedClock{}).Diagnose(context.Background(), Options{}); err == nil {
 		t.Fatal("expected an error for an empty path")
 	}
 }

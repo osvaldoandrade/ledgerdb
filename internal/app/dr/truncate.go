@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -44,9 +43,12 @@ var unixUnits = [...]struct {
 // an operator or a future history compaction to act on, and without an
 // executor the service can still produce a dry-run plan.
 //
+// Invariants: the lister, the store and the executor are bound to repoPath
+// too; the composition root builds them from the path the driver resolved.
 // Concurrency: the fields are set by NewTruncateService and never change, so
 // Truncate may run from several goroutines at once when the ports allow it.
 type TruncateService struct {
+	repoPath string
 	lister   TruncateStreamLister
 	store    TruncateReadStore
 	decoder  TruncateDecoder
@@ -54,53 +56,55 @@ type TruncateService struct {
 	executor TruncateExecutor // nil: only dry runs succeed
 }
 
-// NewTruncateService builds a TruncateService over its ports. executor may
-// be nil when only dry runs are needed.
+// NewTruncateService builds a TruncateService bound to the repository at
+// repoPath, over ports bound to the same repository. A blank repoPath is
+// kept as it is and refused by Truncate. executor may be nil when only dry
+// runs are needed.
 //
 // Why no stream layout: a truncate names streams by path and filters a
 // collection by the prefix documents/<collection>/, which both layouts
 // share.
 func NewTruncateService(
+	repoPath string,
 	lister TruncateStreamLister,
 	store TruncateReadStore,
 	decoder TruncateDecoder,
 	hasher TruncateHasher,
 	executor TruncateExecutor,
 ) *TruncateService {
-	return &TruncateService{lister: lister, store: store, decoder: decoder, hasher: hasher, executor: executor}
+	return &TruncateService{repoPath: repoPath, lister: lister, store: store, decoder: decoder, hasher: hasher, executor: executor}
 }
 
-// Truncate plans the truncation of the history of the repository at
-// repoPath older than opts.Before, limited to opts.Collection when it is
-// set, and unless opts.DryRun has the executor record the plan.
+// Truncate plans the truncation of the history of the repository the
+// service is bound to older than opts.Before, limited to opts.Collection
+// when it is set, and unless opts.DryRun has the executor record the plan.
 //
 // Requires: opts.Before, and opts.Yes outside a dry run.
 // Guarantees: no transaction is removed and main never moves; a dry run
 // calls no executor. The plan lists only the streams that would drop a
 // transaction, sorted by path.
 // Errors: ErrTruncateThresholdRequired, ErrTruncateConfirmation and
-// paths.ErrRepoPathRequired, tested in this order before any port is
-// called; the errors of buildPlan; "truncate executor not configured" when
-// the plan must be recorded without an executor, and the executor's error as
-// it is, both with the result holding the plan. Every other error comes
-// with a zero result.
+// domain.ErrRepoPathRequired for a blank bound path, tested in this order
+// before any port is called; the errors of buildPlan; "truncate executor not
+// configured" when the plan must be recorded without an executor, and the
+// executor's error as it is, both with the result holding the plan. Every
+// other error comes with a zero result.
 // Concurrency: see TruncateService; the streams are planned one at a time.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), where S is the number of
 // streams listed, b the size of the transactions of one planned stream, B
 // the largest b and P the number of streams in the plan.
-func (s *TruncateService) Truncate(ctx context.Context, repoPath string, opts TruncateOptions) (TruncateResult, error) {
+func (s *TruncateService) Truncate(ctx context.Context, opts TruncateOptions) (TruncateResult, error) {
 	if strings.TrimSpace(opts.Before) == "" {
 		return TruncateResult{}, ErrTruncateThresholdRequired
 	}
 	if !opts.DryRun && !opts.Yes {
 		return TruncateResult{}, ErrTruncateConfirmation
 	}
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return TruncateResult{}, err
 	}
-	plan, err := s.buildPlan(ctx, absRepoPath, opts)
+	plan, err := s.buildPlan(ctx, opts)
 	if err != nil {
 		return TruncateResult{}, err
 	}
@@ -112,7 +116,7 @@ func (s *TruncateService) Truncate(ctx context.Context, repoPath string, opts Tr
 	case s.executor == nil:
 		return result, errors.New("truncate executor not configured")
 	}
-	exec, err := s.executor.Truncate(ctx, absRepoPath, plan, opts)
+	exec, err := s.executor.Truncate(ctx, plan, opts)
 	if err != nil {
 		return result, err
 	}
@@ -120,11 +124,9 @@ func (s *TruncateService) Truncate(ctx context.Context, repoPath string, opts Tr
 	return result, nil
 }
 
-// buildPlan plans every stream of the repository at repoPath, in the
-// lister's order, and keeps the plans that drop at least one transaction,
-// sorted by stream path.
+// buildPlan plans every stream the lister names, in its order, and keeps the
+// plans that drop at least one transaction, sorted by stream path.
 //
-// Requires: repoPath is absolute.
 // Errors: those of parseThreshold for opts.Before; the lister's error as it
 // is; ErrInvalidThreshold, "invalid collection name", for an invalid
 // opts.Collection, checked only after the listing, as it always has been;
@@ -133,12 +135,12 @@ func (s *TruncateService) Truncate(ctx context.Context, repoPath string, opts Tr
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), with S, b, B and P as in
 // Truncate.
-func (s *TruncateService) buildPlan(ctx context.Context, repoPath string, opts TruncateOptions) (TruncatePlan, error) {
+func (s *TruncateService) buildPlan(ctx context.Context, opts TruncateOptions) (TruncatePlan, error) {
 	thresholdTs, thresholdTxID, err := parseThreshold(opts.Before)
 	if err != nil {
 		return TruncatePlan{}, err
 	}
-	streams, err := s.lister.ListDocStreams(ctx, repoPath)
+	streams, err := s.lister.ListDocStreams(ctx)
 	if err != nil {
 		return TruncatePlan{}, err
 	}
@@ -159,7 +161,7 @@ func (s *TruncateService) buildPlan(ctx context.Context, repoPath string, opts T
 		if prefix != "" && !strings.HasPrefix(streamPath+"/", prefix) {
 			continue
 		}
-		streamPlan, err := s.planStream(ctx, repoPath, streamPath, thresholdTs, thresholdTxID)
+		streamPlan, err := s.planStream(ctx, streamPath, thresholdTs, thresholdTxID)
 		if err != nil {
 			return TruncatePlan{}, err
 		}
@@ -175,8 +177,8 @@ func (s *TruncateService) buildPlan(ctx context.Context, repoPath string, opts T
 // oldest one at or after the threshold to the head are kept (the head alone
 // when no older one is at or after it), and those before them dropped.
 //
-// Requires: repoPath is absolute; the threshold is thresholdTxID when it is
-// set, thresholdTs otherwise.
+// Requires: the threshold is thresholdTxID when it is set, thresholdTs
+// otherwise.
 // Guarantees: a stream without HEAD, or whose root is at or after the
 // threshold, drops nothing. NewBaseHash names the first kept transaction
 // only when something is dropped and that transaction carries the whole
@@ -190,15 +192,15 @@ func (s *TruncateService) buildPlan(ctx context.Context, repoPath string, opts T
 //
 // Time: O(b + t) | Space: O(b), where b is the size of the stream's
 // transactions and t their number.
-func (s *TruncateService) planStream(ctx context.Context, repoPath, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
-	head, err := s.store.LoadStreamHead(ctx, repoPath, streamPath)
+func (s *TruncateService) planStream(ctx context.Context, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
+	head, err := s.store.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
 	if head == "" {
 		return TruncateStreamPlan{StreamPath: streamPath}, nil
 	}
-	blobs, err := s.store.LoadStreamTxs(ctx, repoPath, streamPath)
+	blobs, err := s.store.LoadStreamTxs(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}

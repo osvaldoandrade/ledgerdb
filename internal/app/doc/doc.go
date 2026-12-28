@@ -24,7 +24,9 @@
 // JSON, TxV3, JSON Patch, SHA-256), the clock, the id generator and the
 // schema validator are reached through the ports of ports.go and schema.go,
 // which the composition roots fill with the adapters of internal/infra;
-// tests fill them with fakes.
+// tests fill them with fakes. A service is bound to one repository: its
+// constructor takes the path the driver resolved once, its stores are bound
+// to the same repository, and no method or port takes a repository path.
 //
 // Errors: the sentinels of errors.go and cursor.go can be matched with
 // errors.Is. The CLI prints their texts and maps them to exit codes, and the

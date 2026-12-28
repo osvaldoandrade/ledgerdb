@@ -28,6 +28,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // synthState is the complete set of documents of a synthetic commit:
@@ -64,7 +65,8 @@ type synthTx struct {
 }
 
 // newSynthRepo creates an empty repository in a temporary directory (Init
-// through a store of testRuntime) for synthetic commits in layout. The
+// through a store of testRuntime bound to it) for synthetic commits in
+// layout. The
 // handle testRuntime caches for it is dropped at cleanup. Fails the test
 // with t.Fatalf when Init fails.
 //
@@ -72,7 +74,7 @@ type synthTx struct {
 func newSynthRepo(t testing.TB, layout domain.StreamLayout) *synthRepo {
 	t.Helper()
 	dir := t.TempDir()
-	if err := NewStore().Init(context.Background(), dir); err != nil {
+	if err := NewStore(dir).Init(context.Background()); err != nil {
 		t.Fatalf("init repo: %v", err)
 	}
 	// Release the handle the test runtime caches (and its object cache) with
@@ -340,7 +342,7 @@ type collectedBatch struct {
 }
 
 // collectStateBatches runs StateTxsSince on repoPath from state with limits,
-// through a store of testRuntime, and returns its result, every batch it
+// through a store of testRuntime bound to it, and returns its result, every batch it
 // delivered and the decoded transaction of every path.
 //
 // The callback checks that the handle is free while it runs
@@ -355,7 +357,7 @@ func collectStateBatches(t *testing.T, repoPath string, state indexapp.State, li
 	t.Helper()
 	var batches []collectedBatch
 	txs := make(map[string]domain.Transaction)
-	result, err := NewStore().StateTxsSince(context.Background(), repoPath, state, limits, func(batch indexapp.StateBatch) error {
+	result, err := NewStore(repoPath).StateTxsSince(context.Background(), state, limits, func(batch indexapp.StateBatch) error {
 		assertRepoUnlocked(t, repoPath)
 		collected := collectedBatch{last: batch.Last}
 		for _, item := range batch.Txs {
@@ -530,7 +532,7 @@ func TestStateTxsSinceSetupErrorsComeBeforeAnyBatch(t *testing.T) {
 	}
 
 	empty := newSynthRepo(t, domain.StreamLayoutSharded)
-	result, err := NewStore().StateTxsSince(ctx, empty.path, indexapp.State{}, indexapp.BatchLimits{}, fail)
+	result, err := NewStore(empty.path).StateTxsSince(ctx, indexapp.State{}, indexapp.BatchLimits{}, fail)
 	if err != nil || result != (indexapp.StateTxsResult{}) {
 		t.Fatalf("a repository without main has nothing to index, got %+v (%v)", result, err)
 	}
@@ -538,7 +540,7 @@ func TestStateTxsSinceSetupErrorsComeBeforeAnyBatch(t *testing.T) {
 	repo := newSynthRepo(t, domain.StreamLayoutSharded)
 	repo.commit(usersState(3, func(int) string { return `{}` }))
 	missing := indexapp.State{LastCommit: strings.Repeat("cd", 20)}
-	if _, err := NewStore().StateTxsSince(ctx, repo.path, missing, indexapp.BatchLimits{}, fail); !errors.Is(err, indexapp.ErrCommitNotFound) {
+	if _, err := NewStore(repo.path).StateTxsSince(ctx, missing, indexapp.BatchLimits{}, fail); !errors.Is(err, indexapp.ErrCommitNotFound) {
 		t.Fatalf("expected ErrCommitNotFound, got %v", err)
 	}
 
@@ -547,7 +549,7 @@ func TestStateTxsSinceSetupErrorsComeBeforeAnyBatch(t *testing.T) {
 	root := newSynthTree()
 	root.add("documents/readme.txt", blobFor(t, mem, "hi"))
 	noState.commitTree(mem, root)
-	if _, err := NewStore().StateTxsSince(ctx, noState.path, indexapp.State{}, indexapp.BatchLimits{}, fail); !errors.Is(err, indexapp.ErrStateUnavailable) {
+	if _, err := NewStore(noState.path).StateTxsSince(ctx, indexapp.State{}, indexapp.BatchLimits{}, fail); !errors.Is(err, indexapp.ErrStateUnavailable) {
 		t.Fatalf("expected ErrStateUnavailable, got %v", err)
 	}
 }
@@ -561,7 +563,7 @@ func TestStateTxsSinceStopsOnCallbackError(t *testing.T) {
 	repo.commit(usersState(10, func(int) string { return `{}` }))
 	stop := errors.New("stop")
 	calls := 0
-	_, err := NewStore().StateTxsSince(context.Background(), repo.path, indexapp.State{}, indexapp.BatchLimits{MaxTxs: 3}, func(indexapp.StateBatch) error {
+	_, err := NewStore(repo.path).StateTxsSince(context.Background(), indexapp.State{}, indexapp.BatchLimits{MaxTxs: 3}, func(indexapp.StateBatch) error {
 		calls++
 		return stop
 	})
@@ -651,12 +653,13 @@ func (c *countingTx) Commit() error {
 	return nil
 }
 
-// newIndexService returns the sidecar sync use case with the real codecs,
-// reading commits and state from a store of testRuntime and writing to
-// store; specs, when not nil, gives the index specs of the collections.
-func newIndexService(store indexapp.Store, specs indexapp.IndexSpecReader) *indexapp.SyncService {
-	source := NewStore()
-	service := indexapp.NewSyncService(source, source, store, canonicaljson.Canonicalizer{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{})
+// newIndexService returns the sidecar sync use case with the real codecs and
+// the wall clock, reading commits and state from a store of testRuntime
+// bound to repoPath and writing to store; specs, when not nil, gives the
+// index specs of the collections.
+func newIndexService(repoPath string, store indexapp.Store, specs indexapp.IndexSpecReader) *indexapp.SyncService {
+	source := NewStore(repoPath)
+	service := indexapp.NewSyncService(source, source, store, canonicaljson.Canonicalizer{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{})
 	if specs != nil {
 		service.WithIndexSpecReader(specs)
 	}
@@ -698,10 +701,10 @@ func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
 	}
 	defer func() { _ = sqlite.Close() }()
 	store := &indexTestCountingStore{Store: sqlite}
-	service := newIndexService(store, nil)
+	service := newIndexService(repo.path, store, nil)
 	opts := indexapp.SyncOptions{Mode: indexapp.ModeState}
 
-	result, err := service.Sync(ctx, repo.path, opts)
+	result, err := service.Sync(ctx, opts)
 	if err != nil {
 		t.Fatalf("initial sync: %v", err)
 	}
@@ -724,7 +727,7 @@ func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
 	}
 	second := repo.commit(state)
 	store.failCommitAt = store.commits + 2
-	if _, err := service.Sync(ctx, repo.path, opts); err == nil {
+	if _, err := service.Sync(ctx, opts); err == nil {
 		t.Fatal("expected the injected crash")
 	}
 	indexed, err := sqlite.GetState(ctx)
@@ -737,7 +740,7 @@ func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
 	}
 
 	store.failCommitAt = 0
-	result, err = service.Sync(ctx, repo.path, opts)
+	result, err = service.Sync(ctx, opts)
 	if err != nil {
 		t.Fatalf("resync: %v", err)
 	}
@@ -794,10 +797,10 @@ func TestIndexSyncRecordsUniqueViolationsInsteadOfFailing(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	defer func() { _ = sqlite.Close() }()
-	service := newIndexService(sqlite, NewStore())
+	service := newIndexService(repo.path, sqlite, NewStore(repo.path))
 	opts := indexapp.SyncOptions{Mode: indexapp.ModeState}
 
-	result, err := service.Sync(ctx, repo.path, opts)
+	result, err := service.Sync(ctx, opts)
 	if err != nil {
 		t.Fatalf("a duplicate must not block the sync: %v", err)
 	}
@@ -814,7 +817,7 @@ func TestIndexSyncRecordsUniqueViolationsInsteadOfFailing(t *testing.T) {
 
 	state["users"]["u2"] = `{"email":"c@x"}`
 	repo.commit(state)
-	result, err = service.Sync(ctx, repo.path, opts)
+	result, err = service.Sync(ctx, opts)
 	if err != nil {
 		t.Fatalf("second sync: %v", err)
 	}

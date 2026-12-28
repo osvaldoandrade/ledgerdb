@@ -21,12 +21,16 @@
 //
 // The package does no I/O itself: git and the codecs are reached through the
 // ports of ports.go, which the composition roots fill with the git adapter
-// (internal/infra/gitrepo) and the codecs of internal/infra.
+// (internal/infra/gitrepo) and the codecs of internal/infra. A VerifyService
+// is bound to one repository, the path NewVerifyService takes first, which
+// the driver resolved (for a restore, the composition root binds one to each
+// target); its stores are bound to the same repository.
 //
-// Concurrency: a VerifyService holds only the ports it was built with and
-// never changes them, so it is safe for concurrent use whenever its ports
-// are. Each Verify call owns a pool of worker goroutines that decode, hash
-// and replay streams while the scan reads the next ones; the pool has ended
-// when Verify returns. Every function that is not a method reads only its
-// arguments and the package's read-only table, so any goroutine may call it.
+// Concurrency: a VerifyService holds only its repository path and the ports
+// it was built with and never changes them, so it is safe for concurrent use
+// whenever its ports are. Each Verify call owns a pool of worker goroutines
+// that decode, hash and replay streams while the scan reads the next ones;
+// the pool has ended when Verify returns. Every function that is not a
+// method reads only its arguments and the package's read-only table, so any
+// goroutine may call it.
 package integrity

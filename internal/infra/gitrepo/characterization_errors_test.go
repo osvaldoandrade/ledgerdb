@@ -36,62 +36,62 @@ const (
 )
 
 // charStoreCalls are the calls that open the repository through the handle
-// cache or, for the network operations, through a handle of their own. None
-// of them needs the git program to find out that there is no repository.
+// cache or, for the network operations, through a handle of their own. Each
+// binds a store, or an inspector, of testRuntime to the path it is given,
+// as a composition root does. None of them needs the git program to find
+// out that there is no repository.
 func charStoreCalls() []charCall {
 	ctx := context.Background()
-	store := NewStore()
-	inspector := testRuntime.NewInspector()
 	const stream = "documents/users/DOC_x"
 	return []charCall{
-		{"LoadStreamHead", func(p string) error { _, err := store.LoadStreamHead(ctx, p, stream); return err }},
-		{"LoadHeadTx", func(p string) error { _, err := store.LoadHeadTx(ctx, p, stream); return err }},
-		{"LoadStreamTxs", func(p string) error { _, err := store.LoadStreamTxs(ctx, p, stream); return err }},
+		{"LoadStreamHead", func(p string) error { _, err := NewStore(p).LoadStreamHead(ctx, stream); return err }},
+		{"LoadHeadTx", func(p string) error { _, err := NewStore(p).LoadHeadTx(ctx, stream); return err }},
+		{"LoadStreamTxs", func(p string) error { _, err := NewStore(p).LoadStreamTxs(ctx, stream); return err }},
 		{"WalkStreamTxs", func(p string) error {
-			return store.WalkStreamTxs(ctx, p, stream, doc.WalkOptions{}, func(doc.TxBlob) (bool, error) { return false, nil })
+			return NewStore(p).WalkStreamTxs(ctx, stream, doc.WalkOptions{}, func(doc.TxBlob) (bool, error) { return false, nil })
 		}},
-		{"ListDocStreams", func(p string) error { _, err := store.ListDocStreams(ctx, p); return err }},
+		{"ListDocStreams", func(p string) error { _, err := NewStore(p).ListDocStreams(ctx); return err }},
 		{"ScanStreams", func(p string) error {
-			_, err := store.ScanStreams(ctx, p, integrityapp.ScanOptions{}, func(integrityapp.StreamData) error { return nil })
+			_, err := NewStore(p).ScanStreams(ctx, integrityapp.ScanOptions{}, func(integrityapp.StreamData) error { return nil })
 			return err
 		}},
 		{"PutTx", func(p string) error {
-			_, err := store.PutTx(ctx, doc.TxWrite{RepoPath: p, StreamPath: stream, TxBytes: []byte("tx"), Tx: domain.Transaction{TxID: "01CHAR", Timestamp: 1, Op: domain.TxOpPut}})
+			_, err := NewStore(p).PutTx(ctx, doc.TxWrite{StreamPath: stream, TxBytes: []byte("tx"), Tx: domain.Transaction{TxID: "01CHAR", Timestamp: 1, Op: domain.TxOpPut}})
 			return err
 		}},
-		{"LoadStatus", func(p string) error { _, err := store.LoadStatus(ctx, p); return err }},
-		{"ReadBlob", func(p string) error { _, err := store.ReadBlob(ctx, p, charHashA); return err }},
-		{"SetRemote", func(p string) error { return store.SetRemote(ctx, p, "origin", "/somewhere/else.git") }},
-		{"RunGC", func(p string) error { return store.RunGC(ctx, p, "") }},
-		{"Fetch", func(p string) error { return store.Fetch(ctx, p) }},
-		{"Push", func(p string) error { return store.Push(ctx, p) }},
-		{"Sync", func(p string) error { _, err := store.Sync(ctx, p, domain.SyncOptions{}); return err }},
-		{"ReadLedgerRef", func(p string) error { _, err := store.ReadLedgerRef(ctx, p, "refs/ledgerdb/verified"); return err }},
+		{"LoadStatus", func(p string) error { _, err := NewStore(p).LoadStatus(ctx); return err }},
+		{"ReadBlob", func(p string) error { _, err := NewStore(p).ReadBlob(ctx, charHashA); return err }},
+		{"SetRemote", func(p string) error { return NewStore(p).SetRemote(ctx, "origin", "/somewhere/else.git") }},
+		{"RunGC", func(p string) error { return NewStore(p).RunGC(ctx, "") }},
+		{"Fetch", func(p string) error { return NewStore(p).Fetch(ctx) }},
+		{"Push", func(p string) error { return NewStore(p).Push(ctx) }},
+		{"Sync", func(p string) error { _, err := NewStore(p).Sync(ctx, domain.SyncOptions{}); return err }},
+		{"ReadLedgerRef", func(p string) error { _, err := NewStore(p).ReadLedgerRef(ctx, "refs/ledgerdb/verified"); return err }},
 		{"UpdateLedgerRef", func(p string) error {
-			_, err := store.UpdateLedgerRef(ctx, p, "refs/ledgerdb/verified", "", charHashA)
+			_, err := NewStore(p).UpdateLedgerRef(ctx, "refs/ledgerdb/verified", "", charHashA)
 			return err
 		}},
-		{"ListCommitHashes", func(p string) error { _, err := store.ListCommitHashes(ctx, p, ""); return err }},
-		{"CommitTxs", func(p string) error { _, err := store.CommitTxs(ctx, p, charHashA); return err }},
+		{"ListCommitHashes", func(p string) error { _, err := NewStore(p).ListCommitHashes(ctx, ""); return err }},
+		{"CommitTxs", func(p string) error { _, err := NewStore(p).CommitTxs(ctx, charHashA); return err }},
 		{"commitTxsForRoot(state)", func(p string) error {
-			_, err := store.commitTxsForRoot(ctx, p, charHashA, domain.StateRoot)
+			_, err := NewStore(p).commitTxsForRoot(ctx, charHashA, domain.StateRoot)
 			return err
 		}},
 		{"StateTxsSince", func(p string) error {
-			_, err := store.StateTxsSince(ctx, p, indexapp.State{}, indexapp.BatchLimits{}, func(indexapp.StateBatch) error { return nil })
+			_, err := NewStore(p).StateTxsSince(ctx, indexapp.State{}, indexapp.BatchLimits{}, func(indexapp.StateBatch) error { return nil })
 			return err
 		}},
-		{"ResolveRefHash", func(p string) error { _, err := store.ResolveRefHash(ctx, p, "HEAD"); return err }},
-		{"CommitsInRange", func(p string) error { _, err := store.CommitsInRange(ctx, p, "", charHashA); return err }},
-		{"CollectCommitTxs", func(p string) error { _, err := store.CollectCommitTxs(ctx, p, charHashA); return err }},
+		{"ResolveRefHash", func(p string) error { _, err := NewStore(p).ResolveRefHash(ctx, "HEAD"); return err }},
+		{"CommitsInRange", func(p string) error { _, err := NewStore(p).CommitsInRange(ctx, "", charHashA); return err }},
+		{"CollectCommitTxs", func(p string) error { _, err := NewStore(p).CollectCommitTxs(ctx, charHashA); return err }},
 		{"AheadBehind", func(p string) error {
-			_, _, err := store.AheadBehind(ctx, p, "refs/heads/main", "refs/remotes/origin/main")
+			_, _, err := NewStore(p).AheadBehind(ctx, "refs/heads/main", "refs/remotes/origin/main")
 			return err
 		}},
 		{"DetectStreamFormat", func(p string) error { _, err := testRuntime.DetectStreamFormat(ctx, p); return err }},
-		{"Inspector.DetectFormat", func(p string) error { _, err := inspector.DetectFormat(ctx, p); return err }},
+		{"Inspector.DetectFormat", func(p string) error { _, err := testRuntime.NewInspector(p).DetectFormat(ctx); return err }},
 		{"Inspector.CommitsBehind", func(p string) error {
-			_, err := inspector.CommitsBehind(ctx, p, charHashA, charHashB, 10)
+			_, err := testRuntime.NewInspector(p).CommitsBehind(ctx, charHashA, charHashB, 10)
 			return err
 		}},
 	}
@@ -99,25 +99,30 @@ func charStoreCalls() []charCall {
 
 // charGitDirCalls are the calls that resolve the git directory themselves,
 // without a go-git handle: maintenance, the doctor's inspection and
-// ReadMainHead. The Maintainer methods that run git check the directory
-// before they look for the program.
+// ReadMainHead. Each binds a maintainer, or an inspector, of testRuntime to
+// the path it is given. The Maintainer methods that run git check the
+// directory before they look for the program.
 func charGitDirCalls() []charCall {
 	ctx := context.Background()
-	maintainer := testRuntime.NewMaintainer()
-	inspector := testRuntime.NewInspector()
 	return []charCall{
 		{"ReadMainHead", func(p string) error { _, err := ReadMainHead(p); return err }},
-		{"Maintainer.LockExclusive", func(p string) error { _, err := maintainer.LockExclusive(ctx, p, time.Millisecond); return err }},
-		{"Maintainer.ObjectStats", func(p string) error { _, err := maintainer.ObjectStats(ctx, p); return err }},
-		{"Maintainer.PackRefs", func(p string) error { return maintainer.PackRefs(ctx, p) }},
-		{"Maintainer.ExpireReflogs", func(p string) error { return maintainer.ExpireReflogs(ctx, p, "90.days.ago") }},
-		{"Maintainer.PruneLoose", func(p string) error { return maintainer.PruneLoose(ctx, p, "2.weeks.ago") }},
-		{"Maintainer.CheckConnectivity", func(p string) error { _, err := maintainer.CheckConnectivity(ctx, p); return err }},
-		{"Maintainer.RemoveOrphanPacks", func(p string) error { _, err := maintainer.RemoveOrphanPacks(ctx, p, time.Hour); return err }},
-		{"Maintainer.ReadRecord", func(p string) error { _, _, err := maintainer.ReadRecord(ctx, p); return err }},
-		{"Maintainer.WriteRecord", func(p string) error { return maintainer.WriteRecord(ctx, p, maintenanceapp.Record{}) }},
-		{"Inspector.Inspect", func(p string) error { _, err := inspector.Inspect(ctx, p); return err }},
-		{"Inspector.Remote", func(p string) error { _, err := inspector.Remote(ctx, p, ""); return err }},
+		{"Maintainer.LockExclusive", func(p string) error {
+			_, err := testRuntime.NewMaintainer(p).LockExclusive(ctx, time.Millisecond)
+			return err
+		}},
+		{"Maintainer.ObjectStats", func(p string) error { _, err := testRuntime.NewMaintainer(p).ObjectStats(ctx); return err }},
+		{"Maintainer.PackRefs", func(p string) error { return testRuntime.NewMaintainer(p).PackRefs(ctx) }},
+		{"Maintainer.ExpireReflogs", func(p string) error { return testRuntime.NewMaintainer(p).ExpireReflogs(ctx, "90.days.ago") }},
+		{"Maintainer.PruneLoose", func(p string) error { return testRuntime.NewMaintainer(p).PruneLoose(ctx, "2.weeks.ago") }},
+		{"Maintainer.CheckConnectivity", func(p string) error { _, err := testRuntime.NewMaintainer(p).CheckConnectivity(ctx); return err }},
+		{"Maintainer.RemoveOrphanPacks", func(p string) error {
+			_, err := testRuntime.NewMaintainer(p).RemoveOrphanPacks(ctx, time.Hour)
+			return err
+		}},
+		{"Maintainer.ReadRecord", func(p string) error { _, _, err := testRuntime.NewMaintainer(p).ReadRecord(ctx); return err }},
+		{"Maintainer.WriteRecord", func(p string) error { return testRuntime.NewMaintainer(p).WriteRecord(ctx, maintenanceapp.Record{}) }},
+		{"Inspector.Inspect", func(p string) error { _, err := testRuntime.NewInspector(p).Inspect(ctx); return err }},
+		{"Inspector.Remote", func(p string) error { _, err := testRuntime.NewInspector(p).Remote(ctx, ""); return err }},
 	}
 }
 
@@ -163,11 +168,11 @@ func TestCharacterizationMissingRepositoryErrors(t *testing.T) {
 	charEqualStrings(t, "directory the calls ran on", charListing(t, root), []string{"empty/"})
 
 	// Two calls answer without looking for a repository at all.
-	store := NewStore()
-	if size, err := store.RepoDiskBytes(context.Background(), missing); err != nil || size != 0 {
+	store := NewStore(missing)
+	if size, err := store.RepoDiskBytes(context.Background()); err != nil || size != 0 {
 		t.Errorf("RepoDiskBytes of a missing path = %d, %v; want 0 and no error", size, err)
 	}
-	if err := store.SetRemote(context.Background(), missing, "origin", "  "); err != nil {
+	if err := store.SetRemote(context.Background(), "origin", "  "); err != nil {
 		t.Errorf("SetRemote with an empty URL on a missing path: %v; want nothing done and no error", err)
 	}
 
@@ -202,18 +207,17 @@ func TestCharacterizationMissingRepositoryErrors(t *testing.T) {
 // commits "read main ref: reference not found".
 func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 	ctx := context.Background()
-	store := NewStore()
 	plan, options := dr.TruncatePlan{}, dr.TruncateOptions{Yes: true}
 
 	notARepository := t.TempDir()
-	_, err := store.Truncate(ctx, notARepository, plan, options)
+	_, err := NewStore(notARepository).Truncate(ctx, plan, options)
 	if err == nil || err.Error() != "open git repo: repository does not exist" || !errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("Truncate of a directory that is not a repository: %v", err)
 	}
 	charEqualStrings(t, "directory that is not a repository, after Truncate", charListing(t, notARepository), []string{"ledgerdb.lock"})
 
 	missing := filepath.Join(t.TempDir(), "missing")
-	_, err = store.Truncate(ctx, missing, plan, options)
+	_, err = NewStore(missing).Truncate(ctx, plan, options)
 	if !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "open repository lock: ") || errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("Truncate of a missing path: %v", err)
 	}
@@ -223,14 +227,14 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 
 	workDir := t.TempDir()
 	t.Chdir(workDir)
-	_, err = store.Truncate(ctx, "", plan, options)
+	_, err = NewStore("").Truncate(ctx, plan, options)
 	if err == nil || err.Error() != "open git repo: empty path" {
 		t.Fatalf("Truncate of an empty path: %v", err)
 	}
 	charEqualStrings(t, "working directory after Truncate of an empty path", charListing(t, workDir), []string{"ledgerdb.lock"})
 
 	emptyRepo := newBareRepo(t)
-	_, err = store.Truncate(ctx, emptyRepo, plan, options)
+	_, err = NewStore(emptyRepo).Truncate(ctx, plan, options)
 	if err == nil || err.Error() != "read main ref: reference not found" || !errors.Is(err, plumbing.ErrReferenceNotFound) {
 		t.Fatalf("Truncate of a repository without commits: %v", err)
 	}
@@ -253,42 +257,42 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 	const absent = "documents/users/DOC_absent"
 	visitNothing := func(doc.TxBlob) (bool, error) { return false, nil }
 
-	check := func(t *testing.T, store *Store, repo string) {
+	check := func(t *testing.T, store *Store) {
 		t.Helper()
-		if head, err := store.LoadStreamHead(ctx, repo, absent); err != nil || head != "" {
+		if head, err := store.LoadStreamHead(ctx, absent); err != nil || head != "" {
 			t.Errorf("LoadStreamHead = %q, %v; want \"\" and no error", head, err)
 		}
-		if blob, err := store.LoadHeadTx(ctx, repo, absent); err != doc.ErrDocNotFound || blob.Path != "" || blob.Bytes != nil {
+		if blob, err := store.LoadHeadTx(ctx, absent); err != doc.ErrDocNotFound || blob.Path != "" || blob.Bytes != nil {
 			t.Errorf("LoadHeadTx = %+v, %v; want doc.ErrDocNotFound itself", blob, err)
 		}
-		if blobs, err := store.LoadStreamTxs(ctx, repo, absent); err != doc.ErrDocNotFound || blobs != nil {
+		if blobs, err := store.LoadStreamTxs(ctx, absent); err != doc.ErrDocNotFound || blobs != nil {
 			t.Errorf("LoadStreamTxs = %v, %v; want doc.ErrDocNotFound itself", blobs, err)
 		}
-		if err := store.WalkStreamTxs(ctx, repo, absent, doc.WalkOptions{}, visitNothing); err != doc.ErrDocNotFound {
+		if err := store.WalkStreamTxs(ctx, absent, doc.WalkOptions{}, visitNothing); err != doc.ErrDocNotFound {
 			t.Errorf("WalkStreamTxs: %v; want doc.ErrDocNotFound itself", err)
 		}
 	}
 
 	t.Run("repository without commits", func(t *testing.T) {
 		store, repo := charRepoWithDocs(t)
-		check(t, store, repo)
-		if streams, err := store.ListDocStreams(ctx, repo); err != nil || streams != nil {
+		check(t, store)
+		if streams, err := store.ListDocStreams(ctx); err != nil || streams != nil {
 			t.Errorf("ListDocStreams = %v, %v; want nil", streams, err)
 		}
-		if commits, err := store.ListCommitHashes(ctx, repo, charHashA); err != nil || commits != nil {
+		if commits, err := store.ListCommitHashes(ctx, charHashA); err != nil || commits != nil {
 			t.Errorf("ListCommitHashes since an unknown commit = %v, %v; want nil: there is no history to look in", commits, err)
 		}
 		if head, err := ReadMainHead(repo); err != nil || head != "" {
 			t.Errorf("ReadMainHead = %q, %v", head, err)
 		}
-		if ahead, behind, err := store.AheadBehind(ctx, repo, "refs/heads/main", "refs/remotes/origin/main"); err != nil || ahead != 0 || behind != 0 {
+		if ahead, behind, err := store.AheadBehind(ctx, "refs/heads/main", "refs/remotes/origin/main"); err != nil || ahead != 0 || behind != 0 {
 			t.Errorf("AheadBehind of missing refs = %d, %d, %v; want zeros and no error", ahead, behind, err)
 		}
-		_, err := store.ResolveRefHash(ctx, repo, "HEAD")
+		_, err := store.ResolveRefHash(ctx, "HEAD")
 		if err == nil || err.Error() != "resolve HEAD: reference not found" || !errors.Is(err, plumbing.ErrReferenceNotFound) {
 			t.Errorf("ResolveRefHash(HEAD): %v", err)
 		}
-		_, err = store.StateTxsSince(ctx, repo, indexapp.State{}, indexapp.BatchLimits{}, func(indexapp.StateBatch) error {
+		_, err = store.StateTxsSince(ctx, indexapp.State{}, indexapp.BatchLimits{}, func(indexapp.StateBatch) error {
 			t.Error("StateTxsSince called back for a repository without commits")
 			return nil
 		})
@@ -300,43 +304,43 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 	t.Run("repository with other documents", func(t *testing.T) {
 		store, repo := charRepoWithDocs(t, "a")
 		main := charReadMain(t, repo)
-		check(t, store, repo)
+		check(t, store)
 
-		if err := store.WalkStreamTxs(ctx, repo, absent, doc.WalkOptions{From: "../escape"}, visitNothing); err == nil || err.Error() != `invalid walk start "../escape"` {
+		if err := store.WalkStreamTxs(ctx, absent, doc.WalkOptions{From: "../escape"}, visitNothing); err == nil || err.Error() != `invalid walk start "../escape"` {
 			t.Errorf("WalkStreamTxs from a name with a slash: %v", err)
 		}
-		if _, err := store.ReadBlob(ctx, repo, "not-a-hash"); err != inspectapp.ErrInvalidHash {
+		if _, err := store.ReadBlob(ctx, "not-a-hash"); err != inspectapp.ErrInvalidHash {
 			t.Errorf("ReadBlob of a malformed id: %v; want inspect.ErrInvalidHash itself", err)
 		}
 		// An id that names nothing, and ids that name a commit and a tree:
 		// only blobs are found.
 		for _, id := range []string{charHashA, main.hash.String(), main.commit.TreeHash.String()} {
-			if data, err := store.ReadBlob(ctx, repo, id); err != inspectapp.ErrBlobNotFound || data != nil {
+			if data, err := store.ReadBlob(ctx, id); err != inspectapp.ErrBlobNotFound || data != nil {
 				t.Errorf("ReadBlob(%s) = %q, %v; want inspect.ErrBlobNotFound itself", id, data, err)
 			}
 		}
-		if _, err := store.ListCommitHashes(ctx, repo, charHashA); err != indexapp.ErrCommitNotFound {
+		if _, err := store.ListCommitHashes(ctx, charHashA); err != indexapp.ErrCommitNotFound {
 			t.Errorf("ListCommitHashes since an unknown commit: %v; want index.ErrCommitNotFound itself", err)
 		}
-		_, err := store.ResolveRefHash(ctx, repo, "no-such-branch")
+		_, err := store.ResolveRefHash(ctx, "no-such-branch")
 		if err == nil || err.Error() != "resolve no-such-branch: reference not found" || !errors.Is(err, plumbing.ErrReferenceNotFound) {
 			t.Errorf("ResolveRefHash of an unknown name: %v", err)
 		}
 		for name, call := range map[string]func() error{
-			"CommitTxs":               func() error { _, err := store.CommitTxs(ctx, repo, charHashA); return err },
-			"commitTxsForRoot(state)": func() error { _, err := store.commitTxsForRoot(ctx, repo, charHashA, domain.StateRoot); return err },
-			"CollectCommitTxs":        func() error { _, err := store.CollectCommitTxs(ctx, repo, charHashA); return err },
+			"CommitTxs":               func() error { _, err := store.CommitTxs(ctx, charHashA); return err },
+			"commitTxsForRoot(state)": func() error { _, err := store.commitTxsForRoot(ctx, charHashA, domain.StateRoot); return err },
+			"CollectCommitTxs":        func() error { _, err := store.CollectCommitTxs(ctx, charHashA); return err },
 		} {
 			if err := call(); err == nil || err.Error() != "read commit: object not found" || !errors.Is(err, plumbing.ErrObjectNotFound) {
 				t.Errorf("%s of an unknown commit: %v", name, err)
 			}
 		}
 		for from, want := range map[string]string{"": "read to commit: object not found", charHashB: "read from commit: object not found"} {
-			if _, err := store.CommitsInRange(ctx, repo, from, charHashA); err == nil || err.Error() != want || !errors.Is(err, plumbing.ErrObjectNotFound) {
+			if _, err := store.CommitsInRange(ctx, from, charHashA); err == nil || err.Error() != want || !errors.Is(err, plumbing.ErrObjectNotFound) {
 				t.Errorf("CommitsInRange(%q, unknown): %v; want %q", from, err, want)
 			}
 		}
-		_, err = store.ScanStreams(ctx, repo, integrityapp.ScanOptions{Since: charHashA}, func(integrityapp.StreamData) error { return nil })
+		_, err = store.ScanStreams(ctx, integrityapp.ScanOptions{Since: charHashA}, func(integrityapp.StreamData) error { return nil })
 		if !errors.Is(err, integrityapp.ErrBaseCommitNotFound) || err.Error() != "base commit not found: "+charHashA+": object not found" {
 			t.Errorf("ScanStreams since an unknown commit: %v", err)
 		}
@@ -368,27 +372,27 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 	visitNothing := func(doc.TxBlob) (bool, error) { return false, nil }
 	const missing = "stream tx missing at " + dangling + "/tx/9_put.txpb"
 
-	if head, err := store.LoadStreamHead(ctx, repo, dangling); head != "" || err == nil || err.Error() != missing {
+	if head, err := store.LoadStreamHead(ctx, dangling); head != "" || err == nil || err.Error() != missing {
 		t.Errorf("LoadStreamHead of a dangling HEAD = %q, %v; want the error %q", head, err, missing)
 	}
-	if err := store.WalkStreamTxs(ctx, repo, dangling, doc.WalkOptions{}, visitNothing); err == nil || err.Error() != missing {
+	if err := store.WalkStreamTxs(ctx, dangling, doc.WalkOptions{}, visitNothing); err == nil || err.Error() != missing {
 		t.Errorf("WalkStreamTxs of a dangling HEAD: %v; want the error %q", err, missing)
 	}
-	if _, err := store.LoadHeadTx(ctx, repo, dangling); err != doc.ErrDocNotFound {
+	if _, err := store.LoadHeadTx(ctx, dangling); err != doc.ErrDocNotFound {
 		t.Errorf("LoadHeadTx of a dangling HEAD: %v; want doc.ErrDocNotFound itself", err)
 	}
 	// The files of tx/ are still listed, whatever HEAD says.
-	if blobs, err := store.LoadStreamTxs(ctx, repo, dangling); err != nil || len(blobs) != 1 || blobs[0].Path != dangling+"/tx/1_put.txpb" {
+	if blobs, err := store.LoadStreamTxs(ctx, dangling); err != nil || len(blobs) != 1 || blobs[0].Path != dangling+"/tx/1_put.txpb" {
 		t.Errorf("LoadStreamTxs of a dangling HEAD = %+v, %v", blobs, err)
 	}
 
-	if head, err := store.LoadStreamHead(ctx, repo, blank); head != "" || err != nil {
+	if head, err := store.LoadStreamHead(ctx, blank); head != "" || err != nil {
 		t.Errorf("LoadStreamHead of an empty HEAD = %q, %v; want \"\" and no error", head, err)
 	}
-	if _, err := store.LoadHeadTx(ctx, repo, blank); err != doc.ErrDocNotFound {
+	if _, err := store.LoadHeadTx(ctx, blank); err != doc.ErrDocNotFound {
 		t.Errorf("LoadHeadTx of an empty HEAD: %v; want doc.ErrDocNotFound itself", err)
 	}
-	if err := store.WalkStreamTxs(ctx, repo, blank, doc.WalkOptions{}, visitNothing); err != doc.ErrDocNotFound {
+	if err := store.WalkStreamTxs(ctx, blank, doc.WalkOptions{}, visitNothing); err != doc.ErrDocNotFound {
 		t.Errorf("WalkStreamTxs of an empty HEAD: %v; want doc.ErrDocNotFound itself", err)
 	}
 }
@@ -414,7 +418,7 @@ func TestCharacterizationTornMainRef(t *testing.T) {
 	packs := charPacks(t, repo)
 	write := func() error {
 		tx := putTxDoc("b", 2)
-		_, err := store.PutTx(ctx, buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx))
+		_, err := store.PutTx(ctx, buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx))
 		return err
 	}
 
@@ -429,16 +433,16 @@ func TestCharacterizationTornMainRef(t *testing.T) {
 	if head, err := ReadMainHead(repo); err != nil || head != "" {
 		t.Errorf("ReadMainHead of an empty main = %q, %v; want \"\" and no error", head, err)
 	}
-	if head, err := store.LoadStreamHead(ctx, repo, stream); err != nil || head != "" {
+	if head, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
 		t.Errorf("LoadStreamHead with an empty main = %q, %v; want \"\" and no error", head, err)
 	}
-	if _, err := store.LoadHeadTx(ctx, repo, stream); err != doc.ErrDocNotFound {
+	if _, err := store.LoadHeadTx(ctx, stream); err != doc.ErrDocNotFound {
 		t.Errorf("LoadHeadTx with an empty main: %v; want doc.ErrDocNotFound itself", err)
 	}
-	if streams, err := store.ListDocStreams(ctx, repo); err != nil || streams != nil {
+	if streams, err := store.ListDocStreams(ctx); err != nil || streams != nil {
 		t.Errorf("ListDocStreams with an empty main = %v, %v; want nil", streams, err)
 	}
-	if status, err := store.LoadStatus(ctx, repo); err != nil || status.HasHead || status.HeadHash != "" {
+	if status, err := store.LoadStatus(ctx); err != nil || status.HasHead || status.HeadHash != "" {
 		t.Errorf("LoadStatus with an empty main = %+v, %v; want no head and no error", status, err)
 	}
 
@@ -480,7 +484,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "a")
-	head, err := store.LoadStreamHead(ctx, repo, stream)
+	head, err := store.LoadStreamHead(ctx, stream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +492,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	update := func(parent string) doc.TxWrite {
 		tx := putTxDoc("a", 2)
 		tx.ParentHash = parent
-		return buildTxWrite(t, repo, stream, tx)
+		return buildTxWrite(t, stream, tx)
 	}
 
 	// The document exists: a write that starts a new chain has a stale
@@ -502,7 +506,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 		t.Errorf("PutTx expecting no stream: %v; want domain.ErrHeadChanged itself", err)
 	}
 	stale.ExpectedStreamHead = strings.Repeat("0", 64)
-	amend := testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAmend})
+	amend := testRuntime.NewStore(repo, StoreOptions{HistoryMode: domain.HistoryModeAmend})
 	if _, err := amend.PutTx(ctx, stale); err != domain.ErrHeadChanged {
 		t.Errorf("PutTx in amend mode with a stale expected head: %v; want domain.ErrHeadChanged itself", err)
 	}
@@ -555,7 +559,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
-	maintainer := testRuntime.NewMaintainer()
+	maintainer := testRuntime.NewMaintainer(repo)
 	packs := charPacks(t, repo)
 
 	exclusive, err := LockRepoExclusive(ctx, repo, time.Second)
@@ -563,14 +567,14 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := putTxDoc("b", 2)
-	if _, err := store.PutTx(ctx, buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)); err != domain.ErrRepoBusy {
+	if _, err := store.PutTx(ctx, buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)); err != domain.ErrRepoBusy {
 		t.Errorf("PutTx during maintenance: %v; want domain.ErrRepoBusy itself", err)
 	}
 	if now := charPacks(t, repo); len(now) != len(packs) {
 		t.Errorf("a write refused as busy left a pack")
 	}
 	// Reads do not take the repository lock.
-	if streams, err := store.ListDocStreams(ctx, repo); err != nil || len(streams) != 1 {
+	if streams, err := store.ListDocStreams(ctx); err != nil || len(streams) != 1 {
 		t.Errorf("ListDocStreams during maintenance = %v, %v", streams, err)
 	}
 	if err := exclusive.Unlock(); err != nil {
@@ -582,18 +586,18 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Without a prune expiry gc asks for the lock before it runs git.
-	if err := store.RunGC(ctx, repo, ""); err != domain.ErrRepoBusy {
+	if err := store.RunGC(ctx, ""); err != domain.ErrRepoBusy {
 		t.Errorf("RunGC during a write: %v; want domain.ErrRepoBusy itself", err)
 	}
-	if _, err := maintainer.LockExclusive(ctx, repo, 20*time.Millisecond); err != domain.ErrRepoBusy {
+	if _, err := maintainer.LockExclusive(ctx, 20*time.Millisecond); err != domain.ErrRepoBusy {
 		t.Errorf("Maintainer.LockExclusive during a write: %v; want domain.ErrRepoBusy itself", err)
 	}
-	service := maintenanceapp.NewRunService(maintainer, nil, &charTickingClock{step: time.Second})
-	_, err = service.Run(ctx, repo, maintenanceapp.RunOptions{LockTimeout: 20 * time.Millisecond})
+	service := maintenanceapp.NewRunService(repo, maintainer, nil, &charTickingClock{step: time.Second})
+	_, err = service.Run(ctx, maintenanceapp.RunOptions{LockTimeout: 20 * time.Millisecond})
 	if !errors.Is(err, domain.ErrRepoBusy) || err.Error() != "lock repository for maintenance: "+busy {
 		t.Errorf("maintenance run during a write: %v", err)
 	}
-	if _, ok, err := maintainer.ReadRecord(ctx, repo); err != nil || ok {
+	if _, ok, err := maintainer.ReadRecord(ctx); err != nil || ok {
 		t.Errorf("a maintenance run that never got the lock wrote a record (%v, %v)", ok, err)
 	}
 	if err := shared.Unlock(); err != nil {
@@ -619,7 +623,7 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
 	tx := putTxDoc("b", 2)
-	write := buildTxWrite(t, repo, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
+	write := buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
 
 	maintenance, err := LockRepoExclusive(ctx, repo, time.Second)
 	if err != nil {
@@ -647,7 +651,7 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("PutTx did not finish after maintenance released the repository")
 	}
-	if got := charHead(t, store, repo, "b"); got != write.TxHash {
+	if got := charHead(t, store, "b"); got != write.TxHash {
 		t.Fatalf("head of the document written after the wait = %q, want %q", got, write.TxHash)
 	}
 }
@@ -670,30 +674,30 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	_, repo := charRepoWithDocs(t, "a")
 	missing := filepath.Join(t.TempDir(), "missing")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "b")
-	write := func(repoPath string) doc.TxWrite { return buildTxWrite(t, repoPath, stream, putTxDoc("b", 2)) }
+	write := buildTxWrite(t, stream, putTxDoc("b", 2))
 
 	const durability = `invalid durability "Fsync-Always": expected "full", "ordered" or "relaxed"`
-	careless := testRuntime.NewStore(StoreOptions{Durability: "Fsync-Always"})
+	careless := StoreOptions{Durability: "Fsync-Always"}
 	for _, path := range []string{repo, missing} {
-		if _, err := careless.PutTx(ctx, write(path)); !errors.Is(err, domain.ErrInvalidDurability) || err.Error() != durability {
+		if _, err := testRuntime.NewStore(path, careless).PutTx(ctx, write); !errors.Is(err, domain.ErrInvalidDurability) || err.Error() != durability {
 			t.Errorf("PutTx with an unknown durability: %v; want %q", err, durability)
 		}
 	}
 	if _, err := domain.ParseDurability("Fsync-Always"); !errors.Is(err, domain.ErrInvalidDurability) || err.Error() != durability {
 		t.Errorf("ParseDurability: %v; want %q", err, durability)
 	}
-	if streams, err := careless.ListDocStreams(ctx, repo); err != nil || len(streams) != 1 {
+	if streams, err := testRuntime.NewStore(repo, careless).ListDocStreams(ctx); err != nil || len(streams) != 1 {
 		t.Errorf("ListDocStreams through a store with an unknown durability = %v, %v", streams, err)
 	}
 
 	const policy = `invalid conflict policy (use fail, theirs or ours): "mine"`
 	for _, path := range []string{repo, missing} {
-		if _, err := NewStore().Sync(ctx, path, domain.SyncOptions{OnConflict: "mine"}); !errors.Is(err, domain.ErrInvalidConflictPolicy) || err.Error() != policy {
+		if _, err := NewStore(path).Sync(ctx, domain.SyncOptions{OnConflict: "mine"}); !errors.Is(err, domain.ErrInvalidConflictPolicy) || err.Error() != policy {
 			t.Errorf("Sync with an unknown conflict policy: %v; want %q", err, policy)
 		}
 	}
 
-	store := NewStore()
+	store := NewStore(repo)
 	main := charReadMain(t, repo).hash.String()
 	for name, want := range map[string]string{
 		"refs/heads/main":             `invalid ledgerdb ref "refs/heads/main"`,
@@ -702,27 +706,27 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 		"refs/ledgerdb/verified.lock": `invalid ledgerdb ref "refs/ledgerdb/verified.lock"`,
 		"refs/ledgerdb/two words":     `invalid ledgerdb ref "refs/ledgerdb/two words"`,
 	} {
-		if _, err := store.ReadLedgerRef(ctx, repo, name); err == nil || err.Error() != want {
+		if _, err := store.ReadLedgerRef(ctx, name); err == nil || err.Error() != want {
 			t.Errorf("ReadLedgerRef(%q): %v; want %q", name, err, want)
 		}
-		if moved, err := store.UpdateLedgerRef(ctx, repo, name, "", main); moved || err == nil || err.Error() != want {
+		if moved, err := store.UpdateLedgerRef(ctx, name, "", main); moved || err == nil || err.Error() != want {
 			t.Errorf("UpdateLedgerRef(%q): %v, %v; want %q", name, moved, err, want)
 		}
 	}
-	if _, err := store.UpdateLedgerRef(ctx, repo, "refs/ledgerdb/verified", "", "HEAD"); err == nil || err.Error() != `invalid commit "HEAD" for refs/ledgerdb/verified` {
+	if _, err := store.UpdateLedgerRef(ctx, "refs/ledgerdb/verified", "", "HEAD"); err == nil || err.Error() != `invalid commit "HEAD" for refs/ledgerdb/verified` {
 		t.Errorf("UpdateLedgerRef to something that is not an id: %v", err)
 	}
-	if _, err := store.UpdateLedgerRef(ctx, repo, "refs/ledgerdb/verified", "main", main); err == nil || err.Error() != `invalid expected commit "main" for refs/ledgerdb/verified` {
+	if _, err := store.UpdateLedgerRef(ctx, "refs/ledgerdb/verified", "main", main); err == nil || err.Error() != `invalid expected commit "main" for refs/ledgerdb/verified` {
 		t.Errorf("UpdateLedgerRef from something that is not an id: %v", err)
 	}
 	charEqualStrings(t, "refs after the refused updates", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + main})
 
-	lenient := testRuntime.NewStore(StoreOptions{HistoryMode: "rewrite"})
+	lenient := testRuntime.NewStore(repo, StoreOptions{HistoryMode: "rewrite"})
 	tx := putTxDoc("b", 7)
-	if _, err := lenient.PutTx(ctx, buildTxWrite(t, repo, stream, tx)); err != nil {
+	if _, err := lenient.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil {
 		t.Fatalf("PutTx with an unknown history mode: %v", err)
 	}
-	if blob, err := lenient.LoadHeadTx(ctx, repo, stream); err != nil || blob.Path != stream+"/tx/7_put.txpb" {
+	if blob, err := lenient.LoadHeadTx(ctx, stream); err != nil || blob.Path != stream+"/tx/7_put.txpb" {
 		t.Errorf("an unknown history mode wrote %q (%v); want the append-mode name tx/7_put.txpb", blob.Path, err)
 	}
 	if parents := charReadMain(t, repo).commit.ParentHashes; len(parents) != 1 || parents[0].String() != main {
@@ -735,8 +739,8 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 // and what to write instead. It is found before the lock is asked for.
 func TestCharacterizationPruneExpiryError(t *testing.T) {
 	requireGit(t)
-	store, repo := charRepoWithDocs(t, "a")
-	err := store.RunGC(context.Background(), repo, " next tuesday-ish ")
+	store, _ := charRepoWithDocs(t, "a")
+	err := store.RunGC(context.Background(), " next tuesday-ish ")
 	const want = `invalid prune expiry "next tuesday-ish": git does not read it as a date (use "now", "never" or a date such as "2.weeks.ago")`
 	if !errors.Is(err, domain.ErrInvalidPrune) || err.Error() != want {
 		t.Fatalf("RunGC with an unreadable prune expiry: %v; want %q", err, want)

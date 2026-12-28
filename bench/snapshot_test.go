@@ -55,18 +55,18 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 					}
 				}
 
-				svc := newSnapshotService(domain.HistoryModeAppend)
+				svc := newSnapshotService(repoPath, domain.HistoryModeAppend)
 				// The store of svc reads through gitRuntime, not through the
 				// SDK's handles the client's patches warmed: a dry run opens
 				// its handle and reads the chain first, so the timed snapshot
 				// starts from a warm handle as it did when both shared one.
-				if _, err := svc.Snapshot(ctx, repoPath, maintenanceapp.SnapshotOptions{Threshold: 1, DryRun: true}); err != nil {
+				if _, err := svc.Snapshot(ctx, maintenanceapp.SnapshotOptions{Threshold: 1, DryRun: true}); err != nil {
 					b.Fatalf("warm the snapshot store: %v", err)
 				}
 				b.StartTimer()
 
 				lat.time(func() {
-					if _, err := svc.Snapshot(ctx, repoPath, maintenanceapp.SnapshotOptions{Threshold: 1}); err != nil {
+					if _, err := svc.Snapshot(ctx, maintenanceapp.SnapshotOptions{Threshold: 1}); err != nil {
 						b.Fatalf("snapshot: %v", err)
 					}
 				})
@@ -78,15 +78,16 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 }
 
 // newSnapshotService builds `maintenance snapshot` as the CLI's composition
-// root does (wire.Process.SnapshotService), for repositories of the given
-// history mode, on a store of gitRuntime with relaxed durability, so the
-// benchmark times the chain walk and the snapshot write, not a device
-// flush.
+// root does (wire.Process.SnapshotService), for the repository at repoPath
+// of the given history mode, bound to it, on a store of gitRuntime bound to
+// it with relaxed durability, so the benchmark times the chain walk and the
+// snapshot write, not a device flush.
 //
 // Time: O(1) | Space: O(1).
-func newSnapshotService(history domain.HistoryMode) *maintenanceapp.SnapshotService {
-	store := gitRuntime.NewStore(gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
+func newSnapshotService(repoPath string, history domain.HistoryMode) *maintenanceapp.SnapshotService {
+	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
 	return maintenanceapp.NewSnapshotService(
+		repoPath,
 		store,
 		store,
 		store,

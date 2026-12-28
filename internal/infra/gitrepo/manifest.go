@@ -177,78 +177,83 @@ func parseManifest(data []byte) (domain.Manifest, error) {
 	return manifest, nil
 }
 
-// LoadManifest returns the repository manifest. db.yaml is authoritative
-// when present. When it is missing (db.yaml is not versioned, so every git
-// clone lacks it) the layout and history mode are detected from the
-// documents instead of assuming the legacy flat layout, which used to hide
-// every document of a sharded repository. See ResolveManifest.
+// LoadManifest returns the manifest of the repository at repoPath. db.yaml
+// is authoritative when present. When it is missing (db.yaml is not
+// versioned, so every git clone lacks it) the layout and history mode are
+// detected from the documents instead of assuming the legacy flat layout,
+// which used to hide every document of a sharded repository. It is
+// ResolveManifest with repoPath as both the resolved and the given path.
 //
 // Errors: ResolveManifest's.
-// Why no context: its callers, the CLI start-up and the migrate port, have
-// none to give; detection runs under context.Background().
+// Why no context: its callers, the migrate port and the tests, have none to
+// give; detection runs under context.Background().
 //
 // Time: O(m + c·w) | Space: O(m + w), with m, c and w as in ResolveManifest.
-func (rt *Runtime) LoadManifest(path string) (domain.Manifest, error) {
-	manifest, _, err := rt.ResolveManifest(context.Background(), path)
+func (rt *Runtime) LoadManifest(repoPath string) (domain.Manifest, error) {
+	manifest, _, err := rt.ResolveManifest(context.Background(), repoPath, repoPath)
 	return manifest, err
 }
 
 // ResolveManifest is LoadManifest that also reports where the manifest came
-// from. Without db.yaml it detects the format with DetectStreamFormat:
-// detected → that format; nothing to detect (no documents, or path is not a
-// repository yet) → current defaults (sharded/append); collections that
-// disagree → an error wrapping ErrFormatAmbiguous that explains how to write
-// db.yaml with `ledgerdb repair manifest`. Detection reads through the handle
-// of rt.
+// from, and that keeps apart the two spellings of the repository: repoPath,
+// the path the driver resolved, which format detection opens (through the
+// handle of rt) and whose base name names an inferred manifest; and given,
+// the path as the user wrote it, through which db.yaml is read and which
+// the advice of the errors quotes, so that the user reads back what they
+// typed. Without db.yaml it detects the format with DetectStreamFormat:
+// detected → that format; nothing to detect (no documents, or repoPath is
+// not a repository yet) → current defaults (sharded/append); collections
+// that disagree → an error wrapping ErrFormatAmbiguous that explains how to
+// write db.yaml with `ledgerdb repair manifest`.
 //
+// Requires: given names the directory repoPath names (repoPath is given
+// resolved), or is repoPath itself.
 // Errors: ReadManifestFile's; the first problem of a db.yaml that does not
-// read, followed by " (fix db.yaml or rewrite it with `ledgerdb --repo <path>
-// repair manifest`)", with path as given; inferManifest's. Each comes with a
-// zero manifest and no source.
+// read, followed by " (fix db.yaml or rewrite it with `ledgerdb --repo
+// <given> repair manifest`)"; inferManifest's. Each comes with a zero
+// manifest and no source.
 // Concurrency: db.yaml is read without a lock; detection holds the handle of
-// path.
+// repoPath.
 //
 // Time: O(m + c·w) | Space: O(m + w), where m is the size of db.yaml and c
 // and w are as in DetectStreamFormat, which runs only without db.yaml.
-func (rt *Runtime) ResolveManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
-	file, err := ReadManifestFile(path)
+func (rt *Runtime) ResolveManifest(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, error) {
+	file, err := ReadManifestFile(given)
 	if err != nil {
 		return domain.Manifest{}, "", err
 	}
 	if file.Exists {
 		if len(file.Problems) > 0 {
 			return domain.Manifest{}, "", fmt.Errorf("%w (fix %s or rewrite it with `ledgerdb --repo %s repair manifest`)",
-				file.Problems[0], domain.ManifestFileName, path)
+				file.Problems[0], domain.ManifestFileName, given)
 		}
 		return file.Manifest, ManifestSourceFile, nil
 	}
-	return rt.inferManifest(ctx, path)
+	return rt.inferManifest(ctx, repoPath, given)
 }
 
 // inferManifest builds the manifest of a repository without db.yaml: the
-// current version, the base name of the absolute path as name, and the
-// format DetectStreamFormat finds, or the current defaults (sharded, append)
-// when there is nothing to detect.
+// current version, the base name of repoPath as name, and the format
+// DetectStreamFormat finds in repoPath, or the current defaults (sharded,
+// append) when there is nothing to detect.
 //
-// Errors: one that wraps domain.ErrFormatAmbiguous, names path and says how
-// to write db.yaml with `ledgerdb repair manifest`, when collections
-// disagree; "detect stream format: <cause>" for any other failure. A path
+// Requires: repoPath and given as in ResolveManifest.
+// Errors: one that wraps domain.ErrFormatAmbiguous, names given and says how
+// to write db.yaml with `ledgerdb --repo <given> repair manifest`, when
+// collections disagree; "detect stream format: <cause>" for any other
+// failure (the blank path among them: "open git repo: empty path"). A path
 // that is not a repository is not an error.
 //
 // Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
-func (rt *Runtime) inferManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
-	name := path
-	if abs, err := filepath.Abs(path); err == nil {
-		name = abs
-	}
+func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, error) {
 	manifest := domain.Manifest{
 		Version:      domain.ManifestVersion,
-		Name:         filepath.Base(name),
+		Name:         filepath.Base(repoPath),
 		StreamLayout: domain.DefaultStreamLayout,
 		HistoryMode:  domain.DefaultHistoryMode,
 	}
 
-	format, err := rt.DetectStreamFormat(ctx, path)
+	format, err := rt.DetectStreamFormat(ctx, repoPath)
 	switch {
 	case errors.Is(err, git.ErrRepositoryNotExists):
 		// Not a repository (yet): the command itself reports that, and
@@ -258,7 +263,7 @@ func (rt *Runtime) inferManifest(ctx context.Context, path string) (domain.Manif
 		return domain.Manifest{}, "", fmt.Errorf(
 			"%s is missing in %s and %w; choose the format and write it with "+
 				"`ledgerdb --repo %s repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`",
-			domain.ManifestFileName, path, err, path)
+			domain.ManifestFileName, given, err, given)
 	case err != nil:
 		return domain.Manifest{}, "", fmt.Errorf("detect stream format: %w", err)
 	case !format.Found:

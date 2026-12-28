@@ -128,8 +128,8 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
@@ -155,7 +155,7 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 				Snapshot:   []byte(fmt.Sprintf(`{"n":%d}`, i)),
 			}
 			stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-			write := buildTxWrite(t, repoDir, stream, tx)
+			write := buildTxWrite(t, stream, tx)
 			<-start
 			_, err := store.PutTx(ctx, write)
 			outcomes[i] = outcome{stream: stream, hash: write.TxHash, err: err}
@@ -173,7 +173,7 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 			continue
 		}
 		acknowledged++
-		head, err := store.LoadStreamHead(ctx, repoDir, o.stream)
+		head, err := store.LoadStreamHead(ctx, o.stream)
 		if err != nil {
 			t.Fatalf("LoadStreamHead: %v", err)
 		}
@@ -203,11 +203,11 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HGCBASE", Timestamp: 1, Collection: "users", DocID: "base",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
@@ -228,7 +228,7 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 		Op: domain.TxOpPut, Snapshot: []byte(`{"b":2}`),
 	}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	write := buildTxWrite(t, repoDir, stream, tx)
+	write := buildTxWrite(t, stream, tx)
 	writeDone := make(chan error, 1)
 	go func() {
 		_, err := store.PutTx(ctx, write)
@@ -244,7 +244,7 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 	}
 
 	gcDone := make(chan error, 1)
-	go func() { gcDone <- store.RunGC(ctx, repoDir, "now") }()
+	go func() { gcDone <- store.RunGC(ctx, "now") }()
 	// An uncoordinated gc finishes (and prunes) while the writer is parked;
 	// with the repository lock it must wait for the writer instead.
 	select {
@@ -261,7 +261,7 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 		t.Fatalf("RunGC returned error: %v", err)
 	}
 	gitFsck(t, repoDir, "--connectivity-only")
-	head, err := store.LoadStreamHead(ctx, repoDir, stream)
+	head, err := store.LoadStreamHead(ctx, stream)
 	if err != nil || head != write.TxHash {
 		t.Fatalf("in-flight write not readable after gc: head=%q err=%v", head, err)
 	}
@@ -281,8 +281,8 @@ func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
@@ -298,7 +298,7 @@ func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 				return
 			case <-time.After(20 * time.Millisecond):
 			}
-			if err := store.RunGC(ctx, repoDir, "now"); err != nil {
+			if err := store.RunGC(ctx, "now"); err != nil {
 				gcErr <- err
 				return
 			}
@@ -319,7 +319,7 @@ func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 					Op: domain.TxOpPut, Snapshot: []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)),
 				}
 				stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-				if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); err != nil &&
+				if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil &&
 					!errors.Is(err, domain.ErrHeadChanged) {
 					errs <- err
 				}
@@ -383,31 +383,33 @@ func (b *barrierWriteStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.P
 	return b.Store.PutTx(ctx, write)
 }
 
-// newTestPatchService returns the patch use case wired with the real codecs
-// (canonical JSON, TxV3, JSON Patch, SHA-256), the wall clock and a ULID
-// generator, in the sharded layout and the given history mode, over the
-// given stores: what the CLI runs, with stores a test may wrap.
+// newTestPatchService returns the patch use case bound to the repository at
+// repoPath, wired with the real codecs (canonical JSON, TxV3, JSON Patch,
+// SHA-256), the wall clock and a ULID generator, in the sharded layout and
+// the given history mode, over the given stores, which are bound to the same
+// repository: what the CLI runs, with stores a test may wrap.
 //
 // Concurrency: the service serves one goroutine at a time (its ULID
 // generator does); concurrent writers each make one.
-func newTestPatchService(write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.PatchService {
-	return doc.NewPatchService(write, read, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
+func newTestPatchService(repoPath string, write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.PatchService {
+	return doc.NewPatchService(repoPath, write, read, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
 		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(),
 		domain.StreamLayoutSharded, mode)
 }
 
-// newTestPutService returns the put use case wired like newTestPatchService,
-// over write. It serves one goroutine at a time, like newTestPatchService.
-func newTestPutService(write doc.WriteStore, mode domain.HistoryMode) *doc.PutService {
-	return doc.NewPutService(write, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{},
+// newTestPutService returns the put use case bound to repoPath and wired
+// like newTestPatchService, over write. It serves one goroutine at a time,
+// like newTestPatchService.
+func newTestPutService(repoPath string, write doc.WriteStore, mode domain.HistoryMode) *doc.PutService {
+	return doc.NewPutService(repoPath, write, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{},
 		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, mode)
 }
 
-// newTestGetService returns the get use case with the real decoders over
-// read, in the sharded layout. Its codecs keep no state, so it is safe for
-// concurrent use whenever read is (a Store is).
-func newTestGetService(read doc.ReadStore) *doc.GetService {
-	return doc.NewGetService(read, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
+// newTestGetService returns the get use case bound to repoPath with the real
+// decoders over read, in the sharded layout. Its codecs keep no state, so it
+// is safe for concurrent use whenever read is (a Store is).
+func newTestGetService(repoPath string, read doc.ReadStore) *doc.GetService {
+	return doc.NewGetService(repoPath, read, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
 }
 
 // TestAmendConcurrentPatchesOneGetsHeadChanged reproduces the amend-mode lost
@@ -421,11 +423,11 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 			}
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := testRuntime.NewStore(StoreOptions{HistoryMode: domain.HistoryModeAmend})
-			if err := store.Init(ctx, repoDir); err != nil {
+			store := testRuntime.NewStore(repoDir, StoreOptions{HistoryMode: domain.HistoryModeAmend})
+			if err := store.Init(ctx); err != nil {
 				t.Fatalf("Init returned error: %v", err)
 			}
-			if _, err := newTestPutService(store, domain.HistoryModeAmend).Put(ctx, repoDir, "users", "u1", []byte(`{"a":0,"b":0}`)); err != nil {
+			if _, err := newTestPutService(repoDir, store, domain.HistoryModeAmend).Put(ctx, "users", "u1", []byte(`{"a":0,"b":0}`)); err != nil {
 				t.Fatalf("Put returned error: %v", err)
 			}
 
@@ -442,8 +444,8 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 					defer wg.Done()
 					// One service per writer: like separate CLI invocations
 					// (the ULID generator is not goroutine safe).
-					patcher := newTestPatchService(barrier, store, domain.HistoryModeAmend)
-					_, errs[i] = patcher.Patch(ctx, repoDir, "users", "u1", []byte(patch))
+					patcher := newTestPatchService(repoDir, barrier, store, domain.HistoryModeAmend)
+					_, errs[i] = patcher.Patch(ctx, "users", "u1", []byte(patch))
 				}(i, patch)
 			}
 			wg.Wait()
@@ -464,7 +466,7 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 			if winner == -1 {
 				t.Fatal("expected one patch to succeed")
 			}
-			got, err := newTestGetService(store).Get(ctx, repoDir, "users", "u1")
+			got, err := newTestGetService(repoDir, store).Get(ctx, "users", "u1")
 			if err != nil {
 				t.Fatalf("Get returned error: %v", err)
 			}
@@ -482,11 +484,11 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 func TestPutTxRefusesToRestartHistoryOverEmptyRef(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HTORN1", Timestamp: 1, Collection: "users", DocID: "kept",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
@@ -500,7 +502,7 @@ func TestPutTxRefusesToRestartHistoryOverEmptyRef(t *testing.T) {
 		Op: domain.TxOpPut, Snapshot: []byte(`{"b":1}`),
 	}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	_, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx))
+	_, err := store.PutTx(ctx, buildTxWrite(t, stream, tx))
 	if err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("expected an error about the empty ref, got %v", err)
 	}

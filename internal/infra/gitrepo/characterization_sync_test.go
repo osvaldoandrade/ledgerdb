@@ -48,12 +48,13 @@ func charRequireGitForSync(t *testing.T) {
 	syncTestRequireGit(t)
 }
 
-// charSyncStore is the store of the sync tests. Its writes do not wait for
-// the disk (relaxed durability), which changes nothing they leave behind and
-// keeps these tests, which write a lot, quick on a busy machine; sync itself
-// does not look at the durability of the store.
-func charSyncStore(mode domain.HistoryMode) *Store {
-	return testRuntime.NewStore(StoreOptions{HistoryMode: mode, Durability: domain.DurabilityRelaxed})
+// charSyncOptions are the options of the stores of the sync tests. Their
+// writes do not wait for the disk (relaxed durability), which changes
+// nothing they leave behind and keeps these tests, which write a lot, quick
+// on a busy machine; sync itself does not look at the durability of the
+// store.
+func charSyncOptions(mode domain.HistoryMode) StoreOptions {
+	return StoreOptions{HistoryMode: mode, Durability: domain.DurabilityRelaxed}
 }
 
 // charLastMove returns the last line of the reflog of ref in repo, checked
@@ -78,12 +79,11 @@ func charLastMove(t *testing.T, repo, ref string, started time.Time) charRefMove
 func TestCharacterizationCloneOnDisk(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	store := charSyncStore(domain.HistoryModeAppend)
-	remote, source, _ := syncTestSeededPair(t, store)
-	tip := syncTestMain(t, source).String()
+	remote, source, _ := syncTestSeededPair(t, charSyncOptions(domain.HistoryModeAppend))
+	tip := syncTestMain(t, source.repoPath).String()
 
 	clone := filepath.Join(t.TempDir(), "team ledger")
-	if err := store.Clone(ctx, remote, clone); err != nil {
+	if err := testRuntime.Clone(ctx, remote, clone); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	charEqualStrings(t, "directory of the clone", charListing(t, clone), []string{
@@ -109,7 +109,7 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 	charEqualStrings(t, "refs of the clone", charRefs(t, clone), cloned)
 	// The repository whose push made that remote has the same refs: the
 	// push recorded where origin's main is.
-	charEqualStrings(t, "refs of the repository that pushed", charRefs(t, source), cloned)
+	charEqualStrings(t, "refs of the repository that pushed", charRefs(t, source.repoPath), cloned)
 	if got := charReadFile(t, clone, "db.yaml"); got != "version: 2\nname: team ledger\nstream_layout: sharded\nhistory_mode: append\n" {
 		t.Fatalf("db.yaml of the clone holds %q", got)
 	}
@@ -117,7 +117,7 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 	if err != nil || len(packs) != 1 {
 		t.Fatalf("the clone has %d packs (%v), want the one pack that was fetched", len(packs), err)
 	}
-	manifest, from, err := testRuntime.ResolveManifest(ctx, clone)
+	manifest, from, err := testRuntime.ResolveManifest(ctx, clone, clone)
 	want := domain.Manifest{Version: 2, Name: "team ledger", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}
 	if err != nil || from != ManifestSourceFile || !charSameManifest(manifest, want) {
 		t.Fatalf("ResolveManifest of the clone = %+v from %q, %v", manifest, from, err)
@@ -125,12 +125,12 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 
 	// The path must not exist: an existing directory, or a file, is refused
 	// with os.ErrExist and is left alone.
-	err = store.Clone(ctx, remote, clone)
+	err = testRuntime.Clone(ctx, remote, clone)
 	if !errors.Is(err, os.ErrExist) || err.Error() != "clone path already exists: file already exists" {
 		t.Fatalf("Clone into an existing directory: %v", err)
 	}
 	file := filepath.Join(clone, "db.yaml")
-	err = store.Clone(ctx, remote, file)
+	err = testRuntime.Clone(ctx, remote, file)
 	if !errors.Is(err, os.ErrExist) || err.Error() != "clone path is a file: file already exists" {
 		t.Fatalf("Clone onto a file: %v", err)
 	}
@@ -151,15 +151,15 @@ func TestCharacterizationRepositoryWithoutRemote(t *testing.T) {
 	refs := charRefs(t, repo)
 	listing := charListing(t, repo)
 
-	if err := store.Fetch(ctx, repo); err != nil {
+	if err := store.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch without origin: %v", err)
 	}
-	if err := store.Push(ctx, repo); err != nil {
+	if err := store.Push(ctx); err != nil {
 		t.Fatalf("Push without origin: %v", err)
 	}
 	want := domain.SyncResult{LocalHeadBefore: tip, LocalHead: tip, Attempts: 1}
 	for _, options := range []domain.SyncOptions{{}, {PushFirst: true, OnConflict: domain.ConflictOurs, MaxAttempts: 7}} {
-		if result, err := store.Sync(ctx, repo, options); err != nil || !reflect.DeepEqual(result, want) {
+		if result, err := store.Sync(ctx, options); err != nil || !reflect.DeepEqual(result, want) {
 			t.Fatalf("Sync(%+v) without origin = %+v, %v; want %+v", options, result, err, want)
 		}
 	}
@@ -187,7 +187,7 @@ func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
 	ctx := context.Background()
 
 	clone := filepath.Join(t.TempDir(), "clone")
-	err := NewStore().Clone(ctx, syncTestRemote(t), clone)
+	err := testRuntime.Clone(ctx, syncTestRemote(t), clone)
 	if !errors.Is(err, transport.ErrEmptyRemoteRepository) || err.Error() != "clone git repo: remote repository is empty" {
 		t.Fatalf("Clone of a remote without commits: %v", err)
 	}
@@ -197,18 +197,18 @@ func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
 
 	store, repo := charRepoWithDocs(t, "a")
 	tip := charReadMain(t, repo).hash.String()
-	if err := store.SetRemote(ctx, repo, "origin", filepath.Join(t.TempDir(), "nowhere.git")); err != nil {
+	if err := store.SetRemote(ctx, "origin", filepath.Join(t.TempDir(), "nowhere.git")); err != nil {
 		t.Fatalf("SetRemote: %v", err)
 	}
 	const fetchPrefix = "fetch git repo: repository not found (git fetch fallback: git fetch: "
 	const pushPrefix = "push git repo: repository not found (git push fallback: git push: "
-	if err := store.Fetch(ctx, repo); !errors.Is(err, transport.ErrRepositoryNotFound) || !strings.HasPrefix(err.Error(), fetchPrefix) {
+	if err := store.Fetch(ctx); !errors.Is(err, transport.ErrRepositoryNotFound) || !strings.HasPrefix(err.Error(), fetchPrefix) {
 		t.Fatalf("Fetch from a remote that is not there: %v", err)
 	}
-	if err := store.Push(ctx, repo); !errors.Is(err, transport.ErrRepositoryNotFound) || !strings.HasPrefix(err.Error(), pushPrefix) {
+	if err := store.Push(ctx); !errors.Is(err, transport.ErrRepositoryNotFound) || !strings.HasPrefix(err.Error(), pushPrefix) {
 		t.Fatalf("Push to a remote that is not there: %v", err)
 	}
-	result, err := store.Sync(ctx, repo, domain.SyncOptions{})
+	result, err := store.Sync(ctx, domain.SyncOptions{})
 	if !errors.Is(err, transport.ErrRepositoryNotFound) || !strings.HasPrefix(err.Error(), fetchPrefix) {
 		t.Fatalf("Sync with a remote that is not there: %v", err)
 	}
@@ -240,44 +240,44 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	charRequireGitForSync(t)
 	started := time.Now()
 	ctx := context.Background()
-	store := charSyncStore(domain.HistoryModeAppend)
-	_, a, b := syncTestSeededPair(t, store)
-	seed := syncTestMain(t, a).String()
+	opts := charSyncOptions(domain.HistoryModeAppend)
+	_, a, b := syncTestSeededPair(t, opts)
+	seed := syncTestMain(t, a.repoPath).String()
 	publish := func(docID string) string {
 		t.Helper()
-		syncTestPut(t, store, b, "users", docID, `{"from":"b"}`)
-		result, err := store.Sync(ctx, b, domain.SyncOptions{})
+		syncTestPut(t, b, "users", docID, `{"from":"b"}`)
+		result, err := b.Sync(ctx, domain.SyncOptions{})
 		if err != nil || !result.Pushed {
 			t.Fatalf("publish %s from the other clone: %+v, %v", docID, result, err)
 		}
-		return syncTestMain(t, b).String()
+		return syncTestMain(t, b.repoPath).String()
 	}
 
 	// Behind, Fetch.
 	first := publish("b1")
-	if err := store.Fetch(ctx, a); err != nil {
+	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if got, want := charLastMove(t, a, "refs/heads/main", started), (charRefMove{from: seed, to: first, message: "ledgerdb fetch: fast-forward to origin/main"}); got != want {
+	if got, want := charLastMove(t, a.repoPath, "refs/heads/main", started), (charRefMove{from: seed, to: first, message: "ledgerdb fetch: fast-forward to origin/main"}); got != want {
 		t.Fatalf("reflog after Fetch: %+v, want %+v", got, want)
 	}
 
 	// Behind, Sync.
 	second := publish("b2")
-	result, err := store.Sync(ctx, a, domain.SyncOptions{})
+	result, err := a.Sync(ctx, domain.SyncOptions{})
 	want := domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: first, LocalHead: second, RemoteHead: second, FastForwarded: true, Attempts: 1}
 	if err != nil || !reflect.DeepEqual(result, want) {
 		t.Fatalf("Sync when behind = %+v, %v; want %+v", result, err, want)
 	}
-	if got, want := charLastMove(t, a, "refs/heads/main", started), (charRefMove{from: first, to: second, message: "ledgerdb sync: fast-forward to origin/main"}); got != want {
+	if got, want := charLastMove(t, a.repoPath, "refs/heads/main", started), (charRefMove{from: first, to: second, message: "ledgerdb sync: fast-forward to origin/main"}); got != want {
 		t.Fatalf("reflog after Sync when behind: %+v, want %+v", got, want)
 	}
-	if loose := charLooseObjects(t, a); len(loose) != 0 {
+	if loose := charLooseObjects(t, a.repoPath); len(loose) != 0 {
 		t.Fatalf("loose objects before any replay: %v", loose)
 	}
 
 	// Up to date: nothing moves, nothing is pushed.
-	result, err = store.Sync(ctx, a, domain.SyncOptions{})
+	result, err = a.Sync(ctx, domain.SyncOptions{})
 	want = domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: second, LocalHead: second, RemoteHead: second, Attempts: 1}
 	if err != nil || !reflect.DeepEqual(result, want) {
 		t.Fatalf("Sync when up to date = %+v, %v; want %+v", result, err, want)
@@ -285,23 +285,23 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 
 	// Both sides have a commit: replay.
 	third := publish("b3")
-	localTx := syncTestPut(t, store, a, "users", "a1", `{"from":"a"}`)
-	local := charReadMain(t, a)
-	result, err = store.Sync(ctx, a, domain.SyncOptions{})
+	localTx := syncTestPut(t, a, "users", "a1", `{"from":"a"}`)
+	local := charReadMain(t, a.repoPath)
+	result, err = a.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync with a local commit to replay: %v", err)
 	}
-	replayed := charReadMain(t, a)
+	replayed := charReadMain(t, a.repoPath)
 	want = domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: local.hash.String(), LocalHead: replayed.hash.String(),
 		RemoteHead: replayed.hash.String(), Replayed: 1, Pushed: true, Attempts: 1}
 	if !reflect.DeepEqual(result, want) {
 		t.Fatalf("Sync with a replay = %+v; want %+v", result, want)
 	}
 	wantMove := charRefMove{from: local.hash.String(), to: replayed.hash.String(), message: "ledgerdb sync: replay 1 local commit(s) onto " + third}
-	if got := charLastMove(t, a, "refs/heads/main", started); got != wantMove {
+	if got := charLastMove(t, a.repoPath, "refs/heads/main", started); got != wantMove {
 		t.Fatalf("reflog after a replay: %+v, want %+v", got, wantMove)
 	}
-	charEqualStrings(t, "refs after the syncs", charRefs(t, a), []string{
+	charEqualStrings(t, "refs after the syncs", charRefs(t, a.repoPath), []string{
 		"HEAD -> refs/heads/main",
 		"refs/heads/main " + replayed.hash.String(),
 		"refs/remotes/origin/main " + replayed.hash.String(),
@@ -323,14 +323,14 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	if _, offset := now.Committer.When.Zone(); offset != 0 {
 		t.Fatalf("replayed commit committer time %v is not in UTC", now.Committer.When)
 	}
-	if got := charHead(t, store, a, "a1"); got != localTx {
+	if got := charHead(t, a, "a1"); got != localTx {
 		t.Fatalf("head of the replayed document = %q, want the same transaction, %q", got, localTx)
 	}
 
 	// The commit and the nine trees between the root and the two directories
 	// of the document (documents/ and state/, each with users/, the two
 	// shard levels above the document), written loose.
-	loose := charLooseObjects(t, a)
+	loose := charLooseObjects(t, a.repoPath)
 	if len(loose) != 10 {
 		t.Fatalf("a replay of one commit left %d loose objects, want 10: %v", len(loose), loose)
 	}
@@ -360,22 +360,22 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	charRequireGitForSync(t)
 	started := time.Now()
 	ctx := context.Background()
-	store := charSyncStore(domain.HistoryModeAppend)
-	remote, a, b := syncTestSeededPair(t, store)
+	opts := charSyncOptions(domain.HistoryModeAppend)
+	remote, a, b := syncTestSeededPair(t, opts)
 
-	syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, domain.SyncOptions{}); err != nil {
+	syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync from the other clone: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote).String()
-	localTx := syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
-	localTip := syncTestMain(t, a).String()
+	localTx := syncTestPut(t, a, "users", "seed", `{"v":"local"}`)
+	localTip := syncTestMain(t, a.repoPath).String()
 
-	if err := store.Push(ctx, a); err != domain.ErrSyncConflict || err.Error() != "remote ahead; sync required" {
+	if err := a.Push(ctx); err != domain.ErrSyncConflict || err.Error() != "remote ahead; sync required" {
 		t.Fatalf("Push when the remote is ahead: %v; want domain.ErrSyncConflict itself", err)
 	}
 
-	result, err := store.Sync(ctx, a, domain.SyncOptions{})
+	result, err := a.Sync(ctx, domain.SyncOptions{})
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !errors.Is(err, domain.ErrSyncConflict) {
 		t.Fatalf("Sync with a conflict: %v; want a *domain.SyncConflictError", err)
@@ -413,12 +413,12 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 		conflict.Ref + " " + localTip,
 		"refs/remotes/origin/main " + remoteTip,
 	}
-	charEqualStrings(t, "refs after a sync with a conflict", charRefs(t, a), refs)
-	if got := charReadFile(t, a, conflict.Ref); got != localTip+"\n" {
+	charEqualStrings(t, "refs after a sync with a conflict", charRefs(t, a.repoPath), refs)
+	if got := charReadFile(t, a.repoPath, conflict.Ref); got != localTip+"\n" {
 		t.Fatalf("%s holds %q", conflict.Ref, got)
 	}
 	wantMove := charRefMove{from: charZeroHash, to: localTip, message: "ledgerdb sync: preserve local main before conflict resolution"}
-	if moves := charReflog(t, a, conflict.Ref, started); len(moves) != 1 || moves[0] != wantMove {
+	if moves := charReflog(t, a.repoPath, conflict.Ref, started); len(moves) != 1 || moves[0] != wantMove {
 		t.Fatalf("reflog of the conflicts ref = %+v, want %+v", moves, wantMove)
 	}
 	if got := syncTestMain(t, remote).String(); got != remoteTip {
@@ -426,18 +426,18 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	}
 
 	// Asking again changes nothing and names the same ref.
-	_, err = store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictFail})
+	_, err = a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictFail})
 	if err == nil || err.Error() != wantText {
 		t.Fatalf("second sync with the conflict: %v; want the same error", err)
 	}
-	charEqualStrings(t, "refs after a second sync with the conflict", charRefs(t, a), refs)
+	charEqualStrings(t, "refs after a second sync with the conflict", charRefs(t, a.repoPath), refs)
 
 	// Ours.
-	result, err = store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictOurs})
+	result, err = a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs})
 	if err != nil {
 		t.Fatalf("Sync keeping ours: %v", err)
 	}
-	resolved := charReadMain(t, a)
+	resolved := charReadMain(t, a.repoPath)
 	wantResult = domain.SyncResult{Remote: true, Fetched: true, LocalHeadBefore: localTip, LocalHead: resolved.hash.String(), RemoteHead: resolved.hash.String(),
 		Pushed: true, Attempts: 1, Resolution: domain.ConflictOurs, Conflicts: wantConflict.Conflicts, ConflictsRef: conflict.Ref}
 	if !reflect.DeepEqual(result, wantResult) {
@@ -453,19 +453,19 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 		t.Fatalf("resolution commit by %s / %s on %v; want ledgerdb on the remote tip %s", commit.Author.String(), commit.Committer.String(), commit.ParentHashes, remoteTip)
 	}
 	wantMove = charRefMove{from: localTip, to: resolved.hash.String(), message: "ledgerdb sync: replay 0 local commit(s) onto " + remoteTip}
-	if got := charLastMove(t, a, "refs/heads/main", started); got != wantMove {
+	if got := charLastMove(t, a.repoPath, "refs/heads/main", started); got != wantMove {
 		t.Fatalf("reflog after keeping ours: %+v, want %+v", got, wantMove)
 	}
-	charEqualStrings(t, "refs after keeping ours", charRefs(t, a), []string{
+	charEqualStrings(t, "refs after keeping ours", charRefs(t, a.repoPath), []string{
 		"HEAD -> refs/heads/main",
 		"refs/heads/main " + resolved.hash.String(),
 		conflict.Ref + " " + localTip,
 		"refs/remotes/origin/main " + resolved.hash.String(),
 	})
-	if got := string(syncTestSnapshot(t, store, a, "users", "seed")); got != `{"v":"local"}` {
+	if got := string(syncTestSnapshot(t, a, "users", "seed")); got != `{"v":"local"}` {
 		t.Fatalf("document after keeping ours = %s", got)
 	}
-	if got := charHead(t, store, a, "seed"); got == localTx || got == "" {
+	if got := charHead(t, a, "seed"); got == localTx || got == "" {
 		t.Fatalf("head of the document after keeping ours = %q: want a new transaction, not the local one", got)
 	}
 }
@@ -477,11 +477,11 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	store := charSyncStore(domain.HistoryModeAmend)
-	_, _, b := syncTestSeededPair(t, store)
-	syncTestPut(t, store, b, "users", "seed", `{"v":"changed"}`)
+	opts := charSyncOptions(domain.HistoryModeAmend)
+	_, _, b := syncTestSeededPair(t, opts)
+	syncTestPut(t, b, "users", "seed", `{"v":"changed"}`)
 
-	_, err := store.Sync(ctx, b, domain.SyncOptions{})
+	_, err := b.Sync(ctx, domain.SyncOptions{})
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !conflict.AmendMode || len(conflict.Conflicts) != 1 || conflict.Conflicts[0].Label() != "users/seed" {
 		t.Fatalf("Sync of an amend-mode repository: %v", err)
@@ -493,7 +493,7 @@ func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	}
 	// The same repository synced by a store in append mode reports the
 	// conflict without the flag: the store's option decides, not the data.
-	_, err = NewStore().Sync(ctx, b, domain.SyncOptions{})
+	_, err = NewStore(b.repoPath).Sync(ctx, domain.SyncOptions{})
 	if !errors.As(err, &conflict) || conflict.AmendMode {
 		t.Fatalf("Sync of the same repository by an append-mode store: %v", err)
 	}
@@ -577,18 +577,18 @@ func charCommitFileOnMain(t *testing.T, repoDir, name, content string) {
 func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	store := charSyncStore(domain.HistoryModeAppend)
-	remote, a, b := syncTestSeededPair(t, store)
+	opts := charSyncOptions(domain.HistoryModeAppend)
+	remote, a, b := syncTestSeededPair(t, opts)
 
-	charCommitFileOnMain(t, b, "NOTES.txt", "remote\n")
-	if err := store.Push(ctx, b); err != nil {
+	charCommitFileOnMain(t, b.repoPath, "NOTES.txt", "remote\n")
+	if err := b.Push(ctx); err != nil {
 		t.Fatalf("push from the other clone: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote).String()
-	charCommitFileOnMain(t, a, "NOTES.txt", "local\n")
-	localTip := syncTestMain(t, a).String()
+	charCommitFileOnMain(t, a.repoPath, "NOTES.txt", "local\n")
+	localTip := syncTestMain(t, a.repoPath).String()
 
-	_, err := store.Sync(ctx, a, domain.SyncOptions{})
+	_, err := a.Sync(ctx, domain.SyncOptions{})
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !reflect.DeepEqual(conflict.Conflicts, []domain.SyncConflict{{Stream: "NOTES.txt"}}) {
 		t.Fatalf("Sync with a conflict outside documents: %v", err)
@@ -598,11 +598,11 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 		t.Fatalf("conflict text %q, want %q", err.Error(), want)
 	}
 
-	result, err := store.Sync(ctx, a, domain.SyncOptions{OnConflict: domain.ConflictOurs})
+	result, err := a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs})
 	if err != nil || result.Resolution != domain.ConflictOurs || !result.Pushed || result.Replayed != 0 || result.ConflictsRef != conflict.Ref {
 		t.Fatalf("Sync keeping ours = %+v, %v", result, err)
 	}
-	resolved := charReadMain(t, a)
+	resolved := charReadMain(t, a.repoPath)
 	if resolved.commit.Message != "ledgerdb tx sync keep-local NOTES.txt" {
 		t.Fatalf("resolution commit message %q", resolved.commit.Message)
 	}
@@ -617,7 +617,7 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 	if got := syncTestMain(t, remote).String(); got != resolved.hash.String() {
 		t.Fatalf("the remote is at %s, want the resolution %s", got, resolved.hash)
 	}
-	if got := syncTestRef(t, a, conflict.Ref).String(); got != localTip {
+	if got := syncTestRef(t, a.repoPath, conflict.Ref).String(); got != localTip {
 		t.Fatalf("the conflicts ref is at %s, want the local tip %s", got, localTip)
 	}
 }
@@ -630,19 +630,19 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 func TestCharacterizationSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	store := charSyncStore(domain.HistoryModeAppend)
-	_, a, b := syncTestSeededPair(t, store)
-	localTx := syncTestPut(t, store, a, "users", "a1", `{"from":"a"}`)
+	opts := charSyncOptions(domain.HistoryModeAppend)
+	_, a, b := syncTestSeededPair(t, opts)
+	localTx := syncTestPut(t, a, "users", "a1", `{"from":"a"}`)
 
 	testRuntime.hooks.beforePush = func(attempt int) {
-		syncTestPut(t, store, b, "users", fmt.Sprintf("b%d", attempt), `{"from":"b"}`)
-		if err := store.Push(ctx, b); err != nil {
+		syncTestPut(t, b, "users", fmt.Sprintf("b%d", attempt), `{"from":"b"}`)
+		if err := b.Push(ctx); err != nil {
 			t.Errorf("push from the other clone: %v", err)
 		}
 	}
 	t.Cleanup(func() { testRuntime.hooks.beforePush = nil })
 
-	result, err := store.Sync(ctx, a, domain.SyncOptions{MaxAttempts: 2})
+	result, err := a.Sync(ctx, domain.SyncOptions{MaxAttempts: 2})
 	const prefix = "remote changed during sync; retry (gave up after 2 attempts): push rejected: origin main moved: "
 	if !errors.Is(err, domain.ErrRemoteChanged) || !strings.HasPrefix(err.Error(), prefix) || errors.Is(err, domain.ErrSyncConflict) {
 		t.Fatalf("Sync against a remote that keeps moving: %v; want domain.ErrRemoteChanged and the text %q...", err, prefix)
@@ -650,7 +650,7 @@ func TestCharacterizationSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	if result.Attempts != 2 || result.Pushed || result.Replayed != 1 || !result.Remote || !result.Fetched {
 		t.Fatalf("result = %+v; want two attempts, one commit replayed, nothing pushed", result)
 	}
-	if got := charHead(t, store, a, "a1"); got != localTx {
+	if got := charHead(t, a, "a1"); got != localTx {
 		t.Fatalf("head of the local document after giving up = %q, want %q", got, localTx)
 	}
 }

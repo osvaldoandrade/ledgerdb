@@ -43,7 +43,7 @@ type fakeBundler struct {
 // Bundle writes payload at bundlePath, or returns err when it is set.
 //
 // Time: O(b) | Space: O(1), where b is len(payload).
-func (f *fakeBundler) Bundle(_ context.Context, _, bundlePath string) error {
+func (f *fakeBundler) Bundle(_ context.Context, bundlePath string) error {
 	if f.err != nil {
 		return f.err
 	}
@@ -261,12 +261,13 @@ func TestBackupFailureLeavesNoPartialArchive(t *testing.T) {
 			parts := backupParts{
 				bundler:     &fakeBundler{payload: bytes.Repeat([]byte("bundle-bytes "), 4096)},
 				snapshotter: &fakeSnapshotter{payload: []byte("snapshot")},
+				files:       Files{RepoPath: repoDir},
 			}
 			opts := dr.BackupOptions{OutputPath: out}
 			tc.setup(t, &parts, &opts, repoDir)
-			svc := dr.NewBackupService(parts.bundler, parts.snapshotter, parts.files, fakeClock{now: backupTestTime}, buildinfo.ResolvedVersion())
+			svc := dr.NewBackupService(repoDir, parts.bundler, parts.snapshotter, parts.files, fakeClock{now: backupTestTime}, buildinfo.ResolvedVersion())
 
-			_, err := svc.Backup(context.Background(), repoDir, opts)
+			_, err := svc.Backup(context.Background(), opts)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected an error containing %q, got %v", tc.wantErr, err)
 			}

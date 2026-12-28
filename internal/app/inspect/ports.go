@@ -6,8 +6,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// BlobReader reads one git object of a repository as blob bytes; the git
-// adapter implements it.
+// BlobReader reads one git object of the repository it is bound to as blob
+// bytes; the git adapter's store implements it.
 //
 // Errors: ErrBlobNotFound when no blob has that id, ErrInvalidHash for a
 // malformed id, the context's error, or the adapter's own; InspectBlob
@@ -15,7 +15,7 @@ import (
 // Concurrency: Service calls it from the caller's goroutine; an
 // implementation shared by concurrent calls must allow that.
 type BlobReader interface {
-	ReadBlob(ctx context.Context, repoPath, objectHash string) ([]byte, error)
+	ReadBlob(ctx context.Context, objectHash string) ([]byte, error)
 }
 
 // Decoder turns the bytes of a stored transaction into a Transaction; the

@@ -34,25 +34,28 @@ const (
 // flock target, not a lock that signals an in-flight write. Read-only.
 var rootLockFiles = []string{"packed-refs.lock", "HEAD.lock", "config.lock", "shallow.lock", "index.lock"}
 
-// Inspector implements doctor.RepoInspector. It never writes to the
-// repository (no lock file, no ref update, no object).
+// Inspector implements doctor.RepoInspector for one repository. It never
+// writes to the repository (no lock file, no ref update, no object).
 //
 // Concurrency: an Inspector never changes after NewInspector and its methods
 // may be called from any goroutine. They take no repository lock, so a write
 // in flight shows in the facts as it stands on disk; the reads of objects go
 // through the runtime's handle, which they hold while they read.
 type Inspector struct {
-	// store reads through the handles of the runtime the inspector was made
-	// from.
+	// store is bound to the repository inspected and reads through the
+	// handles of the runtime the inspector was made from.
 	store *Store
 }
 
-// NewInspector returns the doctor adapter of rt.
-func (rt *Runtime) NewInspector() *Inspector {
-	return &Inspector{store: rt.NewStore(StoreOptions{})}
+// NewInspector returns the doctor adapter of rt for the repository at
+// repoPath, used as given (see Store).
+//
+// Time: O(1) | Space: O(1).
+func (rt *Runtime) NewInspector(repoPath string) *Inspector {
+	return &Inspector{store: rt.NewStore(repoPath, StoreOptions{})}
 }
 
-// Inspect collects the cheap local facts of the repository at repoPath:
+// Inspect collects the cheap local facts of the repository of i:
 // refs/heads/main, db.yaml, the object counts, the lock files, gc.auto and
 // the last maintenance record, without walking history.
 //
@@ -66,10 +69,11 @@ func (rt *Runtime) NewInspector() *Inspector {
 // Time: O(n + f) | Space: O(d + f), where n is the number of entries below
 // objects/, d the number of entries of its largest directory and f the
 // number of entries below refs/.
-func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.RepoFacts, error) {
+func (i *Inspector) Inspect(ctx context.Context) (doctorapp.RepoFacts, error) {
 	if err := ctx.Err(); err != nil {
 		return doctorapp.RepoFacts{}, err
 	}
+	repoPath := i.store.repoPath
 	gitDir, err := requireGitDir(repoPath)
 	if err != nil {
 		return doctorapp.RepoFacts{}, err
@@ -94,15 +98,15 @@ func (i *Inspector) Inspect(ctx context.Context, repoPath string) (doctorapp.Rep
 	return facts, nil
 }
 
-// DetectFormat infers the stream format from the documents tree, as
-// Runtime.DetectStreamFormat does, in the doctor's terms.
+// DetectFormat infers the stream format of the repository of i from its
+// documents tree, as Runtime.DetectStreamFormat does, in the doctor's terms.
 //
 // Errors: DetectStreamFormat's, the ambiguity of the format among them; the
 // doctor service reports them in its check.
 //
 // Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
-func (i *Inspector) DetectFormat(ctx context.Context, repoPath string) (doctorapp.FormatFacts, error) {
-	format, err := i.store.rt.DetectStreamFormat(ctx, repoPath)
+func (i *Inspector) DetectFormat(ctx context.Context) (doctorapp.FormatFacts, error) {
+	format, err := i.store.rt.DetectStreamFormat(ctx, i.store.repoPath)
 	if err != nil {
 		return doctorapp.FormatFacts{}, err
 	}
@@ -113,8 +117,9 @@ func (i *Inspector) DetectFormat(ctx context.Context, repoPath string) (doctorap
 	}, nil
 }
 
-// Remote compares main, at mainHash ("" when it does not exist), with
-// refs/remotes/origin/main. Equal refs are answered without walking history.
+// Remote compares main of the repository of i, at mainHash ("" when it does
+// not exist), with refs/remotes/origin/main. Equal refs are answered without
+// walking history.
 //
 // Guarantees: TrackingRef is always set; Present is false, without error,
 // when the tracking ref does not exist, and LocalMissing is set when main
@@ -123,13 +128,13 @@ func (i *Inspector) DetectFormat(ctx context.Context, repoPath string) (doctorap
 // AheadBehind's, among them one that wraps context.DeadlineExceeded when the
 // walk outlasts remoteCompareTimeout. Each comes with the facts gathered so
 // far.
-// Concurrency: the walk holds the handle of repoPath.
+// Concurrency: the walk holds the handle of the repository.
 //
 // Time: O(h) | Space: O(h), where h is the number of commits reachable from
 // either ref; O(1) when the two are equal.
-func (i *Inspector) Remote(ctx context.Context, repoPath, mainHash string) (doctorapp.RemoteFacts, error) {
+func (i *Inspector) Remote(ctx context.Context, mainHash string) (doctorapp.RemoteFacts, error) {
 	facts := doctorapp.RemoteFacts{TrackingRef: doctorapp.RemoteTrackingRef}
-	gitDir, err := requireGitDir(repoPath)
+	gitDir, err := requireGitDir(i.store.repoPath)
 	if err != nil {
 		return facts, err
 	}
@@ -151,7 +156,7 @@ func (i *Inspector) Remote(ctx context.Context, repoPath, mainHash string) (doct
 	}
 	walkCtx, cancel := context.WithTimeout(ctx, remoteCompareTimeout)
 	defer cancel()
-	ahead, behind, err := i.store.AheadBehind(walkCtx, repoPath, doctorMainRef.String(), doctorapp.RemoteTrackingRef)
+	ahead, behind, err := i.store.AheadBehind(walkCtx, doctorMainRef.String(), doctorapp.RemoteTrackingRef)
 	if err != nil {
 		return facts, err
 	}
@@ -160,7 +165,8 @@ func (i *Inspector) Remote(ctx context.Context, repoPath, mainHash string) (doct
 }
 
 // CommitsBehind walks first parents from head until ancestor (LedgerDB
-// history is linear), counting the commits on the way, up to limit. An
+// history is linear) in the repository of i, counting the commits on the
+// way, up to limit. An
 // ancestor that is not in the repository is reported without walking, since
 // it can never be reached.
 //
@@ -173,11 +179,11 @@ func (i *Inspector) Remote(ctx context.Context, repoPath, mainHash string) (doct
 // ancestor that is not in the repository; "read head commit: <cause>";
 // "read parent of <hash>: <cause>"; ctx.Err() itself, checked before each
 // step. Each comes with the facts gathered so far.
-// Concurrency: holds the handle of repoPath for the whole walk.
+// Concurrency: holds the handle of the repository for the whole walk.
 //
 // Time: O(min(k, limit)) | Space: O(1), where k is the distance from head to
 // ancestor along first parents.
-func (i *Inspector) CommitsBehind(ctx context.Context, repoPath, ancestor, head string, limit int) (doctorapp.LagFacts, error) {
+func (i *Inspector) CommitsBehind(ctx context.Context, ancestor, head string, limit int) (doctorapp.LagFacts, error) {
 	var lag doctorapp.LagFacts
 	if !plumbing.IsHash(head) {
 		return lag, fmt.Errorf("invalid head commit %q", head)
@@ -185,7 +191,7 @@ func (i *Inspector) CommitsBehind(ctx context.Context, repoPath, ancestor, head 
 	if !plumbing.IsHash(ancestor) {
 		return lag, nil
 	}
-	repo, release, err := i.store.rt.acquireRepo(repoPath)
+	repo, release, err := i.store.rt.acquireRepo(i.store.repoPath)
 	if err != nil {
 		return lag, err
 	}

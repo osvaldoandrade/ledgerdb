@@ -8,7 +8,7 @@ import (
 	"github.com/go-git/go-git/v5/config"
 )
 
-// SetRemote points the remote name of the repository at url in its git
+// SetRemote points the remote name of the repository of s at url in its git
 // configuration, creating the remote when it does not exist; fetch, push
 // and the credentials lookup read it there. Surrounding blanks are trimmed
 // from both; an empty name means origin, and an empty url changes nothing.
@@ -24,7 +24,7 @@ import (
 // the runtime on that repository.
 //
 // Time: O(g) | Space: O(g), where g is the size of the git configuration.
-func (s *Store) SetRemote(ctx context.Context, repoPath, name, url string) error {
+func (s *Store) SetRemote(ctx context.Context, name, url string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -40,7 +40,7 @@ func (s *Store) SetRemote(ctx context.Context, repoPath, name, url string) error
 		url += ".git"
 	}
 
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return err
 	}

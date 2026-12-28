@@ -20,23 +20,31 @@ import (
 )
 
 // Config is what one invocation decided about the repository it works on,
-// once its flags and the manifest are read: whether, and with which key,
-// commits are signed, the stream layout and history mode of the repository,
-// and the durability of writes. The use cases a command asks Deps for are
-// configured with it.
+// once its flags and the manifest are read: the repository itself, whether,
+// and with which key, commits are signed, the stream layout and history mode
+// of the repository, and the durability of writes. The use cases a command
+// asks Deps for are bound to that repository and configured with the rest.
 //
-// Invariants: after the pre-run of the root command, StreamLayout and
-// HistoryMode are the manifest's (the defaults for the commands that run
-// without it), and SignCommits is on whenever SignKey is set. Durability is
-// the --durability value as given (LEDGERDB_DURABILITY, else "full"): "full"
-// flushes the device before a write is acknowledged, "ordered" never
-// corrupts but a power loss may lose the last writes, "relaxed" only makes
-// the ref update atomic (bulk imports, tests).
+// Invariants: after the pre-run of a command that works on --repo (preRun or
+// bind), RepoPath is --repo resolved once, absolute and clean, or the flag as
+// given when it is blank (see resolveRepoPath); it stays "" for the commands
+// that do not work on --repo (clone, restore, serve, backup verify, version).
+// After the pre-run of the root command, StreamLayout and HistoryMode are the
+// manifest's (the defaults for the commands that run without it), and
+// SignCommits is on whenever SignKey is set. Durability is the --durability
+// value as given (LEDGERDB_DURABILITY, else "full"): "full" flushes the
+// device before a write is acknowledged, "ordered" never corrupts but a power
+// loss may lose the last writes, "relaxed" only makes the ref update atomic
+// (bulk imports, tests).
+// Why a blank RepoPath is kept: the use case bound to it reports
+// domain.ErrRepoPathRequired at the point where it checks its arguments, so
+// a blank --repo fails as it always has.
 // Why Durability is not validated here: the store validates it when a
 // command writes, so an invalid value fails that command with
 // domain.ErrInvalidDurability before the repository is touched, and a
 // command that only reads never fails because of it.
 type Config struct {
+	RepoPath     string              // --repo, resolved once by the pre-run
 	SignCommits  bool                // --sign, or on because SignKey is set
 	SignKey      string              // --sign-key: the key commits are signed with
 	StreamLayout domain.StreamLayout // flat or sharded, from the manifest
@@ -55,8 +63,10 @@ type Config struct {
 // builds for its lines and the requests serve runs in-process, which
 // therefore share the process the composition root made. Building a command
 // tree calls no member, so CommandTree builds one with the zero Deps. A
-// method that takes a Config returns a use case configured with it, built
-// without I/O, so a command asks for one each time it runs.
+// method that takes a Config works on the repository at cfg.RepoPath, as it
+// is: one that returns a use case returns it bound to that repository and
+// configured with the rest of cfg, built without I/O, so a command asks for
+// one each time it runs.
 // Concurrency: a member is called from the goroutine of the command that
 // runs, and serve runs one request at a time; an implementation shares its
 // state (the git runtime, the schema cache) between the invocations of its
@@ -79,22 +89,26 @@ type Deps struct {
 // Repository is what the root command and the repository commands (init,
 // clone, status, repair manifest) need.
 type Repository interface {
-	// LoadManifest returns the manifest of the repository at repoPath:
-	// db.yaml when it exists, else the format detected from the documents,
-	// else the defaults. Errors: the problems of a damaged db.yaml; an
-	// error wrapping domain.ErrFormatAmbiguous when db.yaml is missing and
-	// the documents disagree.
-	LoadManifest(ctx context.Context, repoPath string) (domain.Manifest, error)
-	// InitService returns `ledgerdb init` on the store of cfg.
+	// LoadManifest returns the manifest of the repository of cfg: db.yaml
+	// when it exists, else the format detected from the documents, else
+	// the defaults. given is --repo as the user wrote it: db.yaml is read
+	// through it, and the advice that ends the error of a damaged one
+	// quotes it. Errors: the problems of a damaged db.yaml; an error
+	// wrapping domain.ErrFormatAmbiguous when db.yaml is missing and the
+	// documents disagree.
+	LoadManifest(ctx context.Context, cfg Config, given string) (domain.Manifest, error)
+	// InitService returns `ledgerdb init` of the repository of cfg.
 	InitService(cfg Config) *repoapp.InitService
-	// CloneService returns `ledgerdb clone` on the store of cfg.
+	// CloneService returns `ledgerdb clone`, which creates a repository at
+	// the path it is given, not at cfg.RepoPath, with the settings of cfg.
 	CloneService(cfg Config) *repoapp.CloneService
-	// StatusService returns `ledgerdb status` on the store of cfg.
+	// StatusService returns `ledgerdb status` of the repository of cfg.
 	StatusService(cfg Config) *repoapp.StatusService
-	// RepairManifestService works through the git runtime of the process
-	// and needs no Config: it reads the documents and writes db.yaml, never
-	// a commit.
-	RepairManifestService() *repoapp.RepairManifestService
+	// RepairManifestService returns `ledgerdb repair manifest` of the
+	// repository of cfg. It reads the documents through the git runtime of
+	// the process and writes db.yaml, never a commit, so only the
+	// repository of cfg matters.
+	RepairManifestService(cfg Config) *repoapp.RepairManifestService
 }
 
 // Documents is what the doc commands need: each method returns the use case
@@ -161,36 +175,38 @@ type Maintenance interface {
 	// SnapshotService returns `maintenance snapshot` on the store of cfg,
 	// whose snapshots follow its history mode.
 	SnapshotService(cfg Config) *maintenanceapp.SnapshotService
-	// RunService returns `maintenance run`. Like DoctorService, it works
-	// through the git runtime of the process and needs no Config: neither
-	// writes a commit.
-	RunService() *maintenanceapp.RunService
-	// DoctorService returns the health report of `ledgerdb doctor`.
-	DoctorService() *doctorapp.Service
+	// RunService returns `maintenance run` of the repository of cfg. Like
+	// DoctorService, it works through the git runtime of the process, and
+	// only the repository of cfg matters: neither writes a commit.
+	RunService(cfg Config) *maintenanceapp.RunService
+	// DoctorService returns the health report of `ledgerdb doctor` of the
+	// repository of cfg.
+	DoctorService(cfg Config) *doctorapp.Service
 }
 
 // Remote is what sync, push and the automatic sync around every write need
-// from origin: they have no use case. Each method works on a store with the
-// settings of cfg, so replayed commits are signed and flushed like the
-// writes of the invocation.
+// from origin: they have no use case. Each method works on the repository
+// of cfg through a store with the settings of cfg, so replayed commits are
+// signed and flushed like the writes of the invocation.
 type Remote interface {
 	// Fetch fetches origin's main and fast-forwards local main to it when
 	// that discards nothing.
-	Fetch(ctx context.Context, cfg Config, repoPath string) error
+	Fetch(ctx context.Context, cfg Config) error
 	// Sync integrates origin's main and pushes local commits without
 	// discarding any (see `ledgerdb sync --help`).
-	Sync(ctx context.Context, cfg Config, repoPath string, opts domain.SyncOptions) (domain.SyncResult, error)
+	Sync(ctx context.Context, cfg Config, opts domain.SyncOptions) (domain.SyncResult, error)
 	// Push pushes local main to origin as a fast-forward; a rejected push
 	// returns domain.ErrSyncConflict.
-	Push(ctx context.Context, cfg Config, repoPath string) error
+	Push(ctx context.Context, cfg Config) error
 }
 
 // Recovery is what backup, backup verify, restore and truncate need.
 type Recovery interface {
-	// BackupService returns `ledgerdb backup` of the store of cfg.
+	// BackupService returns `ledgerdb backup` of the repository of cfg.
 	BackupService(cfg Config) *drapp.BackupService
 	// RestoreService returns `ledgerdb restore` and `backup verify`, which
-	// verify what they restored, with the store of cfg.
+	// create a repository at a target of their own, not at cfg.RepoPath,
+	// and verify it through a store with the settings of cfg.
 	RestoreService(cfg Config) *drapp.RestoreService
 	// TruncateService returns `ledgerdb truncate` on the store of cfg, with
 	// its stream layout.
@@ -212,14 +228,14 @@ type Inspection interface {
 // Resident is what serve, the resident process, needs beyond the commands
 // it runs.
 type Resident interface {
-	// MainHead returns the commit refs/heads/main of the repository at
-	// repoPath points to, "" before the first commit. It reads the ref file
+	// MainHead returns the commit refs/heads/main of the repository of cfg
+	// points to, "" before the first commit. It reads the ref file
 	// directly, cheap enough to call around every request, and does not
 	// consult ctx.
-	MainHead(ctx context.Context, repoPath string) (string, error)
-	// ObjectStats counts the objects of the repository at repoPath that
+	MainHead(ctx context.Context, cfg Config) (string, error)
+	// ObjectStats counts the objects of the repository of cfg that
 	// maintenance would consolidate.
-	ObjectStats(ctx context.Context, repoPath string) (maintenanceapp.ObjectStats, error)
+	ObjectStats(ctx context.Context, cfg Config) (maintenanceapp.ObjectStats, error)
 	// CompactInBackground makes every write of the process merge its packs
 	// on a goroutine of its own instead of inside the write.
 	CompactInBackground()

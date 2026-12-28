@@ -4,8 +4,9 @@
 // renames into place; it reads an archive back and stages its entries in a
 // directory of the use case's choosing; and it does the small file work
 // around both: the absolute form of the paths a caller names, private scratch
-// directories, the repository files git does not track, the target of a
-// restore and the copy of the restored files into it.
+// directories, the files git does not track of the repository a Files value
+// names (Files.RepoPath), the target of a restore and the copy of the
+// restored files into it.
 //
 // Files implements dr.BackupFiles and dr.RestoreFiles. The use cases keep
 // every decision: what an archive holds and in which order, backup.json, the

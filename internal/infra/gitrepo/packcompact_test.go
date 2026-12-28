@@ -56,7 +56,8 @@ func TestSelectGeometricRollup(t *testing.T) {
 	}
 }
 
-// writeDocs performs n puts of a few documents with the given store.
+// writeDocs performs n puts of a few documents with the given store, into
+// the repository it is bound to.
 //
 // The puts go through the put service in the append mode, round robin over
 // the seven documents <prefix>-0 to <prefix>-6 of users, with 160 to 256
@@ -65,13 +66,13 @@ func TestSelectGeometricRollup(t *testing.T) {
 //
 // Time: O(n·w) | Space: O(1), where w is the cost of one write, compaction
 // included.
-func writeDocs(t *testing.T, ctx context.Context, store *Store, repoDir string, n int, prefix string) {
+func writeDocs(t *testing.T, ctx context.Context, store *Store, n int, prefix string) {
 	t.Helper()
-	put := newTestPutService(store, domain.HistoryModeAppend)
+	put := newTestPutService(store.repoPath, store, domain.HistoryModeAppend)
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("%s-%d", prefix, i%7)
 		body := fmt.Sprintf(`{"n":%d,"text":"%s"}`, i, strings.Repeat("payload ", 20+i%13))
-		if _, err := put.Put(ctx, repoDir, "users", id, []byte(body)); err != nil {
+		if _, err := put.Put(ctx, "users", id, []byte(body)); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -88,11 +89,11 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	writeDocs(t, ctx, store, repoDir, 200, "doc")
+	writeDocs(t, ctx, store, 200, "doc")
 
 	packs := packFilesIn(t, repoDir, "pack-*.pack")
 	if len(packs) >= compactTriggerPacks+12 {
@@ -115,7 +116,7 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 		}
 		for d := 0; d < 7; d++ {
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("doc-%d", d))
-			txs, err := store.LoadStreamTxs(ctx, repoDir, stream)
+			txs, err := store.LoadStreamTxs(ctx, stream)
 			if err != nil {
 				t.Fatalf("LoadStreamTxs: %v", err)
 			}
@@ -137,16 +138,16 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	writeDocs(t, ctx, store, repoDir, 12, "a")
+	writeDocs(t, ctx, store, 12, "a")
 	// A git-made pack full of deltas next to write packs.
 	if out, err := exec.Command("git", "-C", repoDir, "repack", "-adf", "--quiet").CombinedOutput(); err != nil {
 		t.Fatalf("repack: %v\n%s", err, out)
 	}
-	writeDocs(t, ctx, store, repoDir, 6, "b")
+	writeDocs(t, ctx, store, 6, "b")
 	packs, err := listPacks(filepath.Join(repoDir, "objects", "pack"))
 	if err != nil {
 		t.Fatal(err)
@@ -211,11 +212,11 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	writeDocs(t, ctx, store, repoDir, 3, "c")
+	writeDocs(t, ctx, store, 3, "c")
 	packs, err := listPacks(filepath.Join(repoDir, "objects", "pack"))
 	if err != nil || len(packs) != 3 {
 		t.Fatalf("listPacks = %d, %v", len(packs), err)
@@ -250,7 +251,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	if err := newDurabilityStore(domain.DurabilityRelaxed).Init(ctx, repoDir); err != nil {
+	if err := newDurabilityStore(repoDir, domain.DurabilityRelaxed).Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	// On a failure, report what the direct pack reader handed to go-git and
@@ -288,15 +289,15 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			store := newDurabilityStore(domain.DurabilityRelaxed)
-			put := newTestPutService(store, domain.HistoryModeAppend)
+			store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+			put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 			for i := 0; i < perWriter; i++ {
 				id := fmt.Sprintf("w%d-%d", w, i)
 				// Contention on main is retryable (clients retry on
 				// "retryable": true); a write must never be lost.
 				var err error
 				for attempt := 0; attempt < 20; attempt++ {
-					_, err = put.Put(ctx, repoDir, "users", id, []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)))
+					_, err = put.Put(ctx, "users", id, []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)))
 					if !errors.Is(err, domain.ErrHeadChanged) {
 						break
 					}
@@ -314,11 +315,11 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	gitFsck(t, repoDir, "--full", "--strict")
-	store := newDurabilityStore(domain.DurabilityRelaxed)
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
 	for w := 0; w < writers; w++ {
 		for i := 0; i < perWriter; i++ {
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("w%d-%d", w, i))
-			if head, err := store.LoadStreamHead(ctx, repoDir, stream); err != nil || head == "" {
+			if head, err := store.LoadStreamHead(ctx, stream); err != nil || head == "" {
 				t.Fatalf("w%d-%d lost: head=%q err=%v", w, i, head, err)
 			}
 		}
@@ -353,11 +354,11 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	})
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(domain.DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	writeDocs(t, ctx, store, repoDir, 120, "bg")
+	writeDocs(t, ctx, store, 120, "bg")
 	testRuntime.WaitBackgroundCompaction()
 	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= compactTriggerPacks+12 {
 		t.Fatalf("%d packs: background compaction did not run", n)
@@ -365,7 +366,7 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	gitFsck(t, repoDir, "--full", "--strict")
 	for d := 0; d < 7; d++ {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("bg-%d", d))
-		if txs, err := store.LoadStreamTxs(ctx, repoDir, stream); err != nil || len(txs) < 17 {
+		if txs, err := store.LoadStreamTxs(ctx, stream); err != nil || len(txs) < 17 {
 			t.Fatalf("bg-%d: %d revisions, %v", d, len(txs), err)
 		}
 	}

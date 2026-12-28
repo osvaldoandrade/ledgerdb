@@ -34,16 +34,15 @@ func sampleTruncatePlan() dr.TruncatePlan {
 func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 	requireGitOnPath(t)
 	ctx := context.Background()
-	store := NewStore()
-	repoDir := newBundleTestRepo(t, store)
-	stream, firstHash, _ := writeTx(t, ctx, store, repoDir, domain.Transaction{
+	store, repoDir := newBundleTestRepo(t)
+	stream, firstHash, _ := writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HTRUNC1", Timestamp: 1, Collection: "users", DocID: "alice", Op: domain.TxOpPut, Snapshot: []byte(`{"v":1}`),
 	})
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HTRUNC2", Timestamp: 3, Collection: "users", DocID: "alice", Op: domain.TxOpPut,
 		Snapshot: []byte(`{"v":2}`), ParentHash: firstHash,
 	})
-	txsBefore, err := store.LoadStreamTxs(ctx, repoDir, stream)
+	txsBefore, err := store.LoadStreamTxs(ctx, stream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +51,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	execution, err := store.Truncate(ctx, repoDir, sampleTruncatePlan(), dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, sampleTruncatePlan(), dr.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
@@ -92,7 +91,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatalf("plan commit message is not explicit: %q", planCommit.Message)
 	}
 
-	txsAfter, err := store.LoadStreamTxs(ctx, repoDir, stream)
+	txsAfter, err := store.LoadStreamTxs(ctx, stream)
 	if err != nil || len(txsAfter) != len(txsBefore) || len(txsAfter) != 2 {
 		t.Fatalf("transactions changed: before %d after %d (%v)", len(txsBefore), len(txsAfter), err)
 	}
@@ -108,8 +107,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 // takes the exclusive maintenance lock and waits for writers holding it shared.
 func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 	requireGitOnPath(t)
-	store := NewStore()
-	repoDir := newBundleTestRepo(t, store, "alice")
+	store, repoDir := newBundleTestRepo(t, "alice")
 	writer, err := LockRepoShared(context.Background(), repoDir, time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +116,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if _, err := store.Truncate(ctx, repoDir, sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := store.Truncate(ctx, sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected truncate to wait for the lock, got %v", err)
 	}
 	refs, err := truncateTestRefNames(repoDir)
@@ -139,8 +137,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 // truncate.
 func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	requireGitOnPath(t)
-	store := NewStore()
-	repoDir := newBundleTestRepo(t, store, "alice")
+	store, repoDir := newBundleTestRepo(t, "alice")
 	sentinel := plumbing.NewHash(strings.Repeat("ab", 20))
 	// Occupy the names truncate will pick for the next few seconds.
 	start := time.Now().UTC()
@@ -150,7 +147,7 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.Truncate(context.Background(), repoDir, sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); err == nil {
+	if _, err := store.Truncate(context.Background(), sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); err == nil {
 		t.Fatal("expected truncate to refuse an existing branch name")
 	}
 	for i := 0; i < 5; i++ {

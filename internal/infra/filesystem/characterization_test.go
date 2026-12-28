@@ -56,10 +56,12 @@ func TestReadSchemaReturnsTheFileBytes(t *testing.T) {
 // data, and the text "read schema: " followed by the error of the operating
 // system for opening that path ("open <path>: no such file or directory" on
 // POSIX systems). The cause stays wrapped: errors.Is matches fs.ErrNotExist
-// and errors.As finds the *fs.PathError with the path as it was given.
-// `collection apply --schema <missing file>` prints this text, so a refactor
-// that changed the prefix, wrapped the cause as plain text, or resolved the
-// path before opening it would change the message and what callers can match.
+// and errors.As finds the *fs.PathError with the path as it was given: an
+// absolute, clean path here, which its resolution leaves as it is, or the
+// empty path, which is not resolved. `collection apply --schema <missing
+// file>` prints this text, so a refactor that changed the prefix, wrapped the
+// cause as plain text, or resolved an empty path (to the working directory)
+// would change the message and what callers can match.
 func TestReadSchemaMissingFile(t *testing.T) {
 	dir := t.TempDir()
 	tests := []struct{ name, path string }{
@@ -168,9 +170,10 @@ func TestReadSchemaWithoutPermission(t *testing.T) {
 }
 
 // TestReadSchemaChecksTheContextFirst pins that a context that is already
-// done wins over everything else: ReadSchema returns the context's own error,
-// unwrapped and without the "read schema: " prefix, and no data, whether the
-// file exists or not. A refactor that read the file first, or wrapped the
+// done wins over everything but the resolution of a relative path (see
+// TestReadSchemaWithoutWorkingDirectory): ReadSchema returns the context's
+// own error, unwrapped and without the "read schema: " prefix, and no data,
+// whether the file exists or not. A refactor that read the file first, or wrapped the
 // context error like the others, would change what a cancelled command
 // reports.
 func TestReadSchemaChecksTheContextFirst(t *testing.T) {
@@ -207,5 +210,103 @@ func TestReadSchemaChecksTheContextFirst(t *testing.T) {
 				t.Fatalf("data = %q, want nil", data)
 			}
 		})
+	}
+}
+
+// TestReadSchemaResolvesThePath pins the resolution ReadSchema makes before it
+// reads, which the collection use case made before it called the source: a
+// relative path is read from the working directory of the process, and the
+// errors name the absolute, cleaned path (filepath.Abs); an absolute path
+// that is not clean is cleaned. `collection apply --schema schemas/x.json`
+// reads and reports the file this way, so a refactor that read the relative
+// path as it is, or named it unresolved in the errors, would change which
+// file a command reads from another directory and the message it prints.
+// The test changes the working directory (t.Chdir), so it cannot run in
+// parallel.
+func TestReadSchemaResolvesThePath(t *testing.T) {
+	work := t.TempDir()
+	if err := os.Mkdir(filepath.Join(work, "schemas"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte(`{"type":"object"}`)
+	if err := os.WriteFile(filepath.Join(work, "schemas", "users.json"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(work)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+
+	if got, err := (SchemaSource{}).ReadSchema(context.Background(), "schemas/users.json"); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("ReadSchema of a relative path = %q, %v; want %q", got, err, content)
+	}
+	sep := string(filepath.Separator)
+	for _, tc := range []struct{ name, path, want string }{
+		{"a relative path", "schemas/missing.json", filepath.Join(wd, "schemas", "missing.json")},
+		{"a relative path with dots", "./schemas/../schemas/missing.json", filepath.Join(wd, "schemas", "missing.json")},
+		{"an absolute path that is not clean", wd + sep + "schemas" + sep + "." + sep + ".." + sep + "missing.json", filepath.Join(wd, "missing.json")},
+	} {
+		_, err := (SchemaSource{}).ReadSchema(context.Background(), tc.path)
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || pathErr.Path != tc.want || !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: ReadSchema(%q) = %v; want a missing file named %q", tc.name, tc.path, err, tc.want)
+			continue
+		}
+		if want := "read schema: " + pathErr.Error(); err.Error() != want {
+			t.Errorf("%s: error = %q, want %q", tc.name, err, want)
+		}
+	}
+}
+
+// TestReadSchemaWithoutWorkingDirectory pins the one failure of the
+// resolution: a relative path cannot be resolved when the working directory
+// cannot be named (here: it was removed), and the error is that failure
+// wrapped as "resolve schema path: <cause>", the text the collection use case
+// returned when it resolved the path itself. It is reported before a context
+// that is already done, the order the use case had. An absolute path needs no
+// working directory and is still read. Where the system can still name a
+// removed working directory (macOS does) the failure cannot be produced and
+// that part is skipped; the test changes the working directory (t.Chdir), so
+// it cannot run in parallel.
+func TestReadSchemaWithoutWorkingDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not let a process remove its working directory")
+	}
+	base := t.TempDir()
+	schema := filepath.Join(base, "schema.json")
+	if err := os.WriteFile(schema, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(base, "gone")
+	if err := os.Mkdir(gone, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	t.Chdir(gone)
+	if err := os.Remove(gone); err != nil {
+		t.Skipf("cannot remove the working directory: %v", err)
+	}
+
+	if got, err := (SchemaSource{}).ReadSchema(context.Background(), schema); err != nil || string(got) != "{}" {
+		t.Errorf("absolute path without a working directory = %q, %v; want {}", got, err)
+	}
+
+	_, cause := os.Getwd()
+	if cause == nil {
+		t.Skip("this system still names a removed working directory")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, ctx := range []context.Context{context.Background(), cancelled} {
+		data, err := (SchemaSource{}).ReadSchema(ctx, "schema.json")
+		if err == nil || data != nil {
+			t.Fatalf("ReadSchema(\"schema.json\") = %q, %v; want no data and an error", data, err)
+		}
+		if want := "resolve schema path: " + cause.Error(); err.Error() != want {
+			t.Errorf("error = %q, want %q", err, want)
+		}
+		if errors.Unwrap(err) == nil {
+			t.Errorf("the cause is not wrapped: %#v", err)
+		}
 	}
 }

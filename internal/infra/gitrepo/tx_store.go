@@ -44,8 +44,8 @@ var errMainRefEmpty = errors.New("refs/heads/main is empty, probably torn by a c
 	"restore it (for example from `git fsck --lost-found`) before writing")
 
 // LoadStreamHead returns the content hash (hex SHA-256) of the transaction
-// the HEAD file of streamPath names on main, or "" when main, the stream or
-// its HEAD does not exist, or HEAD is blank.
+// the HEAD file of streamPath names on main of the repository of s, or ""
+// when main, the stream or its HEAD does not exist, or HEAD is blank.
 //
 // Errors: ctx.Err() before anything is read; the errors of acquireRepo;
 // "read main ref: ...", "read main commit: ..." or "read main tree: ..."
@@ -57,12 +57,12 @@ var errMainRefEmpty = errors.New("refs/heads/main is empty, probably torn by a c
 // Time: O(p·log p + T + x) | Space: O(p + T + x), where p is the number of
 // files in objects/pack (see acquireRepo), T the size of the trees on the
 // path to the stream and x the size of the transaction.
-func (s *Store) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
+func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return "", err
 	}
@@ -79,7 +79,7 @@ func (s *Store) LoadStreamHead(ctx context.Context, repoPath, streamPath string)
 }
 
 // PutTx appends one transaction to its document stream (and the state
-// snapshot) in a single commit on refs/heads/main.
+// snapshot) in a single commit on refs/heads/main of the repository of s.
 //
 // Concurrency: the commit is built on the current main and published with a
 // git-compatible compare-and-swap (updateRefCAS), retried with backoff when
@@ -109,9 +109,9 @@ func (s *Store) PutTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, er
 	// After the write is acknowledged by the ref and every lock of the
 	// write is released: compaction never delays or fails a write.
 	if s.rt.background.Load() {
-		s.rt.scheduleCompaction(write.RepoPath, gitDir, sync)
+		s.rt.scheduleCompaction(s.repoPath, gitDir, sync)
 	} else {
-		_, _ = s.rt.compactPacksIfDue(context.WithoutCancel(ctx), write.RepoPath, gitDir, sync)
+		_, _ = s.rt.compactPacksIfDue(context.WithoutCancel(ctx), s.repoPath, gitDir, sync)
 	}
 	return result, nil
 }
@@ -147,19 +147,19 @@ func (s *Store) putTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, st
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
-	if err := requireRepository(write.RepoPath); err != nil {
+	if err := requireRepository(s.repoPath); err != nil {
 		return doc.PutResult{}, "", false, err
 	}
 
 	// Lock order: the cross-process repository lock is always taken before the
 	// in-process handle, so in-process maintenance cannot deadlock writers.
-	lock, err := LockRepoShared(ctx, write.RepoPath, s.rt.writeLockTimeout)
+	lock, err := LockRepoShared(ctx, s.repoPath, s.rt.writeLockTimeout)
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	repo, release, err := s.rt.acquireRepo(write.RepoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
@@ -298,7 +298,7 @@ func (s *Store) commitTx(ctx context.Context, repo *git.Repository, gitDir strin
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
-	commitHash, err := s.writeTxCommit(ctx, write.RepoPath, objects, treeHash, base.ref, write.Tx.TxID)
+	commitHash, err := s.writeTxCommit(ctx, objects, treeHash, base.ref, write.Tx.TxID)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -430,16 +430,12 @@ func ensureMainRefIntact(gitDir string) error {
 // requireRepository fails like acquireRepo when repoPath is not a git
 // repository, so the write lock file is never created outside a repository.
 //
-// Errors: the error of resolveGitDir; "open git repo: ..." wrapping
-// git.ErrRepositoryNotExists when the git directory has no HEAD.
+// Errors: "open git repo: ..." wrapping git.ErrRepositoryNotExists when the
+// git directory resolveGitDir names has no HEAD.
 //
 // Time: O(l) | Space: O(l), where l is len(repoPath); two stat calls.
 func requireRepository(repoPath string) error {
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+	if _, err := os.Stat(filepath.Join(resolveGitDir(repoPath), "HEAD")); err != nil {
 		return fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
 	}
 	return nil
@@ -601,7 +597,7 @@ func writeTree(s storer.EncodedObjectStorer, tree *object.Tree) (plumbing.Hash, 
 // objectBatch.publish and commitTree.
 //
 // Time: O(1) | Space: O(1) for an unsigned commit; a signed one runs git.
-func (s *Store) writeTxCommit(ctx context.Context, repoPath string, objects *objectBatch, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
+func (s *Store) writeTxCommit(ctx context.Context, objects *objectBatch, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
 	parentRef := baseRef
 	if s.historyMode() == domain.HistoryModeAmend {
 		parentRef = nil
@@ -619,7 +615,7 @@ func (s *Store) writeTxCommit(ctx context.Context, repoPath string, objects *obj
 		// writeout done by publish).
 		gitConfig = []string{"core.fsync=loose-object", "core.fsyncMethod=fsync"}
 	}
-	commitHash, err := s.commitTree(ctx, repoPath, treeHash, parentRef, txID, gitConfig)
+	commitHash, err := s.commitTree(ctx, treeHash, parentRef, txID, gitConfig)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -668,16 +664,18 @@ func (s *Store) historyMode() domain.HistoryMode {
 	return domain.NormalizeHistoryMode(s.options.HistoryMode)
 }
 
-// writeSignedCommit creates a signed commit with `git commit-tree -S`.
+// writeSignedCommit creates a signed commit in the repository of s with
+// `git commit-tree -S`.
 //
 // Errors: those of commitTree.
 //
 // Time: O(1) | Space: O(1), besides the git process.
-func (s *Store) writeSignedCommit(ctx context.Context, repoPath string, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
-	return s.commitTree(ctx, repoPath, treeHash, baseRef, txID, nil)
+func (s *Store) writeSignedCommit(ctx context.Context, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
+	return s.commitTree(ctx, treeHash, baseRef, txID, nil)
 }
 
-// commitTree runs `git commit-tree -S` with optional `-c key=value` settings.
+// commitTree runs `git commit-tree -S` in the repository of s (git -C
+// <path of s>), with optional `-c key=value` settings.
 //
 // Guarantees: the commit's author and committer are "ledgerdb
 // <ledgerdb@local>" at the current second, UTC, and its message
@@ -690,7 +688,7 @@ func (s *Store) writeSignedCommit(ctx context.Context, repoPath string, treeHash
 // lock; a cancelled ctx kills the git process.
 //
 // Time: O(1) | Space: O(1), besides the git process.
-func (s *Store) commitTree(ctx context.Context, repoPath string, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string, gitConfig []string) (plumbing.Hash, error) {
+func (s *Store) commitTree(ctx context.Context, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string, gitConfig []string) (plumbing.Hash, error) {
 	if err := ctx.Err(); err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -700,7 +698,7 @@ func (s *Store) commitTree(ctx context.Context, repoPath string, treeHash plumbi
 	for _, setting := range gitConfig {
 		args = append(args, "-c", setting)
 	}
-	args = append(args, "-C", repoPath, "commit-tree", treeHash.String(), "-m", message)
+	args = append(args, "-C", s.repoPath, "commit-tree", treeHash.String(), "-m", message)
 	if baseRef != nil {
 		args = append(args, "-p", baseRef.Hash().String())
 	}

@@ -9,8 +9,10 @@ import (
 
 // The ports of the services. The git adapter (internal/infra/gitrepo)
 // implements the stores, internal/infra the codecs and the id generator,
-// internal/platform the clock. An implementation must be safe for the
-// concurrent use its caller makes of the services; the codecs are pure.
+// internal/platform the clock. A store is bound to one repository, the one
+// the services built on it are bound to, so no store method takes a
+// repository path. An implementation must be safe for the concurrent use
+// its caller makes of the services; the codecs are pure.
 
 // Canonicalizer turns JSON into canonical JSON (RFC 8785 member order,
 // numbers kept as written), the form every stored document and patch takes.
@@ -61,11 +63,12 @@ type IDGenerator interface {
 	NewID() (string, error)
 }
 
-// WriteStore appends transactions to document streams.
+// WriteStore appends transactions to the document streams of its
+// repository.
 type WriteStore interface {
 	// LoadStreamHead returns the content hash of the transaction the
 	// stream's HEAD names, or "" when the stream has no HEAD.
-	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
+	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
 	// PutTx writes write in one commit: write.TxBytes becomes the stream's
 	// head and write.StateTxBytes its state entry. It fails with
 	// domain.ErrHeadChanged when the stream's head is no longer
@@ -75,18 +78,19 @@ type WriteStore interface {
 	PutTx(ctx context.Context, write TxWrite) (PutResult, error)
 }
 
-// ReadStore reads document streams and state entries.
+// ReadStore reads the document streams and state entries of its
+// repository.
 type ReadStore interface {
 	// LoadStreamHead returns the content hash of the transaction the
 	// stream's HEAD names, or "" when the stream has no HEAD.
-	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
+	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
 	// LoadHeadTx returns the transaction the HEAD of streamPath names, a
 	// stream or a state entry alike; ErrDocNotFound when there is none.
-	LoadHeadTx(ctx context.Context, repoPath, streamPath string) (TxBlob, error)
+	LoadHeadTx(ctx context.Context, streamPath string) (TxBlob, error)
 	// LoadStreamTxs returns every transaction file of the stream in the
 	// store's order (callers link them by content hash, not by order);
 	// ErrDocNotFound when the stream does not exist.
-	LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]TxBlob, error)
+	LoadStreamTxs(ctx context.Context, streamPath string) ([]TxBlob, error)
 }
 
 // StreamWalker is an optional ReadStore capability: read a stream newest
@@ -111,7 +115,7 @@ type StreamWalker interface {
 	// fn runs while the store holds the repository handle: it must not call
 	// back into the store. A stream without HEAD returns ErrDocNotFound; an
 	// error of fn is returned as it is.
-	WalkStreamTxs(ctx context.Context, repoPath, streamPath string, opts WalkOptions, fn func(blob TxBlob) (stop bool, err error)) error
+	WalkStreamTxs(ctx context.Context, streamPath string, opts WalkOptions, fn func(blob TxBlob) (stop bool, err error)) error
 }
 
 // WalkOptions selects where StreamWalker.WalkStreamTxs starts.

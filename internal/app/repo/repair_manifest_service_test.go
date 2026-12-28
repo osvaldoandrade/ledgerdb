@@ -12,10 +12,10 @@ import (
 )
 
 // fakeManifestRepairStore is a ManifestRepairStore with scripted answers. It
-// logs every call with the path it got ("detect <path>", "read <path>",
-// "replace <path>"), which the characterization tests compare, and keeps
-// the manifest it is asked to write unless writeErr fails the write. Not
-// safe for concurrent use.
+// logs every call ("detect", "read", "replace"; like the store it stands
+// for, it is bound to one repository, so no call names one), which the
+// characterization tests compare, and keeps the manifest it is asked to
+// write unless writeErr fails the write. Not safe for concurrent use.
 type fakeManifestRepairStore struct {
 	detected  DetectedFormat
 	detectErr error
@@ -28,21 +28,21 @@ type fakeManifestRepairStore struct {
 
 // DetectFormat logs the call and returns the scripted detection and
 // detectErr.
-func (f *fakeManifestRepairStore) DetectFormat(_ context.Context, path string) (DetectedFormat, error) {
-	f.calls = append(f.calls, "detect "+path)
+func (f *fakeManifestRepairStore) DetectFormat(_ context.Context) (DetectedFormat, error) {
+	f.calls = append(f.calls, "detect")
 	return f.detected, f.detectErr
 }
 
 // ReadManifestFile logs the call and returns the scripted file and readErr.
-func (f *fakeManifestRepairStore) ReadManifestFile(_ context.Context, path string) (ManifestFile, error) {
-	f.calls = append(f.calls, "read "+path)
+func (f *fakeManifestRepairStore) ReadManifestFile(_ context.Context) (ManifestFile, error) {
+	f.calls = append(f.calls, "read")
 	return f.file, f.readErr
 }
 
 // ReplaceManifest logs the call and keeps manifest, unless writeErr fails
 // the write.
-func (f *fakeManifestRepairStore) ReplaceManifest(_ context.Context, path string, manifest domain.Manifest) error {
-	f.calls = append(f.calls, "replace "+path)
+func (f *fakeManifestRepairStore) ReplaceManifest(_ context.Context, manifest domain.Manifest) error {
+	f.calls = append(f.calls, "replace")
 	if f.writeErr != nil {
 		return f.writeErr
 	}
@@ -80,11 +80,11 @@ func existingFile(layout domain.StreamLayout, mode domain.HistoryMode) ManifestF
 	}}
 }
 
-// repair runs a repair of the repository /tmp/ledger-repo through store
-// with opts. Nothing touches that path: the store is a fake.
+// repair runs a repair, bound to the repository /tmp/ledger-repo, through
+// store with opts. Nothing touches that path: the store is a fake.
 func repair(t *testing.T, store *fakeManifestRepairStore, opts RepairManifestOptions) (RepairManifestResult, error) {
 	t.Helper()
-	return NewRepairManifestService(store).Repair(context.Background(), "/tmp/ledger-repo", opts)
+	return NewRepairManifestService("/tmp/ledger-repo", store).Repair(context.Background(), opts)
 }
 
 // TestRepairCreatesManifestFromDetection checks that a repository without
@@ -305,7 +305,7 @@ func TestRepairPropagatesStoreErrors(t *testing.T) {
 // an unknown history mode are refused and nothing is written.
 func TestRepairValidatesInput(t *testing.T) {
 	store := &fakeManifestRepairStore{}
-	if _, err := NewRepairManifestService(store).Repair(context.Background(), " ", RepairManifestOptions{}); err == nil {
+	if _, err := NewRepairManifestService(" ", store).Repair(context.Background(), RepairManifestOptions{}); err == nil {
 		t.Fatal("expected an error for an empty path")
 	}
 	if _, err := repair(t, store, RepairManifestOptions{StreamLayout: "diagonal"}); err == nil {

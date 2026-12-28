@@ -12,23 +12,32 @@ import (
 // The ports of the three services. The git adapter (internal/infra/gitrepo)
 // implements the bundle, stream and truncate ports, internal/infra the
 // codecs, the sidecar snapshot and the file side, internal/platform the
-// clock, and integrity.VerifyService the verifier. An implementation must be
-// safe for the concurrent use its caller makes of the service.
+// clock, and a verify use case of internal/app/integrity, through
+// IntegrityVerifierFunc, the verifier. An implementation must be safe for
+// the concurrent use its caller makes of the service.
+//
+// The ports of BackupService and TruncateService are bound to the
+// repository the service is bound to (the composition root builds both from
+// the one path the driver resolved), so none of their methods takes a
+// repository path. The ports of RestoreService take the path of the
+// target: a restore creates the repository it writes, at a path each call
+// decides, so nothing can be bound to it beforehand.
 
 // Bundler writes the git side of a backup.
 type Bundler interface {
 	// Bundle writes at bundlePath, which does not exist yet, a git bundle of
-	// every ref of the repository at repoPath and every object they reach.
-	Bundle(ctx context.Context, repoPath, bundlePath string) error
+	// every ref of the repository the bundler is bound to and every object
+	// they reach.
+	Bundle(ctx context.Context, bundlePath string) error
 }
 
 // BundleRestorer restores the git side of a backup into a fresh bare
 // repository.
 type BundleRestorer interface {
-	// RestoreBundle initialises a bare repository at repoPath, which is
-	// absent or an empty directory, and pulls every ref from bundlePath into
-	// it. It may leave a partial repository behind when it fails: Restore
-	// then undoes the target.
+	// RestoreBundle initialises a bare repository at repoPath, the restore
+	// target, which is absent or an empty directory, and pulls every ref
+	// from bundlePath into it. It may leave a partial repository behind when
+	// it fails: Restore then undoes the target.
 	RestoreBundle(ctx context.Context, bundlePath, repoPath string) error
 }
 
@@ -64,9 +73,24 @@ func (f SidecarSnapshotFunc) SnapshotTo(ctx context.Context, srcPath, dstPath st
 // IntegrityVerifier verifies the integrity of a repository; Restore runs a
 // deep verify to fail fast when the imported history is broken.
 type IntegrityVerifier interface {
-	// Verify checks the repository at repoPath as integrity.VerifyService
-	// does, and reports broken streams as issues, not as an error.
+	// Verify checks the repository at repoPath, the restore target, as
+	// integrity.VerifyService does, and reports broken streams as issues,
+	// not as an error.
 	Verify(ctx context.Context, repoPath string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error)
+}
+
+// IntegrityVerifierFunc adapts a function to IntegrityVerifier. A verify
+// use case is bound to one repository and a restore names its target only
+// when it runs, so the composition root passes a function that builds, for
+// the target it is given, a verify use case bound to it and runs it.
+type IntegrityVerifierFunc func(ctx context.Context, repoPath string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error)
+
+// Verify calls f with its arguments and returns f's result and error as
+// they are; it is as safe for concurrent use as f.
+//
+// Time: O(1) | Space: O(1), beyond the cost of f.
+func (f IntegrityVerifierFunc) Verify(ctx context.Context, repoPath string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error) {
+	return f(ctx, repoPath, opts)
 }
 
 // Clock returns the current time; tests inject a fixed or scripted one.
@@ -77,17 +101,19 @@ type Clock interface {
 // TruncateStreamLister enumerates the document streams a truncate plans for.
 type TruncateStreamLister interface {
 	// ListDocStreams returns the path of every document stream on the main
-	// branch of repoPath (e.g. "documents/users/DOC_<hash>").
-	ListDocStreams(ctx context.Context, repoPath string) ([]string, error)
+	// branch of the repository the lister is bound to (e.g.
+	// "documents/users/DOC_<hash>").
+	ListDocStreams(ctx context.Context) ([]string, error)
 }
 
-// TruncateReadStore reads the transactions of a stream.
+// TruncateReadStore reads the transactions of a stream of the repository it
+// is bound to.
 type TruncateReadStore interface {
 	// LoadStreamHead returns the content hash of the transaction the stream's
 	// HEAD names, or "" when the stream has no HEAD.
-	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
+	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
 	// LoadStreamTxs returns every transaction file of the stream.
-	LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error)
+	LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error)
 }
 
 // TruncateDecoder turns stored transaction bytes (TxV3) back into a
@@ -104,11 +130,11 @@ type TruncateHasher interface {
 
 // TruncateExecutor records a truncate plan.
 type TruncateExecutor interface {
-	// Truncate records plan for the repository at repoPath and says where.
-	// It must not remove data: it keeps a safety branch at the current main
-	// and records the plan on a separate branch, leaving main and its
-	// history untouched.
-	Truncate(ctx context.Context, repoPath string, plan TruncatePlan, opts TruncateOptions) (TruncateExecution, error)
+	// Truncate records plan for the repository the executor is bound to and
+	// says where. It must not remove data: it keeps a safety branch at the
+	// current main and records the plan on a separate branch, leaving main
+	// and its history untouched.
+	Truncate(ctx context.Context, plan TruncatePlan, opts TruncateOptions) (TruncateExecution, error)
 }
 
 // The file side of backup and restore. These ports carry what the use cases
@@ -140,14 +166,14 @@ type Workspace interface {
 type BackupFiles interface {
 	Workspace
 	// RepoFiles returns an archive source for every file under the given
-	// roots of the repository at repoPath: a root that is a file is itself
-	// the source, a directory is walked in lexical order, a root that does
-	// not exist is skipped. name turns the path of a file relative to
-	// repoPath, slash-separated, into its entry name, or refuses the file.
-	// Links to regular files are archived by content; a file that is not a
-	// regular one, a refused name and an unreadable directory fail the call,
-	// with an error that names the file.
-	RepoFiles(ctx context.Context, repoPath string, roots []string, name func(rel string) (string, error)) ([]ArchiveSource, error)
+	// roots of the repository the file side is bound to: a root that is a
+	// file is itself the source, a directory is walked in lexical order, a
+	// root that does not exist is skipped. name turns the path of a file
+	// relative to the repository, slash-separated, into its entry name, or
+	// refuses the file. Links to regular files are archived by content; a
+	// file that is not a regular one, a refused name and an unreadable
+	// directory fail the call, with an error that names the file.
+	RepoFiles(ctx context.Context, roots []string, name func(rel string) (string, error)) ([]ArchiveSource, error)
 	// WriteArchive writes at path a gzip-compressed tar holding the content
 	// of every source, in order and under its name, then the entry trailer
 	// returns; trailer receives the name, size and sha256 of every source as

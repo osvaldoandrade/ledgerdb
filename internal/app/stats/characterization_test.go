@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -22,7 +21,9 @@ import (
 
 // charStatsStore is a StatsStore that logs every call and can fail any of
 // them by name: the characterization tests pin the calls and their order,
-// which fakeStatsStore of service_test.go does not record.
+// which fakeStatsStore of service_test.go does not record. Like the git
+// adapter's, it stands for a store bound to the repository of the service,
+// so no call names one.
 //
 // Concurrency: the log is not guarded. Service calls the store from the
 // caller's goroutine, one call at a time, and each test owns its store.
@@ -39,43 +40,47 @@ type charStatsStore struct {
 	log      []string
 }
 
-// call logs a call as "<name> <detail>" and returns the failure scripted for
-// name, if any.
+// call logs a call as "<name>", or "<name> <detail>" for a call with
+// arguments, and returns the failure scripted for name, if any.
 func (s *charStatsStore) call(name, detail string) error {
-	s.log = append(s.log, name+" "+detail)
+	entry := name
+	if detail != "" {
+		entry += " " + detail
+	}
+	s.log = append(s.log, entry)
 	return s.failures[name]
 }
 
 // LoadStatus logs the call and returns the scripted status.
-func (s *charStatsStore) LoadStatus(_ context.Context, repoPath string) (domain.RepoStatus, error) {
-	return s.status, s.call("LoadStatus", repoPath)
+func (s *charStatsStore) LoadStatus(context.Context) (domain.RepoStatus, error) {
+	return s.status, s.call("LoadStatus", "")
 }
 
 // ListDocStreams logs the call and returns the scripted streams.
-func (s *charStatsStore) ListDocStreams(_ context.Context, repoPath string) ([]string, error) {
-	return s.streams, s.call("ListDocStreams", repoPath)
+func (s *charStatsStore) ListDocStreams(context.Context) ([]string, error) {
+	return s.streams, s.call("ListDocStreams", "")
 }
 
 // LoadStreamTxs logs the call and returns the scripted tx files of
 // streamPath.
-func (s *charStatsStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]doc.TxBlob, error) {
+func (s *charStatsStore) LoadStreamTxs(_ context.Context, streamPath string) ([]doc.TxBlob, error) {
 	return s.txs[streamPath], s.call("LoadStreamTxs", streamPath)
 }
 
 // CountObjects logs the call and returns the scripted object counts.
-func (s *charStatsStore) CountObjects(_ context.Context, repoPath string) (CountObjects, error) {
-	return s.objects, s.call("CountObjects", repoPath)
+func (s *charStatsStore) CountObjects(context.Context) (CountObjects, error) {
+	return s.objects, s.call("CountObjects", "")
 }
 
 // RepoDiskBytes logs the call and returns the scripted disk size.
-func (s *charStatsStore) RepoDiskBytes(_ context.Context, repoPath string) (int64, error) {
-	return s.disk, s.call("RepoDiskBytes", repoPath)
+func (s *charStatsStore) RepoDiskBytes(context.Context) (int64, error) {
+	return s.disk, s.call("RepoDiskBytes", "")
 }
 
 // AheadBehind logs the call with both refs and returns the scripted
 // distance.
-func (s *charStatsStore) AheadBehind(_ context.Context, repoPath, localRef, remoteRef string) (int, int, error) {
-	return s.ahead, s.behind, s.call("AheadBehind", repoPath+" "+localRef+" "+remoteRef)
+func (s *charStatsStore) AheadBehind(_ context.Context, localRef, remoteRef string) (int, int, error) {
+	return s.ahead, s.behind, s.call("AheadBehind", localRef+" "+remoteRef)
 }
 
 // charTimestamps decodes a blob "ts:<n>" into a tx with that timestamp and
@@ -102,9 +107,9 @@ func charBlobs(contents ...string) []doc.TxBlob {
 	return blobs
 }
 
-// charAbs returns path made absolute the way the services resolve a
-// repository path; it fails the test when the working directory cannot be
-// read.
+// charAbs returns path made absolute the way a driver resolves a repository
+// path before it binds the services; it fails the test when the working
+// directory cannot be read.
 //
 // Time: O(n) | Space: O(n), where n is the length of path (a relative path
 // also costs a system call for the working directory).
@@ -125,8 +130,9 @@ func TestCharStatsErrorTexts(t *testing.T) {
 }
 
 // TestCharStatsResult pins the whole result of `stats` for a fixed
-// repository, and the calls behind it. The repository path is made
-// absolute; status, disk size and object counts are passed through; streams
+// repository, and the calls behind it. The result names the repository path
+// the service is bound to (made absolute by the driver, as charAbs does);
+// status, disk size and object counts are passed through; streams
 // are grouped by the collection in their path; a collection's depth figures
 // come from the number of tx files per stream and its last timestamp from
 // the newest tx that decodes; the collections are sorted by name; and the
@@ -153,14 +159,14 @@ func TestCharStatsResult(t *testing.T) {
 		ahead:   2,
 		behind:  1,
 	}
-	repo := charAbs(t, "the/repo")
+	repoPath := charAbs(t, "the/repo")
 
-	result, err := NewService(store, charTimestamps{}).Stats(context.Background(), " the/repo ", Options{})
+	result, err := NewService(repoPath, store, charTimestamps{}).Stats(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
 	want := Result{
-		RepoPath: repo, Manifest: manifest, HasManifest: true, HasHead: true, HeadHash: "abc123",
+		RepoPath: repoPath, Manifest: manifest, HasManifest: true, HasHead: true, HeadHash: "abc123",
 		DiskBytes: 123456, CountObjects: CountObjects{LooseObjects: 12, PackCount: 3, SizeBytes: 4096, SizePackKB: 77},
 		Collections: []CollectionStat{{Name: "users", DocCount: 3, LastTimestamp: 30, AvgChainDepth: 8.0 / 3.0, MaxChainDepth: 4, SampledStreams: 3}},
 		Ahead:       2, Behind: 1, HasRemote: true,
@@ -169,14 +175,14 @@ func TestCharStatsResult(t *testing.T) {
 		t.Fatalf("result:\n got %+v\nwant %+v", result, want)
 	}
 	wantLog := []string{
-		"LoadStatus " + repo,
-		"RepoDiskBytes " + repo,
-		"CountObjects " + repo,
-		"ListDocStreams " + repo,
+		"LoadStatus",
+		"RepoDiskBytes",
+		"CountObjects",
+		"ListDocStreams",
 		"LoadStreamTxs documents/users/aa/bb/DOC_1",
 		"LoadStreamTxs documents/users/cc/dd/DOC_2",
 		"LoadStreamTxs documents/users/ee/ff/DOC_3",
-		"AheadBehind " + repo + " refs/heads/main refs/remotes/origin/main",
+		"AheadBehind refs/heads/main refs/remotes/origin/main",
 	}
 	if !reflect.DeepEqual(store.log, wantLog) {
 		t.Fatalf("store calls:\n got %q\nwant %q", store.log, wantLog)
@@ -184,8 +190,8 @@ func TestCharStatsResult(t *testing.T) {
 
 	// An empty repository: no collections (an empty list, not nil) and zeros.
 	empty := &charStatsStore{}
-	result, err = NewService(empty, charTimestamps{}).Stats(context.Background(), "the/repo", Options{})
-	if err != nil || !reflect.DeepEqual(result, Result{RepoPath: repo, Collections: []CollectionStat{}, HasRemote: true}) {
+	result, err = NewService(repoPath, empty, charTimestamps{}).Stats(context.Background(), Options{})
+	if err != nil || !reflect.DeepEqual(result, Result{RepoPath: repoPath, Collections: []CollectionStat{}, HasRemote: true}) {
 		t.Fatalf("Stats of an empty repository = %+v, %v", result, err)
 	}
 }
@@ -193,7 +199,8 @@ func TestCharStatsResult(t *testing.T) {
 // TestCharStatsErrors pins that every failure of the store ends `stats`
 // with that error as it is and an empty result, and in which order the
 // store is asked, which decides the error reported when several things are
-// broken. An empty repository path is refused before the store is reached.
+// broken. A service bound to an empty repository path refuses before the
+// store is reached.
 func TestCharStatsErrors(t *testing.T) {
 	boom := errors.New("boom")
 	for _, tc := range []struct {
@@ -213,7 +220,7 @@ func TestCharStatsErrors(t *testing.T) {
 			txs:      map[string][]doc.TxBlob{"documents/users/DOC_1": charBlobs("ts:1")},
 			failures: map[string]error{tc.failing: boom},
 		}
-		result, err := NewService(store, charTimestamps{}).Stats(context.Background(), "repo", Options{})
+		result, err := NewService("repo", store, charTimestamps{}).Stats(context.Background(), Options{})
 		if err != boom || !reflect.DeepEqual(result, Result{}) {
 			t.Errorf("%s failing: Stats = %+v, %v", tc.failing, result, err)
 		}
@@ -223,9 +230,9 @@ func TestCharStatsErrors(t *testing.T) {
 	}
 
 	untouched := &charStatsStore{}
-	for _, repo := range []string{"", " \t"} {
-		if _, err := NewService(untouched, charTimestamps{}).Stats(context.Background(), repo, Options{}); err != paths.ErrRepoPathRequired {
-			t.Errorf("Stats(%q) = %v", repo, err)
+	for _, repoPath := range []string{"", " \t"} {
+		if _, err := NewService(repoPath, untouched, charTimestamps{}).Stats(context.Background(), Options{}); err != domain.ErrRepoPathRequired {
+			t.Errorf("Stats bound to %q = %v", repoPath, err)
 		}
 	}
 	if len(untouched.log) != 0 {
@@ -236,10 +243,10 @@ func TestCharStatsErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	listed := &charStatsStore{streams: []string{"documents/users/DOC_1"}}
-	if _, err := NewService(listed, charTimestamps{}).Stats(ctx, "repo", Options{}); err != context.Canceled {
+	if _, err := NewService("repo", listed, charTimestamps{}).Stats(ctx, Options{}); err != context.Canceled {
 		t.Fatalf("Stats with a cancelled context = %v", err)
 	}
-	if last := listed.log[len(listed.log)-1]; last != "ListDocStreams "+charAbs(t, "repo") {
+	if last := listed.log[len(listed.log)-1]; last != "ListDocStreams" {
 		t.Fatalf("the last store call before the cancellation was noticed: %q", last)
 	}
 }
@@ -252,9 +259,9 @@ type charCancellingStore struct {
 
 // LoadStreamTxs cancels the context, then reads the stream as the wrapped
 // store does.
-func (s charCancellingStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
+func (s charCancellingStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
 	s.cancel()
-	return s.charStatsStore.LoadStreamTxs(ctx, repoPath, streamPath)
+	return s.charStatsStore.LoadStreamTxs(ctx, streamPath)
 }
 
 // TestCharStatsStopsWhenCancelledMidway pins that a cancellation arriving
@@ -270,7 +277,7 @@ func TestCharStatsStopsWhenCancelledMidway(t *testing.T) {
 			streams: []string{"documents/users/DOC_1", "documents/users/DOC_2"},
 			txs:     map[string][]doc.TxBlob{"documents/users/DOC_1": firstStream, "documents/users/DOC_2": charBlobs("ts:2")},
 		}
-		result, err := NewService(charCancellingStore{charStatsStore: store, cancel: cancel}, charTimestamps{}).Stats(ctx, "repo", Options{})
+		result, err := NewService("repo", charCancellingStore{charStatsStore: store, cancel: cancel}, charTimestamps{}).Stats(ctx, Options{})
 		cancel()
 		if err != context.Canceled || !reflect.DeepEqual(result, Result{}) {
 			t.Errorf("%s: Stats = %+v, %v", name, result, err)
@@ -340,7 +347,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 		{"sample beyond the collection", Options{Collection: "users", SampleStreams: 50}, all[3:]},
 	} {
 		s := store()
-		result, err := NewService(s, charTimestamps{}).Stats(context.Background(), "repo", tc.opts)
+		result, err := NewService("repo", s, charTimestamps{}).Stats(context.Background(), tc.opts)
 		if err != nil || !reflect.DeepEqual(result.Collections, tc.want) {
 			t.Errorf("%s: collections = %+v, %v; want %+v", tc.name, result.Collections, err, tc.want)
 		}
@@ -357,7 +364,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 
 	// The sample bounds how many streams are read.
 	s := store()
-	if _, err := NewService(s, charTimestamps{}).Stats(context.Background(), "repo", Options{Collection: "users", SampleStreams: 2}); err != nil {
+	if _, err := NewService("repo", s, charTimestamps{}).Stats(context.Background(), Options{Collection: "users", SampleStreams: 2}); err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
 	var read []string
@@ -374,7 +381,9 @@ func TestCharStatsStreamRules(t *testing.T) {
 // charDiffStore is a DiffStore over a scripted history: refs resolve to
 // commits, a commit lists the commits reachable from it, and each commit
 // holds tx records. Unlike fakeDiffStore of diff_service_test.go it logs
-// every call, and a ref it does not know resolves to "", an empty side.
+// every call, and a ref it does not know resolves to "", an empty side. Like
+// the git adapter's, it stands for a store bound to the repository of the
+// service, so no call names one.
 //
 // Concurrency: as charStatsStore, for DiffService.
 type charDiffStore struct {
@@ -387,8 +396,8 @@ type charDiffStore struct {
 
 // ResolveRefHash logs the call and returns the commit scripted for ref, or
 // the failure scripted for it.
-func (s *charDiffStore) ResolveRefHash(_ context.Context, repoPath, ref string) (string, error) {
-	s.log = append(s.log, "ResolveRefHash "+repoPath+" "+ref)
+func (s *charDiffStore) ResolveRefHash(_ context.Context, ref string) (string, error) {
+	s.log = append(s.log, "ResolveRefHash "+ref)
 	if err := s.failures["ResolveRefHash "+ref]; err != nil {
 		return "", err
 	}
@@ -397,8 +406,8 @@ func (s *charDiffStore) ResolveRefHash(_ context.Context, repoPath, ref string) 
 
 // CommitsInRange logs the call and returns the history scripted for to, or
 // the failure scripted for it.
-func (s *charDiffStore) CommitsInRange(_ context.Context, repoPath, from, to string) ([]string, error) {
-	s.log = append(s.log, fmt.Sprintf("CommitsInRange %s %q %s", repoPath, from, to))
+func (s *charDiffStore) CommitsInRange(_ context.Context, from, to string) ([]string, error) {
+	s.log = append(s.log, fmt.Sprintf("CommitsInRange %q %s", from, to))
 	if err := s.failures["CommitsInRange "+to]; err != nil {
 		return nil, err
 	}
@@ -407,7 +416,7 @@ func (s *charDiffStore) CommitsInRange(_ context.Context, repoPath, from, to str
 
 // CollectCommitTxs logs the call and returns the records scripted for
 // commitHash, or the failure scripted for it.
-func (s *charDiffStore) CollectCommitTxs(_ context.Context, _, commitHash string) ([]TxRecord, error) {
+func (s *charDiffStore) CollectCommitTxs(_ context.Context, commitHash string) ([]TxRecord, error) {
 	s.log = append(s.log, "CollectCommitTxs "+commitHash)
 	if err := s.failures["CollectCommitTxs "+commitHash]; err != nil {
 		return nil, err
@@ -467,8 +476,7 @@ func charDiffHistory() *charDiffStore {
 // by document id.
 func TestCharDiffResult(t *testing.T) {
 	store := charDiffHistory()
-	repo := charAbs(t, "the/repo")
-	result, err := NewDiffService(store).Diff(context.Background(), " the/repo ", " v1 ", " main\n", DiffOptions{})
+	result, err := NewDiffService(charAbs(t, "the/repo"), store).Diff(context.Background(), " v1 ", " main\n", DiffOptions{})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -495,11 +503,11 @@ func TestCharDiffResult(t *testing.T) {
 		t.Fatalf("result:\n got %+v\nwant %+v", result, want)
 	}
 	wantLog := []string{
-		"ResolveRefHash " + repo + " v1",
-		"ResolveRefHash " + repo + " main",
-		"CommitsInRange " + repo + ` "" commit-old`,
+		"ResolveRefHash v1",
+		"ResolveRefHash main",
+		`CommitsInRange "" commit-old`,
 		"CollectCommitTxs commit-old",
-		"CommitsInRange " + repo + ` "" commit-new`,
+		`CommitsInRange "" commit-new`,
 		"CollectCommitTxs commit-old",
 		"CollectCommitTxs commit-new",
 	}
@@ -511,7 +519,7 @@ func TestCharDiffResult(t *testing.T) {
 	// removed, with no hash on the second side, and its tombstones are
 	// skipped: "ghosts", which the first side only knows as a tombstone and
 	// the second not at all, is no longer listed.
-	reverse, err := NewDiffService(charDiffHistory()).Diff(context.Background(), "repo", "main", "v1", DiffOptions{Collection: " users "})
+	reverse, err := NewDiffService("repo", charDiffHistory()).Diff(context.Background(), "main", "v1", DiffOptions{Collection: " users "})
 	if err != nil {
 		t.Fatalf("Diff reversed: %v", err)
 	}
@@ -527,7 +535,7 @@ func TestCharDiffResult(t *testing.T) {
 	if !reflect.DeepEqual(reverse.Collections, wantReverse) {
 		t.Fatalf("reversed:\n got %+v\nwant %+v", reverse.Collections, wantReverse)
 	}
-	whole, err := NewDiffService(charDiffHistory()).Diff(context.Background(), "repo", "main", "v1", DiffOptions{})
+	whole, err := NewDiffService("repo", charDiffHistory()).Diff(context.Background(), "main", "v1", DiffOptions{})
 	if err != nil {
 		t.Fatalf("Diff reversed: %v", err)
 	}
@@ -556,7 +564,7 @@ func TestCharDiffNewestTxWins(t *testing.T) {
 			"c3": {charTx("users", "by-time", put, "h-middle", 20), charTx("users", "tie", put, "h-ccc", 50)},
 		},
 	}
-	result, err := NewDiffService(store).Diff(context.Background(), "repo", "a", "b", DiffOptions{})
+	result, err := NewDiffService("repo", store).Diff(context.Background(), "a", "b", DiffOptions{})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -570,7 +578,7 @@ func TestCharDiffNewestTxWins(t *testing.T) {
 	}
 	// A ref that resolves to nothing is an empty side: its history is not read.
 	for _, entry := range store.log {
-		if entry == "CommitsInRange "+charAbs(t, "repo")+` "" ` {
+		if entry == `CommitsInRange "" ` {
 			t.Fatalf("the history of an unresolved ref was read: %q", store.log)
 		}
 	}
@@ -600,7 +608,7 @@ func TestCharDiffLimit(t *testing.T) {
 		limit      int
 		wantListed int
 	}{{0, 5}, {1, 1}, {3, 3}, {5, 5}, {9, 5}} {
-		result, err := NewDiffService(store).Diff(context.Background(), "repo", "a", "b", DiffOptions{Limit: tc.limit})
+		result, err := NewDiffService("repo", store).Diff(context.Background(), "a", "b", DiffOptions{Limit: tc.limit})
 		if err != nil || result.Limit != tc.limit || len(result.Collections) != 2 {
 			t.Fatalf("limit %d: %+v, %v", tc.limit, result, err)
 		}
@@ -617,29 +625,29 @@ func TestCharDiffLimit(t *testing.T) {
 }
 
 // TestCharDiffErrors pins the checks and failures of `diff`, in order: a
-// ref that is empty after trimming, a negative limit, an empty repository
-// path, then every store call, whose error comes back as it is with an
-// empty result. A cancelled context is noticed when a side has a commit to
-// read.
+// ref that is empty after trimming, a negative limit, an empty bound
+// repository path, then every store call, whose error comes back as it is
+// with an empty result. A cancelled context is noticed when a side has a
+// commit to read.
 func TestCharDiffErrors(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		repo, refA, refB string
-		limit            int
-		want             error
+		repoPath, refA, refB string
+		limit                int
+		want                 error
 	}{
 		{"repo", "", "b", 0, ErrRefRequired},
 		{"repo", "a", " \t", 0, ErrRefRequired},
 		{"", "", "", -1, ErrRefRequired},
 		{"", "a", "b", -1, ErrInvalidLimit},
 		{"repo", "a", "b", -5, ErrInvalidLimit},
-		{"", "a", "b", 0, paths.ErrRepoPathRequired},
-		{"  ", "a", "b", 3, paths.ErrRepoPathRequired},
+		{"", "a", "b", 0, domain.ErrRepoPathRequired},
+		{"  ", "a", "b", 3, domain.ErrRepoPathRequired},
 	} {
 		store := charDiffHistory()
-		result, err := NewDiffService(store).Diff(ctx, tc.repo, tc.refA, tc.refB, DiffOptions{Limit: tc.limit})
+		result, err := NewDiffService(tc.repoPath, store).Diff(ctx, tc.refA, tc.refB, DiffOptions{Limit: tc.limit})
 		if err != tc.want || !reflect.DeepEqual(result, DiffResult{}) || len(store.log) != 0 {
-			t.Errorf("Diff(repo %q, %q, %q, limit %d) = %+v, %v; want %v and no store call", tc.repo, tc.refA, tc.refB, tc.limit, result, err, tc.want)
+			t.Errorf("Diff bound to %q (%q, %q, limit %d) = %+v, %v; want %v and no store call", tc.repoPath, tc.refA, tc.refB, tc.limit, result, err, tc.want)
 		}
 	}
 
@@ -657,7 +665,7 @@ func TestCharDiffErrors(t *testing.T) {
 	} {
 		store := charDiffHistory()
 		store.failures = map[string]error{tc.failing: boom}
-		result, err := NewDiffService(store).Diff(ctx, "repo", "v1", "main", DiffOptions{})
+		result, err := NewDiffService("repo", store).Diff(ctx, "v1", "main", DiffOptions{})
 		if err != boom || !reflect.DeepEqual(result, DiffResult{}) || len(store.log) != tc.wantCalls {
 			t.Errorf("%s failing: Diff = %+v, %v after %d call(s) %q", tc.failing, result, err, len(store.log), store.log)
 		}
@@ -666,7 +674,7 @@ func TestCharDiffErrors(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	store := charDiffHistory()
-	if _, err := NewDiffService(store).Diff(cancelled, "repo", "v1", "main", DiffOptions{}); err != context.Canceled || len(store.log) != 3 {
+	if _, err := NewDiffService("repo", store).Diff(cancelled, "v1", "main", DiffOptions{}); err != context.Canceled || len(store.log) != 3 {
 		t.Fatalf("Diff with a cancelled context = %v after %q", err, store.log)
 	}
 }

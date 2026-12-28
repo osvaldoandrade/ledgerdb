@@ -30,13 +30,15 @@ import (
 const layout = domain.StreamLayoutSharded
 
 // ledger drives the production services against a real repository, in
-// append mode, failing its test on the first error. It belongs to the test
-// that made it and is used from that test's goroutine only.
+// append mode, failing its test on the first error: the store and every
+// service it builds are bound to repoPath, as a composition root binds them.
+// It belongs to the test that made it and is used from that test's goroutine
+// only.
 type ledger struct {
-	t     *testing.T
-	ctx   context.Context
-	repo  string
-	store *gitrepo.Store
+	t        *testing.T
+	ctx      context.Context
+	repoPath string
+	store    *gitrepo.Store
 }
 
 // gitRuntime is the git runtime of the test process: every ledger's store
@@ -49,18 +51,19 @@ type ledger struct {
 var gitRuntime = gitrepo.NewRuntime()
 
 // newLedger initialises an empty repository in a new temporary directory
-// and returns a ledger over it, with a store of gitRuntime; it fails the
-// test when the repository cannot be created.
+// and returns a ledger over it, with a store of gitRuntime bound to it; it
+// fails the test when the repository cannot be created. t.TempDir is
+// absolute and clean, the form a driver resolves a repository path to.
 //
 // Time: O(1), one repository initialised | Space: O(1).
 func newLedger(t *testing.T) *ledger {
 	t.Helper()
-	repo := t.TempDir()
-	store := gitRuntime.NewStore(gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
-	if err := store.Init(context.Background(), repo); err != nil {
+	repoPath := t.TempDir()
+	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
+	if err := store.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	return &ledger{t: t, ctx: context.Background(), repo: repo, store: store}
+	return &ledger{t: t, ctx: context.Background(), repoPath: repoPath, store: store}
 }
 
 // put writes payload as document docID of collection "items" through
@@ -70,8 +73,8 @@ func newLedger(t *testing.T) *ledger {
 // size of payload (canonical JSON sorts the members of every object).
 func (l *ledger) put(docID, payload string) {
 	l.t.Helper()
-	svc := docapp.NewPutService(l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
-	if _, err := svc.Put(l.ctx, l.repo, "items", docID, []byte(payload)); err != nil {
+	svc := docapp.NewPutService(l.repoPath, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Put(l.ctx, "items", docID, []byte(payload)); err != nil {
 		l.t.Fatalf("put %s: %v", docID, err)
 	}
 }
@@ -83,8 +86,8 @@ func (l *ledger) put(docID, payload string) {
 // document).
 func (l *ledger) patch(docID, ops string) {
 	l.t.Helper()
-	svc := docapp.NewPatchService(l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
-	if _, err := svc.Patch(l.ctx, l.repo, "items", docID, []byte(ops)); err != nil {
+	svc := docapp.NewPatchService(l.repoPath, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Patch(l.ctx, "items", docID, []byte(ops)); err != nil {
 		l.t.Fatalf("patch %s: %v", docID, err)
 	}
 }
@@ -95,8 +98,8 @@ func (l *ledger) patch(docID, ops string) {
 // the head transaction.
 func (l *ledger) del(docID string) {
 	l.t.Helper()
-	svc := docapp.NewDeleteService(l.store, l.store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
-	if _, err := svc.Delete(l.ctx, l.repo, "items", docID); err != nil {
+	svc := docapp.NewDeleteService(l.repoPath, l.store, l.store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Delete(l.ctx, "items", docID); err != nil {
 		l.t.Fatalf("delete %s: %v", docID, err)
 	}
 }
@@ -109,8 +112,8 @@ func (l *ledger) del(docID string) {
 // of its transactions, k their number and d the size of its document.
 func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 	l.t.Helper()
-	svc := maintenanceapp.NewSnapshotService(l.store, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), domain.HistoryModeAppend)
-	result, err := svc.Snapshot(l.ctx, l.repo, maintenanceapp.SnapshotOptions{Threshold: threshold})
+	svc := maintenanceapp.NewSnapshotService(l.repoPath, l.store, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), domain.HistoryModeAppend)
+	result, err := svc.Snapshot(l.ctx, maintenanceapp.SnapshotOptions{Threshold: threshold})
 	if err != nil {
 		l.t.Fatalf("snapshot: %v", err)
 	}
@@ -125,8 +128,8 @@ func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 // k, d, I, w and B as in VerifyService.Verify.
 func (l *ledger) verify(opts integrityapp.VerifyOptions) integrityapp.VerifyResult {
 	l.t.Helper()
-	svc := integrityapp.NewVerifyService(l.store, l.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
-	result, err := svc.Verify(l.ctx, l.repo, opts)
+	svc := integrityapp.NewVerifyService(l.repoPath, l.store, l.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	result, err := svc.Verify(l.ctx, opts)
 	if err != nil {
 		l.t.Fatalf("verify %+v: %v", opts, err)
 	}
@@ -175,7 +178,7 @@ func TestDeepVerifyAcceptsEverythingTheServicesWrite(t *testing.T) {
 			t.Fatalf("deep=%v: a default verify must be a read-only full verify: %+v", deep, result)
 		}
 	}
-	if ref, err := l.store.ReadLedgerRef(l.ctx, l.repo, integrityapp.VerifiedRef); err != nil || ref != "" {
+	if ref, err := l.store.ReadLedgerRef(l.ctx, integrityapp.VerifiedRef); err != nil || ref != "" {
 		t.Fatalf("a full verify must not write refs: %q %v", ref, err)
 	}
 }
@@ -188,7 +191,7 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 	l := newLedger(t)
 	l.put("a", `{"v":1}`)
 	l.put("b", `{"v":1}`)
-	head, err := l.store.LoadStreamHead(l.ctx, l.repo, streamOf("a"))
+	head, err := l.store.LoadStreamHead(l.ctx, streamOf("a"))
 	if err != nil {
 		t.Fatalf("head: %v", err)
 	}
@@ -207,7 +210,7 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 		t.Fatalf("encode: %v", err)
 	}
 	if _, err := l.store.PutTx(l.ctx, docapp.TxWrite{
-		RepoPath: l.repo, StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx,
+		StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx,
 		StatePath: domain.StatePath(layout, "items", "a"), StateTxBytes: stateBytes, StateTxHash: hash.SHA256{}.SumHex(stateBytes), StateTx: stateTx,
 	}); err != nil {
 		t.Fatalf("PutTx: %v", err)
@@ -240,7 +243,7 @@ func TestIncrementalVerifyOnGit(t *testing.T) {
 	if first.Streams != 2 || !first.RefUpdated || first.BaseCommit != "" {
 		t.Fatalf("first run: %+v", first)
 	}
-	if ref, _ := l.store.ReadLedgerRef(l.ctx, l.repo, integrityapp.VerifiedRef); ref != first.Commit {
+	if ref, _ := l.store.ReadLedgerRef(l.ctx, integrityapp.VerifiedRef); ref != first.Commit {
 		t.Fatalf("verified ref %q, want %q", ref, first.Commit)
 	}
 

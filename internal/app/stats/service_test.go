@@ -14,7 +14,9 @@ import (
 // pinned by charStatsStore of the characterization tests, which can fail any
 // call. These tests check the figures of a result, so unlike charStatsStore
 // it keeps no log of the calls behind them. No call changes it, so calls may
-// run at once.
+// run at once. Like the git adapter's, it stands for a store bound to the
+// repository of the service, so no call names one; the services of this
+// file are bound to ".", which they never read.
 type fakeStatsStore struct {
 	status    domain.RepoStatus
 	statusErr error
@@ -27,32 +29,32 @@ type fakeStatsStore struct {
 }
 
 // LoadStatus returns the scripted status and its error.
-func (f *fakeStatsStore) LoadStatus(ctx context.Context, repoPath string) (domain.RepoStatus, error) {
+func (f *fakeStatsStore) LoadStatus(ctx context.Context) (domain.RepoStatus, error) {
 	return f.status, f.statusErr
 }
 
 // ListDocStreams returns the scripted streams.
-func (f *fakeStatsStore) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
+func (f *fakeStatsStore) ListDocStreams(ctx context.Context) ([]string, error) {
 	return f.streams, nil
 }
 
 // LoadStreamTxs returns the scripted tx files of streamPath.
-func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
+func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
 	return f.streamTxs[streamPath], nil
 }
 
 // CountObjects returns the scripted object counts.
-func (f *fakeStatsStore) CountObjects(ctx context.Context, repoPath string) (CountObjects, error) {
+func (f *fakeStatsStore) CountObjects(ctx context.Context) (CountObjects, error) {
 	return f.objects, nil
 }
 
 // RepoDiskBytes returns the scripted disk size.
-func (f *fakeStatsStore) RepoDiskBytes(ctx context.Context, repoPath string) (int64, error) {
+func (f *fakeStatsStore) RepoDiskBytes(ctx context.Context) (int64, error) {
 	return f.diskBytes, nil
 }
 
 // AheadBehind returns the scripted distance between the branches.
-func (f *fakeStatsStore) AheadBehind(ctx context.Context, repoPath, localRef, remoteRef string) (int, int, error) {
+func (f *fakeStatsStore) AheadBehind(ctx context.Context, localRef, remoteRef string) (int, int, error) {
 	return f.ahead, f.behind, nil
 }
 
@@ -117,8 +119,8 @@ func TestStatsAggregatesCollections(t *testing.T) {
 		},
 	}
 
-	svc := NewService(store, decoder)
-	result, err := svc.Stats(context.Background(), ".", Options{})
+	svc := NewService(".", store, decoder)
+	result, err := svc.Stats(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -169,8 +171,8 @@ func TestStatsCollectionFilter(t *testing.T) {
 			"i": {Timestamp: 2, Collection: "items", DocID: "y", Op: domain.TxOpPut},
 		},
 	}
-	svc := NewService(store, decoder)
-	result, err := svc.Stats(context.Background(), ".", Options{Collection: "users"})
+	svc := NewService(".", store, decoder)
+	result, err := svc.Stats(context.Background(), Options{Collection: "users"})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -184,8 +186,8 @@ func TestStatsCollectionFilter(t *testing.T) {
 func TestStatsPropagatesStatusError(t *testing.T) {
 	wantErr := errors.New("boom")
 	store := &fakeStatsStore{statusErr: wantErr}
-	svc := NewService(store, fakeDecoder{})
-	_, err := svc.Stats(context.Background(), ".", Options{})
+	svc := NewService(".", store, fakeDecoder{})
+	_, err := svc.Stats(context.Background(), Options{})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected wantErr, got %v", err)
 	}

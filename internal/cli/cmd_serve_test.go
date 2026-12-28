@@ -395,7 +395,7 @@ func TestServePassesStdinAndEncodesBinaryOutput(t *testing.T) {
 	// The server runs as `serve --stdio --repo <repo> --auto-maintenance=false`
 	// builds it, and every request tree gets the two commands above.
 	h := newServeHarness(t)
-	srv, err := newServer(repo, serveOptions{stdio: true, looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle},
+	srv, err := newServer(repo, Config{}, serveOptions{stdio: true, looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle},
 		slog.New(slog.NewTextHandler(h.stderr, nil)), testDeps())
 	if err != nil {
 		t.Fatal(err)
@@ -508,7 +508,7 @@ func TestServeAutoMaintenanceRunsWhenIdle(t *testing.T) {
 			t.Fatalf("get after maintenance failed: %+v", get)
 		}
 	}
-	stats, err := gitrepo.NewRuntime().NewMaintainer().ObjectStats(context.Background(), repo)
+	stats, err := gitrepo.NewRuntime().NewMaintainer(repo).ObjectStats(context.Background())
 	if err != nil || stats.Packs == 0 {
 		t.Fatalf("expected packed objects, got %+v err=%v", stats, err)
 	}

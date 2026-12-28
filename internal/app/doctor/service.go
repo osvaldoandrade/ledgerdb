@@ -8,8 +8,11 @@
 // scripts act on follow from the facts alone, and the characterization tests
 // pin every one of them.
 //
-// Concurrency: a Service holds only its ports and never changes them, so it
-// is safe for concurrent use whenever they are.
+// A Service is bound to one repository, the path NewService takes first,
+// which the driver resolved; its inspector is bound to the same repository.
+//
+// Concurrency: a Service holds only its repository path and its ports and
+// never changes them, so it is safe for concurrent use whenever they are.
 package doctor
 
 import (
@@ -21,7 +24,6 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -205,7 +207,8 @@ type SidecarFacts struct {
 // Report is the full diagnosis.
 type Report struct {
 	// Status is the worst status of the checks.
-	Status    Status
+	Status Status
+	// RepoPath is the repository the service is bound to.
 	RepoPath  string
 	CheckedAt time.Time
 	// Checks are in a fixed order: main_ref, manifest, loose_objects, packs,
@@ -235,43 +238,47 @@ type Report struct {
 // Concurrency: the fields are set by NewService and never change, so
 // Diagnose may run from several goroutines at once when the ports allow it.
 type Service struct {
+	repoPath  string
 	inspector RepoInspector
 	sidecar   SidecarProbe
 	clock     Clock
 }
 
-// NewService builds a Service. sidecar may be nil when Options.DBPath is
-// never set (the sidecar check then warns that no probe is configured);
-// Diagnose fails without inspector or clock.
-func NewService(inspector RepoInspector, sidecar SidecarProbe, clock Clock) *Service {
-	return &Service{inspector: inspector, sidecar: sidecar, clock: clock}
+// NewService builds a Service bound to the repository at repoPath, over an
+// inspector bound to the same repository. A blank repoPath is kept as it is
+// and refused by Diagnose. sidecar may be nil when Options.DBPath is never
+// set (the sidecar check then warns that no probe is configured); Diagnose
+// fails without inspector or clock.
+func NewService(repoPath string, inspector RepoInspector, sidecar SidecarProbe, clock Clock) *Service {
+	return &Service{repoPath: repoPath, inspector: inspector, sidecar: sidecar, clock: clock}
 }
 
-// Diagnose inspects repoPath and grades what it finds.
+// Diagnose inspects the repository the service is bound to and grades what
+// it finds.
 //
-// Requires: repoPath is not blank; the service has its inspector and clock.
+// Requires: the bound path is not blank; the service has its inspector and
+// clock.
 // Guarantees: every problem of the repository becomes a check, including a
 // DetectFormat or Remote port that fails (its message is kept in the facts);
 // the report's status is the worst status of its checks.
-// Errors: paths.ErrRepoPathRequired, then "doctor: missing dependencies",
-// then "inspect repository: <cause>" wrapping the inspector's error when the
-// repository cannot be inspected at all; each with a zero report and no
-// later port called.
+// Errors: domain.ErrRepoPathRequired for a blank bound path, then "doctor:
+// missing dependencies", then "inspect repository: <cause>" wrapping the
+// inspector's error when the repository cannot be inspected at all; each
+// with a zero report and no later port called.
 // Concurrency: see Service. The ports only read, so a diagnosis may run
 // while another process writes the repository.
 //
 // Time: O(L·log L + c), plus the ports' reads | Space: O(L), where L is the
 // number of lock files and c the commits walked to measure the sidecar lag
 // (at most SidecarLagWalkLimit).
-func (s *Service) Diagnose(ctx context.Context, repoPath string, opts Options) (Report, error) {
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
+func (s *Service) Diagnose(ctx context.Context, opts Options) (Report, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return Report{}, err
 	}
 	if s.inspector == nil || s.clock == nil {
 		return Report{}, errors.New("doctor: missing dependencies")
 	}
-	report, err := s.gather(ctx, absRepoPath)
+	report, err := s.gather(ctx)
 	if err != nil {
 		return Report{}, err
 	}
@@ -286,7 +293,7 @@ func (s *Service) Diagnose(ctx context.Context, repoPath string, opts Options) (
 		checkRemote(report.Remote, amendMode(report)),
 	}
 	if dbPath := strings.TrimSpace(opts.DBPath); dbPath != "" {
-		sidecar, check := s.diagnoseSidecar(ctx, absRepoPath, dbPath, report)
+		sidecar, check := s.diagnoseSidecar(ctx, dbPath, report)
 		report.Sidecar = &sidecar
 		report.Checks = append(report.Checks, check)
 	}
@@ -305,21 +312,21 @@ func (s *Service) Diagnose(ctx context.Context, repoPath string, opts Options) (
 // stale locks among its lock files, the format of the documents and the
 // comparison with the remote, in that order.
 //
-// Requires: repoPath is absolute.
-// Guarantees: a failing DetectFormat or Remote port leaves only its message
-// in the facts; the remote facts always name a tracking ref.
+// Guarantees: the report names the bound path; a failing DetectFormat or
+// Remote port leaves only its message in the facts; the remote facts always
+// name a tracking ref.
 // Errors: "inspect repository: <cause>", wrapping the inspector's error.
 //
 // Time: O(L·log L), plus the ports' reads | Space: O(L), with L as in
 // Diagnose.
-func (s *Service) gather(ctx context.Context, repoPath string) (Report, error) {
-	facts, err := s.inspector.Inspect(ctx, repoPath)
+func (s *Service) gather(ctx context.Context) (Report, error) {
+	facts, err := s.inspector.Inspect(ctx)
 	if err != nil {
 		return Report{}, fmt.Errorf("inspect repository: %w", err)
 	}
 	now := s.clock.Now()
 	report := Report{
-		RepoPath:         repoPath,
+		RepoPath:         s.repoPath,
 		CheckedAt:        now,
 		Main:             facts.Main,
 		Manifest:         facts.Manifest,
@@ -329,10 +336,10 @@ func (s *Service) gather(ctx context.Context, repoPath string) (Report, error) {
 		MaintenanceError: facts.MaintenanceError,
 		StaleLocks:       staleLocks(facts.LockFiles, now),
 	}
-	if report.Format, err = s.inspector.DetectFormat(ctx, repoPath); err != nil {
+	if report.Format, err = s.inspector.DetectFormat(ctx); err != nil {
 		report.Format = FormatFacts{Error: err.Error()}
 	}
-	if report.Remote, err = s.inspector.Remote(ctx, repoPath, facts.Main.Hash); err != nil {
+	if report.Remote, err = s.inspector.Remote(ctx, facts.Main.Hash); err != nil {
 		report.Remote = RemoteFacts{Error: err.Error()}
 	}
 	if report.Remote.TrackingRef == "" {
@@ -481,7 +488,7 @@ func checkRemote(remote RemoteFacts, amend bool) Check {
 // Errors: none; a failing probe or walk becomes the check and facts.Error.
 //
 // Time: O(c), plus the probe | Space: O(1), with c as in Diagnose.
-func (s *Service) diagnoseSidecar(ctx context.Context, repoPath, dbPath string, report Report) (SidecarFacts, Check) {
+func (s *Service) diagnoseSidecar(ctx context.Context, dbPath string, report Report) (SidecarFacts, Check) {
 	facts := SidecarFacts{Path: dbPath, BehindCommits: -1}
 	if s.sidecar == nil {
 		facts.Error = "sidecar probe not configured"
@@ -510,7 +517,7 @@ func (s *Service) diagnoseSidecar(ctx context.Context, repoPath, dbPath string, 
 	case !main.Exists:
 		return facts, Check{CheckSidecar, StatusCritical, "index sidecar points to " + shortHash(head.LastCommit) + " but the repository has no commits: rebuild it"}
 	}
-	return s.measureSidecarLag(ctx, repoPath, main.Hash, amendMode(report), facts)
+	return s.measureSidecarLag(ctx, main.Hash, amendMode(report), facts)
 }
 
 // measureSidecarLag walks first parents from mainHash looking for the
@@ -524,8 +531,8 @@ func (s *Service) diagnoseSidecar(ctx context.Context, repoPath, dbPath string, 
 // Errors: none; a failing walk becomes the check and facts.Error.
 //
 // Time: O(c) | Space: O(1), with c as in Diagnose.
-func (s *Service) measureSidecarLag(ctx context.Context, repoPath, mainHash string, amend bool, facts SidecarFacts) (SidecarFacts, Check) {
-	lag, err := s.inspector.CommitsBehind(ctx, repoPath, facts.LastCommit, mainHash, SidecarLagWalkLimit)
+func (s *Service) measureSidecarLag(ctx context.Context, mainHash string, amend bool, facts SidecarFacts) (SidecarFacts, Check) {
+	lag, err := s.inspector.CommitsBehind(ctx, facts.LastCommit, mainHash, SidecarLagWalkLimit)
 	switch {
 	case err != nil:
 		facts.Error = err.Error()

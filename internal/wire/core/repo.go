@@ -20,42 +20,54 @@ import (
 // git adapter can still name them.
 type StoreOptions = gitrepo.StoreOptions
 
-// Repo is a git store of a process together with the schema cache of that
-// process: what the use cases of one SDK client, or of one CLI invocation,
-// are built on.
+// Repo is a git store of a process bound to one repository, together with
+// the path of that repository and the schema cache of the process: what the
+// use cases of one SDK client, or of one CLI invocation, are built on, each
+// bound to the same repository.
 //
 // Invariants: made by Process.Repo; a value, cheap to copy, whose copies
-// share one store. Its methods take a pointer, so that the binary carries
-// one copy of each, but never keep it.
+// share one store. Store works on repoPath, and so does every use case r
+// builds. Its methods take a pointer, so that the binary carries one copy of
+// each, but never keep it.
 // Concurrency: safe for use from any goroutine; each use case it builds is a
 // new value.
 type Repo struct {
-	// Store is the git adapter of the use cases. Its owner calls it directly
-	// for what has no use case: fetch, sync and push.
+	// Store is the git adapter of the use cases, bound to the repository.
+	// Its owner calls it directly for what has no use case: fetch, sync and
+	// push.
 	Store *gitrepo.Store
+	// repoPath is the repository of Store, as its driver resolved it; every
+	// use case r builds is bound to it.
+	repoPath string
 	// schemas is the schema cache of the process the store came from.
 	schemas *schema.Cache
 }
 
-// Repo returns a store of p with options, and the schema cache of p.
+// Repo returns a store of p bound to the repository at repoPath, with
+// options, and the schema cache of p.
+//
+// Requires: repoPath is the path the driver resolved (absolute and clean, so
+// that two clients or invocations of one repository share its handle), or a
+// blank one, which the use cases reject with domain.ErrRepoPathRequired
+// where they check their arguments.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) Repo(options StoreOptions) Repo {
-	return Repo{Store: p.Git.NewStore(options), schemas: p.schemas}
+func (p *Process) Repo(repoPath string, options StoreOptions) Repo {
+	return Repo{Store: p.Git.NewStore(repoPath, options), repoPath: repoPath, schemas: p.schemas}
 }
 
 // GetService returns the read of a document, in a repository with layout.
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) GetService(layout domain.StreamLayout) *docapp.GetService {
-	return docapp.NewGetService(r.Store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, layout)
+	return docapp.NewGetService(r.repoPath, r.Store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, layout)
 }
 
 // LogService returns the history of a document, in a repository with layout.
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) LogService(layout domain.StreamLayout) *docapp.LogService {
-	return docapp.NewLogService(r.Store, txv3.Decoder{}, hash.SHA256{}, layout)
+	return docapp.NewLogService(r.repoPath, r.Store, txv3.Decoder{}, hash.SHA256{}, layout)
 }
 
 // PutService returns the write of a whole document, in a repository with
@@ -63,7 +75,7 @@ func (r *Repo) LogService(layout domain.StreamLayout) *docapp.LogService {
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) PutService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PutService {
-	return docapp.NewPutService(r.Store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{},
+	return docapp.NewPutService(r.repoPath, r.Store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{},
 		platform.RealClock{}, ident.NewULIDGenerator(), layout, mode).WithSchemaValidator(r.validator())
 }
 
@@ -72,7 +84,7 @@ func (r *Repo) PutService(layout domain.StreamLayout, mode domain.HistoryMode) *
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) PatchService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PatchService {
-	return docapp.NewPatchService(r.Store, r.Store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
+	return docapp.NewPatchService(r.repoPath, r.Store, r.Store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
 		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, mode).
 		WithSchemaValidator(r.validator())
 }
@@ -82,7 +94,7 @@ func (r *Repo) PatchService(layout domain.StreamLayout, mode domain.HistoryMode)
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) DeleteService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.DeleteService {
-	return docapp.NewDeleteService(r.Store, r.Store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
+	return docapp.NewDeleteService(r.repoPath, r.Store, r.Store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
 		platform.RealClock{}, ident.NewULIDGenerator(), layout, mode)
 }
 
@@ -92,7 +104,7 @@ func (r *Repo) DeleteService(layout domain.StreamLayout, mode domain.HistoryMode
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) RevertService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.RevertService {
-	return docapp.NewRevertService(r.Store, r.Store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
+	return docapp.NewRevertService(r.repoPath, r.Store, r.Store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
 		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, mode).
 		WithSchemaValidator(r.validator())
 }
@@ -108,11 +120,14 @@ func (r *Repo) validator() *schema.DocumentValidator {
 
 // IndexSyncService returns the sync of sidecar from the repository: the
 // store fetches and lists the commits and transactions, the sidecar takes
-// the rows. It reads no index spec; the CLI adds a reader for them
+// the rows, and the wall clock times the sync for its observer. It reads no
+// index spec; the CLI adds a reader for them
 // (SyncService.WithIndexSpecReader), the SDK does not.
+// Why no repository path: the sync takes none (it checks none); it reaches
+// the repository only through the store, which is bound to it.
 //
 // Time: O(1) | Space: O(1).
 func (r *Repo) IndexSyncService(sidecar indexapp.Store) *indexapp.SyncService {
 	return indexapp.NewSyncService(r.Store, r.Store, sidecar, canonicaljson.Canonicalizer{}, txv3.Decoder{},
-		jsonpatch.Patcher{}, hash.SHA256{})
+		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{})
 }

@@ -5,8 +5,9 @@
 //
 // An invocation (Execute) builds a fresh command tree on the Deps it is
 // given, from the table of commands of newRootCmd. The pre-run of the root
-// configures logging and loads the manifest of --repo into the Config of the
-// tree; the command asks Deps for its use case, configured with that Config,
+// configures logging, resolves --repo once into the Config of the tree and
+// loads the manifest of that repository into it; the command asks Deps for
+// its use case, bound to that repository and configured with that Config,
 // runs it and writes its output: text, styled on a terminal (renderer), or
 // JSON with --json. An error is classified by NormalizeError into an exit
 // code and a kind, and written to stderr as a line of text or a JSON object.
@@ -83,8 +84,9 @@ type invocationResult struct {
 	// Command is the path of the command that ran without the root name
 	// ("doc put"); empty when no subcommand was resolved.
 	Command string
-	// RepoPath is the effective --repo value.
-	RepoPath string
+	// RepoFlag is the effective --repo value, as given (the last one), not
+	// resolved: serve compares it with its own repository (sameDir).
+	RepoFlag string
 }
 
 // runInvocation runs inv on a fresh command tree built on inv.Deps, renders
@@ -115,7 +117,7 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	result := invocationResult{
 		Code: exitCodeFor(root, cmd, args, err),
 		// newRootCmd defines --repo, so the flag is always there.
-		RepoPath: root.PersistentFlags().Lookup("repo").Value.String(),
+		RepoFlag: root.PersistentFlags().Lookup("repo").Value.String(),
 	}
 	if cmd != root {
 		result.Command = strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")

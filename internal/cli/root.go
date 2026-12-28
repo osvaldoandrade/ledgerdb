@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -22,14 +23,20 @@ import (
 // returned; log is nil until a pre-run configured logging.
 // Concurrency: a tree runs one command at a time, from one goroutine, which
 // owns its options.
+// Why RepoFlag apart from Config.RepoPath: the use cases work on the path
+// the pre-run resolved, while what derives from the flag as the user wrote
+// it keeps the flag: the advice of a damaged db.yaml, the --repo the REPL
+// passes to its lines and shows in its prompt, the default sidecar of query
+// explain, and serve, which resolves its own.
 type RootOptions struct {
-	RepoPath   string // --repo: the repository, "." by default
+	RepoFlag   string // --repo as given: the repository, "." by default
 	JSONOutput bool   // --json: JSON on stdout, and errors as JSON on stderr
 	LogLevel   string // --log-level, as given; configure checks it
 	LogFormat  string // --log-format, as given; configure checks it
 	AutoSync   bool   // --sync: a fetch before every write and a sync after
-	// Config holds --sign, --sign-key and --durability, and the stream
-	// layout and history mode the pre-run reads from the manifest.
+	// Config holds the repository the pre-run resolves from --repo, --sign,
+	// --sign-key and --durability, and the stream layout and history mode
+	// the pre-run reads from the manifest.
 	Config
 
 	deps Deps         // the dependencies of the invocation
@@ -47,8 +54,8 @@ type commandEntry struct {
 // newRootCmd builds the command tree of one invocation on deps: the root
 // command with the global flags, whose defaults come from the LEDGERDB_*
 // variables, and below it every command of the table. The root's pre-run
-// (preRun) configures logging and loads the manifest of --repo into the
-// Config of the tree.
+// (preRun) configures logging, resolves --repo and loads its manifest into
+// the Config of the tree.
 //
 // Guarantees: building calls no member of deps; every flag error of any
 // command is a usage error (exit 2); the environment is read now, so --help
@@ -86,7 +93,7 @@ func newRootCmd(deps Deps) *cobra.Command {
 	}
 
 	flags := cmd.PersistentFlags()
-	flags.StringVar(&opts.RepoPath, "repo", ".", "Path to the repository")
+	flags.StringVar(&opts.RepoFlag, "repo", ".", "Path to the repository")
 	flags.BoolVar(&opts.JSONOutput, "json", false, "Emit JSON output")
 	flags.StringVar(&opts.LogLevel, "log-level", opts.LogLevel, "Log level (debug, info, warn, error)")
 	flags.StringVar(&opts.LogFormat, "log-format", opts.LogFormat, "Log format (text, json)")
@@ -196,21 +203,33 @@ func attachCommands(root *cobra.Command, opts *RootOptions, table []commandEntry
 }
 
 // preRun is the pre-run of every command that has none of its own (cobra
-// runs only the nearest one): configure, then the load of the manifest of
-// --repo, whose stream layout and history mode go into the Config of the
-// tree. A command that must run without the manifest declares a pre-run of
-// its own (see configure).
+// runs only the nearest one): bind, then the load of the manifest of the
+// repository, whose stream layout and history mode go into the Config of
+// the tree. What a command works on decides its pre-run:
 //
-// Errors: configure's; those of Repository.LoadManifest, as they are (the
-// problems of a damaged db.yaml, domain.ErrFormatAmbiguous wrapped).
+//	preRun     every command not named below: the repository of --repo and
+//	           its manifest
+//	bind       init, doctor, maintenance run and the repair group: the
+//	           repository of --repo without its manifest, which init writes
+//	           and the others must handle damaged or missing
+//	configure  clone and restore, which create a repository at a path of
+//	           their own, and serve, which resolves its --repo once
+//	           (newServer) while each request resolves its own in the
+//	           pre-run of its tree
+//	their own  version and backup verify, which need no repository
+//
+// Errors: bind's; those of Repository.LoadManifest, as they are (the
+// problems of a damaged db.yaml, whose advice quotes --repo as given,
+// domain.ErrFormatAmbiguous wrapped).
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1), plus the load of the manifest.
+// Time: O(n) | Space: O(n), plus the load of the manifest, with n as in
+// bind.
 func (o *RootOptions) preRun(cmd *cobra.Command, args []string) error {
-	if err := o.configure(cmd, args); err != nil {
+	if err := o.bind(cmd, args); err != nil {
 		return err
 	}
-	manifest, err := o.deps.Repo.LoadManifest(cmd.Context(), o.RepoPath)
+	manifest, err := o.deps.Repo.LoadManifest(cmd.Context(), o.Config, o.RepoFlag)
 	if err != nil {
 		return err
 	}
@@ -218,18 +237,34 @@ func (o *RootOptions) preRun(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// bind is configure, then the resolution of --repo into Config.RepoPath
+// (resolveRepoPath): the one resolution of the tree, whose result every use
+// case and adapter of the command works on as it is. It is the pre-run of
+// the commands that work on the repository without its manifest, and the
+// first step of preRun (see preRun for which command has which).
+//
+// Errors: configure's, before --repo is looked at; resolveRepoPath's.
+// Concurrency: see RootOptions.
+//
+// Time: O(n) | Space: O(n), where n is the length of --repo, plus that of
+// the working directory for a relative path, which costs one getcwd.
+func (o *RootOptions) bind(cmd *cobra.Command, args []string) error {
+	if err := o.configure(cmd, args); err != nil {
+		return err
+	}
+	var err error
+	o.RepoPath, err = resolveRepoPath(o.RepoFlag)
+	return err
+}
+
 // configure does what every command does before it runs, whichever pre-run
 // it has: a sign key turns signing on, and logging is configured from
-// --log-level and --log-format. The commands that must run without the
-// manifest use it as their own pre-run, which cobra runs instead of the
-// root's: those that create a repository (init, clone, restore), and those
-// that inspect or repair one whose manifest may be damaged (doctor,
-// maintenance run, repair, and serve, which loads the manifest of each
-// request instead). version and backup verify have pre-runs of their own
-// for the same reason.
+// --log-level and --log-format. It is the first step of bind, and the whole
+// pre-run of clone, restore and serve, which do not work on the repository
+// of --repo (see preRun).
 //
-// Why each command declares it, next to its definition: whether a command
-// needs the manifest is a property of the command, and a central list of
+// Why each command declares its pre-run, next to its definition: what a
+// command works on is a property of the command, and a central list of
 // names would have to be kept in step with the tree.
 //
 // Errors: a usage error for a log level or format that does not exist (see
@@ -242,6 +277,42 @@ func (o *RootOptions) configure(cmd *cobra.Command, _ []string) error {
 		o.SignCommits = true
 	}
 	return configureLogger(cmd, o)
+}
+
+// resolveRepoPath returns the repository path the commands of a tree work
+// on, from flag, --repo as given: trimmed of surrounding white space
+// (Unicode spaces included) and made absolute against the working directory
+// of the process, with "." and "..", doubled and trailing separators
+// resolved as text. A blank flag comes back as it is.
+//
+// Guarantees: nothing is expanded ("~" and "$HOME" are plain names), the
+// path need not exist, and a symbolic link is kept, not resolved: the result
+// is used as text further on (the git adapter keys its repository handles
+// and its locks on it), so two spellings of one path reach it as one string.
+// Errors: "resolve repo path: <cause>", wrapping the failure to name the
+// working directory, which only a relative path needs; the path is then "".
+// Concurrency: safe from any goroutine, as long as the process does not
+// change its working directory meanwhile.
+// Why a blank flag is not resolved: filepath.Abs("") is the working
+// directory, and a blank --repo must fail as it always has: the use case
+// bound to it returns domain.ErrRepoPathRequired (init, exit 2), and the
+// load of the manifest fails on the empty path (status, exit 1).
+// Why no context: the only I/O is naming the working directory for a
+// relative path, a short local system call that a context could not
+// interrupt.
+//
+// Time: O(n) | Space: O(n), where n is len(flag) plus the length of the
+// working directory.
+func resolveRepoPath(flag string) (string, error) {
+	repoPath := strings.TrimSpace(flag)
+	if repoPath == "" {
+		return flag, nil
+	}
+	repoPath, err := filepath.Abs(repoPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo path: %w", err)
+	}
+	return repoPath, nil
 }
 
 // envDefault returns the value of the environment variable key, trimmed, or

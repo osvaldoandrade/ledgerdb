@@ -339,9 +339,10 @@ func TestCharacterizationLocalScenario(t *testing.T) {
 // remedy each message names.
 //
 // These are the commands that must work on a repository the pre-run of the
-// root cannot open, each through a pre-run of its own
-// (RootOptions.configure), and repair reaches the git adapter through the
-// composition root (the manifest repair store of internal/wire).
+// root cannot open, each through a pre-run of its own (RootOptions.bind,
+// which resolves --repo without loading the manifest), and repair reaches
+// the git adapter through the composition root (the manifest repair store of
+// internal/wire).
 func TestCharacterizationRepairManifest(t *testing.T) {
 	charIsolate(t)
 	repo := filepath.Join(t.TempDir(), "ledger")

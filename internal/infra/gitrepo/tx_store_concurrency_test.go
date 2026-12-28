@@ -24,12 +24,12 @@ func TestPutTxConcurrentCAS(t *testing.T) {
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
-	streamPath, parentHash, _ := writeTx(t, ctx, store, repoDir, domain.Transaction{
+	streamPath, parentHash, _ := writeTx(t, ctx, store, domain.Transaction{
 		TxID:       "01HBASE",
 		Timestamp:  1,
 		Collection: "users",
@@ -57,8 +57,8 @@ func TestPutTxConcurrentCAS(t *testing.T) {
 		ParentHash: parentHash,
 	}
 
-	write1 := buildTxWrite(t, repoDir, streamPath, tx1)
-	write2 := buildTxWrite(t, repoDir, streamPath, tx2)
+	write1 := buildTxWrite(t, streamPath, tx1)
+	write2 := buildTxWrite(t, streamPath, tx2)
 
 	results := make(chan error, 2)
 	var wg sync.WaitGroup
@@ -206,13 +206,13 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 			repoDir := t.TempDir()
 			// The ramp measures CAS retries, not durability: relaxed keeps
 			// hundreds of contended writes from queueing on device flushes.
-			store := testRuntime.NewStore(StoreOptions{Durability: domain.DurabilityRelaxed})
-			if err := store.Init(ctx, repoDir); err != nil {
+			store := testRuntime.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
+			if err := store.Init(ctx); err != nil {
 				t.Fatalf("Init returned error: %v", err)
 			}
 
 			// Seed the hot doc so all writers share a valid parent hash.
-			hotStreamPath, hotParent, _ := writeTx(t, ctx, store, repoDir, domain.Transaction{
+			hotStreamPath, hotParent, _ := writeTx(t, ctx, store, domain.Transaction{
 				TxID:       "01HHOTBASE",
 				Timestamp:  1,
 				Collection: "hot",
@@ -226,7 +226,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 			ownStreams := make([]string, writers)
 			ownParents := make([]string, writers)
 			for i := 0; i < writers; i++ {
-				sp, ph, _ := writeTx(t, ctx, store, repoDir, domain.Transaction{
+				sp, ph, _ := writeTx(t, ctx, store, domain.Transaction{
 					TxID:       fmt.Sprintf("01HOWN%d-BASE", i),
 					Timestamp:  int64(100 + i),
 					Collection: "own",
@@ -262,7 +262,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							Patch:      []byte(`[{"op":"replace","path":"/v","value":1}]`),
 							ParentHash: currentParent,
 						}
-						write := buildTxWrite(t, repoDir, streamPath, tx)
+						write := buildTxWrite(t, streamPath, tx)
 						res, err := store.PutTx(ctx, write)
 						if err != nil {
 							// Under high CAS contention go-git may surface
@@ -270,7 +270,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							// in addition to domain.ErrHeadChanged; the
 							// telemetry hook has already counted the retry.
 							ownErrors.Add(1)
-							if h, lerr := store.LoadStreamHead(ctx, repoDir, streamPath); lerr == nil && h != "" {
+							if h, lerr := store.LoadStreamHead(ctx, streamPath); lerr == nil && h != "" {
 								currentParent = h
 							}
 							continue
@@ -311,11 +311,11 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							Patch:      []byte(`[{"op":"replace","path":"/v","value":1}]`),
 							ParentHash: parent,
 						}
-						write := buildTxWrite(t, repoDir, hotStreamPath, tx)
+						write := buildTxWrite(t, hotStreamPath, tx)
 						res, err := store.PutTx(ctx, write)
 						if err != nil {
 							hotErrors.Add(1)
-							if h, lerr := store.LoadStreamHead(ctx, repoDir, hotStreamPath); lerr == nil && h != "" {
+							if h, lerr := store.LoadStreamHead(ctx, hotStreamPath); lerr == nil && h != "" {
 								currentHot.Store(h)
 							}
 							continue
@@ -388,12 +388,12 @@ func BenchmarkCASContention(b *testing.B) {
 	simulateIndependentProcesses(b)
 	ctx := context.Background()
 	repoDir := b.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		b.Fatalf("Init returned error: %v", err)
 	}
 
-	streamPath, parent, _ := writeTx(b, ctx, store, repoDir, domain.Transaction{
+	streamPath, parent, _ := writeTx(b, ctx, store, domain.Transaction{
 		TxID:       "01BENCHBASE",
 		Timestamp:  1,
 		Collection: "bench",
@@ -426,11 +426,11 @@ func BenchmarkCASContention(b *testing.B) {
 				Patch:      []byte(`[{"op":"replace","path":"/v","value":1}]`),
 				ParentHash: h,
 			}
-			write := buildTxWrite(b, repoDir, streamPath, tx)
+			write := buildTxWrite(b, streamPath, tx)
 			res, err := store.PutTx(ctx, write)
 			if err != nil {
 				if errors.Is(err, domain.ErrHeadChanged) {
-					if newHead, lerr := store.LoadStreamHead(ctx, repoDir, streamPath); lerr == nil {
+					if newHead, lerr := store.LoadStreamHead(ctx, streamPath); lerr == nil {
 						currentHead.Store(newHead)
 					}
 					continue
@@ -446,14 +446,15 @@ func BenchmarkCASContention(b *testing.B) {
 
 // buildTxWrite encodes tx as TxV3 and returns the doc.TxWrite that PutTx
 // takes for it at streamPath, with its SHA-256 hash: no state entry and no
-// expected head, which callers set when they need them. It writes nothing.
+// expected head, which callers set when they need them. The write names no
+// repository: the store that takes it is bound to one. It writes nothing.
 // Fails the test with t.Fatalf when tx does not encode.
 //
 // Concurrency: it touches no shared state, so writers may build their
 // writes on their own goroutines.
 //
 // Time: O(x) | Space: O(x), where x is the size of the encoded transaction.
-func buildTxWrite(t testing.TB, repoPath, streamPath string, tx domain.Transaction) doc.TxWrite {
+func buildTxWrite(t testing.TB, streamPath string, tx domain.Transaction) doc.TxWrite {
 	t.Helper()
 
 	encoder := txv3.Encoder{}
@@ -464,7 +465,6 @@ func buildTxWrite(t testing.TB, repoPath, streamPath string, tx domain.Transacti
 
 	txHash := hash.SHA256{}.SumHex(txBytes)
 	return doc.TxWrite{
-		RepoPath:   repoPath,
 		StreamPath: streamPath,
 		TxBytes:    txBytes,
 		TxHash:     txHash,

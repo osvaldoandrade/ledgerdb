@@ -13,7 +13,9 @@ import (
 // pinned by charDiffStore of the characterization tests). A ref it does not
 // know resolves to itself, so a test may name commits directly; that is how
 // it differs from charDiffStore, which also logs every call. No call changes
-// it, so calls may run at once.
+// it, so calls may run at once. Like the git adapter's, it stands for a store
+// bound to the repository of the service, so no call names one; the services
+// of this file are bound to ".", which they never read.
 type fakeDiffStore struct {
 	refs        map[string]string
 	commitsByTo map[string][]string
@@ -21,7 +23,7 @@ type fakeDiffStore struct {
 }
 
 // ResolveRefHash returns the commit the table holds for ref, or ref itself.
-func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, repoPath, ref string) (string, error) {
+func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, ref string) (string, error) {
 	if hash, ok := f.refs[ref]; ok {
 		return hash, nil
 	}
@@ -29,13 +31,13 @@ func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, repoPath, ref string
 }
 
 // CollectCommitTxs returns the scripted records of commitHash.
-func (f *fakeDiffStore) CollectCommitTxs(ctx context.Context, repoPath, commitHash string) ([]TxRecord, error) {
+func (f *fakeDiffStore) CollectCommitTxs(ctx context.Context, commitHash string) ([]TxRecord, error) {
 	return f.commitTxs[commitHash], nil
 }
 
 // CommitsInRange returns the scripted commits reachable from to; from is
 // ignored.
-func (f *fakeDiffStore) CommitsInRange(ctx context.Context, repoPath, from, to string) ([]string, error) {
+func (f *fakeDiffStore) CommitsInRange(ctx context.Context, from, to string) ([]string, error) {
 	return f.commitsByTo[to], nil
 }
 
@@ -64,8 +66,8 @@ func TestDiffDetectsAddedChangedRemoved(t *testing.T) {
 		},
 	}
 
-	svc := NewDiffService(store)
-	result, err := svc.Diff(context.Background(), ".", "main~1", "main", DiffOptions{})
+	svc := NewDiffService(".", store)
+	result, err := svc.Diff(context.Background(), "main~1", "main", DiffOptions{})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -106,8 +108,8 @@ func TestDiffCollectionFilter(t *testing.T) {
 			"c2": {{Collection: "items", DocID: "i", Op: domain.TxOpPut, TxHash: "h2", Timestamp: 2}},
 		},
 	}
-	svc := NewDiffService(store)
-	result, err := svc.Diff(context.Background(), ".", "a", "b", DiffOptions{Collection: "users"})
+	svc := NewDiffService(".", store)
+	result, err := svc.Diff(context.Background(), "a", "b", DiffOptions{Collection: "users"})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -130,8 +132,8 @@ func TestDiffLimit(t *testing.T) {
 			},
 		},
 	}
-	svc := NewDiffService(store)
-	result, err := svc.Diff(context.Background(), ".", "a", "b", DiffOptions{Limit: 2})
+	svc := NewDiffService(".", store)
+	result, err := svc.Diff(context.Background(), "a", "b", DiffOptions{Limit: 2})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -142,11 +144,11 @@ func TestDiffLimit(t *testing.T) {
 
 // TestDiffRequiresRef checks that either ref empty is ErrRefRequired.
 func TestDiffRequiresRef(t *testing.T) {
-	svc := NewDiffService(&fakeDiffStore{})
-	if _, err := svc.Diff(context.Background(), ".", "", "x", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
+	svc := NewDiffService(".", &fakeDiffStore{})
+	if _, err := svc.Diff(context.Background(), "", "x", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
 		t.Fatalf("expected ErrRefRequired, got %v", err)
 	}
-	if _, err := svc.Diff(context.Background(), ".", "x", "", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
+	if _, err := svc.Diff(context.Background(), "x", "", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
 		t.Fatalf("expected ErrRefRequired, got %v", err)
 	}
 }
@@ -154,8 +156,8 @@ func TestDiffRequiresRef(t *testing.T) {
 // TestDiffRejectsNegativeLimit checks that a negative limit is
 // ErrInvalidLimit.
 func TestDiffRejectsNegativeLimit(t *testing.T) {
-	svc := NewDiffService(&fakeDiffStore{})
-	if _, err := svc.Diff(context.Background(), ".", "a", "b", DiffOptions{Limit: -1}); !errors.Is(err, ErrInvalidLimit) {
+	svc := NewDiffService(".", &fakeDiffStore{})
+	if _, err := svc.Diff(context.Background(), "a", "b", DiffOptions{Limit: -1}); !errors.Is(err, ErrInvalidLimit) {
 		t.Fatalf("expected ErrInvalidLimit, got %v", err)
 	}
 }

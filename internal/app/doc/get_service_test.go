@@ -42,8 +42,8 @@ func (f fakePatcher) Apply(ctx context.Context, doc, patch []byte) ([]byte, erro
 // TestGetRequiresCollection checks that a get with a blank collection fails
 // with ErrCollectionRequired.
 func TestGetRequiresCollection(t *testing.T) {
-	service := NewGetService(&fakeStore{}, fakeDecoder{}, fakeHasher{}, fakePatcher{}, domain.StreamLayoutFlat)
-	_, err := service.Get(context.Background(), "repo", " ", "doc")
+	service := NewGetService("repo", &fakeStore{}, fakeDecoder{}, fakeHasher{}, fakePatcher{}, domain.StreamLayoutFlat)
+	_, err := service.Get(context.Background(), " ", "doc")
 	if !errors.Is(err, ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
@@ -52,8 +52,8 @@ func TestGetRequiresCollection(t *testing.T) {
 // TestGetRejectsInvalidCollection checks that a collection name that is not
 // one portable path component fails with ErrInvalidCollection.
 func TestGetRejectsInvalidCollection(t *testing.T) {
-	service := NewGetService(&fakeStore{}, fakeDecoder{}, fakeHasher{}, fakePatcher{}, domain.StreamLayoutFlat)
-	_, err := service.Get(context.Background(), "repo", "users/..", "doc")
+	service := NewGetService("repo", &fakeStore{}, fakeDecoder{}, fakeHasher{}, fakePatcher{}, domain.StreamLayoutFlat)
+	_, err := service.Get(context.Background(), "users/..", "doc")
 	if !errors.Is(err, ErrInvalidCollection) {
 		t.Fatalf("expected ErrInvalidCollection, got %v", err)
 	}
@@ -62,8 +62,8 @@ func TestGetRejectsInvalidCollection(t *testing.T) {
 // TestGetRequiresDocID checks that a get with a blank document id fails with
 // ErrDocIDRequired.
 func TestGetRequiresDocID(t *testing.T) {
-	service := NewGetService(&fakeStore{}, fakeDecoder{}, fakeHasher{}, fakePatcher{}, domain.StreamLayoutFlat)
-	_, err := service.Get(context.Background(), "repo", "users", " ")
+	service := NewGetService("repo", &fakeStore{}, fakeDecoder{}, fakeHasher{}, fakePatcher{}, domain.StreamLayoutFlat)
+	_, err := service.Get(context.Background(), "users", " ")
 	if !errors.Is(err, ErrDocIDRequired) {
 		t.Fatalf("expected ErrDocIDRequired, got %v", err)
 	}
@@ -84,9 +84,9 @@ func TestGetReturnsPayload(t *testing.T) {
 			Snapshot: []byte(`{"a":1}`),
 		},
 	}
-	service := NewGetService(store, decoder, fakeHasher{sum: "hash1"}, fakePatcher{}, domain.StreamLayoutFlat)
+	service := NewGetService("repo", store, decoder, fakeHasher{sum: "hash1"}, fakePatcher{}, domain.StreamLayoutFlat)
 
-	result, err := service.Get(context.Background(), "repo", "users", "doc")
+	result, err := service.Get(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Get returned error: %v", err)
 	}
@@ -106,9 +106,9 @@ func TestGetDeleteReturnsError(t *testing.T) {
 		txs:  []TxBlob{{Bytes: []byte("tx")}},
 	}
 	decoder := fakeDecoder{tx: domain.Transaction{Op: domain.TxOpDelete}}
-	service := NewGetService(store, decoder, fakeHasher{sum: "hash1"}, fakePatcher{}, domain.StreamLayoutFlat)
+	service := NewGetService("repo", store, decoder, fakeHasher{sum: "hash1"}, fakePatcher{}, domain.StreamLayoutFlat)
 
-	_, err := service.Get(context.Background(), "repo", "users", "doc")
+	_, err := service.Get(context.Background(), "users", "doc")
 	if !errors.Is(err, ErrDocDeleted) {
 		t.Fatalf("expected ErrDocDeleted, got %v", err)
 	}

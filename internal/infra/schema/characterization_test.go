@@ -28,8 +28,8 @@ import (
 // is compiled.
 
 // charSource is a CollectionSource that records each call ("policy" or
-// "schema", with the repository path and the collection, in calls) and
-// returns scripted values and errors. Unlike fakeSource it can fail either
+// "schema", with the collection, in calls; a source is bound to its
+// repository, so no path is given) and returns scripted values and errors. Unlike fakeSource it can fail either
 // read, and an empty schema comes back as it is, without an error: these
 // tests pin the order of the reads and the errors of each.
 //
@@ -46,8 +46,8 @@ type charSource struct {
 
 // ReadCollectionPolicy logs the call and returns the scripted policy and
 // error.
-func (s *charSource) ReadCollectionPolicy(_ context.Context, repoPath, collection string) (domain.CollectionPolicy, error) {
-	s.calls = append(s.calls, "policy "+repoPath+" "+collection)
+func (s *charSource) ReadCollectionPolicy(_ context.Context, collection string) (domain.CollectionPolicy, error) {
+	s.calls = append(s.calls, "policy "+collection)
 	return s.policy, s.policyErr
 }
 
@@ -55,8 +55,8 @@ func (s *charSource) ReadCollectionPolicy(_ context.Context, repoPath, collectio
 // new slice, and error.
 //
 // Time: O(n) | Space: O(n), where n is len(s.schema).
-func (s *charSource) ReadCollectionSchema(_ context.Context, repoPath, collection string) ([]byte, error) {
-	s.calls = append(s.calls, "schema "+repoPath+" "+collection)
+func (s *charSource) ReadCollectionSchema(_ context.Context, collection string) ([]byte, error) {
+	s.calls = append(s.calls, "schema "+collection)
 	return []byte(s.schema), s.schemaErr
 }
 
@@ -191,7 +191,7 @@ func TestCharDocumentValidationResults(t *testing.T) {
 		{`{"title":"ok","tags":[],"price":0.105}`, "/price: 0.105 not multipleOf 0.01"},
 		{`{"title":"ok","tags":[],"big":9007199254740992}`, `/big: value must be "9007199254740993"`},
 	} {
-		version, err := validator.ValidateDocument(context.Background(), "/repo", "tasks", []byte(tc.doc))
+		version, err := validator.ValidateDocument(context.Background(), "tasks", []byte(tc.doc))
 		if tc.wantErr == "" {
 			if err != nil || version != charRichVersion {
 				t.Errorf("document %s: version %q, %v; want it accepted as %s", tc.doc, version, err, charRichVersion)
@@ -226,7 +226,7 @@ func TestCharDocumentsThatAreNotOneJSONValue(t *testing.T) {
 		{`not json`, "document violates collection schema: decode document: ", false},
 		{`{'title':'ok'}`, "document violates collection schema: decode document: ", false},
 	} {
-		version, err := validator.ValidateDocument(context.Background(), "/repo", "tasks", []byte(tc.doc))
+		version, err := validator.ValidateDocument(context.Background(), "tasks", []byte(tc.doc))
 		if err == nil || !errors.Is(err, docapp.ErrSchemaViolation) || version != "" ||
 			!strings.HasPrefix(err.Error(), tc.want) || (tc.exact && err.Error() != tc.want) {
 			t.Errorf("input %q: version %q, error %v; want %q", tc.doc, version, err, tc.want)
@@ -237,7 +237,7 @@ func TestCharDocumentsThatAreNotOneJSONValue(t *testing.T) {
 		`{"title":"ok","tags":[]}{"neither":"title nor tags"}`,
 		` {"title":"ok","tags":[]} `,
 	} {
-		if version, err := validator.ValidateDocument(context.Background(), "/repo", "tasks", []byte(doc)); err != nil || version != charRichVersion {
+		if version, err := validator.ValidateDocument(context.Background(), "tasks", []byte(doc)); err != nil || version != charRichVersion {
 			t.Errorf("input %q: version %q, %v; want it accepted", doc, version, err)
 		}
 	}
@@ -260,7 +260,7 @@ func TestCharSchemaVersion(t *testing.T) {
 		`{"type":"object"}`: "sha256:a2c799262a3ce3c1",
 	} {
 		for _, collection := range []string{"tasks", "other"} {
-			version, err := NewDocumentValidator(charEnforcing(schema), testCache).ValidateDocument(context.Background(), "/repo", collection, []byte(`{"title":"ok","tags":[]}`))
+			version, err := NewDocumentValidator(charEnforcing(schema), testCache).ValidateDocument(context.Background(), collection, []byte(`{"title":"ok","tags":[]}`))
 			if err != nil || version != want {
 				t.Errorf("schema %q, collection %s: version %q, %v; want %s", schema, collection, version, err, want)
 			}
@@ -270,7 +270,7 @@ func TestCharSchemaVersion(t *testing.T) {
 
 // TestCharPolicyDecidesWhetherTheSchemaIsRead pins the order of the two
 // reads behind every validation. The policy is read first, with the
-// repository path and collection given. A collection that does not enforce
+// collection given (the source is bound to the repository). A collection that does not enforce
 // its schema is done there: no version, no error, whatever the document is,
 // and the schema is not read at all, so such a collection needs none. An
 // enforcing collection has its schema read once per call (that is how an
@@ -282,34 +282,34 @@ func TestCharPolicyDecidesWhetherTheSchemaIsRead(t *testing.T) {
 
 	relaxed := &charSource{schemaErr: errors.New("must not be read")}
 	for _, doc := range []string{`{"anything":1}`, `not even JSON`, ``} {
-		if version, err := NewDocumentValidator(relaxed, testCache).ValidateDocument(ctx, "/the/repo", "tasks", []byte(doc)); err != nil || version != "" {
+		if version, err := NewDocumentValidator(relaxed, testCache).ValidateDocument(ctx, "tasks", []byte(doc)); err != nil || version != "" {
 			t.Errorf("non-enforcing collection, document %q: version %q, %v", doc, version, err)
 		}
 	}
-	if want := []string{"policy /the/repo tasks", "policy /the/repo tasks", "policy /the/repo tasks"}; strings.Join(relaxed.calls, "\n") != strings.Join(want, "\n") {
+	if want := []string{"policy tasks", "policy tasks", "policy tasks"}; strings.Join(relaxed.calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("calls of a non-enforcing collection = %q, want %q", relaxed.calls, want)
 	}
 
 	enforcing := charEnforcing(`{"type":"object"}`)
 	validator := NewDocumentValidator(enforcing, testCache)
 	for range 2 {
-		if _, err := validator.ValidateDocument(ctx, "/the/repo", "tasks", []byte(`{}`)); err != nil {
+		if _, err := validator.ValidateDocument(ctx, "tasks", []byte(`{}`)); err != nil {
 			t.Fatalf("ValidateDocument: %v", err)
 		}
 	}
-	if want := []string{"policy /the/repo tasks", "schema /the/repo tasks", "policy /the/repo tasks", "schema /the/repo tasks"}; strings.Join(enforcing.calls, "\n") != strings.Join(want, "\n") {
+	if want := []string{"policy tasks", "schema tasks", "policy tasks", "schema tasks"}; strings.Join(enforcing.calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("calls of an enforcing collection = %q, want %q", enforcing.calls, want)
 	}
 
 	policyErr := errors.New("policy unreadable")
 	broken := &charSource{policyErr: policyErr, policy: domain.CollectionPolicy{EnforceSchema: true}}
-	if version, err := NewDocumentValidator(broken, testCache).ValidateDocument(ctx, "/the/repo", "tasks", []byte(`{}`)); err != policyErr || version != "" || len(broken.calls) != 1 {
+	if version, err := NewDocumentValidator(broken, testCache).ValidateDocument(ctx, "tasks", []byte(`{}`)); err != policyErr || version != "" || len(broken.calls) != 1 {
 		t.Fatalf("unreadable policy: version %q, %v, calls %q", version, err, broken.calls)
 	}
 
 	for _, cause := range []error{os.ErrNotExist, errors.New("permission denied")} {
 		missing := &charSource{policy: domain.CollectionPolicy{EnforceSchema: true}, schemaErr: cause}
-		version, err := NewDocumentValidator(missing, testCache).ValidateDocument(ctx, "/the/repo", "tasks", []byte(`{}`))
+		version, err := NewDocumentValidator(missing, testCache).ValidateDocument(ctx, "tasks", []byte(`{}`))
 		want := "collection tasks enforces its schema but it cannot be read: " + cause.Error()
 		if err == nil || err.Error() != want || !errors.Is(err, cause) || errors.Is(err, docapp.ErrSchemaViolation) || version != "" {
 			t.Errorf("unreadable schema: version %q, %v; want %q", version, err, want)
@@ -382,7 +382,7 @@ func TestCharSchemasThatDoNotCompile(t *testing.T) {
 		}
 		validator := NewDocumentValidator(charEnforcing(tc.schema), testCache)
 		for attempt := 1; attempt <= 2; attempt++ {
-			version, err := validator.ValidateDocument(ctx, "/repo", "tasks", []byte(`{}`))
+			version, err := validator.ValidateDocument(ctx, "tasks", []byte(`{}`))
 			if err == nil || err.Error() != "collection tasks schema: "+tc.want || errors.Is(err, docapp.ErrSchemaViolation) || version != "" {
 				t.Errorf("schema %q, attempt %d: ValidateDocument = %q, %v\nwant collection tasks schema: %s", tc.schema, attempt, version, err, tc.want)
 			}
@@ -401,7 +401,7 @@ func TestCharSchemasThatDoNotCompile(t *testing.T) {
 		if err := (JSONSchemaValidator{}).Validate(ctx, []byte(schema)); err != nil {
 			t.Errorf("schema %s: Validate = %v", schema, err)
 		}
-		_, err := NewDocumentValidator(charEnforcing(schema), testCache).ValidateDocument(ctx, "/repo", "tasks", []byte(`{"any":"thing"}`))
+		_, err := NewDocumentValidator(charEnforcing(schema), testCache).ValidateDocument(ctx, "tasks", []byte(`{"any":"thing"}`))
 		if (err == nil) != (wantErr == "") || (err != nil && err.Error() != wantErr) {
 			t.Errorf("schema %s: ValidateDocument = %v, want %q", schema, err, wantErr)
 		}
@@ -430,7 +430,7 @@ func TestCharReferencesToOtherDocuments(t *testing.T) {
 		!strings.Contains(err.Error(), "base.json") {
 		t.Fatalf("Validate with a missing referenced file = %v", err)
 	}
-	if _, err := NewDocumentValidator(charEnforcing(byFile), testCache).ValidateDocument(ctx, "/repo", "tasks", []byte(`{}`)); err == nil || !errors.Is(err, fs.ErrNotExist) {
+	if _, err := NewDocumentValidator(charEnforcing(byFile), testCache).ValidateDocument(ctx, "tasks", []byte(`{}`)); err == nil || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("ValidateDocument with a missing referenced file = %v", err)
 	}
 
@@ -445,10 +445,10 @@ func TestCharReferencesToOtherDocuments(t *testing.T) {
 		t.Fatalf("Validate with the referenced file in the working directory = %v", err)
 	}
 	validator := NewDocumentValidator(charEnforcing(byFile), testCache)
-	if _, err := validator.ValidateDocument(ctx, "/repo", "tasks", []byte(`{"id":1}`)); err != nil {
+	if _, err := validator.ValidateDocument(ctx, "tasks", []byte(`{"id":1}`)); err != nil {
 		t.Fatalf("a document that fits the referenced file: %v", err)
 	}
-	if _, err := validator.ValidateDocument(ctx, "/repo", "tasks", []byte(`{}`)); err == nil ||
+	if _, err := validator.ValidateDocument(ctx, "tasks", []byte(`{}`)); err == nil ||
 		err.Error() != "document violates collection schema (tasks): /: missing properties: 'id'" {
 		t.Fatalf("a document that does not fit the referenced file: %v", err)
 	}
@@ -463,7 +463,7 @@ func TestCharReferencesToOtherDocuments(t *testing.T) {
 		if err == nil || !errors.As(err, &noLoader) || !strings.HasPrefix(err.Error(), "compile schema: jsonschema "+schemaURL+" compilation failed: no Loader found for http") {
 			t.Errorf("schema %s: Validate = %v, want no loader for the remote reference", remote, err)
 		}
-		if _, err := NewDocumentValidator(charEnforcing(remote), testCache).ValidateDocument(ctx, "/repo", "tasks", []byte(`{}`)); err == nil || !errors.As(err, &noLoader) {
+		if _, err := NewDocumentValidator(charEnforcing(remote), testCache).ValidateDocument(ctx, "tasks", []byte(`{}`)); err == nil || !errors.As(err, &noLoader) {
 			t.Errorf("schema %s: ValidateDocument = %v, want no loader for the remote reference", remote, err)
 		}
 	}
@@ -483,12 +483,16 @@ func TestCharSchemaIsCompiledOncePerContent(t *testing.T) {
 	first, second := charCountedSchema(), charCountedSchema()
 	source := charEnforcing(first)
 	validator := NewDocumentValidator(source, testCache)
-	validate := func(repo, collection string) {
+	// A validator reads the repository its source is bound to; one for
+	// another repository has a source of its own and shares the cache, as
+	// every validator of a process does.
+	otherRepo := NewDocumentValidator(charEnforcing(first), testCache)
+	validate := func(validator *DocumentValidator, collection string) {
 		t.Helper()
-		if _, err := validator.ValidateDocument(ctx, repo, collection, []byte(`{"title":"ok"}`)); err != nil {
+		if _, err := validator.ValidateDocument(ctx, collection, []byte(`{"title":"ok"}`)); err != nil {
 			t.Fatalf("ValidateDocument: %v", err)
 		}
-		if _, err := validator.ValidateDocument(ctx, repo, collection, []byte(`{"title":7}`)); err == nil ||
+		if _, err := validator.ValidateDocument(ctx, collection, []byte(`{"title":7}`)); err == nil ||
 			err.Error() != "document violates collection schema ("+collection+"): /title: expected string, but got number" {
 			t.Fatalf("the referenced schema was not applied: %v", err)
 		}
@@ -497,27 +501,27 @@ func TestCharSchemaIsCompiledOncePerContent(t *testing.T) {
 	if loads.total() != 0 {
 		t.Fatalf("%d compilation(s) before the first validation", loads.total())
 	}
-	validate("/repo", "tasks")
+	validate(validator, "tasks")
 	if loads.total() != 1 {
 		t.Fatalf("%d compilation(s) after the first validations, want 1", loads.total())
 	}
 	for range 5 {
-		validate("/repo", "tasks")
+		validate(validator, "tasks")
 	}
-	validate("/repo", "other-collection")
-	validate("/other/repo", "tasks")
+	validate(validator, "other-collection")
+	validate(otherRepo, "tasks")
 	if loads.total() != 1 {
 		t.Fatalf("%d compilation(s) of one schema content, want 1", loads.total())
 	}
 
 	source.schema = second
-	validate("/repo", "tasks")
-	validate("/repo", "tasks")
+	validate(validator, "tasks")
+	validate(validator, "tasks")
 	if loads.total() != 2 {
 		t.Fatalf("%d compilation(s) after the schema changed, want 2", loads.total())
 	}
 	source.schema = first
-	validate("/repo", "tasks")
+	validate(validator, "tasks")
 	if loads.total() != 2 {
 		t.Fatalf("%d compilation(s) after going back to a schema seen before, want 2", loads.total())
 	}
@@ -526,7 +530,7 @@ func TestCharSchemaIsCompiledOncePerContent(t *testing.T) {
 	loads.fail = errors.New("reference unavailable")
 	source.schema = charCountedSchema()
 	for range 3 {
-		if _, err := validator.ValidateDocument(ctx, "/repo", "tasks", []byte(`{}`)); err == nil || !errors.Is(err, loads.fail) {
+		if _, err := validator.ValidateDocument(ctx, "tasks", []byte(`{}`)); err == nil || !errors.Is(err, loads.fail) {
 			t.Fatalf("a schema whose reference cannot be loaded: %v", err)
 		}
 	}
@@ -550,7 +554,7 @@ func TestCharCompiledSchemasAreSharedByAllValidators(t *testing.T) {
 	cache := NewCache()
 	for i := range 4 {
 		validator := NewDocumentValidator(charEnforcing(schema), cache)
-		if _, err := validator.ValidateDocument(ctx, "/repo", "tasks", []byte(`{"title":"ok"}`)); err != nil {
+		if _, err := validator.ValidateDocument(ctx, "tasks", []byte(`{"title":"ok"}`)); err != nil {
 			t.Fatalf("validator %d: %v", i+1, err)
 		}
 		if loads.total() != 1 {
@@ -574,7 +578,7 @@ func TestCharApplyValidatorCompilesEveryTime(t *testing.T) {
 	if loads.total() != 3 {
 		t.Fatalf("%d compilation(s) after three Validate calls, want 3", loads.total())
 	}
-	if _, err := NewDocumentValidator(charEnforcing(schema), testCache).ValidateDocument(context.Background(), "/repo", "tasks", []byte(`{}`)); err != nil || loads.total() != 4 {
+	if _, err := NewDocumentValidator(charEnforcing(schema), testCache).ValidateDocument(context.Background(), "tasks", []byte(`{}`)); err != nil || loads.total() != 4 {
 		t.Fatalf("the document validator after Validate: %v, %d compilation(s), want 4", err, loads.total())
 	}
 
@@ -604,10 +608,10 @@ func TestCharConcurrentValidationsAgree(t *testing.T) {
 			defer wg.Done()
 			validator := NewDocumentValidator(charEnforcing(schema), testCache)
 			for range rounds {
-				if _, err := validator.ValidateDocument(context.Background(), "/repo", "tasks", []byte(`{"title":"ok"}`)); err != nil {
+				if _, err := validator.ValidateDocument(context.Background(), "tasks", []byte(`{"title":"ok"}`)); err != nil {
 					errs <- fmt.Errorf("a valid document was refused: %w", err)
 				}
-				if _, err := validator.ValidateDocument(context.Background(), "/repo", "tasks", []byte(`{"title":7}`)); !errors.Is(err, docapp.ErrSchemaViolation) {
+				if _, err := validator.ValidateDocument(context.Background(), "tasks", []byte(`{"title":7}`)); !errors.Is(err, docapp.ErrSchemaViolation) {
 					errs <- fmt.Errorf("an invalid document was accepted: %v", err)
 				}
 			}

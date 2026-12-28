@@ -28,12 +28,12 @@ func newMaintenanceTestClient(t *testing.T) *Client {
 	t.Helper()
 	ctx := context.Background()
 	repo := filepath.Join(t.TempDir(), "repo")
-	store := process.Git.NewStore(gitrepo.StoreOptions{})
-	if err := store.Init(ctx, repo); err != nil {
+	store := process.Git.NewStore(repo, gitrepo.StoreOptions{})
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	manifest := domain.Manifest{Version: 2, Name: "sdk", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}
-	if err := store.WriteManifest(ctx, repo, manifest); err != nil {
+	if err := store.WriteManifest(ctx, manifest); err != nil {
 		t.Fatalf("manifest: %v", err)
 	}
 	cfg := DefaultConfig(repo)

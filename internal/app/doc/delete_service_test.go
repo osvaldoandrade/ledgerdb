@@ -12,8 +12,8 @@ import (
 // TestDeleteRequiresCollection checks that a delete with a blank collection
 // fails with ErrCollectionRequired.
 func TestDeleteRequiresCollection(t *testing.T) {
-	service := NewDeleteService(&fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	_, err := service.Delete(context.Background(), "repo", " ", "doc")
+	service := NewDeleteService("repo", &fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	_, err := service.Delete(context.Background(), " ", "doc")
 	if !errors.Is(err, ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
@@ -22,8 +22,8 @@ func TestDeleteRequiresCollection(t *testing.T) {
 // TestDeleteRejectsInvalidCollection checks that a collection name that is
 // not one portable path component fails with ErrInvalidCollection.
 func TestDeleteRejectsInvalidCollection(t *testing.T) {
-	service := NewDeleteService(&fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	_, err := service.Delete(context.Background(), "repo", "users/..", "doc")
+	service := NewDeleteService("repo", &fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	_, err := service.Delete(context.Background(), "users/..", "doc")
 	if !errors.Is(err, ErrInvalidCollection) {
 		t.Fatalf("expected ErrInvalidCollection, got %v", err)
 	}
@@ -32,8 +32,8 @@ func TestDeleteRejectsInvalidCollection(t *testing.T) {
 // TestDeleteRequiresDocID checks that a delete with a blank document id fails
 // with ErrDocIDRequired.
 func TestDeleteRequiresDocID(t *testing.T) {
-	service := NewDeleteService(&fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	_, err := service.Delete(context.Background(), "repo", "users", " ")
+	service := NewDeleteService("repo", &fakeStore{}, &fakeStore{}, &fakeEncoder{}, fakeDecoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	_, err := service.Delete(context.Background(), "users", " ")
 	if !errors.Is(err, ErrDocIDRequired) {
 		t.Fatalf("expected ErrDocIDRequired, got %v", err)
 	}
@@ -45,9 +45,9 @@ func TestDeleteRequiresDocID(t *testing.T) {
 func TestDeleteReturnsErrDocDeleted(t *testing.T) {
 	store := &fakeStore{headTx: TxBlob{Bytes: []byte("head")}}
 	decoder := fakeDecoder{tx: domain.Transaction{Op: domain.TxOpDelete}}
-	service := NewDeleteService(store, store, &fakeEncoder{}, decoder, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewDeleteService("repo", store, store, &fakeEncoder{}, decoder, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	_, err := service.Delete(context.Background(), "repo", "users", "doc")
+	_, err := service.Delete(context.Background(), "users", "doc")
 	if !errors.Is(err, ErrDocDeleted) {
 		t.Fatalf("expected ErrDocDeleted, got %v", err)
 	}
@@ -63,9 +63,9 @@ func TestDeleteWritesTx(t *testing.T) {
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 0).UTC()}
 	idGen := fakeIDGen{id: "01H123"}
-	service := NewDeleteService(store, store, encoder, decoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewDeleteService("repo", store, store, encoder, decoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	result, err := service.Delete(context.Background(), "repo", "users", "doc")
+	result, err := service.Delete(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Delete returned error: %v", err)
 	}
@@ -87,9 +87,9 @@ func TestDeleteAmendSkipsParentHash(t *testing.T) {
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 0).UTC()}
 	idGen := fakeIDGen{id: "01H123"}
-	service := NewDeleteService(store, store, encoder, decoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
+	service := NewDeleteService("repo", store, store, encoder, decoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
 
-	_, err := service.Delete(context.Background(), "repo", "users", "doc")
+	_, err := service.Delete(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Delete returned error: %v", err)
 	}

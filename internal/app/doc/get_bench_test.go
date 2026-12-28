@@ -43,7 +43,7 @@ func BenchmarkGetFallback(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				store.walkVisits = 0
-				if _, err := service.Get(ctx, "repo", "users", "doc"); err != nil {
+				if _, err := service.Get(ctx, "users", "doc"); err != nil {
 					b.Fatalf("Get: %v", err)
 				}
 			}

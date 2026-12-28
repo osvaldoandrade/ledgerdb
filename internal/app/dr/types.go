@@ -136,7 +136,9 @@ type BackupManifest struct {
 	FormatVersion int `json:"format_version"`
 	// CreatedAt is the time of the backup, in UTC.
 	CreatedAt time.Time `json:"created_at"`
-	// SourceRepoPath is the absolute path of the repository backed up.
+	// SourceRepoPath is the path of the repository backed up: the one the
+	// backup service is bound to, which the driver resolved to an absolute
+	// path.
 	SourceRepoPath string `json:"source_repo_path"`
 	// BundleHash is the hex sha256 of repo.bundle; restore compares it with
 	// the bundle it reads: always in a v1 archive, where it is the only hash,

@@ -28,7 +28,7 @@ func runWithAutoSync(cmd *cobra.Command, opts *RootOptions, fn func() error) err
 		return fn()
 	}
 	err := spin(cmd, opts.JSONOutput, renderer.dim, "Fetching origin", func() error {
-		return opts.deps.Remote.Fetch(cmd.Context(), opts.Config, opts.RepoPath)
+		return opts.deps.Remote.Fetch(cmd.Context(), opts.Config)
 	})
 	if err != nil {
 		return err
@@ -37,7 +37,7 @@ func runWithAutoSync(cmd *cobra.Command, opts *RootOptions, fn func() error) err
 		return err
 	}
 	return spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() error {
-		_, err := opts.deps.Remote.Sync(cmd.Context(), opts.Config, opts.RepoPath, domain.SyncOptions{PushFirst: true})
+		_, err := opts.deps.Remote.Sync(cmd.Context(), opts.Config, domain.SyncOptions{PushFirst: true})
 		return err
 	})
 }
@@ -52,6 +52,6 @@ func runWithAutoSync(cmd *cobra.Command, opts *RootOptions, fn func() error) err
 // Time: O(1) | Space: O(1), plus the push.
 func autoPush(cmd *cobra.Command, opts *RootOptions) error {
 	return spin(cmd, opts.JSONOutput, renderer.dim, "Pushing origin", func() error {
-		return opts.deps.Remote.Push(cmd.Context(), opts.Config, opts.RepoPath)
+		return opts.deps.Remote.Push(cmd.Context(), opts.Config)
 	})
 }

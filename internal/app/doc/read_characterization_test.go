@@ -66,7 +66,7 @@ func TestCharGetReadsTheStateEntryFirst(t *testing.T) {
 			want: fromStream, wantCalls: replay},
 	} {
 		store := &charStore{head: secondHash, state: tc.state, stateErr: tc.stateErr, txs: stream}
-		got, err := NewGetService(store, realDecoder, realHasher, realPatcher, "").Get(context.Background(), "repo", " users ", " u1 ")
+		got, err := NewGetService("repo", store, realDecoder, realHasher, realPatcher, "").Get(context.Background(), " users ", " u1 ")
 		if err != tc.wantErr || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: Get = %+v (payload %s), %v; want %+v, %v", tc.name, got, got.Payload, err, tc.want, tc.wantErr)
 		}
@@ -78,7 +78,7 @@ func TestCharGetReadsTheStateEntryFirst(t *testing.T) {
 	// A state entry that is there but does not decode is the decoder's error.
 	errDecode := errors.New("decode failed")
 	store := &charStore{head: secondHash, state: statePut, txs: stream}
-	got, err := NewGetService(store, fakeDecoder{err: errDecode}, realHasher, realPatcher, "").Get(context.Background(), "repo", "users", "u1")
+	got, err := NewGetService("repo", store, fakeDecoder{err: errDecode}, realHasher, realPatcher, "").Get(context.Background(), "users", "u1")
 	if err != errDecode || !reflect.DeepEqual(got, GetResult{}) || !reflect.DeepEqual(store.calls, replay[:1]) {
 		t.Fatalf("Get with an undecodable state entry = %+v, %v (calls %q)", got, err, store.calls)
 	}
@@ -118,7 +118,7 @@ func TestCharGetStreamFallbackErrors(t *testing.T) {
 	} {
 		store := tc.store
 		store.stateErr = ErrDocNotFound
-		got, err := NewGetService(&store, realDecoder, realHasher, realPatcher, "").Get(context.Background(), "repo", "users", "u1")
+		got, err := NewGetService("repo", &store, realDecoder, realHasher, realPatcher, "").Get(context.Background(), "users", "u1")
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || !reflect.DeepEqual(got, GetResult{}) {
 			t.Errorf("%s: Get = %+v, %v; want %q", tc.name, got, err, tc.wantText)
 		}
@@ -127,11 +127,11 @@ func TestCharGetStreamFallbackErrors(t *testing.T) {
 	// Without a patcher a snapshot still reads; a patch on top of it does not.
 	second := charEncode(t, domain.Transaction{TxID: "01HSECOND", Timestamp: 2, Collection: "users", DocID: "u1", Op: domain.TxOpPatch, Patch: []byte(`[]`), ParentHash: charSeedHash})
 	plain := &charStore{stateErr: ErrDocNotFound, head: charSeedHash, txs: []TxBlob{seed}}
-	if got, err := NewGetService(plain, realDecoder, realHasher, nil, "").Get(context.Background(), "repo", "users", "u1"); err != nil || string(got.Payload) != `{"a":1}` {
+	if got, err := NewGetService("repo", plain, realDecoder, realHasher, nil, "").Get(context.Background(), "users", "u1"); err != nil || string(got.Payload) != `{"a":1}` {
 		t.Fatalf("Get of a snapshot without a patcher = %s, %v", got.Payload, err)
 	}
 	patched := &charStore{stateErr: ErrDocNotFound, head: realHasher.SumHex(second), txs: []TxBlob{seed, {Path: "tx/2_patch.txpb", Bytes: second}}}
-	_, err := NewGetService(patched, realDecoder, realHasher, nil, "").Get(context.Background(), "repo", "users", "u1")
+	_, err := NewGetService("repo", patched, realDecoder, realHasher, nil, "").Get(context.Background(), "users", "u1")
 	if !errors.Is(err, ErrPatchUnsupported) || err.Error() != "patch operations not supported: patcher not configured" {
 		t.Fatalf("Get of a patched document without a patcher = %v", err)
 	}
@@ -149,26 +149,26 @@ func TestCharGetAfterEachWrite(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	clock, ids := &tickClock{}, &seqIDs{}
-	put := NewPutService(store, realCanon, realEncoder, realHasher, clock, ids, domain.StreamLayoutSharded, domain.HistoryModeAppend)
-	patch := NewPatchService(store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, clock, ids, domain.StreamLayoutSharded, domain.HistoryModeAppend)
-	del := NewDeleteService(store, store, realEncoder, realDecoder, realHasher, clock, ids, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	put := NewPutService("repo", store, realCanon, realEncoder, realHasher, clock, ids, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	patch := NewPatchService("repo", store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, clock, ids, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	del := NewDeleteService("repo", store, store, realEncoder, realDecoder, realHasher, clock, ids, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	get := newGet(store)
 
-	created, err := put.Put(ctx, "repo", "users", "u1", []byte(`{"b":2,"a":1}`))
+	created, err := put.Put(ctx, "users", "u1", []byte(`{"b":2,"a":1}`))
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	got, err := get.Get(ctx, "repo", "users", "u1")
+	got, err := get.Get(ctx, "users", "u1")
 	want := GetResult{Payload: []byte(`{"a":1,"b":2}`), TxHash: created.TxHash, TxID: "01NEW000000000000000000001", Op: domain.TxOpPut}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Get after put = %+v (payload %s), %v; want %+v", got, got.Payload, err, want)
 	}
 
-	patched, err := patch.Patch(ctx, "repo", "users", "u1", []byte(`[{"op":"replace","path":"/a","value":7}]`))
+	patched, err := patch.Patch(ctx, "users", "u1", []byte(`[{"op":"replace","path":"/a","value":7}]`))
 	if err != nil {
 		t.Fatalf("Patch: %v", err)
 	}
-	got, err = get.Get(ctx, "repo", "users", "u1")
+	got, err = get.Get(ctx, "users", "u1")
 	stateTx := domain.Transaction{TxID: "01NEW000000000000000000002", Timestamp: 1_800_000_000_000_002_000, Collection: "users", DocID: "u1",
 		Op: domain.TxOpMerge, Snapshot: []byte(`{"a":7,"b":2}`)}
 	want = GetResult{Payload: []byte(`{"a":7,"b":2}`), TxHash: realHasher.SumHex(charEncode(t, stateTx)), TxID: patched.TxID, Op: domain.TxOpMerge}
@@ -177,30 +177,30 @@ func TestCharGetAfterEachWrite(t *testing.T) {
 	}
 
 	// The stream alone gives the patch tx: its hash is what the patch returned.
-	fromStream, err := newGet(streamOnly{store}).Get(ctx, "repo", "users", "u1")
+	fromStream, err := newGet(streamOnly{store}).Get(ctx, "users", "u1")
 	want = GetResult{Payload: []byte(`{"a":7,"b":2}`), TxHash: patched.TxHash, TxID: patched.TxID, Op: domain.TxOpPatch}
 	if err != nil || !reflect.DeepEqual(fromStream, want) {
 		t.Fatalf("Get from the stream after patch = %+v (payload %s), %v; want %+v", fromStream, fromStream.Payload, err, want)
 	}
 
-	if _, err := del.Delete(ctx, "repo", "users", "u1"); err != nil {
+	if _, err := del.Delete(ctx, "users", "u1"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if got, err := get.Get(ctx, "repo", "users", "u1"); err != ErrDocDeleted || !reflect.DeepEqual(got, GetResult{}) {
+	if got, err := get.Get(ctx, "users", "u1"); err != ErrDocDeleted || !reflect.DeepEqual(got, GetResult{}) {
 		t.Fatalf("Get after delete = %+v, %v", got, err)
 	}
-	if _, err := patch.Patch(ctx, "repo", "users", "u1", []byte(`[]`)); err != ErrDocDeleted {
+	if _, err := patch.Patch(ctx, "users", "u1", []byte(`[]`)); err != ErrDocDeleted {
 		t.Fatalf("Patch after delete = %v", err)
 	}
-	if _, err := del.Delete(ctx, "repo", "users", "u1"); err != ErrDocDeleted {
+	if _, err := del.Delete(ctx, "users", "u1"); err != ErrDocDeleted {
 		t.Fatalf("Delete after delete = %v", err)
 	}
 
-	recreated, err := put.Put(ctx, "repo", "users", "u1", []byte(`{"again":true}`))
+	recreated, err := put.Put(ctx, "users", "u1", []byte(`{"again":true}`))
 	if err != nil {
 		t.Fatalf("Put after delete: %v", err)
 	}
-	got, err = get.Get(ctx, "repo", "users", "u1")
+	got, err = get.Get(ctx, "users", "u1")
 	want = GetResult{Payload: []byte(`{"again":true}`), TxHash: recreated.TxHash, TxID: "01NEW000000000000000000004", Op: domain.TxOpPut}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Get after the second put = %+v (payload %s), %v; want %+v", got, got.Payload, err, want)
@@ -213,11 +213,11 @@ type streamOnly struct{ *memStore }
 
 // LoadHeadTx answers ErrDocNotFound for every path under state/ and reads
 // any other from the memStore.
-func (s streamOnly) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (TxBlob, error) {
+func (s streamOnly) LoadHeadTx(ctx context.Context, streamPath string) (TxBlob, error) {
 	if strings.HasPrefix(streamPath, domain.StateRoot+"/") {
 		return TxBlob{}, ErrDocNotFound
 	}
-	return s.memStore.LoadHeadTx(ctx, repoPath, streamPath)
+	return s.memStore.LoadHeadTx(ctx, streamPath)
 }
 
 // charLogStream writes PUT, PATCH, MERGE snapshot, DELETE and PUT again,
@@ -251,17 +251,17 @@ func charLogStream(t *testing.T) (*memStore, []LogEntry) {
 func TestCharLogListsTheWholeChain(t *testing.T) {
 	store, want := charLogStream(t)
 	for name, reader := range map[string]ReadStore{"lazy": store, "full": plainStore{store}} {
-		got, err := newLog(reader).Log(context.Background(), "repo", " users ", " doc ")
+		got, err := newLog(reader).Log(context.Background(), " users ", " doc ")
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: Log = %+v, %v; want %+v", name, got, err, want)
 		}
 	}
 	empty := newMemStore()
 	for name, reader := range map[string]ReadStore{"lazy": empty, "full": plainStore{empty}} {
-		if got, err := newLog(reader).Log(context.Background(), "repo", "users", "doc"); err != ErrDocNotFound || got != nil {
+		if got, err := newLog(reader).Log(context.Background(), "users", "doc"); err != ErrDocNotFound || got != nil {
 			t.Errorf("%s: Log of a missing document = %+v, %v", name, got, err)
 		}
-		if got, err := newLog(reader).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{}); err != ErrDocNotFound || !reflect.DeepEqual(got, LogPage{}) {
+		if got, err := newLog(reader).LogPaginated(context.Background(), "users", "doc", LogOptions{}); err != ErrDocNotFound || !reflect.DeepEqual(got, LogPage{}) {
 			t.Errorf("%s: LogPaginated of a missing document = %+v, %v", name, got, err)
 		}
 	}
@@ -288,7 +288,7 @@ func TestCharLogPages(t *testing.T) {
 		service := newLog(reader)
 		page := func(limit int, cursor string) LogPage {
 			t.Helper()
-			got, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: limit, Cursor: cursor})
+			got, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: limit, Cursor: cursor})
 			if err != nil {
 				t.Fatalf("%s: page (limit %d, cursor %q): %v", name, limit, cursor, err)
 			}
@@ -326,11 +326,11 @@ func TestCharLogPageDefaultLimit(t *testing.T) {
 	}
 	for name, reader := range map[string]ReadStore{"lazy": store, "full": plainStore{store}} {
 		for _, limit := range []int{0, -1, -100} {
-			first, err := newLog(reader).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: limit})
+			first, err := newLog(reader).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: limit})
 			if err != nil || len(first.Entries) != 100 || first.NextCursor == "" {
 				t.Fatalf("%s, limit %d: %d entries, cursor %q, %v", name, limit, len(first.Entries), first.NextCursor, err)
 			}
-			rest, err := newLog(reader).LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: limit, Cursor: first.NextCursor})
+			rest, err := newLog(reader).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: limit, Cursor: first.NextCursor})
 			if err != nil || len(rest.Entries) != 1 || rest.NextCursor != "" || rest.Entries[0].TxID != "01TX0000000000000000000001" {
 				t.Fatalf("%s, limit %d: second page = %+v, %v", name, limit, rest, err)
 			}
@@ -361,7 +361,7 @@ func TestCharLogCursorResolution(t *testing.T) {
 			"v2 with a file that is gone": encode(fmt.Sprintf(`{"v":2,"ts":%d,"h":%q,"n":"1_put.txpb"}`, anchor.Timestamp, anchor.TxHash)),
 			"wrong timestamp":             encode(fmt.Sprintf(`{"v":2,"ts":1,"h":%q,"n":%q}`, anchor.TxHash, name)),
 		} {
-			got, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2, Cursor: cursor})
+			got, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2, Cursor: cursor})
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Errorf("%s, %s cursor: page = %+v, %v; want %+v", readerName, what, got, err, want)
 			}
@@ -371,7 +371,7 @@ func TestCharLogCursorResolution(t *testing.T) {
 			"v2 with an unknown hash":          encode(`{"v":2,"ts":1,"h":"0000"}`),
 			"v2 naming a file of another hash": encode(fmt.Sprintf(`{"v":2,"ts":1,"h":"0000","n":%q}`, name)),
 		} {
-			got, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2, Cursor: cursor})
+			got, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2, Cursor: cursor})
 			if err != ErrInvalidCursor || !reflect.DeepEqual(got, LogPage{}) {
 				t.Errorf("%s, %s: page = %+v, %v; want the bare ErrInvalidCursor", readerName, what, got, err)
 			}
@@ -389,7 +389,7 @@ func TestCharLogCursorResolution(t *testing.T) {
 		{charStore{head: "abc"}, ErrInvalidCursor, "invalid cursor: illegal base64 data at input byte 0"},
 	} {
 		store := tc.store
-		_, err := NewLogService(&store, realDecoder, realHasher, "").LogPaginated(context.Background(), "repo", "users", "u1", LogOptions{Cursor: "!!!"})
+		_, err := NewLogService("repo", &store, realDecoder, realHasher, "").LogPaginated(context.Background(), "users", "u1", LogOptions{Cursor: "!!!"})
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText {
 			t.Errorf("malformed cursor on %+v = %v, want %q", tc.store, err, tc.wantText)
 		}
@@ -423,12 +423,12 @@ func TestCharLogFullChainErrors(t *testing.T) {
 		{"head not in the stream", charStore{head: "0000", txs: []TxBlob{seed}}, chain.ErrMissingTx, "missing tx 0000"},
 	} {
 		whole := tc.store
-		entries, err := NewLogService(&whole, realDecoder, realHasher, "").Log(context.Background(), "repo", "users", "u1")
+		entries, err := NewLogService("repo", &whole, realDecoder, realHasher, "").Log(context.Background(), "users", "u1")
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || entries != nil {
 			t.Errorf("%s: Log = %+v, %v; want %q", tc.name, entries, err, tc.wantText)
 		}
 		paged := tc.store
-		page, err := NewLogService(&paged, realDecoder, realHasher, "").LogPaginated(context.Background(), "repo", "users", "u1", LogOptions{Limit: 10})
+		page, err := NewLogService("repo", &paged, realDecoder, realHasher, "").LogPaginated(context.Background(), "users", "u1", LogOptions{Limit: 10})
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || !reflect.DeepEqual(page, LogPage{}) {
 			t.Errorf("%s: LogPaginated = %+v, %v; want %q", tc.name, page, err, tc.wantText)
 		}
@@ -438,7 +438,7 @@ func TestCharLogFullChainErrors(t *testing.T) {
 	// error in the chain.
 	errDecode := errors.New("not a tx")
 	broken := &charStore{head: charSeedHash, txs: []TxBlob{seed}}
-	_, err := NewLogService(broken, fakeDecoder{err: errDecode}, realHasher, "").LogPaginated(context.Background(), "repo", "users", "u1", LogOptions{})
+	_, err := NewLogService("repo", broken, fakeDecoder{err: errDecode}, realHasher, "").LogPaginated(context.Background(), "users", "u1", LogOptions{})
 	if !errors.Is(err, chain.ErrDecode) || !errors.Is(err, errDecode) || err.Error() != "decode tx tx/1_put.txpb: not a tx" {
 		t.Fatalf("LogPaginated over an undecodable tx = %v", err)
 	}
@@ -452,7 +452,7 @@ func TestCharGetOfAPutWithoutSnapshot(t *testing.T) {
 	hollow := fakeDecoder{tx: domain.Transaction{TxID: "01HHOLLOW", Timestamp: 1, Collection: "users", DocID: "u1", Op: domain.TxOpPut}}
 	blob := TxBlob{Path: "tx/1_put.txpb", Bytes: []byte("hollow")}
 	store := &charStore{head: realHasher.SumHex(blob.Bytes), state: blob, txs: []TxBlob{blob}}
-	got, err := NewGetService(store, hollow, realHasher, realPatcher, "").Get(context.Background(), "repo", "users", "u1")
+	got, err := NewGetService("repo", store, hollow, realHasher, realPatcher, "").Get(context.Background(), "users", "u1")
 	if err != ErrDocNotFound || !reflect.DeepEqual(got, GetResult{}) {
 		t.Fatalf("Get = %+v, %v; want ErrDocNotFound", got, err)
 	}
@@ -468,7 +468,7 @@ type charBrokenWalker struct {
 }
 
 // WalkStreamTxs fails with err before visiting anything.
-func (w charBrokenWalker) WalkStreamTxs(context.Context, string, string, WalkOptions, func(TxBlob) (bool, error)) error {
+func (w charBrokenWalker) WalkStreamTxs(context.Context, string, WalkOptions, func(TxBlob) (bool, error)) error {
 	return w.err
 }
 
@@ -490,28 +490,28 @@ func TestCharWalkFailuresAreNotRetriedThroughTheFullStream(t *testing.T) {
 
 	for name, call := range map[string]func() error{
 		"get": func() error {
-			_, err := newGet(broken).Get(ctx, "repo", "users", "doc")
+			_, err := newGet(broken).Get(ctx, "users", "doc")
 			return err
 		},
 		"log": func() error {
-			_, err := newLog(broken).Log(ctx, "repo", "users", "doc")
+			_, err := newLog(broken).Log(ctx, "users", "doc")
 			return err
 		},
 		"log page": func() error {
-			_, err := newLog(broken).LogPaginated(ctx, "repo", "users", "doc", LogOptions{})
+			_, err := newLog(broken).LogPaginated(ctx, "users", "doc", LogOptions{})
 			return err
 		},
 		"log page with a cursor": func() error {
-			_, err := newLog(broken).LogPaginated(ctx, "repo", "users", "doc", LogOptions{Cursor: cursor})
+			_, err := newLog(broken).LogPaginated(ctx, "users", "doc", LogOptions{Cursor: cursor})
 			return err
 		},
 		"patch": func() error {
-			_, err := NewPatchService(broken, broken, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, "", "").
-				Patch(ctx, "repo", "users", "doc", []byte(`[]`))
+			_, err := NewPatchService("repo", broken, broken, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, "", "").
+				Patch(ctx, "users", "doc", []byte(`[]`))
 			return err
 		},
 		"revert": func() error {
-			_, err := newRevert(broken, broken).Revert(ctx, "repo", "users", "doc", RevertOptions{TxHash: root})
+			_, err := newRevert(broken, broken).Revert(ctx, "users", "doc", RevertOptions{TxHash: root})
 			return err
 		},
 	} {
@@ -536,7 +536,7 @@ func TestCharChainSource(t *testing.T) {
 	blobs := []TxBlob{{Path: "tx/1.txpb", Bytes: []byte("one")}, {Path: "tx/2.txpb", Bytes: []byte("two")}, {Path: "tx/3.txpb", Bytes: []byte("three")}}
 
 	plain := &charStore{head: "head-hash", txs: blobs}
-	source := NewChainSource(plain, "the/repo", "the/stream")
+	source := NewChainSource(plain, "the/stream")
 	if err := source.Walk(ctx, func(string, []byte) (bool, error) {
 		t.Error("a store that cannot walk was walked")
 		return true, nil
@@ -566,7 +566,7 @@ func TestCharChainSource(t *testing.T) {
 	if want := []string{"LoadStreamHead the/stream", "LoadStreamTxs the/stream", "LoadStreamTxs the/stream"}; !reflect.DeepEqual(plain.calls, want) {
 		t.Fatalf("store calls = %q, want %q", plain.calls, want)
 	}
-	failing := NewChainSource(&charStore{headErr: boom, txsErr: boom}, "the/repo", "the/stream")
+	failing := NewChainSource(&charStore{headErr: boom, txsErr: boom}, "the/stream")
 	if _, err := failing.Head(ctx); err != boom {
 		t.Fatalf("Head on a failing store = %v", err)
 	}
@@ -579,7 +579,7 @@ func TestCharChainSource(t *testing.T) {
 	first, _ := w.put(`{"n":0}`)
 	second, _ := w.patch(`[{"op":"replace","path":"/n","value":1}]`)
 	third, _ := w.patch(`[{"op":"replace","path":"/n","value":2}]`)
-	source = NewChainSource(walkable, "the/repo", w.stream)
+	source = NewChainSource(walkable, w.stream)
 	visited = nil
 	if err := source.Walk(ctx, func(path string, data []byte) (bool, error) {
 		visited = append(visited, path)
@@ -590,7 +590,7 @@ func TestCharChainSource(t *testing.T) {
 	if err := source.Walk(ctx, func(string, []byte) (bool, error) { return false, boom }); err != boom {
 		t.Fatalf("Walk with a failing visitor = %v", err)
 	}
-	if err := NewChainSource(walkable, "the/repo", "no/such/stream").Walk(ctx, func(string, []byte) (bool, error) { return false, nil }); err != ErrDocNotFound {
+	if err := NewChainSource(walkable, "no/such/stream").Walk(ctx, func(string, []byte) (bool, error) { return false, nil }); err != ErrDocNotFound {
 		t.Fatalf("Walk of a missing stream = %v", err)
 	}
 }

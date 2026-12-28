@@ -38,8 +38,8 @@ func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
 	shortenLockTimeout(t, &testRuntime.writeLockTimeout)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	tx := putTxDoc("locked", 1)
@@ -49,13 +49,13 @@ func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); !errors.Is(err, domain.ErrRepoBusy) {
+	if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); !errors.Is(err, domain.ErrRepoBusy) {
 		t.Fatalf("expected ErrRepoBusy during maintenance, got %v", err)
 	}
 	if err := maintenance.Unlock(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); err != nil {
+	if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil {
 		t.Fatalf("PutTx after maintenance: %v", err)
 	}
 }
@@ -69,7 +69,7 @@ func TestPutTxOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	dir := t.TempDir()
 	tx := putTxDoc("nowhere", 1)
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	if _, err := NewStore().PutTx(ctx, buildTxWrite(t, dir, stream, tx)); err == nil {
+	if _, err := NewStore(dir).PutTx(ctx, buildTxWrite(t, stream, tx)); err == nil {
 		t.Fatal("expected an error for a directory that is not a repository")
 	}
 	if _, err := os.Stat(filepath.Join(dir, domain.RepoLockFile)); !os.IsNotExist(err) {
@@ -87,8 +87,8 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := testRuntime.NewStore(StoreOptions{HistoryMode: mode})
-			if err := store.Init(ctx, repoDir); err != nil {
+			store := testRuntime.NewStore(repoDir, StoreOptions{HistoryMode: mode})
+			if err := store.Init(ctx); err != nil {
 				t.Fatal(err)
 			}
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "e")
@@ -101,7 +101,7 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 				if mode == domain.HistoryModeAppend {
 					tx.ParentHash = parent
 				}
-				w := buildTxWrite(t, repoDir, stream, tx)
+				w := buildTxWrite(t, stream, tx)
 				w.ExpectedStreamHead = expected
 				_, err := store.PutTx(ctx, w)
 				return w, err
@@ -145,11 +145,11 @@ var consumerRetryPattern = regexp.MustCompile(`(?i)reference has changed concurr
 func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	writeTx(t, ctx, store, repoDir, putTxDoc("seed", 1))
+	writeTx(t, ctx, store, putTxDoc("seed", 1))
 	lockPath := filepath.Join(repoDir, "refs", "heads", "main.lock")
 
 	// A lock that is never released exhausts the CAS budget: the error says
@@ -161,7 +161,7 @@ func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 	installRetryHook(t, counter)
 	tx := putTxDoc("blocked", 2)
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	_, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx))
+	_, err := store.PutTx(ctx, buildTxWrite(t, stream, tx))
 	if !errors.Is(err, domain.ErrHeadChanged) || !errors.Is(err, storage.ErrReferenceHasChanged) {
 		t.Fatalf("expected ErrHeadChanged wrapping the ref error, got %v", err)
 	}
@@ -177,7 +177,7 @@ func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		_ = os.Remove(lockPath)
 	}()
-	if _, err := store.PutTx(ctx, buildTxWrite(t, repoDir, stream, tx)); err != nil {
+	if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil {
 		t.Fatalf("PutTx after the lock was released: %v", err)
 	}
 }
@@ -210,14 +210,15 @@ func mainTreeEntryHash(t *testing.T, repoDir, entryPath string) string {
 }
 
 // streamHeadPath returns the tree path of the transaction file the HEAD of
-// stream names, as store reads it (LoadHeadTx); a read error fails the test.
+// stream names, as store reads it in the repository it is bound to
+// (LoadHeadTx); a read error fails the test.
 // Unlike charHead, which gives that transaction's hash, it gives where the
 // blob is, so a test can compare it with the state entry.
 //
 // Time: O(r) | Space: O(r), where r is the cost of one LoadHeadTx.
-func streamHeadPath(t *testing.T, store *Store, repoDir, stream string) string {
+func streamHeadPath(t *testing.T, store *Store, stream string) string {
 	t.Helper()
-	head, err := store.LoadHeadTx(context.Background(), repoDir, stream)
+	head, err := store.LoadHeadTx(context.Background(), stream)
 	if err != nil {
 		t.Fatalf("LoadHeadTx(%s): %v", stream, err)
 	}
@@ -230,59 +231,59 @@ func streamHeadPath(t *testing.T, store *Store, repoDir, stream string) string {
 func TestPutAndDeleteStoreOneBlobForStreamAndState(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "dedupe")
 	state := domain.StatePath(domain.StreamLayoutSharded, "users", "dedupe")
 	stateTxPath := path.Join(state, domain.TxDirName, domain.TxCompactFile)
-	put := newTestPutService(store, domain.HistoryModeAppend)
+	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 
 	sameBlob := func(step string) {
 		t.Helper()
-		streamBlob := mainTreeEntryHash(t, repoDir, streamHeadPath(t, store, repoDir, stream))
+		streamBlob := mainTreeEntryHash(t, repoDir, streamHeadPath(t, store, stream))
 		if stateBlob := mainTreeEntryHash(t, repoDir, stateTxPath); stateBlob != streamBlob {
 			t.Fatalf("%s: state blob %s differs from stream blob %s", step, stateBlob, streamBlob)
 		}
 	}
 
-	if _, err := put.Put(ctx, repoDir, "users", "dedupe", []byte(`{"v":1}`)); err != nil {
+	if _, err := put.Put(ctx, "users", "dedupe", []byte(`{"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	sameBlob("first put")
 	// The second put carries a ParentHash; it is now kept in the state copy.
-	second, err := put.Put(ctx, repoDir, "users", "dedupe", []byte(`{"v":2}`))
+	second, err := put.Put(ctx, "users", "dedupe", []byte(`{"v":2}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sameBlob("put with parent")
-	got, err := newTestGetService(store).Get(ctx, repoDir, "users", "dedupe")
+	got, err := newTestGetService(repoDir, store).Get(ctx, "users", "dedupe")
 	if err != nil || got.TxHash != second.TxHash || string(got.Payload) != `{"v":2}` {
 		t.Fatalf("state read: payload=%s txHash=%s (want %s) err=%v", got.Payload, got.TxHash, second.TxHash, err)
 	}
 
-	patched, err := newTestPatchService(store, store, domain.HistoryModeAppend).Patch(ctx, repoDir, "users", "dedupe",
+	patched, err := newTestPatchService(repoDir, store, store, domain.HistoryModeAppend).Patch(ctx, "users", "dedupe",
 		[]byte(`[{"op":"replace","path":"/v","value":3}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	streamBlob := mainTreeEntryHash(t, repoDir, streamHeadPath(t, store, repoDir, stream))
+	streamBlob := mainTreeEntryHash(t, repoDir, streamHeadPath(t, store, stream))
 	if stateBlob := mainTreeEntryHash(t, repoDir, stateTxPath); stateBlob == streamBlob {
 		t.Fatal("patch state should be a materialized snapshot, not the patch tx")
 	}
-	got, err = newTestGetService(store).Get(ctx, repoDir, "users", "dedupe")
+	got, err = newTestGetService(repoDir, store).Get(ctx, "users", "dedupe")
 	if err != nil || got.Op != domain.TxOpMerge || string(got.Payload) != `{"v":3}` || got.TxHash == patched.TxHash {
 		t.Fatalf("patched state: %+v err=%v", got, err)
 	}
 
-	del := doc.NewDeleteService(store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
+	del := doc.NewDeleteService(repoDir, store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
 		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, domain.HistoryModeAppend)
-	if _, err := del.Delete(ctx, repoDir, "users", "dedupe"); err != nil {
+	if _, err := del.Delete(ctx, "users", "dedupe"); err != nil {
 		t.Fatal(err)
 	}
 	sameBlob("delete")
-	if _, err := newTestGetService(store).Get(ctx, repoDir, "users", "dedupe"); !errors.Is(err, doc.ErrDocDeleted) {
+	if _, err := newTestGetService(repoDir, store).Get(ctx, "users", "dedupe"); !errors.Is(err, doc.ErrDocDeleted) {
 		t.Fatalf("expected ErrDocDeleted, got %v", err)
 	}
 }

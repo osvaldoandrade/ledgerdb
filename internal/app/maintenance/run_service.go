@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // Parameters of the maintenance run. They are handed to git, printed by
@@ -129,7 +129,8 @@ type SidecarReport struct {
 
 // RunResult is the outcome of RunService.Run.
 type RunResult struct {
-	// RepoPath is the absolute path of the repository.
+	// RepoPath is the repository the service is bound to, which the driver
+	// resolved to an absolute path.
 	RepoPath string
 	// Status is RunOK or RunFailed; empty when the lock was not taken.
 	Status string
@@ -188,49 +189,54 @@ type Record struct {
 // check connectivity, and compact the SQLite sidecar. Every run that took
 // the lock leaves a Record.
 //
+// Invariants: the repository port is bound to repoPath too; the composition
+// root builds both from the path the driver resolved.
 // Concurrency: the fields are set by NewRunService and never change. Runs on
 // one repository exclude each other and every LedgerDB writer through the
 // exclusive repository lock; runs on different repositories are independent.
 type RunService struct {
-	repo    RepoMaintainer
-	sidecar SidecarMaintainer
-	clock   Clock
+	repoPath string
+	repo     RepoMaintainer
+	sidecar  SidecarMaintainer
+	clock    Clock
 }
 
-// NewRunService builds a RunService. sidecar may be nil when
-// RunOptions.DBPath is never set; Run fails without repo or clock.
-func NewRunService(repo RepoMaintainer, sidecar SidecarMaintainer, clock Clock) *RunService {
-	return &RunService{repo: repo, sidecar: sidecar, clock: clock}
+// NewRunService builds a RunService bound to the repository at repoPath,
+// over a repository port bound to the same repository. A blank repoPath is
+// kept as it is and refused by Run. sidecar may be nil when RunOptions.DBPath
+// is never set; Run fails without repo or clock.
+func NewRunService(repoPath string, repo RepoMaintainer, sidecar SidecarMaintainer, clock Clock) *RunService {
+	return &RunService{repoPath: repoPath, repo: repo, sidecar: sidecar, clock: clock}
 }
 
-// Run maintains repoPath under the exclusive repository lock and then, when
-// opts.DBPath is not blank, compacts the sidecar at that path.
+// Run maintains the repository the service is bound to under the exclusive
+// repository lock and then, when opts.DBPath is not blank, compacts the
+// sidecar at that path.
 //
-// Requires: repoPath is not blank; the service has its repository port and
-// clock.
-// Guarantees: the result is returned also on failure, with the steps run so
-// far, so callers can report progress. Once the lock is taken it is
-// released, and a Record is written even after a failure or a cancellation
-// (with a context that is not cancelled: the record is how operators learn
-// that maintenance was interrupted).
-// Errors: paths.ErrRepoPathRequired, then "maintenance: missing
-// dependencies", each with a zero result; "lock repository for maintenance:
-// <cause>" (the cause wraps domain.ErrRepoBusy on timeout) with only the path
-// and start time, and no record; otherwise the first failure among the git
-// steps (see runLocked), the unlock ("unlock repository: <cause>"), the
-// sidecar (see maintainSidecar) and the record ("write maintenance record:
-// <cause>"), each wrapping its cause. A record that cannot be written after
-// a clean run leaves the result's status "ok"; the characterization tests
-// pin it.
+// Requires: the bound path is not blank; the service has its repository
+// port and clock.
+// Guarantees: the result names the bound path and is returned also on
+// failure, with the steps run so far, so callers can report progress. Once
+// the lock is taken it is released, and a Record is written even after a
+// failure or a cancellation (with a context that is not cancelled: the
+// record is how operators learn that maintenance was interrupted).
+// Errors: domain.ErrRepoPathRequired for a blank bound path, then
+// "maintenance: missing dependencies", each with a zero result; "lock
+// repository for maintenance: <cause>" (the cause wraps domain.ErrRepoBusy
+// on timeout) with only the path and start time, and no record; otherwise
+// the first failure among the git steps (see runLocked), the unlock
+// ("unlock repository: <cause>"), the sidecar (see maintainSidecar) and the
+// record ("write maintenance record: <cause>"), each wrapping its cause. A
+// record that cannot be written after a clean run leaves the result's status
+// "ok"; the characterization tests pin it.
 // Concurrency: see RunService.
 // Why the sidecar runs after the unlock: it is independent of git objects,
 // so writers are blocked only as long as git needs.
 //
 // Time: O(1) here, plus the git commands, which walk every object | Space:
 // O(1).
-func (s *RunService) Run(ctx context.Context, repoPath string, opts RunOptions) (RunResult, error) {
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
+func (s *RunService) Run(ctx context.Context, opts RunOptions) (RunResult, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return RunResult{}, err
 	}
 	if s.repo == nil || s.clock == nil {
@@ -241,13 +247,13 @@ func (s *RunService) Run(ctx context.Context, repoPath string, opts RunOptions) 
 		timeout = DefaultLockTimeout
 	}
 
-	result := RunResult{RepoPath: absRepoPath, StartedAt: s.clock.Now()}
-	lock, err := s.repo.LockExclusive(ctx, absRepoPath, timeout)
+	result := RunResult{RepoPath: s.repoPath, StartedAt: s.clock.Now()}
+	lock, err := s.repo.LockExclusive(ctx, timeout)
 	if err != nil {
 		// Nothing ran: keep the previous record.
 		return result, fmt.Errorf("lock repository for maintenance: %w", err)
 	}
-	runErr := s.runLocked(ctx, absRepoPath, opts, &result)
+	runErr := s.runLocked(ctx, opts, &result)
 	if unlockErr := lock.Unlock(); unlockErr != nil && runErr == nil {
 		runErr = fmt.Errorf("unlock repository: %w", unlockErr)
 	}
@@ -260,7 +266,7 @@ func (s *RunService) Run(ctx context.Context, repoPath string, opts RunOptions) 
 	if runErr != nil {
 		result.Status = RunFailed
 	}
-	if err := s.writeRecord(context.WithoutCancel(ctx), absRepoPath, result, runErr); err != nil && runErr == nil {
+	if err := s.writeRecord(context.WithoutCancel(ctx), result, runErr); err != nil && runErr == nil {
 		runErr = err
 	}
 	return result, runErr
@@ -278,8 +284,8 @@ func (s *RunService) Run(ctx context.Context, repoPath string, opts RunOptions) 
 // Concurrency: called by Run only, under the lock.
 //
 // Time: O(1) here, plus the git commands | Space: O(1).
-func (s *RunService) runLocked(ctx context.Context, repoPath string, opts RunOptions, result *RunResult) error {
-	if err := s.countObjects(ctx, repoPath, result); err != nil {
+func (s *RunService) runLocked(ctx context.Context, opts RunOptions, result *RunResult) error {
+	if err := s.countObjects(ctx, result); err != nil {
 		return err
 	}
 	result.Before = result.After
@@ -288,26 +294,26 @@ func (s *RunService) runLocked(ctx context.Context, repoPath string, opts RunOpt
 		name string
 		run  func() (string, error)
 	}{
-		{StepPackRefs, func() (string, error) { return "", s.repo.PackRefs(ctx, repoPath) }},
+		{StepPackRefs, func() (string, error) { return "", s.repo.PackRefs(ctx) }},
 		// Expire reflogs before repacking (like git gc), so objects only kept
 		// alive by expired entries count as unreachable in the same run.
 		{StepReflogExpire, func() (string, error) {
-			return "expire=" + ReflogExpire, s.repo.ExpireReflogs(ctx, repoPath, ReflogExpire)
+			return "expire=" + ReflogExpire, s.repo.ExpireReflogs(ctx, ReflogExpire)
 		}},
-		{StepRepack, func() (string, error) { return s.repack(ctx, repoPath, opts.Full, result) }},
+		{StepRepack, func() (string, error) { return s.repack(ctx, opts.Full, result) }},
 	}
 	for _, st := range steps {
 		if err := s.step(result, st.name, st.run); err != nil {
 			return err
 		}
 	}
-	if err := s.countObjects(ctx, repoPath, result); err != nil {
+	if err := s.countObjects(ctx, result); err != nil {
 		return err
 	}
-	if err := s.prune(ctx, repoPath, result); err != nil {
+	if err := s.prune(ctx, result); err != nil {
 		return err
 	}
-	return s.fsck(ctx, repoPath, opts.Fsck, result)
+	return s.fsck(ctx, opts.Fsck, result)
 }
 
 // countObjects stores the current object counts in result.After, which a
@@ -319,8 +325,8 @@ func (s *RunService) runLocked(ctx context.Context, repoPath string, opts RunOpt
 //
 // Time: O(1) here, plus the port's walk of the object directory | Space:
 // O(1).
-func (s *RunService) countObjects(ctx context.Context, repoPath string, result *RunResult) error {
-	stats, err := s.repo.ObjectStats(ctx, repoPath)
+func (s *RunService) countObjects(ctx context.Context, result *RunResult) error {
+	stats, err := s.repo.ObjectStats(ctx)
 	if err != nil {
 		return fmt.Errorf("count objects: %w", err)
 	}
@@ -341,13 +347,13 @@ func (s *RunService) countObjects(ctx context.Context, repoPath string, result *
 //
 // Time: O(1) here, plus git's repack of every object (all of them when full,
 // the loose ones and the small packs otherwise) | Space: O(1).
-func (s *RunService) repack(ctx context.Context, repoPath string, full bool, result *RunResult) (string, error) {
-	strategy, err := s.repo.Repack(ctx, repoPath, full, UnreachableExpire)
+func (s *RunService) repack(ctx context.Context, full bool, result *RunResult) (string, error) {
+	strategy, err := s.repo.Repack(ctx, full, UnreachableExpire)
 	result.Strategy = strategy
 	if err != nil {
 		return strategy, err
 	}
-	removed, err := s.repo.RemoveOrphanPacks(ctx, repoPath, OrphanPackExpire)
+	removed, err := s.repo.RemoveOrphanPacks(ctx, OrphanPackExpire)
 	result.OrphanPacksRemoved = removed
 	switch removed {
 	case 0:
@@ -369,17 +375,17 @@ func (s *RunService) repack(ctx context.Context, repoPath string, full bool, res
 // repacks).
 //
 // Time: O(1) here, plus git's walk of every reachable object | Space: O(1).
-func (s *RunService) prune(ctx context.Context, repoPath string, result *RunResult) error {
+func (s *RunService) prune(ctx context.Context, result *RunResult) error {
 	if result.After.LooseObjects == 0 {
 		s.skip(result, StepPrune, "no loose objects left")
 		return nil
 	}
 	if err := s.step(result, StepPrune, func() (string, error) {
-		return "expire=" + UnreachableExpire, s.repo.PruneLoose(ctx, repoPath, UnreachableExpire)
+		return "expire=" + UnreachableExpire, s.repo.PruneLoose(ctx, UnreachableExpire)
 	}); err != nil {
 		return err
 	}
-	return s.countObjects(ctx, repoPath, result)
+	return s.countObjects(ctx, result)
 }
 
 // fsck is the fsck step, run when requested: it checks connectivity, keeps
@@ -392,7 +398,7 @@ func (s *RunService) prune(ctx context.Context, repoPath string, result *RunResu
 // ErrFsckFailed followed by git's output.
 //
 // Time: O(1) here, plus git's walk of every reachable object | Space: O(1).
-func (s *RunService) fsck(ctx context.Context, repoPath string, requested bool, result *RunResult) error {
+func (s *RunService) fsck(ctx context.Context, requested bool, result *RunResult) error {
 	if !requested {
 		s.skip(result, StepFsck, "not requested")
 		return nil
@@ -400,7 +406,7 @@ func (s *RunService) fsck(ctx context.Context, repoPath string, requested bool, 
 	var report FsckReport
 	if err := s.step(result, StepFsck, func() (string, error) {
 		var err error
-		report, err = s.repo.CheckConnectivity(ctx, repoPath)
+		report, err = s.repo.CheckConnectivity(ctx)
 		return "", err
 	}); err != nil {
 		return err
@@ -502,7 +508,7 @@ func (s *RunService) skip(result *RunResult, name, reason string) {
 // (doctor) sees the old record or the new one.
 //
 // Time: O(1) here, plus reading and writing the record file | Space: O(1).
-func (s *RunService) writeRecord(ctx context.Context, repoPath string, result RunResult, runErr error) error {
+func (s *RunService) writeRecord(ctx context.Context, result RunResult, runErr error) error {
 	record := Record{
 		Version:    RecordVersion,
 		Status:     result.Status,
@@ -519,11 +525,11 @@ func (s *RunService) writeRecord(ctx context.Context, repoPath string, result Ru
 		record.LastSuccessAt = result.FinishedAt
 	} else {
 		record.Error = runErr.Error()
-		if previous, ok, err := s.repo.ReadRecord(ctx, repoPath); err == nil && ok {
+		if previous, ok, err := s.repo.ReadRecord(ctx); err == nil && ok {
 			record.LastSuccessAt = previous.LastSuccessAt
 		}
 	}
-	if err := s.repo.WriteRecord(ctx, repoPath, record); err != nil {
+	if err := s.repo.WriteRecord(ctx, record); err != nil {
 		return fmt.Errorf("write maintenance record: %w", err)
 	}
 	return nil

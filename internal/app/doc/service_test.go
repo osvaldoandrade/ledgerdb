@@ -31,17 +31,17 @@ type fakeStore struct {
 }
 
 // LoadStreamHead returns the scripted head hash, whatever stream is asked.
-func (f *fakeStore) LoadStreamHead(context.Context, string, string) (string, error) {
+func (f *fakeStore) LoadStreamHead(context.Context, string) (string, error) {
 	return f.head, nil
 }
 
 // LoadHeadTx returns the scripted head tx, whatever path is asked.
-func (f *fakeStore) LoadHeadTx(context.Context, string, string) (TxBlob, error) {
+func (f *fakeStore) LoadHeadTx(context.Context, string) (TxBlob, error) {
 	return f.headTx, nil
 }
 
 // LoadStreamTxs returns the scripted tx files, whatever stream is asked.
-func (f *fakeStore) LoadStreamTxs(context.Context, string, string) ([]TxBlob, error) {
+func (f *fakeStore) LoadStreamTxs(context.Context, string) ([]TxBlob, error) {
 	return f.txs, nil
 }
 
@@ -113,8 +113,8 @@ func (f fakeIDGen) NewID() (string, error) {
 // TestPutRequiresCollection checks that a put with a blank collection fails
 // with ErrCollectionRequired, which the CLI reports as invalid input.
 func TestPutRequiresCollection(t *testing.T) {
-	service := NewPutService(&fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	_, err := service.Put(context.Background(), "repo", " ", "doc", []byte(`{}`))
+	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	_, err := service.Put(context.Background(), " ", "doc", []byte(`{}`))
 	if !errors.Is(err, ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
@@ -125,8 +125,8 @@ func TestPutRequiresCollection(t *testing.T) {
 // becomes a directory of the repository, so a name like "users/.." must not
 // reach the store.
 func TestPutRejectsInvalidCollection(t *testing.T) {
-	service := NewPutService(&fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	_, err := service.Put(context.Background(), "repo", "users/..", "doc", []byte(`{}`))
+	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	_, err := service.Put(context.Background(), "users/..", "doc", []byte(`{}`))
 	if !errors.Is(err, ErrInvalidCollection) {
 		t.Fatalf("expected ErrInvalidCollection, got %v", err)
 	}
@@ -135,8 +135,8 @@ func TestPutRejectsInvalidCollection(t *testing.T) {
 // TestPutRequiresDocID checks that a put with a blank document id fails with
 // ErrDocIDRequired.
 func TestPutRequiresDocID(t *testing.T) {
-	service := NewPutService(&fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	_, err := service.Put(context.Background(), "repo", "users", " ", []byte(`{}`))
+	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	_, err := service.Put(context.Background(), "users", " ", []byte(`{}`))
 	if !errors.Is(err, ErrDocIDRequired) {
 		t.Fatalf("expected ErrDocIDRequired, got %v", err)
 	}
@@ -145,8 +145,8 @@ func TestPutRequiresDocID(t *testing.T) {
 // TestPutRequiresPayload checks that a put without a document fails with
 // ErrPayloadRequired instead of storing an empty one.
 func TestPutRequiresPayload(t *testing.T) {
-	service := NewPutService(&fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	_, err := service.Put(context.Background(), "repo", "users", "doc", nil)
+	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	_, err := service.Put(context.Background(), "users", "doc", nil)
 	if !errors.Is(err, ErrPayloadRequired) {
 		t.Fatalf("expected ErrPayloadRequired, got %v", err)
 	}
@@ -164,9 +164,9 @@ func TestPutBuildsTxAndWrites(t *testing.T) {
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 2).UTC()}
 	idGen := fakeIDGen{id: "01H123"}
-	service := NewPutService(store, fakeCanonicalizer{out: canonical}, encoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPutService("repo", store, fakeCanonicalizer{out: canonical}, encoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	result, err := service.Put(context.Background(), "repo", "users", "doc1", []byte(`{"b":2}`))
+	result, err := service.Put(context.Background(), "users", "doc1", []byte(`{"b":2}`))
 	if err != nil {
 		t.Fatalf("Put returned error: %v", err)
 	}
@@ -205,9 +205,9 @@ func TestPutAmendSkipsParentHash(t *testing.T) {
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 2).UTC()}
 	idGen := fakeIDGen{id: "01H123"}
-	service := NewPutService(store, fakeCanonicalizer{out: canonical}, encoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
+	service := NewPutService("repo", store, fakeCanonicalizer{out: canonical}, encoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
 
-	_, err := service.Put(context.Background(), "repo", "users", "doc1", []byte(`{"b":2}`))
+	_, err := service.Put(context.Background(), "users", "doc1", []byte(`{"b":2}`))
 	if err != nil {
 		t.Fatalf("Put returned error: %v", err)
 	}

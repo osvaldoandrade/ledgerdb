@@ -17,8 +17,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Fetch updates refs/remotes/origin/main and fast-forwards local main to it
-// only when that cannot discard anything: local main is missing or is an
+// Fetch updates refs/remotes/origin/main of the repository of s and
+// fast-forwards local main to it only when that cannot discard anything: local main is missing or is an
 // ancestor of origin's main. Unpublished or diverged local commits are left
 // untouched (Sync integrates them). A repository without origin is a no-op.
 // It is the indexapp.Fetcher of the index sync, and backs `ledgerdb fetch`.
@@ -31,13 +31,13 @@ import (
 //
 // Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
 // transfers and d the commits relateHistories walks.
-func (s *Store) Fetch(ctx context.Context, repoPath string) error {
-	_, _, err := s.fetchAndFastForward(ctx, repoPath)
+func (s *Store) Fetch(ctx context.Context) error {
+	_, _, err := s.fetchAndFastForward(ctx)
 	return err
 }
 
-// ListCommitHashes returns the hashes of the commits of main after
-// sinceHash, oldest first (indexapp.CommitSource): all of them when
+// ListCommitHashes returns the hashes of the commits of main of the
+// repository of s after sinceHash, oldest first (indexapp.CommitSource): all of them when
 // sinceHash is empty, none when main does not exist.
 //
 // Requires: sinceHash is empty or a full lowercase hexadecimal hash; it is
@@ -49,11 +49,11 @@ func (s *Store) Fetch(ctx context.Context, repoPath string) error {
 //
 // Time: O(h) | Space: O(h), where h is the number of commits walked: those
 // after sinceHash, or the whole history when sinceHash is empty or missing.
-func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string) ([]string, error) {
+func (s *Store) ListCommitHashes(ctx context.Context, sinceHash string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -98,19 +98,20 @@ func (s *Store) ListCommitHashes(ctx context.Context, repoPath, sinceHash string
 }
 
 // CommitTxs returns the transaction files below documents/ that the commit
-// added or changed, all of them for a commit without parent
+// of the repository of s added or changed, all of them for a commit without parent
 // (indexapp.CommitSource).
 //
 // Errors: those of commitTxsForRoot.
 // Concurrency: holds the cached handle while it reads.
 //
 // Time: O(c + b) | Space: O(c + b), with the variables of commitTxsForRoot.
-func (s *Store) CommitTxs(ctx context.Context, repoPath, commitHash string) ([]indexapp.CommitTx, error) {
-	return s.commitTxsForRoot(ctx, repoPath, commitHash, domain.DocumentsRoot)
+func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]indexapp.CommitTx, error) {
+	return s.commitTxsForRoot(ctx, commitHash, domain.DocumentsRoot)
 }
 
 // StateTxsSince streams the state transactions that changed between the
-// indexed state and the head of main, in batches bounded by limits.
+// indexed state and the head of main of the repository of s, in batches
+// bounded by limits.
 //
 // The head commit, its state tree and the base state tree are resolved once
 // and pinned by hash; every batch then re-acquires the repository, resumes
@@ -134,12 +135,12 @@ func (s *Store) CommitTxs(ctx context.Context, repoPath, commitHash string) ([]i
 // the first also descends again to its resume point), b the bytes of the
 // changed transactions, w the entries of the directories along one path and
 // B the bytes of one batch.
-func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexapp.State, limits indexapp.BatchLimits, fn indexapp.StateBatchFunc) (indexapp.StateTxsResult, error) {
+func (s *Store) StateTxsSince(ctx context.Context, state indexapp.State, limits indexapp.BatchLimits, fn indexapp.StateBatchFunc) (indexapp.StateTxsResult, error) {
 	if err := ctx.Err(); err != nil {
 		return indexapp.StateTxsResult{}, err
 	}
 
-	plan, found, err := s.rt.planStateDiff(repoPath, state)
+	plan, found, err := s.rt.planStateDiff(s.repoPath, state)
 	if err != nil || !found {
 		return indexapp.StateTxsResult{}, err
 	}
@@ -154,7 +155,7 @@ func (s *Store) StateTxsSince(ctx context.Context, repoPath string, state indexa
 	limits = limits.Normalize()
 	var resume []string
 	for {
-		batch, err := s.rt.readStateBatch(ctx, repoPath, plan, resume, limits)
+		batch, err := s.rt.readStateBatch(ctx, s.repoPath, plan, resume, limits)
 		if err != nil {
 			return result, err
 		}
@@ -375,7 +376,7 @@ func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 }
 
 // commitTxsForRoot returns the transaction files below root that the commit
-// added or changed, from the diff with its parent, or every one of them for
+// of the repository of s added or changed, from the diff with its parent, or every one of them for
 // a commit without parent; deleted files are left out.
 //
 // Errors: the context's error; indexapp.ErrMergeCommitUnsupported, bare, for
@@ -388,11 +389,11 @@ func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 // Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
 // trees the diff visits (of the whole tree for a commit without parent) and
 // b the bytes of the transactions returned.
-func (s *Store) commitTxsForRoot(ctx context.Context, repoPath, commitHash, root string) ([]indexapp.CommitTx, error) {
+func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) ([]indexapp.CommitTx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, release, err := s.rt.acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return nil, err
 	}

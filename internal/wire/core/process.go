@@ -5,13 +5,18 @@
 //
 // A Process holds what one process shares between its stores, maintainers,
 // inspectors and schema validators: the git runtime and the cache of compiled
-// schemas. A Repo is a store of a process with the settings of one SDK client
-// or one CLI invocation, and builds the document use cases on it. OpenSidecar
-// opens the SQLite sidecar both index syncs fill.
+// schemas. A Repo is a store of a process bound to one repository, with the
+// settings of one SDK client or one CLI invocation, and builds the document
+// use cases on it, bound to the same repository. OpenSidecar opens the SQLite
+// sidecar both index syncs fill.
 //
 // Invariants: everything is built on the git runtime of its Process, so two
 // clients or invocations of one process share repository handles,
 // compaction and fetch locks, as one process must (see gitrepo.Runtime).
+// Everything that works on a repository is bound to the path its driver
+// resolved once (the CLI in the pre-run of a command, the SDK in New) and
+// takes it as it is: the git adapter keys its handles and locks on it, so
+// the driver hands every builder of one repository the same string.
 // Errors: building cannot fail, except OpenSidecar; the use cases return
 // their own errors.
 // Concurrency: a Process and a Repo may be used from any goroutine; the
@@ -75,21 +80,28 @@ func (p *Process) Close() {
 }
 
 // RunService returns the maintenance run (`ledgerdb maintenance run`,
-// Client.Maintain), which works on the repository through a maintainer of
-// the runtime of p and on the sidecar through sqlitemaint.
+// Client.Maintain) of the repository at repoPath, which works on it through
+// a maintainer of the runtime of p bound to it, and on the sidecar through
+// sqlitemaint.
+//
+// Requires: repoPath is the path the driver resolved, or a blank one, which
+// the run rejects with domain.ErrRepoPathRequired.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) RunService() *maintenanceapp.RunService {
-	return maintenanceapp.NewRunService(p.Git.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
+func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
+	return maintenanceapp.NewRunService(repoPath, p.Git.NewMaintainer(repoPath), sqlitemaint.New(), platform.RealClock{})
 }
 
 // DoctorService returns the health report (`ledgerdb doctor`,
-// Client.Doctor), which inspects the repository through an inspector of the
-// runtime of p and the sidecar through sqlitemaint.
+// Client.Doctor) of the repository at repoPath, which inspects it through an
+// inspector of the runtime of p bound to it, and the sidecar through
+// sqlitemaint.
+//
+// Requires: as RunService.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) DoctorService() *doctorapp.Service {
-	return doctorapp.NewService(p.Git.NewInspector(), sqlitemaint.New(), platform.RealClock{})
+func (p *Process) DoctorService(repoPath string) *doctorapp.Service {
+	return doctorapp.NewService(repoPath, p.Git.NewInspector(repoPath), sqlitemaint.New(), platform.RealClock{})
 }
 
 // ManifestSource tells where the manifest of a repository came from (see

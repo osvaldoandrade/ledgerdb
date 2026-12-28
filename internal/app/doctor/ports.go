@@ -7,25 +7,25 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 )
 
-// RepoInspector gathers facts about a repository; the git adapter implements
-// it.
+// RepoInspector gathers facts about the repository it is bound to, the one
+// the Service is bound to; the git adapter implements it.
 //
 // Requires: implementations are read-only (no lock file, no ref update, no
 // object), because doctor may run against a repository another process is
 // writing.
 type RepoInspector interface {
 	// Inspect collects the cheap local facts, without walking history. It
-	// fails when repoPath is not a git repository or its git directory cannot
-	// be read; every other problem is a fact.
-	Inspect(ctx context.Context, repoPath string) (RepoFacts, error)
+	// fails when the repository is not a git repository or its git
+	// directory cannot be read; every other problem is a fact.
+	Inspect(ctx context.Context) (RepoFacts, error)
 	// DetectFormat infers layout and history mode from the documents tree.
-	DetectFormat(ctx context.Context, repoPath string) (FormatFacts, error)
+	DetectFormat(ctx context.Context) (FormatFacts, error)
 	// Remote compares refs/heads/main, at mainHash ("" when it does not
 	// exist), with its remote tracking ref.
-	Remote(ctx context.Context, repoPath, mainHash string) (RemoteFacts, error)
+	Remote(ctx context.Context, mainHash string) (RemoteFacts, error)
 	// CommitsBehind walks first parents from head looking for ancestor, up to
 	// limit commits.
-	CommitsBehind(ctx context.Context, repoPath, ancestor, head string, limit int) (LagFacts, error)
+	CommitsBehind(ctx context.Context, ancestor, head string, limit int) (LagFacts, error)
 }
 
 // SidecarProbe reads the SQLite index sidecar without modifying it; the

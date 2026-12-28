@@ -7,15 +7,17 @@
 //
 // A collection's definition lives in collections/<name>/ in the repository
 // directory, outside the git history; the store writes it. The package does
-// no I/O itself beyond making relative paths absolute: the schema file, the
-// schema validator and the store are reached through the ports of ports.go,
-// which the composition roots fill with the adapters of internal/infra.
+// no I/O itself: the schema file (which its source resolves), the schema
+// validator and the store are reached through the ports of ports.go, which
+// the composition roots fill with the adapters of internal/infra. A Service
+// is bound to one repository, the path the driver resolved once, and so are
+// its stores.
 //
 // Errors: the sentinels of errors.go can be matched with errors.Is. The CLI
 // prints their texts and reports them as invalid input, so the texts never
 // change.
 //
-// Concurrency: a Service holds only its ports and never changes them, so it
-// is safe for concurrent use whenever they are; two applies to one
-// collection are not coordinated here.
+// Concurrency: a Service holds only its bound path and its ports and never
+// changes them, so it is safe for concurrent use whenever they are; two
+// applies to one collection are not coordinated here.
 package collection

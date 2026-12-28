@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -21,7 +22,7 @@ type fakeFetcher struct {
 }
 
 // Fetch records the call and returns err.
-func (f *fakeFetcher) Fetch(ctx context.Context, repoPath string) error {
+func (f *fakeFetcher) Fetch(ctx context.Context) error {
 	f.called = true
 	return f.err
 }
@@ -48,13 +49,13 @@ type fakeSource struct {
 // ListCommitHashes returns every scripted commit, whatever sinceHash: the
 // fake keeps no history to cut, so a test that needs ErrCommitNotFound from
 // the listing uses resetSource.
-func (f *fakeSource) ListCommitHashes(ctx context.Context, repoPath, sinceHash string) ([]string, error) {
+func (f *fakeSource) ListCommitHashes(ctx context.Context, sinceHash string) ([]string, error) {
 	return f.commits, nil
 }
 
 // CommitTxs returns the scripted transaction files of commitHash, none for
 // an unknown commit.
-func (f *fakeSource) CommitTxs(ctx context.Context, repoPath, commitHash string) ([]CommitTx, error) {
+func (f *fakeSource) CommitTxs(ctx context.Context, commitHash string) ([]CommitTx, error) {
 	return f.txs[commitHash], nil
 }
 
@@ -66,7 +67,7 @@ func (f *fakeSource) CommitTxs(ctx context.Context, repoPath, commitHash string)
 // state tree differs from the snapshot's, none when it is the same.
 //
 // Time: O(n) | Space: O(1), where n is len(stateTxs), plus what fn costs.
-func (f *fakeSource) StateTxsSince(ctx context.Context, repoPath string, state State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error) {
+func (f *fakeSource) StateTxsSince(ctx context.Context, state State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error) {
 	f.stateCalls++
 	f.limits = append(f.limits, limits)
 	if f.stateErr != nil {
@@ -455,10 +456,11 @@ func putTxs(collection string, payloads []string) ([]CommitTx, map[string]domain
 }
 
 // newTestService builds a SyncService over source, store and decoder, with
-// no fetcher, the pass-through canonicalizer, a patcher that returns nothing
-// and testHasher.
+// no fetcher, the pass-through canonicalizer, a patcher that returns nothing,
+// testHasher and no clock (the tests that read the duration build their
+// own).
 func newTestService(source CommitSource, store Store, decoder Decoder) *SyncService {
-	return NewSyncService(nil, source, store, passCanonicalizer{}, decoder, fakePatcher{}, testHasher{})
+	return NewSyncService(nil, source, store, passCanonicalizer{}, decoder, fakePatcher{}, testHasher{}, nil)
 }
 
 // TestSyncServiceAppliesTxs checks a history sync of one commit holding a
@@ -513,9 +515,10 @@ func TestSyncServiceAppliesTxs(t *testing.T) {
 		decoder,
 		fakePatcher{out: []byte(`{"a":2}`)},
 		testHasher{},
+		nil,
 	)
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: false})
+	result, err := service.Sync(context.Background(), SyncOptions{Fetch: false})
 	if err != nil {
 		t.Fatalf("expected sync to succeed: %v", err)
 	}
@@ -560,7 +563,7 @@ func TestSyncServiceStateModeAppliesTxs(t *testing.T) {
 
 	service := newTestService(source, store, decoder)
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: false, Mode: ModeState})
+	result, err := service.Sync(context.Background(), SyncOptions{Fetch: false, Mode: ModeState})
 	if err != nil {
 		t.Fatalf("expected sync to succeed: %v", err)
 	}
@@ -595,7 +598,7 @@ func TestSyncServiceStateModeStreamsBoundedBatches(t *testing.T) {
 	}
 	service := newTestService(source, store, mapDecoder{txs: txs})
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+	result, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -626,7 +629,7 @@ func TestSyncServiceStateModeHonoursBatchSizeOption(t *testing.T) {
 	source := &fakeSource{stateResult: StateTxsResult{HeadHash: "c1", StateHash: "s1"}, stateTxs: blobs}
 	service := newTestService(source, store, mapDecoder{txs: txs})
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState, StateBatchSize: 2})
+	result, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState, StateBatchSize: 2})
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -653,7 +656,7 @@ func TestSyncServiceStateModeConvergesAfterCrashBetweenBatches(t *testing.T) {
 	service := newTestService(source, store, mapDecoder{txs: txs})
 	opts := SyncOptions{Mode: ModeState, StateBatchSize: 3}
 
-	if _, err := service.Sync(context.Background(), "repo", opts); err == nil {
+	if _, err := service.Sync(context.Background(), opts); err == nil {
 		t.Fatal("expected the injected commit failure")
 	}
 	if store.state != (State{LastCommit: "c0", LastStateTree: "s0"}) {
@@ -664,7 +667,7 @@ func TestSyncServiceStateModeConvergesAfterCrashBetweenBatches(t *testing.T) {
 	}
 
 	store.failCommitAt = 0
-	result, err := service.Sync(context.Background(), "repo", opts)
+	result, err := service.Sync(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("resync: %v", err)
 	}
@@ -686,7 +689,7 @@ func TestSyncServiceStateModeUpToDateDoesNotWrite(t *testing.T) {
 	source := &fakeSource{stateResult: StateTxsResult{HeadHash: "c1", StateHash: "s1"}, stateTxs: blobs}
 	service := newTestService(source, store, mapDecoder{txs: txs})
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+	result, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -704,7 +707,7 @@ func TestSyncServiceStateModeAdvancesHeadWithoutStateChanges(t *testing.T) {
 	source := &fakeSource{stateResult: StateTxsResult{HeadHash: "c2", StateHash: "s1"}}
 	service := newTestService(source, store, mapDecoder{})
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState})
+	result, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState})
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -729,10 +732,10 @@ func TestSyncServiceStateModeResetsOnMissingCommit(t *testing.T) {
 	}
 	service := newTestService(source, store, mapDecoder{txs: txs})
 
-	if _, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState}); !errors.Is(err, ErrCommitNotFound) {
+	if _, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState}); !errors.Is(err, ErrCommitNotFound) {
 		t.Fatalf("expected ErrCommitNotFound without AllowReset, got %v", err)
 	}
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState, AllowReset: true})
+	result, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState, AllowReset: true})
 	if err != nil {
 		t.Fatalf("sync with reset: %v", err)
 	}
@@ -777,9 +780,10 @@ func TestSyncServiceMissingDoc(t *testing.T) {
 		decoder,
 		fakePatcher{out: []byte(`{"a":2}`)},
 		testHasher{},
+		nil,
 	)
 
-	if _, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: false}); err == nil || !errors.Is(err, ErrMissingDocument) {
+	if _, err := service.Sync(context.Background(), SyncOptions{Fetch: false}); err == nil || !errors.Is(err, ErrMissingDocument) {
 		t.Fatalf("expected ErrMissingDocument, got %v", err)
 	}
 }
@@ -813,7 +817,7 @@ func TestSyncServiceStateModeFallsBackToHistory(t *testing.T) {
 
 	service := newTestService(source, store, decoder)
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: false, Mode: ModeState})
+	result, err := service.Sync(context.Background(), SyncOptions{Fetch: false, Mode: ModeState})
 	if err != nil {
 		t.Fatalf("expected sync to succeed: %v", err)
 	}
@@ -830,7 +834,7 @@ type resetSource struct {
 
 // ListCommitHashes fails with ErrCommitNotFound for any commit to start
 // after, and lists every commit from the beginning.
-func (r *resetSource) ListCommitHashes(ctx context.Context, repoPath, sinceHash string) ([]string, error) {
+func (r *resetSource) ListCommitHashes(ctx context.Context, sinceHash string) ([]string, error) {
 	if sinceHash != "" {
 		return nil, ErrCommitNotFound
 	}
@@ -869,7 +873,7 @@ func TestSyncServiceResetsOnMissingCommit(t *testing.T) {
 
 	service := newTestService(source, store, decoder)
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: false, AllowReset: true})
+	result, err := service.Sync(context.Background(), SyncOptions{Fetch: false, AllowReset: true})
 	if err != nil {
 		t.Fatalf("expected sync to succeed: %v", err)
 	}
@@ -928,7 +932,7 @@ func TestSyncServiceBatchesCommits(t *testing.T) {
 
 	service := newTestService(source, store, decoder)
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: false, BatchCommits: 2})
+	result, err := service.Sync(context.Background(), SyncOptions{Fetch: false, BatchCommits: 2})
 	if err != nil {
 		t.Fatalf("expected sync to succeed: %v", err)
 	}
@@ -952,7 +956,7 @@ type stubSpecReader struct {
 
 // ReadCollectionIndexes counts the call and returns the specs of
 // collection, none for an unknown one.
-func (s *stubSpecReader) ReadCollectionIndexes(ctx context.Context, repoPath, collection string) ([]domain.IndexSpec, error) {
+func (s *stubSpecReader) ReadCollectionIndexes(ctx context.Context, collection string) ([]domain.IndexSpec, error) {
 	s.calls++
 	return s.specs[collection], nil
 }
@@ -1001,7 +1005,7 @@ func TestSyncServiceMaterializesCompositeIndexes(t *testing.T) {
 
 	service := newTestService(source, store, decoder).WithIndexSpecReader(reader)
 
-	if _, err := service.Sync(context.Background(), "repo", SyncOptions{Fetch: false}); err != nil {
+	if _, err := service.Sync(context.Background(), SyncOptions{Fetch: false}); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 
@@ -1043,7 +1047,7 @@ func TestSyncServiceRecordsUniqueViolationsInsteadOfFailing(t *testing.T) {
 	service := newTestService(source, store, mapDecoder{txs: txs}).WithIndexSpecReader(reader)
 	service.SetObserver(observer)
 
-	result, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState, StateBatchSize: 2})
+	result, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState, StateBatchSize: 2})
 	if err != nil {
 		t.Fatalf("a duplicate key must not fail the sync: %v", err)
 	}
@@ -1081,7 +1085,7 @@ func TestSyncServicePublishesTxEventsOnlyAfterCommit(t *testing.T) {
 	service := newTestService(source, store, mapDecoder{txs: txs})
 	service.SetObserver(observer)
 
-	if _, err := service.Sync(context.Background(), "repo", SyncOptions{Mode: ModeState, StateBatchSize: 2}); err == nil {
+	if _, err := service.Sync(context.Background(), SyncOptions{Mode: ModeState, StateBatchSize: 2}); err == nil {
 		t.Fatal("expected the injected commit failure")
 	}
 	// Batch 1 (2 txs) committed; batch 2 failed to commit and must not be
@@ -1112,7 +1116,7 @@ func TestSyncServiceHistoryModeAuditsOnlyCommittedBatches(t *testing.T) {
 	service := newTestService(source, store, mapDecoder{txs: txs})
 	service.SetObserver(observer)
 
-	if _, err := service.Sync(context.Background(), "repo", SyncOptions{}); err == nil {
+	if _, err := service.Sync(context.Background(), SyncOptions{}); err == nil {
 		t.Fatal("expected the injected commit failure")
 	}
 	if len(observer.events) != 0 {
@@ -1132,23 +1136,98 @@ func TestSyncServiceFetchesBeforeIndexing(t *testing.T) {
 	store := newMemStore()
 	source := &fakeSource{stateResult: StateTxsResult{HeadHash: "c1", StateHash: "s1"}}
 	fetcher := &fakeFetcher{}
-	service := NewSyncService(fetcher, source, store, passCanonicalizer{}, mapDecoder{}, fakePatcher{}, testHasher{})
+	service := NewSyncService(fetcher, source, store, passCanonicalizer{}, mapDecoder{}, fakePatcher{}, testHasher{}, nil)
 
-	result, err := service.Sync(ctx, "repo", SyncOptions{Fetch: true, Mode: ModeState})
+	result, err := service.Sync(ctx, SyncOptions{Fetch: true, Mode: ModeState})
 	if err != nil || !fetcher.called || !result.Fetched || store.state.LastCommit != "c1" {
 		t.Fatalf("expected fetch then index, got result=%+v err=%v", result, err)
 	}
 
 	fetcher.err = errors.New("remote unreachable")
-	if _, err := service.Sync(ctx, "repo", SyncOptions{Fetch: true, Mode: ModeState}); !errors.Is(err, fetcher.err) {
+	if _, err := service.Sync(ctx, SyncOptions{Fetch: true, Mode: ModeState}); !errors.Is(err, fetcher.err) {
 		t.Fatalf("expected the fetch error, got %v", err)
 	}
 	if source.stateCalls != 1 {
 		t.Fatalf("a failed fetch must not index, got %d state reads", source.stateCalls)
 	}
 
-	if _, err := newTestService(source, store, mapDecoder{}).Sync(ctx, "repo", SyncOptions{Fetch: true}); !errors.Is(err, ErrFetchUnavailable) {
+	if _, err := newTestService(source, store, mapDecoder{}).Sync(ctx, SyncOptions{Fetch: true}); !errors.Is(err, ErrFetchUnavailable) {
 		t.Fatalf("expected ErrFetchUnavailable, got %v", err)
+	}
+}
+
+// scriptedClock is a Clock that returns its times in order, one per
+// reading, and counts the readings; past the last time it keeps returning
+// it. Not safe for concurrent use: a sync reads it from one goroutine.
+type scriptedClock struct {
+	times    []time.Time
+	readings int
+}
+
+// Now returns the next scripted time.
+func (c *scriptedClock) Now() time.Time {
+	t := c.times[min(c.readings, len(c.times)-1)]
+	c.readings++
+	return t
+}
+
+// durationObserver is a recordingObserver that also records the durations
+// a sync reports.
+type durationObserver struct {
+	recordingObserver
+	durations []float64
+}
+
+// OnSyncDuration records seconds.
+func (o *durationObserver) OnSyncDuration(seconds float64) {
+	o.durations = append(o.durations, seconds)
+}
+
+// TestSyncTimesItselfWithTheClock pins how a sync is timed for the observer:
+// the clock port is read once before and once after, and the observer gets
+// the difference in seconds, for a sync that fails as for one that succeeds.
+// The production clock carries no monotonic reading, so a clock set back
+// during a sync would give a negative duration: the observer gets 0
+// instead. A service built without a clock reports syncs of 0 seconds and
+// does not panic, and a service without an observer never reads its clock.
+// A refactor back to time.Now would leave the use case reading the wall
+// clock directly, which its ring may not do.
+func TestSyncTimesItselfWithTheClock(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	store := newMemStore()
+	for _, tc := range []struct {
+		name  string
+		clock Clock
+		opts  SyncOptions
+		want  float64
+	}{
+		{"a sync", &scriptedClock{times: []time.Time{start, start.Add(1500 * time.Millisecond)}}, SyncOptions{}, 1.5},
+		{"a failed sync", &scriptedClock{times: []time.Time{start, start.Add(250 * time.Millisecond)}}, SyncOptions{Fetch: true}, 0.25},
+		{"a clock set back", &scriptedClock{times: []time.Time{start, start.Add(-time.Second)}}, SyncOptions{}, 0},
+		{"no clock", nil, SyncOptions{}, 0},
+	} {
+		service := NewSyncService(nil, &fakeSource{}, store, passCanonicalizer{}, mapDecoder{}, fakePatcher{}, testHasher{}, tc.clock)
+		observer := &durationObserver{}
+		service.SetObserver(observer)
+		_, err := service.Sync(ctx, tc.opts)
+		if (tc.opts.Fetch && err != ErrFetchUnavailable) || (!tc.opts.Fetch && err != nil) {
+			t.Fatalf("%s: Sync = %v", tc.name, err)
+		}
+		if !reflect.DeepEqual(observer.durations, []float64{tc.want}) {
+			t.Errorf("%s: durations = %v, want [%v]", tc.name, observer.durations, tc.want)
+		}
+		if clock, ok := tc.clock.(*scriptedClock); ok && clock.readings != 2 {
+			t.Errorf("%s: the clock was read %d times, want 2", tc.name, clock.readings)
+		}
+	}
+
+	clock := &scriptedClock{times: []time.Time{start}}
+	if _, err := NewSyncService(nil, &fakeSource{}, store, passCanonicalizer{}, mapDecoder{}, fakePatcher{}, testHasher{}, clock).Sync(ctx, SyncOptions{}); err != nil {
+		t.Fatalf("Sync without an observer: %v", err)
+	}
+	if clock.readings != 0 {
+		t.Fatalf("a service without an observer read its clock %d times", clock.readings)
 	}
 }
 

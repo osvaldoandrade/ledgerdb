@@ -11,43 +11,46 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-// InspectService implements cli.Inspection: `inspect blob` on the store of
-// cfg, which decodes a transaction blob and hashes its bytes.
+// InspectService implements cli.Inspection: `inspect blob` of the
+// repository of cfg, on a store of cfg, which decodes a transaction blob and
+// hashes its bytes.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) InspectService(cfg cli.Config) *inspectapp.Service {
-	return inspectapp.NewService(p.repo(cfg).Store, txv3.Decoder{}, hash.SHA256{})
+	return inspectapp.NewService(cfg.RepoPath, p.repo(cfg).Store, txv3.Decoder{}, hash.SHA256{})
 }
 
-// VerifyService implements cli.Inspection: `integrity verify` on the store
-// of cfg.
+// VerifyService implements cli.Inspection: `integrity verify` of the
+// repository of cfg, on a store of cfg.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) VerifyService(cfg cli.Config) *integrityapp.VerifyService {
-	return verifyService(p.repo(cfg).Store)
+	return verifyService(cfg.RepoPath, p.repo(cfg).Store)
 }
 
-// StatsService implements cli.Inspection: `ledgerdb stats` on the store of
-// cfg, which decodes the transactions it counts.
+// StatsService implements cli.Inspection: `ledgerdb stats` of the
+// repository of cfg, on a store of cfg, which decodes the transactions it
+// counts.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) StatsService(cfg cli.Config) *statsapp.Service {
-	return statsapp.NewService(p.repo(cfg).Store, txv3.Decoder{})
+	return statsapp.NewService(cfg.RepoPath, p.repo(cfg).Store, txv3.Decoder{})
 }
 
-// DiffService implements cli.Inspection: `ledgerdb diff` on the store of
-// cfg.
+// DiffService implements cli.Inspection: `ledgerdb diff` of the repository
+// of cfg, on a store of cfg.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) DiffService(cfg cli.Config) *statsapp.DiffService {
-	return statsapp.NewDiffService(p.repo(cfg).Store)
+	return statsapp.NewDiffService(cfg.RepoPath, p.repo(cfg).Store)
 }
 
-// verifyService returns the integrity verify of the repositories of store:
-// it lists and reads the streams through it and replays their patches. Both
-// `integrity verify` and the check that ends a restore build it.
+// verifyService returns the integrity verify of the repository at repoPath,
+// through store, which is bound to the same repository: it lists and reads
+// the streams through it and replays their patches. Both `integrity verify`
+// and the check that ends a restore build it.
 //
 // Time: O(1) | Space: O(1).
-func verifyService(store *gitrepo.Store) *integrityapp.VerifyService {
-	return integrityapp.NewVerifyService(store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+func verifyService(repoPath string, store *gitrepo.Store) *integrityapp.VerifyService {
+	return integrityapp.NewVerifyService(repoPath, store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
 }

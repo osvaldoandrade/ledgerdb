@@ -50,7 +50,7 @@ so local commits are never lost.`,
 			}
 			var result domain.SyncResult
 			err = spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() (err error) {
-				result, err = opts.deps.Remote.Sync(cmd.Context(), opts.Config, opts.RepoPath, domain.SyncOptions{OnConflict: policy})
+				result, err = opts.deps.Remote.Sync(cmd.Context(), opts.Config, domain.SyncOptions{OnConflict: policy})
 				return err
 			})
 			if err != nil {

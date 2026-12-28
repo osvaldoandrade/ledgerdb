@@ -88,7 +88,7 @@ type SyncResult struct {
 // the size of what one fetch and one push transfer and r the size of the
 // local commits replayed.
 func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
-	result, err := c.repo.Store.Sync(ctx, c.cfg.RepoPath, domain.SyncOptions{
+	result, err := c.repo.Store.Sync(ctx, domain.SyncOptions{
 		OnConflict:  domain.ConflictPolicy(opts.OnConflict),
 		MaxAttempts: opts.MaxAttempts,
 	})

@@ -10,28 +10,28 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// LoadStatus reports whether the repository at path is bare, the commit its
+// LoadStatus reports whether the repository of s is bare, the commit its
 // HEAD resolves to and its db.yaml, for `ledgerdb status` and the stats.
 //
 // Guarantees: HasHead is false, without error, when neither HEAD nor
 // refs/heads/main resolves (a repository without commits, or with an empty
-// main); HasManifest is false when db.yaml is missing. Path is left for the
-// use case to fill.
+// main); HasManifest is false when db.yaml is missing. Path is left empty:
+// the status use case fills in the path it is bound to.
 // Errors: ctx.Err() itself; the handle cache's ("open git repo: repository
 // does not exist" wraps git.ErrRepositoryNotExists); "open worktree:
 // <cause>"; "read HEAD: <cause>"; ReadManifestFile's; the first problem of a
 // db.yaml that does not read, as parseManifestFields words it.
-// Concurrency: holds the handle of path for the whole call.
+// Concurrency: holds the handle of the repository for the whole call.
 // Why HEAD falls back to main: repositories created by older releases point
 // HEAD at a refs/heads/master that never exists; the ledger lives on main.
 //
 // Time: O(r + m) | Space: O(m), where r is the size of packed-refs, which
 // resolving a ref may scan, and m the size of db.yaml.
-func (s *Store) LoadStatus(ctx context.Context, path string) (domain.RepoStatus, error) {
+func (s *Store) LoadStatus(ctx context.Context) (domain.RepoStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.RepoStatus{}, err
 	}
-	repo, release, err := s.rt.acquireRepo(path)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return domain.RepoStatus{}, err
 	}
@@ -56,7 +56,7 @@ func (s *Store) LoadStatus(ctx context.Context, path string) (domain.RepoStatus,
 		return domain.RepoStatus{}, fmt.Errorf("read HEAD: %w", err)
 	}
 
-	file, err := ReadManifestFile(path)
+	file, err := ReadManifestFile(s.repoPath)
 	if err != nil {
 		return domain.RepoStatus{}, err
 	}

@@ -6,26 +6,30 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // DiffService computes the document differences between two refs for
 // `ledgerdb diff`.
 //
-// Invariants: built by NewDiffService; it holds its port and nothing else.
+// Invariants: built by NewDiffService; it holds the repository path it is
+// bound to and its port, and nothing else; the port is bound to the same
+// repository.
 // Concurrency: safe for concurrent use when its port is; it adds no lock.
 type DiffService struct {
-	store DiffStore
+	repoPath string
+	store    DiffStore
 }
 
-// NewDiffService returns a DiffService over store.
+// NewDiffService returns a DiffService bound to the repository at repoPath,
+// over a store bound to the same repository. A blank repoPath is kept as it
+// is and refused by Diff.
 //
 // Requires: store is not nil; it is not checked here, so a nil port panics
 // at the first call that needs it.
 // Concurrency: safe from any goroutine.
-func NewDiffService(store DiffStore) *DiffService {
-	return &DiffService{store: store}
+func NewDiffService(repoPath string, store DiffStore) *DiffService {
+	return &DiffService{repoPath: repoPath, store: store}
 }
 
 // DiffOptions narrows what a Diff call reports.
@@ -39,7 +43,7 @@ type DiffOptions struct {
 }
 
 // Diff reports, per collection, the documents added, changed and removed
-// from refA to refB.
+// from refA to refB in the repository the service is bound to.
 //
 // Each side is the newest transaction of every document over the commits
 // reachable from its ref (see collectState). A document is added when only
@@ -61,17 +65,17 @@ type DiffOptions struct {
 // is walked, before the lists are sorted, so a capped list holds an
 // arbitrary subset of its kind, which may differ from run to run; and a
 // commit reachable from both refs is read once for each side.
-// Errors: ErrRefRequired, ErrInvalidLimit, then paths.ErrRepoPathRequired
-// or the error resolving the path, all before the store is reached; any
-// port's error, unchanged; the context's error, checked before the records
-// of each commit are read. The result is the zero value with any error.
+// Errors: ErrRefRequired, ErrInvalidLimit, then domain.ErrRepoPathRequired
+// for a blank bound path, all before the store is reached; any port's error,
+// unchanged; the context's error, checked before the records of each commit
+// are read. The result is the zero value with any error.
 // Concurrency: as safe as the port; it keeps no state between calls.
 //
 // Time: O(k + r + d·log d) | Space: O(k + d + t), where k is the number of
 // commits reachable from the two refs, counted once per side, r the number
 // of records those commits hold, d the number of documents of the two sides
 // and t the most records of one commit; plus what the port costs.
-func (s *DiffService) Diff(ctx context.Context, repoPath, refA, refB string, opts DiffOptions) (DiffResult, error) {
+func (s *DiffService) Diff(ctx context.Context, refA, refB string, opts DiffOptions) (DiffResult, error) {
 	refA, refB = strings.TrimSpace(refA), strings.TrimSpace(refB)
 	if refA == "" || refB == "" {
 		return DiffResult{}, ErrRefRequired
@@ -79,22 +83,22 @@ func (s *DiffService) Diff(ctx context.Context, repoPath, refA, refB string, opt
 	if opts.Limit < 0 {
 		return DiffResult{}, ErrInvalidLimit
 	}
-	abs, err := paths.NormalizeRepoPath(repoPath)
+	err := domain.RequireRepoPath(s.repoPath)
 	if err != nil {
 		return DiffResult{}, err
 	}
 	res := DiffResult{RefA: refA, RefB: refB, Limit: opts.Limit}
-	if res.HashA, err = s.store.ResolveRefHash(ctx, abs, refA); err != nil {
+	if res.HashA, err = s.store.ResolveRefHash(ctx, refA); err != nil {
 		return DiffResult{}, err
 	}
-	if res.HashB, err = s.store.ResolveRefHash(ctx, abs, refB); err != nil {
+	if res.HashB, err = s.store.ResolveRefHash(ctx, refB); err != nil {
 		return DiffResult{}, err
 	}
-	stateA, err := s.collectState(ctx, abs, res.HashA)
+	stateA, err := s.collectState(ctx, res.HashA)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	stateB, err := s.collectState(ctx, abs, res.HashB)
+	stateB, err := s.collectState(ctx, res.HashB)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -115,11 +119,11 @@ type docKey struct {
 // error, checked before the records of each commit are read.
 //
 // Time: O(k + r) | Space: O(k + d + t), for this side, as in Diff.
-func (s *DiffService) collectState(ctx context.Context, repoPath, commit string) (map[docKey]TxRecord, error) {
+func (s *DiffService) collectState(ctx context.Context, commit string) (map[docKey]TxRecord, error) {
 	if commit == "" {
 		return map[docKey]TxRecord{}, nil
 	}
-	commits, err := s.store.CommitsInRange(ctx, repoPath, "", commit)
+	commits, err := s.store.CommitsInRange(ctx, "", commit)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +132,7 @@ func (s *DiffService) collectState(ctx context.Context, repoPath, commit string)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		txs, err := s.store.CollectCommitTxs(ctx, repoPath, c)
+		txs, err := s.store.CollectCommitTxs(ctx, c)
 		if err != nil {
 			return nil, err
 		}

@@ -13,9 +13,15 @@
 // exit codes. The characterization tests pin the figures, the order of the
 // calls and the errors.
 //
-// Concurrency: a service holds only the ports it was built with and never
-// changes them, so it is safe for concurrent use whenever its ports are. The
-// results are plain values, safe to share once returned.
+// Each service is bound to one repository, the path its constructor takes
+// first, which the driver resolved; its store is bound to the same
+// repository, so no port method takes a repository path, and a blank path is
+// refused (domain.ErrRepoPathRequired) before the store is reached.
+//
+// Concurrency: a service holds only its repository path and the ports it was
+// built with and never changes them, so it is safe for concurrent use
+// whenever its ports are. The results are plain values, safe to share once
+// returned.
 //
 // Why they read git rather than the SQLite sidecar: the sidecar is optional
 // and only as fresh as its last sync, while these reports must be exact for

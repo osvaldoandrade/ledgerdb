@@ -11,21 +11,23 @@ import (
 //
 // Concurrency: see the package comment.
 type GetService struct {
-	store   ReadStore
-	decoder Decoder
-	hasher  Hasher
-	patcher Patcher             // nil: a document whose replay needs a patch cannot be rebuilt
-	layout  domain.StreamLayout // flat or sharded
+	repoPath string // the repository store is bound to; only checked (see locate)
+	store    ReadStore
+	decoder  Decoder
+	hasher   Hasher
+	patcher  Patcher             // nil: a document whose replay needs a patch cannot be rebuilt
+	layout   domain.StreamLayout // flat or sharded
 }
 
-// NewGetService builds a GetService over its ports; a layout that is not
-// valid falls back to sharded.
-func NewGetService(store ReadStore, decoder Decoder, hasher Hasher, patcher Patcher, layout domain.StreamLayout) *GetService {
-	return &GetService{store: store, decoder: decoder, hasher: hasher, patcher: patcher, layout: domain.NormalizeStreamLayout(layout)}
+// NewGetService builds a GetService bound to the repository at repoPath,
+// over its ports; store must be bound to the same repository. A layout that
+// is not valid falls back to sharded.
+func NewGetService(repoPath string, store ReadStore, decoder Decoder, hasher Hasher, patcher Patcher, layout domain.StreamLayout) *GetService {
+	return &GetService{repoPath: repoPath, store: store, decoder: decoder, hasher: hasher, patcher: patcher, layout: domain.NormalizeStreamLayout(layout)}
 }
 
 // Get returns the current version of the document collection/docID of the
-// repository at repoPath.
+// repository the service is bound to.
 //
 // Guarantees: a state entry that carries the document answers alone, with
 // the hash of the state transaction's bytes and its id and operation; the
@@ -42,12 +44,12 @@ func NewGetService(store ReadStore, decoder Decoder, hasher Hasher, patcher Patc
 //
 // Time: O(s) | Space: O(s) when the state entry answers, where s is its size
 // and the length of the arguments; plus rebuild's otherwise.
-func (s *GetService) Get(ctx context.Context, repoPath, collection, docID string) (GetResult, error) {
-	repo, ref, err := locate(s.layout, repoPath, collection, docID, nil)
+func (s *GetService) Get(ctx context.Context, collection, docID string) (GetResult, error) {
+	ref, err := locate(s.layout, s.repoPath, collection, docID, nil)
 	if err != nil {
 		return GetResult{}, err
 	}
-	blob, err := s.store.LoadHeadTx(ctx, repo, ref.state())
+	blob, err := s.store.LoadHeadTx(ctx, ref.state())
 	if err != nil && !errors.Is(err, ErrDocNotFound) {
 		return GetResult{}, err
 	}
@@ -65,7 +67,7 @@ func (s *GetService) Get(ctx context.Context, repoPath, collection, docID string
 	// No usable state entry: rebuild from the stream. The lazy walk reads
 	// only the txs after the newest snapshot, so `maintenance snapshot`
 	// bounds this cost.
-	doc, head, err := rebuild(ctx, s.store, s.decoder, s.hasher, s.patcher, repo, ref.stream(), "")
+	doc, head, err := rebuild(ctx, s.store, s.decoder, s.hasher, s.patcher, ref.stream(), "")
 	if err != nil {
 		return GetResult{}, err
 	}

@@ -349,7 +349,7 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 	if err != nil {
 		return IndexSyncResult{}, err
 	}
-	result, err := service.Sync(ctx, c.cfg.RepoPath, opts)
+	result, err := service.Sync(ctx, opts)
 	if err != nil {
 		return IndexSyncResult{}, err
 	}
@@ -512,9 +512,8 @@ func (c *Client) StartIndexWatch(ctx context.Context) error {
 		emit:        c.cfg.Index.EmitResults,
 		onlyChanges: c.cfg.Index.OnlyChanges,
 	}
-	repoPath := c.cfg.RepoPath
 	syncOnce := func(ctx context.Context) (indexapp.SyncResult, error) {
-		return service.Sync(ctx, repoPath, opts)
+		return service.Sync(ctx, opts)
 	}
 	go runWatchLoop(watchCtx, cfg, syncOnce, w)
 

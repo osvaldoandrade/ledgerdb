@@ -59,13 +59,13 @@ outside the git history: backups include it, but clones do not.`,
 				return err
 			}
 			return runWithAutoSync(cmd, opts, func() error {
-				if err := service.Apply(cmd.Context(), opts.RepoPath, args[0], f.schema, indexes); err != nil {
+				if err := service.Apply(cmd.Context(), args[0], f.schema, indexes); err != nil {
 					return err
 				}
 				if !cmd.Flags().Changed("enforce-schema") {
 					return nil
 				}
-				return service.SetSchemaEnforcement(cmd.Context(), policies, opts.RepoPath, args[0], f.enforce)
+				return service.SetSchemaEnforcement(cmd.Context(), policies, args[0], f.enforce)
 			})
 		},
 	}

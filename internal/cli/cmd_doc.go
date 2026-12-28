@@ -54,7 +54,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 			}
 			service := opts.deps.Docs.PutService(opts.Config)
 			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Put(cmd.Context(), opts.RepoPath, args[0], args[1], data)
+				result, err := service.Put(cmd.Context(), args[0], args[1], data)
 				if err != nil {
 					return err
 				}
@@ -87,7 +87,7 @@ document has no state entry. A deleted or unknown document exits 3 (not
 found). With --json it prints {"doc", "tx_hash", "tx_id", "op"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			result, err := opts.deps.Docs.GetService(opts.Config).Get(cmd.Context(), opts.RepoPath, args[0], args[1])
+			result, err := opts.deps.Docs.GetService(opts.Config).Get(cmd.Context(), args[0], args[1])
 			if err != nil {
 				return err
 			}
@@ -132,7 +132,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 			}
 			service := opts.deps.Docs.PatchService(opts.Config)
 			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Patch(cmd.Context(), opts.RepoPath, args[0], args[1], data)
+				result, err := service.Patch(cmd.Context(), args[0], args[1], data)
 				if err != nil {
 					return err
 				}
@@ -170,7 +170,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.DeleteService(opts.Config)
 			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Delete(cmd.Context(), opts.RepoPath, args[0], args[1])
+				result, err := service.Delete(cmd.Context(), args[0], args[1])
 				if err != nil {
 					return err
 				}
@@ -211,7 +211,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.RevertService(opts.Config)
 			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Revert(cmd.Context(), opts.RepoPath, args[0], args[1], f)
+				result, err := service.Revert(cmd.Context(), args[0], args[1], f)
 				if err != nil {
 					return err
 				}
@@ -249,7 +249,7 @@ next_cursor to pass as --cursor for the next page. With --json it prints
 {"entries": [...], "next_cursor"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			page, err := opts.deps.Docs.LogService(opts.Config).LogPaginated(cmd.Context(), opts.RepoPath, args[0], args[1], f)
+			page, err := opts.deps.Docs.LogService(opts.Config).LogPaginated(cmd.Context(), args[0], args[1], f)
 			if err != nil {
 				return err
 			}

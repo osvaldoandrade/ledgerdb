@@ -14,17 +14,24 @@ import (
 const migrationsDir = "migrations"
 
 // MigrationFiles implements migrate.MigrationFiles on the local file system:
-// it lists and reads the files of a repository's migrations directory, and
-// hands a migration's schema to the collection applier through a temporary
-// file. The zero value is ready to use and holds no state, so one value may
-// serve any number of goroutines.
+// it lists and reads the files of the migrations directory of the repository
+// at RepoPath, and hands a migration's schema to the collection applier
+// through a temporary file. The composition roots set RepoPath to the path
+// the driver resolved, the one the migration use case is bound to; the zero
+// value lists the migrations of the working directory, since an empty
+// RepoPath names it.
 //
 // None of its methods consults ctx: each one is a short system call or two on
 // a small file, and the migration use case has always noticed cancellation
 // in the collection applier and the manifest store, not here.
-type MigrationFiles struct{}
+// Concurrency: RepoPath is set before the value is used and never changes,
+// so one value may serve any number of goroutines.
+type MigrationFiles struct {
+	// RepoPath is the repository whose migrations directory List lists.
+	RepoPath string
+}
 
-// List returns dir, the directory <repoPath>/migrations, and the name of
+// List returns dir, the directory <RepoPath>/migrations, and the name of
 // every entry of it that is not a directory, in name order (os.ReadDir sorts
 // them). A symbolic link counts as a file, wherever it points. A repository
 // without the directory has no files: nil names and no error. Names and not
@@ -38,8 +45,8 @@ type MigrationFiles struct{}
 //
 // Time: O(n·log n) | Space: O(n), where n is the number of entries of the
 // directory.
-func (MigrationFiles) List(_ context.Context, repoPath string) (string, []string, error) {
-	dir := filepath.Join(repoPath, migrationsDir)
+func (f MigrationFiles) List(_ context.Context) (string, []string, error) {
+	dir := filepath.Join(f.RepoPath, migrationsDir)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return dir, nil, nil

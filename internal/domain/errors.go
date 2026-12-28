@@ -51,6 +51,32 @@ var ErrFormatAmbiguous = errors.New("stream format is ambiguous")
 // ErrInvalidPrune rejects a prune expiry that git does not read as a date.
 var ErrInvalidPrune = errors.New("invalid prune expiry")
 
+// ErrRepoPathRequired reports a blank repository path. A driver binds a
+// blank path as it is (it never makes one absolute: that would name the
+// working directory), and the use case bound to it returns this error
+// itself, from RequireRepoPath, at the point where it checks its arguments.
+// The CLI matches it with errors.Is to report invalid input (exit 2), and
+// prints its text, which never changes.
+var ErrRepoPathRequired = errors.New("repo path is required")
+
+// RequireRepoPath is the check a use case makes of the repository path it is
+// bound to: ErrRepoPathRequired itself when repoPath is blank (empty, or
+// white space only as strings.TrimSpace defines it, Unicode spaces
+// included), nil otherwise.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why a pure check and not a resolution: the driver resolved the path once,
+// before it built the use case; the use case only keeps the place, among its
+// own checks, where a blank path is reported.
+//
+// Time: O(n) | Space: O(1), where n is len(repoPath).
+func RequireRepoPath(repoPath string) error {
+	if strings.TrimSpace(repoPath) == "" {
+		return ErrRepoPathRequired
+	}
+	return nil
+}
+
 // ErrInvalidSQL reports SQL that the SQLite sidecar cannot run as written: a
 // syntax error, a table, column or function that does not exist, or more
 // statements than the operation takes. It is the caller's mistake, not a

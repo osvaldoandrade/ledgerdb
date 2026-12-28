@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 const (
@@ -35,7 +35,8 @@ const (
 // charInspector is a RepoInspector that can fail on every port and records
 // the arguments of each call, which the characterization tests compare.
 // Unlike fakeInspector of service_test.go it accepts a history walk from any
-// head.
+// head. Like the git adapter's, it stands for an inspector bound to the
+// repository of the service, so no call names one.
 //
 // Concurrency: the record of calls is not guarded. Service calls the ports
 // from the goroutine of Diagnose, one at a time, and each test owns its
@@ -53,29 +54,29 @@ type charInspector struct {
 }
 
 // Inspect records the call and returns the scripted facts and their error.
-func (f *charInspector) Inspect(_ context.Context, repoPath string) (RepoFacts, error) {
-	f.calls = append(f.calls, "inspect "+repoPath)
+func (f *charInspector) Inspect(context.Context) (RepoFacts, error) {
+	f.calls = append(f.calls, "inspect")
 	return f.facts, f.inspectErr
 }
 
 // DetectFormat records the call and returns the scripted format facts and
 // their error.
-func (f *charInspector) DetectFormat(_ context.Context, repoPath string) (FormatFacts, error) {
-	f.calls = append(f.calls, "format "+repoPath)
+func (f *charInspector) DetectFormat(context.Context) (FormatFacts, error) {
+	f.calls = append(f.calls, "format")
 	return f.format, f.formatErr
 }
 
 // Remote records the call with the hash of main it was given and returns
 // the scripted remote facts and their error.
-func (f *charInspector) Remote(_ context.Context, repoPath, mainHash string) (RemoteFacts, error) {
-	f.calls = append(f.calls, "remote "+repoPath+" main="+mainHash)
+func (f *charInspector) Remote(_ context.Context, mainHash string) (RemoteFacts, error) {
+	f.calls = append(f.calls, "remote main="+mainHash)
 	return f.remote, f.remoteErr
 }
 
 // CommitsBehind records the call with all its arguments and returns the
 // scripted lag and its error.
-func (f *charInspector) CommitsBehind(_ context.Context, repoPath, ancestor, head string, limit int) (LagFacts, error) {
-	f.calls = append(f.calls, fmt.Sprintf("lag %s ancestor=%s head=%s limit=%d", repoPath, ancestor, head, limit))
+func (f *charInspector) CommitsBehind(_ context.Context, ancestor, head string, limit int) (LagFacts, error) {
+	f.calls = append(f.calls, fmt.Sprintf("lag ancestor=%s head=%s limit=%d", ancestor, head, limit))
 	return f.lag, f.lagErr
 }
 
@@ -101,25 +102,24 @@ func charHealthy() *charInspector {
 	return &charInspector{facts: h.facts, format: h.format, remote: h.remote}
 }
 
-// charDiagnose runs a diagnosis with the fixed clock over a new temporary
-// directory and returns the report and the absolute repository path the
-// ports must have received. It fails the test when Diagnose returns an
-// error.
+// charDiagnose runs a diagnosis with the fixed clock by a service bound to a
+// new temporary directory, made absolute as a driver resolves a repository
+// path, and returns the report and that path, which the report must name.
+// It fails the test when Diagnose returns an error.
 //
 // Time: O(L·log L), plus one temporary directory | Space: O(L), where L is
 // the number of lock files the inspector reports.
 func charDiagnose(t *testing.T, inspector RepoInspector, probe SidecarProbe, opts Options) (Report, string) {
 	t.Helper()
-	repo := t.TempDir()
-	report, err := NewService(inspector, probe, fixedClock{}).Diagnose(context.Background(), repo, opts)
-	if err != nil {
-		t.Fatalf("Diagnose: %v", err)
-	}
-	abs, err := filepath.Abs(repo)
+	repoPath, err := filepath.Abs(t.TempDir())
 	if err != nil {
 		t.Fatalf("Abs: %v", err)
 	}
-	return report, abs
+	report, err := NewService(repoPath, inspector, probe, fixedClock{}).Diagnose(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Diagnose: %v", err)
+	}
+	return report, repoPath
 }
 
 // charWant compares one check of a report with its expected value.
@@ -175,17 +175,19 @@ func TestCharConstants(t *testing.T) {
 }
 
 // TestCharHealthyReport pins the complete report of a healthy repository
-// without a sidecar: every field, the eight checks in their order with their
-// messages, an empty (not nil) list of stale locks, the default tracking ref
-// filled in, and the arguments each port received (the absolute path, and
-// the hash of main for the remote comparison).
+// without a sidecar: every field (the repository path is the bound one), the
+// eight checks in their order with their messages, an empty (not nil) list
+// of stale locks, the default tracking ref filled in, and the ports called in
+// order with the arguments each received (the hash of main for the remote
+// comparison; the inspector is bound to the repository, so no call names
+// it).
 func TestCharHealthyReport(t *testing.T) {
 	inspector := charHealthy()
-	report, repo := charDiagnose(t, inspector, nil, Options{})
+	report, repoPath := charDiagnose(t, inspector, nil, Options{})
 
 	want := Report{
 		Status:    StatusOK,
-		RepoPath:  repo,
+		RepoPath:  repoPath,
 		CheckedAt: testNow,
 		Checks: []Check{
 			{CheckMainRef, StatusOK, "refs/heads/main at 111111111111"},
@@ -212,7 +214,7 @@ func TestCharHealthyReport(t *testing.T) {
 	if report.Maintenance != inspector.facts.Maintenance {
 		t.Fatal("the report must carry the inspector's maintenance record itself")
 	}
-	wantCalls := []string{"inspect " + repo, "format " + repo, "remote " + repo + " main=" + mainHash}
+	wantCalls := []string{"inspect", "format", "remote main=" + mainHash}
 	if !reflect.DeepEqual(inspector.calls, wantCalls) {
 		t.Fatalf("port calls %q, want %q", inspector.calls, wantCalls)
 	}
@@ -238,11 +240,11 @@ func TestCharBrokenReport(t *testing.T) {
 		remoteErr: errors.New("resolve refs/remotes/origin/main: boom"),
 	}
 	probe := &charProbe{err: errors.New("database is locked")}
-	report, repo := charDiagnose(t, inspector, probe, Options{DBPath: charDBPath})
+	report, repoPath := charDiagnose(t, inspector, probe, Options{DBPath: charDBPath})
 
 	want := Report{
 		Status:    StatusCritical,
-		RepoPath:  repo,
+		RepoPath:  repoPath,
 		CheckedAt: testNow,
 		Checks: []Check{
 			{CheckMainRef, StatusCritical, "refs/heads/main is unusable: reference has an invalid value"},
@@ -269,7 +271,7 @@ func TestCharBrokenReport(t *testing.T) {
 		t.Fatalf("report\n got %+v\nwant %+v", report, want)
 	}
 	// The remote comparison is asked for with the (empty) hash of main.
-	wantCalls := []string{"inspect " + repo, "format " + repo, "remote " + repo + " main="}
+	wantCalls := []string{"inspect", "format", "remote main="}
 	if !reflect.DeepEqual(inspector.calls, wantCalls) {
 		t.Fatalf("port calls %q, want %q", inspector.calls, wantCalls)
 	}
@@ -645,7 +647,7 @@ func TestCharSidecarCheck(t *testing.T) {
 			inspector.lag, inspector.lagErr = tc.lag, tc.lagErr
 			probe := &charProbe{head: tc.head, err: tc.probeErr}
 			// White space around the path is not part of it.
-			report, repo := charDiagnose(t, inspector, probe, Options{DBPath: "  " + charDBPath + "\n"})
+			report, _ := charDiagnose(t, inspector, probe, Options{DBPath: "  " + charDBPath + "\n"})
 
 			charWant(t, report, tc.want)
 			if report.Sidecar == nil || *report.Sidecar != tc.facts {
@@ -665,7 +667,7 @@ func TestCharSidecarCheck(t *testing.T) {
 			// The first three port calls are those of every diagnosis.
 			walks := inspector.calls[3:]
 			if tc.walked {
-				if want := []string{"lag " + repo + " " + walk}; !reflect.DeepEqual(walks, want) {
+				if want := []string{"lag " + walk}; !reflect.DeepEqual(walks, want) {
 					t.Fatalf("history walks %q, want %q", walks, want)
 				}
 			} else if len(walks) != 0 {
@@ -779,30 +781,30 @@ func TestCharOverallStatus(t *testing.T) {
 }
 
 // TestCharDiagnoseErrors pins the only three ways Diagnose fails, their
-// order and their text: a blank path (before the dependencies are looked
-// at), a service built without inspector or clock, and a repository that
-// cannot be inspected, whose cause stays matchable. The report is the zero
-// value in each case and the later ports are not called.
+// order and their text: a blank bound path (before the dependencies are
+// looked at), a service built without inspector or clock, and a repository
+// that cannot be inspected, whose cause stays matchable. The report is the
+// zero value in each case and the later ports are not called.
 func TestCharDiagnoseErrors(t *testing.T) {
 	ctx := context.Background()
 
-	for _, path := range []string{"", " \t"} {
+	for _, repoPath := range []string{"", " \t"} {
 		for name, service := range map[string]*Service{
-			"complete service":  NewService(charHealthy(), nil, fixedClock{}),
-			"without inspector": NewService(nil, nil, fixedClock{}),
+			"complete service":  NewService(repoPath, charHealthy(), nil, fixedClock{}),
+			"without inspector": NewService(repoPath, nil, nil, fixedClock{}),
 		} {
-			report, err := service.Diagnose(ctx, path, Options{})
-			if err != paths.ErrRepoPathRequired || !reflect.DeepEqual(report, Report{}) {
-				t.Fatalf("%s, path %q: report %+v, err %v", name, path, report, err)
+			report, err := service.Diagnose(ctx, Options{})
+			if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(report, Report{}) {
+				t.Fatalf("%s, path %q: report %+v, err %v", name, repoPath, report, err)
 			}
 		}
 	}
 
 	for name, service := range map[string]*Service{
-		"without inspector": NewService(nil, nil, fixedClock{}),
-		"without clock":     NewService(charHealthy(), nil, nil),
+		"without inspector": NewService(t.TempDir(), nil, nil, fixedClock{}),
+		"without clock":     NewService(t.TempDir(), charHealthy(), nil, nil),
 	} {
-		report, err := service.Diagnose(ctx, t.TempDir(), Options{})
+		report, err := service.Diagnose(ctx, Options{})
 		if err == nil || err.Error() != "doctor: missing dependencies" || !reflect.DeepEqual(report, Report{}) {
 			t.Fatalf("%s: report %+v, err %v", name, report, err)
 		}
@@ -811,7 +813,7 @@ func TestCharDiagnoseErrors(t *testing.T) {
 	cause := errors.New("not a git repository")
 	inspector := charHealthy()
 	inspector.inspectErr = cause
-	report, err := NewService(inspector, &charProbe{}, fixedClock{}).Diagnose(ctx, t.TempDir(), Options{DBPath: charDBPath})
+	report, err := NewService(t.TempDir(), inspector, &charProbe{}, fixedClock{}).Diagnose(ctx, Options{DBPath: charDBPath})
 	if err == nil || err.Error() != "inspect repository: not a git repository" || !errors.Is(err, cause) {
 		t.Fatalf("err %q, want %q wrapping the cause", err, "inspect repository: not a git repository")
 	}

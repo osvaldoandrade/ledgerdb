@@ -3,7 +3,6 @@ package repo
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 )
 
@@ -33,7 +32,8 @@ func TestCloneRequiresURL(t *testing.T) {
 }
 
 // TestCloneUsesProvidedPath checks that an explicit path reaches the cloner
-// made absolute.
+// as given: the git adapter's cloner resolves a relative one (its tests pin
+// that), since resolving a path is I/O.
 func TestCloneUsesProvidedPath(t *testing.T) {
 	cloner := &fakeCloner{}
 	svc := NewCloneService(cloner)
@@ -42,18 +42,16 @@ func TestCloneUsesProvidedPath(t *testing.T) {
 		t.Fatalf("Clone returned error: %v", err)
 	}
 
-	expected, err := filepath.Abs("target")
-	if err != nil {
-		t.Fatalf("failed to build abs path: %v", err)
-	}
-
+	expected := "target"
 	if cloner.calledPath != expected {
 		t.Fatalf("expected path %q, got %q", expected, cloner.calledPath)
 	}
 }
 
 // TestCloneDefaultsPathFromURL checks that, without a path, the clone goes
-// into the directory named after the URL without its ".git".
+// into the directory named after the URL without its ".git", which reaches
+// the cloner as derived (relative to the working directory, which the
+// cloner resolves).
 func TestCloneDefaultsPathFromURL(t *testing.T) {
 	cloner := &fakeCloner{}
 	svc := NewCloneService(cloner)
@@ -62,11 +60,7 @@ func TestCloneDefaultsPathFromURL(t *testing.T) {
 		t.Fatalf("Clone returned error: %v", err)
 	}
 
-	expected, err := filepath.Abs("ledgerdb")
-	if err != nil {
-		t.Fatalf("failed to build abs path: %v", err)
-	}
-
+	expected := "ledgerdb"
 	if cloner.calledPath != expected {
 		t.Fatalf("expected path %q, got %q", expected, cloner.calledPath)
 	}
