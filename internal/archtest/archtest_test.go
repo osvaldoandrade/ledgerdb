@@ -117,8 +117,10 @@ func selectorViolation(from ring, imp, sel string) string {
 var driverModules = []string{"github.com/spf13/cobra", "github.com/spf13/pflag"}
 
 // sdkForbidden are the modules a program that embeds the SDK must not link:
-// the CLI's command-line framework, and Prometheus, which registers its
-// collectors when a program starts. Read-only.
+// the CLI's command-line framework, and Prometheus' client library, whose
+// collectors register themselves when a program starts (no package of the
+// module links it: the telemetry adapter writes the exposition itself).
+// Read-only.
 var sdkForbidden = append(slices.Clone(driverModules), "github.com/prometheus")
 
 // sdk is the package of the Go SDK, relative to the module.
@@ -135,8 +137,8 @@ func isStd(imp string) bool {
 // entry hands internal/wire to the CLI; internal/wire and the SDK build their
 // use cases and adapters with the constructors of internal/wire/core; the
 // binary calls the CLI entry. The SDK may not import internal/wire itself:
-// that package links the CLI, cobra and Prometheus, which every program
-// embedding the SDK would then carry (TestSDKLinksNeitherCobraNorPrometheus
+// that package links the CLI and cobra, which every program embedding the
+// SDK would then carry (TestSDKLinksNeitherCobraNorPrometheus
 // checks the whole graph). Read-only.
 var rootEdges = map[[2]string]bool{
 	{"pkg/ledgerdb", "internal/wire"}:         true,

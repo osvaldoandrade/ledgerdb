@@ -178,8 +178,8 @@ Decisions:
   programs that embed LedgerDB, so it builds its own graph, from the
   constructors it shares with the CLI's root, in `internal/wire/core`. They
   live apart from `internal/wire` because that package imports the CLI and
-  the telemetry adapter (cobra, Prometheus), which a program that embeds the
-  SDK must not link.
+  its command-line framework (cobra), which a program that embeds the SDK
+  must not link.
 - **State has an owner.** The process-wide state of the git adapter moves into
   one value, `gitrepo.Runtime`, which a composition root creates and every
   store receives. Tests give their hooks to the runtime they create.

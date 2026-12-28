@@ -22,10 +22,9 @@
 // Concurrency: a Process and a Repo may be used from any goroutine; the
 // use cases they build are as safe as their own documentation says.
 // Why a package of its own: internal/wire implements the dependencies of the
-// CLI, so it imports the CLI and the telemetry adapter, whose dependency,
-// Prometheus, registers its collectors when a program starts. A program that
-// embeds the SDK imports only this package, so it links neither cobra nor
-// Prometheus, as before the composition roots existed.
+// CLI, so it imports the CLI and its command-line framework (cobra), and the
+// metrics server of the telemetry adapter. A program that embeds the SDK
+// imports only this package, so it links none of them.
 package core
 
 import (
