@@ -158,6 +158,7 @@ func maintTestReadViaCache(t *testing.T, repoPath string, want map[string][]byte
 // A long-lived process (serve, the SDK) keeps its handle while maintenance
 // runs; a handle that kept stale pack indexes would fail every read after it.
 func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -231,6 +232,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 // a shared lock can then be taken. Maintenance must never repack under a
 // write in flight, and a cleanup that unlocks twice must not fail a run.
 func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := newBareRepo(t)
 	m := testRuntime.NewMaintainer(repoDir)
@@ -261,6 +263,7 @@ func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 // there. git's discovery would otherwise find the enclosing repository and
 // maintain that one instead.
 func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	// A plain directory inside another repository must not be resolved to the
 	// enclosing repository by git's discovery.
@@ -324,6 +327,7 @@ func TestMaintenanceGitIgnoresRedirectingEnvironment(t *testing.T) {
 // these numbers before and after, and serve's automatic maintenance acts on
 // them.
 func TestObjectStatsCountsLooseObjectsAndPacks(t *testing.T) {
+	t.Parallel()
 	gitDir := t.TempDir()
 	write := func(rel string, size int) {
 		t.Helper()
@@ -364,6 +368,7 @@ func TestObjectStatsCountsLooseObjectsAndPacks(t *testing.T) {
 // threshold; counting the largest pack, which a repack keeps whole, would
 // make it run again after every run.
 func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
+	t.Parallel()
 	gitDir := newBareRepo(t)
 	blobs := func(prefix string, n int) []packObject {
 		var objects []packObject
@@ -398,6 +403,7 @@ func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 // next failed run carries its LastSuccessAt over: a field lost on the way
 // would misreport the state of maintenance.
 func TestMaintenanceRecordRoundTrip(t *testing.T) {
+	t.Parallel()
 	repoDir := newBareRepo(t)
 	m := testRuntime.NewMaintainer(repoDir)
 	if _, ok, err := m.ReadRecord(context.Background()); err != nil || ok {
@@ -448,6 +454,7 @@ func TestMaintenanceRecordRoundTrip(t *testing.T) {
 // Machines run a wide range of git versions: a wrong plan would pass a flag
 // their git does not have.
 func TestParseGitVersionAndRepackPlan(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		output     string
 		full       bool

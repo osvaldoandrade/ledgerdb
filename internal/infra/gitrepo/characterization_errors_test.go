@@ -145,6 +145,7 @@ func charGitDirCalls() []charCall {
 // not double the prefix (it once read "open git repo: open git repo: ...")
 // nor lose the sentinel.
 func TestCharacterizationMissingRepositoryErrors(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	missing := filepath.Join(root, "missing")
 	empty := filepath.Join(root, "empty")
@@ -253,6 +254,7 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 // doc.ErrDocNotFound to an exit code of its own. A refactor must not wrap,
 // reword or swap them.
 func TestCharacterizationMissingDocumentErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const absent = "documents/users/DOC_absent"
 	visitNothing := func(doc.TxBlob) (bool, error) { return false, nil }
@@ -274,6 +276,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 	}
 
 	t.Run("repository without commits", func(t *testing.T) {
+		t.Parallel()
 		store, repo := charRepoWithDocs(t)
 		check(t, store)
 		if streams, err := store.ListDocStreams(ctx); err != nil || streams != nil {
@@ -302,6 +305,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 	})
 
 	t.Run("repository with other documents", func(t *testing.T) {
+		t.Parallel()
 		store, repo := charRepoWithDocs(t, "a")
 		main := charReadMain(t, repo)
 		check(t, store)
@@ -360,6 +364,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 //
 // Both are on the read path every command uses.
 func TestCharacterizationDanglingStreamHead(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t)
 	const dangling, blank = "documents/users/DOC_dangling", "documents/users/DOC_blank"
@@ -411,6 +416,7 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 // git); a refactor of refs must keep both the refusal to write, which
 // protects the history, and its text.
 func TestCharacterizationTornMainRef(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "a")
@@ -480,6 +486,7 @@ func TestCharacterizationTornMainRef(t *testing.T) {
 // The texts are assembled across the write loop and the ref update; a
 // refactor of either changes the chain of wrapped errors.
 func TestCharacterizationWriteConflictErrors(t *testing.T) {
+	t.Parallel()
 	started := time.Now()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
@@ -616,7 +623,11 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 // TestNewRuntimeBehavesAsThePackageDid are what notice a runtime that leaves
 // them at zero, which turns every wait into an immediate "repository is
 // busy".
+//
+// It runs beside other tests: their load can only lengthen the wait it
+// checks, and once the lock is free the write has 20 seconds to finish.
 func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
+	t.Parallel()
 	if testRuntime.writeLockTimeout != 30*time.Second || testRuntime.gcLockTimeout != 2*time.Minute {
 		t.Fatalf("lock timeouts are %v for a write and %v for gc, want 30s and 2m", testRuntime.writeLockTimeout, testRuntime.gcLockTimeout)
 	}
@@ -670,6 +681,7 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 //   - An unknown history mode is not an error: the store writes as in append
 //     mode.
 func TestCharacterizationInvalidOptionErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, repo := charRepoWithDocs(t, "a")
 	missing := filepath.Join(t.TempDir(), "missing")

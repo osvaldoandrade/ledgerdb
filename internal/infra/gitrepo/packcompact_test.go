@@ -36,6 +36,7 @@ func packSizes(sizes ...int64) []packOnDisk {
 // the number of packs logarithmic in the number of writes without rewriting
 // the big packs at every write.
 func TestSelectGeometricRollup(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		sizes []int64
@@ -333,6 +334,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 // listed twice: a pack index names each object once, and a duplicate would
 // mean the batch staged an object twice.
 func TestEncodePackRejectsDuplicates(t *testing.T) {
+	t.Parallel()
 	obj := packObject{hash: plumbing.ComputeHash(plumbing.BlobObject, []byte("x")), typ: plumbing.BlobObject, data: []byte("x")}
 	if _, err := encodePack([]packObject{obj, obj}); err == nil {
 		t.Fatal("encodePack accepted the same object twice")
@@ -377,6 +379,7 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 // (plumbing.ComputeHash) for blobs, trees and commits of empty, small and
 // large content. A different id would make the batch refuse every object.
 func TestObjectIDMatchesGit(t *testing.T) {
+	t.Parallel()
 	for _, typ := range []plumbing.ObjectType{plumbing.BlobObject, plumbing.TreeObject, plumbing.CommitObject} {
 		for _, content := range [][]byte{nil, []byte("x"), []byte(strings.Repeat("ledger ", 5000))} {
 			if got, want := objectID(typ, content), plumbing.ComputeHash(typ, content); got != want {
@@ -392,6 +395,7 @@ func TestObjectIDMatchesGit(t *testing.T) {
 // promisor pack are left out, so a merge never undoes what git keeps them
 // apart for.
 func TestListPacksSkipsKeptAndCruftPacks(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for _, name := range []string{"a", "b", "c", "d"} {
 		base := filepath.Join(dir, "pack-"+strings.Repeat(name, 40))

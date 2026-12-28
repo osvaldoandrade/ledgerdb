@@ -54,6 +54,7 @@ func BenchmarkJitteredBackoffSchedule(b *testing.B) {
 // the wiki (Concepts: Transactions and TxV3, Performance: Write Throughput)
 // 375 ms and five attempts; change them together with these constants.
 func TestCASWaitIsBounded(t *testing.T) {
+	t.Parallel()
 	var worst time.Duration
 	for attempt := 0; attempt < casMaxRetries-1; attempt++ {
 		worst += fixedBackoff(attempt)

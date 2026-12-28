@@ -18,6 +18,7 @@ import (
 // directly; a gap here would turn a retryable conflict into an internal
 // error.
 func TestRefChangedErrorsMatchTheDomain(t *testing.T) {
+	t.Parallel()
 	goGit := fmt.Errorf("update tracking ref: %w", storage.ErrReferenceHasChanged)
 	cases := []struct {
 		name string
@@ -31,6 +32,7 @@ func TestRefChangedErrorsMatchTheDomain(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if !errors.Is(tc.err, domain.ErrRefChanged) {
 				t.Errorf("does not match domain.ErrRefChanged: %v", tc.err)
 			}
@@ -49,6 +51,7 @@ func TestRefChangedErrorsMatchTheDomain(t *testing.T) {
 // as the same value, and an error that already matches the domain is not
 // wrapped twice.
 func TestRefChangedLeavesOtherErrorsAlone(t *testing.T) {
+	t.Parallel()
 	if err := refChanged(nil); err != nil {
 		t.Fatalf("refChanged(nil) = %v", err)
 	}
@@ -65,6 +68,7 @@ func TestRefChangedLeavesOtherErrorsAlone(t *testing.T) {
 // real ref: when the ref is not at the expected value, the error names the
 // ref and both values, as it always did, and matches domain.ErrRefChanged.
 func TestUpdateRefCASMismatchMatchesTheDomain(t *testing.T) {
+	t.Parallel()
 	gitDir := t.TempDir()
 	name := plumbing.ReferenceName("refs/heads/main")
 	rt := NewRuntime()

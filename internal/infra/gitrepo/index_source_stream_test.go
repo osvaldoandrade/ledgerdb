@@ -402,8 +402,10 @@ func docIDs(txs map[string]domain.Transaction) []string {
 // transaction per batch: without the bound, memory and transaction size
 // would grow with the repository.
 func TestStateTxsSinceStreamsBoundedBatches(t *testing.T) {
+	t.Parallel()
 	for _, layout := range []domain.StreamLayout{domain.StreamLayoutSharded, domain.StreamLayoutFlat} {
 		t.Run(string(layout), func(t *testing.T) {
+			t.Parallel()
 			repo := newSynthRepo(t, layout)
 			state := usersState(400, func(i int) string { return fmt.Sprintf(`{"n":%d}`, i) })
 			state["orders"] = map[string]string{}
@@ -445,6 +447,7 @@ func TestStateTxsSinceStreamsBoundedBatches(t *testing.T) {
 // documents would make one batch, and one SQLite transaction, as large as
 // the state.
 func TestStateTxsSinceCapsBatchBytes(t *testing.T) {
+	t.Parallel()
 	repo := newSynthRepo(t, domain.StreamLayoutSharded)
 	big := strings.Repeat("x", 10_000)
 	repo.commit(usersState(40, func(i int) string { return fmt.Sprintf(`{"n":%d,"pad":%q}`, i, big) }))
@@ -473,7 +476,13 @@ func TestStateTxsSinceCapsBatchBytes(t *testing.T) {
 // and a sidecar that is up to date gets one empty last batch. Reading the
 // whole state at every sync would make each tick of `index watch` cost the
 // size of the repository.
+//
+// The test runs beside others, its sub-tests one after the other: they read
+// one repository, so a sibling's read would hold the cached handle that
+// assertRepoUnlocked expects free, and repo.stateTree fails the parent test,
+// which must still be running.
 func TestStateTxsSinceDeliversOnlyTheDiff(t *testing.T) {
+	t.Parallel()
 	repo := newSynthRepo(t, domain.StreamLayoutSharded)
 	state := usersState(300, func(i int) string { return fmt.Sprintf(`{"n":%d}`, i) })
 	first := repo.commit(state)
@@ -525,6 +534,7 @@ func TestStateTxsSinceDeliversOnlyTheDiff(t *testing.T) {
 // sync recovers from them (a rebuild with AllowReset, a fall back to the
 // history sync) only while no batch has been committed.
 func TestStateTxsSinceSetupErrorsComeBeforeAnyBatch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	fail := func(indexapp.StateBatch) error {
 		t.Fatal("no batch may be delivered")
@@ -559,6 +569,7 @@ func TestStateTxsSinceSetupErrorsComeBeforeAnyBatch(t *testing.T) {
 // call, no further batch. The sync's callback fails when SQLite does; going
 // on would deliver batches after a commit that failed.
 func TestStateTxsSinceStopsOnCallbackError(t *testing.T) {
+	t.Parallel()
 	repo := newSynthRepo(t, domain.StreamLayoutSharded)
 	repo.commit(usersState(10, func(int) string { return `{}` }))
 	stop := errors.New("stop")
@@ -689,6 +700,7 @@ func countRows(t *testing.T, store *sqliteindex.Store, query string, args ...any
 // state and converges. Recording the state early would make a crash skip
 // the documents of the batches that never committed.
 func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := newSynthRepo(t, domain.StreamLayoutSharded)
 	const docs = 10_000
@@ -775,6 +787,7 @@ func joinInts(values []int) string {
 // fixed, the next sync clears it. Failing the sync on a duplicate would stop
 // indexing the whole repository because of one document.
 func TestIndexSyncRecordsUniqueViolationsInsteadOfFailing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := newSynthRepo(t, domain.StreamLayoutSharded)
 	indexesDir := filepath.Join(repo.path, "collections", "users")

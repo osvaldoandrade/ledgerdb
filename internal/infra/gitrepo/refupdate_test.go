@@ -47,6 +47,7 @@ func hashOf(n int) plumbing.Hash {
 // succeeded, with its message. Every write moves main through it: a
 // mismatch it missed would let two writers both win.
 func TestUpdateRefCASCreateOnlyAndCompare(t *testing.T) {
+	t.Parallel()
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
 
@@ -86,6 +87,7 @@ func TestUpdateRefCASCreateOnlyAndCompare(t *testing.T) {
 // git maintenance packs refs and git takes the same locks, so LedgerDB must
 // honour both.
 func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
+	t.Parallel()
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
 
@@ -121,6 +123,7 @@ func TestUpdateRefCASHonoursGitLockAndPackedRefs(t *testing.T) {
 // exactly one wins. Concurrent writes rest on it, here without the handle
 // that puts the writers of one process in line.
 func TestUpdateRefCASConcurrentWritersExactlyOneWins(t *testing.T) {
+	t.Parallel()
 	dir := newBareRepo(t)
 	name := plumbing.ReferenceName("refs/heads/main")
 	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: hashOf(0)}); err != nil {
@@ -148,6 +151,7 @@ func TestUpdateRefCASConcurrentWritersExactlyOneWins(t *testing.T) {
 // in packed-refs once git packed and pruned the loose ref. A ledger is a
 // plain git repository: git's tools and LedgerDB must agree on every ref.
 func TestUpdateRefCASInteroperatesWithGitCLI(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	dir := newBareRepo(t)
 	empty, err := exec.Command("git", "-C", dir, "hash-object", "-t", "tree", "-w", "--stdin").Output()

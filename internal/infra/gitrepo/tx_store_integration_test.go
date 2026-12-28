@@ -19,6 +19,7 @@ import (
 // doc.ReadStore port, LoadStreamHead returning its content hash, LoadHeadTx
 // and LoadStreamTxs its exact bytes. Every use case relies on it.
 func TestPutTxAndReadBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -69,6 +70,7 @@ func TestPutTxAndReadBack(t *testing.T) {
 // Integrity checks, stats, snapshot compaction and truncate plans enumerate
 // documents through it: a stream it missed would hide a document from them.
 func TestListDocStreams(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -122,6 +124,7 @@ func TestListDocStreams(t *testing.T) {
 // transaction blob found in main's tree reads back byte for byte. `ledgerdb
 // inspect` reads transactions through it.
 func TestReadBlob(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)

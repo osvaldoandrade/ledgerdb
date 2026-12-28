@@ -67,6 +67,7 @@ func sortedKeys(m map[string]integrityapp.StreamData) []string {
 // its state entry, under the commit of main; and that without IncludeState
 // nothing under state/ is read.
 func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
+	t.Parallel()
 	a := newWalkFixture(t, "a")
 	a.state = true
 	a.put(`{"v":1}`)
@@ -116,6 +117,7 @@ func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
 // when nothing changed, and a change confined to state/ counts only when
 // IncludeState asks for the state.
 func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
+	t.Parallel()
 	a := newWalkFixture(t, "a")
 	a.state = true
 	a.put(`{"v":1}`)
@@ -173,6 +175,7 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 // names no commit fails with integrity.ErrBaseCommitNotFound, and a ref
 // name is accepted as a base.
 func TestScanStreamsUnknownBaseAndEmptyRepo(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "a")
 	if result, got := scanAll(t, f.store, integrityapp.ScanOptions{}); len(got) != 0 || result.Commit != "" {
 		t.Fatalf("empty repository: %+v %v", result, got)
@@ -196,6 +199,7 @@ func TestScanStreamsUnknownBaseAndEmptyRepo(t *testing.T) {
 // without tx/ sets TxsErr to doc.ErrDocNotFound, and a collection named
 // DOC_* is not taken for a stream, while the streams inside it are found.
 func TestScanStreamsReportsDanglingHead(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "a")
 	stream := "documents/users/DOC_" + strings.Repeat("0", 64)
 	tx := domain.Transaction{TxID: "01X", Timestamp: 1, Collection: "users", DocID: "a", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
@@ -330,6 +334,7 @@ func buildTestTree(t testing.TB, s storer.EncodedObjectStorer, files map[string]
 // (a stale expectation returns false, not an error), and a name outside
 // refs/ledgerdb/ or a commit that is not an id is refused.
 func TestLedgerRefCompareAndSwap(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "a")
 	f.put(`{"v":1}`)
 	c1 := mainCommit(t, f.repo)

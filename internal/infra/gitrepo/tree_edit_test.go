@@ -172,8 +172,10 @@ func txEdits(t *testing.T, s storer.EncodedObjectStorer, layout domain.StreamLay
 // give the same root tree at every step. The root tree is part of every
 // commit: a difference would change what LedgerDB writes.
 func TestApplyTreeEditsMatchesLegacyAlgorithm(t *testing.T) {
+	t.Parallel()
 	for _, layout := range []domain.StreamLayout{domain.StreamLayoutFlat, domain.StreamLayoutSharded} {
 		t.Run(string(layout), func(t *testing.T) {
+			t.Parallel()
 			s := memory.NewStorage()
 			legacy, single := plumbing.ZeroHash, plumbing.ZeroHash
 			apply := func(step string, edits []treeEdit) {
@@ -221,6 +223,7 @@ func TestApplyTreeEditsMatchesLegacyAlgorithm(t *testing.T) {
 // ancestors again for every file. Fewer tree objects per write is the point
 // of the editor.
 func TestApplyTreeEditsWritesEachTreeOnce(t *testing.T) {
+	t.Parallel()
 	s := memory.NewStorage()
 	edits := txEdits(t, s, domain.StreamLayoutSharded, "users", "alice", "1_put.txpb", "payload")
 	counter := &countingStorer{EncodedObjectStorer: s}
@@ -243,6 +246,7 @@ func TestApplyTreeEditsWritesEachTreeOnce(t *testing.T) {
 // component, a "..", and one path used as both a file and a directory in
 // one batch, in either order. git fsck rejects trees with such entries.
 func TestApplyTreeEditsRejectsInvalidEdits(t *testing.T) {
+	t.Parallel()
 	s := memory.NewStorage()
 	blob := blobFor(t, s, "x")
 	cases := map[string][]treeEdit{

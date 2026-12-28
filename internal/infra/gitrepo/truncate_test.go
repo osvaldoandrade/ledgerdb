@@ -32,6 +32,7 @@ func sampleTruncatePlan() dr.TruncatePlan {
 // A truncate that dropped data or moved main would lose history that only
 // the safety branch could give back.
 func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	ctx := context.Background()
 	store, repoDir := newBundleTestRepo(t)
@@ -106,6 +107,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 // The plan commit stays unreferenced until its branch exists, so truncate
 // takes the exclusive maintenance lock and waits for writers holding it shared.
 func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	store, repoDir := newBundleTestRepo(t, "alice")
 	writer, err := LockRepoShared(context.Background(), repoDir, time.Second)
@@ -135,6 +137,10 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 // could pick in the next five seconds) and leaves those branches as they
 // were: overwriting one would destroy the safety copy of an earlier
 // truncate.
+//
+// It does not run in parallel: the names it takes cover five seconds from
+// its start, and beside the writes of other tests the truncate could come
+// later than that and pick a free name.
 func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	requireGitOnPath(t)
 	store, repoDir := newBundleTestRepo(t, "alice")

@@ -19,7 +19,8 @@ import (
 // domain.ErrRepoBusy at once instead of after minutes.
 //
 // Requires: no operation of testRuntime runs while it changes the field (a
-// plain field: the tests of this package do not run in parallel).
+// plain field): the test that calls it does not call t.Parallel, and no
+// parallel test runs beside a serial one.
 func shortenLockTimeout(tb testing.TB, target *time.Duration) {
 	tb.Helper()
 	previous := *target
@@ -118,6 +119,7 @@ func TestRunGCDefaultPruneKeepsRecentUnreachableObjects(t *testing.T) {
 // (domain.RepoLockFile) there: taking the lock first would leave a stray
 // lock file in whatever directory a mistyped --repo names.
 func TestRunGCOutsideRepositoryCreatesNoLockFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := NewStore(dir).RunGC(context.Background(), ""); err == nil {
 		t.Fatal("expected an error for a directory that is not a repository")

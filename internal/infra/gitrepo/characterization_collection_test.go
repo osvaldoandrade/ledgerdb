@@ -63,6 +63,7 @@ func charModeOf(t *testing.T, mode os.FileMode) os.FileMode {
 // refactor breaks them by changing the encoder, its indentation or the final
 // newline, or by writing them somewhere else.
 func TestCharacterizationCollectionFiles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	// The directory does not exist yet: writing a schema creates it.
 	repo := filepath.Join(t.TempDir(), "repo")
@@ -188,6 +189,7 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 // Collections written by every earlier release are read by this code: a
 // stricter or differently worded reader is a behaviour change.
 func TestCharacterizationCollectionFilesReadLeniently(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := t.TempDir()
 	store := NewStore(repo)

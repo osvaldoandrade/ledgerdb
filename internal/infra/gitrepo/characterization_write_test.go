@@ -210,6 +210,7 @@ func (w *charWriter) run(t *testing.T, op string, n int) doc.PutResult {
 // the paths match, the bytes of a blob changed: a transaction encoding or a
 // HEAD file.
 func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
+	t.Parallel()
 	cases := []charWriteCase{
 		{
 			layout: domain.StreamLayoutFlat, mode: domain.HistoryModeAppend, shard: "",
@@ -248,6 +249,7 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.layout)+"_"+string(tc.mode), func(t *testing.T) {
+			t.Parallel()
 			started := time.Now()
 			// The default durability: what a store writes unless told otherwise.
 			w := newCharWriter(t, tc.layout, tc.mode, "")
@@ -630,6 +632,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 // this by setting the options in another order, by dropping one, or by
 // leaving HEAD at go-git's default refs/heads/master.
 func TestCharacterizationInitWritesExactFiles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := filepath.Join(t.TempDir(), "not", "yet", "there")
 	store := NewStore(repo)
@@ -682,6 +685,7 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 // checks to the adapter, or derives the names another way, changes what a
 // direct caller of this port gets and how older data is named.
 func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo := t.TempDir()
 	store := NewStore(repo)

@@ -153,6 +153,7 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 // harmless; one that caches refs or the pack list per handle makes the two
 // views drift apart. The second is what this test catches.
 func TestCharacterizationSymlinkedPathIsAnotherHandle(t *testing.T) {
+	t.Parallel()
 	store, repo := charRepoWithDocs(t)
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(repo, link); err != nil {
@@ -279,6 +280,7 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 // path it is given: a caller with another spelling resolves it first, as the
 // restore use case does, and the test resolves its trailing separator so.
 func TestCharacterizationForgetRepo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "old")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "old")

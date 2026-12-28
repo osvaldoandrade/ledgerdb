@@ -24,6 +24,7 @@ import (
 // store at once all succeed, because the handle puts them in line instead of
 // letting them race on main until they run out of compare-and-swap attempts.
 func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -99,6 +100,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 // reloads the pack indexes when the pack files changed. Long-lived processes
 // keep their handles across a user's git gc.
 func TestAcquireRepoSeesExternalRepack(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -134,6 +136,7 @@ func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 // cannot see: the handle is already acquired (pack indexes loaded) when
 // another process repacks and deletes the loose copies.
 func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()

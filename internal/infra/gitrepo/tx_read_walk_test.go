@@ -153,6 +153,7 @@ func txName(ts int64, op domain.TxOp) string {
 // visit. The get service stops at the newest snapshot it meets, which is
 // what bounds a read.
 func TestWalkStreamTxsVisitsHeadThenOlderNames(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "doc1")
 	f.put(`{"a":0}`)
 	f.patch(`[{"op":"replace","path":"/a","value":1}]`)
@@ -203,6 +204,7 @@ func TestWalkStreamTxsVisitsHeadThenOlderNames(t *testing.T) {
 // would put 9 first: names do not pad their timestamps to a fixed width, so
 // only the numeric order follows the writes.
 func TestWalkStreamTxsOrdersTimestampsNumerically(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "doc1")
 	f.writeAt(9, domain.Transaction{Op: domain.TxOpPut, Snapshot: []byte(`{}`)})
 	f.writeAt(10, domain.Transaction{Op: domain.TxOpPatch, Patch: []byte(`[]`)})
@@ -224,6 +226,7 @@ func TestWalkStreamTxsOrdersTimestampsNumerically(t *testing.T) {
 // the document from the walk without a full load of the stream. Taking the
 // newest name for the head would return a stale document.
 func TestWalkStreamTxsStartsAtHeadEvenWhenNotNewest(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "doc1")
 	f.writeAt(2000, domain.Transaction{Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`)})
 	// Written by a machine whose clock is behind: its name sorts older than
@@ -255,6 +258,7 @@ func TestWalkStreamTxsStartsAtHeadEvenWhenNotNewest(t *testing.T) {
 // (.., ../HEAD, x/y.txpb) is refused, so a caller cannot walk out of the
 // stream.
 func TestWalkStreamTxsFrom(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "doc1")
 	f.put(`{"a":0}`)
 	f.patch(`[{"op":"replace","path":"/a","value":1}]`)
@@ -284,6 +288,7 @@ func TestWalkStreamTxsFrom(t *testing.T) {
 // an existing document: callers report "not found" from it rather than an
 // internal error.
 func TestWalkStreamTxsMissingStream(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "doc1")
 	if _, err := f.walk(doc.WalkOptions{}, 0); !errors.Is(err, doc.ErrDocNotFound) {
 		t.Fatalf("empty repository: expected ErrDocNotFound, got %v", err)
@@ -333,6 +338,7 @@ func (c *countingStore) LoadStreamTxs(ctx context.Context, streamPath string) ([
 // patches and the snapshot), never the whole stream. A read must cost the
 // distance to the newest snapshot, not the length of the history.
 func TestGetServiceReadsOnlyTheSnapshotSuffixFromGit(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "doc1")
 	f.put(`{"n":0}`)
 	for i := 1; i <= 25; i++ {

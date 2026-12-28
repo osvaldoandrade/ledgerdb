@@ -132,6 +132,7 @@ func commitFormatTestFiles(t testing.TB, repoPath string, ref plumbing.Reference
 // TestDetectStreamFormatEmptyRepository checks that a repository without
 // main has no format to detect: Found is false, without an error.
 func TestDetectStreamFormatEmptyRepository(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 
 	format, err := testRuntime.DetectStreamFormat(context.Background(), repoPath)
@@ -147,6 +148,7 @@ func TestDetectStreamFormatEmptyRepository(t *testing.T) {
 // documents/ tree (here a file of that name, and other roots) has no format
 // either, and that the result still names the ref it sampled.
 func TestDetectStreamFormatWithoutDocuments(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	commitFormatTestFiles(t, repoPath, mainRefName, map[string]string{
 		"README.md":                 "not a ledger",
@@ -172,6 +174,7 @@ func TestDetectStreamFormatWithoutDocuments(t *testing.T) {
 // from documents written in it, and that the result counts the collections
 // it sampled.
 func TestDetectStreamFormatRecognizesEveryFormat(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		layout domain.StreamLayout
 		mode   domain.HistoryMode
@@ -183,6 +186,7 @@ func TestDetectStreamFormatRecognizesEveryFormat(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.layout)+"_"+string(tc.mode), func(t *testing.T) {
+			t.Parallel()
 			repoPath := initFormatTestRepo(t)
 			putFormatTestDoc(t, repoPath, tc.layout, tc.mode, "users", "u1")
 			putFormatTestDoc(t, repoPath, tc.layout, tc.mode, "users", "u2")
@@ -206,6 +210,7 @@ func TestDetectStreamFormatRecognizesEveryFormat(t *testing.T) {
 // several transactions in append mode, the shape of every updated document,
 // is still recognized as sharded/append.
 func TestDetectStreamFormatAppendStreamUpdatedManyTimes(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	for i := 0; i < 3; i++ {
 		putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
@@ -225,6 +230,7 @@ func TestDetectStreamFormatAppendStreamUpdatedManyTimes(t *testing.T) {
 // (domain.ErrFormatAmbiguous), with both collections and both layouts named
 // in the error.
 func TestDetectStreamFormatCollectionsDisagreeOnLayout(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "orders", "o1")
@@ -244,6 +250,7 @@ func TestDetectStreamFormatCollectionsDisagreeOnLayout(t *testing.T) {
 // collections written in different history modes make the format ambiguous
 // too.
 func TestDetectStreamFormatCollectionsDisagreeOnHistoryMode(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAmend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "orders", "o1")
@@ -260,6 +267,7 @@ func TestDetectStreamFormatCollectionsDisagreeOnHistoryMode(t *testing.T) {
 // collection. Guessing either layout would hide documents, so it is an
 // error, and the error names the collection.
 func TestDetectStreamFormatMixedLayoutsInsideOneCollection(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u2")
@@ -279,6 +287,7 @@ func TestDetectStreamFormatMixedLayoutsInsideOneCollection(t *testing.T) {
 // without a recognizable stream) and samples nothing under state/, so the
 // one valid stream decides the format and only its collection counts.
 func TestDetectStreamFormatIgnoresUnrecognizedEntries(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	sharded := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
 	commitFormatTestFiles(t, repoPath, mainRefName, map[string]string{
@@ -311,6 +320,7 @@ func TestDetectStreamFormatIgnoresUnrecognizedEntries(t *testing.T) {
 // only tx file is current.txpb is read as amend history mode, here in the
 // flat layout.
 func TestDetectStreamFormatAmendMarkerIsCurrentTxFile(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	flat := domain.StreamPath(domain.StreamLayoutFlat, "users", "u1")
 	commitFormatTestFiles(t, repoPath, mainRefName, map[string]string{
@@ -332,6 +342,7 @@ func TestDetectStreamFormatAmendMarkerIsCurrentTxFile(t *testing.T) {
 // fetch into a repository whose local branch does not exist yet, and reports
 // that ref.
 func TestDetectStreamFormatFallsBackToOriginMain(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 
@@ -368,6 +379,7 @@ func TestDetectStreamFormatFallsBackToOriginMain(t *testing.T) {
 // TestDetectStreamFormatHonorsContext checks that a cancelled context stops
 // detection with context.Canceled.
 func TestDetectStreamFormatHonorsContext(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 
@@ -382,6 +394,7 @@ func TestDetectStreamFormatHonorsContext(t *testing.T) {
 // repository fails with git.ErrRepositoryNotExists, which the manifest
 // resolution tells from other errors to fall back to the defaults.
 func TestDetectStreamFormatNotARepository(t *testing.T) {
+	t.Parallel()
 	_, err := testRuntime.DetectStreamFormat(context.Background(), t.TempDir())
 	if !errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("expected git.ErrRepositoryNotExists, got %v", err)

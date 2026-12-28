@@ -16,6 +16,7 @@ import (
 // parses with AppliedMigrations nil: a repository made by an earlier release
 // opens as it did, with no migration recorded as applied.
 func TestParseManifestWithoutAppliedMigrationsStaysBackwardCompat(t *testing.T) {
+	t.Parallel()
 	raw := []byte(strings.Join([]string{
 		"version: 2",
 		"name: test",
@@ -38,6 +39,7 @@ func TestParseManifestWithoutAppliedMigrationsStaysBackwardCompat(t *testing.T) 
 // the db.yaml of a repository that never migrated stays as earlier releases
 // wrote it.
 func TestRenderManifestOmitsEmptyAppliedMigrations(t *testing.T) {
+	t.Parallel()
 	manifest := domain.Manifest{Version: 2, Name: "test", StreamLayout: domain.DefaultStreamLayout, HistoryMode: domain.DefaultHistoryMode}
 	rendered := renderManifest(manifest)
 	if strings.Contains(rendered, "applied_migrations") {
@@ -49,6 +51,7 @@ func TestRenderManifestOmitsEmptyAppliedMigrations(t *testing.T) {
 // survive a render and a parse, in order. The migrate use case runs only the
 // migrations db.yaml does not list: one lost on the way would run twice.
 func TestManifestAppliedMigrationsRoundTrip(t *testing.T) {
+	t.Parallel()
 	manifest := domain.Manifest{
 		Version:           2,
 		Name:              "test",
@@ -73,6 +76,7 @@ func TestManifestAppliedMigrationsRoundTrip(t *testing.T) {
 // load must detect sharded/append from the documents, with the current
 // manifest version and the directory's name.
 func TestLoadManifestWithoutFileDetectsShardedLayout(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 
@@ -97,6 +101,7 @@ func TestLoadManifestWithoutFileDetectsShardedLayout(t *testing.T) {
 // instead would make commands read sharded paths and write in the append
 // mode on that repository.
 func TestLoadManifestWithoutFileDetectsFlatAmend(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAmend, "users", "u1")
 
@@ -117,6 +122,7 @@ func TestLoadManifestWithoutFileDetectsFlatAmend(t *testing.T) {
 // reported as ManifestSourceDefault: there is nothing to detect, and what
 // gets written from then on uses today's format.
 func TestLoadManifestWithoutFileOrDocumentsUsesCurrentDefaults(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 
 	manifest, source, err := testRuntime.ResolveManifest(context.Background(), repoPath, repoPath)
@@ -134,6 +140,7 @@ func TestLoadManifestWithoutFileOrDocumentsUsesCurrentDefaults(t *testing.T) {
 // Commands that do not need a repository (and errors reported by the command
 // itself) must keep working when --repo is not a repository.
 func TestLoadManifestOutsideRepositoryUsesDefaults(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for _, repoPath := range []string{dir, filepath.Join(dir, "missing")} {
 		manifest, err := testRuntime.LoadManifest(repoPath)
@@ -151,6 +158,7 @@ func TestLoadManifestOutsideRepositoryUsesDefaults(t *testing.T) {
 // message that points to `ledgerdb repair manifest`: guessing a layout would
 // hide the documents of the other one.
 func TestLoadManifestWithoutFileAmbiguousPointsToRepair(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u2")
@@ -203,6 +211,7 @@ func TestResolveManifestKeepsTheGivenPathApart(t *testing.T) {
 
 // db.yaml stays authoritative: detection only runs when it is missing.
 func TestLoadManifestFileWinsOverDetection(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	writeManifestTestFile(t, repoPath, "version: 2\nname: x\nstream_layout: flat\nhistory_mode: append\n")
@@ -221,6 +230,7 @@ func TestLoadManifestFileWinsOverDetection(t *testing.T) {
 // 1 had: today's default (sharded) would hide every document of such a
 // repository.
 func TestLoadManifestLegacyVersionOneFileStaysFlat(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	writeManifestTestFile(t, repoPath, "version: 1\nname: legacy\n")
 
@@ -238,6 +248,7 @@ func TestLoadManifestLegacyVersionOneFileStaysFlat(t *testing.T) {
 // `repair manifest`, rather than falling back to a layout that may not be
 // the repository's.
 func TestLoadManifestCorruptFileFails(t *testing.T) {
+	t.Parallel()
 	repoPath := initFormatTestRepo(t)
 	writeManifestTestFile(t, repoPath, "version: 2\nstream_layout: shardd\n")
 
@@ -255,6 +266,7 @@ func TestLoadManifestCorruptFileFails(t *testing.T) {
 // unreadable version an absent layout stays unknown rather than read as flat
 // or as the default. A missing file is not an error, only Exists false.
 func TestReadManifestFileRecoversValidFields(t *testing.T) {
+	t.Parallel()
 	repoPath := t.TempDir()
 	writeManifestTestFile(t, repoPath, strings.Join([]string{
 		"version: 2",
@@ -299,6 +311,7 @@ func TestReadManifestFileRecoversValidFields(t *testing.T) {
 // it overwrites it; the result loads back, and no temporary file stays next
 // to it.
 func TestWriteManifestFileCreateOnlyAndReplace(t *testing.T) {
+	t.Parallel()
 	repoPath := t.TempDir()
 	first := domain.Manifest{Version: 2, Name: "a", StreamLayout: domain.StreamLayoutFlat, HistoryMode: domain.HistoryModeAppend}
 	if err := WriteManifestFile(repoPath, first, false); err != nil {

@@ -26,6 +26,7 @@ import (
 // clone's directory, and the document must read through the manifest the
 // clone then loads, with the source's head.
 func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
@@ -69,6 +70,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 // (sharded, append) would make the clone read the wrong paths and write in
 // the wrong mode.
 func TestCloneOfFlatAmendRepositoryWritesDetectedManifest(t *testing.T) {
+	t.Parallel()
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutFlat, domain.HistoryModeAmend, "users", "u1")
 
@@ -88,6 +90,7 @@ func TestCloneOfFlatAmendRepositoryWritesDetectedManifest(t *testing.T) {
 // LedgerDB only writes refs/heads/main, but a hosted remote can default to
 // another branch; the clone must still expose main locally.
 func TestCloneCreatesMainWhenRemoteDefaultBranchDiffers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
@@ -111,6 +114,7 @@ func TestCloneCreatesMainWhenRemoteDefaultBranchDiffers(t *testing.T) {
 // A remote without main (not written by LedgerDB yet) still clones through
 // its HEAD, as before; with no documents the defaults are recorded.
 func TestCloneOfRemoteWithoutMainFallsBackToItsHead(t *testing.T) {
+	t.Parallel()
 	src := initFormatTestRepo(t)
 	other := commitFormatTestFiles(t, src, "refs/heads/other", map[string]string{"README.md": "not a ledger yet"})
 	setCloneTestHead(t, src, "refs/heads/other")
@@ -136,6 +140,7 @@ func TestCloneOfRemoteWithoutMainFallsBackToItsHead(t *testing.T) {
 // destination, so the same command can be run again without first deleting
 // a half-made clone.
 func TestCloneOfMissingRemoteLeavesNothingBehind(t *testing.T) {
+	t.Parallel()
 	dst := filepath.Join(t.TempDir(), "clone")
 	if err := testRuntime.Clone(context.Background(), filepath.Join(t.TempDir(), "missing"), dst); err == nil {
 		t.Fatal("expected an error cloning a missing remote")
@@ -254,6 +259,7 @@ func cloneTestEntries(t *testing.T, dir string) []string {
 // clone's path, keeps the cloned repository for that repair, and writes no
 // db.yaml, since a guess would hide the documents of the other layout.
 func TestCloneOfAmbiguousRepositoryKeepsCloneAndExplains(t *testing.T) {
+	t.Parallel()
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, src, domain.StreamLayoutFlat, domain.HistoryModeAppend, "orders", "o1")

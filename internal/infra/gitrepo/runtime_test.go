@@ -16,12 +16,16 @@ import (
 //
 // Sharing is the point: production has one runtime per process, and tests
 // such as TestCharacterizationStoresShareOneRepository check what stores of
-// one runtime share. The variable is never reassigned. The tests of this
-// package do not call t.Parallel, so a hook, a timeout or the flush
-// primitives (plain fields) set by one test are seen by that test alone;
-// the handle cache has its own locks and the switches are atomic, for the
-// goroutines a test starts. On Windows, idle_close_windows_test.go turns on
-// closing pack files when idle before any test runs.
+// one runtime share. The variable is never reassigned. A test that sets a
+// hook, a timeout or the flush primitives (plain fields), or flips a switch,
+// does not call t.Parallel: the serial tests run one at a time, and all of
+// them end, cleanups included, before the parallel ones resume from
+// t.Parallel, their first statement. So what a test sets is seen by that
+// test alone, and the parallel tests, which only read those fields, find
+// them as NewRuntime made them; the handle cache has its own locks and the
+// switches are atomic, for the parallel tests and for the goroutines a test
+// starts. On Windows, idle_close_windows_test.go turns on closing pack files
+// when idle before any test runs.
 var testRuntime = NewRuntime()
 
 // NewStore returns a store of testRuntime bound to repoPath with the default
@@ -37,6 +41,7 @@ func NewStore(repoPath string) *Store { return testRuntime.NewStore(repoPath, St
 // repository lock into an immediate ErrRepoBusy, or every write into one
 // that flushes nothing.
 func TestNewRuntimeBehavesAsThePackageDid(t *testing.T) {
+	t.Parallel()
 	rt := NewRuntime()
 	switch {
 	case rt.writeLockTimeout != 30*time.Second || rt.gcLockTimeout != 2*time.Minute:
@@ -56,6 +61,7 @@ func TestNewRuntimeBehavesAsThePackageDid(t *testing.T) {
 // two processes would not. Close releases the files of the handles without
 // forgetting them, and the runtime goes on working.
 func TestRuntimesDoNotShareHandles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	first, second := NewRuntime(), NewRuntime()
 	store, repo := charRepoWithDocs(t, "a")

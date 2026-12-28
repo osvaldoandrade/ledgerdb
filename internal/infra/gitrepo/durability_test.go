@@ -33,6 +33,7 @@ import (
 // LEDGERDB_DURABILITY and the SDK options: reading a blank or a typo as
 // relaxed would silently stop syncing writes.
 func TestParseDurability(t *testing.T) {
+	t.Parallel()
 	cases := map[string]domain.Durability{
 		"":          domain.DurabilityFull,
 		"full":      domain.DurabilityFull,
@@ -189,6 +190,7 @@ func stagedTempFiles(t *testing.T, gitDir string) []string {
 // pack visible before the barrier, could expose a torn pack after a power
 // loss.
 func TestObjectBatchPublishesOnePack(t *testing.T) {
+	t.Parallel()
 	batch, _, gitDir := newTestBatch(t, domain.DurabilityFull)
 	counter := &syncCounter{packDir: filepath.Join(gitDir, "objects", "pack")}
 	batch.ops = counter.ops()
@@ -315,6 +317,7 @@ func TestEncodePackIndexMatchesGitIndexPack(t *testing.T) {
 // continuation bit, and the size decodes back. A wrong header corrupts every
 // entry after it in the pack.
 func TestEncodeEntryHeaderSizes(t *testing.T) {
+	t.Parallel()
 	for _, size := range []uint64{0, 1, 15, 16, 127, 128, 2047, 2048, 1 << 20, 1<<32 + 5} {
 		var buf [16]byte
 		n := encodeEntryHeader(buf[:], 3, size)
@@ -341,6 +344,7 @@ func TestEncodeEntryHeaderSizes(t *testing.T) {
 // directory sync or flush of an external object. Relaxed is the opt-out of
 // durability; a flush there would cost what the setting exists to avoid.
 func TestObjectBatchRelaxedNeverSyncs(t *testing.T) {
+	t.Parallel()
 	batch, _, _ := newTestBatch(t, domain.DurabilityRelaxed)
 	counter := &syncCounter{}
 	batch.ops = counter.ops()
@@ -465,6 +469,7 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 // commit anew), and discard drops everything, so that a publish after it
 // writes no pack (a failed write leaves nothing behind).
 func TestObjectBatchDiscardAndRollback(t *testing.T) {
+	t.Parallel()
 	batch, _, gitDir := newTestBatch(t, domain.DurabilityFull)
 	if _, err := writeBlob(batch, []byte("kept")); err != nil {
 		t.Fatal(err)
@@ -654,6 +659,7 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 // domain.ErrInvalidDurability, naming the value. Writing with a default
 // instead would give guarantees the caller did not ask for.
 func TestPutTxRejectsInvalidDurability(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	if err := NewStore(repoDir).Init(ctx); err != nil {

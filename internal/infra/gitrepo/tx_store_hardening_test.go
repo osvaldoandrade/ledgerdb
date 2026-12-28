@@ -482,6 +482,7 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 // the old non-atomic ref write: an empty refs/heads/main must not be mistaken
 // for a fresh repository (that would orphan the whole history).
 func TestPutTxRefusesToRestartHistoryOverEmptyRef(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)

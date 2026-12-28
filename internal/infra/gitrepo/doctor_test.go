@@ -50,6 +50,7 @@ func doctorTestCommits(t *testing.T, store *Store, count int) []string {
 // nothing loose, gc.auto, the git lock files with their times (ledgerdb.lock
 // is left out: it is always there), and no maintenance record.
 func TestInspectorCollectsLocalFacts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initFormatTestRepo(t)
 	store := NewStore(repoDir)
@@ -111,6 +112,7 @@ func TestInspectorCollectsLocalFacts(t *testing.T) {
 // fails on, a main ref that is empty or that names a commit the repository
 // does not have.
 func TestInspectorReportsBrokenMainRef(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initFormatTestRepo(t)
 	store := NewStore(repoDir)
@@ -145,6 +147,7 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 // it, no manifest, and gc.auto not set, since LedgerDB's Init is what sets
 // it; and that a directory that is not a repository is an error.
 func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
+	t.Parallel()
 	repoDir := newBareRepo(t)
 	facts, err := testRuntime.NewInspector(repoDir).Inspect(context.Background())
 	if err != nil {
@@ -164,6 +167,7 @@ func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
 // (CommitsBehind: found, cut short by the limit, unknown ancestor), and
 // ReadMainHead with and without main.
 func TestInspectorRemoteAndSidecarLag(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initFormatTestRepo(t)
 	store := NewStore(repoDir)
@@ -219,6 +223,7 @@ func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 // loose objects and stale locks checks warn, and main, the remote and
 // maintenance are ok.
 func TestDoctorServiceOnCraftedRepository(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initFormatTestRepo(t)
 	store := NewStore(repoDir)

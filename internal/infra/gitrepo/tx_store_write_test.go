@@ -65,6 +65,7 @@ func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
 // lock, so it leaves no ledgerdb.lock there (Truncate does, see
 // TestCharacterizationTruncateOutsideRepository).
 func TestPutTxOutsideRepositoryCreatesNoLockFile(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	tx := putTxDoc("nowhere", 1)
@@ -83,8 +84,10 @@ func TestPutTxOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 // without an expectation goes through. A refusal is domain.ErrHeadChanged,
 // which PutTx returns at once instead of retrying.
 func TestPutTxExpectedStreamHead(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, domain.HistoryModeAmend} {
 		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			repoDir := t.TempDir()
 			store := testRuntime.NewStore(repoDir, StoreOptions{HistoryMode: mode})
@@ -229,6 +232,7 @@ func streamHeadPath(t *testing.T, store *Store, stream string) string {
 // put/delete is the stream tx blob itself (one blob, half the write I/O),
 // while a patch keeps a materialized merge snapshot.
 func TestPutAndDeleteStoreOneBlobForStreamAndState(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)

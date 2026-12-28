@@ -67,6 +67,7 @@ func charProblems(t *testing.T, got []error, want []string) {
 //   - created_at is left out when it is zero, and written in UTC with the
 //     nanoseconds it has, no more.
 func TestCharacterizationManifestBytes(t *testing.T) {
+	t.Parallel()
 	flat, sharded := domain.StreamLayoutFlat, domain.StreamLayoutSharded
 	appendMode, amend := domain.HistoryModeAppend, domain.HistoryModeAmend
 	// 03:04:05.123456789 at UTC+1 is 02:04:05.123456789 UTC.
@@ -127,6 +128,7 @@ func TestCharacterizationManifestBytes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			byStore, byFile := t.TempDir(), t.TempDir()
 			if err := NewStore(byStore).WriteManifest(ctx, tc.manifest); err != nil {
@@ -171,6 +173,7 @@ func TestCharacterizationManifestBytes(t *testing.T) {
 //   - a comment after a value is part of the value;
 //   - any integer is accepted as version, also negative ones.
 func TestCharacterizationManifestLenientReading(t *testing.T) {
+	t.Parallel()
 	flat, sharded := domain.StreamLayoutFlat, domain.StreamLayoutSharded
 	appendMode, amend := domain.HistoryModeAppend, domain.HistoryModeAmend
 	const badVersion = `parse manifest version: strconv.Atoi: parsing "two": invalid syntax`
@@ -251,6 +254,7 @@ func TestCharacterizationManifestLenientReading(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			writeManifestTestFile(t, dir, tc.content)
 
@@ -295,6 +299,7 @@ func TestCharacterizationManifestLenientReading(t *testing.T) {
 //   - Neither writer creates the repository directory.
 //   - Store.WriteManifest replaces an existing file without asking.
 func TestCharacterizationManifestFileErrors(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing")
@@ -371,11 +376,13 @@ type charFormatDoc struct {
 // collections, the hint of LoadManifest): a refactor that moves them breaks
 // the order or the punctuation.
 func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	flat, sharded := domain.StreamLayoutFlat, domain.StreamLayoutSharded
 	appendMode, amend := domain.HistoryModeAppend, domain.HistoryModeAmend
 
 	t.Run("nothing to detect", func(t *testing.T) {
+		t.Parallel()
 		empty := initFormatTestRepo(t)
 		format, err := testRuntime.DetectStreamFormat(ctx, empty)
 		if err != nil || format != (StreamFormat{}) {
@@ -420,6 +427,7 @@ func TestCharacterizationFormatDetectionResultsAndTexts(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			repo := initFormatTestRepo(t)
 			for _, doc := range tc.docs {
 				putFormatTestDoc(t, repo, doc.layout, doc.mode, doc.collection, "d1")

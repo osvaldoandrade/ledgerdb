@@ -50,6 +50,7 @@ func charSameRecord(got, want maintenanceapp.Record) bool {
 // that fields are only ever added): a refactor of the record breaks them by
 // renaming or reordering a key, or by changing the time format.
 func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	// 10:00 at UTC-3 is 13:00 UTC.
 	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.FixedZone("", -3*3600))
@@ -307,6 +308,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 // refactor that renames or moves one, or that deletes it on unlock, lets
 // maintenance of one release run during a write of another.
 func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bare, checkout := newBareRepo(t), t.TempDir()
 	if _, err := git.PlainInit(checkout, false); err != nil {
@@ -394,6 +396,7 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 // how the git directory is resolved breaks them by writing the pack, the
 // reflog or the lock to the wrong one of the two directories.
 func TestCharacterizationCheckoutKeepsGitFilesInDotGit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	checkout := t.TempDir()
 	if _, err := git.PlainInit(checkout, false); err != nil {
@@ -469,6 +472,7 @@ func TestCharacterizationCheckoutKeepsGitFilesInDotGit(t *testing.T) {
 // that renames the namespace, or that stops recording the move, makes every
 // run verify everything again or, worse, skip what was never verified.
 func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
+	t.Parallel()
 	started := time.Now()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a", "b")
@@ -693,6 +697,7 @@ func TestCharacterizationTruncateWithoutGit(t *testing.T) {
 // a plan without the optional parts: the lines of a threshold and of a
 // collection are left out, the totals are always there.
 func TestCharacterizationTruncateMessage(t *testing.T) {
+	t.Parallel()
 	const want = `ledgerdb truncate plan (no data removed)
 
 This commit only records the plan below. History on main is unchanged

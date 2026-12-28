@@ -112,6 +112,7 @@ func charTxPaths(txs []indexapp.CommitTx) []string {
 // same transaction) and every patch comes back as the patch followed by the
 // merge snapshot of the state, with the same timestamp and another hash.
 func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newCharHistory(t, domain.HistoryModeAppend)
 	store, repo, c := h.store, h.repo, h.commits
@@ -239,6 +240,7 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 // scratch (its last indexed commit is never found): pinned as it is, since
 // the index and the sync are written around it.
 func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newCharHistory(t, domain.HistoryModeAmend)
 	store, c := h.store, h.commits
@@ -292,6 +294,7 @@ func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
 //     the root; other files are skipped;
 //   - a file that is not a transaction fails the whole call, with its path.
 func TestCharacterizationStatsRecordsOfUnusualTransactions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t)
 	unnamed, err := proto.Marshal(&txv3.Transaction{
@@ -512,6 +515,7 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 // a refactor of the cache must keep both paths, or objects git wrote loose
 // (a signed commit, a truncate plan) stop being found.
 func TestCharacterizationStorageFindsPackedAndLooseObjects(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repoDir := charRepoWithDocs(t, "a")
 	main := charReadMain(t, repoDir)
@@ -582,6 +586,7 @@ func TestCharacterizationStorageFindsPackedAndLooseObjects(t *testing.T) {
 // fails the whole status with that problem alone: unlike LoadManifest, the
 // text has no hint about repairing the manifest.
 func TestCharacterizationLoadStatus(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t)
 
@@ -622,6 +627,7 @@ func TestCharacterizationLoadStatus(t *testing.T) {
 // The remote's URL is what fetch, push and the credentials lookup read: a
 // refactor must keep the config section go-git and git both understand.
 func TestCharacterizationSetRemote(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t)
 	initial := charReadFile(t, repo, "config")

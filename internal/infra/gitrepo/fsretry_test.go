@@ -16,6 +16,7 @@ import (
 // other errors would only delay a real failure, and retrying forever would
 // hang a write.
 func TestRetryWhileRetriesOnlyRetryableErrors(t *testing.T) {
+	t.Parallel()
 	busy := errors.New("busy")
 	other := errors.New("other")
 	isBusy := func(err error) bool { return errors.Is(err, busy) }
@@ -53,6 +54,7 @@ func TestRetryWhileRetriesOnlyRetryableErrors(t *testing.T) {
 // for os.ErrNotExist (a ref or a lock that does not exist yet); a wrapper
 // that hid it would turn an expected case into a failure.
 func TestSharedFileHelpersKeepPlainErrors(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if _, err := readFileShared(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("readFileShared(missing) = %v, want ErrNotExist", err)

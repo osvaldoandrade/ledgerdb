@@ -45,6 +45,7 @@ func (e syncVanishedEntry) Info() (fs.FileInfo, error) {
 // order of the entries. go-git took a failed listing for "no packs" and then
 // missed every packed object for the rest of the handle's life.
 func TestStableFileInfosSkipsVanishedEntries(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	// pack-2.pack has no index (being published, or half deleted).
 	for _, name := range []string{"pack-1.idx", "pack-1.pack", "pack-2.pack"} {
@@ -96,6 +97,7 @@ func TestStableFileInfosSkipsVanishedEntries(t *testing.T) {
 // through it; LedgerDB makes bare repositories, but a plain checkout must
 // open too.
 func TestOpenStableRepoBareAndWorktree(t *testing.T) {
+	t.Parallel()
 	bare := t.TempDir()
 	if _, err := git.PlainInit(bare, true); err != nil {
 		t.Fatal(err)
@@ -170,7 +172,8 @@ func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) string {
 // that reads it is caught, and stdout is a pipe read after fn returns (fn
 // must write less than a pipe buffer). Both are restored before it returns.
 // Concurrency: os.Stdin and os.Stdout are process-wide, so no other test
-// may run meanwhile (the tests of this package do not run in parallel).
+// may run meanwhile: the test that calls it does not call t.Parallel, and
+// no parallel test runs beside a serial one.
 //
 // Time: O(s) | Space: O(s), where s is the size of what fn writes to
 // stdout.
@@ -295,6 +298,7 @@ func TestPushWithSystemGitSuccess(t *testing.T) {
 // what can never succeed; the reverse would fail a sync that one more pass
 // would finish.
 func TestIsPushRejection(t *testing.T) {
+	t.Parallel()
 	cases := map[string]bool{
 		"non-fast-forward update: refs/heads/main":                                     true,
 		"remote ref refs/heads/main required to be abc but is def":                     true,
@@ -315,6 +319,7 @@ func TestIsPushRejection(t *testing.T) {
 // push and clone to the git binary; network failures, rejected pushes and
 // cancellations do not.
 func TestSystemGitMayRecover(t *testing.T) {
+	t.Parallel()
 	handshake := func(err error) error { return fmt.Errorf("ssh: handshake failed: %w", err) }
 	agent := func(msg string) error { return fmt.Errorf("error creating SSH agent: %q", errors.New(msg)) }
 	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}

@@ -145,6 +145,7 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 // remote or not: a refactor of the remote lookup must not turn "no origin"
 // into a failure.
 func TestCharacterizationRepositoryWithoutRemote(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a")
 	tip := charReadMain(t, repo).hash.String()

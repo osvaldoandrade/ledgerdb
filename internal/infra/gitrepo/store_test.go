@@ -70,6 +70,7 @@ func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 // refs/heads/main, the only branch LedgerDB writes, so that plain git tools
 // (log, clone) show the ledger rather than an empty master.
 func TestInitPointsHEADAtMain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	store := NewStore(dir)
@@ -89,6 +90,7 @@ func TestInitPointsHEADAtMain(t *testing.T) {
 // settings of a new repository (gc.auto 0, as git reads it), so that git
 // does not gc a cloned replica on its own either.
 func TestCloneAppliesRepoDefaults(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	ctx := context.Background()
 	src := t.TempDir()
@@ -115,6 +117,7 @@ func TestCloneAppliesRepoDefaults(t *testing.T) {
 // repositories made by older releases: status must show the ledger's branch
 // rather than a repository without commits.
 func TestStatusReportsMainWhenLegacyHEADPointsAtMaster(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	store := NewStore(dir)

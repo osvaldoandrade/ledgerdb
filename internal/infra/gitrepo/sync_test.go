@@ -551,6 +551,7 @@ func TestFetchWithoutOriginOrRemoteMain(t *testing.T) {
 // succeeds and reports that it found no remote, fetched nothing and pushed
 // nothing. It needs no git program.
 func TestSyncWithoutOrigin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	local := syncTestRepo(t, StoreOptions{}, "")
 	result, err := local.Sync(ctx, domain.SyncOptions{})
@@ -566,6 +567,7 @@ func TestSyncWithoutOrigin(t *testing.T) {
 // policy fails with domain.ErrInvalidConflictPolicy before the path is
 // looked at: the directory here is not even a repository.
 func TestSyncRejectsUnknownConflictPolicy(t *testing.T) {
+	t.Parallel()
 	_, err := NewStore(t.TempDir()).Sync(context.Background(), domain.SyncOptions{OnConflict: "mine"})
 	if !errors.Is(err, domain.ErrInvalidConflictPolicy) {
 		t.Fatalf("expected ErrInvalidConflictPolicy, got %v", err)
@@ -978,7 +980,12 @@ func TestSyncPushFirst(t *testing.T) {
 // localOnlyCommits gives a replay, and that a local history with a merge
 // commit is refused with errNonLinearHistory, which matches
 // domain.ErrSyncConflict. The commits are built by hand on the empty tree.
+//
+// The test runs beside others, its sub-tests one after the other: they share
+// repo, a go-git handle that is not safe for concurrent use, and the test
+// goes on writing commits through it after them.
 func TestRelateHistories(t *testing.T) {
+	t.Parallel()
 	store := syncTestRepo(t, StoreOptions{}, "")
 	repo, err := git.PlainOpen(store.repoPath)
 	if err != nil {
@@ -1079,6 +1086,7 @@ func syncTestEmptyTree(tb testing.TB, repo *git.Repository) plumbing.Hash {
 // stream of a document), and every object written is recorded for the flush
 // before main moves.
 func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
+	t.Parallel()
 	store := syncTestRepo(t, StoreOptions{}, "")
 	syncTestPut(t, store, "users", "u1", `{"v":1}`)
 	syncTestPut(t, store, "users", "u2", `{"v":1}`)

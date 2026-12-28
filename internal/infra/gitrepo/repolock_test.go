@@ -16,6 +16,7 @@ import (
 // nil lock is a no-op. Writers take it shared and maintenance and gc
 // exclusively, so maintenance never repacks under a write in flight.
 func TestRepoLockSharedAndExclusive(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := newBareRepo(t)
 

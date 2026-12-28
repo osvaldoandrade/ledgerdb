@@ -52,6 +52,7 @@ func newBundleTestRepo(t *testing.T, docs ...string) (*Store, string) {
 // on the way, or a HEAD left on another branch, would hide documents after a
 // restore.
 func TestBundleRestoreRoundTrip(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	ctx := context.Background()
 	store, _ := newBundleTestRepo(t, "alice", "bob")
@@ -112,6 +113,7 @@ func TestBundleResolvesRelativePathAgainstWorkingDirectory(t *testing.T) {
 // A long-lived process may hold a cached handle for the restore target (for
 // example a repository that lived there before). RestoreBundle must drop it.
 func TestRestoreBundleDropsCachedHandle(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	ctx := context.Background()
 	source, _ := newBundleTestRepo(t, "alice", "bob")
@@ -189,6 +191,7 @@ func bundleTestHandleOpen(t *testing.T, repoPath string) bool {
 // refuses it), instead of restoring an empty or partial repository that
 // would look like a successful restore.
 func TestRestoreBundleRejectsCorruptBundle(t *testing.T) {
+	t.Parallel()
 	requireGitOnPath(t)
 	bundle := filepath.Join(t.TempDir(), "repo.bundle")
 	if err := os.WriteFile(bundle, []byte("# v2 git bundle\nnot really\n"), 0o644); err != nil {
