@@ -198,19 +198,39 @@ func (x *packIndex) nameAt(pos uint32) ([]byte, error) {
 	return x.scratch[:], nil
 }
 
-// offsetAt returns the pack offset of the entry at position pos, from the
-// 31-bit table or, when its entry has the high bit set, the 64-bit table.
+// offsetAt returns the pack offset of the entry at position pos: it reads
+// the entry's 31-bit table entry and decodes it (decodeOffset), reading the
+// 64-bit entry it points to from the file.
 //
-// Errors: readAt's; corruption for a 64-bit position beyond the table or an
-// offset of maxLargeOffset or more.
+// Errors: readAt's; decodeOffset's.
 //
 // Time: O(1) | Space: O(1): one read, two for a 64-bit offset.
 func (x *packIndex) offsetAt(pos uint32) (int64, error) {
-	var buf [8]byte
-	if err := x.readAt(buf[:4], x.off32Start()+int64(pos)*4, "offset"); err != nil {
+	var buf [4]byte
+	if err := x.readAt(buf[:], x.off32Start()+int64(pos)*4, "offset"); err != nil {
 		return 0, err
 	}
-	raw := binary.BigEndian.Uint32(buf[:4])
+	return x.decodeOffset(binary.BigEndian.Uint32(buf[:]), nil)
+}
+
+// decodeOffset returns the pack offset that raw, an entry of the 31-bit
+// table, stands for: raw itself when its high bit is clear; otherwise the
+// entry of the 64-bit table at the position its other 31 bits give. large
+// is that whole table when the caller has read it (ReadIndexEntries), or nil
+// to read the one entry from the file (a lookup).
+//
+// Requires: large is nil or holds the largeCount() entries of the table.
+// Errors: corruption "large offset entry <i> out of range" for a position
+// beyond the table, "large offset <v> out of range" for an offset of
+// maxLargeOffset or more; readAt's when the entry is read from the file.
+// Concurrency: it reads only fields fixed at open, into a buffer of its
+// own, so it adds nothing to the index's rule (see packIndex).
+// Why one decoder for both readers: a lookup and pack compaction must agree
+// on every entry, a damaged one included.
+//
+// Time: O(1) | Space: O(1): one 8-byte read when large is nil and the high
+// bit is set, none otherwise.
+func (x *packIndex) decodeOffset(raw uint32, large []byte) (int64, error) {
 	if raw&idxLargeOffset == 0 {
 		return int64(raw), nil
 	}
@@ -218,10 +238,14 @@ func (x *packIndex) offsetAt(pos uint32) (int64, error) {
 	if i >= x.largeCount() {
 		return 0, fmt.Errorf("%w: large offset entry %d out of range", errCorrupt, i)
 	}
-	if err := x.readAt(buf[:], x.off64Start()+i*8, "large offset"); err != nil {
+	var buf [8]byte
+	entry := buf[:]
+	if large != nil {
+		entry = large[i*8 : i*8+8]
+	} else if err := x.readAt(entry, x.off64Start()+i*8, "large offset"); err != nil {
 		return 0, err
 	}
-	off := binary.BigEndian.Uint64(buf[:])
+	off := binary.BigEndian.Uint64(entry)
 	if off >= maxLargeOffset {
 		return 0, fmt.Errorf("%w: large offset %d out of range", errCorrupt, off)
 	}
@@ -363,7 +387,9 @@ type IndexEntry struct {
 //
 // Errors: openPackIndex's (ErrUnsupported, bare, for a version 1 index);
 // corruption for a truncated table, ids out of order, or a 64-bit offset
-// whose position or value is out of range.
+// whose position or value is out of range (decodeOffset's). The entries are
+// checked in index order, the id before the offset, so the first damaged
+// entry names the error.
 // Concurrency: opens its own file; safe to call from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is the number of objects: a few large
@@ -406,20 +432,9 @@ func ReadIndexEntries(path string) ([]IndexEntry, plumbing.Hash, error) {
 			return nil, plumbing.ZeroHash, fmt.Errorf("%w: index names are not sorted", errCorrupt)
 		}
 		e.CRC = binary.BigEndian.Uint32(crcs[i*4:])
-		raw := binary.BigEndian.Uint32(off32[i*4:])
-		if raw&idxLargeOffset == 0 {
-			e.Offset = int64(raw)
-			continue
+		if e.Offset, err = idx.decodeOffset(binary.BigEndian.Uint32(off32[i*4:]), off64); err != nil {
+			return nil, plumbing.ZeroHash, err
 		}
-		j := int64(raw &^ idxLargeOffset)
-		if j >= int64(len(off64)/8) {
-			return nil, plumbing.ZeroHash, fmt.Errorf("%w: large offset entry %d out of range", errCorrupt, j)
-		}
-		off := binary.BigEndian.Uint64(off64[j*8:])
-		if off >= maxLargeOffset {
-			return nil, plumbing.ZeroHash, fmt.Errorf("%w: large offset %d out of range", errCorrupt, off)
-		}
-		e.Offset = int64(off)
 	}
 	return entries, checksum, nil
 }

@@ -31,13 +31,45 @@ var (
 	// errCorrupt marks invalid pack or index data. It is unexported so that
 	// only this package makes errors IsCorrupt matches: another error with
 	// the same text is not one.
+	//
+	// Why an error made with it carries its cause with %v, in the text and
+	// out of the chain, where %w would keep it: errors.Is must see the
+	// corruption alone. A cause such as io.EOF, io.ErrUnexpectedEOF or a
+	// *fs.PathError would let a caller take damaged data for the end of a
+	// stream or for a missing file (Object itself retries on
+	// os.ErrNotExist, taking it for a deleted pack), and an error must
+	// never be two classes at once (see the package comment).
 	errCorrupt = errors.New("packread: corrupt pack data")
 )
 
 // IsCorrupt reports whether err, or an error it wraps, comes from invalid
 // pack or index data. Such an error is never ErrNotFound nor ErrUnsupported:
 // a damaged pack must not pass for a missing object.
+//
+// Kept for its pins: no production code calls it, since the git adapter
+// tells ErrNotFound from every other error and hands the others to go-git.
+// The tests pin the three classes through it (charWantError,
+// TestCharSentinelsAndClassification), and it is the one way a caller
+// outside the package can tell damaged data from unsupported data.
 func IsCorrupt(err error) bool { return errors.Is(err, errCorrupt) }
+
+// corruptText is a corruption error whose text has no variable part. It
+// reads and matches as fmt.Errorf("%w: "+text, errCorrupt) would: the same
+// text, and errors.Is finds errCorrupt through Unwrap.
+//
+// Concurrency: an immutable string; safe from any goroutine.
+// Why constants of a type rather than variables made by fmt.Errorf: a
+// function that returns a constant allocates nothing and stays cheap enough
+// for the compiler to inline it (entrySize and ofsDistance, which decode
+// every entry read), and constants need no initialization, which would run
+// at the start of every process that links the package.
+type corruptText string
+
+// Error returns errCorrupt's text, then e's.
+func (e corruptText) Error() string { return errCorrupt.Error() + ": " + string(e) }
+
+// Unwrap returns errCorrupt, which IsCorrupt matches.
+func (e corruptText) Unwrap() error { return errCorrupt }
 
 // The bounds that keep a damaged or hostile pack from exhausting memory,
 // time or file descriptors.
@@ -117,7 +149,9 @@ func (o *Object) Bytes() []byte { return o.data }
 //
 // Invariants: packs holds one entry per pack-*.idx with its .pack found by
 // the last listing, less those found deleted since; open counts the packs
-// whose index is open; scanned is false only while packs is empty.
+// whose index is open; scanned is false only while packs is empty; a pack
+// that leaves packs leaves no base in bases (forget, or Close, which clears
+// both).
 // Concurrency: safe for concurrent use. Every method holds mu for its whole
 // run, so the lookups of one Reader are serialized.
 // Why one mutex: a lookup takes microseconds, and almost every lookup
@@ -165,7 +199,8 @@ const maxRescans = 8
 // Invariants: data is open only while idx is; both are nil while the pack's
 // files are closed (not opened yet, or evicted). A closed pack keeps its
 // cached bases: git names a pack after its content, so the same pack reopens
-// with the same entries at the same offsets.
+// with the same entries at the same offsets. A pack found deleted, or whose
+// open index was rewritten in place, loses them (forget).
 type pack struct {
 	name    string     // pack-<hash>, without extension
 	idx     *packIndex // nil while closed
@@ -287,9 +322,10 @@ func (r *Reader) Close() error {
 // deleted before it opens it, twice in a row: a single rescan then reported
 // an object that was there all along as missing.
 //
-// Time: O(r·p·log n) | Space: O(1) besides the listings, where r ≤
-// maxRescans+1 is the number of searches, p the number of packs and n the
-// number of objects of the largest.
+// Time: O(r·p·log n), plus each rescan's listing (see rescan) and the walk
+// of the base cache for each pack found deleted (see search) | Space: O(1)
+// besides the listings, where r ≤ maxRescans+1 is the number of searches,
+// p the number of packs and n the number of objects of the largest.
 func (r *Reader) locate(h plumbing.Hash) (*pack, int64, error) {
 	if !r.scanned {
 		if _, err := r.rescan(); err != nil {
@@ -315,7 +351,8 @@ func (r *Reader) locate(h plumbing.Hash) (*pack, int64, error) {
 // h, with the offset of h's entry, and moves that pack to the front.
 //
 // Guarantees: a pack whose index file is gone (deleted by a repack since the
-// listing) is closed and dropped from the list, and the search goes on.
+// listing, while its index was closed) is forgotten, files and cached bases,
+// and dropped from the list, and the search goes on.
 // Errors: ErrNotFound, bare, when no listed pack holds h; an error opening an
 // index, as it is (ErrUnsupported, corruption); an error reading one,
 // wrapped as "search <pack>: ...".
@@ -323,14 +360,15 @@ func (r *Reader) locate(h plumbing.Hash) (*pack, int64, error) {
 // Why recency order: consecutive lookups mostly hit the pack the last one
 // hit, so the front pack answers most of them with one index search.
 //
-// Time: O(p·log n) | Space: O(1), where p is the number of packs and n the
-// number of objects of the largest.
+// Time: O(p·log n + q·b) | Space: O(1), where p is the number of packs, n
+// the number of objects of the largest, q the number of packs found deleted
+// and b the number of cached bases (forget's walk).
 func (r *Reader) search(h plumbing.Hash) (*pack, int64, error) {
 	for i := 0; i < len(r.packs); i++ {
 		p := r.packs[i]
 		if err := r.openIndex(p); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				_ = r.closePack(p)
+				r.forget(p)
 				r.packs = append(r.packs[:i], r.packs[i+1:]...)
 				i--
 				continue
@@ -361,7 +399,9 @@ func (r *Reader) search(h plumbing.Hash) (*pack, int64, error) {
 // Errors: rescan's.
 // Concurrency: holds r.mu.
 //
-// Time: O(f + p log p) | Space: O(f), as rescan.
+// Time: O(f·log f + q·b) | Space: O(f), as rescan, where f is the number of
+// files in the directory, q the number of packs gone or rewritten and b the
+// number of cached bases.
 func (r *Reader) Refresh() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -375,9 +415,10 @@ func (r *Reader) Refresh() error {
 // packs changed.
 //
 // Guarantees: a pack still listed keeps its place in the base cache and its
-// open files, unless its open index changed on disk; a pack no longer listed
-// is closed and its bases dropped; a new pack joins unopened. A changed list
-// is ordered largest index first.
+// open files, unless its open index changed on disk (then it is forgotten
+// and stays listed, closed); a pack no longer listed is forgotten, files and
+// bases; a new pack joins unopened. A changed list is ordered largest index
+// first.
 // Errors: "list packs: " and the error reading the directory; a missing
 // directory lists no pack.
 // Requires: r.mu held.
@@ -390,8 +431,10 @@ func (r *Reader) Refresh() error {
 // objects live in the large packs, and a lookup rarely opens the indexes of
 // the small packs recent writes added. Lookups then reorder by use.
 //
-// Time: O(f + p log p) | Space: O(f), where f is the number of files in the
-// directory and p the number of packs; one stat when the time proves nothing
+// Time: O(f·log f + q·b) | Space: O(f), where f is the number of files in
+// the directory (listPacks; the sort of the packs, p·log p with p ≤ f, adds
+// no more), q the number of packs gone or rewritten and b the number of
+// cached bases (forget's walk); one stat when the time proves nothing
 // changed.
 func (r *Reader) rescan() (bool, error) {
 	dirInfo, statErr := os.Stat(r.packDir)
@@ -425,17 +468,31 @@ func (r *Reader) rescan() (bool, error) {
 		} else if p.idx != nil && !p.idx.matches(filepath.Join(r.packDir, c.name+".idx")) {
 			// Rewritten in place under the same name: its open files and
 			// cached bases may describe the old file.
-			_ = r.closePack(p)
-			r.bases.dropPack(p)
+			r.forget(p)
 		}
 		next = append(next, p)
 	}
 	for _, p := range known {
-		_ = r.closePack(p)
-		r.bases.dropPack(p)
+		r.forget(p)
 	}
 	r.packs, r.stamp, r.scanned = next, stamp, true
 	return true, nil
+}
+
+// forget closes p's files and drops the bases cached from it: p left the
+// directory, or its index changed under it, so neither its open files nor
+// its bases describe a pack a lookup can reach. Without the drop, the bases
+// of a pack gone from the list would stay until the cache evicts them,
+// holding memory no lookup can use.
+//
+// Errors: none; a failed close leaves nothing to undo, so it is dropped.
+// Requires: r.mu held.
+//
+// Time: O(b) | Space: O(1), where b is the number of cached bases (see
+// dropPack).
+func (r *Reader) forget(p *pack) {
+	_ = r.closePack(p)
+	r.bases.dropPack(p)
 }
 
 // listedPack is a pack listPacks found: its name, without extension, and the
@@ -456,7 +513,8 @@ type listedPack struct {
 // listing.
 // Errors: the error reading the directory; a missing directory lists nothing.
 //
-// Time: O(f) | Space: O(f), where f is the number of files in dir.
+// Time: O(f·log f) | Space: O(f), where f is the number of files in dir:
+// os.ReadDir sorts the entries by name.
 func listPacks(dir string) ([]listedPack, string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -560,10 +618,13 @@ func (r *Reader) evictOpenPacks() {
 	}
 }
 
-// closePack closes p's files. p stays in the list with its cached bases.
+// closePack closes p's files. p stays in the list with its cached bases
+// (see pack); forget is the close that drops them.
 //
 // Errors: the first error closing a file; both are closed regardless.
 // Requires: r.mu held.
+//
+// Time: O(1) | Space: O(1): two system calls at most.
 func (r *Reader) closePack(p *pack) error {
 	var first error
 	if p.data != nil {
@@ -582,19 +643,58 @@ func (r *Reader) closePack(p *pack) error {
 
 // resolve returns the type and content of the object whose entry is at
 // offset in p. A whole entry is inflated. A delta is resolved in two passes:
-// down the chain to its base (an OFS_DELTA's in the same pack, a REF_DELTA's
-// found by id in any pack) until a whole entry or a cached base, then back
-// up, applying each delta to the result of the one below.
+// down the chain to its base until a whole entry or a cached base (descend),
+// then back up, applying each delta to the result of the one below
+// (ascend).
 //
 // Guarantees: the type is a whole type. The bottom base of a chain and every
 // intermediate result are offered to the base cache (see put); the requested
 // object itself is not (the caller's object cache keeps it), and a walk that
 // fails on its way down adds nothing.
+// Errors: descend's and ascend's.
+// Requires: r.mu held.
+// Why the caller owns the chain's first links: most walks end within a few
+// deltas, on a cached base, so their chain stays in this frame's array;
+// descend appends to it and returns it, which escape analysis allows
+// without a heap allocation.
+//
+// Time: O(k·d) | Space: O(k + d), where k is the number of deltas walked and
+// d the largest size of the object and its bases; each REF_DELTA adds a
+// search.
+func (r *Reader) resolve(p *pack, offset int64) (int, []byte, error) {
+	var stack [4]link
+	chain, typ, data, err := r.descend(p, offset, stack[:0])
+	if err != nil {
+		return 0, nil, err
+	}
+	if data, err = r.ascend(chain, typ, data); err != nil {
+		return 0, nil, err
+	}
+	return typ, data, nil
+}
+
+// link is one delta of a chain resolve walks: where its entry is and the
+// entry's decoded header, kept so that ascend inflates it without parsing
+// the header again.
+type link struct {
+	pack   *pack
+	offset int64
+	header entryHeader
+}
+
+// descend walks down the delta chain that starts at offset in p, an
+// OFS_DELTA's base in the same pack, a REF_DELTA's found by id in any pack,
+// until it meets a cached base or a whole entry, which it inflates. It
+// appends every delta it passes to chain, the first nearest the object, and
+// returns chain with the type and content of the base it met.
+//
+// Guarantees: a whole entry met below at least one delta is offered to the
+// base cache; nothing else is cached on the way down.
 // Errors: corruption "delta chain deeper than 10000" once the walk has
 // passed maxDeltaDepth deltas without meeting a base; ErrUnsupported
 // "delta base <id> is not packed" when a REF_DELTA's base is in no pack (a
 // thin pack's base kept loose); openData's (os.ErrNotExist when a pack was
-// deleted), header's, inflate's, applyDelta's and search's errors.
+// deleted), header's, inflate's and search's errors.
 // Requires: r.mu held.
 // Why the bound counts the deltas walked, not the length of the chain: a
 // cached base ends the walk, so an object deeper than maxDeltaDepth is read
@@ -602,45 +702,32 @@ func (r *Reader) closePack(p *pack) error {
 // before each step's cache lookup, so a walk passes at most maxDeltaDepth
 // deltas.
 //
-// Time: O(k·d) | Space: O(k + d), where k is the number of deltas walked and
-// d the largest size of the object and its bases; each REF_DELTA adds a
-// search.
-func (r *Reader) resolve(p *pack, offset int64) (int, []byte, error) {
-	type link struct {
-		pack   *pack
-		offset int64
-		header entryHeader
-	}
-	// Most walks end within a few deltas, on a cached base: their chain
-	// stays on the stack.
-	var stack [4]link
-	chain := stack[:0]
-	var typ int
-	var data []byte
-	for { // p and offset walk down the chain
+// Time: O(k + d) | Space: O(k + d), where k is the number of deltas walked
+// and d the size of the base inflated; each REF_DELTA adds a search.
+func (r *Reader) descend(p *pack, offset int64, chain []link) ([]link, int, []byte, error) {
+	for {
 		if len(chain) > maxDeltaDepth {
-			return 0, nil, fmt.Errorf("%w: delta chain deeper than %d", errCorrupt, maxDeltaDepth)
+			return nil, 0, nil, fmt.Errorf("%w: delta chain deeper than %d", errCorrupt, maxDeltaDepth)
 		}
-		var ok bool
-		if typ, data, ok = r.bases.get(p, offset); ok {
-			break
+		if typ, data, ok := r.bases.get(p, offset); ok {
+			return chain, typ, data, nil
 		}
 		if err := r.openData(p); err != nil {
-			return 0, nil, err
+			return nil, 0, nil, err
 		}
 		h, err := p.data.header(offset)
 		if err != nil {
-			return 0, nil, err
+			return nil, 0, nil, err
 		}
 		if h.typ != objOfsDelta && h.typ != objRefDelta {
-			if data, err = p.data.inflate(h); err != nil {
-				return 0, nil, err
+			data, err := p.data.inflate(h)
+			if err != nil {
+				return nil, 0, nil, err
 			}
-			typ = h.typ
 			if len(chain) > 0 {
-				r.bases.put(p, offset, typ, data)
+				r.bases.put(p, offset, h.typ, data)
 			}
-			break
+			return chain, h.typ, data, nil
 		}
 		chain = append(chain, link{p, offset, h})
 		if h.typ == objOfsDelta {
@@ -649,29 +736,42 @@ func (r *Reader) resolve(p *pack, offset int64) (int, []byte, error) {
 		}
 		if p, offset, err = r.search(h.baseHash); err != nil {
 			if errors.Is(err, ErrNotFound) {
-				return 0, nil, fmt.Errorf("%w: delta base %s is not packed", ErrUnsupported, h.baseHash)
+				return nil, 0, nil, fmt.Errorf("%w: delta base %s is not packed", ErrUnsupported, h.baseHash)
 			}
-			return 0, nil, err
+			return nil, 0, nil, err
 		}
 	}
+}
 
+// ascend applies the deltas of chain to data, the content of their base,
+// from the last link (just above the base) to the first, and returns the
+// content of the object the first link builds. Every intermediate result is
+// offered to the base cache, under the type of the base: a delta has the
+// type of its base.
+//
+// Errors: openData's (a REF_DELTA's search may have closed a pack of the
+// chain to stay within maxOpenPacks, and it may be gone since), inflate's
+// and applyDelta's.
+// Requires: r.mu held; chain and data as descend returned them.
+//
+// Time: O(k·d) | Space: O(d), where k is len(chain) and d the largest size
+// of the object and its bases.
+func (r *Reader) ascend(chain []link, typ int, data []byte) ([]byte, error) {
 	for i := len(chain) - 1; i >= 0; i-- {
 		l := &chain[i]
-		// A REF_DELTA's search may have closed this pack to stay within
-		// maxOpenPacks.
 		if err := r.openData(l.pack); err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 		delta, err := l.pack.data.inflate(l.header)
 		if err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 		if data, err = applyDelta(data, delta); err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 		if i > 0 {
 			r.bases.put(l.pack, l.offset, typ, data)
 		}
 	}
-	return typ, data, nil
+	return data, nil
 }

@@ -2,7 +2,6 @@ package packread
 
 import (
 	"bufio"
-	"bytes"
 	"compress/zlib"
 	"encoding/binary"
 	"errors"
@@ -53,6 +52,14 @@ const (
 	exactAllocLimit = 4 << 20
 )
 
+// The corruption errors of an entry header whose text has no variable part
+// (see corruptText): entrySize and ofsDistance return them.
+const (
+	errTruncatedHeader   corruptText = "truncated object header"
+	errSizeOverflows     corruptText = "object size overflows"
+	errDistanceOverflows corruptText = "delta base offset overflows"
+)
+
 // packFile reads the entries of one open .pack with positioned reads: it
 // parses entry headers and inflates zlib streams.
 //
@@ -75,8 +82,9 @@ type packFile struct {
 // Guarantees: the file is closed unless a packFile is returned.
 // Errors: os.Open's and Stat's, as they are (os.ErrNotExist when the pack
 // was deleted); ErrUnsupported, bare, for a version other than 2 and 3;
-// corruption for a short header, a bad signature, an object count other than
-// idx's, or a file too short for a header and a trailer.
+// corruption for a short header (its cause in the text, out of the chain:
+// see errCorrupt), a bad signature, an object count other than idx's, or a
+// file too short for a header and a trailer.
 //
 // Time: O(1) | Space: O(1): one open, one stat and one 12-byte read.
 func openPackFile(path string, idx *packIndex) (_ *packFile, err error) {
@@ -136,21 +144,24 @@ type entryHeader struct {
 }
 
 // header parses the header of the entry at offset (see the layout above)
-// from one positioned read.
+// from one positioned read, in three steps: the size (entrySize) and the
+// type, then the base of a delta, an OFS_DELTA's distance (ofsDistance) or
+// a REF_DELTA's id, then the bound of the data.
 //
 // Guarantees: typ is a whole or a delta type; size is at most
 // maxObjectSize; an OFS_DELTA's baseOffset lies after the pack header and
 // before offset; dataStart lies before the trailer.
-// Errors: ErrUnsupported for a size above maxObjectSize; corruption for an
-// offset outside the entries, a failed read, a truncated header, a size or
-// distance that overflows 64 bits, an unknown type, or a base or data out of
-// range.
+// Errors, in the order of the checks, so that the first defect of an entry
+// names it: corruption for an offset outside the entries, a failed read
+// (its cause in the text, out of the chain: see errCorrupt), a truncated
+// header or a size that overflows 64 bits; ErrUnsupported for a size above
+// maxObjectSize; corruption for an unknown type, a truncated or overflowing
+// distance, a base before the pack header or after the entry, a truncated
+// base id, or data that starts at the trailer.
 // Why every bound: the offset comes from an index or from another entry, so
-// a damaged pack can point anywhere, and nothing after this re-checks it. A
-// size's tenth byte shifts by 60 and loses its bits above bit 63; an
-// eleventh is an overflow.
+// a damaged pack can point anywhere, and nothing after this re-checks it.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1): one read of at most maxHeaderLen bytes.
 func (p *packFile) header(offset int64) (entryHeader, error) {
 	limit := p.size - packTrailerLen
 	if offset < packHeaderLen || offset >= limit {
@@ -163,48 +174,22 @@ func (p *packFile) header(offset int64) (entryHeader, error) {
 	}
 	// ReadAt fails whenever it reads less than asked, so b holds a byte at
 	// least; the entry may end before the buffer does.
-	b, pos := buf[:n], 1
-	next := func() (byte, error) {
-		if pos >= len(b) {
-			return 0, fmt.Errorf("%w: truncated object header", errCorrupt)
-		}
-		c := b[pos]
-		pos++
-		return c, nil
-	}
-
-	c := b[0]
-	h := entryHeader{typ: int(c>>4) & 7}
-	size := uint64(c & 0x0f)
-	for shift := uint(4); c&0x80 != 0; shift += 7 {
-		if c, err = next(); err != nil {
-			return entryHeader{}, err
-		}
-		if shift > 60 {
-			return entryHeader{}, fmt.Errorf("%w: object size overflows", errCorrupt)
-		}
-		size |= uint64(c&0x7f) << shift
+	b := buf[:n]
+	size, pos, err := entrySize(b)
+	if err != nil {
+		return entryHeader{}, err
 	}
 	if size > maxObjectSize {
 		return entryHeader{}, fmt.Errorf("%w: object of %d bytes", ErrUnsupported, size)
 	}
-	h.size = int64(size)
-
-	switch h.typ {
+	typ := int(b[0]>>4) & 7
+	h := entryHeader{typ: typ, size: int64(size)}
+	switch typ {
 	case objCommit, objTree, objBlob, objTag:
 	case objOfsDelta:
-		if c, err = next(); err != nil {
+		var rel uint64
+		if rel, pos, err = ofsDistance(b, pos); err != nil {
 			return entryHeader{}, err
-		}
-		rel := uint64(c & 0x7f)
-		for c&0x80 != 0 {
-			if c, err = next(); err != nil {
-				return entryHeader{}, err
-			}
-			if rel > (1<<56)-1 { // (rel+1)<<7 would pass 2^63
-				return entryHeader{}, fmt.Errorf("%w: delta base offset overflows", errCorrupt)
-			}
-			rel = ((rel + 1) << 7) | uint64(c&0x7f)
 		}
 		if rel == 0 || rel > uint64(offset) {
 			return entryHeader{}, fmt.Errorf("%w: delta base offset %d out of range", errCorrupt, rel)
@@ -220,7 +205,7 @@ func (p *packFile) header(offset int64) (entryHeader, error) {
 		copy(h.baseHash[:], b[pos:pos+hashLen])
 		pos += hashLen
 	default:
-		return entryHeader{}, fmt.Errorf("%w: unknown object type %d", errCorrupt, h.typ)
+		return entryHeader{}, fmt.Errorf("%w: unknown object type %d", errCorrupt, typ)
 	}
 	h.dataStart = offset + int64(pos)
 	if h.dataStart >= limit {
@@ -229,20 +214,92 @@ func (p *packFile) header(offset int64) (entryHeader, error) {
 	return h, nil
 }
 
+// entrySize decodes the inflated size of the entry whose header starts b:
+// its low 4 bits share the first byte with the type, and its next bits
+// follow 7 a byte, least significant first, for as long as the top bit of a
+// byte is set. It returns the size and the position after it.
+//
+// Requires: b holds a byte at least.
+// Guarantees: the size is not checked: header bounds it before it checks
+// the type, so that an oversized entry of any type is unsupported rather
+// than corrupt.
+// Errors: errTruncatedHeader when b ends while the top bit is set,
+// errSizeOverflows on an eleventh byte.
+// Known gap: a tenth byte, which git refuses, shifts by 60 and loses its
+// bits above bit 63, so a size of 2^64 or more passes for its low bits;
+// inflate then finds the stream longer or shorter than that size.
+// Concurrency: pure; safe from any goroutine.
+// Why constant errors and the type left to header: they keep it within the
+// compiler's inlining budget, so that header, which decodes every entry
+// read, pays no call for it (a call cost about 4 ns an entry, half of the
+// decoding).
+//
+// Time: O(1) | Space: O(1): at most 11 bytes are read.
+func entrySize(b []byte) (uint64, int, error) {
+	c, pos := b[0], 1
+	size := uint64(c & 0x0f)
+	for shift := uint(4); c&0x80 != 0; shift += 7 {
+		if pos >= len(b) {
+			return 0, 0, errTruncatedHeader
+		}
+		if shift > 60 {
+			return 0, 0, errSizeOverflows
+		}
+		c = b[pos]
+		pos++
+		size |= uint64(c&0x7f) << shift
+	}
+	return size, pos, nil
+}
+
+// ofsDistance decodes the distance back from an OFS_DELTA entry to its base,
+// which starts at b[pos]: 7 bits a byte, most significant first, for as long
+// as the top bit of a byte is set, each byte after the first adding one to
+// the value so far before the shift (see the layout above). It returns the
+// distance and the position after it.
+//
+// Errors: errTruncatedHeader when b ends while the top bit is set,
+// errDistanceOverflows when the distance would pass 2^63 (on a ninth byte).
+// Concurrency: pure; safe from any goroutine.
+// Why constant errors: as for entrySize, header inlines it.
+//
+// Time: O(1) | Space: O(1): at most 9 bytes are read.
+func ofsDistance(b []byte, pos int) (uint64, int, error) {
+	var rel uint64
+	for i := pos; i < len(b); i++ {
+		c := b[i]
+		if i > pos {
+			if rel > (1<<56)-1 { // (rel+1)<<7 would pass 2^63
+				return 0, 0, errDistanceOverflows
+			}
+			rel = (rel + 1) << 7
+		}
+		rel |= uint64(c & 0x7f)
+		if c&0x80 == 0 {
+			return rel, i + 1, nil
+		}
+	}
+	return 0, 0, errTruncatedHeader
+}
+
 // inflate decompresses the zlib stream at h.dataStart into exactly h.size
 // bytes, and checks that the stream ends there, which also verifies its
 // Adler-32 checksum.
 //
+// Guarantees: the result's capacity is its length, so whoever keeps it (the
+// base cache, the caller's object cache) holds what it counts.
 // Errors: corruption for a bad zlib header, a stream shorter or longer than
 // h.size, or a checksum mismatch; the cause stays in the text, out of the
-// chain.
+// chain (see errCorrupt). A checksum error that comes with the last bytes
+// is reported by the final probe, as "inflate: ...".
 // Why the readers are reused: a zlib reader holds a 32 KiB window and its
 // tables, so making one per entry would dominate the cost of small objects;
 // keeping the section reader and the probe byte in p spares two more heap
 // allocations per entry.
 // Why two ways to fill the result: up to exactAllocLimit it has its declared
-// size from the start; above, it grows with the data actually inflated, so
-// that a corrupt size field cannot allocate hundreds of megabytes up front.
+// size from the start; above, it grows with the data actually inflated
+// (inflateLarge), so that a corrupt size field cannot allocate hundreds of
+// megabytes up front.
 //
 // Time: O(c + e) | Space: O(e), where c is the compressed size and e is
 // h.size.
@@ -269,17 +326,53 @@ func (p *packFile) inflate(h entryHeader) ([]byte, error) {
 			return nil, fmt.Errorf("%w: inflate %d bytes: %v", errCorrupt, h.size, err)
 		}
 	} else {
-		buf := bytes.NewBuffer(make([]byte, 0, exactAllocLimit))
-		if n, err := io.CopyN(buf, p.zr, h.size); err != nil {
-			return nil, fmt.Errorf("%w: inflate %d of %d bytes: %v", errCorrupt, n, h.size, err)
+		var err error
+		if out, err = p.inflateLarge(h.size); err != nil {
+			return nil, err
 		}
-		out = buf.Bytes()
 	}
 	if n, err := p.zr.Read(p.extra[:]); n != 0 || !errors.Is(err, io.EOF) {
 		if err == nil || errors.Is(err, io.EOF) {
 			err = errors.New("stream longer than declared size")
 		}
 		return nil, fmt.Errorf("%w: inflate: %v", errCorrupt, err)
+	}
+	return out, nil
+}
+
+// inflateLarge reads the first size bytes of p's zlib stream into a buffer
+// that starts at exactAllocLimit bytes and doubles each time it fills, but
+// never beyond size.
+//
+// Requires: size > exactAllocLimit, and inflate positioned p.zr.
+// Guarantees: the result has length and capacity size.
+// Errors: corruption "inflate <n> of <size> bytes: ..." when the stream ends
+// (EOF) or fails before size bytes, with n the bytes inflated by then. An
+// error that comes with the last byte is left to inflate's probe, which
+// reads it again: zlib keeps its error.
+// Concurrency: as inflate, whose zlib reader it drains; the Reader's mutex
+// serializes it.
+// Why the buffer stops at size: a buffer that doubles past it would hold up
+// to twice the object, which every cache counting the object's length would
+// miss. Why not slices.Grow: append rounds a capacity up to its size class.
+//
+// Time: O(e) | Space: O(e), where e is size: the doublings copy fewer than
+// 2·e bytes in all, and at most two buffers, together under 2·e bytes, are
+// alive at once.
+func (p *packFile) inflateLarge(size int64) ([]byte, error) {
+	out := make([]byte, exactAllocLimit)
+	n := 0 // bytes inflated into out
+	for int64(n) < size {
+		if n == len(out) {
+			grown := make([]byte, min(2*int64(n), size))
+			copy(grown, out)
+			out = grown
+		}
+		m, err := p.zr.Read(out[n:])
+		n += m
+		if err != nil && int64(n) < size {
+			return nil, fmt.Errorf("%w: inflate %d of %d bytes: %v", errCorrupt, n, size, err)
+		}
 	}
 	return out, nil
 }
@@ -307,98 +400,117 @@ func objectType(t int) plumbing.ObjectType {
 //	0nnnnnnn  insert the next n bytes of the delta (n from 1 to 127)
 //	00000000  reserved
 //
-// Guarantees: the result has exactly the declared target size; every copy
-// lies within base and every insert within the delta.
-// Errors: ErrUnsupported for a target above maxObjectSize; corruption for a
-// truncated or overflowing size, a base of another size, a reserved
-// instruction, a copy or insert out of range, or a target of another size.
-// Known gap, pinned by a test: a size's tenth byte shifts by 63 and loses its
-// bits above bit 63, so a base size of 2^64 or more passes for its low bits.
+// It reads the two sizes (deltaSizes), then runs the instructions into a
+// target allocated to its declared size.
+//
+// Guarantees: the result has exactly the declared target size, and its
+// capacity is its length; every copy lies within base and every insert
+// within the delta.
+// Errors: deltaSizes' (a truncated or overflowing size, a base of another
+// size, ErrUnsupported for a target above maxObjectSize); corruption for a
+// reserved instruction, a truncated copy, a copy or insert out of range, or
+// a target of another size.
 // Concurrency: pure; safe from any goroutine.
 // Why the target is allocated whole: its size is declared and capped, and
 // appending into exact capacity copies nothing twice.
+// Why one loop decodes a copy: its seven argument bytes are one
+// little-endian field, offset in bytes 0-3 and size in bytes 4-6, and bit i
+// of the instruction says whether byte i is present.
 //
 // Time: O(t + l) | Space: O(t), where t is the target size and l the length
 // of the delta.
 func applyDelta(base, delta []byte) ([]byte, error) {
-	pos := 0
-	varint := func() (uint64, error) {
-		var v uint64
-		for shift := uint(0); ; shift += 7 {
-			if pos >= len(delta) {
-				return 0, fmt.Errorf("%w: truncated delta header", errCorrupt)
-			}
-			c := delta[pos]
-			pos++
-			if shift > 63 {
-				return 0, fmt.Errorf("%w: delta size overflows", errCorrupt)
-			}
-			v |= uint64(c&0x7f) << shift
-			if c&0x80 == 0 {
-				return v, nil
-			}
-		}
-	}
-	srcSize, err := varint()
+	dstSize, pos, err := deltaSizes(base, delta)
 	if err != nil {
 		return nil, err
-	}
-	if srcSize != uint64(len(base)) {
-		return nil, fmt.Errorf("%w: delta base size %d, have %d", errCorrupt, srcSize, len(base))
-	}
-	dstSize, err := varint()
-	if err != nil {
-		return nil, err
-	}
-	if dstSize > maxObjectSize {
-		return nil, fmt.Errorf("%w: delta target of %d bytes", ErrUnsupported, dstSize)
 	}
 	out := make([]byte, 0, dstSize)
 	for pos < len(delta) {
 		cmd := delta[pos]
 		pos++
-		switch {
-		case cmd&0x80 != 0: // copy
-			var off, size uint64
-			for i := uint(0); i < 4; i++ {
-				if cmd&(1<<i) != 0 {
-					if pos >= len(delta) {
-						return nil, fmt.Errorf("%w: truncated copy offset", errCorrupt)
-					}
-					off |= uint64(delta[pos]) << (8 * i)
-					pos++
-				}
-			}
-			for i := uint(0); i < 3; i++ {
-				if cmd&(0x10<<i) != 0 {
-					if pos >= len(delta) {
-						return nil, fmt.Errorf("%w: truncated copy size", errCorrupt)
-					}
-					size |= uint64(delta[pos]) << (8 * i)
-					pos++
-				}
-			}
-			if size == 0 {
-				size = 0x10000
-			}
-			// off < 2^32 and size < 2^24: the sum cannot wrap.
-			if off+size > uint64(len(base)) || uint64(len(out))+size > dstSize {
-				return nil, fmt.Errorf("%w: delta copy out of range", errCorrupt)
-			}
-			out = append(out, base[off:off+size]...)
-		case cmd != 0: // insert
+		if cmd&0x80 == 0 { // insert the next cmd bytes; 0 is reserved
 			n := int(cmd)
+			if n == 0 {
+				return nil, fmt.Errorf("%w: reserved delta opcode", errCorrupt)
+			}
 			if pos+n > len(delta) || uint64(len(out)+n) > dstSize {
 				return nil, fmt.Errorf("%w: delta insert out of range", errCorrupt)
 			}
 			out = append(out, delta[pos:pos+n]...)
 			pos += n
-		default:
-			return nil, fmt.Errorf("%w: reserved delta opcode", errCorrupt)
+			continue
 		}
+		var arg uint64 // byte i of the copy's arguments at bits 8i to 8i+7
+		for i := uint(0); i < 7; i++ {
+			if cmd&(1<<i) == 0 {
+				continue
+			}
+			if pos >= len(delta) { // byte i belongs to the offset (0-3) or the size (4-6)
+				return nil, fmt.Errorf("%w: truncated copy %s", errCorrupt, [2]string{"offset", "size"}[i/4])
+			}
+			arg |= uint64(delta[pos]) << (8 * i)
+			pos++
+		}
+		off, size := arg&0xffffffff, arg>>32
+		if size == 0 {
+			size = 0x10000
+		}
+		// off < 2^32 and size < 2^24: the sum cannot wrap.
+		if off+size > uint64(len(base)) || uint64(len(out))+size > dstSize {
+			return nil, fmt.Errorf("%w: delta copy out of range", errCorrupt)
+		}
+		out = append(out, base[off:off+size]...)
 	}
 	if uint64(len(out)) != dstSize {
 		return nil, fmt.Errorf("%w: delta produced %d bytes, want %d", errCorrupt, len(out), dstSize)
 	}
 	return out, nil
+}
+
+// deltaSizes reads the header of delta: the size of the base, which must be
+// len(base), then the size of the target, each 7 bits a byte, least
+// significant first, for as long as the top bit of a byte is set. It
+// returns the target size and the position of the first instruction.
+//
+// Guarantees: the target size is at most maxObjectSize.
+// Errors: corruption "truncated delta header" when delta ends inside a
+// size, "delta size overflows" on a size's eleventh byte, "delta base size
+// <s>, have <len(base)>" for a base of another size, checked before the
+// target size is read; ErrUnsupported for a target above maxObjectSize,
+// refused before anything is allocated for it.
+// Known gap, pinned by a test: a size's tenth byte shifts by 63 and loses
+// its bits above bit 63, so a base size of 2^64 or more passes for its low
+// bits.
+// Concurrency: pure; safe from any goroutine.
+// Why one loop for both sizes: they share their encoding, and it keeps the
+// decoding in this frame, where a helper per size would add two calls to
+// every delta applied.
+//
+// Time: O(1) | Space: O(1): at most 22 bytes are read.
+func deltaSizes(base, delta []byte) (uint64, int, error) {
+	var size [2]uint64 // of the base, then of the target
+	pos := 0
+	for k := range size {
+		for shift := uint(0); ; shift += 7 {
+			if pos >= len(delta) {
+				return 0, 0, fmt.Errorf("%w: truncated delta header", errCorrupt)
+			}
+			c := delta[pos]
+			pos++
+			if shift > 63 {
+				return 0, 0, fmt.Errorf("%w: delta size overflows", errCorrupt)
+			}
+			size[k] |= uint64(c&0x7f) << shift
+			if c&0x80 == 0 {
+				break
+			}
+		}
+		if k == 0 && size[0] != uint64(len(base)) {
+			return 0, 0, fmt.Errorf("%w: delta base size %d, have %d", errCorrupt, size[0], len(base))
+		}
+	}
+	if size[1] > maxObjectSize {
+		return 0, 0, fmt.Errorf("%w: delta target of %d bytes", ErrUnsupported, size[1])
+	}
+	return size[1], pos, nil
 }

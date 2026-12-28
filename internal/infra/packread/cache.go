@@ -7,14 +7,18 @@ import "container/list"
 // inflate the shared part once. It evicts the least recently used bases.
 //
 // Invariants: entries and lru hold the same entries, the most recently used
-// at the front of lru; size is the sum of their lengths, at most limit after
-// every put.
+// at the front of lru; size is the sum of their capacities, at most limit
+// after every put.
 // Concurrency: not safe for concurrent use; the Reader's mutex serializes it.
 // Why bound bytes, not entries: a base can be a few bytes or megabytes, and
 // memory is what the bound protects.
+// Why capacities, not lengths: a slice keeps its whole array alive, whatever
+// its length. inflate and applyDelta allocate their results to the exact
+// size, so today the two agree, but the bound must not depend on how a
+// caller allocated what it offers.
 type baseCache struct {
 	limit   int                       // bytes
-	size    int                       // bytes held
+	size    int                       // bytes held: the capacities of the bases
 	lru     *list.List                // of *baseEntry
 	entries map[baseKey]*list.Element // the elements of lru, by key
 }
@@ -56,15 +60,15 @@ func (c *baseCache) get(p *pack, offset int64) (int, []byte, bool) {
 }
 
 // put caches data as the base at offset in p, evicting the least recently
-// used bases to stay within the limit. A base larger than a quarter of the
-// limit is not cached: it would evict everything else for a single reuse. A
-// key already cached only moves to the front: the same entry inflates to the
-// same bytes.
+// used bases to stay within the limit. A base whose capacity passes a
+// quarter of the limit is not cached: it would evict everything else for a
+// single reuse. A key already cached only moves to the front: the same entry
+// inflates to the same bytes.
 //
 // Time: O(1) amortized | Space: O(1), plus the entry; an eviction costs O(1)
 // per base evicted.
 func (c *baseCache) put(p *pack, offset int64, typ int, data []byte) {
-	if len(data) > c.limit/4 {
+	if cap(data) > c.limit/4 {
 		return
 	}
 	key := baseKey{p, offset}
@@ -72,25 +76,30 @@ func (c *baseCache) put(p *pack, offset int64, typ int, data []byte) {
 		c.lru.MoveToFront(el)
 		return
 	}
-	for c.size+len(data) > c.limit && c.lru.Len() > 0 {
+	for c.size+cap(data) > c.limit && c.lru.Len() > 0 {
 		c.remove(c.lru.Back())
 	}
 	c.entries[key] = c.lru.PushFront(&baseEntry{key: key, typ: typ, data: data})
-	c.size += len(data)
+	c.size += cap(data)
 }
 
-// remove forgets the entry of el.
+// remove forgets the entry of el and gives its capacity back to the bound.
+//
+// Time: O(1) | Space: O(1).
 func (c *baseCache) remove(el *list.Element) {
 	e := el.Value.(*baseEntry)
 	c.lru.Remove(el)
 	delete(c.entries, e.key)
-	c.size -= len(e.data)
+	c.size -= cap(e.data)
 }
 
-// dropPack forgets every base read from p, a pack that left the list or was
-// rewritten.
+// dropPack forgets every base read from p. The Reader calls it (through
+// forget) when p leaves the pack list, deleted, or when p's index was
+// rewritten in place, so that no base outlives the pack it came from: it
+// would hold memory no lookup can reach, or describe a file that changed.
 //
-// Time: O(b) | Space: O(1), where b is the number of cached bases.
+// Time: O(b) | Space: O(1), where b is the number of cached bases: the walk
+// visits every base, since nothing indexes them by pack.
 func (c *baseCache) dropPack(p *pack) {
 	for el := c.lru.Front(); el != nil; {
 		next := el.Next()
