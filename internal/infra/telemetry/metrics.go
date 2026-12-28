@@ -1,49 +1,155 @@
 package telemetry
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Metrics exposes the Prometheus collectors used by the `ledgerdb index watch`
-// command and implements indexapp.Observer so the SyncService can drive them
-// with per-tx events.
+// Metrics holds the Prometheus metrics of `ledgerdb index watch`,
+// implements indexapp.Observer so the SyncService can drive them with
+// per-tx events, and serves them on /metrics (Server, RunServer; the
+// formats are in scrape.go and format.go).
 //
 // Metrics is opt-in: it is constructed only when --metrics-addr is provided
-// on the watch command. Its collectors are registered against an isolated
-// Registry so it never touches Prometheus' global default registry — this
-// keeps the CLI well behaved when embedded or invoked repeatedly in tests.
+// on the watch command. Each Metrics owns its series, and nothing is shared
+// between two of them, which keeps the CLI well behaved when embedded or
+// invoked repeatedly in tests.
 //
-// Concurrency: safe for concurrent use. The collectors guard themselves; mu
-// guards caughtUpAt, which OnSyncSuccess writes on the sync loop while a
-// scrape reads it through lagSeconds.
+// Invariants: what a scraper receives is what client_golang (v1.25) and its
+// promhttp handler served for the same collectors, byte for byte: the
+// families, their names, help texts, types, labels and buckets, the series
+// a family has (a labelled counter has a series for each combination of
+// label values seen, created on first use), and the formats, headers and
+// status codes of scrape.go. The characterization tests pin the text of a
+// scrape, and the differential tests compare every response with what
+// client_golang serves.
+// Concurrency: safe for concurrent use. mu guards the counters, the gauges
+// and the catch-up time: an observer method holds it for a few field
+// updates, a scrape only while gather copies the series, so neither waits
+// on I/O. The histogram takes no lock to observe (see histogram).
+// Why not client_golang: Go runs the init of every package a binary links,
+// and client_golang's ran in every CLI process, although only `index watch
+// --metrics` serves metrics: about 550 allocations and 117 KB at start, and
+// 0.4 ms and 1 MiB of peak memory per process, in a release build on
+// darwin/arm64. The one fix was not to link it, so this adapter implements
+// the little of it that it used.
 type Metrics struct {
-	registry *prometheus.Registry // this Metrics' own, never the default one
+	clock        func() time.Time // time.Now, or a manual clock in tests
+	gzips        sync.Pool        // *gzip.Writer, reused across compressed scrapes as promhttp did
+	syncDuration histogram        // ledgerdb_index_sync_duration_seconds; gather holds mu to read it
 
-	txApplied        *prometheus.CounterVec // ledgerdb_tx_applied_total{collection}
-	syncErrors       *prometheus.CounterVec // ledgerdb_sync_errors_total{collection,reason}
-	replicationLag   prometheus.GaugeFunc   // ledgerdb_replication_lag_seconds, computed per scrape
-	lastSuccess      prometheus.Gauge       // ledgerdb_index_last_success_timestamp_seconds
-	uniqueViolations prometheus.Gauge       // ledgerdb_index_unique_violations
-	syncDuration     prometheus.Histogram   // ledgerdb_index_sync_duration_seconds
-	casRetriesTotal  prometheus.Counter     // ledgerdb_cas_retries_observed_total: deprecated, always 0
-
-	clock func() time.Time // time.Now, or a manual clock in tests
-	mu    sync.Mutex       // guards caughtUpAt
+	mu sync.Mutex // guards every field below
 	// caughtUpAt is when the index last caught up with the head it observed:
 	// the end of the last successful sync, or the creation of Metrics before
 	// the first one.
-	caughtUpAt time.Time
+	caughtUpAt       time.Time
+	lastSuccess      float64  // ledgerdb_index_last_success_timestamp_seconds
+	uniqueViolations float64  // ledgerdb_index_unique_violations
+	casRetries       counters // ledgerdb_cas_retries_observed_total: deprecated, always 0
+	syncErrors       counters // ledgerdb_sync_errors_total{collection,reason}
+	txApplied        counters // ledgerdb_tx_applied_total{collection}
+	// handlerErrors is promhttp_metric_handler_errors_total{cause}, nil until
+	// the first Server call registers it, as promhttp registered it.
+	handlerErrors counters
+}
+
+// counters is a counter family: one series per combination of label values,
+// each created the first time it is incremented (as client_golang's
+// CounterVec created its children). A key holds the values in the order of
+// the family's label names and leaves the unused places empty; a family
+// without labels keeps its one series under the empty key.
+type counters map[[2]string]*counter
+
+// counter is one series of a counter family.
+type counter struct {
+	value   uint64    // increments since the series was created
+	created time.Time // when it was created: its created timestamp in the protobuf formats
+}
+
+// histogram is a histogram with fixed buckets that an observation updates
+// without a lock and a scrape reads whole, with client_golang's scheme of
+// two halves: observations go to the hot half, and a scrape makes the other
+// half hot, waits for the observations still writing to the old one, reads
+// it, and adds it into the new hot half, so that the hot half always ends
+// up holding every observation.
+//
+// Invariants: countAndHot counts the observations begun, in its low 63
+// bits, and its top bit names the hot half. Outside snapshot the other half
+// is zero. An observation adds to the sum of its half, then to its bucket,
+// so once the buckets of a half add up to the observations begun in it,
+// its sum holds them all too.
+// Concurrency: observe may run on any number of goroutines at once, and at
+// once with snapshot; two snapshots must not run at once.
+// Why not Metrics.mu: an observation under the lock took longer (15 ns on
+// darwin/arm64) than client_golang's lock-free one (14 ns). This one makes
+// three atomic operations, one fewer than client_golang, which kept a count
+// of its own besides the buckets, and takes 12 ns.
+type histogram struct {
+	bounds      []float64        // upper bounds of the buckets, increasing; a bound is inclusive
+	countAndHot atomic.Uint64    // observations begun, and the hot half in the top bit
+	halves      [2]histogramHalf // the hot half and the other
+	created     time.Time        // when the histogram was created: its created timestamp
+}
+
+// histogramHalf is the counts of one half of a histogram.
+type histogramHalf struct {
+	sum     atomic.Uint64   // the bits of the float64 sum of the half's observations, from +0
+	buckets []atomic.Uint64 // observations per bucket, not cumulative; the last, past the bounds, has NaN and those above every bound
+}
+
+// kind is the type of a metric family. Its value is the type's number in the
+// protobuf format (io.prometheus.client.MetricType), which the encoders
+// write as it is.
+type kind int32
+
+const (
+	counterKind   kind = 0
+	gaugeKind     kind = 1
+	histogramKind kind = 4
+)
+
+// String returns the name of the kind on the TYPE line of the text format.
+func (k kind) String() string {
+	return [...]string{counterKind: "counter", gaugeKind: "gauge", histogramKind: "histogram"}[k]
+}
+
+// family is one metric family of a scrape, as plain values: what the
+// encoders of format.go write and what the tests read.
+//
+// Invariants: name, help and labels are fixed by gather; the names, those of
+// the labels included, are valid in the legacy Prometheus syntax, so no
+// format quotes or escapes them. labels is sorted, as client_golang sorted
+// label pairs by name. series is not empty and is sorted by label values.
+type family struct {
+	name, help string
+	kind       kind
+	labels     []string // label names
+	series     []series
+}
+
+// series is one series of a family: its label values and its sample.
+type series struct {
+	values  []string  // label values, one per name of family.labels
+	value   float64   // the sample of a counter or a gauge
+	created time.Time // counters and histograms: when the series was created; zero for a gauge
+	bounds  []float64 // histograms: the upper bounds of the buckets
+	counts  []uint64  // histograms: the cumulative count of each bucket, one per bound
+	count   uint64    // histograms: the number of observations
+	sum     float64   // histograms: their sum
 }
 
 // syncDurationBuckets returns the upper bounds, in seconds, of the buckets
@@ -62,21 +168,22 @@ func syncDurationBuckets() []float64 {
 	return []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
 }
 
-// NewMetrics returns a Metrics instance with its collectors registered against
-// a private Registry. Construction does not bind any sockets; call
+// NewMetrics returns a Metrics with no series beyond those of a fresh
+// process (see gather). Construction does not bind any sockets; call
 // (*Metrics).Server to obtain an HTTP server.
 //
-// Concurrency: safe from any goroutine; every call builds its own registry.
+// Concurrency: safe from any goroutine; every call builds its own series.
 //
 // Time: O(1) | Space: O(1).
 func NewMetrics() *Metrics {
 	return newMetrics(time.Now)
 }
 
-// newMetrics builds a Metrics that reads the time from clock: its seven
-// collectors, with their names, help texts, types, labels and buckets,
-// registered in a registry of its own. The replication lag counts from this
-// call until the first successful sync.
+// newMetrics builds a Metrics that reads the time from clock: for the
+// replication lag, the last-success timestamp and the created timestamps of
+// its series. The lag counts from this call until the first successful
+// sync, and the deprecated counter and the histogram are created now, as
+// client_golang created its collectors in the constructor.
 //
 // Requires: clock may be called from the sync loop and a scrape at once
 // (time.Now may).
@@ -88,91 +195,47 @@ func NewMetrics() *Metrics {
 //
 // Time: O(1) | Space: O(1).
 func newMetrics(clock func() time.Time) *Metrics {
-	registry := prometheus.NewRegistry()
-	metrics := &Metrics{
-		registry: registry,
-		clock:    clock,
-		txApplied: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ledgerdb_tx_applied_total",
-				Help: "Total transactions applied to the SQLite index by ledgerdb index watch.",
-			},
-			[]string{"collection"},
-		),
-		syncErrors: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ledgerdb_sync_errors_total",
-				Help: "Total errors encountered while syncing the index, labelled by collection and reason.",
-			},
-			[]string{"collection", "reason"},
-		),
-		lastSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "ledgerdb_index_last_success_timestamp_seconds",
-			Help: "Unix time of the last successful index sync. Zero until the first success.",
-		}),
-		uniqueViolations: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "ledgerdb_index_unique_violations",
-			Help: "Duplicate keys recorded for unique index specs (table ledger_index_violations) after the last successful sync.",
-		}),
-		syncDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name:    "ledgerdb_index_sync_duration_seconds",
-			Help:    "Wall time spent in a single index sync iteration.",
-			Buckets: syncDurationBuckets(),
-		}),
-		casRetriesTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "ledgerdb_cas_retries_observed_total",
-			Help: "Deprecated: always 0, and removed in v0.5.0. index watch writes nothing, so it has no CAS retries to observe; a writer whose attempts run out exits 4 with retryable true.",
-		}),
+	now := clock()
+	bounds := syncDurationBuckets()
+	return &Metrics{
+		clock: clock,
+		gzips: sync.Pool{New: func() any { return gzip.NewWriter(nil) }},
+		syncDuration: histogram{bounds: bounds, created: now, halves: [2]histogramHalf{
+			{buckets: make([]atomic.Uint64, len(bounds)+1)},
+			{buckets: make([]atomic.Uint64, len(bounds)+1)},
+		}},
+		caughtUpAt: now,
+		casRetries: counters{{}: {created: now}},
+		syncErrors: counters{},
+		txApplied:  counters{},
 	}
-	metrics.caughtUpAt = clock()
-	// The lag is computed at scrape time so it keeps growing while syncs fail
-	// or hang, which is exactly when an alert on it must fire.
-	metrics.replicationLag = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-		Name: "ledgerdb_replication_lag_seconds",
-		Help: "Seconds since the index last caught up with the head it observed (end of the last successful sync; process start before the first). Grows while syncs fail.",
-	}, metrics.lagSeconds)
-	registry.MustRegister(
-		metrics.txApplied,
-		metrics.syncErrors,
-		metrics.replicationLag,
-		metrics.lastSuccess,
-		metrics.uniqueViolations,
-		metrics.syncDuration,
-		metrics.casRetriesTotal,
-	)
-	return metrics
-}
-
-// Registry exposes the underlying Prometheus registry for tests and advanced
-// embedding scenarios: it is the one registry this Metrics' collectors live
-// in.
-func (m *Metrics) Registry() *prometheus.Registry {
-	return m.registry
 }
 
 // OnTxApplied increments ledgerdb_tx_applied_total for the tx's collection,
 // "unknown" when the event has none, so that every series stays queryable.
 //
-// Concurrency: safe from any goroutine.
+// Panics: as client_golang's CounterVec did, see inc.
+// Concurrency: safe from any goroutine; it takes mu.
 //
-// Time: O(1) | Space: O(1), plus one series the first time a collection is
-// seen.
+// Time: O(c) | Space: O(1), plus one series the first time a collection is
+// seen, where c is the length of the collection name.
 func (m *Metrics) OnTxApplied(event indexapp.TxEvent) {
 	collection := event.Collection
 	if collection == "" {
 		collection = "unknown"
 	}
-	m.txApplied.WithLabelValues(collection).Inc()
+	m.inc(m.txApplied, [2]string{collection})
 }
 
 // OnSyncError increments ledgerdb_sync_errors_total. Empty collection or
 // reason values are normalized to non-empty placeholders ("_" and
 // "unknown") so the metric is always queryable.
 //
-// Concurrency: safe from any goroutine.
+// Panics: as client_golang's CounterVec did, see inc.
+// Concurrency: safe from any goroutine; it takes mu.
 //
-// Time: O(1) | Space: O(1), plus one series the first time a pair of
-// collection and reason is seen.
+// Time: O(c + r) | Space: O(1), plus one series the first time a pair of
+// collection and reason is seen, where c and r are their lengths.
 func (m *Metrics) OnSyncError(collection, reason string) {
 	if collection == "" {
 		collection = "_"
@@ -180,48 +243,198 @@ func (m *Metrics) OnSyncError(collection, reason string) {
 	if reason == "" {
 		reason = "unknown"
 	}
-	m.syncErrors.WithLabelValues(collection, reason).Inc()
+	m.inc(m.syncErrors, [2]string{collection, reason})
 }
 
-// OnSyncDuration observes a sync iteration's wall time, in seconds; a bucket
-// bound is inclusive.
+// inc adds one to the series of c that key names, and creates it first,
+// with the clock's time as its creation, the first time the key is seen.
 //
-// Concurrency: safe from any goroutine.
+// Panics: with the error client_golang's WithLabelValues panicked with,
+// "label value \"<value>\" is not valid UTF-8", when a value of a new key is
+// not valid UTF-8; nothing is created then and mu is released. A key that
+// exists passed this check when it was created.
+// Concurrency: takes mu.
+// Why it panics: the observer methods keep client_golang's behaviour
+// exactly; a collection name that is not UTF-8 is valid in LedgerDB
+// (domain.IsValidCollectionName), so this can end `index watch`, as it did.
+//
+// Time: O(k) | Space: O(1), plus one series for a new key, where k is the
+// length of the key's values.
+func (m *Metrics) inc(c counters, key [2]string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := c[key]
+	if s == nil {
+		for _, value := range key {
+			if !utf8.ValidString(value) {
+				panic(fmt.Errorf("label value %q is not valid UTF-8", value))
+			}
+		}
+		s = &counter{created: m.clock()}
+		c[key] = s
+	}
+	s.value++
+}
+
+// OnSyncDuration observes a sync iteration's wall time, in seconds (see
+// histogram.observe).
+//
+// Concurrency: safe from any goroutine; it takes no lock.
+//
+// Time: O(b) | Space: O(1), where b is the number of buckets (16).
 func (m *Metrics) OnSyncDuration(seconds float64) {
-	m.syncDuration.Observe(seconds)
+	m.syncDuration.observe(seconds)
+}
+
+// observe counts v in the first bucket whose bound it does not exceed (NaN
+// and a value above the last bound in the bucket past the bounds, as
+// client_golang counted them) and adds it to the sum, in the hot half.
+//
+// Concurrency: lock-free; see histogram.
+//
+// Time: O(b) | Space: O(1), where b is the number of buckets.
+func (h *histogram) observe(v float64) {
+	i := 0
+	for i < len(h.bounds) && !(v <= h.bounds[i]) { // NaN fits under no bound
+		i++
+	}
+	half := &h.halves[h.countAndHot.Add(1)>>63]
+	addFloat(&half.sum, v)
+	half.buckets[i].Add(1) // last: a snapshot waits for the buckets to add up
+}
+
+// addFloat adds v to the float64 whose bits a holds, atomically, as
+// client_golang's atomicAddFloat did: the addition is retried until no other
+// change of a came in between.
+//
+// Concurrency: lock-free; safe from any goroutine.
+//
+// Time: O(r) | Space: O(1), where r is the number of changes of a that
+// race with it.
+func addFloat(a *atomic.Uint64, v float64) {
+	for {
+		old := a.Load()
+		if a.CompareAndSwap(old, math.Float64bits(math.Float64frombits(old)+v)) {
+			return
+		}
+	}
+}
+
+// snapshot returns the histogram as a series of a scrape: every observation
+// begun before it, with cumulative bucket counts, as client_golang's Write
+// read them. It makes the other half hot, waits until the observations
+// begun in the old hot half have all finished (its buckets add up to the
+// count), reads that half, and adds it into the new hot half, resetting it.
+//
+// Requires: no other snapshot runs at once (gather holds Metrics.mu).
+// Concurrency: observations keep going to the new hot half meanwhile; the
+// wait yields the processor until the few that began before the switch
+// have finished.
+// Why the sum is added, not copied: the new hot half may already hold
+// observations, so the sums add in the order client_golang added them.
+//
+// Time: O(b) | Space: O(b), plus the wait, where b is the number of
+// buckets.
+func (h *histogram) snapshot() series {
+	n := h.countAndHot.Add(1 << 63)
+	hot, old := &h.halves[n>>63], &h.halves[(^n)>>63]
+	s := series{bounds: h.bounds, counts: make([]uint64, len(h.bounds)), count: n &^ (1 << 63), created: h.created}
+	for {
+		var done uint64
+		for i := range old.buckets {
+			done += old.buckets[i].Load()
+		}
+		if done == s.count {
+			break
+		}
+		runtime.Gosched()
+	}
+	s.sum = math.Float64frombits(old.sum.Swap(0))
+	addFloat(&hot.sum, s.sum)
+	var cumulative uint64
+	for i := range old.buckets {
+		c := old.buckets[i].Swap(0)
+		hot.buckets[i].Add(c)
+		cumulative += c
+		if i < len(s.counts) {
+			s.counts[i] = cumulative
+		}
+	}
+	return s
 }
 
 // OnSyncSuccess records that the index caught up with the head it observed:
 // it resets ledgerdb_replication_lag_seconds and updates the last-success
 // timestamp and the unique violation gauge.
 //
-// Concurrency: safe from any goroutine; it takes mu to move caughtUpAt.
+// Concurrency: safe from any goroutine; it reads the clock, then takes mu,
+// so a scrape sees the three values of one success together.
 func (m *Metrics) OnSyncSuccess(result indexapp.SyncResult) {
 	now := m.clock()
 	m.mu.Lock()
 	m.caughtUpAt = now
+	m.lastSuccess = float64(now.UnixNano()) / float64(time.Second)
+	m.uniqueViolations = float64(result.UniqueViolations)
 	m.mu.Unlock()
-	m.lastSuccess.Set(float64(now.UnixNano()) / float64(time.Second))
-	m.uniqueViolations.Set(float64(result.UniqueViolations))
 }
 
-// lagSeconds is the value of ledgerdb_replication_lag_seconds at a scrape:
-// the seconds from caughtUpAt to the clock's time now.
+// gather returns the families a scrape reports, in name order, with the
+// values they hold now: what client_golang's Registry.Gather returned for
+// these collectors. A counter family without any series is left out (the
+// labelled counters until their first increment), and
+// promhttp_metric_handler_errors_total is there once Server registered it.
+// ledgerdb_replication_lag_seconds is computed here, at the scrape, so it
+// keeps growing while syncs fail or hang, which is exactly when an alert on
+// it must fire; a wall clock that steps back behind the last catch-up (NTP)
+// reports 0, never a negative lag.
 //
-// Guarantees: never negative. A wall clock that steps back behind the last
-// catch-up (NTP) reports 0, and the lag grows again once the clock passes
-// that instant.
-// Concurrency: called on the scrape's goroutine; it takes mu to read
-// caughtUpAt.
-func (m *Metrics) lagSeconds() float64 {
+// Guarantees: the result shares nothing that m writes later; the bucket
+// bounds, which never change, are shared.
+// Concurrency: reads the clock, then holds mu while it copies the series,
+// which also keeps two snapshots of the histogram from running at once.
+//
+// Time: O(s·log s + b) | Space: O(s + b), where s is the number of series
+// and b the number of buckets.
+func (m *Metrics) gather() []family {
+	now := m.clock()
 	m.mu.Lock()
-	caughtUpAt := m.caughtUpAt
-	m.mu.Unlock()
-	lag := m.clock().Sub(caughtUpAt).Seconds()
-	if lag < 0 {
-		return 0
+	defer m.mu.Unlock()
+	fams := make([]family, 0, 8)
+	fams = appendCounters(fams, family{name: "ledgerdb_cas_retries_observed_total", help: "Deprecated: always 0, and removed in v0.5.0. index watch writes nothing, so it has no CAS retries to observe; a writer whose attempts run out exits 4 with retryable true."}, m.casRetries)
+	fams = append(fams,
+		gauge("ledgerdb_index_last_success_timestamp_seconds", "Unix time of the last successful index sync. Zero until the first success.", m.lastSuccess),
+		family{name: "ledgerdb_index_sync_duration_seconds", help: "Wall time spent in a single index sync iteration.", kind: histogramKind,
+			series: []series{m.syncDuration.snapshot()}},
+		gauge("ledgerdb_index_unique_violations", "Duplicate keys recorded for unique index specs (table ledger_index_violations) after the last successful sync.", m.uniqueViolations),
+		gauge("ledgerdb_replication_lag_seconds", "Seconds since the index last caught up with the head it observed (end of the last successful sync; process start before the first). Grows while syncs fail.", max(now.Sub(m.caughtUpAt).Seconds(), 0)))
+	fams = appendCounters(fams, family{name: "ledgerdb_sync_errors_total", help: "Total errors encountered while syncing the index, labelled by collection and reason.", labels: []string{"collection", "reason"}}, m.syncErrors)
+	fams = appendCounters(fams, family{name: "ledgerdb_tx_applied_total", help: "Total transactions applied to the SQLite index by ledgerdb index watch.", labels: []string{"collection"}}, m.txApplied)
+	if m.handlerErrors != nil {
+		fams = appendCounters(fams, family{name: "promhttp_metric_handler_errors_total", help: "Total number of internal errors encountered by the promhttp metric handler.", labels: []string{"cause"}}, m.handlerErrors)
 	}
-	return lag
+	return fams
+}
+
+// gauge returns the family of a gauge without labels and its one value.
+func gauge(name, help string, value float64) family {
+	return family{name: name, help: help, kind: gaugeKind, series: []series{{value: value}}}
+}
+
+// appendCounters appends f, a counter family with its name, help and label
+// names, to fams with one series per counter of c, sorted by label values as
+// client_golang sorted them; it appends nothing when c is empty.
+//
+// Time: O(s·log s) | Space: O(s), where s is len(c).
+func appendCounters(fams []family, f family, c counters) []family {
+	if len(c) == 0 {
+		return fams
+	}
+	f.series = make([]series, 0, len(c))
+	for key, s := range c {
+		f.series = append(f.series, series{values: key[:len(f.labels)], value: float64(s.value), created: s.created})
+	}
+	slices.SortFunc(f.series, func(a, b series) int { return slices.Compare(a.values, b.values) })
+	return append(fams, f)
 }
 
 // ServerConfig configures how Metrics.Server binds.
@@ -252,12 +465,14 @@ var ErrPublicBindRefused = errors.New("metrics endpoint refusing to bind on non-
 // trimmed, with "auto" (any case) replaced by 127.0.0.1:9090. Without
 // AllowPublic the host must be "localhost" (any case) or a loopback IP;
 // AllowPublic skips the check altogether, and the port is never checked
-// here (binding fails later). The first call registers promhttp's own error
-// counter in the registry; later calls reuse it.
+// here (binding fails later). The first call that returns a server
+// registers promhttp_metric_handler_errors_total, with its two series
+// created in promhttp's order (gathering, then encoding); later calls reuse
+// it, so every server of one Metrics counts into the same series.
 // Errors: "metrics addr is empty"; ErrPublicBindRefused; "invalid metrics
 // addr \"<addr>\": <cause>" (see assertLoopback). Nothing is bound in any
 // case.
-// Concurrency: safe from any goroutine.
+// Concurrency: safe from any goroutine; it takes mu to register.
 // Why only a read-header timeout: it is the protection against a slow
 // client, while a write timeout would cut a slow scrape.
 //
@@ -275,8 +490,16 @@ func (m *Metrics) Server(cfg ServerConfig) (*http.Server, error) {
 			return nil, err
 		}
 	}
+	m.mu.Lock()
+	if m.handlerErrors == nil {
+		m.handlerErrors = counters{}
+		for _, cause := range [...]string{"gathering", "encoding"} {
+			m.handlerErrors[[2]string{cause}] = &counter{created: m.clock()}
+		}
+	}
+	m.mu.Unlock()
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{Registry: m.registry}))
+	mux.Handle("/metrics", http.HandlerFunc(m.serve))
 	return &http.Server{
 		Addr:              addr,
 		Handler:           mux,

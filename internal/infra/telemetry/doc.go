@@ -5,17 +5,28 @@
 // of internal/app/index calls; the watch command combines them with
 // indexapp.NewCombinedObserver.
 //
+// The metrics are its own: the series (metrics.go), the negotiation of a
+// scrape (scrape.go) and the exposition formats (format.go: the text format
+// 0.0.4, the delimited protobuf format written with protowire, and the
+// protobuf text formats), with no Prometheus library linked. Go runs the
+// init of every package a binary links, so linking client_golang cost every
+// CLI process its init, although only `index watch --metrics` serves
+// metrics.
+//
 // Why an adapter: the collectors, the HTTP server and the log file are a
 // framework and I/O, which the use case layer must not hold. The observer
 // callbacks are the only contract between the two, so the sync service knows
 // nothing of what listens.
 //
 // Invariants: what operators read does not change: the metric names, help
-// texts, types, labels and buckets; the loopback rule of the endpoint and
-// its errors; the keys, order and timestamp format of each audit line, and
-// when the lines reach their destination. The characterization tests of this
-// package pin them, and the dashboard test keeps
-// dashboards/grafana/ledgerdb-watch.json in step with the metrics.
+// texts, types, labels and buckets; every response of the endpoint, byte for
+// byte as client_golang's promhttp handler wrote it; the loopback rule of
+// the endpoint and its errors; the keys, order and timestamp format of each
+// audit line, and when the lines reach their destination. The
+// characterization tests of this package pin them, the differential tests
+// compare the endpoint with client_golang (a test dependency only), and the
+// dashboard test keeps dashboards/grafana/ledgerdb-watch.json in step with
+// the metrics.
 //
 // Errors: ErrPublicBindRefused, which errors.Is matches, when the endpoint
 // would bind a non-loopback host without ServerConfig.AllowPublic. An empty
@@ -29,7 +40,8 @@
 //
 // Concurrency: the sync loop calls the observer methods while a scrape or
 // the audit flusher runs on another goroutine; Metrics and AuditLogger each
-// guard the state they share with a mutex. Every goroutine has an owner and
+// guard the state they share with a mutex, and a scrape encodes a copy of
+// the series without holding it. Every goroutine has an owner and
 // an end: RunServer serves on one goroutine until its stop function or the
 // end of its context shuts the server down, and stop leaves nothing waiting
 // on the context; the flusher that AuditLogger.Start launches ends with its

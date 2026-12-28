@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -201,7 +202,8 @@ func TestCharMetricsScrapeOfAFreshProcess(t *testing.T) {
 	charEqualText(t, "scrape of a fresh registry", body, charFreshScrape)
 
 	// The exposition format is Prometheus text 0.0.4. Only the prefix is
-	// pinned: what follows it (escaping) belongs to the client library.
+	// pinned here: the escaping parameter after it follows the Accept
+	// header, and the differential tests pin it for each.
 	if got := header.Get("Content-Type"); !strings.HasPrefix(got, "text/plain; version=0.0.4; charset=utf-8") {
 		t.Fatalf("Content-Type = %q, want Prometheus text format 0.0.4", got)
 	}
@@ -226,31 +228,30 @@ func TestCharMetricsScrapeAfterObserverCalls(t *testing.T) {
 	charEqualText(t, "second scrape", again, charBusyScrape)
 }
 
-// TestCharMetricsUseAPrivateRegistry pins where the collectors live: in the
-// registry of their own Metrics, never in Prometheus' default one, so two
-// Metrics in one process do not collide and do not share counts. It also
-// pins a side effect of Server: it adds promhttp's own error counter to that
-// registry (once, however many servers are built). A refactor that creates
-// the collectors with promauto, or registers them globally, would panic on
-// the second NewMetrics or leak series between instances.
+// TestCharMetricsUseAPrivateRegistry pins where the collectors live: in
+// their own Metrics, never in Prometheus' default registry, so two Metrics
+// in one process do not collide and do not share counts. It also pins a
+// side effect of Server: it adds promhttp's own error counter to the
+// families of that Metrics (once, however many servers are built). A
+// refactor that creates the collectors with promauto, or keeps them in
+// package-level state, would panic on the second NewMetrics or leak series
+// between instances.
 func TestCharMetricsUseAPrivateRegistry(t *testing.T) {
 	first, second := NewMetrics(), NewMetrics()
 	first.OnTxApplied(indexapp.TxEvent{Collection: "users"})
 
-	names := func(gatherer prometheus.Gatherer) []string {
-		t.Helper()
-		families, err := gatherer.Gather()
-		if err != nil {
-			t.Fatalf("gather: %v", err)
-		}
+	names := func(families []family) []string {
 		var out []string
 		for _, family := range families {
-			out = append(out, family.GetName()+" "+family.GetType().String())
+			out = append(out, family.name+" "+strings.ToUpper(family.kind.String()))
 		}
 		return out
 	}
-	own, again, other := first.Registry(), first.Registry(), second.Registry()
-	if own != again || own == other {
+	// The registry of a Metrics is what gather reads: gathered twice, it
+	// reports the same families, and the update of one Metrics is not in
+	// the other's.
+	own, again, other := names(first.gather()), names(first.gather()), names(second.gather())
+	if !slices.Equal(own, again) || slices.Equal(own, other) {
 		t.Fatal("each Metrics must own exactly one registry")
 	}
 
@@ -261,16 +262,20 @@ func TestCharMetricsUseAPrivateRegistry(t *testing.T) {
 		"ledgerdb_index_unique_violations GAUGE",
 		"ledgerdb_replication_lag_seconds GAUGE",
 	}
-	if got := names(second.Registry()); strings.Join(got, "\n") != strings.Join(wantSecond, "\n") {
+	if got := names(second.gather()); strings.Join(got, "\n") != strings.Join(wantSecond, "\n") {
 		t.Fatalf("registry of an unused Metrics:\n got %q\nwant %q", got, wantSecond)
 	}
 	wantFirst := append(append([]string{}, wantSecond...), "ledgerdb_tx_applied_total COUNTER")
-	if got := names(first.Registry()); strings.Join(got, "\n") != strings.Join(wantFirst, "\n") {
+	if got := names(first.gather()); strings.Join(got, "\n") != strings.Join(wantFirst, "\n") {
 		t.Fatalf("registry after one applied tx:\n got %q\nwant %q", got, wantFirst)
 	}
-	for _, name := range names(prometheus.DefaultGatherer) {
-		if strings.HasPrefix(name, "ledgerdb_") {
-			t.Fatalf("%s is registered in Prometheus' default registry", name)
+	defaults, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, family := range defaults {
+		if strings.HasPrefix(family.GetName(), "ledgerdb_") {
+			t.Fatalf("%s is registered in Prometheus' default registry", family.GetName())
 		}
 	}
 
@@ -280,7 +285,7 @@ func TestCharMetricsUseAPrivateRegistry(t *testing.T) {
 		}
 	}
 	wantServed := append(append([]string{}, wantFirst...), "promhttp_metric_handler_errors_total COUNTER")
-	if got := names(first.Registry()); strings.Join(got, "\n") != strings.Join(wantServed, "\n") {
+	if got := names(first.gather()); strings.Join(got, "\n") != strings.Join(wantServed, "\n") {
 		t.Fatalf("registry after Server:\n got %q\nwant %q", got, wantServed)
 	}
 }

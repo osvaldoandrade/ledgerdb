@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -162,25 +164,21 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// gaugeValue reads a gauge from the registry the way a scrape would. It
-// fails the test when name is not registered or is not a single gauge.
+// gaugeValue reads a gauge from the families a scrape reports (gather). It
+// fails the test when name is not reported or is not a single gauge.
 //
-// Time: O(f) | Space: O(f), where f is the number of metric families, all
-// of which Gather collects.
+// Time: O(s) | Space: O(s), where s is the number of series, all of which
+// gather copies.
 func gaugeValue(t *testing.T, metrics *Metrics, name string) float64 {
 	t.Helper()
-	families, err := metrics.Registry().Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
-	for _, family := range families {
-		if family.GetName() != name {
+	for _, family := range metrics.gather() {
+		if family.name != name {
 			continue
 		}
-		if len(family.GetMetric()) != 1 || family.GetMetric()[0].GetGauge() == nil {
+		if len(family.series) != 1 || family.kind != gaugeKind {
 			t.Fatalf("metric %s is not a single gauge", name)
 		}
-		return family.GetMetric()[0].GetGauge().GetValue()
+		return family.series[0].value
 	}
 	t.Fatalf("metric %s not registered", name)
 	return 0
@@ -264,6 +262,119 @@ func TestAuditLoggerDashWritesToInjectedStdout(t *testing.T) {
 	}
 }
 
+// TestMetricsConcurrentUpdatesAndScrapes runs the observer methods on many
+// goroutines while others scrape, under the race detector in the gate, and
+// checks that no update is lost.
+func TestMetricsConcurrentUpdatesAndScrapes(t *testing.T) {
+	metrics := NewMetrics()
+	srv, err := metrics.Server(ServerConfig{Addr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 500 {
+				metrics.OnTxApplied(indexapp.TxEvent{Collection: "c" + strconv.Itoa((g+i)%5)})
+				metrics.OnSyncError("", "other")
+				metrics.OnSyncDuration(float64(i) / 100)
+				metrics.OnSyncSuccess(indexapp.SyncResult{UniqueViolations: i})
+			}
+		})
+		wg.Go(func() {
+			for range 20 {
+				rec := httptest.NewRecorder()
+				srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			}
+		})
+	}
+	wg.Wait()
+	var applied float64
+	for _, family := range metrics.gather() {
+		switch family.name {
+		case "ledgerdb_tx_applied_total":
+			for _, s := range family.series {
+				applied += s.value
+			}
+		case "ledgerdb_sync_errors_total":
+			if family.series[0].value != 4000 {
+				t.Errorf("sync errors = %v, want 4000", family.series[0].value)
+			}
+		case "ledgerdb_index_sync_duration_seconds":
+			if family.series[0].count != 4000 {
+				t.Errorf("observations = %v, want 4000", family.series[0].count)
+			}
+		}
+	}
+	if applied != 4000 {
+		t.Fatalf("applied = %v, want 4000", applied)
+	}
+}
+
+// TestMetricsHistogramSnapshotsAreWhole observes 1 s on several goroutines
+// while another gathers again and again, and checks that every snapshot of
+// the histogram is whole, as client_golang's were: its sum, its buckets and
+// its count describe the same observations (sum equals count, the buckets
+// below 1 s are empty, the others hold every observation), and none is lost
+// at the end. The histogram takes no lock to observe, so this is what its
+// two halves must guarantee.
+func TestMetricsHistogramSnapshotsAreWhole(t *testing.T) {
+	metrics := NewMetrics()
+	stop := make(chan struct{})
+	var observers, gatherer sync.WaitGroup
+	for range 4 {
+		observers.Go(func() {
+			for range 20_000 {
+				metrics.OnSyncDuration(1)
+			}
+		})
+	}
+	snapshots := 0
+	gatherer.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			s := syncDurationOf(metrics)
+			snapshots++
+			for i, bound := range s.bounds {
+				want := s.count
+				if bound < 1 {
+					want = 0
+				}
+				if s.counts[i] != want {
+					t.Errorf("bucket %v holds %d of %d observations of 1 s", bound, s.counts[i], s.count)
+					return
+				}
+			}
+			if s.sum != float64(s.count) {
+				t.Errorf("sum %v of %d observations of 1 s", s.sum, s.count)
+				return
+			}
+		}
+	})
+	observers.Wait()
+	close(stop)
+	gatherer.Wait()
+	if s := syncDurationOf(metrics); s.count != 80_000 || s.sum != 80_000 {
+		t.Fatalf("after the observers: count %d, sum %v, want 80000 (%d snapshots taken)", s.count, s.sum, snapshots)
+	}
+}
+
+// syncDurationOf returns the series of the sync duration histogram of m as
+// a scrape reports it now, or an empty series when gather has none (which
+// the callers' checks then report).
+func syncDurationOf(m *Metrics) series {
+	for _, family := range m.gather() {
+		if family.name == "ledgerdb_index_sync_duration_seconds" {
+			return family.series[0]
+		}
+	}
+	return series{}
+}
+
 // TestSyncDurationBucketsReachMinutes checks that a sync of 45 s falls
 // between the 30 s and 60 s buckets and that every default bucket is still
 // there. A sync over 10 s used to land in +Inf only (Prometheus' default
@@ -272,17 +383,14 @@ func TestAuditLoggerDashWritesToInjectedStdout(t *testing.T) {
 func TestSyncDurationBucketsReachMinutes(t *testing.T) {
 	metrics := NewMetrics()
 	metrics.OnSyncDuration(45)
-	families, err := metrics.Registry().Gather()
-	if err != nil {
-		t.Fatalf("Gather: %v", err)
-	}
-	for _, family := range families {
-		if family.GetName() != "ledgerdb_index_sync_duration_seconds" {
+	for _, family := range metrics.gather() {
+		if family.name != "ledgerdb_index_sync_duration_seconds" {
 			continue
 		}
 		bounds := map[float64]uint64{}
-		for _, bucket := range family.GetMetric()[0].GetHistogram().GetBucket() {
-			bounds[bucket.GetUpperBound()] = bucket.GetCumulativeCount()
+		histogram := family.series[0]
+		for i, bound := range histogram.bounds {
+			bounds[bound] = histogram.counts[i]
 		}
 		for _, def := range prometheus.DefBuckets {
 			if _, ok := bounds[def]; !ok {

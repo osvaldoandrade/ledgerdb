@@ -29,20 +29,16 @@ func TestGrafanaDashboardMatchesTheMetrics(t *testing.T) {
 		t.Fatalf("parse dashboard: %v", err)
 	}
 
-	// Give every labelled metric a series, so that Gather reports it.
+	// Give every labelled metric a series, so that gather reports it.
 	metrics := newMetrics(time.Now)
 	metrics.OnTxApplied(indexapp.TxEvent{Collection: "tasks"})
 	metrics.OnSyncError("tasks", "decode")
-	families, err := metrics.Registry().Gather()
-	if err != nil {
-		t.Fatalf("gather: %v", err)
-	}
 	exported := map[string]bool{}
-	for _, family := range families {
-		exported[family.GetName()] = true
-		if family.GetType().String() == "HISTOGRAM" {
+	for _, family := range metrics.gather() {
+		exported[family.name] = true
+		if family.kind == histogramKind {
 			for _, suffix := range []string{"_bucket", "_sum", "_count"} {
-				exported[family.GetName()+suffix] = true
+				exported[family.name+suffix] = true
 			}
 		}
 	}
