@@ -280,8 +280,8 @@ recorded in `REVIEWS.md` and become the next packages.
 Round 1 reviewed `4d4ee12`; `REVIEWS.md` holds the three reviews, whose items
 are named here by reviewer and number (A1 is item 1 of reviewer A). Every item
 is implemented, or refused for a reason recorded in `REVIEWS.md` when the
-round closes. Contracts change first, in series (R2-1, then R2-5); the other
-packages run in parallel on disjoint files.
+round closes. Contracts change first, in series (R2-1, then R2-5a, then
+R2-5b); the other packages run in parallel on disjoint files.
 
 | WP | Items | Files | After |
 | --- | --- | --- | --- |
@@ -289,11 +289,14 @@ packages run in parallel on disjoint files.
 | R2-2 sidecar | B5, C19, C20, C13 (statements), B22, C42 (store.go), A3 (read of one row), C37 (sidecar) | `internal/infra/sqliteindex`, `internal/infra/sqlitemaint` | round 1 |
 | R2-3 packs | C46, C33 (packread), B23 (packread), C42 (packread), B20 (packread) | `internal/infra/packread` | round 1 |
 | R2-4 adapters and tools | C21 (audit adapter), C43 (telemetry), C36, C35 (benchgate), C50 (release), C49 (encoder), B22 (txv3) | `internal/infra/{telemetry,txv3}`, `internal/buildinfo`, `tools` | round 1 |
-| R2-5 contracts | A23, B17, B6, A10, A12, B9, C28, A11, C31, A13, B10, C48 (ports), A16, A22, A9, B12, B5 (fold), A19, B26, C40, C14 (ids), C29 (CLI ports), A2/B7/C24 (index API), A3 (SDK read, spec reader) | ports, types and constructors of `internal/app`, `internal/domain`, `internal/wire`, `pkg/ledgerdbsdk`, `internal/cli/deps.go` and their callers | R2-1..4 |
-| R2-6a git core | A8, B4, C9, A7, B11, C10, C2, C7, C26 (signing, push), B16, A6 (writers, names, hashes) | `internal/infra/gitrepo` but `sync*.go`, `internal/infra/backupfile` | R2-5 |
-| R2-8 SDK | B15, C22, C25, A20, C23, A4/C43 (SDK), A2/B7/C24 (watch loop), C50 (example) | `pkg/ledgerdbsdk` but `doc.go`, `sync.go` | R2-5 |
-| R2-9 CLI | C6, B14, C29, A14, C27, A4/B25/C43 (logger, streams), C45 (serve), B24, B23/C42 (CLI), B22 (CLI), C44 (CLI), C39 (CLI), C48 (scaffold), C21 (CLI), C38 | `internal/cli`, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-5 |
-| R2-10 use cases | C4, C44 (index), C13 (index), C15, C45, C47, C16, B7 (doctor), A16 (remedies), C17, C18, C48 (truncate), A14 (due policy), B28, B8, C28 (doc), C39 (doc), C38 (doc), B29 | `internal/app` | R2-5 |
+| R2-4b metrics | C36 (client_golang initialised in every process: the binary no longer links it; the scrape stays byte for byte) | `internal/infra/telemetry` | R2-4 |
+| R2-T0 test time | the git adapter's independent tests run in parallel, so a busy machine no longer pushes the package past go test's 10-minute limit | `internal/infra/gitrepo/*_test.go` | R2-3 |
+| R2-5a use-case contracts | A23, B17 (shared vocabulary), B6 (next transaction), A10 (history mode in the write), A12, B9, C28 (declared ports), A11, C31 (schema bytes, policy service), A13, B10, C48 (ports structs, codecs built once), A16 (sentinels), C14 (one id generator) | ports, types and constructors of `internal/app`, `internal/domain`, the store side of `internal/infra/gitrepo`, `internal/infra/{filesystem,ident}`, `internal/wire`, and their callers | R2-1..4 |
+| R2-5b roots and CLI ports | A22, B26 (roots only connect, query-explain use case), A3, C24 (SDK reads through the sidecar, index specs for both roots), A2, B7, C24 (index API), A9, B12 (contexts on I/O), B5 (fold), A19, B26, C40 (process struct, value receivers, forwarders), C29 (CLI ports) | `internal/wire`, `internal/cli`, `pkg`, the parts of `internal/infra/{sqliteindex,sqlitemaint,gitrepo}` and `internal/app/{index,integrity,repo}` these need, `internal/archtest` | R2-5a, R2-2 |
+| R2-6a git core | A8, B4, C9, A7, B11, C10, C2, C7, C26 (signing, push), B16, A6 (writers, names, hashes) | `internal/infra/gitrepo` but `sync*.go`, `internal/infra/backupfile` | R2-5b |
+| R2-8 SDK | B15, C22, C25, A20, C23, A4/C43 (SDK), A2/B7/C24 (watch loop), C50 (example) | `pkg/ledgerdbsdk` but `doc.go`, `sync.go` | R2-5b |
+| R2-9 CLI | C6, B14, C29, A14, C27, A4/B25/C43 (logger, streams), C45 (serve), B24, B23/C42 (CLI), B22 (CLI), C44 (CLI), C39 (CLI), C48 (scaffold), C21 (CLI), C38 | `internal/cli`, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-5b |
+| R2-10 use cases | C4, C44 (index), C13 (index), C15, C45, C47, C16, B7 (doctor), A16 (remedies), C17, C18, C48 (truncate), A14 (due policy), B28, B8, C28 (doc), C39 (doc), C38 (doc), B29 | `internal/app` | R2-5b |
 | R2-6b git performance | B3, C1, C3, C11, C12, C14, C13 (state walk), B2, C41, C45 (compaction) | `internal/infra/gitrepo` but `sync*.go`, `push.go` | R2-6a |
 | R2-7 sync | A1, B1, C30, A2/B7 (auto-sync), C5, C8, B13, C26 (sync), C45 (sync), C10 (fetch), C12 (fetch), C47 (sync), B19 (sync) | `internal/infra/gitrepo/sync*.go`, `push.go`, a new use case in `internal/app`, `internal/wire/remote.go`, `internal/cli/autosync.go`, `pkg/ledgerdbsdk/{doc,sync}.go` | R2-6a |
 | R2-11 git packages | A6 (split), B16, C41, C42 (gitrepo) | `internal/infra/gitrepo` | R2-6b, R2-7 |
