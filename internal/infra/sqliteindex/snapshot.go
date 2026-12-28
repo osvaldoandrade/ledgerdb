@@ -2,19 +2,12 @@ package sqliteindex
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
-
-// snapshotBusyTimeout bounds how long SnapshotTo waits for a writer that holds
-// an exclusive lock (rollback-journal databases only; WAL readers never wait).
-const snapshotBusyTimeout = 5 * time.Second
 
 // SnapshotTo writes a transactionally consistent copy of the SQLite database
 // at srcPath into dstPath, which must not exist yet.
@@ -26,12 +19,11 @@ const snapshotBusyTimeout = 5 * time.Second
 // do not block writers) and writes a compact standalone file that needs no
 // -wal or -shm companion.
 //
-// The source is opened with mode=rw rather than mode=ro: a read-only
-// connection cannot remove the -wal/-shm files it has to create for a WAL
-// database nobody else has open, and leaving them behind (possibly owned by
-// another user, e.g. a root backup job) would break the next indexer run. The
-// connection only ever executes VACUUM INTO, which does not modify the source,
-// and mode=rw never creates a database that does not exist.
+// The source is opened by OpenExisting, which never creates it and, being
+// read-write at the file level, removes the -wal and -shm files it has to
+// create for a WAL database nobody else has open (see OpenExisting for why
+// that matters to a backup run as another user). The connection only ever
+// executes VACUUM INTO, which does not modify the source.
 //
 // Relative paths are resolved against the working directory, and errors
 // name the absolute paths.
@@ -40,11 +32,13 @@ const snapshotBusyTimeout = 5 * time.Second
 // Errors: the context's error, bare, before anything is done; "sqlite
 // snapshot source path required" and "sqlite snapshot destination path
 // required"; checkSnapshotPaths' (the source is checked before the
-// destination); "open sqlite <src>: ", "snapshot sqlite <src>: " and "close
-// sqlite <src>: " with the cause.
+// destination). Other errors name the failed step and the source ("open
+// sqlite <src>: ", "snapshot sqlite <src>: ", "close sqlite <src>: ") and
+// wrap the cause; backup prints them as they are.
 // Concurrency: safe to call from any goroutine; it shares the source file
-// with its writers through SQLite's locks, and waits up to
-// snapshotBusyTimeout for an exclusive one.
+// with its writers through SQLite's locks, and waits up to the busy timeout
+// for an exclusive one (rollback-journal databases only; WAL readers never
+// wait).
 //
 // Time: O(d) | Space: O(1), where d is the size of the database, read once
 // and written once.
@@ -64,17 +58,10 @@ func SnapshotTo(ctx context.Context, srcPath, dstPath string) error {
 		return err
 	}
 
-	query := url.Values{}
-	query.Set("mode", "rw")
-	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", snapshotBusyTimeout.Milliseconds()))
-	db, err := sql.Open("sqlite", snapshotURI(src, query))
+	db, err := OpenExisting(src, false)
 	if err != nil {
 		return fmt.Errorf("open sqlite %s: %w", src, err)
 	}
-	// One connection keeps the busy_timeout pragma and the VACUUM on the same
-	// session.
-	db.SetMaxOpenConns(1)
-
 	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", dst); err != nil {
 		_ = db.Close()
 		// Never leave a partial snapshot behind for the caller to archive.
@@ -109,10 +96,10 @@ func snapshotAbsPath(path, label string) (string, error) {
 // not even a dangling link, is at dst.
 //
 // Errors: "sqlite snapshot source <src> does not exist: " and the cause,
-// which matches fs.ErrNotExist; "stat sqlite snapshot source: " and the
-// cause; "sqlite snapshot source <src> is not a regular file"; "sqlite
-// snapshot destination <dst> already exists"; "stat sqlite snapshot
-// destination: " and the cause.
+// which matches fs.ErrNotExist; "sqlite snapshot source <src> is not a
+// regular file"; "sqlite snapshot destination <dst> already exists"; "stat
+// sqlite snapshot source: " and "stat sqlite snapshot destination: " with
+// the cause.
 // Why refuse any existing destination: a failed snapshot removes dst, which
 // must then be a partial file of its own, never a file the caller had.
 //
@@ -134,20 +121,4 @@ func checkSnapshotPaths(src, dst string) error {
 		return fmt.Errorf("stat sqlite snapshot destination: %w", err)
 	}
 	return nil
-}
-
-// snapshotURI builds a SQLite URI filename for an absolute path. A URI (rather
-// than a plain path) is required for the mode parameter, and its
-// percent-encoding keeps paths with '?', '#' or '%' intact; the driver would
-// otherwise cut a plain path at the first '?'.
-//
-// Time: O(n) | Space: O(n), where n is the length of the path and the query.
-func snapshotURI(absPath string, query url.Values) string {
-	p := filepath.ToSlash(absPath)
-	if filepath.VolumeName(absPath) != "" && !strings.HasPrefix(p, "/") {
-		// Windows: file:///C:/dir/index.db
-		p = "/" + p
-	}
-	u := url.URL{Scheme: "file", Path: p, RawQuery: query.Encode()}
-	return u.String()
 }

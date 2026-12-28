@@ -7,9 +7,14 @@
 //   - ledger_index_state: one row, id 1, with the last indexed commit and
 //     state tree.
 //   - collection_registry: the table of each collection.
-//   - collection_<name>: one row per document (payload, tx hash and id, op,
-//     schema version, updated_at in Unix nanoseconds, deleted 0 or 1), and
-//     one plain index idx_collection_<name>_<spec> per index spec.
+//   - collection_<name>: the table of a collection, one row per document
+//     (payload, tx hash and id, op, schema version, updated_at in Unix
+//     nanoseconds, deleted 0 or 1), and one plain index
+//     idx_<table>_<spec> per index spec. A new collection or index whose
+//     name another object of the file already has, ignoring ASCII case as
+//     SQLite does, takes that name followed by "_" and eight hex digits;
+//     the registry records every collection's table, and readers that meet
+//     such collections look their tables up there.
 //   - ledger_index_meta: key and value pairs, schema_version among them.
 //   - ledger_index_violations: the duplicate keys of unique index specs.
 //
@@ -20,11 +25,16 @@
 // DDL strings, the pragma settings, the table and index names and the order
 // in which they are created never change.
 //
-// Store opens a sidecar, creating or migrating its schema, and is the
-// indexapp.Store port; its transactions are the indexapp.StoreTx port.
-// SnapshotTo copies a live sidecar into a standalone file for backups.
-// ExplainQueryPlan shows the plan SQLite chooses for a query, on a read-only
-// connection that never creates or writes the file (explain.go).
+// The files: open.go opens a sidecar (Store, through OpenWithOptions, which
+// creates or migrates its schema) or an existing SQLite file without
+// touching its schema (OpenExisting, which every other connection to a
+// sidecar uses, sqlitemaint's included); schema.go holds the DDL and the
+// migration; store.go the Store's own calls, ReadDoc among them, which reads
+// a row the way the SDK does; tx.go its transactions, the indexapp.StoreTx
+// port, with the collection tables; indexes.go and violations.go the index
+// specs and their duplicate keys; snapshot.go copies a live sidecar into a
+// standalone file for backups; explain.go shows the plan SQLite chooses for
+// a query on a query-only connection.
 //
 // Errors: ErrSchemaTooNew when a newer release wrote the sidecar;
 // domain.ErrInvalidSQL, wrapped in front of SQLite's message, when
@@ -36,6 +46,6 @@
 // Concurrency: a Store holds one connection, so its calls and its
 // transactions are serialized: while a transaction is open, every other call
 // of the same Store waits for it, or for its own context. Other processes
-// share the file through WAL: readers never block the writer, and writers
-// queue for up to five seconds.
+// share the file through WAL: readers never block the writer, and every
+// connection waits up to five seconds for the locks of the others.
 package sqliteindex

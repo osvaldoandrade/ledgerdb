@@ -2,7 +2,6 @@ package sqliteindex
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -21,30 +20,29 @@ type PlanRow struct {
 	Detail string
 }
 
-// planColumns are the columns of an EXPLAIN QUERY PLAN result, in order. It
-// is never written.
-var planColumns = []string{"id", "parent", "notused", "detail"}
-
 // sqliteError is SQLITE_ERROR, the primary result code of SQL that SQLite
 // cannot run on this database: a syntax error, a table, column or function
 // that does not exist.
 const sqliteError = 1
 
-// ExplainQueryPlan runs query under EXPLAIN QUERY PLAN on a read-only
+// ExplainQueryPlan runs query under EXPLAIN QUERY PLAN on a query-only
 // connection to the SQLite database at path, a sidecar, and returns the plan
 // in the order SQLite gives its steps.
 //
 // Requires: query is not blank; the CLI reports a blank one as a usage error
 // before it gets here.
-// Guarantees: the database is opened with mode=ro, so nothing is created or
-// written, a missing file included. A plan without steps is nil.
+// Guarantees: the database is opened by OpenExisting with query_only(1), so
+// nothing is created, a missing file included, and nothing is written; a
+// path with '?', '#' or '%' opens the file it names; a WAL sidecar nobody
+// else has open is left without -wal and -shm files. A plan without steps
+// is nil.
 // Errors: "sqlite path required" for a blank path; domain.ErrInvalidSQL,
 // wrapped in front of SQLite's message ("invalid SQL: SQL logic error: no
 // such table: x"), when SQLite rejects the query itself, and with "explain
 // takes one statement, and the query has more" when the query holds a second
-// statement, whose rows would otherwise pass for a plan; "open sqlite: ",
-// "explain query plan: ", "scan plan row: " and "iterate plan rows: " with
-// the cause otherwise, a database that is missing or is not one among them.
+// statement, whose rows would otherwise pass for a plan. Other errors name
+// the failed step ("open sqlite: ", "explain query plan: ") and wrap the
+// cause, a database that is missing or is not one among them.
 // Concurrency: opens a connection of its own, so calls may run from any
 // goroutine; SQLite shares the file with its writers.
 // Why the statement check compares columns: SQLite explains only the first
@@ -57,15 +55,13 @@ func ExplainQueryPlan(ctx context.Context, path, query string) ([]PlanRow, error
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("sqlite path required")
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := OpenExisting(path, true)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	defer func() {
 		_ = db.Close()
 	}()
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
 
 	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query)
 	if err != nil {
@@ -78,7 +74,8 @@ func ExplainQueryPlan(ctx context.Context, path, query string) ([]PlanRow, error
 	if err != nil {
 		return nil, invalidSQL("explain query plan", err)
 	}
-	if !slices.Equal(cols, planColumns) {
+	// The columns of an EXPLAIN QUERY PLAN result, in order.
+	if !slices.Equal(cols, []string{"id", "parent", "notused", "detail"}) {
 		return nil, fmt.Errorf("%w: explain takes one statement, and the query has more", domain.ErrInvalidSQL)
 	}
 

@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -126,5 +129,118 @@ func TestExplainQueryPlanDatabaseProblemsAreNotInvalidSQL(t *testing.T) {
 	}
 	if _, err := ExplainQueryPlan(context.Background(), " ", "SELECT 1"); err == nil || err.Error() != "sqlite path required" {
 		t.Errorf("blank path: error %v, want \"sqlite path required\"", err)
+	}
+}
+
+// TestExplainQueryPlanOpensTheFileItsPathNames checks the defect the open
+// string had: a path with '?' or '#' lost everything from that character on,
+// so explain opened, and created, another file, found no table there and
+// called the query invalid. The plan must come from the file the path
+// names, and no other file may appear next to its directory.
+func TestExplainQueryPlanOpensTheFileItsPathNames(t *testing.T) {
+	names := []string{"side car ?#%", "a?b", "a#b", "100%"}
+	if runtime.GOOS == "windows" {
+		names = []string{"side car #%", "a#b", "100%"} // '?' cannot appear in a Windows file name
+	}
+	for _, name := range names {
+		parent := t.TempDir()
+		dir := filepath.Join(parent, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "index.db")
+		db, err := sql.Open("sqlite", fileURI(path, url.Values{"mode": {"rwc"}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{
+			`CREATE TABLE tasks (doc_id TEXT PRIMARY KEY, status TEXT)`,
+			`CREATE INDEX idx_tasks_status ON tasks (status)`,
+		} {
+			if _, err := db.Exec(stmt); err != nil {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		plan, err := ExplainQueryPlan(context.Background(), path, `SELECT doc_id FROM tasks WHERE status = 'open'`)
+		if err != nil || len(plan) == 0 || !strings.Contains(plan[0].Detail, "idx_tasks_status") {
+			t.Errorf("%q: plan %+v, error %v; want a step that searches tasks with idx_tasks_status", name, plan, err)
+		}
+		if entries, err := os.ReadDir(parent); err != nil || len(entries) != 1 || entries[0].Name() != name {
+			t.Errorf("%q: explain left %v next to the sidecar's directory (%v)", name, entries, err)
+		}
+	}
+}
+
+// TestExplainQueryPlanLeavesNoWALFilesBehind checks the other defect of the
+// read-only open: on a WAL sidecar nobody else has open, a mode=ro
+// connection creates -wal and -shm files and cannot remove them, so they
+// stay behind, possibly owned by another user, for the next sync to trip
+// on. Explain must leave the directory as it found it.
+func TestExplainQueryPlanLeavesNoWALFilesBehind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{"PRAGMA journal_mode = WAL", "CREATE TABLE tasks (doc_id TEXT PRIMARY KEY)", "INSERT INTO tasks VALUES ('a')"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(before) != 1 {
+		t.Fatalf("the closed WAL sidecar has companions %v (%v)", before, err)
+	}
+
+	if _, err := ExplainQueryPlan(context.Background(), path, "SELECT * FROM tasks"); err != nil {
+		t.Fatalf("ExplainQueryPlan: %v", err)
+	}
+	if after, err := os.ReadDir(filepath.Dir(path)); err != nil || len(after) != 1 {
+		t.Fatalf("explain left %v in the sidecar's directory (%v)", after, err)
+	}
+}
+
+// TestExplainQueryPlanWritesNothing checks that the query-only connection
+// refuses the writes a second statement would make (SQLite runs the
+// statements after the first one it explains): the rows and the schema stay
+// as they were.
+func TestExplainQueryPlanWritesNothing(t *testing.T) {
+	path := explainTestDB(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`INSERT INTO tasks VALUES ('a', 'open')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"SELECT 1; DELETE FROM tasks", "SELECT 1; CREATE TABLE x (a)", "SELECT 1; DROP TABLE tasks"} {
+		if plan, err := ExplainQueryPlan(context.Background(), path, query); err == nil {
+			t.Errorf("%q: plan %+v, want an error", query, plan)
+		}
+	}
+	var tables []string
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, name)
+	}
+	_ = rows.Close()
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tasks`).Scan(&count); err != nil || count != 1 || !slices.Equal(tables, []string{"tasks"}) {
+		t.Fatalf("after explain: tables %v, %d row(s) in tasks (%v); want tasks with its row", tables, count, err)
 	}
 }
