@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -308,11 +309,25 @@ func TestCharMigrationsDirectory(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	blockedService := migrate.NewService(blocked, &charApplier{t: t}, manifest, filesystem.MigrationFiles{RepoPath: blocked})
-	if _, err := blockedService.Status(context.Background()); err == nil || !strings.HasPrefix(err.Error(), "read migrations dir: ") || errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("Status with a file named migrations = %v", err)
-	}
-	if _, err := blockedService.Apply(context.Background(), migrate.ApplyOptions{DryRun: true}); err == nil || !strings.HasPrefix(err.Error(), "read migrations dir: ") {
-		t.Fatalf("Apply with a file named migrations = %v", err)
+	if runtime.GOOS == "windows" {
+		// Windows answers a directory listing of a regular file with "path
+		// not found", which reads as fs.ErrNotExist: the file reads as a
+		// repository without migrations/, as it did before the refactor.
+		status, err := blockedService.Status(context.Background())
+		if err != nil || !reflect.DeepEqual(status, migrate.StatusResult{Applied: []string{}, Pending: []string{}}) {
+			t.Fatalf("Status with a file named migrations (Windows) = %+v, %v", status, err)
+		}
+		result, err := blockedService.Apply(context.Background(), migrate.ApplyOptions{DryRun: true})
+		if err != nil || !reflect.DeepEqual(result, migrate.ApplyResult{DryRun: true}) || len(manifest.writes) != 0 {
+			t.Fatalf("Apply with a file named migrations (Windows) = %+v, %v", result, err)
+		}
+	} else {
+		if _, err := blockedService.Status(context.Background()); err == nil || !strings.HasPrefix(err.Error(), "read migrations dir: ") || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Status with a file named migrations = %v", err)
+		}
+		if _, err := blockedService.Apply(context.Background(), migrate.ApplyOptions{DryRun: true}); err == nil || !strings.HasPrefix(err.Error(), "read migrations dir: ") {
+			t.Fatalf("Apply with a file named migrations = %v", err)
+		}
 	}
 
 	// A relative --repo reaches the service as the absolute path the driver

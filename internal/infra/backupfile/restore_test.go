@@ -131,14 +131,25 @@ func TestTargetStatesAndUndo(t *testing.T) {
 		t.Fatalf("undo touched a file it must keep: %q %v", data, err)
 	}
 
-	// A path that cannot be examined: below a file.
+	// A path that cannot be examined: below a file. Windows answers a stat
+	// of it with "path not found", which reads as fs.ErrNotExist: there the
+	// path is an absent target, and its undo must still leave the file alone.
 	below := filepath.Join(file, "child")
-	_, undo, err = Files{}.Target(context.Background(), below)
-	var pathErr *fs.PathError
-	if !errors.As(err, &pathErr) || err.Error() != "stat target: "+pathErr.Error() || errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("Target below a file = %v", err)
+	state, undo, err = Files{}.Target(context.Background(), below)
+	if runtime.GOOS == "windows" {
+		if err != nil || state != dr.TargetAbsent {
+			t.Fatalf("Target below a file (Windows) = %v, %v; want an absent target", state, err)
+		}
+	} else {
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || err.Error() != "stat target: "+pathErr.Error() || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Target below a file = %v", err)
+		}
 	}
 	undo()
+	if data, err := os.ReadFile(file); err != nil || string(data) != "x" {
+		t.Fatalf("undo of a target below a file touched the file: %q %v", data, err)
+	}
 }
 
 // TestTargetUnreadableDirectory pins the error of a directory that cannot be

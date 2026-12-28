@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -347,6 +348,15 @@ func TestReaderRefresh(t *testing.T) {
 	}
 	charWriteFile(t, packDir, []byte("a file where the pack directory was\n"))
 	err = r.Refresh()
+	if runtime.GOOS == "windows" {
+		// Windows answers a directory listing of a regular file with "path
+		// not found", which reads as fs.ErrNotExist: the reader sees a
+		// missing pack directory, which lists no pack.
+		if err != nil || charPackNamed(r, keepName) != nil {
+			t.Fatalf("Refresh of a pack directory that is a file (Windows) = %v; want no error and no pack", err)
+		}
+		return
+	}
 	if err == nil || !strings.HasPrefix(err.Error(), "list packs: ") || errors.Is(err, ErrNotFound) {
 		t.Fatalf("Refresh of a pack directory that is a file = %v; want a listing error", err)
 	}

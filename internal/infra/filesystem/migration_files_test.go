@@ -56,7 +56,16 @@ func TestMigrationFilesList(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(blocked, "migrations"), []byte("a file"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = MigrationFiles{RepoPath: blocked}.List(context.Background())
+	gotDir, got, err = MigrationFiles{RepoPath: blocked}.List(context.Background())
+	if runtime.GOOS == "windows" {
+		// Windows answers a directory listing of a regular file with "path
+		// not found", which reads as fs.ErrNotExist: the file reads as a
+		// missing migrations/, no names and no error.
+		if gotDir != filepath.Join(blocked, "migrations") || got != nil || err != nil {
+			t.Fatalf("List with a file named migrations (Windows) = %s, %q, %v; want no names", gotDir, got, err)
+		}
+		return
+	}
 	var pathErr *fs.PathError
 	if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("List with a file named migrations = %v", err)

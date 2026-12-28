@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -165,14 +166,28 @@ var (
 	// command itself. They are written with nanoseconds and without trailing
 	// zeros, so their length changes from run to run.
 	charJSONClock = charRule{regexp.MustCompile(`"(checked_at|started_at|finished_at|last_run_at|last_success_at|ts)":( ?)"[^"]*"`), `"${1}":${2}"<time>"`}
+	// charWindowsLooseKiB runs after charJSONSizes, on Windows only. git
+	// count-objects sums the disk blocks of the loose objects where files
+	// have them, and their apparent sizes on Windows, where they do not, in
+	// whole KiB: one small loose object takes a block elsewhere but reads as
+	// 0 KiB there. The rule turns that 0 into the placeholder of a size
+	// other than zero when there are loose objects, so every platform gives
+	// one transcript; with no loose object the size stays 0 everywhere.
+	charWindowsLooseKiB = charRule{regexp.MustCompile(`("loose_objects": [1-9][0-9]*,\s*"pack_count": [0-9]+,\s*"size_bytes": )0\b`), `${1}<n>`}
 )
 
 // charJSON are the rules of a step that prints JSON.
 //
 // Invariants: read-only: every JSON step scrubs with these same rules, so
 // that the transcripts agree on their placeholders; nothing appends to the
-// slice or writes an element.
-var charJSON = []charRule{charJSONDurations, charJSONSizes, charJSONClock}
+// slice or writes an element. charWindowsLooseKiB joins them on Windows.
+var charJSON = func() []charRule {
+	rules := []charRule{charJSONDurations, charJSONSizes, charJSONClock}
+	if runtime.GOOS == "windows" {
+		rules = append(rules, charWindowsLooseKiB)
+	}
+	return rules
+}()
 
 // charScrubber replaces the volatile parts of CLI output by placeholders.
 //
