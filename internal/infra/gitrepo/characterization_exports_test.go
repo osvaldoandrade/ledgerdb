@@ -15,9 +15,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -54,18 +53,18 @@ func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 	users, orders := "users/bf/fe/"+charDocDir, "orders/2b/7f/"+charOrderDir
 	steps := []struct {
 		stream, op string
-		write      func() (doc.PutResult, error)
+		write      func() (chain.PutResult, error)
 	}{
-		{users, "put", func() (doc.PutResult, error) {
+		{users, "put", func() (chain.PutResult, error) {
 			return w.put.Put(w.ctx, "users", "u1", []byte(`{"name":"Ada","n":1}`))
 		}},
-		{orders, "put", func() (doc.PutResult, error) {
+		{orders, "put", func() (chain.PutResult, error) {
 			return w.put.Put(w.ctx, "orders", "o1", []byte(`{"total":10}`))
 		}},
-		{users, "patch", func() (doc.PutResult, error) {
+		{users, "patch", func() (chain.PutResult, error) {
 			return w.patch.Patch(w.ctx, "users", "u1", []byte(`[{"op":"replace","path":"/n","value":2}]`))
 		}},
-		{orders, "delete", func() (doc.PutResult, error) {
+		{orders, "delete", func() (chain.PutResult, error) {
 			return w.delete.Delete(w.ctx, "orders", "o1")
 		}},
 	}
@@ -459,7 +458,7 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 	idxBytes := charDirBytes(t, repo, func(rel string) bool {
 		return strings.HasPrefix(rel, "objects/pack/") && strings.HasSuffix(rel, ".idx")
 	})
-	want := maintenanceapp.ObjectStats{Packs: 3, PackBytes: packBytes, IdxBytes: idxBytes, PendingObjects: objects - largest}
+	want := domain.ObjectStats{Packs: 3, PackBytes: packBytes, IdxBytes: idxBytes, PendingObjects: objects - largest}
 	if stats, err := maintainer.ObjectStats(ctx); err != nil || stats != want {
 		t.Fatalf("ObjectStats = %+v, %v; want %+v", stats, err, want)
 	}

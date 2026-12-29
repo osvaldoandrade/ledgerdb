@@ -7,17 +7,15 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // putTxDoc returns a put of users/<id> at timestamp ts, with the id "01H"+id,
@@ -78,11 +76,11 @@ func TestPutTxOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 	}
 }
 
-// TestPutTxExpectedStreamHead checks write.ExpectedStreamHead in both
-// history modes: doc.ExpectNoStream creates a stream and refuses an existing
-// one, a stale head is refused, the current head is accepted, and a write
-// without an expectation goes through. A refusal is domain.ErrHeadChanged,
-// which PutTx returns at once instead of retrying.
+// TestPutTxExpectedStreamHead checks write.ExpectedStreamHead in writes of
+// both history modes: chain.ExpectNoStream creates a stream and refuses an
+// existing one, a stale head is refused, the current head is accepted, and a
+// write without an expectation goes through. A refusal is
+// domain.ErrHeadChanged, which PutTx returns at once instead of retrying.
 func TestPutTxExpectedStreamHead(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, domain.HistoryModeAmend} {
@@ -90,13 +88,13 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := testRuntime.NewStore(repoDir, StoreOptions{HistoryMode: mode})
+			store := NewStore(repoDir)
 			if err := store.Init(ctx); err != nil {
 				t.Fatal(err)
 			}
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "e")
 			parent := ""
-			write := func(ts int64, expected string) (doc.TxWrite, error) {
+			write := func(ts int64, expected string) (chain.TxWrite, error) {
 				tx := domain.Transaction{
 					TxID: "01HEXP", Timestamp: ts, Collection: "users", DocID: "e",
 					Op: domain.TxOpPut, Snapshot: []byte(`{"ts":1}`),
@@ -105,17 +103,18 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 					tx.ParentHash = parent
 				}
 				w := buildTxWrite(t, stream, tx)
+				w.HistoryMode = mode
 				w.ExpectedStreamHead = expected
 				_, err := store.PutTx(ctx, w)
 				return w, err
 			}
 
-			first, err := write(1, doc.ExpectNoStream)
+			first, err := write(1, chain.ExpectNoStream)
 			if err != nil {
 				t.Fatalf("create with ExpectNoStream: %v", err)
 			}
 			parent = first.TxHash
-			if _, err := write(2, doc.ExpectNoStream); !errors.Is(err, domain.ErrHeadChanged) {
+			if _, err := write(2, chain.ExpectNoStream); !errors.Is(err, domain.ErrHeadChanged) {
 				t.Fatalf("ExpectNoStream on an existing stream: got %v", err)
 			}
 			if _, err := write(3, "stale-head"); !errors.Is(err, domain.ErrHeadChanged) {
@@ -131,6 +130,109 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPutTxFollowsTheHistoryModeOfEachWrite pins the store side of the
+// history mode: a store has no mode of its own, so one store writes every
+// transaction as the HistoryMode of its write says, whatever the writes
+// before it said.
+//
+//   - amend: the transaction replaces tx/current.txpb, which HEAD names, in
+//     a commit without parent;
+//   - "append": the transaction gets tx/<timestamp>_<op>.txpb, in a commit
+//     whose parent is main, and a ParentHash that is not the stream's head
+//     fails with domain.ErrHeadChanged, as it does in a mode that is none
+//     ("rewrite"), which counts as append.
+//
+// The amend writes name the stream's head as their parent, so that they do
+// not depend on whether amend compares the two: TestPutTxExpectedStreamHead
+// pins that it does not, with amend writes without parent on an existing
+// stream. The other cases are pinned through writes elsewhere: the file name
+// and the parent of an unknown mode by TestCharacterizationInvalidOptionErrors
+// and, for a write without a mode, the file name by
+// TestCharacterizationPutTxStoresWhatItIsGiven, the parent by
+// TestCharacterizationHandleFollowsRepackByAnotherProcess and the refusal of
+// a stale parent by TestCharacterizationWriteConflictErrors.
+func TestPutTxFollowsTheHistoryModeOfEachWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, repo := charRepoWithDocs(t, "a")
+	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "m")
+	head := ""
+	// put hands store a put of users/m at ts with parent, in mode; a write
+	// that goes through becomes the head.
+	put := func(ts int64, parent string, mode domain.HistoryMode) (chain.TxWrite, error) {
+		t.Helper()
+		tx := putTxDoc("m", ts)
+		tx.ParentHash = parent
+		write := buildTxWrite(t, stream, tx)
+		write.HistoryMode = mode
+		_, err := store.PutTx(ctx, write)
+		if err == nil {
+			head = write.TxHash
+		}
+		return write, err
+	}
+	// check reads main from disk after step and fails the test unless HEAD
+	// names tx/<file>, which holds the bytes of write, the stream's tx/ holds
+	// files, and the commit's parents are parents. It returns main.
+	//
+	// Time: O(T + f·log f) | Space: O(T), where f is the number of files of
+	// the tree of main and T the size of that tree and its blobs, which
+	// charReadMain reads.
+	check := func(step string, write chain.TxWrite, file string, files []string, parents ...string) charMain {
+		t.Helper()
+		main := charReadMain(t, repo)
+		if got := main.contents[stream+"/HEAD"]; got != "tx/"+file+"\n" {
+			t.Fatalf("%s: stream HEAD holds %q, want %q", step, got, "tx/"+file+"\n")
+		}
+		if main.contents[stream+"/tx/"+file] != string(write.TxBytes) {
+			t.Fatalf("%s: tx/%s does not hold the bytes of the write", step, file)
+		}
+		var names, got []string
+		for _, p := range main.paths {
+			if name, ok := strings.CutPrefix(p, stream+"/tx/"); ok {
+				names = append(names, name)
+			}
+		}
+		charEqualStrings(t, "tx files after "+step, names, files)
+		for _, parent := range main.commit.ParentHashes {
+			got = append(got, parent.String())
+		}
+		charEqualStrings(t, "parents of the commit of "+step, got, parents)
+		return main
+	}
+
+	main := charReadMain(t, repo).hash.String()
+	first, err := put(1, "", domain.HistoryModeAppend)
+	if err != nil {
+		t.Fatalf("append write: %v", err)
+	}
+	check("the append write", first, "1_put.txpb", []string{"1_put.txpb"}, main)
+
+	stale := strings.Repeat("0", 64)
+	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, "rewrite"} {
+		if _, err := put(2, stale, mode); !errors.Is(err, domain.ErrHeadChanged) {
+			t.Fatalf("write in mode %q with a parent that is not the head: %v; want domain.ErrHeadChanged", mode, err)
+		}
+	}
+
+	amended, err := put(3, head, domain.HistoryModeAmend)
+	if err != nil {
+		t.Fatalf("amend write: %v", err)
+	}
+	check("the amend write", amended, domain.TxCompactFile, []string{"1_put.txpb", domain.TxCompactFile})
+	replaced, err := put(4, head, domain.HistoryModeAmend)
+	if err != nil {
+		t.Fatalf("second amend write: %v", err)
+	}
+	main = check("the second amend write", replaced, domain.TxCompactFile, []string{"1_put.txpb", domain.TxCompactFile}).hash.String()
+
+	last, err := put(5, head, domain.HistoryModeAppend)
+	if err != nil {
+		t.Fatalf("append write after amend: %v", err)
+	}
+	check("the append write after amend", last, "5_put.txpb", []string{"1_put.txpb", "5_put.txpb", domain.TxCompactFile}, main)
 }
 
 // consumerRetryPattern is the message pattern existing desktop consumers retry on
@@ -281,8 +383,7 @@ func TestPutAndDeleteStoreOneBlobForStreamAndState(t *testing.T) {
 		t.Fatalf("patched state: %+v err=%v", got, err)
 	}
 
-	del := doc.NewDeleteService(repoDir, store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
-		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	del := newTestDeleteService(repoDir, store, store, domain.HistoryModeAppend)
 	if _, err := del.Delete(ctx, "users", "dedupe"); err != nil {
 		t.Fatal(err)
 	}

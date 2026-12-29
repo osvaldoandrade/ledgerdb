@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v5"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -67,7 +67,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 				errs <- err
 				return
 			}
-			_, err = store.PutTx(ctx, doc.TxWrite{
+			_, err = store.PutTx(ctx, chain.TxWrite{
 				StreamPath: domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 				TxBytes:    txBytes,
 				TxHash:     hash.SHA256{}.SumHex(txBytes),

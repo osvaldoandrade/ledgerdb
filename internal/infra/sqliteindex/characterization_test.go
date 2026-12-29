@@ -367,13 +367,13 @@ func TestCharOpenPathRules(t *testing.T) {
 
 	// A URI: no directory is created for it.
 	missingDir := filepath.Join(dir, "uri dir")
-	if store, err := Open(snapshotURI(filepath.Join(missingDir, "index.db"), url.Values{"mode": {"rwc"}})); err == nil || !strings.HasPrefix(err.Error(), "open sqlite index: ") || store != nil {
+	if store, err := Open(fileURI(filepath.Join(missingDir, "index.db"), url.Values{"mode": {"rwc"}})); err == nil || !strings.HasPrefix(err.Error(), "open sqlite index: ") || store != nil {
 		t.Fatalf("Open of a URI in a missing directory = %v, %v", store, err)
 	}
 	if _, err := os.Stat(missingDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Open created the directory of a URI: %v", err)
 	}
-	viaURI, err := Open(snapshotURI(filepath.Join(dir, "by uri.db"), url.Values{"mode": {"rwc"}}))
+	viaURI, err := Open(fileURI(filepath.Join(dir, "by uri.db"), url.Values{"mode": {"rwc"}}))
 	if err != nil {
 		t.Fatalf("Open of a URI: %v", err)
 	}
@@ -536,29 +536,33 @@ func TestCharNamesWithOddCharacters(t *testing.T) {
 	}
 }
 
-// TestCharCollectionsThatDifferOnlyInCaseShareOneTable pins a collision
-// that looks like a bug and is recorded here as it is. Collection names are
-// case-sensitive everywhere else, but SQLite table names are not (for ASCII
-// letters): "users" and "Users" get two registry rows that point at one
-// physical table. Their documents then share the primary key, so the same
-// document id in one overwrites the other, and an index spec with the same
-// name in both fails the second collection, because the index is looked up
-// by exact name and then created under a name that already exists.
-func TestCharCollectionsThatDifferOnlyInCaseShareOneTable(t *testing.T) {
+// TestCharCollectionsThatDifferOnlyInCaseGetTheirOwnTables pins how a
+// collision is avoided. Collection names are case-sensitive everywhere else,
+// but SQLite table names are not (for ASCII letters), so "Users", registered
+// after "users", cannot have collection_Users: it gets that name with the
+// first eight hex digits of a SHA-256 of the collection appended, and the
+// registry records it. Each collection then keeps its own rows and its own
+// index for the same spec. (Before this rule both registry rows pointed at
+// one physical table, the same document id in one overwrote the other, and
+// the spec's index failed the second collection.)
+func TestCharCollectionsThatDifferOnlyInCaseGetTheirOwnTables(t *testing.T) {
 	store, _ := charOpen(t)
 	spec := []domain.IndexSpec{{Name: "by_email", Fields: []string{"email"}}}
+	const upper = "collection_Users_b51f51ad"
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		for _, name := range []string{"users", "Users"} {
-			if table, err := tx.EnsureCollection(ctx, name); err != nil || table != "collection_"+name {
-				t.Errorf("EnsureCollection(%q) = %q, %v", name, table, err)
+		// In this order: the first registered keeps the plain name. Each is
+		// asked twice; the second answer comes from the transaction's map.
+		for _, c := range []struct{ name, want string }{{"users", "collection_users"}, {"Users", upper}} {
+			for range 2 {
+				if table, err := tx.EnsureCollection(ctx, c.name); err != nil || table != c.want {
+					t.Errorf("EnsureCollection(%q) = %q, %v; want %q", c.name, table, err, c.want)
+				}
 			}
 		}
-		if err := tx.EnsureIndexes(ctx, "users", spec); err != nil {
-			t.Errorf("EnsureIndexes(users): %v", err)
-		}
-		err := tx.EnsureIndexes(ctx, "Users", spec)
-		if err == nil || !strings.HasPrefix(err.Error(), "create index by_email: ") || !strings.Contains(err.Error(), "already exists") {
-			t.Errorf("EnsureIndexes(Users) = %v, want the index to exist already", err)
+		for _, collection := range []string{"users", "Users"} {
+			if err := tx.EnsureIndexes(ctx, collection, spec); err != nil {
+				t.Errorf("EnsureIndexes(%s): %v", collection, err)
+			}
 		}
 
 		for _, write := range []struct{ collection, id, payload string }{
@@ -571,22 +575,36 @@ func TestCharCollectionsThatDifferOnlyInCaseShareOneTable(t *testing.T) {
 				t.Errorf("UpsertDoc(%s/%s): %v", write.collection, write.id, err)
 			}
 		}
-		// Each collection reads the other's rows.
-		if got, found, err := tx.GetDoc(ctx, "users", "same-id"); err != nil || !found || string(got.Payload) != `{"from":"Users"}` {
-			t.Errorf("GetDoc(users/same-id) = %s, %v, %v", got.Payload, found, err)
+		// Each collection reads its own rows.
+		for _, read := range []struct{ collection, id, payload string }{
+			{"users", "same-id", `{"from":"users"}`},
+			{"Users", "same-id", `{"from":"Users"}`},
+			{"Users", "only-lower", ""},
+		} {
+			got, found, err := tx.GetDoc(ctx, read.collection, read.id)
+			if err != nil || found != (read.payload != "") || string(got.Payload) != read.payload {
+				t.Errorf("GetDoc(%s/%s) = %s, %v, %v; want %q", read.collection, read.id, got.Payload, found, err, read.payload)
+			}
 		}
-		if _, found, err := tx.GetDoc(ctx, "Users", "only-lower"); err != nil || !found {
-			t.Errorf("GetDoc(Users/only-lower) found = %v, %v", found, err)
+	})
+	// A later transaction finds the suffixed table in the registry.
+	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
+		if table, err := tx.EnsureCollection(ctx, "Users"); err != nil || table != upper {
+			t.Errorf("EnsureCollection(Users) in a later transaction = %q, %v", table, err)
 		}
 	})
 
 	db := store.DB()
 	charEqualText(t, "registry", charRows(t, db, "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
-		"Users|collection_Users\nusers|collection_users\n")
-	charEqualText(t, "tables", charRows(t, db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'collection!_%' ESCAPE '!' AND name <> 'collection_registry'"),
-		"collection_users\n")
-	charEqualText(t, "rows", charRows(t, db, `SELECT doc_id, payload FROM "collection_Users" ORDER BY doc_id`),
-		"only-lower|{}\nsame-id|{\"from\":\"Users\"}\n")
+		"Users|"+upper+"\nusers|collection_users\n")
+	charEqualText(t, "tables", charRows(t, db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'collection!_%' ESCAPE '!' AND name <> 'collection_registry' ORDER BY name"),
+		upper+"\ncollection_users\n")
+	charEqualText(t, "indexes", charRows(t, db, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx!_%' ESCAPE '!' ORDER BY name"),
+		"idx_"+upper+"_by_email|"+upper+"\nidx_collection_users_by_email|collection_users\n")
+	charEqualText(t, "rows of collection_users", charRows(t, db, `SELECT doc_id, payload FROM "collection_users" ORDER BY doc_id`),
+		"only-lower|{}\nsame-id|{\"from\":\"users\"}\n")
+	charEqualText(t, "rows of "+upper, charRows(t, db, `SELECT doc_id, payload FROM `+QuoteIdent(upper)+` ORDER BY doc_id`),
+		"same-id|{\"from\":\"Users\"}\n")
 }
 
 // TestCharDocumentRows pins what a row of a collection table holds after
@@ -854,43 +872,40 @@ func TestCharDamagedSidecarErrors(t *testing.T) {
 	charEqualText(t, "registry after a failed reset", charRows(t, noState.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
 }
 
-// TestCharCollectionNamedRegistryHitsTheRegistryTable pins a second naming
-// collision that looks like a bug and is recorded as it is. The table of a
-// collection is "collection_" + name, and the sidecar's own registry is the
-// table collection_registry, so a collection called "registry" is given the
-// registry table as its own. Ensuring it succeeds; writing a document to it
-// then fails, which fails every sync of a repository that has such a
-// collection. If its registration is ever committed, a reset drops the
-// registry itself and fails too.
-func TestCharCollectionNamedRegistryHitsTheRegistryTable(t *testing.T) {
+// TestCharCollectionNamedRegistryGetsATableOfItsOwn pins how the second
+// naming collision is avoided. The table of a collection is "collection_" +
+// name, and the sidecar's own registry is the table collection_registry, so
+// a collection called "registry" gets that name with the first eight hex
+// digits of a SHA-256 of the collection appended. Its documents are written
+// and read like any other's, and a reset drops its table, not the registry.
+// (Before this rule it was given the registry table itself: writing a
+// document failed, which failed every sync, and a reset dropped the registry
+// and failed too.)
+func TestCharCollectionNamedRegistryGetsATableOfItsOwn(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
 	ctx := context.Background()
 	writeDocs(t, store, "users", nil, map[string]string{"u1": `{}`}, nil)
+	const table = "collection_registry_2562a6ce"
 
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if table, err := tx.EnsureCollection(ctx, "registry"); err != nil || table != "collection_registry" {
-			t.Errorf("EnsureCollection(registry) = %q, %v", table, err)
+		if got, err := tx.EnsureCollection(ctx, "registry"); err != nil || got != table {
+			t.Errorf("EnsureCollection(registry) = %q, %v; want %q", got, err, table)
 		}
-		err := tx.UpsertDoc(ctx, "registry", indexapp.DocRecord{DocID: "d1", Payload: []byte(`{}`), TxHash: "h", TxID: "t", Op: "put", UpdatedAt: 1})
-		if err == nil || !strings.HasPrefix(err.Error(), "upsert doc: ") || !strings.Contains(err.Error(), "no column named doc_id") {
-			t.Errorf("UpsertDoc(registry) = %v, want the registry table to lack the document columns", err)
+		if err := tx.UpsertDoc(ctx, "registry", indexapp.DocRecord{DocID: "d1", Payload: []byte(`{}`), TxHash: "h", TxID: "t", Op: "put", UpdatedAt: 1}); err != nil {
+			t.Errorf("UpsertDoc(registry) = %v", err)
 		}
-		if _, _, err := tx.GetDoc(ctx, "registry", "d1"); err == nil || !strings.HasPrefix(err.Error(), "read doc: ") {
-			t.Errorf("GetDoc(registry) = %v", err)
+		if got, found, err := tx.GetDoc(ctx, "registry", "d1"); err != nil || !found || string(got.Payload) != `{}` {
+			t.Errorf("GetDoc(registry) = %+v, %v, %v", got, found, err)
 		}
 	})
 	charEqualText(t, "registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
-		"registry|collection_registry\nusers|collection_users\n")
+		"registry|"+table+"\nusers|collection_users\n")
+	charEqualText(t, "rows of "+table, charRows(t, store.DB(), "SELECT doc_id, payload FROM "+QuoteIdent(table)), "d1|{}\n")
 
-	if err := store.Reset(ctx); err == nil || !strings.HasPrefix(err.Error(), "clear collection registry: ") {
-		t.Fatalf("Reset = %v, want it to fail after dropping the registry", err)
+	if err := store.Reset(ctx); err != nil {
+		t.Fatalf("Reset = %v", err)
 	}
-	// The failed reset was rolled back: the sidecar is as it was.
-	charEqualText(t, "registry after the failed reset", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
-		"registry|collection_registry\nusers|collection_users\n")
-	if n := queryInt(t, store.DB(), "SELECT COUNT(*) FROM collection_users"); n != 1 {
-		t.Fatalf("collection_users holds %d rows after the failed reset", n)
-	}
+	charEqualText(t, "sqlite_master after the reset", charSchemaDump(t, store.DB()), charFreshSchema)
 }
 
 // TestCharIndexState pins the single row of ledger_index_state: a
@@ -991,7 +1006,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 			_ = store.Close()
 		}
 
-		raw, err := sql.Open("sqlite", snapshotURI(path, url.Values{"mode": {"ro"}}))
+		raw, err := sql.Open("sqlite", fileURI(path, url.Values{"mode": {"ro"}}))
 		if err != nil {
 			t.Fatalf("open raw: %v", err)
 		}
@@ -1018,7 +1033,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 
 	// An up-to-date sidecar opens while another connection holds the write
 	// lock: Open only reads. If it wrote, it would wait five seconds and fail.
-	writer, err := sql.Open("sqlite", snapshotURI(path, url.Values{"mode": {"rw"}}))
+	writer, err := sql.Open("sqlite", fileURI(path, url.Values{"mode": {"rw"}}))
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
@@ -1055,7 +1070,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 // not the sidecar, so this path decides whether their index survives.
 func TestCharLegacySidecarUpgradesInPlace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
-	legacy, err := sql.Open("sqlite", snapshotURI(path, url.Values{"mode": {"rwc"}}))
+	legacy, err := sql.Open("sqlite", fileURI(path, url.Values{"mode": {"rwc"}}))
 	if err != nil {
 		t.Fatalf("open legacy: %v", err)
 	}
@@ -1370,7 +1385,7 @@ func TestCharSnapshotOfALiveSidecar(t *testing.T) {
 		}
 	}
 
-	copyDB, err := sql.Open("sqlite", snapshotURI(dst, url.Values{"mode": {"ro"}}))
+	copyDB, err := sql.Open("sqlite", fileURI(dst, url.Values{"mode": {"ro"}}))
 	if err != nil {
 		t.Fatalf("open the snapshot: %v", err)
 	}
@@ -1469,7 +1484,8 @@ func TestCharSnapshotErrors(t *testing.T) {
 	}
 }
 
-// TestCharSnapshotURI pins the URI a snapshot opens its source with: the
+// TestCharSnapshotURI pins the URI a snapshot opens its source with, which
+// fileURI builds for every open of an existing file (OpenExisting): the
 // path percent-encoded, so that "?", "#", "%" and spaces stay part of the
 // file name, followed by the query. The driver would cut a plain path at
 // the first "?".
@@ -1486,8 +1502,8 @@ func TestCharSnapshotURI(t *testing.T) {
 		{"/tmp/a b?#%/index.db", url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(5000)"}}, "file:///tmp/a%20b%3F%23%25/index.db?_pragma=busy_timeout%285000%29&mode=rw"},
 		{"/data/índice.db", nil, "file:///data/%C3%ADndice.db"},
 	} {
-		if got := snapshotURI(tc.path, tc.query); got != tc.want {
-			t.Errorf("snapshotURI(%q) = %s, want %s", tc.path, got, tc.want)
+		if got := fileURI(tc.path, tc.query); got != tc.want {
+			t.Errorf("fileURI(%q) = %s, want %s", tc.path, got, tc.want)
 		}
 	}
 }

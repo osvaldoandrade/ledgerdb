@@ -68,7 +68,7 @@ func TestCharInitWritesTheDefaultManifest(t *testing.T) {
 	store := &fakeRepoStore{}
 	target := filepath.Join(t.TempDir(), "ledger-repo")
 
-	if err := NewInitService(charAbs(t, target), store, fakeClock{now: local}).Init(context.Background(), InitOptions{}); err != nil {
+	if err := NewInitService(charAbs(t, target), InitPorts{Store: store, Clock: fakeClock{now: local}}).Init(context.Background(), InitOptions{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	want := domain.Manifest{
@@ -134,7 +134,7 @@ func TestCharInitOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeRepoStore{}
 			target := filepath.Join(t.TempDir(), "ledger-repo")
-			if err := NewInitService(target, store, fakeClock{now: now}).Init(context.Background(), tc.opts); err != nil {
+			if err := NewInitService(target, InitPorts{Store: store, Clock: fakeClock{now: now}}).Init(context.Background(), tc.opts); err != nil {
 				t.Fatalf("Init: %v", err)
 			}
 			if !reflect.DeepEqual(store.manifest, tc.want) {
@@ -171,7 +171,7 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := NewInitService(t.TempDir(), tc.store, fakeClock{now: time.Unix(0, 0)}).Init(context.Background(), opts)
+			err := NewInitService(t.TempDir(), InitPorts{Store: tc.store, Clock: fakeClock{now: time.Unix(0, 0)}}).Init(context.Background(), opts)
 			if err != boom {
 				t.Fatalf("error %v, want the store's error", err)
 			}
@@ -182,7 +182,7 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 	}
 
 	store := &fakeRepoStore{}
-	if err := NewInitService(" \t", store, fakeClock{}).Init(context.Background(), opts); err != domain.ErrRepoPathRequired || len(store.calls) != 0 {
+	if err := NewInitService(" \t", InitPorts{Store: store, Clock: fakeClock{}}).Init(context.Background(), opts); err != domain.ErrRepoPathRequired || len(store.calls) != 0 {
 		t.Fatalf("blank path: error %v, calls %v", err, store.calls)
 	}
 }

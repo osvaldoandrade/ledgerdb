@@ -238,7 +238,7 @@ func TestDoctorServiceOnCraftedRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	report, err := doctorapp.NewService(repoDir, testRuntime.NewInspector(repoDir), nil, doctorTestClock{}).Diagnose(ctx, doctorapp.Options{})
+	report, err := doctorapp.NewService(repoDir, doctorapp.Ports{Inspector: testRuntime.NewInspector(repoDir), Clock: doctorTestClock{}}).Diagnose(ctx, doctorapp.Options{})
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}

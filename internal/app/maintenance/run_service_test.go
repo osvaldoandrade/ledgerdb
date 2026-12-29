@@ -7,11 +7,13 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// runTestClock is a Clock that moves one second forward on every reading,
-// from the zero time, so every step and every run lasts a positive time.
-// These tests check only that durations are positive; the
+// runTestClock is a chain.Clock that moves one second forward on every
+// reading, from the zero time, so every step and every run lasts a positive
+// time. These tests check only that durations are positive; the
 // characterization tests, which pin their values, use fakeClock, moved by
 // the cost of each port call instead. Not safe for concurrent use.
 type runTestClock struct {
@@ -51,11 +53,11 @@ type fakeRunMaintainer struct {
 	lockErr    error
 	repackErr  error
 	full       bool
-	stats      []ObjectStats
+	stats      []domain.ObjectStats
 	statsCalls int
 	fsck       FsckReport
-	previous   *Record
-	written    *Record
+	previous   *domain.MaintenanceRecord
+	written    *domain.MaintenanceRecord
 	orphans    int
 	orphansErr error
 }
@@ -85,7 +87,7 @@ func (f *fakeRunMaintainer) LockExclusive(context.Context, time.Duration) (Unloc
 //
 // Requires: stats is not empty; a count without one panics, and only a run
 // that stops before counting may leave it empty.
-func (f *fakeRunMaintainer) ObjectStats(context.Context) (ObjectStats, error) {
+func (f *fakeRunMaintainer) ObjectStats(context.Context) (domain.ObjectStats, error) {
 	f.requireLock("stats")
 	idx := f.statsCalls
 	f.statsCalls++
@@ -159,15 +161,15 @@ func (f *fakeRunMaintainer) CheckConnectivity(context.Context) (FsckReport, erro
 
 // ReadRecord returns the previous record, when a test set one. It is not
 // logged: these tests do not order it.
-func (f *fakeRunMaintainer) ReadRecord(context.Context) (Record, bool, error) {
+func (f *fakeRunMaintainer) ReadRecord(context.Context) (domain.MaintenanceRecord, bool, error) {
 	if f.previous == nil {
-		return Record{}, false, nil
+		return domain.MaintenanceRecord{}, false, nil
 	}
 	return *f.previous, true, nil
 }
 
 // WriteRecord logs "record" and keeps a copy of record; it never fails.
-func (f *fakeRunMaintainer) WriteRecord(_ context.Context, record Record) error {
+func (f *fakeRunMaintainer) WriteRecord(_ context.Context, record domain.MaintenanceRecord) error {
 	f.calls = append(f.calls, "record")
 	f.written = &record
 	return nil
@@ -215,8 +217,8 @@ func runStepNames(steps []StepResult) []string {
 // is incremental, the counts before and after are kept, the record of the
 // success carries the end of the run, and the run lasts a positive time.
 func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
-	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 6000}, {LooseObjects: 0, Packs: 1}}}
-	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
+	repo := &fakeRunMaintainer{stats: []domain.ObjectStats{{LooseObjects: 6000}, {LooseObjects: 0, Packs: 1}}}
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}})
 
 	result, err := service.Run(context.Background(), RunOptions{})
 	if err != nil {
@@ -230,13 +232,13 @@ func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
 	if got := runStepNames(result.Steps); !reflect.DeepEqual(got, wantSteps) {
 		t.Fatalf("steps = %v, want %v", got, wantSteps)
 	}
-	if result.Status != RunOK || result.Strategy != "geometric" || repo.full {
+	if result.Status != domain.MaintenanceOK || result.Strategy != "geometric" || repo.full {
 		t.Fatalf("unexpected result: %+v (full=%v)", result, repo.full)
 	}
 	if result.Before.LooseObjects != 6000 || result.After.LooseObjects != 0 {
 		t.Fatalf("unexpected before/after: %+v / %+v", result.Before, result.After)
 	}
-	if repo.written == nil || repo.written.Status != RunOK || !repo.written.LastSuccessAt.Equal(result.FinishedAt) {
+	if repo.written == nil || repo.written.Status != domain.MaintenanceOK || !repo.written.LastSuccessAt.Equal(result.FinishedAt) {
 		t.Fatalf("unexpected record: %+v", repo.written)
 	}
 	if result.Duration() <= 0 {
@@ -248,8 +250,8 @@ func TestRunServiceHappyPathSkipsPruneWhenNothingLoose(t *testing.T) {
 // git for a full repack, and that loose objects left after it are pruned
 // and counted again, so After describes the repository after the prune.
 func TestRunServicePrunesRemainingLooseObjectsAndRecounts(t *testing.T) {
-	repo := &fakeRunMaintainer{stats: []ObjectStats{{LooseObjects: 900}, {LooseObjects: 500}, {LooseObjects: 12}}}
-	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
+	repo := &fakeRunMaintainer{stats: []domain.ObjectStats{{LooseObjects: 900}, {LooseObjects: 500}, {LooseObjects: 12}}}
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}})
 
 	result, err := service.Run(context.Background(), RunOptions{Full: true})
 	if err != nil {
@@ -281,8 +283,8 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 		{3, "geometric; removed 3 pack files and indexes left without their counterpart"},
 	}
 	for _, tc := range cases {
-		repo := &fakeRunMaintainer{stats: []ObjectStats{{Packs: 7}, {Packs: 4}}, orphans: tc.orphans}
-		result, err := NewRunService(t.TempDir(), repo, nil, &runTestClock{}).Run(context.Background(), RunOptions{})
+		repo := &fakeRunMaintainer{stats: []domain.ObjectStats{{Packs: 7}, {Packs: 4}}, orphans: tc.orphans}
+		result, err := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}}).Run(context.Background(), RunOptions{})
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
@@ -297,8 +299,8 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 
 	// A failed repack leaves the pack directory alone; a failed removal
 	// fails the step like the repack itself.
-	repo := &fakeRunMaintainer{stats: []ObjectStats{{}}, repackErr: errors.New("disk full")}
-	if _, err := NewRunService(t.TempDir(), repo, nil, &runTestClock{}).Run(context.Background(), RunOptions{}); err == nil {
+	repo := &fakeRunMaintainer{stats: []domain.ObjectStats{{}}, repackErr: errors.New("disk full")}
+	if _, err := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}}).Run(context.Background(), RunOptions{}); err == nil {
 		t.Fatal("expected the repack failure")
 	}
 	for _, call := range repo.calls {
@@ -306,9 +308,9 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 			t.Fatalf("orphan packs removed after a failed repack: %v", repo.calls)
 		}
 	}
-	repo = &fakeRunMaintainer{stats: []ObjectStats{{}}, orphansErr: errors.New("read pack directory: permission denied")}
-	result, err := NewRunService(t.TempDir(), repo, nil, &runTestClock{}).Run(context.Background(), RunOptions{})
-	if err == nil || result.Status != RunFailed {
+	repo = &fakeRunMaintainer{stats: []domain.ObjectStats{{}}, orphansErr: errors.New("read pack directory: permission denied")}
+	result, err := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}}).Run(context.Background(), RunOptions{})
+	if err == nil || result.Status != domain.MaintenanceFailed {
 		t.Fatalf("expected a failed run, got err=%v status=%q", err, result.Status)
 	}
 	if last := result.Steps[len(result.Steps)-1]; last.Name != StepRepack || last.Status != StepFailed ||
@@ -323,8 +325,8 @@ func TestRunServiceRepackReportsRemovedOrphanPacks(t *testing.T) {
 // code.
 func TestRunServiceLockBusyRunsNothing(t *testing.T) {
 	busy := errors.New("repository is busy")
-	repo := &fakeRunMaintainer{lockErr: busy, stats: []ObjectStats{{}}}
-	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
+	repo := &fakeRunMaintainer{lockErr: busy, stats: []domain.ObjectStats{{}}}
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}})
 
 	_, err := service.Run(context.Background(), RunOptions{LockTimeout: time.Millisecond})
 	if !errors.Is(err, busy) {
@@ -343,13 +345,13 @@ func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
 	lastSuccess := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	repo := &fakeRunMaintainer{
 		repackErr: errors.New("disk full"),
-		stats:     []ObjectStats{{LooseObjects: 10}},
-		previous:  &Record{Status: RunOK, LastSuccessAt: lastSuccess},
+		stats:     []domain.ObjectStats{{LooseObjects: 10}},
+		previous:  &domain.MaintenanceRecord{Status: domain.MaintenanceOK, LastSuccessAt: lastSuccess},
 	}
-	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}})
 
 	result, err := service.Run(context.Background(), RunOptions{})
-	if err == nil || result.Status != RunFailed {
+	if err == nil || result.Status != domain.MaintenanceFailed {
 		t.Fatalf("expected failure, got err=%v status=%q", err, result.Status)
 	}
 	if repo.locked {
@@ -358,7 +360,7 @@ func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
 	if got := runStepNames(result.Steps); !reflect.DeepEqual(got, []string{"pack-refs=ok", "reflog-expire=ok", "repack=failed"}) {
 		t.Fatalf("unexpected steps %v", got)
 	}
-	if repo.written == nil || repo.written.Status != RunFailed || repo.written.Error == "" {
+	if repo.written == nil || repo.written.Status != domain.MaintenanceFailed || repo.written.Error == "" {
 		t.Fatalf("failure must be recorded, got %+v", repo.written)
 	}
 	if !repo.written.LastSuccessAt.Equal(lastSuccess) {
@@ -371,10 +373,10 @@ func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
 // result, marks its step failed, and is recorded as run and failed.
 func TestRunServiceFsckFailureIsReported(t *testing.T) {
 	repo := &fakeRunMaintainer{
-		stats: []ObjectStats{{LooseObjects: 1}, {}},
+		stats: []domain.ObjectStats{{LooseObjects: 1}, {}},
 		fsck:  FsckReport{OK: false, Output: "missing blob 1234"},
 	}
-	service := NewRunService(t.TempDir(), repo, nil, &runTestClock{})
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: &runTestClock{}})
 
 	result, err := service.Run(context.Background(), RunOptions{Fsck: true})
 	if !errors.Is(err, ErrFsckFailed) {
@@ -396,9 +398,9 @@ func TestRunServiceFsckFailureIsReported(t *testing.T) {
 // for git, with the trimmed database path, and that its report and the
 // fsck report reach the result.
 func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
-	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}, fsck: FsckReport{OK: true}}
+	repo := &fakeRunMaintainer{stats: []domain.ObjectStats{{}, {}}, fsck: FsckReport{OK: true}}
 	sidecar := &fakeRunSidecar{m: repo, report: SidecarReport{Path: "/x/index.db", LogFrames: 3, CheckpointedFrames: 3, Optimized: true}}
-	service := NewRunService(t.TempDir(), repo, sidecar, &runTestClock{})
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Sidecar: sidecar, Clock: &runTestClock{}})
 
 	result, err := service.Run(context.Background(), RunOptions{DBPath: " /x/index.db ", Fsck: true})
 	if err != nil {
@@ -421,9 +423,9 @@ func TestRunServiceSidecarRunsAfterUnlock(t *testing.T) {
 // maintainer skips (no database) is a skipped step with the reason as
 // detail, not an error, and that its report carries the requested path.
 func TestRunServiceSidecarSkippedIsNotAnError(t *testing.T) {
-	repo := &fakeRunMaintainer{stats: []ObjectStats{{}, {}}}
+	repo := &fakeRunMaintainer{stats: []domain.ObjectStats{{}, {}}}
 	sidecar := &fakeRunSidecar{report: SidecarReport{Skipped: true, Reason: "database not found"}}
-	service := NewRunService(t.TempDir(), repo, sidecar, &runTestClock{})
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Sidecar: sidecar, Clock: &runTestClock{}})
 
 	result, err := service.Run(context.Background(), RunOptions{DBPath: "/missing.db"})
 	if err != nil {
@@ -441,7 +443,7 @@ func TestRunServiceSidecarSkippedIsNotAnError(t *testing.T) {
 // TestRunServiceRequiresRepoPath checks that a blank repository path is
 // refused.
 func TestRunServiceRequiresRepoPath(t *testing.T) {
-	service := NewRunService("  ", &fakeRunMaintainer{}, nil, &runTestClock{})
+	service := NewRunService("  ", RunPorts{Repo: &fakeRunMaintainer{}, Clock: &runTestClock{}})
 	if _, err := service.Run(context.Background(), RunOptions{}); err == nil {
 		t.Fatal("expected an error for an empty repo path")
 	}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -711,4 +713,118 @@ func TestUniqueViolationKeysRoundTripExactly(t *testing.T) {
 	// still match its documents.
 	writeDocs(t, store, "m", specs, map[string]string{"z": `{"ratio":7}`}, &indexapp.ViolationScope{DocIDs: []string{"z"}})
 	assertKeys("incremental refresh")
+}
+
+// sdkGetIndexed reads a document the way the SDK's GetIndexed does
+// (pkg/ledgerdbsdk/index.go: its SQL on TableNameForCollection's table and
+// its scan, copied here), the oracle ReadDoc is compared with. It returns
+// found=false where GetIndexed returns ErrNotFound, and every other error as
+// GetIndexed returns it.
+//
+// Time: O(log r + p) | Space: O(p), where r is the number of rows of the
+// table and p the size of the payload.
+func sdkGetIndexed(ctx context.Context, db *sql.DB, collection, docID string) (indexapp.DocRecord, bool, error) {
+	stmt := fmt.Sprintf(
+		`SELECT doc_id, payload, tx_hash, tx_id, op, schema_version, updated_at, deleted FROM %s WHERE doc_id = ?`,
+		QuoteIdent(TableNameForCollection(collection)),
+	)
+	var (
+		record        indexapp.DocRecord
+		payload       []byte
+		schemaVersion sql.NullString
+		deleted       int
+	)
+	err := db.QueryRowContext(ctx, stmt, docID).Scan(&record.DocID, &payload, &record.TxHash, &record.TxID,
+		&record.Op, &schemaVersion, &record.UpdatedAt, &deleted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return indexapp.DocRecord{}, false, nil
+	}
+	if err != nil {
+		return indexapp.DocRecord{}, false, err
+	}
+	record.Payload, record.SchemaVersion, record.Deleted = payload, schemaVersion.String, deleted == 1
+	return record, true, nil
+}
+
+// TestReadDocReadsWhatGetIndexedReads checks ReadDoc against the SDK's read
+// (sdkGetIndexed) on every kind of row: a live document with a schema
+// version, a deleted one (NULL payload), rows another tool wrote with a
+// NULL schema version (GetDoc refuses it, the SDK reads "") or a TEXT
+// payload, a missing document, a collection without a table (SQLite's error,
+// as it is), a closed store and a cancelled context. Where the SDK's SQL
+// would read another collection's table, for a collection whose table has a
+// suffix, ReadDoc reads the table the registry records.
+func TestReadDocReadsWhatGetIndexedReads(t *testing.T) {
+	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
+	ctx := context.Background()
+	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
+		for _, c := range []string{"users", "Users"} {
+			if _, err := tx.EnsureCollection(ctx, c); err != nil {
+				t.Errorf("EnsureCollection(%s): %v", c, err)
+			}
+		}
+		for _, w := range []struct {
+			collection string
+			record     indexapp.DocRecord
+		}{
+			{"users", indexapp.DocRecord{DocID: "live", Payload: []byte(`{"a":1}`), TxHash: "h1", TxID: "t1", Op: "put", SchemaVersion: "sha256:0123456789abcdef", UpdatedAt: 1700000000000000001}},
+			{"users", indexapp.DocRecord{DocID: "gone", TxHash: "h2", TxID: "t2", Op: "delete", UpdatedAt: 2, Deleted: true}},
+			{"users", indexapp.DocRecord{DocID: "null-version", Payload: []byte(`{"b":2}`), TxHash: "h3", TxID: "t3", Op: "patch", SchemaVersion: "v1", UpdatedAt: 3}},
+			{"users", indexapp.DocRecord{DocID: "text-payload", Payload: []byte(`{"c":3}`), TxHash: "h4", TxID: "t4", Op: "merge", UpdatedAt: 4}},
+			{"Users", indexapp.DocRecord{DocID: "live", Payload: []byte(`{"from":"Users"}`), TxHash: "h5", TxID: "t5", Op: "put", UpdatedAt: 5}},
+		} {
+			if err := tx.UpsertDoc(ctx, w.collection, w.record); err != nil {
+				t.Errorf("UpsertDoc(%s/%s): %v", w.collection, w.record.DocID, err)
+			}
+		}
+	})
+	for _, stmt := range []string{
+		`UPDATE collection_users SET schema_version = NULL WHERE doc_id = 'null-version'`,
+		`UPDATE collection_users SET payload = CAST(payload AS TEXT) WHERE doc_id = 'text-payload'`,
+	} {
+		if _, err := store.DB().Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	for _, id := range [][2]string{{"users", "live"}, {"users", "gone"}, {"users", "null-version"}, {"users", "text-payload"}, {"users", "missing"}, {"ghost", "x"}} {
+		want, wantFound, wantErr := sdkGetIndexed(ctx, store.DB(), id[0], id[1])
+		got, found, err := store.ReadDoc(ctx, id[0], id[1])
+		if !reflect.DeepEqual(got, want) || found != wantFound || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+			t.Errorf("ReadDoc(%s/%s) = %+v, %v, %v; GetIndexed reads %+v, %v, %v", id[0], id[1], got, found, err, want, wantFound, wantErr)
+		}
+	}
+	// What those semantics are, for the cases where they differ from GetDoc's.
+	for _, tc := range []struct {
+		id   string
+		want indexapp.DocRecord
+	}{
+		{"gone", indexapp.DocRecord{DocID: "gone", TxHash: "h2", TxID: "t2", Op: "delete", UpdatedAt: 2, Deleted: true}},
+		{"null-version", indexapp.DocRecord{DocID: "null-version", Payload: []byte(`{"b":2}`), TxHash: "h3", TxID: "t3", Op: "patch", UpdatedAt: 3}},
+		{"text-payload", indexapp.DocRecord{DocID: "text-payload", Payload: []byte(`{"c":3}`), TxHash: "h4", TxID: "t4", Op: "merge", UpdatedAt: 4}},
+	} {
+		if got, found, err := store.ReadDoc(ctx, "users", tc.id); err != nil || !found || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("ReadDoc(users/%s) = %+v, %v, %v; want %+v", tc.id, got, found, err, tc.want)
+		}
+	}
+	if _, _, err := store.ReadDoc(ctx, "ghost", "x"); err == nil || err.Error() != "SQL logic error: no such table: collection_ghost (1)" {
+		t.Errorf("ReadDoc of a collection without a table = %v", err)
+	}
+	if got, found, err := store.ReadDoc(ctx, "Users", "live"); err != nil || !found || string(got.Payload) != `{"from":"Users"}` {
+		t.Errorf("ReadDoc(Users/live) = %s, %v, %v; want the row of the suffixed table", got.Payload, found, err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, wantErr := sdkGetIndexed(cancelled, store.DB(), "users", "live")
+	if _, _, err := store.ReadDoc(cancelled, "users", "live"); !errors.Is(err, context.Canceled) || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+		t.Errorf("ReadDoc with a cancelled context = %v; GetIndexed returns %v", err, wantErr)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_, _, wantErr = sdkGetIndexed(ctx, store.DB(), "users", "live")
+	if _, _, err := store.ReadDoc(ctx, "users", "live"); err == nil || err.Error() != "sql: database is closed" || fmt.Sprint(err) != fmt.Sprint(wantErr) {
+		t.Errorf("ReadDoc on a closed store = %v; GetIndexed returns %v", err, wantErr)
+	}
 }

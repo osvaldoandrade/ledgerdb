@@ -111,28 +111,17 @@ func TestNewIDStrictlyIncreasesWithinAGenerator(t *testing.T) {
 	}
 }
 
-// TestNewIDIsUniqueAcrossConcurrentGenerators pins what holds under
-// concurrency: goroutines that each have their own generator, which is how
-// every caller uses the package today (one generator per command or SDK
-// call), get IDs that never collide, and each goroutine's own IDs keep
-// increasing. NewULIDGenerator gives every caller a generator of its own.
+// takeIDs runs workers goroutines at once and waits for all of them. Each
+// calls generator once and takes perWork IDs in a row from the generator it
+// returns. It returns, per goroutine, its IDs in the order it took them and
+// the error that stopped it (nil when it took all of them).
 //
-// One generator shared by several goroutines is NOT safe, and that cannot be
-// pinned by a passing test: its monotonic entropy source has no lock, the
-// race detector reports it, and without the detector the shared buffer can
-// panic with a slice bounds error. A refactor that makes one generator serve
-// concurrent callers (one per SDK client or per composition root, say) must
-// give it a lock first. This test would not notice; `go test -race` on the
-// callers would.
-func TestNewIDIsUniqueAcrossConcurrentGenerators(t *testing.T) {
-	const (
-		workers = 8
-		perWork = 2000
-	)
-	if a, b := NewULIDGenerator(), NewULIDGenerator(); a == b {
-		t.Fatalf("NewULIDGenerator returned the same generator twice")
-	}
-
+// Concurrency: each goroutine writes only its own slots of the two slices,
+// and the caller reads them after the wait; generator must be safe to call
+// from every goroutine.
+//
+// Time: O(w·n) | Space: O(w·n), where w is workers and n is perWork.
+func takeIDs(workers, perWork int, generator func() *ULIDGenerator) ([][]string, []error) {
 	ids := make([][]string, workers)
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
@@ -140,7 +129,7 @@ func TestNewIDIsUniqueAcrossConcurrentGenerators(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			gen := NewULIDGenerator()
+			gen := generator()
 			own := make([]string, 0, perWork)
 			for range perWork {
 				id, err := gen.NewID()
@@ -154,8 +143,19 @@ func TestNewIDIsUniqueAcrossConcurrentGenerators(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	return ids, errs
+}
 
-	seen := make(map[string]int, workers*perWork)
+// checkWorkerIDs fails the test unless every goroutine of takeIDs took its
+// perWork IDs without an error, the IDs of each goroutine strictly increase
+// in the order it took them, and no ID appears twice, within one goroutine
+// or across two.
+//
+// Time: O(w·n) | Space: O(w·n), where w is the number of goroutines and n
+// is perWork.
+func checkWorkerIDs(t *testing.T, ids [][]string, errs []error, perWork int) {
+	t.Helper()
+	seen := make(map[string]int, len(ids)*perWork)
 	for w, own := range ids {
 		if errs[w] != nil {
 			t.Fatalf("worker %d: NewID error = %v", w, errs[w])
@@ -175,17 +175,94 @@ func TestNewIDIsUniqueAcrossConcurrentGenerators(t *testing.T) {
 	}
 }
 
+// TestNewIDIsUniqueAcrossConcurrentGenerators pins what holds for distinct
+// generators that run at once: goroutines that each have their own
+// generator, as the processes that write to one repository each have theirs
+// (one per process), get IDs that never collide, and each goroutine's own
+// IDs keep increasing. NewULIDGenerator returns a new generator on every
+// call, never a shared one.
+//
+// One generator shared by several goroutines, as the one of a process is
+// (core.Process owns it, and every write of the process takes its IDs from
+// it), is pinned by TestNewIDIsSafeForConcurrentUseOfOneGenerator.
+func TestNewIDIsUniqueAcrossConcurrentGenerators(t *testing.T) {
+	const (
+		workers = 8
+		perWork = 2000
+	)
+	if a, b := NewULIDGenerator(), NewULIDGenerator(); a == b {
+		t.Fatalf("NewULIDGenerator returned the same generator twice")
+	}
+
+	ids, errs := takeIDs(workers, perWork, NewULIDGenerator)
+	checkWorkerIDs(t, ids, errs, perWork)
+}
+
+// TestNewIDIsSafeForConcurrentUseOfOneGenerator pins the promise a process
+// relies on: one generator serves every write of the process, from any
+// number of goroutines at once (the concurrent writes of an SDK client, for
+// one). Eight goroutines take 2,000 IDs each from one
+// generator: no call fails, no ID repeats, and the IDs of each goroutine
+// strictly increase, since they all come from one monotonic source under one
+// lock. A generator whose entropy source lost its lock would be reported
+// here by the race detector (`go test -race`), and without it could repeat a
+// random part or panic on its shared buffer.
+//
+// Why it may run in parallel: the generator reads crypto/rand.Reader at its
+// first NewID, which comes after t.Parallel; the testing package resumes a
+// parallel test only once every serial test of the package has ended, so
+// TestNewIDWrapsAFailureOfCryptoRand has put the real reader back by then.
+func TestNewIDIsSafeForConcurrentUseOfOneGenerator(t *testing.T) {
+	t.Parallel()
+	const (
+		workers = 8
+		perWork = 2000
+	)
+	shared := NewULIDGenerator()
+
+	ids, errs := takeIDs(workers, perWork, func() *ULIDGenerator { return shared })
+	checkWorkerIDs(t, ids, errs, perWork)
+}
+
+// TestZeroValueULIDGeneratorIsReady pins that a generator needs no
+// constructor: the zero value, which core.Process holds as the one generator
+// of a process, makes its entropy source at its first NewID and returns a
+// 26-character ID whose random part (the last 16 characters) is not all
+// zero, as it would be had the generator handed ulid.New no source of
+// randomness.
+//
+// Why it may run in parallel: as for
+// TestNewIDIsSafeForConcurrentUseOfOneGenerator, the first NewID comes after
+// t.Parallel, when no serial test runs any more.
+func TestZeroValueULIDGeneratorIsReady(t *testing.T) {
+	t.Parallel()
+	var gen ULIDGenerator
+
+	id := mustNewID(t, &gen)
+	if len(id) != 26 {
+		t.Fatalf("NewID() of the zero value = %q, %d characters, want 26", id, len(id))
+	}
+	if strings.Trim(id[10:], "0") == "" {
+		t.Fatalf("NewID() of the zero value = %q: the random part is all zero", id)
+	}
+}
+
 // TestNewIDWrapsAFailureOfCryptoRand pins where the randomness comes from and
 // what a failure looks like: the generator reads crypto/rand.Reader, and when
 // that fails NewID returns "" and the cause wrapped as "generate ulid:
-// <cause>". The test replaces crypto/rand.Reader, the only seam there is, for
-// the life of one generator; the variable belongs to the whole process, so
-// this test must never run in parallel with another. A refactor that took
-// the entropy from math/rand or from the ULID library's default source
-// (seeded from the clock) would make IDs guessable and would pass every
-// other test here; this one would fail because the broken reader would no
-// longer be asked. One that dropped the prefix or flattened the cause would
-// change the error callers see.
+// <cause>". The test replaces crypto/rand.Reader, the only seam there is,
+// around the first NewID of a new generator, the call that makes its entropy
+// source from the variable as it is then. The variable belongs to the whole
+// process, so this test must never run in parallel with another: a
+// generator whose first NewID ran meanwhile would keep the broken reader for
+// its whole life. It is serial, and so is every other test up to its
+// t.Parallel call; the testing package resumes the parallel tests only after
+// every serial test has ended, so no test of the package can make a first
+// NewID while this one runs. A refactor that took the entropy from math/rand
+// or from the ULID library's default source (seeded from the clock) would
+// make IDs guessable and would pass every other test here; this one would
+// fail because the broken reader would no longer be asked. One that dropped
+// the prefix or flattened the cause would change the error callers see.
 func TestNewIDWrapsAFailureOfCryptoRand(t *testing.T) {
 	cause := errors.New("entropy source is gone")
 	original := rand.Reader

@@ -8,7 +8,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -170,10 +170,10 @@ func TestReadBlob(t *testing.T) {
 }
 
 // writeTx encodes tx as TxV3 and writes it with PutTx at its stream path in
-// the sharded layout, without a state entry or an expected head: the plain
-// write most tests of this package put documents with. It returns the stream
-// path, the SHA-256 of the transaction (the next transaction's ParentHash)
-// and its bytes.
+// the sharded layout, without a state entry, an expected head or a history
+// mode (so in the append mode): the plain write most tests of this package
+// put documents with. It returns the stream path, the SHA-256 of the
+// transaction (the next transaction's ParentHash) and its bytes.
 //
 // Requires: store is bound to a repository made by Init. Fails the test with
 // t.Fatalf when encoding or the write fails.
@@ -192,7 +192,7 @@ func writeTx(t testing.TB, ctx context.Context, store *Store, tx domain.Transact
 	txHash := hash.SHA256{}.SumHex(txBytes)
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 
-	_, err = store.PutTx(ctx, doc.TxWrite{
+	_, err = store.PutTx(ctx, chain.TxWrite{
 		StreamPath: streamPath,
 		TxBytes:    txBytes,
 		TxHash:     txHash,

@@ -3,27 +3,27 @@ package cli
 import (
 	"strconv"
 
-	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/spf13/cobra"
 )
 
 // newTruncateCmd builds `truncate`, which plans the truncation of the
 // history older than --before and, with --yes, records the plan on two new
-// branches (drapp.TruncateService.Truncate), behind the spinner, and prints
+// branches (truncateapp.Service.Truncate), behind the spinner, and prints
 // it (writeTruncateResult). No data is removed and main never moves.
 //
-// Errors: drapp.ErrTruncateThresholdRequired without --before and
-// drapp.ErrTruncateConfirmation without --yes outside --dry-run, before the
-// repository is read; drapp.ErrInvalidThreshold, wrapped, for a --before
-// that does not parse or an invalid --collection; all exit 2. The store's
-// and the executor's errors, exit 1.
+// Errors: truncateapp.ErrTruncateThresholdRequired without --before and
+// truncateapp.ErrTruncateConfirmation without --yes outside --dry-run,
+// before the repository is read; truncateapp.ErrInvalidThreshold, wrapped,
+// for a --before that does not parse or an invalid --collection; all exit 2.
+// The store's and the executor's errors, exit 1.
 // Concurrency: see RootOptions.
-// Why the flags write into drapp.TruncateOptions: they are its fields.
+// Why the flags write into truncateapp.TruncateOptions: they are its fields.
 //
 // Time: O(p) | Space: O(p) for the command, where p is the number of streams
 // in the plan, plus the planning.
 func newTruncateCmd(opts *RootOptions) *cobra.Command {
-	var f drapp.TruncateOptions
+	var f truncateapp.TruncateOptions
 	cmd := &cobra.Command{
 		Use:   "truncate",
 		Short: "Record a history-truncation plan (no data is removed)",
@@ -46,7 +46,7 @@ plan without recording anything.`,
 			if f.DryRun {
 				label = "Planning truncate"
 			}
-			var result drapp.TruncateResult
+			var result truncateapp.TruncateResult
 			err := spin(cmd, opts.JSONOutput, renderer.accent, label, func() (err error) {
 				result, err = service.Truncate(cmd.Context(), f)
 				return err
@@ -67,8 +67,8 @@ plan without recording anything.`,
 
 // truncateStreamOutput is one stream of a truncation plan in its JSON.
 //
-// Invariants: converted from drapp.TruncateStreamPlan, whose fields it has
-// in their order.
+// Invariants: converted from truncateapp.TruncateStreamPlan, whose fields it
+// has in their order.
 type truncateStreamOutput struct {
 	StreamPath  string `json:"stream_path"`
 	KeptTx      int    `json:"kept_tx"`
@@ -91,8 +91,8 @@ type truncatePlanOutput struct {
 // truncateExecutionOutput is where a plan was recorded, in the JSON of
 // `truncate --yes`.
 //
-// Invariants: converted from drapp.TruncateExecution, whose fields it has in
-// their order.
+// Invariants: converted from truncateapp.TruncateExecution, whose fields it
+// has in their order.
 type truncateExecutionOutput struct {
 	BackupBranch string `json:"backup_branch"`
 	NewBranch    string `json:"new_branch"`
@@ -122,7 +122,7 @@ const (
 // dry run, else truncateStatusRecorded.
 //
 // Concurrency: pure; safe from any goroutine.
-func truncateStatus(result drapp.TruncateResult) string {
+func truncateStatus(result truncateapp.TruncateResult) string {
 	if result.DryRun {
 		return truncateStatusDryRun
 	}
@@ -139,7 +139,7 @@ func truncateStatus(result drapp.TruncateResult) string {
 //
 // Time: O(p) | Space: O(p) with asJSON, O(1) without, where p is the number
 // of streams in the plan.
-func writeTruncateResult(cmd *cobra.Command, result drapp.TruncateResult, asJSON bool) error {
+func writeTruncateResult(cmd *cobra.Command, result truncateapp.TruncateResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	plan := result.Plan
 	if asJSON {

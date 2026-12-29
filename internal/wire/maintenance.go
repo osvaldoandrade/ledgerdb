@@ -6,13 +6,8 @@ import (
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // RunService implements cli.Maintenance: `maintenance run` of the
@@ -42,14 +37,14 @@ func (p *Process) GCService(cfg cli.Config) *maintenanceapp.GCService {
 // SnapshotService implements cli.Maintenance: `maintenance snapshot` of the
 // repository of cfg, on a store of cfg, which lists the streams, reads them
 // and writes the snapshots; a snapshot is a transaction like any write, so
-// it is encoded, hashed, stamped and identified as a write is, and follows
-// the history mode of cfg.
+// it is encoded, hashed, stamped and identified with the codecs of the
+// process, and follows the history mode of cfg.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) SnapshotService(cfg cli.Config) *maintenanceapp.SnapshotService {
 	store := p.repo(cfg).Store
-	return maintenanceapp.NewSnapshotService(cfg.RepoPath, store, store, store, canonicaljson.Canonicalizer{}, txv3.Encoder{},
-		txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), cfg.HistoryMode)
+	ports := maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}
+	return maintenanceapp.NewSnapshotService(cfg.RepoPath, ports, p.Codecs, cfg.HistoryMode)
 }
 
 // MainHead implements cli.Resident: refs/heads/main of the repository of
@@ -73,7 +68,7 @@ func (*Process) MainHead(_ context.Context, cfg cli.Config) (string, error) {
 //
 // Time: O(n) | Space: O(d), where n is the number of entries below objects/
 // and d the number of entries of its largest directory.
-func (p *Process) ObjectStats(ctx context.Context, cfg cli.Config) (maintenanceapp.ObjectStats, error) {
+func (p *Process) ObjectStats(ctx context.Context, cfg cli.Config) (domain.ObjectStats, error) {
 	return p.Git.NewMaintainer(cfg.RepoPath).ObjectStats(ctx)
 }
 

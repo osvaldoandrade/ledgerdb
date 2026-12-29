@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -19,54 +20,43 @@ import (
 // each one's absence has a defined outcome (see the fields). The service has
 // no repository path: its fetcher, source and spec reader are bound to the
 // repository, and its store to the sidecar.
-// Concurrency: the fields are set by NewSyncService, SetObserver and
-// WithIndexSpecReader, which are part of building the service, and never
-// change afterwards; Sync only reads them, so it may run from several
-// goroutines at once when the ports allow it.
+// Concurrency: the fields are set by NewSyncService and never change; Sync
+// only reads them, so it may run from several goroutines at once when the
+// ports allow it.
 type SyncService struct {
 	fetcher       Fetcher // nil: SyncOptions.Fetch fails with ErrFetchUnavailable
 	source        CommitSource
 	store         Store
-	canonicalizer Canonicalizer
-	decoder       Decoder
-	patcher       Patcher // nil: a patch fails with ErrPatchUnsupported
-	hasher        Hasher
+	canonicalizer chain.Canonicalizer
+	decoder       chain.Decoder
+	patcher       chain.Patcher // nil: a patch fails with ErrPatchUnsupported
+	hasher        chain.Hasher
 	specReader    IndexSpecReader // nil: no indexes, no duplicate keys re-checked
 	observer      Observer        // nil: nothing is reported
-	clock         Clock           // nil: the observer gets syncs of 0 seconds
+	clock         chain.Clock     // nil: the observer gets syncs of 0 seconds
 }
 
-// NewSyncService builds a SyncService over its ports. The fetcher, the
-// patcher and the clock may be nil (see SyncService). A missing required
-// port is reported by Sync, because a constructor without an error result
-// cannot.
-func NewSyncService(fetcher Fetcher, source CommitSource, store Store, canonicalizer Canonicalizer, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock) *SyncService {
+// NewSyncService builds a SyncService over its ports, the codecs
+// (canonicalizer, decoder, patcher, hasher, and the clock that times a sync
+// for the observer) and the optional ports of opts. ports.Fetcher,
+// codecs.Patcher and codecs.Clock may be nil (see SyncService). A missing
+// required port is reported by Sync, because a constructor without an error
+// result cannot; no composition root builds one, and the characterization
+// tests pin the error, as they pin what a service without a fetcher, a
+// patcher or a clock does.
+func NewSyncService(ports Ports, codecs chain.Codecs, opts Options) *SyncService {
 	return &SyncService{
-		fetcher:       fetcher,
-		source:        source,
-		store:         store,
-		canonicalizer: canonicalizer,
-		decoder:       decoder,
-		patcher:       patcher,
-		hasher:        hasher,
-		clock:         clock,
+		fetcher:       ports.Fetcher,
+		source:        ports.Commits,
+		store:         ports.Store,
+		canonicalizer: codecs.Canonicalizer,
+		decoder:       codecs.Decoder,
+		patcher:       codecs.Patcher,
+		hasher:        codecs.Hasher,
+		specReader:    opts.IndexSpecs,
+		observer:      opts.Observer,
+		clock:         codecs.Clock,
 	}
-}
-
-// SetObserver registers an Observer to receive per-tx and per-sync
-// notifications. Passing nil disables observation. Must be called before
-// invoking Sync from multiple goroutines.
-func (s *SyncService) SetObserver(observer Observer) {
-	s.observer = observer
-}
-
-// WithIndexSpecReader registers an optional reader used to materialize
-// secondary indexes during sync, and returns s. When unset, no secondary
-// indexes are emitted and unique violations are not re-evaluated. Like
-// SetObserver, it is part of building the service.
-func (s *SyncService) WithIndexSpecReader(reader IndexSpecReader) *SyncService {
-	s.specReader = reader
-	return s
 }
 
 // Sync brings the sidecar up to date with the head of main of the

@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/spf13/cobra"
 )
@@ -70,7 +71,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 // newDocGetCmd builds `doc get`, which prints the current version of a
 // document (writeGetResult).
 //
-// Errors: docapp.ErrDocNotFound and docapp.ErrDocDeleted, exit 3; the
+// Errors: domain.ErrDocNotFound and docapp.ErrDocDeleted, exit 3; the
 // validation sentinels of the collection and the id, exit 2; the other
 // errors of docapp.GetService.Get, exit 1.
 // Concurrency: see RootOptions.
@@ -102,7 +103,7 @@ found). With --json it prints {"doc", "tx_hash", "tx_id", "op"}.`,
 //
 // Errors: a usage error (exit 2) for both or neither of --ops and --file;
 // the error of reading --file (exit 1); those of
-// docapp.PatchService.Patch: docapp.ErrDocNotFound and docapp.ErrDocDeleted,
+// docapp.PatchService.Patch: domain.ErrDocNotFound and docapp.ErrDocDeleted,
 // exit 3, before anything about the patch; docapp.ErrInvalidJSON,
 // docapp.ErrInvalidPatch and docapp.ErrSchemaViolation, exit 2;
 // domain.ErrHeadChanged or domain.ErrRefChanged, exit 4 and retryable;
@@ -148,7 +149,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 // newDocDeleteCmd builds `doc delete`, which writes a tombstone transaction
 // for a document, under auto-sync, and prints the commit (writePutResult).
 //
-// Errors: those of docapp.DeleteService.Delete: docapp.ErrDocNotFound and
+// Errors: those of docapp.DeleteService.Delete: domain.ErrDocNotFound and
 // docapp.ErrDocDeleted (already deleted), exit 3; the validation sentinels
 // of the collection and the id, exit 2; domain.ErrHeadChanged or
 // domain.ErrRefChanged, exit 4 and retryable; those of the automatic fetch
@@ -186,7 +187,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 //
 // Errors: those of docapp.RevertService.Revert: docapp.ErrTxReferenceRequired
 // and docapp.ErrTxReferenceAmbiguous (neither or both flags, or a tx id two
-// transactions carry), exit 2; docapp.ErrDocNotFound, docapp.ErrTxNotFound
+// transactions carry), exit 2; domain.ErrDocNotFound, docapp.ErrTxNotFound
 // and docapp.ErrDocDeleted (a deleted document reverted to a tombstone),
 // exit 3; domain.ErrHeadChanged or domain.ErrRefChanged, exit 4 and
 // retryable; those of the automatic fetch and sync.
@@ -227,7 +228,7 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 // newDocLogCmd builds `doc log`, which prints one page of the transactions
 // of a document, newest first (writeLogPage).
 //
-// Errors: docapp.ErrDocNotFound, exit 3; the validation sentinels of the
+// Errors: domain.ErrDocNotFound, exit 3; the validation sentinels of the
 // collection and the id, exit 2; a --cursor that is not one
 // (docapp.ErrInvalidCursor) exits 1, as the characterization pins; the other
 // errors of docapp.LogService.LogPaginated, exit 1.
@@ -304,7 +305,7 @@ type logEntryOutput struct {
 // Concurrency: see RootOptions.
 //
 // Time: O(1) | Space: O(1).
-func writePutResult(cmd *cobra.Command, result docapp.PutResult, asJSON bool) error {
+func writePutResult(cmd *cobra.Command, result chain.PutResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
 		return writeJSON(out, putOutput{Commit: result.CommitHash, TxHash: result.TxHash, TxID: result.TxID})

@@ -27,7 +27,7 @@ import (
 // repoHandle).
 // Why a store per repository and state per runtime: a composition root
 // builds the stores of the repository a command or a client works on, with
-// the options (history mode, durability, signing) it chose for it, while
+// the options (durability, signing) it chose for it, while
 // the handles must be shared by every store of the process. The operations
 // whose repository is an argument (Clone, RestoreBundle, ForgetRepo) are
 // the runtime's.
@@ -39,17 +39,17 @@ type Store struct {
 
 // StoreOptions are what a composition root chooses for the writes of a
 // store; reads ignore them.
+//
+// Why no history mode: a write carries the mode of the use case that built
+// it (chain.TxWrite.HistoryMode), and a sync the mode of its options
+// (domain.SyncOptions.HistoryMode), so a root cannot configure the store and
+// the use cases differently.
 type StoreOptions struct {
 	// SignCommits makes every write create its commit with
 	// `git commit-tree -S`, signed with SignKey, or with the key git
 	// configures when SignKey is empty.
 	SignCommits bool
 	SignKey     string
-	// HistoryMode is domain.HistoryModeAppend (one file per transaction,
-	// each commit on top of the last) or HistoryModeAmend (one current.txpb
-	// per stream, each commit without a parent); any other value, the empty
-	// one included, is append (domain.NormalizeHistoryMode).
-	HistoryMode domain.HistoryMode
 	// Durability is DurabilityFull (default when empty), DurabilityOrdered or
 	// DurabilityRelaxed.
 	// Invalid values make writes fail with ErrInvalidDurability.

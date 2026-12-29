@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -444,9 +444,10 @@ func BenchmarkCASContention(b *testing.B) {
 	b.ReportMetric(float64(counter.total()), "cas_retries")
 }
 
-// buildTxWrite encodes tx as TxV3 and returns the doc.TxWrite that PutTx
-// takes for it at streamPath, with its SHA-256 hash: no state entry and no
-// expected head, which callers set when they need them. The write names no
+// buildTxWrite encodes tx as TxV3 and returns the chain.TxWrite that PutTx
+// takes for it at streamPath, with its SHA-256 hash: no state entry, no
+// expected head and no history mode (the store writes it in the append
+// mode), which callers set when they need them. The write names no
 // repository: the store that takes it is bound to one. It writes nothing.
 // Fails the test with t.Fatalf when tx does not encode.
 //
@@ -454,7 +455,7 @@ func BenchmarkCASContention(b *testing.B) {
 // writes on their own goroutines.
 //
 // Time: O(x) | Space: O(x), where x is the size of the encoded transaction.
-func buildTxWrite(t testing.TB, streamPath string, tx domain.Transaction) doc.TxWrite {
+func buildTxWrite(t testing.TB, streamPath string, tx domain.Transaction) chain.TxWrite {
 	t.Helper()
 
 	encoder := txv3.Encoder{}
@@ -464,7 +465,7 @@ func buildTxWrite(t testing.TB, streamPath string, tx domain.Transaction) doc.Tx
 	}
 
 	txHash := hash.SHA256{}.SumHex(txBytes)
-	return doc.TxWrite{
+	return chain.TxWrite{
 		StreamPath: streamPath,
 		TxBytes:    txBytes,
 		TxHash:     txHash,

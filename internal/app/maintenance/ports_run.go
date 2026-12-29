@@ -3,6 +3,9 @@ package maintenance
 import (
 	"context"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // RepoMaintainer is the git plumbing behind RunService, bound to the
@@ -20,7 +23,7 @@ type RepoMaintainer interface {
 	// timeout.
 	LockExclusive(ctx context.Context, timeout time.Duration) (Unlocker, error)
 	// ObjectStats counts the loose objects and pack files on disk.
-	ObjectStats(ctx context.Context) (ObjectStats, error)
+	ObjectStats(ctx context.Context) (domain.ObjectStats, error)
 	// PackRefs moves loose refs into packed-refs.
 	PackRefs(ctx context.Context) error
 	// ExpireReflogs drops the reflog entries older than expire (a git date).
@@ -44,9 +47,9 @@ type RepoMaintainer interface {
 	CheckConnectivity(ctx context.Context) (FsckReport, error)
 	// ReadRecord returns the last maintenance record; ok is false when
 	// maintenance never ran.
-	ReadRecord(ctx context.Context) (Record, bool, error)
+	ReadRecord(ctx context.Context) (domain.MaintenanceRecord, bool, error)
 	// WriteRecord replaces the maintenance record atomically.
-	WriteRecord(ctx context.Context, record Record) error
+	WriteRecord(ctx context.Context, record domain.MaintenanceRecord) error
 }
 
 // Unlocker releases a lock returned by RepoMaintainer.LockExclusive.
@@ -60,4 +63,17 @@ type SidecarMaintainer interface {
 	// query planner statistics. A database that does not exist is reported
 	// as skipped, with a reason, and is not created.
 	Maintain(ctx context.Context, dbPath string) (SidecarReport, error)
+}
+
+// RunPorts are the ports of RunService: the git plumbing of its repository,
+// the sidecar maintainer and the clock that times the run.
+//
+// Invariants: Repo is bound to the repository the service is bound to.
+// Why named fields: three ports of one constructor read better by name.
+type RunPorts struct {
+	Repo RepoMaintainer
+	// Sidecar may be nil when RunOptions.DBPath is never set; a run that
+	// asks for it then fails (see RunService.Run).
+	Sidecar SidecarMaintainer
+	Clock   chain.Clock
 }

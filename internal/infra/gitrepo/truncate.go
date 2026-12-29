@@ -10,7 +10,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 )
 
 // truncateLockTimeout bounds how long truncate waits for in-flight writes.
@@ -48,9 +48,9 @@ const truncateLockTimeout = 2 * time.Minute
 //
 // Time: O(s) | Space: O(1), plus one run of git and the wait for the lock,
 // where s is the number of streams in the plan, which the message totals.
-func (s *Store) Truncate(ctx context.Context, plan dr.TruncatePlan, _ dr.TruncateOptions) (dr.TruncateExecution, error) {
+func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, _ truncateapp.TruncateOptions) (truncateapp.TruncateExecution, error) {
 	if err := ctx.Err(); err != nil {
-		return dr.TruncateExecution{}, err
+		return truncateapp.TruncateExecution{}, err
 	}
 
 	// Maintenance lock: the plan commit is an unreferenced loose object until
@@ -59,23 +59,23 @@ func (s *Store) Truncate(ctx context.Context, plan dr.TruncatePlan, _ dr.Truncat
 	// ordering consistent.
 	lock, err := LockRepoExclusive(ctx, s.repoPath, truncateLockTimeout)
 	if err != nil {
-		return dr.TruncateExecution{}, err
+		return truncateapp.TruncateExecution{}, err
 	}
 	defer func() { _ = lock.Unlock() }()
 
 	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
-		return dr.TruncateExecution{}, err
+		return truncateapp.TruncateExecution{}, err
 	}
 	defer release()
 
 	gitDir, err := gitDirOf(repo)
 	if err != nil {
-		return dr.TruncateExecution{}, err
+		return truncateapp.TruncateExecution{}, err
 	}
 	mainRef, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
-		return dr.TruncateExecution{}, fmt.Errorf("read main ref: %w", err)
+		return truncateapp.TruncateExecution{}, fmt.Errorf("read main ref: %w", err)
 	}
 
 	now := time.Now().UTC().Format("20060102T150405Z")
@@ -90,14 +90,14 @@ func (s *Store) Truncate(ctx context.Context, plan dr.TruncatePlan, _ dr.Truncat
 		Next:     mainRef.Hash(),
 		Message:  "ledgerdb truncate: safety branch",
 	}); err != nil {
-		return dr.TruncateExecution{}, fmt.Errorf("write backup ref: %w", err)
+		return truncateapp.TruncateExecution{}, fmt.Errorf("write backup ref: %w", err)
 	}
 
 	planCommit := mainRef.Hash()
 	if _, err := exec.LookPath("git"); err == nil {
 		planCommit, err = writeTruncatePlanCommit(ctx, repo, s.repoPath, buildTruncateMessage(plan), mainRef.Hash())
 		if err != nil {
-			return dr.TruncateExecution{}, err
+			return truncateapp.TruncateExecution{}, err
 		}
 	}
 	// Without git the plan branch simply points at main (no plan commit).
@@ -107,10 +107,10 @@ func (s *Store) Truncate(ctx context.Context, plan dr.TruncatePlan, _ dr.Truncat
 		Next:     planCommit,
 		Message:  "ledgerdb truncate: plan recorded (no data removed)",
 	}); err != nil {
-		return dr.TruncateExecution{}, fmt.Errorf("write truncated ref: %w", err)
+		return truncateapp.TruncateExecution{}, fmt.Errorf("write truncated ref: %w", err)
 	}
 
-	execution := dr.TruncateExecution{
+	execution := truncateapp.TruncateExecution{
 		BackupBranch: backupName.String(),
 		NewBranch:    truncatedName.String(),
 	}
@@ -168,7 +168,7 @@ func writeTruncatePlanCommit(ctx context.Context, repo *git.Repository, repoPath
 // ends with a newline.
 //
 // Time: O(s) | Space: O(1), where s is len(plan.Streams).
-func buildTruncateMessage(plan dr.TruncatePlan) string {
+func buildTruncateMessage(plan truncateapp.TruncatePlan) string {
 	var b strings.Builder
 	b.WriteString("ledgerdb truncate plan (no data removed)\n\n" +
 		"This commit only records the plan below. History on main is unchanged\n" +

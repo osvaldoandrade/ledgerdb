@@ -35,6 +35,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -214,8 +215,11 @@ func charRepoArchived() []charFile {
 func charAssertErrIs(t *testing.T, err error, is ...error) {
 	t.Helper()
 	// Every error identity a caller can test with errors.Is on an error of
-	// this package. The CLI maps them to exit codes, so which of them a
-	// failure matches is behaviour, not only its text.
+	// this package, and the sentinels of package truncate, which lived here
+	// until the truncate use case moved out: an error of a backup or a
+	// restore must still match none of them. The CLI maps them to exit
+	// codes, so which of them a failure matches is behaviour, not only its
+	// text.
 	sentinels := []struct {
 		name string
 		err  error
@@ -223,9 +227,9 @@ func charAssertErrIs(t *testing.T, err error, is ...error) {
 		{"ErrInvalidBackup", dr.ErrInvalidBackup},
 		{"ErrIntegrityFailed", dr.ErrIntegrityFailed},
 		{"ErrSidecarPathRequired", dr.ErrSidecarPathRequired},
-		{"ErrTruncateThresholdRequired", dr.ErrTruncateThresholdRequired},
-		{"ErrTruncateConfirmation", dr.ErrTruncateConfirmation},
-		{"ErrInvalidThreshold", dr.ErrInvalidThreshold},
+		{"truncate.ErrTruncateThresholdRequired", truncate.ErrTruncateThresholdRequired},
+		{"truncate.ErrTruncateConfirmation", truncate.ErrTruncateConfirmation},
+		{"truncate.ErrInvalidThreshold", truncate.ErrInvalidThreshold},
 		{"domain.ErrRepoPathRequired", domain.ErrRepoPathRequired},
 		{"chain.ErrDecode", chain.ErrDecode},
 		{"chain.ErrDuplicateHash", chain.ErrDuplicateHash},
@@ -597,8 +601,10 @@ func charAssertStagingDir(t *testing.T, path, prefix string) {
 }
 
 // TestCharSentinelsAndConstants pins the exact text of every sentinel error
-// (the CLI prints them) and the names and versions of the archive layout.
-// A refactor that moves the errors or the format constants to another package
+// (the CLI prints them), those of the truncate use case included, which moved
+// to package truncate with their names and texts, and that no two of them
+// match each other; and the names and versions of the archive layout. A
+// refactor that moves the errors or the format constants to another package
 // must keep these values: archives written by earlier releases depend on the
 // names, scripts on the messages.
 func TestCharSentinelsAndConstants(t *testing.T) {
@@ -609,9 +615,9 @@ func TestCharSentinelsAndConstants(t *testing.T) {
 		{dr.ErrInvalidBackup, "invalid backup archive"},
 		{dr.ErrIntegrityFailed, "restored repository failed integrity verification"},
 		{dr.ErrSidecarPathRequired, "including the sidecar requires its path (--sidecar-path)"},
-		{dr.ErrTruncateThresholdRequired, "truncate threshold is required (--before)"},
-		{dr.ErrTruncateConfirmation, "truncate records a plan and safety branches (no data is removed); pass --yes to confirm or --dry-run to preview"},
-		{dr.ErrInvalidThreshold, "invalid truncate threshold"},
+		{truncate.ErrTruncateThresholdRequired, "truncate threshold is required (--before)"},
+		{truncate.ErrTruncateConfirmation, "truncate records a plan and safety branches (no data is removed); pass --yes to confirm or --dry-run to preview"},
+		{truncate.ErrInvalidThreshold, "invalid truncate threshold"},
 	}
 	for i, tc := range texts {
 		if tc.err.Error() != tc.want {
@@ -651,6 +657,11 @@ func TestCharSentinelsAndConstants(t *testing.T) {
 // form of BackupManifest and BackupFile, so their tags are the format on
 // disk; the other types are what the CLI and the git adapter exchange with
 // the services. A rewrite of types.go must not rename, reorder or retag them.
+// The truncate types, which this test pinned until they moved with their use
+// case, are pinned with the same lines by TestCharTruncateDataTypeShapes in
+// internal/app/truncate.
+//
+// Time: O(F) | Space: O(F), where F is the number of fields of the types.
 func TestCharDataTypeShapes(t *testing.T) {
 	qualifier := regexp.MustCompile(`\b[a-z]+\.`)
 	shape := func(value any) string {
@@ -669,9 +680,7 @@ func TestCharDataTypeShapes(t *testing.T) {
 		return b.String()
 	}
 	got := shape(dr.BackupOptions{}) + shape(dr.BackupResult{}) + shape(dr.BackupFile{}) + shape(dr.BackupManifest{}) +
-		shape(dr.RestoreOptions{}) + shape(dr.RestoreResult{}) + shape(dr.BackupVerifyResult{}) +
-		shape(dr.TruncateOptions{}) + shape(dr.TruncatePlan{}) + shape(dr.TruncateStreamPlan{}) +
-		shape(dr.TruncateExecution{}) + shape(dr.TruncateResult{})
+		shape(dr.RestoreOptions{}) + shape(dr.RestoreResult{}) + shape(dr.BackupVerifyResult{})
 	const want = "BackupOptions\n" +
 		"  OutputPath string\n" +
 		"  IncludeSidecar bool\n" +
@@ -728,30 +737,7 @@ func TestCharDataTypeShapes(t *testing.T) {
 		"  IncludesSidecar bool `json:\"includes_sidecar\"`\n" +
 		"  Streams int `json:\"streams\"`\n" +
 		"  IntegrityValid int `json:\"integrity_valid\"`\n" +
-		"  Issues []Issue `json:\"issues,omitempty\"`\n" +
-		"TruncateOptions\n" +
-		"  Before string\n" +
-		"  Collection string\n" +
-		"  DryRun bool\n" +
-		"  Yes bool\n" +
-		"TruncatePlan\n" +
-		"  ThresholdTimestamp int64\n" +
-		"  ThresholdTxID string\n" +
-		"  Collection string\n" +
-		"  Streams []TruncateStreamPlan\n" +
-		"TruncateStreamPlan\n" +
-		"  StreamPath string\n" +
-		"  KeptTx int\n" +
-		"  DroppedTx int\n" +
-		"  NewBaseHash string\n" +
-		"TruncateExecution\n" +
-		"  BackupBranch string\n" +
-		"  NewBranch string\n" +
-		"  PlanCommit string\n" +
-		"TruncateResult\n" +
-		"  Plan TruncatePlan `json:\"plan\"`\n" +
-		"  Execution *TruncateExecution `json:\"execution,omitempty\"`\n" +
-		"  DryRun bool `json:\"dry_run\"`\n"
+		"  Issues []Issue `json:\"issues,omitempty\"`\n"
 	if got != want {
 		t.Fatalf("data types changed:\n got:\n%s\nwant:\n%s", got, want)
 	}

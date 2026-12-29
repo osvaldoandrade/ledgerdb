@@ -32,7 +32,7 @@ func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 	syncTestRequireGit(t)
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
-	_, a, b := syncTestSeededPair(t, StoreOptions{})
+	_, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
@@ -78,7 +78,7 @@ func TestSyncReplayRacingLocalWrite(t *testing.T) {
 	syncTestRequireGit(t)
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
@@ -188,22 +188,22 @@ func syncTestRetryable(err error) bool {
 		errors.Is(err, domain.ErrRepoBusy)
 }
 
-// runConcurrentSyncScenario runs rounds, with stores of opts, in which b
-// publishes first, so a is
-// behind, and then a write on a, a Fetch of a (which wants to fast-forward
-// it) and a Sync of a start together. Whatever order they land in, no
-// acknowledged write may be lost: after final syncs the three repositories
-// converge, the remote holds every acknowledged transaction in valid chains,
-// and git fsck finds every object. It owns the three goroutines of a round
-// and waits for them before it checks their errors; a sync that gives up
-// with a retryable error is allowed.
+// runConcurrentSyncScenario runs rounds, with stores of opts writing in the
+// append mode, in which b publishes first, so a is behind, and then a write
+// on a, a Fetch of a (which wants to fast-forward it) and a Sync of a start
+// together. Whatever order they land in, no acknowledged write may be lost:
+// after final syncs the three repositories converge, the remote holds every
+// acknowledged transaction in valid chains, and git fsck finds every object.
+// It owns the three goroutines of a round and waits for them before it
+// checks their errors; a sync that gives up with a retryable error is
+// allowed.
 //
 // Time: O(n·s) | Space: O(H), where n is the number of rounds (6), s the
 // cost of a round's writes, fetch and syncs, and H the size of the history
 // the final checks read.
 func runConcurrentSyncScenario(t *testing.T, opts StoreOptions) {
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, opts)
+	remote, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
 
 	const rounds = 6
 	acked := &syncAckedWrites{txs: map[string]string{}}

@@ -4,26 +4,47 @@ import (
 	"context"
 	"errors"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
+
+// reader is what the read use cases share, as writer is for the writes: the
+// repository path they are bound to, the store they read through, the
+// codecs that decode and link the transactions they read, and the stream
+// layout that places a document in the tree.
+//
+// Invariants: store is bound to the repository at repoPath, which locate
+// only checks for blankness.
+// Concurrency: set by newReader and never changed, so it may be used from
+// several goroutines at once when its ports allow it.
+type reader struct {
+	repoPath string
+	store    ReadStore
+	decoder  chain.Decoder
+	hasher   chain.Hasher
+	layout   domain.StreamLayout // flat or sharded
+}
+
+// newReader builds a reader bound to repoPath, over ports.Read and the
+// codecs a read needs. A layout that is not valid falls back to sharded.
+func newReader(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout) reader {
+	return reader{repoPath: repoPath, store: ports.Read, decoder: codecs.Decoder, hasher: codecs.Hasher, layout: domain.NormalizeStreamLayout(layout)}
+}
 
 // GetService reads the current version of a document.
 //
 // Concurrency: see the package comment.
 type GetService struct {
-	repoPath string // the repository store is bound to; only checked (see locate)
-	store    ReadStore
-	decoder  Decoder
-	hasher   Hasher
-	patcher  Patcher             // nil: a document whose replay needs a patch cannot be rebuilt
-	layout   domain.StreamLayout // flat or sharded
+	reader
+	patcher chain.Patcher // nil: a document whose replay needs a patch cannot be rebuilt
 }
 
 // NewGetService builds a GetService bound to the repository at repoPath,
-// over its ports; store must be bound to the same repository. A layout that
-// is not valid falls back to sharded.
-func NewGetService(repoPath string, store ReadStore, decoder Decoder, hasher Hasher, patcher Patcher, layout domain.StreamLayout) *GetService {
-	return &GetService{repoPath: repoPath, store: store, decoder: decoder, hasher: hasher, patcher: patcher, layout: domain.NormalizeStreamLayout(layout)}
+// over ports.Read, which must be bound to the same repository, and the
+// codecs (decoder, hasher, patcher). A layout that is not valid falls back
+// to sharded.
+func NewGetService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout) *GetService {
+	return &GetService{reader: newReader(repoPath, ports, codecs, layout), patcher: codecs.Patcher}
 }
 
 // Get returns the current version of the document collection/docID of the
@@ -34,10 +55,10 @@ func NewGetService(repoPath string, store ReadStore, decoder Decoder, hasher Has
 // stream is not read. Otherwise the document is rebuilt from the stream,
 // and hash, id and operation are those of the stream head.
 // Errors, in this order: those of locate; the store's when the state entry
-// cannot be read (ErrDocNotFound there means no state entry); the decoder's
-// for a state entry that does not decode (unlike a patch, which falls back
-// to the stream); ErrDocDeleted for a state tombstone; then those of rebuild
-// (ErrDocNotFound for a document without a stream).
+// cannot be read (domain.ErrDocNotFound there means no state entry); the
+// decoder's for a state entry that does not decode (unlike a patch, which
+// falls back to the stream); ErrDocDeleted for a state tombstone; then those
+// of rebuild (domain.ErrDocNotFound for a document without a stream).
 // Concurrency: see the package comment.
 // Why the stream path is computed only for the fallback: the state entry
 // answers nearly every read, and the path costs a hash.
@@ -50,7 +71,7 @@ func (s *GetService) Get(ctx context.Context, collection, docID string) (GetResu
 		return GetResult{}, err
 	}
 	blob, err := s.store.LoadHeadTx(ctx, ref.state())
-	if err != nil && !errors.Is(err, ErrDocNotFound) {
+	if err != nil && !errors.Is(err, domain.ErrDocNotFound) {
 		return GetResult{}, err
 	}
 	if err == nil && len(blob.Bytes) > 0 {

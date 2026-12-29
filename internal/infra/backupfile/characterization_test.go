@@ -29,6 +29,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -63,8 +64,11 @@ type charFile struct {
 func charAssertErrIs(t *testing.T, err error, is ...error) {
 	t.Helper()
 	// Every error identity a caller can test with errors.Is on an error of
-	// the backup use case. The CLI maps them to exit codes, so which of them
-	// a failure matches is behaviour, not only its text.
+	// the backup use case, and the sentinels of package truncate, which
+	// lived in package dr beside them until the truncate use case moved out:
+	// an error of a backup must still match none of them. The CLI maps them
+	// to exit codes, so which of them a failure matches is behaviour, not
+	// only its text.
 	sentinels := []struct {
 		name string
 		err  error
@@ -72,9 +76,9 @@ func charAssertErrIs(t *testing.T, err error, is ...error) {
 		{"ErrInvalidBackup", dr.ErrInvalidBackup},
 		{"ErrIntegrityFailed", dr.ErrIntegrityFailed},
 		{"ErrSidecarPathRequired", dr.ErrSidecarPathRequired},
-		{"ErrTruncateThresholdRequired", dr.ErrTruncateThresholdRequired},
-		{"ErrTruncateConfirmation", dr.ErrTruncateConfirmation},
-		{"ErrInvalidThreshold", dr.ErrInvalidThreshold},
+		{"truncate.ErrTruncateThresholdRequired", truncate.ErrTruncateThresholdRequired},
+		{"truncate.ErrTruncateConfirmation", truncate.ErrTruncateConfirmation},
+		{"truncate.ErrInvalidThreshold", truncate.ErrInvalidThreshold},
 		{"domain.ErrRepoPathRequired", domain.ErrRepoPathRequired},
 		{"chain.ErrDecode", chain.ErrDecode},
 		{"chain.ErrDuplicateHash", chain.ErrDuplicateHash},
@@ -209,7 +213,7 @@ func charWriteRepo(t *testing.T) string {
 // root does, with a bundler that writes payload and no sidecar snapshotter.
 func charBackupService(repoDir string, payload []byte, files Files, clock dr.Clock) *dr.BackupService {
 	files.RepoPath = repoDir
-	return dr.NewBackupService(repoDir, &fakeBundler{payload: payload}, nil, files, clock, buildinfo.ResolvedVersion())
+	return dr.NewBackupService(repoDir, dr.BackupPorts{Bundler: &fakeBundler{payload: payload}, Files: files, Clock: clock}, buildinfo.ResolvedVersion())
 }
 
 // charFailedBackup runs a backup that must fail over a previous archive and

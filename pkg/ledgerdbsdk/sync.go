@@ -91,6 +91,7 @@ func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error)
 	result, err := c.repo.Store.Sync(ctx, domain.SyncOptions{
 		OnConflict:  domain.ConflictPolicy(opts.OnConflict),
 		MaxAttempts: opts.MaxAttempts,
+		HistoryMode: c.historyMode,
 	})
 	return toSDKSyncResult(result), mapSyncErr(err)
 }

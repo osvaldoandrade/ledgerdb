@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
@@ -81,23 +82,33 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 // root does (wire.Process.SnapshotService), for the repository at repoPath
 // of the given history mode, bound to it, on a store of gitRuntime bound to
 // it with relaxed durability, so the benchmark times the chain walk and the
-// snapshot write, not a device flush.
+// snapshot write, not a device flush. The store lists, reads and writes the
+// streams; the codecs are the real ones a process builds (core.NewProcess),
+// with a new id generator per service, as one CLI invocation has one. The
+// history mode is the service's, which hands it to the store with every
+// snapshot it writes (chain.TxWrite.HistoryMode): a store has none.
+//
+// Why a new generator per service keeps the work of every iteration the
+// same: a generator makes its entropy source, and first reads crypto/rand,
+// at its first NewID, which the dry run of each iteration makes before the
+// timer starts, so the timed snapshot takes its id from the buffer, as it
+// did when a generator made its entropy source at construction.
 //
 // Time: O(1) | Space: O(1).
 func newSnapshotService(repoPath string, history domain.HistoryMode) *maintenanceapp.SnapshotService {
-	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
+	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed})
 	return maintenanceapp.NewSnapshotService(
 		repoPath,
-		store,
-		store,
-		store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{},
-		txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-		platform.RealClock{},
-		ident.NewULIDGenerator(),
+		maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store},
+		chain.Codecs{
+			Canonicalizer: canonicaljson.Canonicalizer{},
+			Encoder:       txv3.Encoder{},
+			Decoder:       txv3.Decoder{},
+			Patcher:       jsonpatch.Patcher{},
+			Hasher:        hash.SHA256{},
+			Clock:         platform.RealClock{},
+			IDs:           ident.NewULIDGenerator(),
+		},
 		history,
 	)
 }

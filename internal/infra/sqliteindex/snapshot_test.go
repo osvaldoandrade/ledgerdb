@@ -21,7 +21,7 @@ import (
 // Time: O(1) | Space: O(1): sql.Open connects lazily.
 func openSnapshotTestDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", snapshotURI(path, url.Values{"mode": {"rwc"}}))
+	db, err := sql.Open("sqlite", fileURI(path, url.Values{"mode": {"rwc"}}))
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
 	}
@@ -53,7 +53,7 @@ func snapshotTestExec(t *testing.T, db interface {
 // Time: O(r) | Space: O(1), where r is the number of rows of table.
 func snapshotTestCount(t *testing.T, path, table string) int {
 	t.Helper()
-	db, err := sql.Open("sqlite", snapshotURI(path, url.Values{"mode": {"ro"}}))
+	db, err := sql.Open("sqlite", fileURI(path, url.Values{"mode": {"ro"}}))
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
 	}
@@ -123,7 +123,7 @@ func TestSnapshotToCapturesLiveWALDatabase(t *testing.T) {
 	// Demonstrate the bug the snapshot fixes: the main file alone is stale.
 	raw := filepath.Join(t.TempDir(), "raw.db")
 	snapshotTestCopy(t, src, raw)
-	rawDB, err := sql.Open("sqlite", snapshotURI(raw, url.Values{"mode": {"ro"}}))
+	rawDB, err := sql.Open("sqlite", fileURI(raw, url.Values{"mode": {"ro"}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestSnapshotToCapturesLiveWALDatabase(t *testing.T) {
 func TestSnapshotToClosedWALDatabaseLeavesNoCompanionFiles(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "index.db")
-	db, err := sql.Open("sqlite", snapshotURI(src, url.Values{"mode": {"rwc"}}))
+	db, err := sql.Open("sqlite", fileURI(src, url.Values{"mode": {"rwc"}}))
 	if err != nil {
 		t.Fatal(err)
 	}

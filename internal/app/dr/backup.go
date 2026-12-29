@@ -33,13 +33,13 @@ type BackupService struct {
 
 // NewBackupService builds a BackupService bound to the repository at
 // repoPath, over ports bound to the same repository. A blank repoPath is
-// kept as it is and refused by Backup. snapshotter may be nil when sidecar
-// backups are not needed; requesting one then fails. version is what
+// kept as it is and refused by Backup. ports.Snapshotter may be nil when
+// sidecar backups are not needed; requesting one then fails. version is what
 // backup.json records as ledgerdb_version: the composition root passes the
 // version of the running binary, so the use case does not read link-time
 // build information itself.
-func NewBackupService(repoPath string, bundler Bundler, snapshotter SidecarSnapshotter, files BackupFiles, clock Clock, version string) *BackupService {
-	return &BackupService{repoPath: repoPath, bundler: bundler, snapshotter: snapshotter, files: files, clock: clock, version: version}
+func NewBackupService(repoPath string, ports BackupPorts, version string) *BackupService {
+	return &BackupService{repoPath: repoPath, bundler: ports.Bundler, snapshotter: ports.Snapshotter, files: ports.Files, clock: ports.Clock, version: version}
 }
 
 // Backup writes the archive of the repository the service is bound to at
@@ -58,8 +58,10 @@ func NewBackupService(repoPath string, bundler Bundler, snapshotter SidecarSnaps
 // at all, and a previous archive there survives any failure; the staging
 // directory is removed in every case.
 // Errors: domain.ErrRepoPathRequired for a blank bound path,
-// ErrSidecarPathRequired and "sidecar snapshotter not configured", tested
-// in this order before anything is touched; "resolve output path: <cause>";
+// ErrSidecarPathRequired and "sidecar snapshotter not configured" (no
+// composition root builds a backup without a snapshotter: the
+// characterization tests pin this error), tested in this order before
+// anything is touched; "resolve output path: <cause>";
 // "create staging dir: <cause>"; "snapshot sidecar: <cause>"; the bundler's
 // error as it is; the errors of BackupFiles.RepoFiles and WriteArchive as
 // they are, among them one wrapping ctx.Err() when ctx ends while a file is

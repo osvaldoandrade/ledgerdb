@@ -1,27 +1,27 @@
-// Package dr hosts disaster-recovery use cases: backup, restore, and truncate.
+// Package dr hosts disaster-recovery use cases: backup and restore.
 //
 // BackupService writes a sealed archive of a repository: a git bundle of
 // every ref, the repository files git does not track (db.yaml, collections/,
 // migrations/), an optional snapshot of the SQLite sidecar, and backup.json,
 // which records the sha256 of every other entry. RestoreService checks such
 // an archive and restores it into a new repository, or proves that it can be
-// restored (VerifyBackup). TruncateService plans the truncation of old
-// history and records the plan without removing anything.
+// restored (VerifyBackup). The truncation of old history is a use case of
+// its own (internal/app/truncate).
 //
-// BackupService and TruncateService are bound to one repository, the path
-// their constructor takes first, which the driver resolved; their ports are
-// bound to it too, and a blank path is refused (domain.ErrRepoPathRequired)
-// when the service runs. RestoreService is bound to none: a restore creates
-// the repository it writes, at a target each call decides, and hands that
-// target to its ports.
+// BackupService is bound to one repository, the path its constructor takes
+// first, which the driver resolved; its ports are bound to it too, and a
+// blank path is refused (domain.ErrRepoPathRequired) when the service runs.
+// RestoreService is bound to none: a restore creates the repository it
+// writes, at a target each call decides, and hands that target to its
+// ports.
 //
 // The package does no I/O itself. It decides what an archive holds and in
 // which order, the layout versions and backup.json, the checks every entry
 // must pass and where it is staged, which repository files may be restored,
-// when a restore refuses its target or cleans it up, which transactions a
-// truncate would drop, and the order of the steps. Git, the sidecar, the
-// codecs, the integrity verifier, the clock and the file system are reached
-// through the ports of ports.go, which the composition roots fill with
+// when a restore refuses its target or cleans it up, and the order of the
+// steps. Git, the sidecar, the integrity verifier, the clock and the file
+// system are reached through the ports of ports.go, given to the
+// constructors as named ports, which the composition roots fill with
 // adapters of internal/infra: the archive and file mechanics are those of
 // internal/infra/backupfile. The version a backup records is given to
 // NewBackupService, not read from the build. Keeping every decision here is

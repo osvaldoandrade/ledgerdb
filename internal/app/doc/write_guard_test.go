@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
@@ -14,20 +15,21 @@ import (
 )
 
 // Tests of the guard every write carries: the stream head it read, which
-// the store checks before it commits (TxWrite.ExpectedStreamHead), in both
-// history modes. It is what keeps two writers of one document from losing
-// an update, even in amend mode where transactions name no parent.
+// the store checks before it commits (chain.TxWrite.ExpectedStreamHead), in
+// both history modes. It is what keeps two writers of one document from
+// losing an update, even in amend mode where transactions name no parent.
 
 // guardStore is an in-memory store holding at most one head tx per stream
-// path; it records the last TxWrite so tests can inspect what services send.
-// headCall counts the LoadStreamHead calls. PutTx stores nothing: a test
-// seeds heads with setHead.
+// path; it records the last chain.TxWrite so tests can inspect what services
+// send. headCall counts the LoadStreamHead calls. PutTx stores nothing: a
+// test seeds heads with setHead. Its walk visits nothing, so a read of a
+// stream goes through LoadStreamHead and LoadStreamTxs.
 //
 // Concurrency: no lock; one goroutine per store.
 type guardStore struct {
 	heads    map[string][]byte
 	headCall int
-	written  TxWrite
+	written  chain.TxWrite
 }
 
 // newGuardStore returns a store without any stream.
@@ -63,42 +65,48 @@ func (g *guardStore) LoadStreamHead(_ context.Context, streamPath string) (strin
 	return hash.SHA256{}.SumHex(data), nil
 }
 
-// LoadHeadTx returns the head tx of streamPath, or ErrDocNotFound.
-func (g *guardStore) LoadHeadTx(_ context.Context, streamPath string) (TxBlob, error) {
+// LoadHeadTx returns the head tx of streamPath, or domain.ErrDocNotFound.
+func (g *guardStore) LoadHeadTx(_ context.Context, streamPath string) (chain.TxBlob, error) {
 	data, ok := g.heads[streamPath]
 	if !ok {
-		return TxBlob{}, ErrDocNotFound
+		return chain.TxBlob{}, domain.ErrDocNotFound
 	}
-	return TxBlob{Path: streamPath + "/tx/head", Bytes: data}, nil
+	return chain.TxBlob{Path: streamPath + "/tx/head", Bytes: data}, nil
 }
 
 // LoadStreamTxs returns the head tx of streamPath as the whole stream, or
-// ErrDocNotFound.
-func (g *guardStore) LoadStreamTxs(_ context.Context, streamPath string) ([]TxBlob, error) {
+// domain.ErrDocNotFound.
+func (g *guardStore) LoadStreamTxs(_ context.Context, streamPath string) ([]chain.TxBlob, error) {
 	data, ok := g.heads[streamPath]
 	if !ok {
-		return nil, ErrDocNotFound
+		return nil, domain.ErrDocNotFound
 	}
-	return []TxBlob{{Path: streamPath + "/tx/head", Bytes: data}}, nil
+	return []chain.TxBlob{{Path: streamPath + "/tx/head", Bytes: data}}, nil
+}
+
+// WalkStreamTxs visits nothing and returns nil, whatever the stream, so the
+// services fall back to LoadStreamHead and LoadStreamTxs.
+func (g *guardStore) WalkStreamTxs(context.Context, string, chain.WalkOptions, func(chain.TxBlob) (bool, error)) error {
+	return nil
 }
 
 // PutTx keeps write in written and reports its tx hash and id, without
 // storing anything.
-func (g *guardStore) PutTx(_ context.Context, write TxWrite) (PutResult, error) {
+func (g *guardStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResult, error) {
 	g.written = write
-	return PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
+	return chain.PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
 }
 
-// guardClock is a Clock stopped at 1700000000 s. The write characterization
-// tests use it too, and the transaction bytes and hashes they pin carry this
-// timestamp.
+// guardClock is a chain.Clock stopped at 1700000000 s. The write
+// characterization tests use it too, and the transaction bytes and hashes
+// they pin carry this timestamp.
 type guardClock struct{}
 
 // Now returns the fixed instant.
 func (guardClock) Now() time.Time { return time.Unix(1700000000, 0) }
 
-// guardIDs is an IDGenerator that always returns "01HGUARD", the tx id the
-// write characterization tests pin.
+// guardIDs is a chain.IDGenerator that always returns "01HGUARD", the tx id
+// the write characterization tests pin.
 type guardIDs struct{}
 
 // NewID returns the fixed id.
@@ -113,18 +121,24 @@ const guardRepo = "/tmp/ledgerdb-guard-repo"
 // guardPut returns a PutService over store with the production codecs,
 // guardClock and guardIDs, in the sharded layout and the given history mode.
 func guardPut(store *guardStore, mode domain.HistoryMode) *PutService {
-	return NewPutService(guardRepo, store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
+	return NewPutService(guardRepo, Ports{Write: store},
+		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Hasher: hash.SHA256{}, Clock: guardClock{}, IDs: guardIDs{}},
+		domain.StreamLayoutSharded, mode, Options{})
 }
 
 // guardDelete returns a DeleteService built like guardPut's service.
 func guardDelete(store *guardStore, mode domain.HistoryMode) *DeleteService {
-	return NewDeleteService(guardRepo, store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
+	return NewDeleteService(guardRepo, Ports{Read: store, Write: store},
+		chain.Codecs{Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Clock: guardClock{}, IDs: guardIDs{}},
+		domain.StreamLayoutSharded, mode)
 }
 
 // guardPatch returns a PatchService built like guardPut's service, with the
 // production patcher.
 func guardPatch(store *guardStore, mode domain.HistoryMode) *PatchService {
-	return NewPatchService(guardRepo, store, store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
+	return NewPatchService(guardRepo, Ports{Read: store, Write: store},
+		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: guardClock{}, IDs: guardIDs{}},
+		domain.StreamLayoutSharded, mode, Options{})
 }
 
 // seedDoc makes payload the current document users/u1 of store: one PUT
@@ -142,7 +156,7 @@ func seedDoc(t *testing.T, store *guardStore, payload string) string {
 }
 
 // TestPutSetsExpectedStreamHead checks, in both history modes, that a put
-// of a new document expects no stream (ExpectNoStream) and a put of an
+// of a new document expects no stream (chain.ExpectNoStream) and a put of an
 // existing one expects the head it read, read once; and that only append
 // mode makes that head the parent.
 func TestPutSetsExpectedStreamHead(t *testing.T) {
@@ -152,7 +166,7 @@ func TestPutSetsExpectedStreamHead(t *testing.T) {
 			if _, err := guardPut(store, mode).Put(context.Background(), "users", "u1", []byte(`{"a":1}`)); err != nil {
 				t.Fatalf("Put new doc: %v", err)
 			}
-			if store.written.ExpectedStreamHead != ExpectNoStream {
+			if store.written.ExpectedStreamHead != chain.ExpectNoStream {
 				t.Fatalf("new doc: ExpectedStreamHead = %q, want ExpectNoStream", store.written.ExpectedStreamHead)
 			}
 
@@ -199,7 +213,7 @@ func TestPutAndDeleteReuseStreamBytesForState(t *testing.T) {
 // stream tx itself: the same bytes and hash, the same parent, and a state
 // path. It requires a tx with a parent, so that the parent check means
 // something.
-func assertStateIsStream(t *testing.T, write TxWrite) {
+func assertStateIsStream(t *testing.T, write chain.TxWrite) {
 	t.Helper()
 	if write.Tx.ParentHash == "" {
 		t.Fatal("test expects a tx with a parent")

@@ -53,8 +53,8 @@ func charRequireGitForSync(t *testing.T) {
 // nothing they leave behind and keeps these tests, which write a lot, quick
 // on a busy machine; sync itself does not look at the durability of the
 // store.
-func charSyncOptions(mode domain.HistoryMode) StoreOptions {
-	return StoreOptions{HistoryMode: mode, Durability: domain.DurabilityRelaxed}
+func charSyncOptions() StoreOptions {
+	return StoreOptions{Durability: domain.DurabilityRelaxed}
 }
 
 // charLastMove returns the last line of the reflog of ref in repo, checked
@@ -79,7 +79,7 @@ func charLastMove(t *testing.T, repo, ref string, started time.Time) charRefMove
 func TestCharacterizationCloneOnDisk(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	remote, source, _ := syncTestSeededPair(t, charSyncOptions(domain.HistoryModeAppend))
+	remote, source, _ := syncTestSeededPair(t, charSyncOptions(), domain.HistoryModeAppend)
 	tip := syncTestMain(t, source.repoPath).String()
 
 	clone := filepath.Join(t.TempDir(), "team ledger")
@@ -241,8 +241,8 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	charRequireGitForSync(t)
 	started := time.Now()
 	ctx := context.Background()
-	opts := charSyncOptions(domain.HistoryModeAppend)
-	_, a, b := syncTestSeededPair(t, opts)
+	opts := charSyncOptions()
+	_, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
 	seed := syncTestMain(t, a.repoPath).String()
 	publish := func(docID string) string {
 		t.Helper()
@@ -361,8 +361,8 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	charRequireGitForSync(t)
 	started := time.Now()
 	ctx := context.Background()
-	opts := charSyncOptions(domain.HistoryModeAppend)
-	remote, a, b := syncTestSeededPair(t, opts)
+	opts := charSyncOptions()
+	remote, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
 
 	syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
@@ -473,16 +473,16 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 
 // TestCharacterizationSyncConflictInAmendMode pins the conflict of a
 // repository in amend history mode: the error says so in its AmendMode field,
-// taken from the options of the store that syncs, and its text ends with the
-// advice to use append mode.
+// taken from the options of the sync (domain.SyncOptions.HistoryMode), and
+// its text ends with the advice to use append mode.
 func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	opts := charSyncOptions(domain.HistoryModeAmend)
-	_, _, b := syncTestSeededPair(t, opts)
+	opts := charSyncOptions()
+	_, _, b := syncTestSeededPair(t, opts, domain.HistoryModeAmend)
 	syncTestPut(t, b, "users", "seed", `{"v":"changed"}`)
 
-	_, err := b.Sync(ctx, domain.SyncOptions{})
+	_, err := b.Sync(ctx, domain.SyncOptions{HistoryMode: domain.HistoryModeAmend})
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) || !conflict.AmendMode || len(conflict.Conflicts) != 1 || conflict.Conflicts[0].Label() != "users/seed" {
 		t.Fatalf("Sync of an amend-mode repository: %v", err)
@@ -492,11 +492,12 @@ func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	if want := "sync conflict: 1 document(s) changed both locally and remotely (users/seed); local commits preserved at " + conflict.Ref + advice; err.Error() != want {
 		t.Fatalf("conflict text %q, want %q", err.Error(), want)
 	}
-	// The same repository synced by a store in append mode reports the
-	// conflict without the flag: the store's option decides, not the data.
+	// The same repository synced in append mode (options that name no mode)
+	// reports the conflict without the flag: the sync's option decides, not
+	// the data.
 	_, err = NewStore(b.repoPath).Sync(ctx, domain.SyncOptions{})
 	if !errors.As(err, &conflict) || conflict.AmendMode {
-		t.Fatalf("Sync of the same repository by an append-mode store: %v", err)
+		t.Fatalf("Sync of the same repository in append mode: %v", err)
 	}
 }
 
@@ -578,8 +579,8 @@ func charCommitFileOnMain(t *testing.T, repoDir, name, content string) {
 func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	opts := charSyncOptions(domain.HistoryModeAppend)
-	remote, a, b := syncTestSeededPair(t, opts)
+	opts := charSyncOptions()
+	remote, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
 
 	charCommitFileOnMain(t, b.repoPath, "NOTES.txt", "remote\n")
 	if err := b.Push(ctx); err != nil {
@@ -631,8 +632,8 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 func TestCharacterizationSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	charRequireGitForSync(t)
 	ctx := context.Background()
-	opts := charSyncOptions(domain.HistoryModeAppend)
-	_, a, b := syncTestSeededPair(t, opts)
+	opts := charSyncOptions()
+	_, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
 	localTx := syncTestPut(t, a, "users", "a1", `{"from":"a"}`)
 
 	testRuntime.hooks.beforePush = func(attempt int) {

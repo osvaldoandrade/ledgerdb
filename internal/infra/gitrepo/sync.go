@@ -80,7 +80,8 @@ var (
 // remote ones without ever discarding an acknowledged local commit. A pass fetches origin's main,
 // integrates it into local main (a fast-forward, or a replay of the
 // local-only commits on top of the remote tip with per-document conflict
-// detection, under opts.OnConflict) and pushes the result as a fast-forward.
+// detection, under opts.OnConflict, writing the commits of a resolution in
+// opts.HistoryMode) and pushes the result as a fast-forward.
 // A pass that loses a race, to a local writer that moved main or to a writer
 // that moved origin before the push, runs again after a random wait, up to
 // opts.MaxAttempts passes. With opts.PushFirst, a plain push is tried before
@@ -126,6 +127,7 @@ func (s *Store) Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncR
 	if err != nil {
 		return domain.SyncResult{}, err
 	}
+	opts.OnConflict = policy
 	attempts := opts.MaxAttempts
 	if attempts <= 0 {
 		attempts = defaultSyncAttempts
@@ -150,7 +152,7 @@ func (s *Store) Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncR
 				return result, err
 			}
 		}
-		err := s.syncOnce(ctx, policy, attempt, &result)
+		err := s.syncOnce(ctx, opts, attempt, &result)
 		if err == nil {
 			return result, nil
 		}
@@ -172,7 +174,7 @@ func (s *Store) Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncR
 // stale cached handle drops the handle and runs once more on a fresh one.
 //
 // Requires: attempt is the number of the pass, from 1; the hook beforePush
-// receives it.
+// receives it. opts.OnConflict is a parsed policy.
 // Guarantees: result records the integration also when it failed
 // (recordStep); after a push, RemoteHead is the pushed tip and the tracking
 // ref follows it.
@@ -183,7 +185,7 @@ func (s *Store) Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncR
 //
 // Time: O(t + d + r·s·log s) | Space: O(t + d + r·s), with the variables of
 // Sync.
-func (s *Store) syncOnce(ctx context.Context, policy domain.ConflictPolicy, attempt int, result *domain.SyncResult) error {
+func (s *Store) syncOnce(ctx context.Context, opts domain.SyncOptions, attempt int, result *domain.SyncResult) error {
 	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath)
 	if err != nil {
 		return err
@@ -195,10 +197,10 @@ func (s *Store) syncOnce(ctx context.Context, policy domain.ConflictPolicy, atte
 	result.Fetched = true
 	result.RemoteHead = hashString(fetched.tip)
 
-	step, err := s.integrate(ctx, fetched.tip, policy)
+	step, err := s.integrate(ctx, fetched.tip, opts)
 	if errors.Is(err, errStaleRepoView) {
 		s.rt.invalidateRepo(s.repoPath)
-		step, err = s.integrate(ctx, fetched.tip, policy)
+		step, err = s.integrate(ctx, fetched.tip, opts)
 	}
 	recordStep(result, step)
 	if err != nil || !step.needPush {

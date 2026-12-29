@@ -37,6 +37,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -105,32 +106,37 @@ type charWriter struct {
 
 // newCharWriter creates a repository in a temporary directory of t, with a
 // store of testRuntime bound to it, and a writer for it, whose use cases are
-// bound to it too; it fails the test when Init fails. An empty durability is the default one; tests that only need a
-// repository to work on pass domain.DurabilityRelaxed, which writes the same
-// bytes without waiting for the disk.
+// bound to it too and write in mode, the history mode each of their writes
+// carries to the store; it fails the test when Init fails. An empty
+// durability is the default one; tests that only need a repository to work
+// on pass domain.DurabilityRelaxed, which writes the same bytes without
+// waiting for the disk.
 //
 // Time: O(1) | Space: O(1): Init writes a fixed set of files.
 func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode, durability domain.Durability) *charWriter {
 	t.Helper()
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := testRuntime.NewStore(repo, StoreOptions{HistoryMode: mode, Durability: durability})
+	store := testRuntime.NewStore(repo, StoreOptions{Durability: durability})
 	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	clock, ids := &charClock{}, &charIDs{}
-	canonical, encoder, decoder := canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}
-	patcher, hasher := jsonpatch.Patcher{}, hash.SHA256{}
+	codecs := chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{},
+		Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: clock, IDs: ids,
+	}
+	ports := doc.Ports{Read: store, Write: store}
 	return &charWriter{
 		ctx:      ctx,
 		store:    store,
 		repo:     repo,
 		clock:    clock,
 		ids:      ids,
-		put:      doc.NewPutService(repo, store, canonical, encoder, hasher, clock, ids, layout, mode),
-		patch:    doc.NewPatchService(repo, store, store, canonical, encoder, decoder, patcher, hasher, clock, ids, layout, mode),
-		delete:   doc.NewDeleteService(repo, store, store, encoder, decoder, hasher, clock, ids, layout, mode),
-		snapshot: maintenanceapp.NewSnapshotService(repo, store, store, store, canonical, encoder, decoder, patcher, hasher, clock, ids, mode),
+		put:      doc.NewPutService(repo, ports, codecs, layout, mode, doc.Options{}),
+		patch:    doc.NewPatchService(repo, ports, codecs, layout, mode, doc.Options{}),
+		delete:   doc.NewDeleteService(repo, ports, codecs, layout, mode),
+		snapshot: maintenanceapp.NewSnapshotService(repo, maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}, codecs, mode),
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
@@ -665,16 +666,16 @@ func (c *countingTx) Commit() error {
 }
 
 // newIndexService returns the sidecar sync use case with the real codecs and
-// the wall clock, reading commits and state from a store of testRuntime
-// bound to repoPath and writing to store; specs, when not nil, gives the
-// index specs of the collections.
+// the wall clock, fetching, reading commits and state from a store of
+// testRuntime bound to repoPath and writing to store; specs, when not nil,
+// gives the index specs of the collections.
 func newIndexService(repoPath string, store indexapp.Store, specs indexapp.IndexSpecReader) *indexapp.SyncService {
 	source := NewStore(repoPath)
-	service := indexapp.NewSyncService(source, source, store, canonicaljson.Canonicalizer{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{})
-	if specs != nil {
-		service.WithIndexSpecReader(specs)
+	codecs := chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{},
+		Hasher: hash.SHA256{}, Clock: platform.RealClock{},
 	}
-	return service
+	return indexapp.NewSyncService(indexapp.Ports{Fetcher: source, Commits: source, Store: store}, codecs, indexapp.Options{IndexSpecs: specs})
 }
 
 // countRows returns the integer that query (one row, one column: a

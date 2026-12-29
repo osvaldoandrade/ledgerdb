@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -103,21 +104,43 @@ func syncTestClone(tb testing.TB, opts StoreOptions, remote string) *Store {
 
 // syncTestSeededPair returns a remote holding one document plus the stores,
 // with opts, of two repositories (a: initialized with origin, b: cloned)
-// that both start at the remote tip. The document is users/seed, {"v":0},
-// written and pushed by a.
+// that both start at the remote tip, and whose writes through
+// syncTestWriteTx follow mode (syncTestSetMode). The document is users/seed,
+// {"v":0}, written in mode and pushed by a. The syncs of a test name the
+// mode in their own options.
 //
 // Time: O(1) | Space: O(1): three repositories, one write, one push and the
 // clone of a one-document history.
-func syncTestSeededPair(tb testing.TB, opts StoreOptions) (remote string, a, b *Store) {
+func syncTestSeededPair(tb testing.TB, opts StoreOptions, mode domain.HistoryMode) (remote string, a, b *Store) {
 	tb.Helper()
 	remote = syncTestRemote(tb)
 	a = syncTestRepo(tb, opts, remote)
+	syncTestSetMode(tb, a, mode)
 	syncTestPut(tb, a, "users", "seed", `{"v":0}`)
 	if err := a.Push(context.Background()); err != nil {
 		tb.Fatalf("seed push: %v", err)
 	}
 	b = syncTestClone(tb, opts, remote)
+	syncTestSetMode(tb, b, mode)
 	return remote, a, b
+}
+
+// syncTestModes holds the history mode a test chose for the writes of each
+// of its stores, by *Store: a store has no mode of its own (each write names
+// one, chain.TxWrite.HistoryMode), but syncTestWriteTx must still write as
+// the test meant. A store missing from it writes in the append mode.
+// syncTestSetMode fills it, and the cleanup of the test that filled it
+// empties it. A sync.Map: parallel tests fill it, and the writers of
+// runConcurrentSyncScenario read it from several goroutines at once.
+var syncTestModes sync.Map
+
+// syncTestSetMode makes the writes syncTestWriteTx hands store follow mode,
+// until tb ends (see syncTestModes).
+//
+// Time: O(1) | Space: O(1).
+func syncTestSetMode(tb testing.TB, store *Store, mode domain.HistoryMode) {
+	syncTestModes.Store(store, mode)
+	tb.Cleanup(func() { syncTestModes.Delete(store) })
 }
 
 // syncTestPut writes a PUT transaction the way doc.PutService does (stream
@@ -171,11 +194,12 @@ var syncTestTxSeq atomic.Int64
 
 // syncTestWriteTx writes tx to its stream (sharded layout) and its state
 // entry, in the repository store is bound to, the way doc.PutService and
-// doc.DeleteService do, and returns the stream tx hash. It fills a missing
-// TxID and Timestamp from syncTestTxSeq, chains tx to the stream head in
-// append mode (in amend mode the stream holds only its current tx), and
-// gives the state entry the same transaction without its parent, so the two
-// differ once the stream has a history.
+// doc.DeleteService do, in the history mode the test chose for store
+// (syncTestModes), and returns the stream tx hash. It fills a missing TxID
+// and Timestamp from syncTestTxSeq, chains tx to the stream head in append
+// mode (in amend mode the stream holds only its current tx), and gives the
+// state entry the same transaction without its parent, so the two differ
+// once the stream has a history.
 //
 // Errors: those of LoadStreamHead, Encode and PutTx, as they are; it returns
 // them instead of failing the test, so it is safe to call from any goroutine.
@@ -191,8 +215,10 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	if tx.Timestamp == 0 {
 		tx.Timestamp = time.Now().UnixNano() + seq
 	}
+	recorded, _ := syncTestModes.Load(store)
+	mode, _ := recorded.(domain.HistoryMode)
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-	if store.historyMode() != domain.HistoryModeAmend {
+	if mode != domain.HistoryModeAmend {
 		parent, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil {
 			return "", err
@@ -210,11 +236,12 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 		return "", err
 	}
 	txHash := hash.SHA256{}.SumHex(txBytes)
-	_, err = store.PutTx(ctx, doc.TxWrite{
+	_, err = store.PutTx(ctx, chain.TxWrite{
 		StreamPath:   streamPath,
 		TxBytes:      txBytes,
 		TxHash:       txHash,
 		Tx:           tx,
+		HistoryMode:  mode,
 		StatePath:    domain.StatePath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 		StateTxBytes: stateBytes,
 		StateTxHash:  hash.SHA256{}.SumHex(stateBytes),
@@ -437,7 +464,7 @@ func syncTestConflictLabels(conflicts []domain.SyncConflict) []string {
 func TestFetchKeepsUnpublishedLocalCommits(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	_, a, b := syncTestSeededPair(t, StoreOptions{})
+	_, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
 	if err := b.Push(ctx); err != nil {
@@ -469,7 +496,7 @@ func TestFetchKeepsUnpublishedLocalCommits(t *testing.T) {
 func TestFetchFastForwardsWhenLocalIsBehind(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	_, a, b := syncTestSeededPair(t, StoreOptions{})
+	_, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	bTx := syncTestPut(t, b, "users", "from-b", `{"v":1}`)
 	if err := b.Push(ctx); err != nil {
@@ -492,7 +519,7 @@ func TestFetchFastForwardsWhenLocalIsBehind(t *testing.T) {
 func TestFetchCreatesMissingMain(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	remote, a, _ := syncTestSeededPair(t, StoreOptions{})
+	remote, a, _ := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	fresh := syncTestRepo(t, StoreOptions{}, remote)
 	if err := fresh.Fetch(ctx); err != nil {
@@ -509,7 +536,7 @@ func TestFetchCreatesMissingMain(t *testing.T) {
 func TestFetchLeavesLocalAheadUntouched(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	_, a, _ := syncTestSeededPair(t, StoreOptions{})
+	_, a, _ := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	syncTestPut(t, a, "users", "local", `{"v":1}`)
 	localTip := syncTestMain(t, a.repoPath)
@@ -610,7 +637,7 @@ func TestSyncPublishesToEmptyRemote(t *testing.T) {
 func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	aFirst := syncTestPut(t, a, "users", "alice", `{"name":"alice"}`)
 	aSecond := syncTestPut(t, a, "users", "alice", `{"name":"alice","v":2}`)
@@ -669,7 +696,7 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
@@ -712,7 +739,7 @@ func TestSyncConflictFailPreservesLocal(t *testing.T) {
 func TestSyncConflictTheirs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	remoteSeed := syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
@@ -753,7 +780,7 @@ func TestSyncConflictTheirs(t *testing.T) {
 func TestSyncConflictOurs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	remoteSeed := syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
 	syncTestPut(t, b, "users", "gone", `{"v":"remote"}`)
@@ -812,19 +839,21 @@ func TestSyncConflictOurs(t *testing.T) {
 // TestSyncAmendModeDivergenceConflicts covers amend history mode, whose
 // commits have no parent, so diverged clones share no merge base: sync
 // reports the conflict and discards nothing, and "ours" publishes the local
-// version on top of the remote tip.
+// version on top of the remote tip. Every write and every sync of the test
+// is in the amend mode.
 func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	amend := StoreOptions{HistoryMode: domain.HistoryModeAmend}
-	remote, a, b := syncTestSeededPair(t, amend)
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAmend)
+	amend := domain.SyncOptions{HistoryMode: domain.HistoryModeAmend}
+	ours := domain.SyncOptions{OnConflict: domain.ConflictOurs, HistoryMode: domain.HistoryModeAmend}
 
 	// b's amend commit has no parent, so it is unrelated to the remote tip
 	// as well: the default policy refuses to guess, ours publishes it.
 	syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
-	_, err := b.Sync(ctx, domain.SyncOptions{})
+	_, err := b.Sync(ctx, amend)
 	_ = syncTestRequireConflict(t, err)
-	if _, err := b.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs}); err != nil {
+	if _, err := b.Sync(ctx, ours); err != nil {
 		t.Fatalf("sync b ours: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote)
@@ -832,7 +861,7 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	syncTestPut(t, a, "users", "seed", `{"v":"local"}`)
 	localTip := syncTestMain(t, a.repoPath)
 
-	_, err = a.Sync(ctx, domain.SyncOptions{})
+	_, err = a.Sync(ctx, amend)
 	conflict := syncTestRequireConflict(t, err)
 	if got := syncTestConflictLabels(conflict.Conflicts); len(got) != 1 || got[0] != "users/seed" {
 		t.Fatalf("conflicts = %v", got)
@@ -845,7 +874,7 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	}
 
 	// Taking ours publishes the local version on top of the remote tip.
-	if _, err := a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs}); err != nil {
+	if _, err := a.Sync(ctx, ours); err != nil {
 		t.Fatalf("sync a ours: %v", err)
 	}
 	if got := string(syncTestSnapshot(t, a, "users", "seed")); got != `{"v":"local"}` {
@@ -864,7 +893,7 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	aTx := syncTestPut(t, a, "users", "alice", `{"v":1}`)
 	var bTx string
@@ -899,7 +928,7 @@ func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	_, a, b := syncTestSeededPair(t, StoreOptions{})
+	_, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 
 	syncTestPut(t, a, "users", "alice", `{"v":1}`)
 	localTip := syncTestMain(t, a.repoPath)
@@ -935,7 +964,7 @@ func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 func TestSyncPushFirst(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -1150,7 +1179,7 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 	syncTestSSHSigning(t)
 
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 	signed := testRuntime.NewStore(a.repoPath, StoreOptions{SignCommits: true})
 	syncTestPut(t, b, "users", "bob", `{"v":1}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
@@ -1226,7 +1255,7 @@ func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 	syncTestSSHSigning(t)
 
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
 	signed := testRuntime.NewStore(a.repoPath, StoreOptions{SignCommits: true})
 	repo, err := git.PlainOpen(a.repoPath)
 	if err != nil {

@@ -37,7 +37,8 @@ type integrateStep struct {
 // a replay of the local-only commits on top of remoteTip when the histories
 // diverged or are unrelated.
 //
-// Requires: remoteTip is zero or a commit the last fetch stored.
+// Requires: remoteTip is zero or a commit the last fetch stored;
+// opts.OnConflict is a parsed policy.
 // Guarantees: main moves only by compare-and-swap from localBefore
 // (moveMain), and the step says whether a push is needed. The step is
 // returned also on error, with what was done until then.
@@ -54,7 +55,7 @@ type integrateStep struct {
 // Time: O(d + r·s·log s) | Space: O(d + r·s), where d is the commits
 // relateHistories walks, r the local-only commits replayed and s the entries
 // of the directories along the paths one of them changes.
-func (s *Store) integrate(ctx context.Context, remoteTip plumbing.Hash, policy domain.ConflictPolicy) (integrateStep, error) {
+func (s *Store) integrate(ctx context.Context, remoteTip plumbing.Hash, opts domain.SyncOptions) (integrateStep, error) {
 	lock, err := LockRepoShared(ctx, s.repoPath, syncLockTimeout)
 	if err != nil {
 		return integrateStep{}, err
@@ -103,7 +104,7 @@ func (s *Store) integrate(ctx context.Context, remoteTip plumbing.Hash, policy d
 		step.needPush = true
 		return step, nil
 	}
-	return s.replayLocal(ctx, repo, gitDir, rel, remoteTip, policy, step)
+	return s.replayLocal(ctx, repo, gitDir, rel, remoteTip, opts, step)
 }
 
 // fastForward moves local main from st.localBefore to tip (moveMain) and
@@ -171,7 +172,7 @@ func (rt *Runtime) moveMain(gitDir string, expected, next plumbing.Hash, message
 // Time: O(r·s·log s + k·s) | Space: O(r·s), where r is the number of
 // local-only commits, s the entries of the directories along the paths one
 // of them changes and k the conflicting units ConflictOurs rewrites.
-func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, gitDir string, rel relation, remoteTip plumbing.Hash, policy domain.ConflictPolicy, step integrateStep) (integrateStep, error) {
+func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, gitDir string, rel relation, remoteTip plumbing.Hash, opts domain.SyncOptions, step integrateStep) (integrateStep, error) {
 	commits, err := localOnlyCommits(ctx, repo, rel, step.localBefore)
 	if err != nil {
 		return step, err
@@ -181,7 +182,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, gitDir st
 		return step, fmt.Errorf("read remote commit: %w", err)
 	}
 
-	rp := s.newReplayer(repo, remoteCommit)
+	rp := s.newReplayer(repo, remoteCommit, opts.HistoryMode)
 	for _, commit := range commits {
 		if err := rp.replay(ctx, commit); err != nil {
 			return step, err
@@ -189,7 +190,7 @@ func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, gitDir st
 	}
 	step.replayed = rp.replayed
 	if len(rp.conflicts) > 0 {
-		if err := s.settleConflicts(ctx, rp, gitDir, remoteTip, policy, &step); err != nil {
+		if err := s.settleConflicts(ctx, rp, gitDir, remoteTip, opts.OnConflict, &step); err != nil {
 			return step, err
 		}
 	}
@@ -241,7 +242,7 @@ func (s *Store) settleConflicts(ctx context.Context, rp *replayer, gitDir string
 			Ref:        ref,
 			LocalHead:  step.localBefore.String(),
 			RemoteHead: remoteTip.String(),
-			AmendMode:  s.historyMode() == domain.HistoryModeAmend,
+			AmendMode:  rp.mode == domain.HistoryModeAmend,
 		}
 	}
 	step.resolution = policy

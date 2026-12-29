@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -141,7 +142,7 @@ func TestCharInspectBlobDecodesFixedTransactions(t *testing.T) {
 				t.Fatalf("fixture: %v", err)
 			}
 			reader := &charReader{data: blob}
-			service := NewService(t.TempDir(), reader, txv3.Decoder{}, hash.SHA256{})
+			service := NewService(t.TempDir(), reader, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}})
 
 			got, err := service.InspectBlob(context.Background(), charObjectHash)
 			if err != nil {
@@ -175,7 +176,7 @@ func TestCharInspectBlobCallsItsPorts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Abs: %v", err)
 	}
-	got, err := NewService(repoPath, reader, decoder, hasher).InspectBlob(ctx, "\t"+charObjectHash+" \n")
+	got, err := NewService(repoPath, reader, chain.Codecs{Decoder: decoder, Hasher: hasher}).InspectBlob(ctx, "\t"+charObjectHash+" \n")
 	if err != nil {
 		t.Fatalf("InspectBlob: %v", err)
 	}
@@ -224,7 +225,7 @@ func TestCharInspectBlobValidatesTheObjectHash(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &charReader{data: []byte("blob")}
-			got, err := NewService(t.TempDir(), reader, &charDecoder{}, &charHasher{sum: "sum"}).InspectBlob(context.Background(), tc.input)
+			got, err := NewService(t.TempDir(), reader, chain.Codecs{Decoder: &charDecoder{}, Hasher: &charHasher{sum: "sum"}}).InspectBlob(context.Background(), tc.input)
 			if err != tc.err {
 				t.Fatalf("error %v, want %v", err, tc.err)
 			}
@@ -257,7 +258,7 @@ func TestCharInspectBlobChecksInOrder(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &charReader{}
-			got, err := NewService(tc.repo, reader, &charDecoder{}, &charHasher{}).InspectBlob(context.Background(), tc.hash)
+			got, err := NewService(tc.repo, reader, chain.Codecs{Decoder: &charDecoder{}, Hasher: &charHasher{}}).InspectBlob(context.Background(), tc.hash)
 			if err != tc.want {
 				t.Fatalf("error %v, want %v", err, tc.want)
 			}
@@ -278,7 +279,7 @@ func TestCharInspectBlobPortErrors(t *testing.T) {
 		for _, readErr := range []error{ErrBlobNotFound, errors.New("open repository: boom")} {
 			reader := &charReader{err: readErr}
 			decoder, hasher := &charDecoder{}, &charHasher{}
-			got, err := NewService(t.TempDir(), reader, decoder, hasher).InspectBlob(context.Background(), charObjectHash)
+			got, err := NewService(t.TempDir(), reader, chain.Codecs{Decoder: decoder, Hasher: hasher}).InspectBlob(context.Background(), charObjectHash)
 			if err != readErr {
 				t.Fatalf("error %v, want the reader's error %v", err, readErr)
 			}
@@ -291,7 +292,7 @@ func TestCharInspectBlobPortErrors(t *testing.T) {
 	t.Run("decoder", func(t *testing.T) {
 		cause := errors.New("not a transaction")
 		decoder, hasher := &charDecoder{err: cause}, &charHasher{}
-		got, err := NewService(t.TempDir(), &charReader{data: []byte("blob")}, decoder, hasher).InspectBlob(context.Background(), charObjectHash)
+		got, err := NewService(t.TempDir(), &charReader{data: []byte("blob")}, chain.Codecs{Decoder: decoder, Hasher: hasher}).InspectBlob(context.Background(), charObjectHash)
 		if err == nil || err.Error() != "decode tx: not a transaction" || !errors.Is(err, cause) {
 			t.Fatalf("error %q, want %q wrapping the cause", err, "decode tx: not a transaction")
 		}
@@ -306,7 +307,7 @@ func TestCharInspectBlobPortErrors(t *testing.T) {
 		if cause == nil {
 			t.Fatal("the fixture must not decode")
 		}
-		_, err := NewService(t.TempDir(), &charReader{data: garbage}, txv3.Decoder{}, hash.SHA256{}).InspectBlob(context.Background(), charObjectHash)
+		_, err := NewService(t.TempDir(), &charReader{data: garbage}, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}}).InspectBlob(context.Background(), charObjectHash)
 		// protobuf-go varies the spelling of its own messages on purpose, so
 		// the expected text is built from the decoder's error of this run.
 		if want := "decode tx: " + cause.Error(); err == nil || err.Error() != want {

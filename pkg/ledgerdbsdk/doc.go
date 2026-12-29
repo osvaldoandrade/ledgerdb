@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -137,7 +138,7 @@ func (c *Client) GetInto(ctx context.Context, collection, docID string, target a
 // commit (see docapp.PutService.Put) and, with AutoSync, the sync.
 func (c *Client) Put(ctx context.Context, collection, docID string, payload []byte) (PutResult, error) {
 	service := c.repo.PutService(c.layout, c.historyMode)
-	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
 		return service.Put(ctx, collection, docID, payload)
 	})
 }
@@ -168,7 +169,7 @@ func (c *Client) PutJSON(ctx context.Context, collection, docID string, value an
 // p that of ops, plus the commit and, with AutoSync, the sync.
 func (c *Client) Patch(ctx context.Context, collection, docID string, ops []byte) (PutResult, error) {
 	service := c.repo.PatchService(c.layout, c.historyMode)
-	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
 		return service.Patch(ctx, collection, docID, ops)
 	})
 }
@@ -195,7 +196,7 @@ func (c *Client) PatchJSON(ctx context.Context, collection, docID string, ops an
 // Time: O(1) | Space: O(1), plus the commit and, with AutoSync, the sync.
 func (c *Client) Delete(ctx context.Context, collection, docID string) (PutResult, error) {
 	service := c.repo.DeleteService(c.layout, c.historyMode)
-	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
 		return service.Delete(ctx, collection, docID)
 	})
 }
@@ -213,7 +214,7 @@ func (c *Client) Delete(ctx context.Context, collection, docID string) (PutResul
 // the transaction, plus the commit and, with AutoSync, the sync.
 func (c *Client) Revert(ctx context.Context, collection, docID string, opts RevertOptions) (PutResult, error) {
 	service := c.repo.RevertService(c.layout, c.historyMode)
-	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
 		return service.Revert(ctx, collection, docID, docapp.RevertOptions(opts))
 	})
 }
@@ -304,7 +305,7 @@ func (c *Client) Push(ctx context.Context) error {
 //
 // Time: O(w) | Space: O(w), where w is the cost of write, plus a fetch and a
 // push with AutoSync.
-func (c *Client) withAutoSync(ctx context.Context, write func() (docapp.PutResult, error)) (PutResult, error) {
+func (c *Client) withAutoSync(ctx context.Context, write func() (chain.PutResult, error)) (PutResult, error) {
 	if c.cfg.AutoSync {
 		if err := c.repo.Store.Fetch(ctx); err != nil {
 			return PutResult{}, mapDocErr(err)
@@ -315,7 +316,7 @@ func (c *Client) withAutoSync(ctx context.Context, write func() (docapp.PutResul
 		return PutResult{}, mapDocErr(err)
 	}
 	if c.cfg.AutoSync {
-		if _, err := c.repo.Store.Sync(ctx, domain.SyncOptions{PushFirst: true}); err != nil {
+		if _, err := c.repo.Store.Sync(ctx, domain.SyncOptions{PushFirst: true, HistoryMode: c.historyMode}); err != nil {
 			return PutResult{}, mapDocErr(mapSyncErr(err))
 		}
 	}
@@ -338,7 +339,7 @@ func mapDocErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, docapp.ErrDocNotFound) {
+	if errors.Is(err, domain.ErrDocNotFound) {
 		return ErrNotFound
 	}
 	if errors.Is(err, docapp.ErrInvalidCursor) {

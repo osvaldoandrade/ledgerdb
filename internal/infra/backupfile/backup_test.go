@@ -265,7 +265,7 @@ func TestBackupFailureLeavesNoPartialArchive(t *testing.T) {
 			}
 			opts := dr.BackupOptions{OutputPath: out}
 			tc.setup(t, &parts, &opts, repoDir)
-			svc := dr.NewBackupService(repoDir, parts.bundler, parts.snapshotter, parts.files, fakeClock{now: backupTestTime}, buildinfo.ResolvedVersion())
+			svc := dr.NewBackupService(repoDir, dr.BackupPorts{Bundler: parts.bundler, Snapshotter: parts.snapshotter, Files: parts.files, Clock: fakeClock{now: backupTestTime}}, buildinfo.ResolvedVersion())
 
 			_, err := svc.Backup(context.Background(), opts)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {

@@ -3,7 +3,7 @@ package stats
 import (
 	"context"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -22,7 +22,7 @@ type StatsStore interface {
 	// them (the git adapter sorts them); Service skips any other path.
 	ListDocStreams(ctx context.Context) ([]string, error)
 	// LoadStreamTxs returns every tx file of the stream at streamPath.
-	LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error)
+	LoadStreamTxs(ctx context.Context, streamPath string) ([]chain.TxBlob, error)
 	// CountObjects returns what `git count-objects -v` reports.
 	CountObjects(ctx context.Context) (CountObjects, error)
 	// RepoDiskBytes returns the size on disk of the git directory, in bytes.
@@ -51,14 +51,4 @@ type DiffStore interface {
 	// CommitsInRange returns the commits reachable from to and not from
 	// from; every ancestor of to, to included, when from is "".
 	CommitsInRange(ctx context.Context, from, to string) ([]string, error)
-}
-
-// Decoder turns the bytes of a stored transaction into a Transaction; the
-// TxV3 codec (internal/infra/txv3) implements it. Service reads only the
-// timestamp.
-//
-// Errors: a tx file that does not decode is skipped, not reported.
-// Concurrency: as StatsStore.
-type Decoder interface {
-	Decode(data []byte) (domain.Transaction, error)
 }

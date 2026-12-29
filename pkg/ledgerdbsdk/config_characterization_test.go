@@ -11,18 +11,33 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
-// charStoreOptions reads the options the client gave to its git store. The
-// store does not expose them, so this looks at the unexported fields by name:
-// when the way the client builds or holds its store changes, pin the same
-// four values through whatever replaces these fields. The client holds its
-// store in the core.Repo it builds its use cases on.
+// charWriteOptions are the four settings a client writes with, as
+// TestNewGivesTheStoreTheseOptions pins them: the signing and the durability
+// its git store was built with, and the history mode, which is no option of
+// the store any more (every write carries its own): the client keeps it and
+// hands it to every write and sync. A type of the test's own, since no type
+// of the code holds the four together now.
+type charWriteOptions struct {
+	SignCommits bool
+	SignKey     string
+	HistoryMode domain.HistoryMode
+	Durability  domain.Durability
+}
+
+// charStoreOptions reads the settings the client writes with: the options it
+// gave to its git store, and the history mode it hands to every write and
+// sync. The store does not expose its options, so this looks at the
+// unexported fields by name: when the way the client builds or holds its
+// store, or its history mode, changes, pin the same four values through
+// whatever replaces these fields. The client holds its store in the
+// core.Repo it builds its use cases on, and the history mode in its field
+// historyMode.
 //
 // It fails the test with t.Fatal when the client has no store or a field it
 // reads is gone, naming what to read instead.
-func charStoreOptions(t *testing.T, client *Client) gitrepo.StoreOptions {
+func charStoreOptions(t *testing.T, client *Client) charWriteOptions {
 	t.Helper()
 	if client.repo.Store == nil {
 		t.Fatal("the client has no git store")
@@ -38,10 +53,10 @@ func charStoreOptions(t *testing.T, client *Client) gitrepo.StoreOptions {
 		}
 		return value
 	}
-	return gitrepo.StoreOptions{
+	return charWriteOptions{
 		SignCommits: field("SignCommits").Bool(),
 		SignKey:     field("SignKey").String(),
-		HistoryMode: domain.HistoryMode(field("HistoryMode").String()),
+		HistoryMode: client.historyMode,
 		Durability:  domain.Durability(field("Durability").String()),
 	}
 }
@@ -208,49 +223,53 @@ func TestNewKeepsExplicitSettings(t *testing.T) {
 }
 
 // TestNewGivesTheStoreTheseOptions pins what the client's git store is built
-// with: durability "ordered" when the config leaves it empty or blank (the
-// CLI default is "full"), the configured durability otherwise (case and
-// surrounding spaces ignored), the history mode of the repository, and the
-// signing settings as given. Unlike the CLI, a sign key alone does not turn
-// signing on.
+// with, and the history mode the client hands to every write and sync (no
+// option of the store any more; see charWriteOptions): durability "ordered"
+// when the config leaves it empty or blank (the CLI default is "full"), the
+// configured durability otherwise (case and surrounding spaces ignored), the
+// history mode of the repository, and the signing settings as given. Unlike
+// the CLI, a sign key alone does not turn signing on.
 //
 // The SDK builds its store with the constructors it shares with the CLI
 // (core.Process.Repo): taking the CLI defaults would make every SDK write
 // flush the device (several milliseconds per write) or sign commits, with no
 // other test failing.
+//
+// Time: O(c) | Space: O(1), plus one New per case, where c is the number of
+// cases.
 func TestNewGivesTheStoreTheseOptions(t *testing.T) {
 	appendRepo := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	amendRepo := newFormatTestRepo(t, domain.StreamLayoutFlat, domain.HistoryModeAmend)
 	cases := []struct {
 		name string
 		cfg  Config
-		want gitrepo.StoreOptions
+		want charWriteOptions
 	}{
 		{"zero config", Config{RepoPath: appendRepo},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"default config", DefaultConfig(appendRepo),
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"blank durability", Config{RepoPath: appendRepo, Durability: "  "},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"full", Config{RepoPath: appendRepo, Durability: DurabilityFull},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityFull}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityFull}},
 		{"ordered", Config{RepoPath: appendRepo, Durability: DurabilityOrdered},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"relaxed", Config{RepoPath: appendRepo, Durability: DurabilityRelaxed},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityRelaxed}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityRelaxed}},
 		{"case and spaces", Config{RepoPath: appendRepo, Durability: " FULL "},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityFull}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityFull}},
 		{"amend repository", Config{RepoPath: amendRepo},
-			gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAmend, Durability: domain.DurabilityOrdered}},
+			charWriteOptions{HistoryMode: domain.HistoryModeAmend, Durability: domain.DurabilityOrdered}},
 		{"sign key alone", Config{RepoPath: appendRepo, SignKey: "KEY"},
-			gitrepo.StoreOptions{SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
+			charWriteOptions{SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 		{"signing", Config{RepoPath: appendRepo, SignCommits: true, SignKey: "KEY"},
-			gitrepo.StoreOptions{SignCommits: true, SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
+			charWriteOptions{SignCommits: true, SignKey: "KEY", HistoryMode: domain.HistoryModeAppend, Durability: domain.DurabilityOrdered}},
 	}
 	for _, tc := range cases {
 		client := newFormatTestClient(t, tc.cfg)
 		if got := charStoreOptions(t, client); got != tc.want {
-			t.Errorf("%s: store options = %+v, want %+v", tc.name, got, tc.want)
+			t.Errorf("%s: store options and history mode = %+v, want %+v", tc.name, got, tc.want)
 		}
 		// The config keeps the durability as written; only the store gets
 		// the default.

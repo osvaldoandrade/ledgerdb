@@ -125,13 +125,14 @@ with --auto-rebuild; otherwise the sync fails (exit 4).`,
 			if err != nil {
 				return err
 			}
-			service, sidecar, err := opts.deps.Index.IndexSync(cmd.Context(), opts.Config, f.dbPath, f.fast)
+			build, sidecar, err := opts.deps.Index.IndexSync(cmd.Context(), opts.Config, f.dbPath, f.fast)
 			if err != nil {
 				return err
 			}
 			defer func() {
 				_ = sidecar.Close()
 			}()
+			service := build(nil)
 			var result indexapp.SyncResult
 			err = spin(cmd, opts.JSONOutput, renderer.accent, "Syncing index", func() (err error) {
 				result, err = service.Sync(cmd.Context(), syncOpts)
@@ -215,7 +216,7 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			service, sidecar, err := opts.deps.Index.IndexSync(ctx, opts.Config, f.dbPath, f.fast)
+			build, sidecar, err := opts.deps.Index.IndexSync(ctx, opts.Config, f.dbPath, f.fast)
 			if err != nil {
 				return err
 			}
@@ -253,9 +254,7 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 				}()
 				observers = append(observers, audit)
 			}
-			if observer := indexapp.NewCombinedObserver(observers...); observer != nil {
-				service.SetObserver(observer)
-			}
+			service := build(indexapp.NewCombinedObserver(observers...))
 
 			spinning := spinnerEnabled(stderr, opts.JSONOutput) && !f.quiet
 			label := newRenderer(stderr, opts.JSONOutput).accent("Syncing index")

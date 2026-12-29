@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -51,12 +52,6 @@ const (
 	StepFailed  = "failed"
 )
 
-// Run statuses of RunResult.Status and Record.Status.
-const (
-	RunOK     = "ok"
-	RunFailed = "failed"
-)
-
 // RunOptions configures one maintenance run.
 type RunOptions struct {
 	// Full repacks everything into one pack (plus a cruft pack for recent
@@ -70,23 +65,6 @@ type RunOptions struct {
 	// LockTimeout bounds the wait for the exclusive repository lock
 	// (DefaultLockTimeout when zero or negative).
 	LockTimeout time.Duration
-}
-
-// ObjectStats describes the object database on disk. The git adapter
-// converts the struct of its record file to this one, so the fields keep
-// their names, types and order.
-type ObjectStats struct {
-	LooseObjects int64
-	LooseBytes   int64
-	Packs        int64
-	PackBytes    int64
-	// IdxBytes is the size of the pack indexes. Reads binary search them on
-	// disk; only whole-repository operations (verify, stats) load them.
-	IdxBytes int64
-	// PendingObjects counts what maintenance would consolidate: loose
-	// objects plus the objects of every pack except the largest one (each
-	// write stores its objects in a small pack of its own).
-	PendingObjects int64
 }
 
 // StepResult reports one maintenance step.
@@ -132,7 +110,8 @@ type RunResult struct {
 	// RepoPath is the repository the service is bound to, which the driver
 	// resolved to an absolute path.
 	RepoPath string
-	// Status is RunOK or RunFailed; empty when the lock was not taken.
+	// Status is domain.MaintenanceOK or domain.MaintenanceFailed; empty when
+	// the lock was not taken.
 	Status string
 	// Strategy is the repack strategy git used (see RepoMaintainer.Repack).
 	Strategy   string
@@ -140,8 +119,8 @@ type RunResult struct {
 	FinishedAt time.Time
 	// Before and After are the object counts before the first step and after
 	// the last count that succeeded.
-	Before ObjectStats
-	After  ObjectStats
+	Before domain.ObjectStats
+	After  domain.ObjectStats
 	// Steps are the steps that ran or were skipped, in order; after a
 	// failure, the failed step is the last one.
 	Steps []StepResult
@@ -160,34 +139,11 @@ func (r RunResult) Duration() time.Duration {
 	return max(r.FinishedAt.Sub(r.StartedAt), 0)
 }
 
-// Record is persisted after every run, successful or not, so that `doctor`
-// and operators can tell when the repository was last maintained.
-type Record struct {
-	// Version is RecordVersion when this release wrote it.
-	Version int
-	// Status is RunOK or RunFailed.
-	Status string
-	// Error is the text of the run's error; empty after a clean run.
-	Error      string
-	Strategy   string
-	StartedAt  time.Time
-	FinishedAt time.Time
-	Before     ObjectStats
-	After      ObjectStats
-	// FsckRan reports that the connectivity check ran, FsckOK its verdict.
-	FsckRan bool
-	FsckOK  bool
-	// LastSuccessAt is when the last clean run finished: this run's end
-	// after a clean run, the previous record's value after a failed one
-	// (zero when there was none or it could not be read).
-	LastSuccessAt time.Time
-}
-
 // RunService performs routine repository maintenance: pack refs, expire
 // reflogs, repack loose objects (and delete pack files and indexes left
 // without their counterpart), prune expired unreachable objects, optionally
 // check connectivity, and compact the SQLite sidecar. Every run that took
-// the lock leaves a Record.
+// the lock leaves a domain.MaintenanceRecord.
 //
 // Invariants: the repository port is bound to repoPath too; the composition
 // root builds both from the path the driver resolved.
@@ -198,15 +154,16 @@ type RunService struct {
 	repoPath string
 	repo     RepoMaintainer
 	sidecar  SidecarMaintainer
-	clock    Clock
+	clock    chain.Clock
 }
 
 // NewRunService builds a RunService bound to the repository at repoPath,
-// over a repository port bound to the same repository. A blank repoPath is
-// kept as it is and refused by Run. sidecar may be nil when RunOptions.DBPath
-// is never set; Run fails without repo or clock.
-func NewRunService(repoPath string, repo RepoMaintainer, sidecar SidecarMaintainer, clock Clock) *RunService {
-	return &RunService{repoPath: repoPath, repo: repo, sidecar: sidecar, clock: clock}
+// over ports whose repository port is bound to the same repository. A blank
+// repoPath is kept as it is and refused by Run. ports.Sidecar may be nil when
+// RunOptions.DBPath is never set; Run fails without ports.Repo or
+// ports.Clock.
+func NewRunService(repoPath string, ports RunPorts) *RunService {
+	return &RunService{repoPath: repoPath, repo: ports.Repo, sidecar: ports.Sidecar, clock: ports.Clock}
 }
 
 // Run maintains the repository the service is bound to under the exclusive
@@ -217,11 +174,13 @@ func NewRunService(repoPath string, repo RepoMaintainer, sidecar SidecarMaintain
 // port and clock.
 // Guarantees: the result names the bound path and is returned also on
 // failure, with the steps run so far, so callers can report progress. Once
-// the lock is taken it is released, and a Record is written even after a
+// the lock is taken it is released, and a record is written even after a
 // failure or a cancellation (with a context that is not cancelled: the
 // record is how operators learn that maintenance was interrupted).
 // Errors: domain.ErrRepoPathRequired for a blank bound path, then
-// "maintenance: missing dependencies", each with a zero result; "lock
+// "maintenance: missing dependencies" (no composition root builds a run
+// without its ports: the characterization tests pin this error), each with
+// a zero result; "lock
 // repository for maintenance: <cause>" (the cause wraps domain.ErrRepoBusy
 // on timeout) with only the path and start time, and no record; otherwise
 // the first failure among the git steps (see runLocked), the unlock
@@ -262,9 +221,9 @@ func (s *RunService) Run(ctx context.Context, opts RunOptions) (RunResult, error
 	}
 
 	result.FinishedAt = s.clock.Now()
-	result.Status = RunOK
+	result.Status = domain.MaintenanceOK
 	if runErr != nil {
-		result.Status = RunFailed
+		result.Status = domain.MaintenanceFailed
 	}
 	if err := s.writeRecord(context.WithoutCancel(ctx), result, runErr); err != nil && runErr == nil {
 		runErr = err
@@ -429,7 +388,9 @@ func (s *RunService) fsck(ctx context.Context, requested bool, result *RunResult
 //
 // Requires: dbPath is trimmed and not blank.
 // Errors: "maintenance: sqlite maintainer not configured", and no step, when
-// the service has no maintainer; "maintenance sqlite: <cause>" otherwise. A
+// the service has no maintainer (no composition root builds one without: the
+// characterization tests pin this error); "maintenance sqlite: <cause>"
+// otherwise. A
 // maintainer that answers "skipped" has its error dropped; the
 // characterization tests pin it.
 // Concurrency: Run calls it after releasing the repository lock; SQLite's
@@ -509,7 +470,7 @@ func (s *RunService) skip(result *RunResult, name, reason string) {
 //
 // Time: O(1) here, plus reading and writing the record file | Space: O(1).
 func (s *RunService) writeRecord(ctx context.Context, result RunResult, runErr error) error {
-	record := Record{
+	record := domain.MaintenanceRecord{
 		Version:    RecordVersion,
 		Status:     result.Status,
 		Strategy:   result.Strategy,

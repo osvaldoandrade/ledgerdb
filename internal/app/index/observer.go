@@ -3,7 +3,7 @@ package index
 // CombinedObserver fans out Observer callbacks to multiple observers. The
 // order of notification matches the order observers were supplied.
 //
-// It exists because a SyncService has one observer (SetObserver) while
+// It exists because a SyncService has one observer (Options.Observer) while
 // `index watch` feeds two: the metrics and the audit log.
 //
 // Invariants: built by NewCombinedObserver, it holds at least two observers,
@@ -19,8 +19,8 @@ type CombinedObserver struct {
 }
 
 // NewCombinedObserver returns an Observer that fans out to all non-nil
-// supplied observers. When no observers are supplied it returns nil so the
-// caller can skip SetObserver entirely.
+// supplied observers. When no observers are supplied it returns nil, so the
+// service is built without an observer.
 //
 // Guarantees: nil when nothing is left after dropping the untyped nils; the
 // one observer left, unwrapped, so that its callbacks cost no extra dispatch;

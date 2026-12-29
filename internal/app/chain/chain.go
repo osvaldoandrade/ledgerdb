@@ -1,5 +1,10 @@
-// Package chain holds the per-document transaction chain logic shared by the
-// read path, maintenance, integrity verification and disaster recovery.
+// Package chain is the kernel the use cases of documents share: the
+// stored-transaction vocabulary (stream.go: the files of a stream, the write
+// of its next transaction and the ports that read streams), the codecs that
+// make and read transactions (codecs.go), the issues of the use cases that
+// check every stream (issue.go), and the per-document transaction chain
+// logic of the read path, maintenance, integrity verification and history
+// truncation.
 //
 // A stream's transactions form a singly linked list: the head is the tx the
 // stream HEAD file points to and every tx names its parent by the sha256 of
@@ -22,6 +27,10 @@
 // tests, because issue reports and the CLI print them.
 // Concurrency: the functions keep no state; a Follow or an Index belongs to
 // one goroutine at a time.
+// Why the vocabulary lives here: the document, maintenance, integrity and
+// truncate use cases all read streams and link their chains, and none of
+// them may depend on another use case for the types it shares with the git
+// adapter.
 package chain
 
 import (
@@ -99,13 +108,19 @@ var (
 	// an empty chain given to Rehydrate or Replay.
 	ErrNoTxs = errors.New("no tx blobs found")
 	// ErrWalkUnsupported is returned by a Source that cannot walk lazily; Load
-	// then reads every transaction instead.
+	// then reads every transaction instead. No production source returns
+	// it: every store walks (StreamStore), and NewStreamSource always walks.
+	// It stays because the tests' sources return it, and the fallback of
+	// Load that they pin is the one a walk that cannot link the chain takes.
 	ErrWalkUnsupported = errors.New("lazy stream walk not supported")
 )
 
 // Replay errors: the chain links but cannot be turned into a document.
 // ErrPatcherRequired is returned unwrapped; the others name the transaction
-// at fault when its hash is known (see replayErr).
+// at fault when its hash is known (see replayErr). No composition root
+// replays without a patcher, so only the tests reach ErrPatcherRequired; it
+// stays because they pin it and the texts the document use cases build on
+// it.
 var (
 	ErrPatcherRequired  = errors.New("patcher not configured")
 	ErrPatchWithoutBase = errors.New("patch without base document")
@@ -114,8 +129,8 @@ var (
 )
 
 // IsStructural reports whether err means the chain itself is malformed: a
-// duplicate, a cycle or a dangling parent, bare or wrapped. Maintenance uses
-// it to tell a "chain_invalid" issue from a "tx_read" one.
+// duplicate, a cycle or a dangling parent, bare or wrapped. IssueOf uses it
+// to tell a "chain_invalid" issue from a "tx_read" one.
 //
 // Concurrency: pure; safe from any goroutine.
 func IsStructural(err error) bool {

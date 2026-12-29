@@ -15,8 +15,7 @@ const migrationsDir = "migrations"
 
 // MigrationFiles implements migrate.MigrationFiles on the local file system:
 // it lists and reads the files of the migrations directory of the repository
-// at RepoPath, and hands a migration's schema to the collection applier
-// through a temporary file. The composition roots set RepoPath to the path
+// at RepoPath. The composition roots set RepoPath to the path
 // the driver resolved, the one the migration use case is bound to; the zero
 // value lists the migrations of the working directory, since an empty
 // RepoPath names it.
@@ -78,7 +77,9 @@ func (MigrationFiles) Read(_ context.Context, path string) ([]byte, error) {
 // WithSchemaFile writes schema to a new file named ledgerdb-migrate-*.json
 // (the * random) in the system's temporary directory, private to the user,
 // calls use with its path, and removes the file when use returns, whatever
-// happened.
+// happened. No production code calls it since the collection use case takes
+// a schema as bytes, which a migration hands over directly; it stays
+// because TestMigrationFilesWithSchemaFile pins it.
 //
 // Requires: use is done with the path when it returns.
 // Guarantees: use sees schema byte for byte; it is not called when the file
@@ -87,9 +88,6 @@ func (MigrationFiles) Read(_ context.Context, path string) ([]byte, error) {
 // "close temp schema: <cause>", each with its cause wrapped; use's error as
 // it is. A failure to remove the file is ignored.
 // Concurrency: safe from any goroutine; every call has a file of its own.
-// Why a file: the collection applier reads a schema from a path, as
-// `collection apply --schema` does, and a migration carries its schema
-// inline.
 //
 // Time: O(b) | Space: O(1), where b is the size of schema, plus what use
 // costs.

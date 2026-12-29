@@ -14,7 +14,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -23,7 +23,7 @@ import (
 // path in the tree.
 //
 // Errors: ctx.Err() before anything is read; the errors of acquireRepo;
-// doc.ErrDocNotFound, bare, when main, the HEAD file or the transaction it
+// domain.ErrDocNotFound, bare, when main, the HEAD file or the transaction it
 // names does not exist, or HEAD is blank; "read main ref: ...", "read main
 // commit: ..." or "read main tree: ..." wrapping go-git's error; the errors
 // of readTreeFile.
@@ -36,20 +36,20 @@ import (
 // Time: O(p·log p + T + x) | Space: O(p + T + x), where p is the number of
 // files in objects/pack (see acquireRepo), T the size of the trees on the
 // path to the stream and x the size of the transaction.
-func (s *Store) LoadHeadTx(ctx context.Context, streamPath string) (doc.TxBlob, error) {
+func (s *Store) LoadHeadTx(ctx context.Context, streamPath string) (chain.TxBlob, error) {
 	if err := ctx.Err(); err != nil {
-		return doc.TxBlob{}, err
+		return chain.TxBlob{}, err
 	}
 
 	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
-		return doc.TxBlob{}, err
+		return chain.TxBlob{}, err
 	}
 	defer release()
 
 	tree, err := loadMainTree(repo)
 	if err != nil {
-		return doc.TxBlob{}, err
+		return chain.TxBlob{}, err
 	}
 
 	streamPath = normalizeTreePath(streamPath)
@@ -57,26 +57,26 @@ func (s *Store) LoadHeadTx(ctx context.Context, streamPath string) (doc.TxBlob, 
 	headContent, err := readTreeFile(tree, headPath)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
-			return doc.TxBlob{}, doc.ErrDocNotFound
+			return chain.TxBlob{}, domain.ErrDocNotFound
 		}
-		return doc.TxBlob{}, err
+		return chain.TxBlob{}, err
 	}
 
 	relPath := strings.TrimSpace(string(headContent))
 	if relPath == "" {
-		return doc.TxBlob{}, doc.ErrDocNotFound
+		return chain.TxBlob{}, domain.ErrDocNotFound
 	}
 
 	txPath := path.Join(streamPath, relPath)
 	txBytes, err := readTreeFile(tree, txPath)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
-			return doc.TxBlob{}, doc.ErrDocNotFound
+			return chain.TxBlob{}, domain.ErrDocNotFound
 		}
-		return doc.TxBlob{}, err
+		return chain.TxBlob{}, err
 	}
 
-	return doc.TxBlob{Path: txPath, Bytes: txBytes}, nil
+	return chain.TxBlob{Path: txPath, Bytes: txBytes}, nil
 }
 
 // LoadStreamTxs returns every transaction file of the stream's tx/
@@ -85,7 +85,7 @@ func (s *Store) LoadHeadTx(ctx context.Context, streamPath string) (doc.TxBlob, 
 // extension are skipped.
 //
 // Errors: ctx.Err(), checked before the read and between files; the errors
-// of acquireRepo; doc.ErrDocNotFound, bare, when main, the stream or its tx/
+// of acquireRepo; domain.ErrDocNotFound, bare, when main, the stream or its tx/
 // directory does not exist; "read main ...: ...", "read stream tree: ..."
 // or "read tx tree: ..." wrapping go-git's error; the errors of readBlob.
 // Concurrency: holds the handle of the repository for the whole read.
@@ -93,7 +93,7 @@ func (s *Store) LoadHeadTx(ctx context.Context, streamPath string) (doc.TxBlob, 
 // Time: O(p·log p + T + X) | Space: O(T + X), where p is the number of files
 // in objects/pack, T the size of the trees on the path to tx/ and X the
 // total size of the transactions.
-func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
+func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]chain.TxBlob, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -113,7 +113,7 @@ func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxB
 	streamTree, err := tree.Tree(streamPath)
 	if err != nil {
 		if errors.Is(err, object.ErrDirectoryNotFound) {
-			return nil, doc.ErrDocNotFound
+			return nil, domain.ErrDocNotFound
 		}
 		return nil, fmt.Errorf("read stream tree: %w", err)
 	}
@@ -121,12 +121,12 @@ func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxB
 	txTree, err := streamTree.Tree(domain.TxDirName)
 	if err != nil {
 		if errors.Is(err, object.ErrDirectoryNotFound) {
-			return nil, doc.ErrDocNotFound
+			return nil, domain.ErrDocNotFound
 		}
 		return nil, fmt.Errorf("read tx tree: %w", err)
 	}
 
-	var blobs []doc.TxBlob
+	var blobs []chain.TxBlob
 	for _, entry := range txTree.Entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -141,7 +141,7 @@ func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxB
 		if err != nil {
 			return nil, err
 		}
-		blobs = append(blobs, doc.TxBlob{
+		blobs = append(blobs, chain.TxBlob{
 			Path:  path.Join(streamPath, domain.TxDirName, entry.Name),
 			Bytes: blobBytes,
 		})
@@ -150,17 +150,17 @@ func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxB
 	return blobs, nil
 }
 
-// WalkStreamTxs implements doc.StreamWalker on the repository of s. It
+// WalkStreamTxs implements chain.StreamWalker on the repository of s. It
 // resolves main once, then reads the stream's tx blobs newest first inside a
 // single repository acquisition and stops as soon as fn asks to, so a reader
 // that only needs the txs after the newest snapshot never touches older
-// blobs. The visiting order is documented on doc.StreamWalker; fn must not
+// blobs. The visiting order is documented on chain.StreamWalker; fn must not
 // call back into the store.
 //
 // Errors: ctx.Err(), checked before the read and before each blob; "invalid
 // walk start ..." for an opts.From that could leave tx/; the errors of
-// acquireRepo and loadMainTree (doc.ErrDocNotFound without main);
-// doc.ErrDocNotFound, bare, when the stream does not exist or, without
+// acquireRepo and loadMainTree (domain.ErrDocNotFound without main);
+// domain.ErrDocNotFound, bare, when the stream does not exist or, without
 // opts.From, its HEAD file is missing or blank; "read stream tree: ..." or
 // "read tx tree: ..." wrapping go-git's error; "stream tx missing at
 // <path>" when HEAD names a file that does not exist; the errors of readBlob;
@@ -173,7 +173,7 @@ func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxB
 // number of files in objects/pack, T the size of the trees on the path to
 // tx/, n the number of transaction files, X the total size of the ones
 // visited and x the largest of them.
-func (s *Store) WalkStreamTxs(ctx context.Context, streamPath string, opts doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
+func (s *Store) WalkStreamTxs(ctx context.Context, streamPath string, opts chain.WalkOptions, fn func(chain.TxBlob) (bool, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -197,7 +197,7 @@ func (s *Store) WalkStreamTxs(ctx context.Context, streamPath string, opts doc.W
 	streamTree, err := tree.Tree(streamPath)
 	if err != nil {
 		if errors.Is(err, object.ErrDirectoryNotFound) {
-			return doc.ErrDocNotFound
+			return domain.ErrDocNotFound
 		}
 		return fmt.Errorf("read stream tree: %w", err)
 	}
@@ -214,7 +214,7 @@ func (s *Store) WalkStreamTxs(ctx context.Context, streamPath string, opts doc.W
 		if err != nil {
 			return true, err
 		}
-		return fn(doc.TxBlob{Path: path.Join(streamPath, domain.TxDirName, entry.Name), Bytes: data})
+		return fn(chain.TxBlob{Path: path.Join(streamPath, domain.TxDirName, entry.Name), Bytes: data})
 	}
 
 	if from != "" {
@@ -251,24 +251,24 @@ func (s *Store) WalkStreamTxs(ctx context.Context, streamPath string, opts doc.W
 // Guarantees: stop is true when visitHead itself fails, and fn's results
 // come back as they are; a HEAD naming a file outside tx/ is read from the
 // stream's tree, and its name comes back empty.
-// Errors: doc.ErrDocNotFound, bare, when the HEAD file is missing or blank;
+// Errors: domain.ErrDocNotFound, bare, when the HEAD file is missing or blank;
 // "stream tx missing at <path>" when the file it names does not exist; the
 // errors of readTreeFile and readBlob; fn's error, as it is.
 // Requires: files is listTxFiles(streamTree); the caller holds the handle.
 //
 // Time: O(n + T + x) | Space: O(T + x), where n is len(files), T the size of
 // the trees under the stream on the way to the file and x its size.
-func visitHead(streamTree, txTree *object.Tree, streamPath string, files []txFile, fn func(doc.TxBlob) (bool, error)) (string, bool, error) {
+func visitHead(streamTree, txTree *object.Tree, streamPath string, files []txFile, fn func(chain.TxBlob) (bool, error)) (string, bool, error) {
 	headContent, err := readTreeFile(streamTree, domain.StreamHeadFile)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
-			return "", true, doc.ErrDocNotFound
+			return "", true, domain.ErrDocNotFound
 		}
 		return "", true, err
 	}
 	relPath := strings.TrimSpace(string(headContent))
 	if relPath == "" {
-		return "", true, doc.ErrDocNotFound
+		return "", true, domain.ErrDocNotFound
 	}
 	headPath := path.Join(streamPath, relPath)
 
@@ -289,7 +289,7 @@ func visitHead(streamTree, txTree *object.Tree, streamPath string, files []txFil
 		}
 		return "", true, err
 	}
-	stop, err := fn(doc.TxBlob{Path: headPath, Bytes: data})
+	stop, err := fn(chain.TxBlob{Path: headPath, Bytes: data})
 	return headName, stop, err
 }
 
@@ -394,7 +394,7 @@ func isPlainTxName(name string) bool {
 // loadMainTree returns the tree of refs/heads/main. The caller must hold the
 // repository handle (acquireRepo) while it reads through the returned tree.
 //
-// Errors: doc.ErrDocNotFound, bare, when main does not exist; "read main
+// Errors: domain.ErrDocNotFound, bare, when main does not exist; "read main
 // ref: ...", "read main commit: ..." or "read main tree: ..." wrapping
 // go-git's error.
 //
@@ -405,7 +405,7 @@ func loadMainTree(repo *git.Repository) (*object.Tree, error) {
 	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		if errors.Is(err, plumbing.ErrReferenceNotFound) {
-			return nil, doc.ErrDocNotFound
+			return nil, domain.ErrDocNotFound
 		}
 		return nil, fmt.Errorf("read main ref: %w", err)
 	}

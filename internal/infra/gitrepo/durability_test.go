@@ -18,13 +18,9 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // TestParseDurability pins how a durability setting is read: blank means
@@ -497,12 +493,12 @@ func TestObjectBatchDiscardAndRollback(t *testing.T) {
 	_ = dropped
 }
 
-// newDurabilityStore returns a store of testRuntime bound to repoPath, in the
-// append history mode with durability mode. An invalid mode is kept as it
-// is: the store fails at its first write (see
-// TestPutTxRejectsInvalidDurability).
+// newDurabilityStore returns a store of testRuntime bound to repoPath with
+// durability mode; the writes the tests hand it are in the append history
+// mode. An invalid mode is kept as it is: the store fails at its first write
+// (see TestPutTxRejectsInvalidDurability).
 func newDurabilityStore(repoPath string, mode domain.Durability) *Store {
-	return testRuntime.NewStore(repoPath, StoreOptions{HistoryMode: domain.HistoryModeAppend, Durability: mode})
+	return testRuntime.NewStore(repoPath, StoreOptions{Durability: mode})
 }
 
 // runDocLifecycle writes seven transactions through the real use cases, in
@@ -517,8 +513,7 @@ func runDocLifecycle(t *testing.T, ctx context.Context, store *Store) {
 	repoDir := store.repoPath
 	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 	patch := newTestPatchService(repoDir, store, store, domain.HistoryModeAppend)
-	del := doc.NewDeleteService(repoDir, store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{},
-		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	del := newTestDeleteService(repoDir, store, store, domain.HistoryModeAppend)
 	for i := 0; i < 3; i++ {
 		id := fmt.Sprintf("doc-%d", i)
 		if _, err := put.Put(ctx, "users", id, []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
@@ -607,7 +602,7 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 	tx := domain.Transaction{TxID: "01HORDER", Timestamp: 1, Collection: "users", DocID: "o", Op: domain.TxOpPut, Snapshot: []byte(`{"o":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 	write := buildTxWrite(t, stream, tx)
-	write.ExpectedStreamHead = doc.ExpectNoStream
+	write.ExpectedStreamHead = chain.ExpectNoStream
 	if _, err := store.PutTx(ctx, write); err != nil {
 		t.Fatal(err)
 	}
@@ -756,7 +751,7 @@ func benchmarkPutTx(b *testing.B, mode domain.Durability, size int) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	writes := make([]doc.TxWrite, b.N)
+	writes := make([]chain.TxWrite, b.N)
 	for i := range writes {
 		tx := domain.Transaction{
 			TxID: fmt.Sprintf("01HBENCH%08d", i), Timestamp: int64(i + 1), Collection: "bench",
@@ -768,7 +763,7 @@ func benchmarkPutTx(b *testing.B, mode domain.Durability, size int) {
 		write.StateTxBytes = write.TxBytes
 		write.StateTxHash = write.TxHash
 		write.StateTx = tx
-		write.ExpectedStreamHead = doc.ExpectNoStream
+		write.ExpectedStreamHead = chain.ExpectNoStream
 		writes[i] = write
 	}
 	latencies := make([]time.Duration, len(writes))

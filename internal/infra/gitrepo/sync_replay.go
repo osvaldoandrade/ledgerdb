@@ -61,7 +61,8 @@ type versionEntry struct {
 // their keys.
 // Concurrency: owned by one integration, which holds the handle repo.
 type replayer struct {
-	store      *Store                // signing, history mode and repository of the writes
+	store      *Store                // signing and repository of the writes
+	mode       domain.HistoryMode    // the history mode of the commits a resolution writes
 	repo       *git.Repository       // the cached handle the integration holds
 	trees      *treeReader           // decoded trees, shared by every write of the replay
 	tip        plumbing.Hash         // the last commit written
@@ -74,12 +75,14 @@ type replayer struct {
 }
 
 // newReplayer returns a replayer of the commits of s whose tip is remote;
-// its signed commits are written in the repository of s.
+// its signed commits are written in the repository of s, and the documents
+// a resolution writes follow mode.
 //
 // Time: O(1) | Space: O(1).
-func (s *Store) newReplayer(repo *git.Repository, remote *object.Commit) *replayer {
+func (s *Store) newReplayer(repo *git.Repository, remote *object.Commit, mode domain.HistoryMode) *replayer {
 	return &replayer{
 		store:   s,
+		mode:    mode,
 		repo:    repo,
 		trees:   newTreeReader(repo.Storer),
 		tip:     remote.Hash,

@@ -15,24 +15,30 @@
 //
 // History modes: in append mode a write adds a transaction chained to the
 // head it read; in amend mode the stream keeps only its newest transaction,
-// which names no parent. In both, a write is conditional on the head it read
-// (TxWrite.ExpectedStreamHead), so of two writers that read the same head
-// the second fails with domain.ErrHeadChanged instead of losing the first
-// one's update.
+// which names no parent. The write carries its mode (chain.TxWrite), and
+// the store derives the file, the parent commit and the parent check from
+// it. In both, a write is conditional on the head it read
+// (chain.TxWrite.ExpectedStreamHead), so of two writers that read the same
+// head the second fails with domain.ErrHeadChanged instead of losing the
+// first one's update.
 //
-// The package does no I/O itself. The repository, the codecs (canonical
-// JSON, TxV3, JSON Patch, SHA-256), the clock, the id generator and the
-// schema validator are reached through the ports of ports.go and schema.go,
-// which the composition roots fill with the adapters of internal/infra;
-// tests fill them with fakes. A service is bound to one repository: its
+// The package does no I/O itself. The repository is reached through the
+// stores of ports.go and the optional schema validator of schema.go; the
+// codecs (canonical JSON, TxV3, JSON Patch, SHA-256), the clock and the id
+// generator through a chain.Codecs. The composition roots fill them with
+// the adapters of internal/infra, tests with fakes. Every constructor takes,
+// in this order, the repository the service is bound to, its Ports, the
+// codecs, the stream layout, the history mode of a write and the Options of
+// a write that validates. A service is bound to one repository: its
 // constructor takes the path the driver resolved once, its stores are bound
 // to the same repository, and no method or port takes a repository path.
 //
-// Errors: the sentinels of errors.go and cursor.go can be matched with
-// errors.Is. The CLI prints their texts and maps them to exit codes, and the
-// SDK re-exports some of them, so their texts never change.
+// Errors: the sentinels of errors.go and cursor.go, and those of the domain
+// that errors.go lists, can be matched with errors.Is. The CLI prints their
+// texts and maps them to exit codes, and the SDK re-exports some of them, so
+// their texts never change.
 //
-// Concurrency: a service only reads the ports it was built with, so it is
-// safe for concurrent use whenever its ports are. WithSchemaValidator is
-// part of building a service: call it before the service is shared.
+// Concurrency: a service is complete once its constructor returns and only
+// reads the ports it was built with, so it is safe for concurrent use
+// whenever its ports are.
 package doc

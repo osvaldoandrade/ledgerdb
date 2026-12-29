@@ -12,7 +12,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -28,16 +28,16 @@ var formatTestClock atomic.Int64
 
 // putFormatTestDoc writes one document the way the doc services do (stream
 // tx + HEAD + state entry) using the given layout and history mode, through a
-// new store of testRuntime with that mode, bound to repoPath. The state entry is the stream tx
-// itself, as a put writes it; in append mode the tx is chained to the stream
-// head. A failure fails the test.
+// new store of testRuntime bound to repoPath, in a write that carries that
+// mode. The state entry is the stream tx itself, as a put writes it; in
+// append mode the tx is chained to the stream head. A failure fails the test.
 //
 // Time: O(w) | Space: O(w), where w is the cost of one write through the
 // store (PutTx) and of the stream head it reads first.
 func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout, mode domain.HistoryMode, collection, docID string) {
 	t.Helper()
 	ctx := context.Background()
-	store := testRuntime.NewStore(repoPath, StoreOptions{HistoryMode: mode})
+	store := NewStore(repoPath)
 	streamPath := domain.StreamPath(layout, collection, docID)
 
 	parent := ""
@@ -62,11 +62,12 @@ func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout,
 		t.Fatalf("encode tx: %v", err)
 	}
 	txHash := hash.SHA256{}.SumHex(txBytes)
-	if _, err := store.PutTx(ctx, doc.TxWrite{
+	if _, err := store.PutTx(ctx, chain.TxWrite{
 		StreamPath:   streamPath,
 		TxBytes:      txBytes,
 		TxHash:       txHash,
 		Tx:           tx,
+		HistoryMode:  mode,
 		StatePath:    domain.StatePath(layout, collection, docID),
 		StateTxBytes: txBytes,
 		StateTxHash:  txHash,

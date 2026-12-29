@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // RepoInspector gathers facts about the repository it is bound to, the one
@@ -41,18 +41,32 @@ type Clock interface {
 	Now() time.Time
 }
 
+// Ports are the ports of a Service: the inspector of its repository, the
+// probe of the sidecar and the clock that dates the report and ages the
+// lock files.
+//
+// Invariants: Inspector is bound to the repository the service is bound to.
+// Why named fields: three ports of one constructor read better by name.
+type Ports struct {
+	Inspector RepoInspector
+	// Sidecar may be nil when Options.DBPath is never set (the sidecar check
+	// then warns that no probe is configured).
+	Sidecar SidecarProbe
+	Clock   Clock
+}
+
 // RepoFacts are the local facts returned by RepoInspector.Inspect.
 type RepoFacts struct {
 	GitDir   string
 	Main     MainFacts
 	Manifest ManifestFacts
-	Objects  maintenance.ObjectStats
+	Objects  domain.ObjectStats
 	// LockFiles lists git lock files, fresh and stale; the service decides
 	// which ones are stale, by its own clock.
 	LockFiles []LockFile
 	GCAuto    GCAutoFacts
 	// Maintenance is the last maintenance record, nil when it never ran.
-	Maintenance *maintenance.Record
+	Maintenance *domain.MaintenanceRecord
 	// MaintenanceError is set when the record exists but cannot be read.
 	MaintenanceError string
 }

@@ -84,7 +84,8 @@ type Client struct {
 	historyMode domain.HistoryMode
 	// repo is the git store of the client, bound to repoPath, with its
 	// signing and durability, on the runtime of the process: every use case
-	// of the client is built on it.
+	// of the client is built on it, with historyMode for the writes and the
+	// syncs.
 	repo core.Repo
 
 	mu         sync.Mutex
@@ -162,7 +163,6 @@ func New(cfg Config) (*Client, error) {
 		repo: process.Repo(repoPath, core.StoreOptions{
 			SignCommits: normalized.SignCommits,
 			SignKey:     normalized.SignKey,
-			HistoryMode: historyMode,
 			Durability:  durability,
 		}),
 	}, nil

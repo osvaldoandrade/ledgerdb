@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -27,14 +28,16 @@ func (r *recordingPatcher) Apply(ctx context.Context, doc, patch []byte) ([]byte
 }
 
 // TestPatchRequiresPayload checks that a patch without operations fails with
-// ErrPayloadRequired.
+// domain.ErrMissingPayload.
 func TestPatchRequiresPayload(t *testing.T) {
 	store := &fakeStore{}
-	service := NewPatchService("repo", store, store, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, &recordingPatcher{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPatchService("repo", Ports{Read: store, Write: store},
+		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Decoder: mapDecoder{}, Patcher: &recordingPatcher{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	_, err := service.Patch(context.Background(), "users", "doc", nil)
-	if !errors.Is(err, ErrPayloadRequired) {
-		t.Fatalf("expected ErrPayloadRequired, got %v", err)
+	if !errors.Is(err, domain.ErrMissingPayload) {
+		t.Fatalf("expected ErrMissingPayload, got %v", err)
 	}
 }
 
@@ -45,7 +48,7 @@ func TestPatchRequiresPayload(t *testing.T) {
 func TestPatchWritesTx(t *testing.T) {
 	store := &fakeStore{
 		head: "hash1",
-		txs:  []TxBlob{{Bytes: []byte("tx1")}},
+		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
 	decoder := mapDecoder{
 		values: map[string]domain.Transaction{
@@ -69,7 +72,9 @@ func TestPatchWritesTx(t *testing.T) {
 	idGen := fakeIDGen{id: "01HPATCH"}
 	canonicalizer := fakeCanonicalizer{out: []byte(`[{"op":"replace","path":"/a","value":2}]`)}
 
-	service := NewPatchService("repo", store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPatchService("repo", Ports{Read: store, Write: store},
+		chain.Codecs{Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Hasher: hasher, Clock: clock, IDs: idGen},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)
@@ -95,7 +100,7 @@ func TestPatchWritesTx(t *testing.T) {
 func TestPatchAmendWritesSnapshot(t *testing.T) {
 	store := &fakeStore{
 		head: "hash1",
-		txs:  []TxBlob{{Bytes: []byte("tx1")}},
+		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
 	decoder := mapDecoder{
 		values: map[string]domain.Transaction{
@@ -119,7 +124,9 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 	idGen := fakeIDGen{id: "01HPATCH"}
 	canonicalizer := fakeCanonicalizer{out: []byte(`{"a":2}`)}
 
-	service := NewPatchService("repo", store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
+	service := NewPatchService("repo", Ports{Read: store, Write: store},
+		chain.Codecs{Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Hasher: hasher, Clock: clock, IDs: idGen},
+		domain.StreamLayoutFlat, domain.HistoryModeAmend, Options{})
 	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)

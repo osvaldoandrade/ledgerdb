@@ -95,18 +95,17 @@ func (p *Process) repo(cfg cli.Config) core.Repo {
 	return p.shared().Repo(cfg.RepoPath, storeOptions(cfg))
 }
 
-// storeOptions returns the settings of a store of cfg: its signing, history
-// mode and durability, which the store validates when it writes. The stream
-// layout is not a setting of the store: each use case takes it. The stores
-// of the repository of cfg (repo) and of a restored one (RestoreService)
-// take them.
+// storeOptions returns the settings of a store of cfg: its signing and
+// durability, which the store validates when it writes. The stream layout
+// and the history mode are not settings of the store: each use case takes
+// them, and a write carries its mode to the store. The stores of the
+// repository of cfg (repo) and of a restored one (RestoreService) take them.
 //
 // Concurrency: pure; safe from any goroutine.
 func storeOptions(cfg cli.Config) core.StoreOptions {
 	return core.StoreOptions{
 		SignCommits: cfg.SignCommits,
 		SignKey:     cfg.SignKey,
-		HistoryMode: cfg.HistoryMode,
 		Durability:  cfg.Durability,
 	}
 }

@@ -12,23 +12,30 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
 )
 
-// IndexSync implements cli.Index: it opens the sidecar at db and returns the
-// sync of it from the repository of cfg, which also materializes the index
-// specs of the collections, and the sidecar to close. Opening a sidecar has
-// no context to consult.
+// IndexSync implements cli.Index: it opens the sidecar at db and returns a
+// constructor of the sync of it from the repository of cfg, which also
+// materializes the index specs of the collections and reports to the
+// observer the constructor is given, and the sidecar to close. Opening a
+// sidecar has no context to consult.
 //
 // Errors: those of opening the sidecar (core.OpenSidecar), with nothing
 // built.
+// Why a constructor: index watch makes its observers only once the sidecar
+// opened, so that a failure to open it comes first, and a sync is complete
+// once built.
 //
 // Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
 // schema costs what sqliteindex documents.
-func (p *Process) IndexSync(_ context.Context, cfg cli.Config, db string, fast bool) (*indexapp.SyncService, io.Closer, error) {
+func (p *Process) IndexSync(_ context.Context, cfg cli.Config, db string, fast bool) (func(indexapp.Observer) *indexapp.SyncService, io.Closer, error) {
 	sidecar, err := core.OpenSidecar(db, fast)
 	if err != nil {
 		return nil, nil, err
 	}
 	repo := p.repo(cfg)
-	return repo.IndexSyncService(sidecar).WithIndexSpecReader(repo.Store), sidecar, nil
+	build := func(observer indexapp.Observer) *indexapp.SyncService {
+		return repo.IndexSyncService(sidecar, indexapp.Options{Observer: observer, IndexSpecs: repo.Store})
+	}
+	return build, sidecar, nil
 }
 
 // ServeMetrics implements cli.Index: it makes the Prometheus metrics of the

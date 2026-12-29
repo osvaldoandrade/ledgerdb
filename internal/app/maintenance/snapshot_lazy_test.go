@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
@@ -16,14 +16,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// walkStore is a single-stream store with real encoded txs that implements
-// doc.StreamWalker, so the snapshot service takes the lazy path. Like the
-// git adapter's, it stands for a store bound to the repository of the
-// service, so no call names one. Writes are
-// appended, which lets tests run the service repeatedly. It counts the
-// files a walk visits and the full loads, so a test sees what a run read.
-// Unlike charStore, no test pins the bytes it writes. Not safe for
-// concurrent use.
+// walkStore is a single-stream store with real encoded txs whose walk
+// (chain.StreamWalker) delivers them, so the snapshot service takes the lazy
+// path. Like the git adapter's, it stands for a store bound to the
+// repository of the service, so no call names one. Writes are appended,
+// which lets tests run the service repeatedly. It counts the files a walk
+// visits and the full loads, so a test sees what a run read. Unlike
+// charStore, no test pins the bytes it writes. Not safe for concurrent use.
 type walkStore struct {
 	t      *testing.T
 	stream string
@@ -98,28 +97,29 @@ func (w *walkStore) LoadStreamHead(context.Context, string) (string, error) {
 //
 // Time: O(n) | Space: O(n), where n is the number of files; their bytes are
 // shared, not copied.
-func (w *walkStore) LoadStreamTxs(context.Context, string) ([]doc.TxBlob, error) {
+func (w *walkStore) LoadStreamTxs(context.Context, string) ([]chain.TxBlob, error) {
 	w.fullLoads++
-	out := make([]doc.TxBlob, 0, len(w.names))
+	out := make([]chain.TxBlob, 0, len(w.names))
 	for _, name := range w.names {
-		out = append(out, doc.TxBlob{Path: path.Join(w.stream, "tx", name), Bytes: w.files[name]})
+		out = append(out, chain.TxBlob{Path: path.Join(w.stream, "tx", name), Bytes: w.files[name]})
 	}
 	return out, nil
 }
 
 // WalkStreamTxs visits the files newest first, counting each visit in
-// visits, until fn stops it or fails; an empty stream is ErrDocNotFound, as
-// the git adapter answers for a stream without HEAD. It ignores opts.From:
-// the snapshot service always starts at the HEAD.
+// visits, until fn stops it or fails; an empty stream is
+// domain.ErrDocNotFound, as the git adapter answers for a stream without
+// HEAD. It ignores opts.From: the snapshot service always starts at the
+// HEAD.
 //
 // Time: O(v) | Space: O(1), where v is the number of files visited.
-func (w *walkStore) WalkStreamTxs(_ context.Context, _ string, _ doc.WalkOptions, fn func(doc.TxBlob) (bool, error)) error {
+func (w *walkStore) WalkStreamTxs(_ context.Context, _ string, _ chain.WalkOptions, fn func(chain.TxBlob) (bool, error)) error {
 	if len(w.names) == 0 {
-		return doc.ErrDocNotFound
+		return domain.ErrDocNotFound
 	}
 	for i := len(w.names) - 1; i >= 0; i-- {
 		w.visits++
-		stop, err := fn(doc.TxBlob{Path: path.Join(w.stream, "tx", w.names[i]), Bytes: w.files[w.names[i]]})
+		stop, err := fn(chain.TxBlob{Path: path.Join(w.stream, "tx", w.names[i]), Bytes: w.files[w.names[i]]})
 		if err != nil || stop {
 			return err
 		}
@@ -130,12 +130,12 @@ func (w *walkStore) WalkStreamTxs(_ context.Context, _ string, _ doc.WalkOptions
 // PutTx stores the written transaction as the newest file, so the next run
 // finds it at the HEAD. It never fails and does not check
 // ExpectedStreamHead: nothing else writes the stream.
-func (w *walkStore) PutTx(_ context.Context, write doc.TxWrite) (doc.PutResult, error) {
+func (w *walkStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResult, error) {
 	w.store(write.Tx, write.TxBytes)
-	return doc.PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
+	return chain.PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
 }
 
-// ticker is a Clock that moves one nanosecond forward on every reading,
+// ticker is a chain.Clock that moves one nanosecond forward on every reading,
 // from 1.8e18 ns, so every snapshot gets a time, and so a file name in
 // walkStore, of its own, later than the seeded transactions. That is why it
 // is neither fakeClock, which stands still, nor runTestClock, which counts
@@ -155,14 +155,16 @@ func (c *ticker) Now() time.Time {
 func newLazySnapshotService(store *walkStore) *SnapshotService {
 	return NewSnapshotService(
 		"repo",
-		fakeStreamLister{streams: []string{testStream}},
-		store, store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{}, txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-		&ticker{},
-		fakeIDGen{id: "01HSNAPSHOT000000000000000"},
+		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
+		chain.Codecs{
+			Canonicalizer: canonicaljson.Canonicalizer{},
+			Encoder:       txv3.Encoder{},
+			Decoder:       txv3.Decoder{},
+			Patcher:       jsonpatch.Patcher{},
+			Hasher:        hash.SHA256{},
+			Clock:         &ticker{},
+			IDs:           fakeIDGen{id: "01HSNAPSHOT000000000000000"},
+		},
 		domain.HistoryModeAppend,
 	)
 }
@@ -284,7 +286,7 @@ func TestSnapshotReportsInvalidTxOnTheReplayedSuffix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	if len(result.Issues) != 1 || result.Issues[0].Code != IssueTxInvalid {
-		t.Fatalf("expected a %s issue, got %+v", IssueTxInvalid, result.Issues)
+	if len(result.Issues) != 1 || result.Issues[0].Code != chain.IssueTxInvalid {
+		t.Fatalf("expected a %s issue, got %+v", chain.IssueTxInvalid, result.Issues)
 	}
 }

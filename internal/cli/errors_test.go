@@ -23,7 +23,7 @@ func TestNormalizeError(t *testing.T) {
 		wantCode int
 		wantKind ErrorKind
 	}{
-		{err: docapp.ErrDocNotFound, wantCode: ExitNotFound, wantKind: KindNotFound},
+		{err: domain.ErrDocNotFound, wantCode: ExitNotFound, wantKind: KindNotFound},
 		{err: docapp.ErrTxNotFound, wantCode: ExitNotFound, wantKind: KindNotFound},
 		{err: domain.ErrHeadChanged, wantCode: ExitConflict, wantKind: KindConflict},
 		{err: domain.ErrSyncConflict, wantCode: ExitConflict, wantKind: KindConflict},

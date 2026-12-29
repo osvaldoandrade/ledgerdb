@@ -139,10 +139,10 @@ func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (
 // Errors: requireGitDir's; objectStats'.
 //
 // Time: O(n) | Space: O(d), with n and d as in objectStats.
-func (m *Maintainer) ObjectStats(ctx context.Context) (maintenanceapp.ObjectStats, error) {
+func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error) {
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
-		return maintenanceapp.ObjectStats{}, err
+		return domain.ObjectStats{}, err
 	}
 	return objectStats(ctx, gitDir)
 }
@@ -347,7 +347,7 @@ func (m *Maintainer) CheckConnectivity(ctx context.Context) (maintenanceapp.Fsck
 	return report, nil
 }
 
-// objectStatsFile is maintenance.ObjectStats as the maintenance record
+// objectStatsFile is domain.ObjectStats as the maintenance record
 // stores it. Its fields match ObjectStats one for one, in the same order, so
 // the two convert into each other.
 type objectStatsFile struct {
@@ -389,10 +389,10 @@ type maintenanceRecordJSON struct {
 // Errors: requireGitDir's; readRecord's.
 //
 // Time: O(s) | Space: O(s), with s as in readRecord.
-func (m *Maintainer) ReadRecord(_ context.Context) (maintenanceapp.Record, bool, error) {
+func (m *Maintainer) ReadRecord(_ context.Context) (domain.MaintenanceRecord, bool, error) {
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
-		return maintenanceapp.Record{}, false, err
+		return domain.MaintenanceRecord{}, false, err
 	}
 	return readRecord(gitDir)
 }
@@ -410,27 +410,27 @@ func (m *Maintainer) ReadRecord(_ context.Context) (maintenanceapp.Record, bool,
 // reader sees the old record or the new one, never a mix.
 //
 // Time: O(s) | Space: O(s), where s is the size of the file.
-func readRecord(gitDir string) (maintenanceapp.Record, bool, error) {
+func readRecord(gitDir string) (domain.MaintenanceRecord, bool, error) {
 	data, err := os.ReadFile(filepath.Join(gitDir, domain.MaintenanceRecordFile))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return maintenanceapp.Record{}, false, nil
+			return domain.MaintenanceRecord{}, false, nil
 		}
-		return maintenanceapp.Record{}, false, fmt.Errorf("read maintenance record: %w", err)
+		return domain.MaintenanceRecord{}, false, fmt.Errorf("read maintenance record: %w", err)
 	}
 	var raw maintenanceRecordJSON
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return maintenanceapp.Record{}, false, fmt.Errorf("parse maintenance record: %w", err)
+		return domain.MaintenanceRecord{}, false, fmt.Errorf("parse maintenance record: %w", err)
 	}
-	record := maintenanceapp.Record{
+	record := domain.MaintenanceRecord{
 		Version:    raw.Version,
 		Status:     raw.Status,
 		Error:      raw.Error,
 		Strategy:   raw.Strategy,
 		StartedAt:  raw.StartedAt,
 		FinishedAt: raw.FinishedAt,
-		Before:     maintenanceapp.ObjectStats(raw.Before),
-		After:      maintenanceapp.ObjectStats(raw.After),
+		Before:     domain.ObjectStats(raw.Before),
+		After:      domain.ObjectStats(raw.After),
 	}
 	if raw.Fsck != nil {
 		record.FsckRan = true
@@ -453,7 +453,7 @@ func readRecord(gitDir string) (maintenanceapp.Record, bool, error) {
 // Concurrency: two writers race and the last rename wins, whole.
 //
 // Time: O(1) | Space: O(1): the record has a bounded size.
-func (m *Maintainer) WriteRecord(_ context.Context, record maintenanceapp.Record) error {
+func (m *Maintainer) WriteRecord(_ context.Context, record domain.MaintenanceRecord) error {
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
 		return err
@@ -554,7 +554,7 @@ func requireGitDir(repoPath string) (string, error) {
 
 // objectStats walks objects/ of the git directory gitDir like `git
 // count-objects`, and also counts the bytes of the pack indexes and the
-// objects maintenance would consolidate (maintenance.ObjectStats).
+// objects maintenance would consolidate (domain.ObjectStats).
 //
 // Guarantees: a file removed while it is listed is passed over, so a write
 // or a repack running meanwhile makes the counts approximate, not an error.
@@ -564,8 +564,8 @@ func requireGitDir(repoPath string) (string, error) {
 //
 // Time: O(n) | Space: O(d), where n is the number of entries below objects/
 // and d the number of entries of its largest directory.
-func objectStats(ctx context.Context, gitDir string) (maintenanceapp.ObjectStats, error) {
-	var stats maintenanceapp.ObjectStats
+func objectStats(ctx context.Context, gitDir string) (domain.ObjectStats, error) {
+	var stats domain.ObjectStats
 	objectsDir := filepath.Join(gitDir, "objects")
 	if err := countLooseObjects(ctx, objectsDir, &stats); err != nil {
 		return stats, err
@@ -590,7 +590,7 @@ func objectStats(ctx context.Context, gitDir string) (maintenanceapp.ObjectStats
 //
 // Time: O(n) | Space: O(d), where n is the number of entries below
 // objectsDir and d the number of entries of its largest directory.
-func countLooseObjects(ctx context.Context, objectsDir string, stats *maintenanceapp.ObjectStats) error {
+func countLooseObjects(ctx context.Context, objectsDir string, stats *domain.ObjectStats) error {
 	fanout, err := os.ReadDir(objectsDir)
 	if err != nil {
 		return fmt.Errorf("read objects directory: %w", err)
@@ -639,7 +639,7 @@ func countLooseObjects(ctx context.Context, objectsDir string, stats *maintenanc
 //
 // Time: O(p) | Space: O(p), where p is the number of entries in packDir;
 // each index costs two reads of 4 bytes.
-func countPacks(packDir string, stats *maintenanceapp.ObjectStats) (int64, error) {
+func countPacks(packDir string, stats *domain.ObjectStats) (int64, error) {
 	entries, err := os.ReadDir(packDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return 0, fmt.Errorf("read pack directory: %w", err)

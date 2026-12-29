@@ -140,8 +140,9 @@ func TestCharSentinelErrorTexts(t *testing.T) {
 
 // TestCharIsStructuralTruthTable pins which errors IsStructural accepts: a
 // duplicate, a cycle and a dangling parent, bare or wrapped, and nothing
-// else. Maintenance uses it to tell "chain_invalid" from "tx_read"; a
-// refactor that moves an error into or out of the set changes issue codes.
+// else. IssueOf, with which integrity and maintenance classify a stream,
+// uses it to tell "chain_invalid" from "tx_read"; a refactor that moves an
+// error into or out of the set changes issue codes.
 func TestCharIsStructuralTruthTable(t *testing.T) {
 	cases := []struct {
 		err  error

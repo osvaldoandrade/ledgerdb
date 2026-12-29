@@ -2,60 +2,10 @@ package maintenance
 
 import (
 	"context"
-	"errors"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
-
-// Issue codes, one per way the snapshot of a stream can fail. They are keys
-// of the JSON output of `maintenance snapshot`, so their values never change.
-const (
-	// IssueHeadRead belongs to the output contract but is never produced: a
-	// HEAD that cannot be read is reported as IssueTxRead, like any other
-	// failure to read the stream.
-	IssueHeadRead = "head_read"
-	// IssueHeadMissing: the stream has no HEAD.
-	IssueHeadMissing = "head_missing"
-	// IssueTxRead: the store could not read the stream.
-	IssueTxRead = "tx_read"
-	// IssueTxMissing: the HEAD exists but the stream holds no transaction.
-	IssueTxMissing = "tx_missing"
-	// IssueTxDecode: a transaction read for the replay does not decode.
-	IssueTxDecode = "tx_decode"
-	// IssueTxInvalid: a transaction decodes but fails validation.
-	IssueTxInvalid = "tx_invalid"
-	// IssueChain: the transactions do not link into one chain (the HEAD's
-	// target or a parent is missing, a cycle, two files with one content).
-	IssueChain = "chain_invalid"
-	// IssueRehydrate: the chain links but the document cannot be rebuilt.
-	IssueRehydrate = "rehydrate_failed"
-	// IssueCanonicalize: the rebuilt document cannot be made canonical JSON.
-	IssueCanonicalize = "canonicalize_failed"
-	// IssueWriteSnapshot: the snapshot transaction could not be built or
-	// written, also when the stream moved after it was read.
-	IssueWriteSnapshot = "write_failed"
-)
-
-// loadIssueKinds names the issue of each kind of chain.Load failure, tested
-// in order; message, when set, replaces the error's text. Two errors mean "no
-// HEAD": chain.ErrStreamNotFound from a full load, and doc.ErrDocNotFound
-// from the store (a lazy walk of a stream without HEAD returns it); both
-// read "HEAD not found", as they always have. A failure of no listed kind is
-// IssueChain when chain.IsStructural says so, and IssueTxRead otherwise (see
-// loadIssue). Read-only.
-var loadIssueKinds = [...]struct {
-	kind    error
-	code    string
-	message string
-}{
-	{chain.ErrStreamNotFound, IssueHeadMissing, "HEAD not found"},
-	{doc.ErrDocNotFound, IssueHeadMissing, "HEAD not found"},
-	{chain.ErrNoTxs, IssueTxMissing, ""},
-	{chain.ErrDecode, IssueTxDecode, ""},
-	{chain.ErrInvalidTx, IssueTxInvalid, ""},
-}
 
 // SnapshotService bounds the cost of reading a document. A read replays a
 // stream from its newest transaction that carries the whole document; when
@@ -63,49 +13,44 @@ var loadIssueKinds = [...]struct {
 // transaction carrying the document at the head, and later reads start
 // there.
 //
-// Invariants: the lister and both stores are bound to repoPath too; the
-// composition root builds them from the path the driver resolved.
+// Invariants: the ports are bound to repoPath too; the composition root
+// builds them from the path the driver resolved. mode is append or amend.
 // Concurrency: the fields are set by NewSnapshotService and never change, so
 // Snapshot may run from several goroutines at once when the ports allow it.
 // Two runs that read the same HEAD never both write: each write is
 // conditional on the HEAD it read, and the second fails with
-// IssueWriteSnapshot.
+// chain.IssueWriteSnapshot.
 type SnapshotService struct {
 	repoPath      string
-	lister        StreamLister
-	readStore     ReadStore
-	writeStore    WriteStore
-	canonicalizer Canonicalizer
-	encoder       Encoder
-	decoder       Decoder
-	patcher       Patcher
-	hasher        Hasher
-	clock         Clock
-	idGen         IDGenerator
-	// historyMode is append or amend (normalized by NewSnapshotService).
-	historyMode domain.HistoryMode
+	ports         SnapshotPorts
+	canonicalizer chain.Canonicalizer
+	encoder       chain.Encoder
+	decoder       chain.Decoder
+	patcher       chain.Patcher
+	hasher        chain.Hasher
+	clock         chain.Clock
+	ids           chain.IDGenerator
+	mode          domain.HistoryMode
 }
 
 // NewSnapshotService builds a SnapshotService bound to the repository at
-// repoPath, over a lister and stores bound to the same repository. A blank
-// repoPath is kept as it is and refused by Snapshot. historyMode is the
-// history mode of the repository: in amend mode a snapshot names no parent,
-// and any value but append and amend counts as append
-// (domain.NormalizeHistoryMode).
-func NewSnapshotService(repoPath string, lister StreamLister, readStore ReadStore, writeStore WriteStore, canonicalizer Canonicalizer, encoder Encoder, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock, idGen IDGenerator, historyMode domain.HistoryMode) *SnapshotService {
+// repoPath, over ports bound to the same repository and the codecs
+// (canonicalizer, encoder, decoder, patcher, hasher, clock, ids). A blank
+// repoPath is kept as it is and refused by Snapshot. mode is the history
+// mode of the repository: in amend mode a snapshot names no parent, and any
+// value but append and amend counts as append (domain.NormalizeHistoryMode).
+func NewSnapshotService(repoPath string, ports SnapshotPorts, codecs chain.Codecs, mode domain.HistoryMode) *SnapshotService {
 	return &SnapshotService{
 		repoPath:      repoPath,
-		lister:        lister,
-		readStore:     readStore,
-		writeStore:    writeStore,
-		canonicalizer: canonicalizer,
-		encoder:       encoder,
-		decoder:       decoder,
-		patcher:       patcher,
-		hasher:        hasher,
-		clock:         clock,
-		idGen:         idGen,
-		historyMode:   domain.NormalizeHistoryMode(historyMode),
+		ports:         ports,
+		canonicalizer: codecs.Canonicalizer,
+		encoder:       codecs.Encoder,
+		decoder:       codecs.Decoder,
+		patcher:       codecs.Patcher,
+		hasher:        codecs.Hasher,
+		clock:         codecs.Clock,
+		ids:           codecs.IDs,
+		mode:          domain.NormalizeHistoryMode(mode),
 	}
 }
 
@@ -139,7 +84,7 @@ func (s *SnapshotService) Snapshot(ctx context.Context, opts SnapshotOptions) (S
 	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return SnapshotResult{}, err
 	}
-	streams, err := s.lister.ListDocStreams(ctx)
+	streams, err := s.ports.Streams.ListDocStreams(ctx)
 	if err != nil {
 		return SnapshotResult{}, err
 	}
@@ -173,7 +118,7 @@ func (s *SnapshotService) Snapshot(ctx context.Context, opts SnapshotOptions) (S
 type snapshotAction int
 
 const (
-	snapshotFailed  snapshotAction = iota // an Issue says why
+	snapshotFailed  snapshotAction = iota // a chain.Issue says why
 	snapshotSkipped                       // no snapshot needed
 	snapshotPlanned                       // a dry run would write one
 	snapshotCreated                       // one was written
@@ -186,12 +131,14 @@ const (
 // Guarantees: snapshotFailed comes with the issue that explains it, any
 // other outcome with a zero Issue. The snapshot is a MERGE carrying the
 // canonical JSON of the document at the head, with the head's collection,
-// document id and schema version, and, in append mode, the head as parent.
-// Errors: none; every failure becomes an issue with one of the Issue* codes.
+// document id and schema version, and, in append mode, the head as parent
+// (domain.NextTx).
+// Errors: none; every failure becomes an issue with one of the chain.Issue*
+// codes of SnapshotResult.Issues.
 // Concurrency: the write is conditional on the HEAD that was read
 // (ExpectedStreamHead, also in amend mode, where the snapshot names no
-// parent), so a stream that moved meanwhile fails with IssueWriteSnapshot
-// instead of losing the newer transaction.
+// parent), so a stream that moved meanwhile fails with
+// chain.IssueWriteSnapshot instead of losing the newer transaction.
 // Why only the suffix is loaded: chain.Load stops at the newest
 // self-contained transaction, lazily when the store can walk. That suffix is
 // exactly what a read replays, so its length is the cost being bounded, and
@@ -199,91 +146,58 @@ const (
 // enough patches accumulate.
 //
 // Time: O(b + k·d) | Space: O(b + d), with k, b and d as in Snapshot.
-func (s *SnapshotService) snapshotStream(ctx context.Context, streamPath string, opts SnapshotOptions) (snapshotAction, Issue) {
-	entries, err := chain.Load(ctx, doc.NewChainSource(s.readStore, streamPath), s.decoder, s.hasher, chain.LoadOptions{Validate: true})
+func (s *SnapshotService) snapshotStream(ctx context.Context, streamPath string, opts SnapshotOptions) (snapshotAction, chain.Issue) {
+	entries, err := chain.Load(ctx, chain.NewStreamSource(s.ports.Read, streamPath), s.decoder, s.hasher, chain.LoadOptions{Validate: true})
 	if err != nil {
-		return snapshotFailed, loadIssue(streamPath, err)
+		return snapshotFailed, chain.IssueOf(streamPath, err)
 	}
 	if len(entries) <= opts.Threshold {
-		return snapshotSkipped, Issue{}
+		return snapshotSkipped, chain.Issue{}
 	}
 
 	state, err := chain.Rehydrate(ctx, entries, s.patcher)
 	switch {
 	case err != nil:
-		return snapshotFailed, newIssue(streamPath, IssueRehydrate, err)
+		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueRehydrate, err.Error())
 	case state.Deleted:
-		return snapshotSkipped, Issue{}
+		return snapshotSkipped, chain.Issue{}
 	case state.Doc == nil:
-		return snapshotFailed, newIssue(streamPath, IssueRehydrate, doc.ErrDocNotFound)
+		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueRehydrate, domain.ErrDocNotFound.Error())
 	}
 	canonical, err := s.canonicalizer.Canonicalize(ctx, state.Doc)
 	if err != nil {
-		return snapshotFailed, newIssue(streamPath, IssueCanonicalize, err)
+		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueCanonicalize, err.Error())
 	}
-	txID, err := s.idGen.NewID()
+	txID, err := s.ids.NewID()
 	if err != nil {
-		return snapshotFailed, newIssue(streamPath, IssueWriteSnapshot, err)
+		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueWriteSnapshot, err.Error())
 	}
 
-	tx := domain.Transaction{
-		TxID:          txID,
-		Timestamp:     s.clock.Now().UnixNano(),
-		Collection:    state.Head.Tx.Collection,
-		DocID:         state.Head.Tx.DocID,
+	head := state.Head
+	tx := domain.NextTx(domain.Transaction{
+		Collection:    head.Tx.Collection,
+		DocID:         head.Tx.DocID,
 		Op:            domain.TxOpMerge,
 		Snapshot:      canonical,
-		SchemaVersion: state.Head.Tx.SchemaVersion,
-	}
-	if s.historyMode != domain.HistoryModeAmend {
-		tx.ParentHash = state.Head.Hash
-	}
+		SchemaVersion: head.Tx.SchemaVersion,
+	}, txID, s.clock.Now(), head.Hash, s.mode)
 	encoded, err := s.encoder.Encode(tx)
 	if err != nil {
-		return snapshotFailed, newIssue(streamPath, IssueWriteSnapshot, err)
+		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueWriteSnapshot, err.Error())
 	}
 	if opts.DryRun {
-		return snapshotPlanned, Issue{}
+		return snapshotPlanned, chain.Issue{}
 	}
-	_, err = s.writeStore.PutTx(ctx, doc.TxWrite{
+	_, err = s.ports.Write.PutTx(ctx, chain.TxWrite{
 		StreamPath:         streamPath,
 		TxBytes:            encoded,
 		TxHash:             s.hasher.SumHex(encoded),
 		Tx:                 tx,
-		ExpectedStreamHead: state.Head.Hash,
+		HistoryMode:        s.mode,
+		ExpectedStreamHead: head.Hash,
 	})
 	if err != nil {
-		return snapshotFailed, newIssue(streamPath, IssueWriteSnapshot, err)
+		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueWriteSnapshot, err.Error())
 	}
-	return snapshotCreated, Issue{}
-}
-
-// loadIssue turns a failure of chain.Load into the issue of streamPath (see
-// loadIssueKinds). Concurrency: it reads only its arguments and the
-// read-only table, so any goroutine may call it.
-//
-// Time: O(K·w + m) | Space: O(m), where K is the number of kinds, w the
-// length of err's chain of wrapped errors and m the length of its text.
-func loadIssue(streamPath string, err error) Issue {
-	for _, k := range loadIssueKinds {
-		if !errors.Is(err, k.kind) {
-			continue
-		}
-		if k.message != "" {
-			return Issue{StreamPath: streamPath, Code: k.code, Message: k.message}
-		}
-		return newIssue(streamPath, k.code, err)
-	}
-	if chain.IsStructural(err) {
-		return newIssue(streamPath, IssueChain, err)
-	}
-	return newIssue(streamPath, IssueTxRead, err)
-}
-
-// newIssue reports that the snapshot of streamPath failed with code because
-// of err. Concurrency: as loadIssue.
-//
-// Time: O(m) | Space: O(m), where m is the length of err's text.
-func newIssue(streamPath, code string, err error) Issue {
-	return Issue{StreamPath: streamPath, Code: code, Message: err.Error()}
+	return snapshotCreated, chain.Issue{}
 }

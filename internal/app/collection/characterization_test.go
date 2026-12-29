@@ -16,24 +16,15 @@ import (
 // Characterization tests of the collection use cases: `collection apply`,
 // the schema enforcement switch, and the parsing of index specs. They pin
 // what reaches the store, the order of the checks and the exact errors.
-
-// charSource is a SchemaSource that records the paths it is asked for, and
-// answers each with the scripted data and error. The fakes of this file
-// record every call, unlike those of service_test.go, because these tests
-// pin what reaches each port.
-type charSource struct {
-	data  []byte
-	err   error
-	paths []string
-}
-
-// ReadSchema records path and returns data and err.
-func (s *charSource) ReadSchema(_ context.Context, path string) ([]byte, error) {
-	s.paths = append(s.paths, path)
-	return s.data, s.err
-}
+// The use case takes the schema as bytes: the schema path and the reading of
+// the file it names belong to the CLI (internal/cli/cmd_collection.go
+// applySchema, schema_file.go readSchema), and the assertions about them
+// moved there with that code, to internal/cli/cmd_collection_test.go; each
+// test below says which of its assertions went.
 
 // charValidator is a SchemaValidator that records the schemas it is given.
+// The fakes of this file record every call, unlike those of service_test.go,
+// because these tests pin what reaches each port.
 type charValidator struct {
 	err     error
 	schemas []string
@@ -103,14 +94,15 @@ func charAbs(t *testing.T, path string) string {
 	return abs
 }
 
-// TestCharCollectionErrorTexts pins the text of the exported errors, which
-// the CLI prints and maps to exit codes.
+// TestCharCollectionErrorTexts pins the text of the exported errors, and of
+// domain.ErrInvalidCollectionName, which the use cases return for an
+// invalid name, as the CLI prints them and maps them to exit codes.
 func TestCharCollectionErrorTexts(t *testing.T) {
 	for err, want := range map[error]string{
-		ErrCollectionRequired:    "collection name is required",
-		ErrSchemaPathRequired:    "schema path is required",
-		ErrInvalidCollectionName: "invalid collection name",
-		ErrSchemaInvalidJSON:     "schema is not valid JSON",
+		ErrCollectionRequired:           "collection name is required",
+		ErrSchemaPathRequired:           "schema path is required",
+		domain.ErrInvalidCollectionName: "invalid collection name",
+		ErrSchemaInvalidJSON:            "schema is not valid JSON",
 	} {
 		if err.Error() != want {
 			t.Errorf("error text %q, want %q", err.Error(), want)
@@ -119,61 +111,72 @@ func TestCharCollectionErrorTexts(t *testing.T) {
 }
 
 // TestCharApplyArgumentChecks pins the checks `collection apply` runs
-// before it reads anything, their order and their errors: the collection
-// (trimmed; required, then a valid name), the schema path (trimmed;
-// required), the repository path the service is bound to (a driver binds a
-// blank path as it is). Neither the schema source, nor the validator, nor
-// the store is reached.
+// before it looks at the schema, their order and their errors: the
+// collection (trimmed; required, then a valid name), then the repository
+// path the service is bound to (a driver binds a blank path as it is).
+// Neither the validator nor the store is reached. The rows with a blank
+// schema, which the JSON check would refuse, pin that both checks come
+// before that one too.
+//
+// The schema path, which the use case checked between the collection and
+// the repository path while it read the file itself, is the CLI's now. The
+// rows that expected ErrSchemaPathRequired, ("repo", "users", ""),
+// ("repo", "users", "  ") and ("", "users", ""), moved to
+// TestApplySchemaArgumentChecks in internal/cli/cmd_collection_test.go, and
+// so did the claim that the schema source is not reached. The rows of a
+// blank or invalid collection with a blank path are there too, and here,
+// where a blank schema stands for the blank path.
 func TestCharApplyArgumentChecks(t *testing.T) {
 	for _, tc := range []struct {
-		repo, collection, schemaPath string
-		want                         error
+		repo, collection, schema string
+		want                     error
 	}{
-		{"repo", "", "schema.json", ErrCollectionRequired},
-		{"repo", " \t", "schema.json", ErrCollectionRequired},
-		{"repo", "a/b", "schema.json", ErrInvalidCollectionName},
-		{"repo", "..", "schema.json", ErrInvalidCollectionName},
-		{"repo", "users", "", ErrSchemaPathRequired},
-		{"repo", "users", "  ", ErrSchemaPathRequired},
-		{"", "users", "schema.json", domain.ErrRepoPathRequired},
-		{"  ", "users", "schema.json", domain.ErrRepoPathRequired},
+		{"repo", "", `{}`, ErrCollectionRequired},
+		{"repo", " \t", `{}`, ErrCollectionRequired},
+		{"repo", "a/b", `{}`, domain.ErrInvalidCollectionName},
+		{"repo", "..", `{}`, domain.ErrInvalidCollectionName},
+		{"", "users", `{}`, domain.ErrRepoPathRequired},
+		{"  ", "users", `{}`, domain.ErrRepoPathRequired},
 		{"", "", "", ErrCollectionRequired},
-		{"", "a/b", "", ErrInvalidCollectionName},
-		{"", "users", "", ErrSchemaPathRequired},
+		{"", "a/b", "", domain.ErrInvalidCollectionName},
+		// The repository path comes before the JSON check.
+		{"", "users", "", domain.ErrRepoPathRequired},
 	} {
-		source, validator, store := &charSource{data: []byte(`{}`)}, &charValidator{}, &charStore{}
-		err := NewService(tc.repo, store, source, validator).Apply(context.Background(), tc.collection, tc.schemaPath, nil)
+		validator, store := &charValidator{}, &charStore{}
+		err := NewService(tc.repo, store, Options{Validator: validator}).Apply(context.Background(), tc.collection, []byte(tc.schema), nil)
 		if err != tc.want {
-			t.Errorf("Apply(repo %q, collection %q, schema %q) = %v, want %v", tc.repo, tc.collection, tc.schemaPath, err, tc.want)
+			t.Errorf("Apply(repo %q, collection %q, schema %q) = %v, want %v", tc.repo, tc.collection, tc.schema, err, tc.want)
 		}
-		if len(source.paths)+len(validator.schemas)+len(store.writes) != 0 {
-			t.Errorf("Apply(repo %q, collection %q, schema %q) reached a port", tc.repo, tc.collection, tc.schemaPath)
+		if len(validator.schemas)+len(store.writes) != 0 {
+			t.Errorf("Apply(repo %q, collection %q, schema %q) reached a port", tc.repo, tc.collection, tc.schema)
 		}
 	}
 }
 
 // TestCharApplyWritesTheSchemaAsRead pins what a successful apply hands to
-// its ports: the schema source gets the trimmed schema path, which it
-// resolves itself (the file system adapter's tests pin that); the validator
-// and the store get the schema with the surrounding whitespace removed and
-// nothing else changed (the order of keys and the inner spacing are the
-// author's); the store, bound to the repository, gets the trimmed
-// collection, and the index specs normalised and sorted by name, as an
-// empty list rather than nil when there are none. The schema bytes end up in
-// the repository, so a refactor that re-encodes them changes what is
-// committed. The service is bound to the absolute path a driver gives.
+// its ports: the validator and the store get the schema with the
+// surrounding whitespace removed and nothing else changed (the order of
+// keys and the inner spacing are the author's); the store, bound to the
+// repository, gets the trimmed collection, and the index specs normalised
+// and sorted by name, as an empty list rather than nil when there are none.
+// The schema bytes end up in the repository, so a refactor that re-encodes
+// them changes what is committed. The service is bound to the absolute path
+// a driver gives.
+//
+// What the schema source was given, the trimmed schema path (an absolute
+// one kept as it is), is the CLI's to pin now that it reads the file:
+// TestApplySchemaReadsTheTrimmedPath in internal/cli/cmd_collection_test.go
+// replaces those two assertions, and readSchema's tests pin how a path is
+// resolved.
 func TestCharApplyWritesTheSchemaAsRead(t *testing.T) {
 	const written = "{ \"type\": \"object\",\n  \"required\": [\"z\", \"a\"] }"
-	source, validator, store := &charSource{data: []byte("\n\t" + written + " \r\n")}, &charValidator{}, &charStore{}
-	err := NewService(charAbs(t, "the/repo"), store, source, validator).Apply(context.Background(), " users ", " schemas/users.json ", []domain.IndexSpec{
+	validator, store := &charValidator{}, &charStore{}
+	err := NewService(charAbs(t, "the/repo"), store, Options{Validator: validator}).Apply(context.Background(), " users ", []byte("\n\t"+written+" \r\n"), []domain.IndexSpec{
 		{Name: "by_org", Fields: []string{"org", "status"}},
 		{Fields: []string{" email "}, Unique: true},
 	})
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
-	}
-	if want := []string{"schemas/users.json"}; !reflect.DeepEqual(source.paths, want) {
-		t.Fatalf("schema read from %q, want %q", source.paths, want)
 	}
 	if want := []string{written}; !reflect.DeepEqual(validator.schemas, want) {
 		t.Fatalf("validator saw %q, want %q", validator.schemas, want)
@@ -186,33 +189,33 @@ func TestCharApplyWritesTheSchemaAsRead(t *testing.T) {
 		t.Fatalf("store writes:\n got %+v\nwant %+v", store.writes, want)
 	}
 
-	// No indexes: an empty list, not nil. An absolute schema path is kept.
-	absSchema := charAbs(t, "elsewhere/schema.json")
-	source, store = &charSource{data: []byte(`{}`)}, &charStore{}
-	if err := NewService("repo", store, source, nil).Apply(context.Background(), "users", absSchema, nil); err != nil {
+	// No indexes: an empty list, not nil.
+	store = &charStore{}
+	if err := NewService("repo", store, Options{}).Apply(context.Background(), "users", []byte(`{}`), nil); err != nil {
 		t.Fatalf("Apply without validator: %v", err)
 	}
-	if len(store.writes) != 1 || store.writes[0].indexes == nil || len(store.writes[0].indexes) != 0 || !reflect.DeepEqual(source.paths, []string{absSchema}) {
-		t.Fatalf("store writes %+v, schema read from %q", store.writes, source.paths)
+	if len(store.writes) != 1 || store.writes[0].indexes == nil || len(store.writes[0].indexes) != 0 {
+		t.Fatalf("store writes %+v", store.writes)
 	}
 }
 
-// TestCharApplySchemaMustBeJSON pins the service's own check of the schema
-// file: empty, blank or syntactically invalid content is
-// ErrSchemaInvalidJSON, before the validator is asked. Any valid JSON value
-// passes this check; whether it is a JSON Schema is the validator's
-// business, and without a validator it is stored as it is.
+// TestCharApplySchemaMustBeJSON pins the service's own check of the schema,
+// the content of the file --schema names or the schema a migration holds:
+// empty, blank or syntactically invalid content is ErrSchemaInvalidJSON,
+// before the validator is asked. Any valid JSON value passes this check;
+// whether it is a JSON Schema is the validator's business, and without a
+// validator it is stored as it is.
 func TestCharApplySchemaMustBeJSON(t *testing.T) {
 	for _, content := range []string{"", " \n\t", "{", `{'type':'object'}`, `{} {}`, `{"type":"object"},`, "\ufeff{}"} {
-		source, validator, store := &charSource{data: []byte(content)}, &charValidator{}, &charStore{}
-		err := NewService("repo", store, source, validator).Apply(context.Background(), "users", "schema.json", nil)
+		validator, store := &charValidator{}, &charStore{}
+		err := NewService("repo", store, Options{Validator: validator}).Apply(context.Background(), "users", []byte(content), nil)
 		if err != ErrSchemaInvalidJSON || len(validator.schemas) != 0 || len(store.writes) != 0 {
 			t.Errorf("schema %q: Apply = %v (validator calls %d, writes %d)", content, err, len(validator.schemas), len(store.writes))
 		}
 	}
 	for _, content := range []string{`{}`, `true`, `null`, `42`, `"text"`, `[]`} {
 		store := &charStore{}
-		if err := NewService("repo", store, &charSource{data: []byte(content)}, nil).Apply(context.Background(), "users", "schema.json", nil); err != nil {
+		if err := NewService("repo", store, Options{}).Apply(context.Background(), "users", []byte(content), nil); err != nil {
 			t.Errorf("schema %q without a validator: %v", content, err)
 		}
 		if len(store.writes) != 1 || store.writes[0].schema != content {
@@ -221,17 +224,24 @@ func TestCharApplySchemaMustBeJSON(t *testing.T) {
 	}
 }
 
-// TestCharApplyErrorPrecedence pins the error of an apply for every port
-// that can fail and which is reported first: the schema source, the JSON
-// check, the validator, the index specs ("index[N]: ..." with the position
-// in the list given), the store. Every port's error comes back as it is,
-// and nothing is written unless all of them passed.
+// TestCharApplyErrorPrecedence pins the error of an apply for every check
+// and port that can fail and which is reported first: the JSON check, the
+// validator, the index specs ("index[N]: ..." with the position in the list
+// given), the store. Every port's error comes back as it is, and nothing is
+// written unless all of them passed.
+//
+// The schema source, which failed before all of them in the row
+// "everything", went to the CLI with the reading of the file:
+// TestApplySchemaReadErrorComesFirst in internal/cli/cmd_collection_test.go
+// replaces that row, a read error before the JSON check and nothing
+// written. Here the JSON check is the first, so the row "from the JSON
+// check on" is the one where everything fails.
 func TestCharApplyErrorPrecedence(t *testing.T) {
-	errRead, errSchema, errWrite := errors.New("no such file"), errors.New("not a schema"), errors.New("write failed")
+	errSchema, errWrite := errors.New("not a schema"), errors.New("write failed")
 	badIndexes := []domain.IndexSpec{{Name: "ok", Fields: []string{"a"}}, {Name: "empty", Fields: []string{" "}}}
 	for _, tc := range []struct {
 		name      string
-		source    charSource
+		schema    string
 		validator charValidator
 		indexes   []domain.IndexSpec
 		storeErr  error
@@ -239,14 +249,13 @@ func TestCharApplyErrorPrecedence(t *testing.T) {
 		wantText  string
 		wantWrite bool
 	}{
-		{"everything", charSource{data: []byte("{"), err: errRead}, charValidator{err: errSchema}, badIndexes, errWrite, errRead, "no such file", false},
-		{"from the JSON check on", charSource{data: []byte("{")}, charValidator{err: errSchema}, badIndexes, errWrite, ErrSchemaInvalidJSON, "schema is not valid JSON", false},
-		{"from the validator on", charSource{data: []byte("{}")}, charValidator{err: errSchema}, badIndexes, errWrite, errSchema, "not a schema", false},
-		{"from the indexes on", charSource{data: []byte("{}")}, charValidator{}, badIndexes, errWrite, nil, "index[1]: at least one field is required", false},
-		{"the store", charSource{data: []byte("{}")}, charValidator{}, nil, errWrite, errWrite, "write failed", true},
+		{"from the JSON check on", "{", charValidator{err: errSchema}, badIndexes, errWrite, ErrSchemaInvalidJSON, "schema is not valid JSON", false},
+		{"from the validator on", "{}", charValidator{err: errSchema}, badIndexes, errWrite, errSchema, "not a schema", false},
+		{"from the indexes on", "{}", charValidator{}, badIndexes, errWrite, nil, "index[1]: at least one field is required", false},
+		{"the store", "{}", charValidator{}, nil, errWrite, errWrite, "write failed", true},
 	} {
-		source, validator, store := tc.source, tc.validator, &charStore{err: tc.storeErr}
-		err := NewService("repo", store, &source, &validator).Apply(context.Background(), "users", "schema.json", tc.indexes)
+		validator, store := tc.validator, &charStore{err: tc.storeErr}
+		err := NewService("repo", store, Options{Validator: &validator}).Apply(context.Background(), "users", []byte(tc.schema), tc.indexes)
 		if err == nil || err.Error() != tc.wantText || (tc.want != nil && err != tc.want) {
 			t.Errorf("%s: Apply = %v, want %q", tc.name, err, tc.wantText)
 		}
@@ -257,17 +266,18 @@ func TestCharApplyErrorPrecedence(t *testing.T) {
 }
 
 // TestCharSetSchemaEnforcement pins the switch behind `collection apply
-// --enforce-schema`: after the same argument checks as apply (without a
-// schema path) it reads the collection's policy from the store it is given,
-// sets the one flag and writes the policy back, also when the flag already
-// had that value. It does not look for a schema: its comment requires one,
-// but neither it nor the git store checks, since the CLI calls it right
-// after the apply that wrote one. The errors of the store come back as they
-// are. The service is bound to the absolute path a driver gives, and the
-// policy store to the same repository.
+// --enforce-schema`, PolicyService: after the same argument checks as apply
+// it reads the collection's policy from its store, sets the one flag and
+// writes the policy back, also when the flag already had that value. It
+// does not look for a schema: its comment requires one, but neither it nor
+// the git store checks, since the CLI calls it right after the apply that
+// wrote one. The errors of the store come back as they are. The service is
+// bound to the absolute path a driver gives, and the policy store to the
+// same repository; the store is the service's port, so each store gets a
+// service of its own.
 func TestCharSetSchemaEnforcement(t *testing.T) {
 	ctx := context.Background()
-	service := NewService(charAbs(t, "the/repo"), nil, nil, nil)
+	repo := charAbs(t, "the/repo")
 
 	for _, tc := range []struct {
 		start   bool
@@ -280,7 +290,7 @@ func TestCharSetSchemaEnforcement(t *testing.T) {
 		{false, false, []string{"read users", "write users {EnforceSchema:false}"}},
 	} {
 		policies := &charPolicies{policy: domain.CollectionPolicy{EnforceSchema: tc.start}}
-		if err := service.SetSchemaEnforcement(ctx, policies, " users ", tc.enforce); err != nil {
+		if err := NewPolicyService(repo, policies).SetSchemaEnforcement(ctx, " users ", tc.enforce); err != nil {
 			t.Fatalf("SetSchemaEnforcement(%v -> %v): %v", tc.start, tc.enforce, err)
 		}
 		if !reflect.DeepEqual(policies.log, tc.wantLog) {
@@ -294,23 +304,23 @@ func TestCharSetSchemaEnforcement(t *testing.T) {
 	}{
 		{"repo", "", ErrCollectionRequired},
 		{"repo", "  ", ErrCollectionRequired},
-		{"repo", "a/b", ErrInvalidCollectionName},
+		{"repo", "a/b", domain.ErrInvalidCollectionName},
 		{"", "users", domain.ErrRepoPathRequired},
 		{"", "", ErrCollectionRequired},
 	} {
 		policies := &charPolicies{}
-		if err := NewService(tc.repo, nil, nil, nil).SetSchemaEnforcement(ctx, policies, tc.collection, true); err != tc.want || len(policies.log) != 0 {
+		if err := NewPolicyService(tc.repo, policies).SetSchemaEnforcement(ctx, tc.collection, true); err != tc.want || len(policies.log) != 0 {
 			t.Errorf("SetSchemaEnforcement(repo %q, collection %q) = %v (calls %q), want %v", tc.repo, tc.collection, err, policies.log, tc.want)
 		}
 	}
 
 	errRead, errWrite := errors.New("collection has no schema"), errors.New("write failed")
 	policies := &charPolicies{readErr: errRead, writeErr: errWrite}
-	if err := service.SetSchemaEnforcement(ctx, policies, "users", true); err != errRead || len(policies.log) != 1 {
+	if err := NewPolicyService(repo, policies).SetSchemaEnforcement(ctx, "users", true); err != errRead || len(policies.log) != 1 {
 		t.Fatalf("a failed read = %v (calls %q)", err, policies.log)
 	}
 	policies = &charPolicies{writeErr: errWrite}
-	if err := service.SetSchemaEnforcement(ctx, policies, "users", true); err != errWrite || len(policies.log) != 2 {
+	if err := NewPolicyService(repo, policies).SetSchemaEnforcement(ctx, "users", true); err != errWrite || len(policies.log) != 2 {
 		t.Fatalf("a failed write = %v (calls %q)", err, policies.log)
 	}
 }

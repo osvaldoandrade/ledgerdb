@@ -5,8 +5,9 @@
 // behind `ledgerdb diff`, lists per collection the documents added, changed
 // and removed between two refs.
 //
-// Invariants: both only read, through the ports of ports.go, which the git
-// adapter (internal/infra/gitrepo) and the TxV3 codec implement; they write
+// Invariants: both only read, through the stores of ports.go, which the git
+// adapter (internal/infra/gitrepo) implements, and the decoder of a
+// chain.Codecs (the TxV3 codec); they write
 // nothing and take no lock of their own. Each asks its ports in a fixed
 // order, returns their errors unchanged and its own sentinels (errors.go)
 // unwrapped, so the CLI prints the adapter's text and maps the sentinels to

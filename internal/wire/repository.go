@@ -8,7 +8,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // LoadManifest implements cli.Repository: the manifest of the repository of
@@ -29,12 +28,12 @@ func (p *Process) LoadManifest(ctx context.Context, cfg cli.Config, given string
 }
 
 // InitService implements cli.Repository: `ledgerdb init` of the repository
-// of cfg, on a store of cfg, which stamps db.yaml with the time of the
-// clock.
+// of cfg, on a store of cfg, which stamps db.yaml with the time of the clock
+// of the process.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) InitService(cfg cli.Config) *repoapp.InitService {
-	return repoapp.NewInitService(cfg.RepoPath, p.repo(cfg).Store, platform.RealClock{})
+	return repoapp.NewInitService(cfg.RepoPath, repoapp.InitPorts{Store: p.repo(cfg).Store, Clock: p.Codecs.Clock})
 }
 
 // CloneService implements cli.Repository: `ledgerdb clone`, through the git

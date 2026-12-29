@@ -15,7 +15,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -159,10 +159,10 @@ func charAmendSteps(trees [3]string, packObjects int) []charWriteStep {
 //
 // Time: O(u) | Space: O(u), where u is the cost of the use case: one write
 // through the store, or for a snapshot a pass over every stream.
-func (w *charWriter) run(t *testing.T, op string, n int) doc.PutResult {
+func (w *charWriter) run(t *testing.T, op string, n int) chain.PutResult {
 	t.Helper()
 	w.at(n)
-	var result doc.PutResult
+	var result chain.PutResult
 	var err error
 	switch op {
 	case "put":
@@ -280,7 +280,7 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 				run.checkRefs(t, step, main)
 				run.tip = main.hash.String()
 				if step.op != "snapshot" {
-					want := doc.PutResult{CommitHash: run.tip, TxHash: txHash, TxID: charTxID(run.txs)}
+					want := chain.PutResult{CommitHash: run.tip, TxHash: txHash, TxID: charTxID(run.txs)}
 					if result != want {
 						t.Fatalf("%s: result %+v, want %+v", step.op, result, want)
 					}
@@ -693,7 +693,7 @@ func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 	raw := []byte("not a transaction")
-	result, err := store.PutTx(ctx, doc.TxWrite{
+	result, err := store.PutTx(ctx, chain.TxWrite{
 		StreamPath: `./documents\raw\DOC_x`,
 		TxBytes:    raw,
 		TxHash:     "not-the-hash",
@@ -705,7 +705,7 @@ func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 		t.Fatalf("PutTx: %v", err)
 	}
 	main := charReadMain(t, repo)
-	if want := (doc.PutResult{CommitHash: main.hash.String(), TxHash: "not-the-hash", TxID: ""}); result != want {
+	if want := (chain.PutResult{CommitHash: main.hash.String(), TxHash: "not-the-hash", TxID: ""}); result != want {
 		t.Fatalf("result %+v, want %+v", result, want)
 	}
 	charEqualStrings(t, "root tree", main.roots, []string{"0040000 documents"})

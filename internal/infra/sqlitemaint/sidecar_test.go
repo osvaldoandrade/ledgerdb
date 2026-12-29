@@ -159,3 +159,89 @@ func TestSidecarRejectsAmbiguousPaths(t *testing.T) {
 		t.Fatal("paths with '?' would be split by the driver and must be rejected")
 	}
 }
+
+// closedWALSidecar creates a sidecar at path in WAL mode whose state row
+// records lastCommit, and closes it, so that nobody has it open and it has
+// no -wal or -shm file. It fails the test on any error.
+//
+// Time: O(1) | Space: O(1): a fixed number of statements.
+func closedWALSidecar(t *testing.T, path, lastCommit string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for _, stmt := range []string{
+		"PRAGMA journal_mode = WAL",
+		"CREATE TABLE ledger_index_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_commit TEXT NOT NULL, last_state_tree TEXT NOT NULL DEFAULT '')",
+		"INSERT INTO ledger_index_state (id, last_commit, last_state_tree) VALUES (1, '" + lastCommit + "', '')",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// TestSidecarOpensTheFileItsPathNames checks that '#', '%' and spaces in the
+// path, which the open string percent-encodes, name the sidecar itself:
+// IndexHead reads its commit and Maintain checkpoints it.
+func TestSidecarOpensTheFileItsPathNames(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "side car #%")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "index.db")
+	closedWALSidecar(t, path, "abc")
+	head, err := New().IndexHead(context.Background(), path)
+	if err != nil || !head.Exists || head.LastCommit != "abc" {
+		t.Fatalf("IndexHead = %+v, %v; want the commit abc", head, err)
+	}
+	report, err := New().Maintain(context.Background(), path)
+	if err != nil || report.Skipped || !report.Optimized || report.LogFrames != 0 {
+		t.Fatalf("Maintain = %+v, %v", report, err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(dir)); err != nil || len(entries) != 1 {
+		t.Fatalf("a file appeared next to the sidecar's directory: %v (%v)", entries, err)
+	}
+}
+
+// TestIndexHeadLeavesNoWALFilesBehind checks that probing a WAL sidecar that
+// nobody else has open leaves no -wal or -shm file behind. A read-only
+// (mode=ro) connection could not remove them, and files left by doctor run
+// as another user would break the next sync.
+func TestIndexHeadLeavesNoWALFilesBehind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	closedWALSidecar(t, path, "abc")
+	if head, err := New().IndexHead(context.Background(), path); err != nil || head.LastCommit != "abc" {
+		t.Fatalf("IndexHead = %+v, %v", head, err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
+		t.Fatalf("IndexHead left %v in the sidecar's directory (%v)", entries, err)
+	}
+}
+
+// TestOpenNeverCreatesTheDatabase checks the case the existence check of
+// Maintain and IndexHead cannot cover: a sidecar deleted between the check
+// and the open. The connection must fail on the missing file instead of
+// creating an empty database there, which a desktop consumer would take
+// for a sidecar.
+func TestOpenNeverCreatesTheDatabase(t *testing.T) {
+	for _, queryOnly := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "index.db")
+		db, err := open(path, queryOnly)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		_, err = db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		_ = db.Close()
+		if err == nil {
+			t.Errorf("query-only %v: a statement on a missing sidecar succeeded", queryOnly)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("query-only %v: the missing sidecar was created (stat error %v)", queryOnly, err)
+		}
+	}
+}

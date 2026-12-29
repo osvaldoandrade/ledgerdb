@@ -88,7 +88,7 @@ func TestCharacterizationIndexWatch(t *testing.T) {
 // (exit 4), and --auto-rebuild resets the sidecar and says "Reset: true".
 //
 // The sync learns the indexes of a collection through the reader the
-// composition root attaches (SyncService.WithIndexSpecReader, in
+// composition root builds it with (indexapp.Options.IndexSpecs, in
 // Index.IndexSync), and whether it may reset from a flag and from the
 // history mode of the manifest: three inputs that travel through the
 // wiring.

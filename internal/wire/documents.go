@@ -68,13 +68,20 @@ func (p *Process) LogService(cfg cli.Config) *docapp.LogService {
 }
 
 // CollectionService implements cli.Collections: `collection apply` of the
-// repository of cfg, on a store of cfg, which is also the policy store of
-// its --enforce-schema.
+// repository of cfg, on a store of cfg (see collectionService).
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) CollectionService(cfg cli.Config) (*collectionapp.Service, collectionapp.PolicyStore) {
-	store := p.repo(cfg).Store
-	return collectionService(cfg.RepoPath, store), store
+func (p *Process) CollectionService(cfg cli.Config) *collectionapp.Service {
+	return collectionService(cfg.RepoPath, p.repo(cfg).Store)
+}
+
+// PolicyService implements cli.Collections: the schema enforcement switch of
+// `collection apply --enforce-schema` of the repository of cfg, on a store of
+// cfg, which keeps the policies of its collections.
+//
+// Time: O(1) | Space: O(1).
+func (p *Process) PolicyService(cfg cli.Config) *collectionapp.PolicyService {
+	return collectionapp.NewPolicyService(cfg.RepoPath, p.repo(cfg).Store)
 }
 
 // MigrateService implements cli.Collections: the migrations of the
@@ -85,16 +92,19 @@ func (p *Process) CollectionService(cfg cli.Config) (*collectionapp.Service, col
 // Time: O(1) | Space: O(1).
 func (p *Process) MigrateService(cfg cli.Config) *migrateapp.Service {
 	store := p.repo(cfg).Store
-	return migrateapp.NewService(cfg.RepoPath, collectionService(cfg.RepoPath, store), store,
-		filesystem.MigrationFiles{RepoPath: cfg.RepoPath})
+	return migrateapp.NewService(cfg.RepoPath, migrateapp.Ports{
+		Applier:  collectionService(cfg.RepoPath, store),
+		Manifest: store,
+		Files:    filesystem.MigrationFiles{RepoPath: cfg.RepoPath},
+	})
 }
 
 // collectionService returns the collection use case of the repository at
-// repoPath, on store, bound to the same repository: it reads a schema from
-// its file and checks that it compiles before storing it. Both collection
-// apply and every migration build it.
+// repoPath, on store, bound to the same repository: it checks that a schema
+// compiles before storing it. Both collection apply and every migration
+// build it.
 //
 // Time: O(1) | Space: O(1).
 func collectionService(repoPath string, store *gitrepo.Store) *collectionapp.Service {
-	return collectionapp.NewService(repoPath, store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
+	return collectionapp.NewService(repoPath, store, collectionapp.Options{Validator: schema.JSONSchemaValidator{}})
 }

@@ -1,11 +1,11 @@
 // Package migrate_test tests the migration use case from outside, the way
 // the CLI uses it: the service is built with the real file adapter,
-// internal/infra/filesystem.MigrationFiles, so the migration files, the
-// migrations directory and the temporary schema files are real, while the
-// manifest store and the collection applier are fakes that record what they
-// are asked. Being outside, the tests see only the exported API, as a
-// caller does; discoverMigrations, the one unexported function they check,
-// reaches them through export_test.go.
+// internal/infra/filesystem.MigrationFiles, so the migration files and the
+// migrations directory are real, while the manifest store and the
+// collection applier are fakes that record what they are asked. Being
+// outside, the tests see only the exported API, as a caller does;
+// discoverMigrations, the one unexported function they check, reaches them
+// through export_test.go.
 package migrate_test
 
 import (
@@ -22,7 +22,7 @@ import (
 
 // fakeApplier is a CollectionApplier that records the collection and a copy
 // of the index specs of every call and returns err. Unlike charApplier of
-// characterization_test.go, it never reads the schema file.
+// characterization_test.go, it does not record the schema.
 type fakeApplier struct {
 	calls []applyCall
 	err   error
@@ -35,7 +35,7 @@ type applyCall struct {
 }
 
 // Apply records the call and returns err.
-func (f *fakeApplier) Apply(_ context.Context, collection, _ string, indexes []domain.IndexSpec) error {
+func (f *fakeApplier) Apply(_ context.Context, collection string, _ []byte, indexes []domain.IndexSpec) error {
 	f.calls = append(f.calls, applyCall{collection: collection, indexes: append([]domain.IndexSpec(nil), indexes...)})
 	return f.err
 }
@@ -81,7 +81,7 @@ func TestStatusReportsApplyAndPending(t *testing.T) {
 	writeMigration(t, filepath.Join(repo, "migrations"), "0002_orders.json", `{"collection":"orders","schema":{"type":"object"}}`)
 
 	manifest := &fakeManifest{manifest: domain.Manifest{AppliedMigrations: []string{"0001_users"}}}
-	svc := migrate.NewService(repo, &fakeApplier{}, manifest, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Status(context.Background())
 	if err != nil {
@@ -106,7 +106,7 @@ func TestApplyRunsInOrderAndUpdatesManifest(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{})
 	if err != nil {
@@ -138,7 +138,7 @@ func TestApplyIdempotent(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{manifest: domain.Manifest{AppliedMigrations: []string{"0001_users"}}}
-	svc := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{})
 	if err != nil {
@@ -160,7 +160,7 @@ func TestApplyDryRunDoesNotMutate(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{DryRun: true})
 	if err != nil {
@@ -187,7 +187,7 @@ func TestApplyTargetTruncates(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{Target: 2})
 	if err != nil {
@@ -207,7 +207,7 @@ func TestApplyRejectsUnknownTarget(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_a.json", `{"collection":"a","schema":{"type":"object"}}`)
 
-	svc := migrate.NewService(repo, &fakeApplier{}, &fakeManifest{}, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
 	_, err := svc.Apply(context.Background(), migrate.ApplyOptions{Target: 99})
 	if !errors.Is(err, migrate.ErrTargetNotFound) {
 		t.Fatalf("expected migrate.ErrTargetNotFound, got %v", err)
@@ -221,7 +221,7 @@ func TestDiscoverRejectsInvalidFilenames(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "bogus.json", `{}`)
 
-	svc := migrate.NewService(repo, &fakeApplier{}, &fakeManifest{}, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
 	_, err := svc.Status(context.Background())
 	if !errors.Is(err, migrate.ErrInvalidMigrationName) {
 		t.Fatalf("expected migrate.ErrInvalidMigrationName, got %v", err)
@@ -232,7 +232,7 @@ func TestDiscoverRejectsInvalidFilenames(t *testing.T) {
 // migrations/ has nothing applied and nothing pending, rather than an error.
 func TestStatusOnMissingMigrationsDir(t *testing.T) {
 	repo := t.TempDir()
-	svc := migrate.NewService(repo, &fakeApplier{}, &fakeManifest{}, filesystem.MigrationFiles{RepoPath: repo})
+	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Status(context.Background())
 	if err != nil {

@@ -12,13 +12,12 @@ import (
 	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // compareState returns "" when the state/ entry agrees with the head state
 // rebuilt from the stream, or a description of the difference, which a deep
-// verify reports as an IssueStateMismatch.
+// verify reports as a chain.IssueStateMismatch.
 //
 // The comparison is semantic: state snapshots are canonicalized while a
 // rebuilt document is the raw output of JSON patches, so key order,
@@ -35,7 +34,7 @@ import (
 //
 // Time: O(t + d) | Space: O(t + d), where t is the size of the state
 // transaction and d the size of the documents compared.
-func compareState(decoder Decoder, stateBlob doc.TxBlob, head chain.State) string {
+func compareState(decoder chain.Decoder, stateBlob chain.TxBlob, head chain.State) string {
 	stateTx, err := decoder.Decode(stateBlob.Bytes)
 	if err != nil {
 		return fmt.Sprintf("decode state %s: %v", stateBlob.Path, err)

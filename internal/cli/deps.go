@@ -16,6 +16,7 @@ import (
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
+	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -131,10 +132,12 @@ type Documents interface {
 
 // Collections is what collection apply and the migrate commands need.
 type Collections interface {
-	// CollectionService returns the collection use case and the policy
-	// store that its schema enforcement switch writes to, both on the
-	// store of cfg.
-	CollectionService(cfg Config) (*collectionapp.Service, collectionapp.PolicyStore)
+	// CollectionService returns `collection apply` of the repository of
+	// cfg, on its store.
+	CollectionService(cfg Config) *collectionapp.Service
+	// PolicyService returns the schema enforcement switch of `collection
+	// apply --enforce-schema` of the repository of cfg, on its store.
+	PolicyService(cfg Config) *collectionapp.PolicyService
 	// MigrateService returns the migrations of the repository of cfg, which
 	// apply collections on its store and record the applied ones in
 	// db.yaml.
@@ -145,11 +148,13 @@ type Collections interface {
 // index watch, with the telemetry of the watch, and query explain.
 type Index interface {
 	// IndexSync opens the sidecar at db, creating it, with relaxed SQLite
-	// durability when fast, and returns the sync use case that fills it
-	// from the repository of cfg, and the sidecar, to close once the sync
-	// is done. Opening the sidecar does not consult ctx: SQLite's busy
-	// timeout bounds its wait.
-	IndexSync(ctx context.Context, cfg Config, db string, fast bool) (*indexapp.SyncService, io.Closer, error)
+	// durability when fast, and returns a constructor of the sync use case
+	// that fills it from the repository of cfg and reports to the observer
+	// it is given (nil: nothing), and the sidecar, to close once the syncs
+	// are done. A command calls the constructor once its observers exist,
+	// after the sidecar opened. Opening the sidecar does not consult ctx:
+	// SQLite's busy timeout bounds its wait.
+	IndexSync(ctx context.Context, cfg Config, db string, fast bool) (func(indexapp.Observer) *indexapp.SyncService, io.Closer, error)
 	// ServeMetrics registers the index metrics and serves them on /metrics
 	// at addr ("auto" is 127.0.0.1:9090; a host other than a loopback one
 	// only with allowPublic) until stop is called or ctx ends. It returns
@@ -208,9 +213,8 @@ type Recovery interface {
 	// create a repository at a target of their own, not at cfg.RepoPath,
 	// and verify it through a store with the settings of cfg.
 	RestoreService(cfg Config) *drapp.RestoreService
-	// TruncateService returns `ledgerdb truncate` on the store of cfg, with
-	// its stream layout.
-	TruncateService(cfg Config) *drapp.TruncateService
+	// TruncateService returns `ledgerdb truncate` on the store of cfg.
+	TruncateService(cfg Config) *truncateapp.Service
 }
 
 // Inspection is what inspect blob, integrity verify, stats and diff need.
@@ -235,7 +239,7 @@ type Resident interface {
 	MainHead(ctx context.Context, cfg Config) (string, error)
 	// ObjectStats counts the objects of the repository of cfg that
 	// maintenance would consolidate.
-	ObjectStats(ctx context.Context, cfg Config) (maintenanceapp.ObjectStats, error)
+	ObjectStats(ctx context.Context, cfg Config) (domain.ObjectStats, error)
 	// CompactInBackground makes every write of the process merge its packs
 	// on a goroutine of its own instead of inside the write.
 	CompactInBackground()

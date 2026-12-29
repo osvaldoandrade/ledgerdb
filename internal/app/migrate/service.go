@@ -9,9 +9,10 @@
 //
 // The package does no I/O itself: the migration files are reached through
 // MigrationFiles (internal/infra/filesystem implements it), the manifest and
-// the collection use case through ManifestStore and CollectionApplier. A
-// Service is bound to one repository, the path the driver resolved once, and
-// so are its ports: no method or port takes a repository path.
+// the collection use case through ManifestStore and CollectionApplier, given
+// to NewService as named Ports. A Service is bound to one repository, the
+// path the driver resolved once, and so are its ports: no method or port
+// takes a repository path.
 //
 // Errors: the sentinels below can be matched with errors.Is. The CLI prints
 // their texts and reports them as invalid input, so the texts never change.
@@ -57,9 +58,10 @@ var (
 var migrationFilePattern = regexp.MustCompile(`^([0-9]{4,})_([A-Za-z0-9][A-Za-z0-9_-]*)\.json$`)
 
 // CollectionApplier executes a single migration step (collection apply) on
-// the repository it is bound to, the service's.
+// the repository it is bound to, the service's: it stores schema, byte for
+// byte as the migration holds it, as the schema of collection.
 type CollectionApplier interface {
-	Apply(ctx context.Context, collection, schemaPath string, indexes []domain.IndexSpec) error
+	Apply(ctx context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error
 }
 
 // ManifestStore reads and writes the manifest of the repository it is bound
@@ -74,9 +76,8 @@ type ManifestStore interface {
 }
 
 // MigrationFiles is the file side of migrations: the migration files of the
-// repository it is bound to, and the temporary file a migration's schema
-// travels in to the collection applier, which reads a schema from a path.
-// An implementation must be safe for concurrent use.
+// repository it is bound to. An implementation must be safe for concurrent
+// use.
 type MigrationFiles interface {
 	// List returns the migrations directory of the repository and the
 	// names of the files in it, in name order; directories are left out,
@@ -87,11 +88,17 @@ type MigrationFiles interface {
 	// Read returns the content of the migration file at path, a name List
 	// returned joined to its directory. Its error is unwrapped.
 	Read(ctx context.Context, path string) ([]byte, error)
-	// WithSchemaFile writes schema, byte for byte, to a new temporary file,
-	// calls use with its path and removes the file when use returns, also
-	// when use fails. use's error is returned as it is; the errors of the
-	// temporary file say which step failed.
-	WithSchemaFile(ctx context.Context, schema []byte, use func(path string) error) error
+}
+
+// Ports are the ports of a Service, all bound to its repository: the
+// collection use case that applies a migration, the manifest that records
+// the applied ones, and the migration files.
+//
+// Why named fields: three ports of one constructor read better by name.
+type Ports struct {
+	Applier  CollectionApplier
+	Manifest ManifestStore
+	Files    MigrationFiles
 }
 
 // Service runs and reports on the ordered migrations of one repository.
@@ -109,9 +116,9 @@ type Service struct {
 }
 
 // NewService constructs a migration Service bound to the repository at
-// repoPath, over its ports, which must be bound to the same repository.
-func NewService(repoPath string, applier CollectionApplier, manifest ManifestStore, files MigrationFiles) *Service {
-	return &Service{repoPath: repoPath, applier: applier, manifest: manifest, files: files}
+// repoPath, over ports bound to the same repository.
+func NewService(repoPath string, ports Ports) *Service {
+	return &Service{repoPath: repoPath, applier: ports.Applier, manifest: ports.Manifest, files: ports.Files}
 }
 
 // Migration is a single migration file descriptor. Name, the file name
@@ -271,16 +278,15 @@ func (s *Service) load(ctx context.Context) (domain.Manifest, []Migration, error
 
 // applyOne applies the migration m to the bound repository: it reads
 // and parses the migration file, then calls the collection applier with the
-// trimmed collection, the schema exactly as the file holds it (in a
-// temporary file, since the applier reads a schema from a path) and one
+// trimmed collection, the schema exactly as the file holds it and one
 // single-field index per non-blank entry of "indexes", trimmed. The file is
 // read only now, when its turn comes, so a broken file stops the apply there
 // and dry runs never notice it.
 //
 // Errors: "read migration: <cause>", "parse migration: <cause>", "migration
 // <name>: collection is required", "migration <name>: schema is required",
-// the errors of MigrationFiles.WithSchemaFile, and the applier's error as it
-// is. Apply prefixes them with the migration's name.
+// and the applier's error as it is. Apply prefixes them with the migration's
+// name.
 // Concurrency: see the package comment.
 //
 // Time: O(b + i) | Space: O(b + i), where b is the size of the migration file
@@ -307,9 +313,7 @@ func (s *Service) applyOne(ctx context.Context, m Migration) error {
 			specs = append(specs, domain.IndexSpec{Name: field, Fields: []string{field}})
 		}
 	}
-	return s.files.WithSchemaFile(ctx, payload.Schema, func(schemaPath string) error {
-		return s.applier.Apply(ctx, collection, schemaPath, specs)
-	})
+	return s.applier.Apply(ctx, collection, payload.Schema, specs)
 }
 
 // discoverMigrations returns the migrations of the repository files is

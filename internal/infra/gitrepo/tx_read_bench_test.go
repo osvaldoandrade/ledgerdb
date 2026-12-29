@@ -6,10 +6,7 @@ import (
 	"path"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -40,7 +37,7 @@ func BenchmarkGetFallbackGit(b *testing.B) {
 			commitFiles(b, repo, patchStreamFiles(b, "doc", 1000, tc.snapshotAt))
 
 			counting := &countingStore{Store: store}
-			service := doc.NewGetService(repo, counting, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
+			service := newTestGetService(repo, counting)
 			ctx := context.Background()
 			if _, err := service.Get(ctx, "users", "doc"); err != nil { // warm the handle
 				b.Fatalf("Get: %v", err)

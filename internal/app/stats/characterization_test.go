@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -30,7 +30,7 @@ import (
 type charStatsStore struct {
 	status  domain.RepoStatus
 	streams []string
-	txs     map[string][]doc.TxBlob
+	txs     map[string][]chain.TxBlob
 	objects CountObjects
 	disk    int64
 	ahead   int
@@ -63,7 +63,7 @@ func (s *charStatsStore) ListDocStreams(context.Context) ([]string, error) {
 
 // LoadStreamTxs logs the call and returns the scripted tx files of
 // streamPath.
-func (s *charStatsStore) LoadStreamTxs(_ context.Context, streamPath string) ([]doc.TxBlob, error) {
+func (s *charStatsStore) LoadStreamTxs(_ context.Context, streamPath string) ([]chain.TxBlob, error) {
 	return s.txs[streamPath], s.call("LoadStreamTxs", streamPath)
 }
 
@@ -99,10 +99,10 @@ func (charTimestamps) Decode(data []byte) (domain.Transaction, error) {
 // charBlobs returns one tx file per content, without paths.
 //
 // Time: O(n) | Space: O(n), where n is the total length of contents.
-func charBlobs(contents ...string) []doc.TxBlob {
-	blobs := make([]doc.TxBlob, 0, len(contents))
+func charBlobs(contents ...string) []chain.TxBlob {
+	blobs := make([]chain.TxBlob, 0, len(contents))
 	for _, content := range contents {
-		blobs = append(blobs, doc.TxBlob{Bytes: []byte(content)})
+		blobs = append(blobs, chain.TxBlob{Bytes: []byte(content)})
 	}
 	return blobs
 }
@@ -149,7 +149,7 @@ func TestCharStatsResult(t *testing.T) {
 			"documents/users/cc/dd/DOC_2",
 			"documents/users/ee/ff/DOC_3",
 		},
-		txs: map[string][]doc.TxBlob{
+		txs: map[string][]chain.TxBlob{
 			"documents/users/aa/bb/DOC_1": charBlobs("ts:10", "ts:30", "garbage"),
 			"documents/users/cc/dd/DOC_2": charBlobs("ts:20"),
 			"documents/users/ee/ff/DOC_3": charBlobs("garbage", "more garbage", "ts:5", "ts:7"),
@@ -161,7 +161,7 @@ func TestCharStatsResult(t *testing.T) {
 	}
 	repoPath := charAbs(t, "the/repo")
 
-	result, err := NewService(repoPath, store, charTimestamps{}).Stats(context.Background(), Options{})
+	result, err := NewService(repoPath, store, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestCharStatsResult(t *testing.T) {
 
 	// An empty repository: no collections (an empty list, not nil) and zeros.
 	empty := &charStatsStore{}
-	result, err = NewService(repoPath, empty, charTimestamps{}).Stats(context.Background(), Options{})
+	result, err = NewService(repoPath, empty, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{})
 	if err != nil || !reflect.DeepEqual(result, Result{RepoPath: repoPath, Collections: []CollectionStat{}, HasRemote: true}) {
 		t.Fatalf("Stats of an empty repository = %+v, %v", result, err)
 	}
@@ -217,10 +217,10 @@ func TestCharStatsErrors(t *testing.T) {
 	} {
 		store := &charStatsStore{
 			streams:  []string{"documents/users/DOC_1"},
-			txs:      map[string][]doc.TxBlob{"documents/users/DOC_1": charBlobs("ts:1")},
+			txs:      map[string][]chain.TxBlob{"documents/users/DOC_1": charBlobs("ts:1")},
 			failures: map[string]error{tc.failing: boom},
 		}
-		result, err := NewService("repo", store, charTimestamps{}).Stats(context.Background(), Options{})
+		result, err := NewService("repo", store, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{})
 		if err != boom || !reflect.DeepEqual(result, Result{}) {
 			t.Errorf("%s failing: Stats = %+v, %v", tc.failing, result, err)
 		}
@@ -231,7 +231,7 @@ func TestCharStatsErrors(t *testing.T) {
 
 	untouched := &charStatsStore{}
 	for _, repoPath := range []string{"", " \t"} {
-		if _, err := NewService(repoPath, untouched, charTimestamps{}).Stats(context.Background(), Options{}); err != domain.ErrRepoPathRequired {
+		if _, err := NewService(repoPath, untouched, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{}); err != domain.ErrRepoPathRequired {
 			t.Errorf("Stats bound to %q = %v", repoPath, err)
 		}
 	}
@@ -243,7 +243,7 @@ func TestCharStatsErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	listed := &charStatsStore{streams: []string{"documents/users/DOC_1"}}
-	if _, err := NewService("repo", listed, charTimestamps{}).Stats(ctx, Options{}); err != context.Canceled {
+	if _, err := NewService("repo", listed, chain.Codecs{Decoder: charTimestamps{}}).Stats(ctx, Options{}); err != context.Canceled {
 		t.Fatalf("Stats with a cancelled context = %v", err)
 	}
 	if last := listed.log[len(listed.log)-1]; last != "ListDocStreams" {
@@ -259,7 +259,7 @@ type charCancellingStore struct {
 
 // LoadStreamTxs cancels the context, then reads the stream as the wrapped
 // store does.
-func (s charCancellingStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
+func (s charCancellingStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]chain.TxBlob, error) {
 	s.cancel()
 	return s.charStatsStore.LoadStreamTxs(ctx, streamPath)
 }
@@ -271,13 +271,13 @@ func (s charCancellingStore) LoadStreamTxs(ctx context.Context, streamPath strin
 // stream is read. Stats over a large repository reads every stream, so this
 // is what makes Ctrl-C take effect.
 func TestCharStatsStopsWhenCancelledMidway(t *testing.T) {
-	for name, firstStream := range map[string][]doc.TxBlob{"a stream with txs": charBlobs("ts:1"), "a stream without txs": nil} {
+	for name, firstStream := range map[string][]chain.TxBlob{"a stream with txs": charBlobs("ts:1"), "a stream without txs": nil} {
 		ctx, cancel := context.WithCancel(context.Background())
 		store := &charStatsStore{
 			streams: []string{"documents/users/DOC_1", "documents/users/DOC_2"},
-			txs:     map[string][]doc.TxBlob{"documents/users/DOC_1": firstStream, "documents/users/DOC_2": charBlobs("ts:2")},
+			txs:     map[string][]chain.TxBlob{"documents/users/DOC_1": firstStream, "documents/users/DOC_2": charBlobs("ts:2")},
 		}
-		result, err := NewService("repo", charCancellingStore{charStatsStore: store, cancel: cancel}, charTimestamps{}).Stats(ctx, Options{})
+		result, err := NewService("repo", charCancellingStore{charStatsStore: store, cancel: cancel}, chain.Codecs{Decoder: charTimestamps{}}).Stats(ctx, Options{})
 		cancel()
 		if err != context.Canceled || !reflect.DeepEqual(result, Result{}) {
 			t.Errorf("%s: Stats = %+v, %v", name, result, err)
@@ -314,7 +314,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 				"other/users/DOC_8",
 				"documents//DOC_9",
 			},
-			txs: map[string][]doc.TxBlob{
+			txs: map[string][]chain.TxBlob{
 				"documents/users/aa/bb/DOC_1": nil, // a stream without tx files
 				"documents/users/DOC_2":       charBlobs("ts:40", "ts:10"),
 				"documents/users/DOC_3":       charBlobs("ts:20", "ts:21", "ts:22", "ts:23"),
@@ -347,7 +347,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 		{"sample beyond the collection", Options{Collection: "users", SampleStreams: 50}, all[3:]},
 	} {
 		s := store()
-		result, err := NewService("repo", s, charTimestamps{}).Stats(context.Background(), tc.opts)
+		result, err := NewService("repo", s, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), tc.opts)
 		if err != nil || !reflect.DeepEqual(result.Collections, tc.want) {
 			t.Errorf("%s: collections = %+v, %v; want %+v", tc.name, result.Collections, err, tc.want)
 		}
@@ -364,7 +364,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 
 	// The sample bounds how many streams are read.
 	s := store()
-	if _, err := NewService("repo", s, charTimestamps{}).Stats(context.Background(), Options{Collection: "users", SampleStreams: 2}); err != nil {
+	if _, err := NewService("repo", s, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{Collection: "users", SampleStreams: 2}); err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
 	var read []string

@@ -17,32 +17,26 @@ import (
 type RevertService struct {
 	writer
 	readStore     ReadStore
-	canonicalizer Canonicalizer
-	decoder       Decoder
-	patcher       Patcher
+	canonicalizer chain.Canonicalizer
+	decoder       chain.Decoder
+	patcher       chain.Patcher
 	schema        SchemaValidator // nil: documents are not validated
 }
 
 // NewRevertService builds a RevertService bound to the repository at
-// repoPath, over its ports; both stores must be bound to the same
-// repository. layout and historyMode as in NewPutService.
-func NewRevertService(repoPath string, readStore ReadStore, writeStore WriteStore, canonical Canonicalizer, encoder Encoder, decoder Decoder, patcher Patcher, hasher Hasher, clock Clock, idGen IDGenerator, layout domain.StreamLayout, historyMode domain.HistoryMode) *RevertService {
+// repoPath, over both stores of ports, which must be bound to the same
+// repository, and the codecs (canonicalizer, encoder, decoder, patcher,
+// hasher, clock, ids); opts.Schema validates the reverted document of the
+// collections that enforce a schema. layout and mode as in NewPutService.
+func NewRevertService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout, mode domain.HistoryMode, opts Options) *RevertService {
 	return &RevertService{
-		writer:        newWriter(repoPath, writeStore, encoder, hasher, clock, idGen, layout, historyMode),
-		readStore:     readStore,
-		canonicalizer: canonical,
-		decoder:       decoder,
-		patcher:       patcher,
+		writer:        newWriter(repoPath, ports, codecs, layout, mode),
+		readStore:     ports.Read,
+		canonicalizer: codecs.Canonicalizer,
+		decoder:       codecs.Decoder,
+		patcher:       codecs.Patcher,
+		schema:        opts.Schema,
 	}
-}
-
-// WithSchemaValidator validates the reverted document for collections that
-// enforce a schema, and returns s; nil disables it.
-//
-// Concurrency: it changes s, so call it while building the service.
-func (s *RevertService) WithSchemaValidator(validator SchemaValidator) *RevertService {
-	s.schema = validator
-	return s
 }
 
 // Revert restores the document collection/docID of the repository the
@@ -52,11 +46,12 @@ func (s *RevertService) WithSchemaValidator(validator SchemaValidator) *RevertSe
 // transaction on top of the current head, written by PutService.Put (the
 // document as of the target; a patch target is replayed up to it) or by
 // DeleteService.Delete (a tombstone target), with their guarantees. The
-// target may be the head itself. A store that walks and one that does not
-// restore the same document.
+// target may be the head itself. Whether the walk or the full read finds
+// the target, the same document is restored.
 // Errors, in this order: those of locate, with ErrTxReferenceRequired or
-// ErrTxReferenceAmbiguous as its check; those of resolve (ErrDocNotFound for
-// a document without a stream, ErrTxReferenceAmbiguous for a tx id that two
+// ErrTxReferenceAmbiguous as its check; those of resolve
+// (domain.ErrDocNotFound for a document without a stream,
+// ErrTxReferenceAmbiguous for a tx id that two
 // transactions carry, ErrTxNotFound, the store's and the chain's errors);
 // those of rehydrateHead (ErrPatchUnsupported, wrapped, for a target whose
 // history cannot be replayed); then those of Put or Delete (ErrDocDeleted
@@ -68,7 +63,7 @@ func (s *RevertService) WithSchemaValidator(validator SchemaValidator) *RevertSe
 // Time: O(b + k·d) | Space: O(b + d), plus the write's, where b is the bytes
 // read to find the target (see resolve), k the number of transactions
 // replayed and d the size of the document.
-func (s *RevertService) Revert(ctx context.Context, collection, docID string, opts RevertOptions) (PutResult, error) {
+func (s *RevertService) Revert(ctx context.Context, collection, docID string, opts RevertOptions) (chain.PutResult, error) {
 	id, hash := strings.TrimSpace(opts.TxID), strings.TrimSpace(opts.TxHash)
 	want := txRef{key: hash, byHash: true}
 	var check error
@@ -82,11 +77,11 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 	}
 	ref, err := locate(s.layout, s.repoPath, collection, docID, check)
 	if err != nil {
-		return PutResult{}, err
+		return chain.PutResult{}, err
 	}
 	target, history, err := s.resolve(ctx, ref.stream(), want)
 	if err != nil {
-		return PutResult{}, err
+		return chain.PutResult{}, err
 	}
 	// The write is an ordinary put or delete: a service of the same ports,
 	// bound to the same repository (the writer carries it), built on the
@@ -97,7 +92,7 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 	}
 	doc, _, err := rehydrateHead(ctx, history, s.patcher)
 	if err != nil {
-		return PutResult{}, err
+		return chain.PutResult{}, err
 	}
 	put := PutService{writer: s.writer, canonicalizer: s.canonicalizer, schema: s.schema}
 	return put.Put(ctx, ref.collection, ref.docID, doc)
@@ -111,9 +106,9 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 //
 // The lazy walk answers for a target on the head chain, reading from the
 // head down to that self-contained transaction. Anything else goes through
-// the full read of the stream, which keeps the historical semantics: a store
-// that cannot walk, a walk that cannot link the chain, a target off the head
-// chain (an orphan transaction left by a merge), an unknown reference.
+// the full read of the stream, which keeps the historical semantics: a walk
+// that cannot link the chain, a target off the head chain (an orphan
+// transaction left by a merge), an unknown reference.
 //
 // Errors: those of resolveLazy, then those of resolveFull.
 // Concurrency: as the read store.
@@ -122,10 +117,8 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 // target's history when the walk answers, the whole stream (and what the
 // walk read) otherwise.
 func (s *RevertService) resolve(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, error) {
-	if walker, ok := s.readStore.(StreamWalker); ok {
-		if target, history, found, err := s.resolveLazy(ctx, walker, streamPath, want); err != nil || found {
-			return target, history, err
-		}
+	if target, history, found, err := s.resolveLazy(ctx, streamPath, want); err != nil || found {
+		return target, history, err
 	}
 	return s.resolveFull(ctx, streamPath, want)
 }
@@ -142,7 +135,7 @@ func (s *RevertService) resolve(ctx context.Context, streamPath string, want txR
 // Time: O(b + k·c) | Space: O(b), where b is the bytes of the blobs the walk
 // visits, k the number of entries linked and c the number of them that are
 // self-contained (the stop condition scans the entries at each of those).
-func (s *RevertService) resolveLazy(ctx context.Context, walker StreamWalker, streamPath string, want txRef) (chain.Entry, []chain.Entry, bool, error) {
+func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, bool, error) {
 	// Stop once the target is linked and the walk reached a tx replay can
 	// start from (the target itself when it is a snapshot or a tombstone).
 	until := func(entries []chain.Entry) bool {
@@ -157,7 +150,7 @@ func (s *RevertService) resolveLazy(ctx context.Context, walker StreamWalker, st
 		return false
 	}
 	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Until: until})
-	if err := walkChain(ctx, walker, streamPath, WalkOptions{}, f); err != nil {
+	if err := walkChain(ctx, s.readStore, streamPath, chain.WalkOptions{}, f); err != nil {
 		return chain.Entry{}, nil, false, mapChainErr(err)
 	}
 	if !f.Complete() {
@@ -174,7 +167,8 @@ func (s *RevertService) resolveLazy(ctx context.Context, walker StreamWalker, st
 // resolveFull is resolve over every transaction of the stream, those off the
 // head chain included.
 //
-// Errors: those of loadStream (ErrDocNotFound for a stream without HEAD);
+// Errors: those of loadStream (domain.ErrDocNotFound for a stream without
+// HEAD);
 // ErrTxNotFound and ErrTxReferenceAmbiguous (see txRef.lookup); the
 // structural errors of chain.Index.Chain for the target's history.
 // Concurrency: as the read store.

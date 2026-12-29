@@ -379,7 +379,7 @@ func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions
 	if err != nil {
 		return nil, indexapp.SyncOptions{}, err
 	}
-	return c.repo.IndexSyncService(store), indexapp.SyncOptions{
+	return c.repo.IndexSyncService(store, indexapp.Options{}), indexapp.SyncOptions{
 		Fetch:        c.cfg.Index.Fetch,
 		AllowReset:   c.historyMode == domain.HistoryModeAmend,
 		BatchCommits: c.cfg.Index.BatchCommits,
