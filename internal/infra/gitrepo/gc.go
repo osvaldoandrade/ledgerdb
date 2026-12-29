@@ -74,7 +74,7 @@ func (s *Store) RunGC(ctx context.Context, prune string) error {
 			return err
 		}
 	}
-	if err := requireRepository(s.repoPath); err != nil {
+	if _, err := requireRepository(s.repoPath); err != nil {
 		return err
 	}
 	lock, err := LockRepoExclusive(ctx, s.repoPath, s.rt.gcLockTimeout)

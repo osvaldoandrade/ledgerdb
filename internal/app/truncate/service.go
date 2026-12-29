@@ -38,8 +38,8 @@ var unixUnits = [...]struct {
 // the oldest one at or after the threshold to the head, and at least the
 // head; it counts the older ones as dropped, and names the first kept one as
 // the new base when it carries the whole document. Nothing is removed: the
-// Executor records the plan beside main, for an operator or a future history
-// compaction to act on.
+// Executor records the plan beside main, on the commit it was computed on,
+// for an operator or a future history compaction to act on.
 //
 // Invariants: the ports are bound to repoPath too; the composition root
 // builds them from the path the driver resolved.
@@ -71,12 +71,17 @@ func NewService(repoPath string, ports Ports, codecs chain.Codecs) *Service {
 // Requires: opts.Before, and opts.Yes outside a dry run.
 // Guarantees: no transaction is removed and main never moves; a dry run
 // calls no executor. The plan lists only the streams that would drop a
-// transaction, sorted by path.
+// transaction, sorted by path. A plan that is recorded was computed on the
+// commit main still pointed to when it was recorded: the executor names
+// that commit before the first stream is read (Executor.MainHead) and
+// refuses the plan when main has moved since.
 // Errors: ErrTruncateThresholdRequired, ErrTruncateConfirmation and
 // domain.ErrRepoPathRequired for a blank bound path, tested in this order
 // before any port is called; the errors of buildPlan; the executor's error
-// as it is, with the result holding the plan. Every other error comes with a
-// zero result.
+// as it is, with the result holding the plan: among them one that matches
+// domain.ErrRefChanged when a write moved main meanwhile, after which
+// running the truncate again plans on the new main. Every other error comes
+// with a zero result.
 // Concurrency: see Service; the streams are planned one at a time.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), where S is the number of
@@ -92,7 +97,7 @@ func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateR
 	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return TruncateResult{}, err
 	}
-	plan, err := s.buildPlan(ctx, opts)
+	plan, base, err := s.buildPlan(ctx, opts)
 	if err != nil {
 		return TruncateResult{}, err
 	}
@@ -101,7 +106,7 @@ func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateR
 	if opts.DryRun {
 		return result, nil
 	}
-	exec, err := s.ports.Executor.Truncate(ctx, plan, opts)
+	exec, err := s.ports.Executor.Truncate(ctx, plan, base)
 	if err != nil {
 		return result, err
 	}
@@ -110,52 +115,62 @@ func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateR
 }
 
 // buildPlan plans every stream the lister names, in its order, and keeps the
-// plans that drop at least one transaction, sorted by stream path.
+// plans that drop at least one transaction, sorted by stream path. Outside
+// a dry run it also returns the commit the plan is bound to: main as the
+// executor names it before the streams are listed, so that a plan the
+// executor accepts for that commit was read from it whole.
 //
-// Errors: those of parseThreshold for opts.Before; the lister's error as it
-// is; ErrInvalidThreshold, "invalid collection name", for an invalid
-// opts.Collection, checked only after the listing, as it always has been;
-// ctx.Err() when ctx ends, noticed between two streams; the errors of
-// planStream.
+// Guarantees: base is "" in a dry run, which records nothing and calls no
+// executor, and in a repository without commits.
+// Errors: those of parseThreshold for opts.Before; the executor's, for the
+// head of main, and the lister's, each as it is; ErrInvalidThreshold,
+// "invalid collection name", for an invalid opts.Collection, checked only
+// after the listing, as it always has been; ctx.Err() when ctx ends, noticed
+// between two streams; the errors of planStream.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), with S, b, B and P as in
 // Truncate.
-func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (TruncatePlan, error) {
+func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (plan TruncatePlan, base string, err error) {
 	thresholdTs, thresholdTxID, err := parseThreshold(opts.Before)
 	if err != nil {
-		return TruncatePlan{}, err
+		return TruncatePlan{}, "", err
+	}
+	if !opts.DryRun {
+		if base, err = s.ports.Executor.MainHead(ctx); err != nil {
+			return TruncatePlan{}, "", err
+		}
 	}
 	streams, err := s.ports.Streams.ListDocStreams(ctx)
 	if err != nil {
-		return TruncatePlan{}, err
+		return TruncatePlan{}, "", err
 	}
 	collection := strings.TrimSpace(opts.Collection)
 	prefix := ""
 	if collection != "" {
 		if !domain.IsValidCollectionName(collection) {
-			return TruncatePlan{}, fmt.Errorf("%w: invalid collection name", ErrInvalidThreshold)
+			return TruncatePlan{}, "", fmt.Errorf("%w: invalid collection name", ErrInvalidThreshold)
 		}
 		prefix = path.Join(domain.DocumentsRoot, collection) + "/"
 	}
 
-	plan := TruncatePlan{ThresholdTimestamp: thresholdTs, ThresholdTxID: thresholdTxID, Collection: collection}
+	plan = TruncatePlan{ThresholdTimestamp: thresholdTs, ThresholdTxID: thresholdTxID, Collection: collection}
 	for _, streamPath := range streams {
 		if err := ctx.Err(); err != nil {
-			return TruncatePlan{}, err
+			return TruncatePlan{}, "", err
 		}
 		if prefix != "" && !strings.HasPrefix(streamPath+"/", prefix) {
 			continue
 		}
 		streamPlan, err := s.planStream(ctx, streamPath, thresholdTs, thresholdTxID)
 		if err != nil {
-			return TruncatePlan{}, err
+			return TruncatePlan{}, "", err
 		}
 		if streamPlan.DroppedTx > 0 {
 			plan.Streams = append(plan.Streams, streamPlan)
 		}
 	}
 	sort.Slice(plan.Streams, func(i, j int) bool { return plan.Streams[i].StreamPath < plan.Streams[j].StreamPath })
-	return plan, nil
+	return plan, base, nil
 }
 
 // planStream plans the stream at streamPath: its transactions from the
@@ -172,8 +187,9 @@ func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (Truncate
 // link from HEAD (chain.ErrDecode, chain.ErrDuplicateHash, chain.ErrCycle,
 // chain.ErrMissingTx) as "<streamPath>: <cause>".
 // Why it reads every transaction: a truncate reasons about the whole
-// history, and chain.Index applies the same link checks (duplicate content,
-// cycles, dangling parents) as reads, maintenance and integrity.
+// history, and chain.IndexBlobs, the one assembly of an index from the files
+// of a stream, applies the same link checks (duplicate content, cycles,
+// dangling parents) as reads, maintenance and integrity.
 //
 // Time: O(b + t) | Space: O(b), where b is the size of the stream's
 // transactions and t their number.
@@ -189,11 +205,9 @@ func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
-	index := chain.NewIndex(s.decoder, s.hasher, chain.IndexOptions{})
-	for _, blob := range blobs {
-		if _, err := index.Add(blob.Path, blob.Bytes); err != nil {
-			return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
-		}
+	index, err := chain.IndexBlobs(blobs, s.decoder, s.hasher, chain.IndexOptions{})
+	if err != nil {
+		return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
 	}
 	entries, err := index.Chain(head) // newest first
 	if err != nil {

@@ -107,7 +107,7 @@ func TestGitWorksOnItsRepositoryWhateverTheEnvironmentExports(t *testing.T) {
 				t.Fatalf("CountObjects = %+v, %v; want the %d packs and the one loose object of the repository it was asked about", counted, err, packs)
 			}
 
-			execution, err := store.Truncate(ctx, truncateapp.TruncatePlan{}, truncateapp.TruncateOptions{Yes: true})
+			execution, err := store.Truncate(ctx, truncateapp.TruncatePlan{}, "")
 			if err != nil || !plumbing.IsHash(execution.PlanCommit) {
 				t.Fatalf("Truncate = %+v, %v", execution, err)
 			}
@@ -256,7 +256,7 @@ func TestGitRefusesARepositoryAnotherUserOwns(t *testing.T) {
 		{"count-objects (stats)", dubious, func() error { _, err := store.CountObjects(ctx); return err }},
 		{"gc", dubious, func() error { return store.RunGC(ctx, "") }},
 		{"commit-tree (truncate)", dubious, func() error {
-			_, err := store.Truncate(ctx, truncateapp.TruncatePlan{}, truncateapp.TruncateOptions{Yes: true})
+			_, err := store.Truncate(ctx, truncateapp.TruncatePlan{}, "")
 			return err
 		}},
 		{"commit-tree (signed write)", dubious, func() error {
@@ -536,7 +536,7 @@ func TestGitErrorsKeepTheWordsOfEachCall(t *testing.T) {
 			{"git commit-tree" + whole, func() error {
 				// The plan commit of a truncate, in a repository with a commit.
 				written, _ := charRepoWithDocs(t, rt, "a")
-				_, err := written.Truncate(ctx, truncateapp.TruncatePlan{}, truncateapp.TruncateOptions{Yes: true})
+				_, err := written.Truncate(ctx, truncateapp.TruncatePlan{}, "")
 				return err
 			}},
 			{"git pack-refs" + cut, func() error { return maintainer.PackRefs(ctx) }},
@@ -584,4 +584,48 @@ func TestGitErrorsKeepTheWordsOfEachCall(t *testing.T) {
 			t.Fatalf("git was started although the context had ended: %v", err)
 		}
 	})
+}
+
+// TestRunnerDoesNotWaitForWhatGitLeftBehind runs a git that starts a process
+// of its own, which stays behind with the output of git still open, as a
+// credential or ssh helper does, and as the children of a git that was
+// killed do. The runner read that output until its last writer closed it:
+// a git that had exited, or that the context had killed, held the call for
+// as long as the process it left lived. It now stops reading a moment
+// after git is gone: a git that exited well is a success with what it
+// wrote, and one the context ended fails with the error of the context.
+func TestRunnerDoesNotWaitForWhatGitLeftBehind(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	left, _ := fakeGit(t, "sleep 60 &\necho written before git left")
+	left.git.waitDelay = 200 * time.Millisecond
+	started := time.Now()
+	out, err := left.runGit(ctx, gitCall{}, "version")
+	if err != nil || strings.TrimSpace(out.stdout) != "written before git left" {
+		t.Fatalf("a git that exited well and left a process behind: %q, %v", out.stdout, err)
+	}
+	if elapsed := time.Since(started); elapsed > 15*time.Second {
+		t.Fatalf("the runner waited %v for a process git left behind", elapsed)
+	}
+
+	killed, _ := fakeGit(t, "sleep 60 &\nsleep 60")
+	killed.git.waitDelay = 200 * time.Millisecond
+	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	started = time.Now()
+	_, err = killed.runGit(short, gitCall{}, "version")
+	if !errors.Is(err, context.DeadlineExceeded) || err.Error() != "git version: context deadline exceeded" {
+		t.Fatalf("a git the context ended: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 15*time.Second {
+		t.Fatalf("the runner waited %v for the children of a git it had killed", elapsed)
+	}
+
+	// A git that leaves nothing behind is not held by the delay.
+	plain, _ := fakeGit(t, "echo plain")
+	plain.git.waitDelay = time.Hour
+	if out, err := plain.runGit(ctx, gitCall{}, "version"); err != nil || strings.TrimSpace(out.stdout) != "plain" {
+		t.Fatalf("a plain git: %q, %v", out.stdout, err)
+	}
 }

@@ -5,10 +5,12 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -40,6 +42,11 @@ import (
 // harmless (maintenance drops duplicates) and never depends on a loose copy
 // an older writer may have left torn by a power loss.
 //
+// The batch makes the objects it is asked to store itself (NewEncodedObject
+// returns a stagedObject): the writer fills its buffer once, and the batch
+// takes that buffer and the id it computed from it, so an object is copied
+// once and hashed once on its way to the pack.
+//
 // Invariants: known holds the hash of every object staged or tracked since
 // the batch began, less the ones rolled back; pending holds the staged
 // objects not published yet, each once; external the tracked objects not
@@ -60,6 +67,9 @@ type objectBatch struct {
 	known    map[plumbing.Hash]struct{}
 	pending  []packObject
 	external []plumbing.Hash
+	// hasher names the objects the batch stages, with one SHA-1 state for
+	// them all.
+	hasher objectHasher
 	// barriers counts the barriers publish issued, so the ref update knows
 	// whether its lock content is already ordered.
 	barriers int
@@ -119,35 +129,120 @@ func newObjectBatch(st storer.EncodedObjectStorer, gitDir string, durability dom
 	}
 }
 
+// stagedObject is an object a batch hands a writer to fill
+// (objectBatch.NewEncodedObject): its type and its content, in memory. It is
+// go-git's plumbing.EncodedObject for the encoders of trees and commits and
+// for writeBlob, which set the type and write the content.
+//
+// Invariants: hash is what Hash answers once hashed is set. The batch sets
+// both when it stages the object, from the content as it is then, and the
+// buffer it took is never written again (a later Write copies it first).
+// Concurrency: belongs to the write that asked for it.
+type stagedObject struct {
+	typ    plumbing.ObjectType
+	data   []byte
+	hash   plumbing.Hash
+	hashed bool
+}
+
+// Hash returns the git id of the object: the one the batch gave it when it
+// staged it, or else the id of what was written so far (objectID), which is
+// then kept.
+//
+// Time: O(s) the first time, O(1) after | Space: O(1), where s is the size
+// of the content.
+func (o *stagedObject) Hash() plumbing.Hash {
+	if !o.hashed {
+		o.hash, o.hashed = objectID(o.typ, o.data), true
+	}
+	return o.hash
+}
+
+// Type returns the type of the object.
+func (o *stagedObject) Type() plumbing.ObjectType { return o.typ }
+
+// SetType sets the type of the object.
+func (o *stagedObject) SetType(t plumbing.ObjectType) { o.typ = t }
+
+// Size returns the number of bytes written so far.
+func (o *stagedObject) Size() int64 { return int64(len(o.data)) }
+
+// SetSize does nothing: the size of the object is that of its content.
+func (o *stagedObject) SetSize(int64) {}
+
+// Reader returns a reader of the content written so far.
+func (o *stagedObject) Reader() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(o.data)), nil
+}
+
+// Writer returns the object itself: Write appends to its content.
+func (o *stagedObject) Writer() (io.WriteCloser, error) { return o, nil }
+
+// Write appends p to the content of the object.
+//
+// Time: O(len(p)) amortized | Space: O(len(p)).
+func (o *stagedObject) Write(p []byte) (int, error) {
+	o.data = append(o.data, p...)
+	return len(p), nil
+}
+
+// Close does nothing: the content is in memory.
+func (o *stagedObject) Close() error { return nil }
+
+// NewEncodedObject returns an empty object of the batch for a writer to
+// fill and hand back to SetEncodedObject. It shadows the storer's, whose
+// objects the batch would have to copy and hash a second time.
+//
+// Time: O(1) | Space: O(1).
+func (b *objectBatch) NewEncodedObject() plumbing.EncodedObject { return new(stagedObject) }
+
 // SetEncodedObject stages obj and returns its hash. It is what writeBlob,
 // writeTree and writeUnsignedCommit call through the storer interface.
 //
 // Guarantees: an object the batch already knows is not staged twice; a
 // staged object's content hashes to its id, so a pack never stores an object
-// under a wrong name.
+// under a wrong name. For an object of the batch's own (NewEncodedObject)
+// that holds by construction: the id is computed here, once, from the
+// buffer the batch keeps, which nothing writes to afterwards. An object
+// from elsewhere is copied, and its content checked against the id it
+// claims.
 // Errors: plumbing.ErrInvalidType for a delta object; "stage object <hash>:
 // ..." wrapping an error reading obj, or saying that its content does not
 // match its hash.
 // Concurrency: see objectBatch.
 //
-// Time: O(s) | Space: O(s), where s is the size of obj: one copy and one
-// SHA-1 of its content.
+// Time: O(s) | Space: O(1) for an object of the batch's own, O(s) for
+// another, where s is the size of obj: one SHA-1 of its content, and for
+// another object one copy and one SHA-1 more.
 func (b *objectBatch) SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Hash, error) {
-	if obj.Type() == plumbing.OFSDeltaObject || obj.Type() == plumbing.REFDeltaObject {
+	typ := obj.Type()
+	if typ == plumbing.OFSDeltaObject || typ == plumbing.REFDeltaObject {
 		return plumbing.ZeroHash, plumbing.ErrInvalidType
+	}
+	staged, own := obj.(*stagedObject)
+	if own {
+		// The id is the batch's, whatever the object answered before; the
+		// cap keeps a later Write out of the buffer the batch takes.
+		staged.data = staged.data[:len(staged.data):len(staged.data)]
+		staged.hash, staged.hashed = b.hasher.id(typ, staged.data), true
 	}
 	hash := obj.Hash()
 	if _, ok := b.known[hash]; ok {
 		return hash, nil
 	}
-	data, err := readObjectContent(obj)
-	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("stage object %s: %w", hash, err)
+	var data []byte
+	if own {
+		data = staged.data
+	} else {
+		var err error
+		if data, err = readObjectContent(obj); err != nil {
+			return plumbing.ZeroHash, fmt.Errorf("stage object %s: %w", hash, err)
+		}
+		if b.hasher.id(typ, data) != hash {
+			return plumbing.ZeroHash, fmt.Errorf("stage object %s: content does not match its hash", hash)
+		}
 	}
-	if objectID(obj.Type(), data) != hash {
-		return plumbing.ZeroHash, fmt.Errorf("stage object %s: content does not match its hash", hash)
-	}
-	b.pending = append(b.pending, packObject{hash: hash, typ: obj.Type(), data: data})
+	b.pending = append(b.pending, packObject{hash: hash, typ: typ, data: data})
 	b.known[hash] = struct{}{}
 	return hash, nil
 }
@@ -268,7 +363,10 @@ func (b *objectBatch) publish() error {
 	return nil
 }
 
-// discard drops staged objects that were never published (failed write).
+// discard drops staged objects that were never published. No write calls
+// it any more: a write that fails drops its batch whole, and nothing else
+// holds the objects. It stays for TestObjectBatchDiscardAndRollback, which
+// pins that a discarded batch publishes nothing.
 //
 // Time: O(1) | Space: O(1).
 func (b *objectBatch) discard() {
@@ -324,16 +422,45 @@ func syncExternalObject(path string) error {
 	return closeErr
 }
 
-// objectID is the git object id of content. It uses the standard library
-// SHA-1 (hardware accelerated): a consistency check of content we produced
-// needs no collision detection, which costs several times more per byte.
+// objectHasher computes git object ids with one SHA-1 state and one
+// scratch buffer, so that the objects of a write cost no allocation to
+// name. It uses the standard library SHA-1 (hardware accelerated): naming
+// content this process produced needs no collision detection, which costs
+// several times more per byte.
+//
+// Invariants: the zero value is ready; sha is made on first use.
+// Concurrency: not safe for concurrent use; a batch owns one.
+type objectHasher struct {
+	sha hash.Hash
+	// scratch holds the header "<type> <size>\x00" of the object being
+	// named (at most 31 bytes), then the 20 bytes of its sum.
+	scratch [52]byte
+}
+
+// id returns the git object id of content as an object of type t: the SHA-1
+// of the header "<type> <size>\x00" followed by content.
+//
+// Time: O(s) | Space: O(1), where s is len(content).
+func (h *objectHasher) id(t plumbing.ObjectType, content []byte) plumbing.Hash {
+	if h.sha == nil {
+		h.sha = sha1.New() //nolint:gosec // git object ids are SHA-1
+	}
+	h.sha.Reset()
+	header := append(h.scratch[:0], t.String()...)
+	header = append(header, ' ')
+	header = strconv.AppendInt(header, int64(len(content)), 10)
+	_, _ = h.sha.Write(append(header, 0))
+	_, _ = h.sha.Write(content)
+	var id plumbing.Hash
+	copy(id[:], h.sha.Sum(h.scratch[32:32]))
+	return id
+}
+
+// objectID is the git object id of content, for the callers that name one
+// object and keep no hasher.
 //
 // Time: O(s) | Space: O(1), where s is len(content).
 func objectID(t plumbing.ObjectType, content []byte) plumbing.Hash {
-	h := sha1.New() //nolint:gosec // git object ids are SHA-1
-	_, _ = fmt.Fprintf(h, "%s %d\x00", t, len(content))
-	_, _ = h.Write(content)
-	var id plumbing.Hash
-	copy(id[:], h.Sum(nil))
-	return id
+	var h objectHasher
+	return h.id(t, content)
 }

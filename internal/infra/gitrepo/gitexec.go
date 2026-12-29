@@ -3,6 +3,7 @@ package gitrepo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 // gitProgram is the git a runtime starts: the binary and the environment
@@ -29,7 +31,18 @@ type gitProgram struct {
 	// env returns the environment a command starts from, before the runner
 	// cleans and extends it; nil is os.Environ.
 	env func() []string
+	// waitDelay is how long the runner waits for the output of a git that
+	// has exited, or was killed, before it stops reading; 0 is
+	// gitWaitDelay. Tests shorten it.
+	waitDelay time.Duration
 }
+
+// gitWaitDelay is how long the runner goes on reading the output of a git
+// process once that process is gone. Git's own output is in the pipe by
+// then, so the wait only matters when a process git started, and left
+// behind, still holds the pipe: a credential or ssh helper that stays
+// around, or the children of a git the context killed.
+const gitWaitDelay = 2 * time.Second
 
 // name returns the binary to start: bin, or "git".
 func (g gitProgram) name() string {
@@ -238,6 +251,10 @@ func envSet(env []string, name string) bool {
 // table order, then args; the environment is gitEnv's, so no exported
 // GIT_DIR, GIT_OBJECT_DIRECTORY or kin can point git at another repository;
 // git has exited when it returns. The output comes back also with an error.
+// A process git left behind that keeps its output open does not hold the
+// call: gitWaitDelay after git exited, or was killed because ctx ended, the
+// runner stops reading and returns what it has, and a git that exited well
+// is still a success.
 // Errors: "<label>: <ctx.Err()>", wrapping ctx.Err(), when ctx ended before
 // git did (ctx kills git); otherwise gitFailure's "<label>: <cause>:
 // <stderr>", with stderr cut as call.cut says: the cause, which
@@ -274,7 +291,15 @@ func (rt *Runtime) runGit(ctx context.Context, call gitCall, args ...string) (gi
 	// consume (or block on) the caller's stdin.
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if cmd.WaitDelay = rt.git.waitDelay; cmd.WaitDelay == 0 {
+		cmd.WaitDelay = gitWaitDelay
+	}
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// git itself exited with success; only a process it left behind
+		// kept the pipes open past the delay.
+		err = nil
+	}
 	out := gitOutput{stdout: stdout.String(), stderr: stderr.String()}
 	switch ctxErr := ctx.Err(); {
 	case err == nil:

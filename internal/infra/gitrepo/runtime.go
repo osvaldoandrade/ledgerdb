@@ -1,6 +1,7 @@
 package gitrepo
 
 import (
+	"context"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -28,13 +29,14 @@ import (
 // a runtime makes that sharing explicit and lets each test build the process
 // it needs.
 //
-// Invariants: a runtime comes from NewRuntime, which makes its maps and sets
-// its timeouts and flush primitives: in the zero value the first handle
-// cached would panic on a nil map, a contended lock would fail at once with
+// Invariants: a runtime comes from NewRuntime, which makes the map of its
+// handles, binds the condition of its compaction registry to the registry's
+// lock and sets its timeouts and flush primitives: in the zero value the
+// first handle cached would panic on a nil map, a wait for the compactions
+// on a condition without a lock, a contended lock would fail at once with
 // ErrRepoBusy, and the first synced write would call a nil flush primitive.
-// The maps of handles and of compactions are never nil. A handle, once
-// cached, stays cached for the life of the runtime (invalidateRepo empties
-// it, never removes it).
+// The map of handles is never nil. A handle, once cached, stays cached for
+// the life of the runtime (invalidateRepo empties it, never removes it).
 // Concurrency: every method may be called from any goroutine. The handle
 // cache, the compaction registry, the fetch locks and the git version have
 // locks of their own, and the switches are atomic. The git program, the
@@ -51,14 +53,25 @@ type Runtime struct {
 
 	// background makes writes schedule their pack compaction on a goroutine
 	// instead of running it inline (SetBackgroundCompaction); compactions
-	// is the registry of the scheduled ones, by repository path as given
-	// (scheduleCompaction).
+	// is the registry of the goroutines that run them (scheduleCompaction).
 	background  atomic.Bool
 	compactions struct {
 		sync.Mutex
-		running map[string]bool
-		again   map[string]bool
-		wg      sync.WaitGroup
+		// idle is signalled, under the lock, each time a goroutine ends:
+		// the waits loop on it until what they wait for is gone
+		// (waitCompactions).
+		idle sync.Cond
+		// running holds one entry per repository whose goroutine runs,
+		// under the key of its handle (repoCacheKey), with what the round
+		// after the current one must do. Its length is the number of
+		// goroutines in flight. The first schedule makes the map: a
+		// process that compacts inline never needs it.
+		running map[string]compactionRequest
+		// ctx is the context of the goroutines, and stop cancels it. Both
+		// are nil until the first goroutine starts and again once Close
+		// stopped them: the goroutine that starts next makes a new pair.
+		ctx  context.Context
+		stop context.CancelFunc
 	}
 
 	// closeIdle makes a handle close its pack files whenever an operation
@@ -101,7 +114,42 @@ type Runtime struct {
 	// flushes.
 	syncFile func(*os.File) error
 
+	// options are what the composition root chose (NewRuntime); never
+	// written afterwards.
+	options RuntimeOptions
+
 	hooks testHooks
+}
+
+// RuntimeOptions are what a composition root chooses for a runtime. The
+// zero value is a runtime that reports nothing.
+type RuntimeOptions struct {
+	// CompactionFailed, when set, receives the error of a pack compaction
+	// that failed, with the path of the repository as its store was given
+	// it. Compaction never fails the write that triggered it, so without
+	// the hook nobody learns that the packs of a repository no longer
+	// merge. It is called once per failed merge, not again while the packs
+	// that failed are still there (see compactPacksIfDue), and not for a
+	// compaction its context ended.
+	//
+	// Concurrency: called on the goroutine of the compaction: the writer's
+	// when compaction is inline, the runtime's own when it runs in the
+	// background, so it may run beside itself and must not call back into
+	// the runtime for the same repository.
+	CompactionFailed func(repoPath string, err error)
+}
+
+// compactionRequest is what the goroutine that compacts a repository must do
+// once its current round ends.
+type compactionRequest struct {
+	// again is set by a write that asked for a compaction while one ran:
+	// the goroutine runs one more round, so that the pack of that write is
+	// looked at too.
+	again bool
+	// synced is whether any of those writes synced (full or ordered
+	// durability): the round they asked for then flushes its merged pack
+	// before it deletes the sources, whatever the round before it did.
+	synced bool
 }
 
 // The lock timeouts of a new runtime (see Runtime.writeLockTimeout and
@@ -159,46 +207,56 @@ type testHooks struct {
 // inline, pack files kept open between operations, writes that wait up to 30
 // seconds for maintenance and gc up to two minutes for writes, the git of
 // PATH in the environment of the process, the flush primitives of the
-// platform and no hook.
+// platform and no hook. options is optional: a root that has something to
+// choose passes one RuntimeOptions, and none is the zero value.
 //
 // Concurrency: the result is not shared yet; the caller hands it to the
 // values it makes.
+// Why variadic: most runtimes (tests, benchmarks, tools) choose nothing, and
+// a constructor they call without arguments stays the one way to make one.
 //
 // Time: O(1) | Space: O(1).
-func NewRuntime() *Runtime {
+func NewRuntime(options ...RuntimeOptions) *Runtime {
 	rt := &Runtime{
 		writeLockTimeout: defaultWriteLockTimeout,
 		gcLockTimeout:    defaultGCLockTimeout,
 		durability:       platformDurabilityOps,
 	}
+	if len(options) > 0 {
+		rt.options = options[0]
+	}
 	rt.handles.byPath = make(map[string]*repoHandle)
-	rt.compactions.running = make(map[string]bool)
-	rt.compactions.again = make(map[string]bool)
+	rt.compactions.idle.L = &rt.compactions.Mutex
 	return rt
 }
 
-// Close waits for the background compactions of the runtime, then closes
-// the pack files every cached handle keeps open. The runtime stays usable:
-// a handle reopens its files on its next operation.
+// Close stops the background compactions of the runtime, waits for their
+// goroutines to end, then closes the pack files every cached handle keeps
+// open. The runtime stays usable: a handle reopens its files on its next
+// operation, and a write that comes later compacts again.
 //
-// Guarantees: when Close returns, no compaction the runtime scheduled before
-// the call is running, and no handle keeps a file open unless an operation
-// acquired it since. Errors closing a file are dropped: the descriptor is
-// gone either way.
+// Guarantees: when Close returns, no compaction goroutine of the runtime is
+// running, and no handle keeps a file open unless an operation acquired it
+// since. A merge it interrupted left every pack in place, and the next
+// write that finds the packs due merges them. Errors closing a file are
+// dropped: the descriptor is gone either way.
 //
 // The owner of a runtime that ends before its process does calls it (the CLI
 // gives each command it executes a runtime of its own, shared by the requests
 // of serve, and closes it when the command ends), so that no file stays open
 // for the garbage collector to find: Windows cannot delete a repository whose
-// files a process keeps open.
+// files a process keeps open. An owner that wants the merges in flight to
+// finish, not to stop, calls WaitBackgroundCompaction first, as serve does.
 //
-// Concurrency: takes the cache lock to list the handles, then each handle's
-// lock in turn, after the operation that holds it ends; never both at once.
+// Concurrency: takes the registry's lock to stop and await the compactions,
+// then the cache lock to list the handles, then each handle's lock in turn,
+// after the operation that holds it ends; never two at once.
 //
 // Time: O(h + f) | Space: O(h), where h is the number of cached handles and
-// f the number of files they keep open.
+// f the number of files they keep open; plus the wait for each merge in
+// flight to reach its next check of the context.
 func (rt *Runtime) Close() {
-	rt.WaitBackgroundCompaction()
+	rt.stopCompactions()
 	rt.handles.Lock()
 	handles := make([]*repoHandle, 0, len(rt.handles.byPath))
 	for _, handle := range rt.handles.byPath {

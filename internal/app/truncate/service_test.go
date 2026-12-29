@@ -3,6 +3,7 @@ package truncate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,9 +15,10 @@ import (
 // The fakes of the ports and codecs of a truncate below never fail and
 // record nothing; no call changes them, so calls may run at once. Like the
 // git adapter's, the ports stand for ports bound to the repository of the
-// service, so no call names one. No test here records a plan: the dry runs
-// and the requests refused before any port is called never reach an
-// executor, so the services are built without one.
+// service, so no call names one. The dry runs and the requests refused
+// before any port is called never reach an executor, so their services are
+// built without one; the test that records a plan brings its own
+// (fakeExecutor).
 
 // fakeLister is a chain.StreamLister that lists the scripted streams.
 type fakeLister struct{ streams []string }
@@ -319,5 +321,99 @@ func TestTruncateRejectsBrokenChain(t *testing.T) {
 	_, err := svc.Truncate(context.Background(), TruncateOptions{Before: "1650000000", DryRun: true})
 	if !errors.Is(err, chain.ErrMissingTx) {
 		t.Fatalf("expected a missing tx error, got %v", err)
+	}
+}
+
+// fakeExecutor is an Executor that names a scripted head of main and
+// records, in order, what the service asks of it and of the lister it wraps:
+// "head", "list" and "record <base>", with the plan it was handed.
+type fakeExecutor struct {
+	fakeLister
+	head  string
+	fail  error
+	calls []string
+	plan  TruncatePlan
+}
+
+// ListDocStreams records the call and lists the scripted streams.
+func (f *fakeExecutor) ListDocStreams(ctx context.Context) ([]string, error) {
+	f.calls = append(f.calls, "list")
+	return f.fakeLister.ListDocStreams(ctx)
+}
+
+// MainHead records the call and returns the scripted head.
+func (f *fakeExecutor) MainHead(context.Context) (string, error) {
+	f.calls = append(f.calls, "head")
+	return f.head, nil
+}
+
+// Truncate records the call, the base and the plan, and fails as scripted.
+func (f *fakeExecutor) Truncate(_ context.Context, plan TruncatePlan, base string) (TruncateExecution, error) {
+	f.calls = append(f.calls, "record "+base)
+	f.plan = plan
+	return TruncateExecution{BackupBranch: "backup", NewBranch: "plan", PlanCommit: "commit"}, f.fail
+}
+
+// TestTruncateBindsThePlanToTheCommitItReads checks the order in which a
+// truncate that records its plan talks to its ports: it asks the executor
+// for the head of main before it lists the first stream, and hands that
+// commit back with the plan, so that the executor can refuse a plan main
+// moved under. The plan itself is what a dry run computes, and a dry run
+// asks the executor nothing. When the executor refuses, its error comes
+// back as it is, with the plan and no execution.
+func TestTruncateBindsThePlanToTheCommitItReads(t *testing.T) {
+	stream := "documents/users/DOC_a"
+	read := fakeReadStore{
+		head: map[string]string{stream: "tx2"},
+		blobs: map[string][]chain.TxBlob{stream: {
+			{Path: stream + "/tx/1_put.txpb", Bytes: []byte("tx1")},
+			{Path: stream + "/tx/2_put.txpb", Bytes: []byte("tx2")},
+		}},
+	}
+	codecs := chain.Codecs{Hasher: fakeHasher{}, Decoder: fakeDecoder{byBytes: map[string]domain.Transaction{
+		"tx1": {TxID: "t1", Timestamp: 1_000_000_000_000_000_000, Op: domain.TxOpPut},
+		"tx2": {TxID: "t2", Timestamp: 2_000_000_000_000_000_000, Op: domain.TxOpPut, ParentHash: "tx1"},
+	}}}
+	wantPlan := TruncatePlan{
+		ThresholdTimestamp: 1_500_000_000_000_000_000,
+		Streams:            []TruncateStreamPlan{{StreamPath: stream, KeptTx: 1, DroppedTx: 1, NewBaseHash: "tx2"}},
+	}
+	service := func(exec *fakeExecutor) *Service {
+		exec.fakeLister = fakeLister{streams: []string{stream}}
+		return NewService(t.TempDir(), Ports{Streams: exec, Read: read, Executor: exec}, codecs)
+	}
+
+	exec := &fakeExecutor{head: "c0ffee"}
+	result, err := service(exec).Truncate(context.Background(), TruncateOptions{Before: "1500000000", Yes: true})
+	if err != nil || result.Execution == nil || result.Execution.PlanCommit != "commit" || result.DryRun {
+		t.Fatalf("Truncate = %+v, %v", result, err)
+	}
+	if got := strings.Join(exec.calls, ", "); got != "head, list, record c0ffee" {
+		t.Fatalf("the service asked %q; want the head of main first, then the streams, then the plan recorded on that head", got)
+	}
+	if !reflect.DeepEqual(exec.plan, wantPlan) || !reflect.DeepEqual(result.Plan, wantPlan) {
+		t.Fatalf("the plan recorded is %+v and the one returned %+v; want %+v", exec.plan, result.Plan, wantPlan)
+	}
+
+	dry := &fakeExecutor{head: "c0ffee"}
+	result, err = service(dry).Truncate(context.Background(), TruncateOptions{Before: "1500000000", DryRun: true})
+	if err != nil || result.Execution != nil || !result.DryRun || !reflect.DeepEqual(result.Plan, wantPlan) {
+		t.Fatalf("dry run = %+v, %v", result, err)
+	}
+	if got := strings.Join(dry.calls, ", "); got != "list" {
+		t.Fatalf("a dry run asked %q; want the streams only", got)
+	}
+
+	moved := &fakeExecutor{head: "c0ffee", fail: fmt.Errorf("%w: refs/heads/main is at decaf, expected c0ffee", domain.ErrRefChanged)}
+	result, err = service(moved).Truncate(context.Background(), TruncateOptions{Before: "1500000000", Yes: true})
+	if !errors.Is(err, domain.ErrRefChanged) || err != moved.fail || result.Execution != nil || !reflect.DeepEqual(result.Plan, wantPlan) {
+		t.Fatalf("a plan the executor refuses = %+v, %v; want its error, the plan and no execution", result, err)
+	}
+
+	// A threshold that does not parse is refused before the executor is
+	// asked anything.
+	early := &fakeExecutor{}
+	if _, err := service(early).Truncate(context.Background(), TruncateOptions{Before: "not-a-threshold", Yes: true}); !errors.Is(err, ErrInvalidThreshold) || len(early.calls) != 0 {
+		t.Fatalf("an invalid threshold: %v after the calls %v", err, early.calls)
 	}
 }

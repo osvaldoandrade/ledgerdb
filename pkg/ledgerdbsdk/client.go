@@ -52,8 +52,8 @@ import (
 // Invariants: the only package-level state of the SDK. The first call makes
 // it, with background pack compaction on, and every call returns that one:
 // it is never replaced and never closed, so it lives as long as the
-// process, and Client.Close waits for its compactions and leaves its
-// handles open for the next client.
+// process, and Client.Close waits for the compaction of its own repository
+// and leaves its handles open for the next client.
 // Concurrency: safe from any number of goroutines: sync.OnceValue makes it
 // once, and core.Process is safe for concurrent use.
 // Why package-level: New and Open, the public API, have no place to receive
@@ -88,7 +88,9 @@ var process = sync.OnceValue(func() *core.Process {
 // takes its place meanwhile.
 // Concurrency: see the package comment. mu guards indexStore and db, watchMu
 // guards watch; StartIndexWatch and Close take mu while they hold watchMu,
-// and nothing takes the two in the other order.
+// and nothing takes the two in the other order. closing is held by Close
+// from its first line to its last, before the two others, and by nothing
+// else.
 type Client struct {
 	// cfg is the configuration as New normalized it: defaults applied, and
 	// the format of the repository in StreamLayout and HistoryMode. Its
@@ -113,6 +115,10 @@ type Client struct {
 
 	watchMu sync.Mutex
 	watch   *watchState
+
+	// closing puts the calls of Close in line: one that finds another at
+	// work returns only once that one has closed the sidecar.
+	closing sync.Mutex
 }
 
 // New returns a client of the repository at cfg.RepoPath, without opening
@@ -214,27 +220,35 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 }
 
 // Close stops the index watch and waits for its loop to end, waits for the
-// background pack compactions of the process, and closes the sidecar. Only
-// the sidecar and the watch close: the document calls of the client keep
-// working, and OpenIndex opens the sidecar again.
+// background pack compaction of the repository of the client, and closes
+// the sidecar. Only the sidecar and the watch close: the document calls of
+// the client keep working, and OpenIndex opens the sidecar again.
 //
 // Guarantees: when it returns, no watch of the client syncs the sidecar it
 // closed: the sidecar is closed only after the loop that used it has ended,
 // and a StartIndexWatch that races it either started first, and is stopped
-// here, or finds the sidecar gone and starts nothing.
-// Errors: the sidecar's when closing it fails; nil when it was not open.
-// Concurrency: safe from any goroutine, any number of times. It takes
-// watchMu, then mu, and holds neither while it waits. It waits for the
-// compactions of every client of the process, which the runtime does not
-// tell apart; the repository handles stay open for the next client.
+// here, or finds the sidecar gone and starts nothing. When it returns, the
+// sidecar every earlier or concurrent Close took is closed too: the calls
+// take turns, so none returns while another still holds the sidecar open.
+// Errors: the sidecar's when closing it fails; nil when it was not open, a
+// Close that found another one at work included.
+// Concurrency: safe from any goroutine, any number of times, and while the
+// other clients of the process write. It takes closing for the whole call,
+// then watchMu, then mu, and holds neither of the last two while it waits.
+// It waits for the compaction of its own repository only (the writes of
+// the other clients keep scheduling theirs, and a client must not wait for
+// them all); the repository handles stay open for the next client.
 // Why both locks at once: StartIndexWatch reads the sidecar and registers
 // its watch under watchMu, so taking the watch and the sidecar in one step
 // leaves it no moment in which the watch is already stopped and the sidecar
 // still there to start another on.
 //
-// Time: O(1) | Space: O(1), besides the waits for the sync the watch runs
-// and for the compactions.
+// Time: O(1) | Space: O(1), besides the waits for the sync the watch runs,
+// for the compaction and for a Close in progress.
 func (c *Client) Close() error {
+	c.closing.Lock()
+	defer c.closing.Unlock()
+
 	c.watchMu.Lock()
 	c.mu.Lock()
 	w, store := c.watch, c.indexStore
@@ -243,7 +257,7 @@ func (c *Client) Close() error {
 	c.watchMu.Unlock()
 
 	c.endWatch(w)
-	process().Git.WaitBackgroundCompaction()
+	c.repo.Store.WaitCompaction()
 	if store != nil {
 		return store.Close()
 	}

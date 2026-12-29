@@ -10,20 +10,61 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// RepoLock is a held repository lock: an advisory lock (flock on Unix,
-// LockFileEx on Windows) on ledgerdb.lock in the git directory. Writers hold
-// it shared and maintenance exclusively, so that maintenance never deletes
-// the objects of a write that has not published its ref.
+// lockFile is the open file of an advisory lock (flock on Unix, LockFileEx
+// on Windows): the repository lock, the compaction lock and the lock that
+// serializes the takeovers of stale ref locks are each one. tryLockFile
+// takes the lock and release gives it back.
 //
-// Invariants: file is the open lock file while the lock is held, and nil
-// once Unlock ran. The file is never removed: it is the target of the lock,
-// not a marker, so its presence says nothing about a lock being held, and
-// processes of other releases lock the same file.
-// Concurrency: one goroutine owns a RepoLock. The lock belongs to the open
+// Invariants: file is open. The file is the target of the lock, not a
+// marker: it is created on first use and never removed, so its presence
+// says nothing about a lock being held, and processes of other releases
+// lock the same file.
+// Concurrency: one goroutine owns a lockFile. The lock belongs to the open
 // file, not to the process, so two locks one process takes exclude each
 // other exactly as the locks of two processes do.
-type RepoLock struct {
+type lockFile struct {
 	file *os.File
+}
+
+// openLockFile opens the lock file at path for reading and writing, and
+// creates it, empty, when it is missing. Nothing is locked yet.
+//
+// Errors: the error of the open, as it is (os.ErrNotExist when the
+// directory does not exist).
+//
+// Time: O(1) | Space: O(1): one system call.
+func openLockFile(path string) (lockFile, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	return lockFile{file: f}, err
+}
+
+// release unlocks the file and closes it.
+//
+// Guarantees: the file is closed, which releases the lock even when the
+// unlock call failed.
+// Errors: the error of the unlock call, as it is, or else the error of
+// closing the file.
+//
+// Time: O(1) | Space: O(1): two system calls.
+func (l lockFile) release() error {
+	err := unlockFile(l.file)
+	closeErr := l.file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+// RepoLock is a held repository lock: the advisory lock on ledgerdb.lock in
+// the git directory. Writers hold it shared and maintenance exclusively, so
+// that maintenance never deletes the objects of a write that has not
+// published its ref.
+//
+// Invariants: lock is the open lock file while the lock is held, and the
+// zero value once Unlock ran.
+// Concurrency: one goroutine owns a RepoLock; see lockFile.
+type RepoLock struct {
+	lock lockFile
 }
 
 // LockRepoShared acquires the repository lock in shared mode (writers),
@@ -62,16 +103,12 @@ func LockRepoExclusive(ctx context.Context, repoPath string, timeout time.Durati
 //
 // Time: O(1) | Space: O(1): two system calls.
 func (l *RepoLock) Unlock() error {
-	if l == nil || l.file == nil {
+	if l == nil || l.lock.file == nil {
 		return nil
 	}
-	err := unlockFile(l.file)
-	closeErr := l.file.Close()
-	l.file = nil
-	if err != nil {
-		return err
-	}
-	return closeErr
+	err := l.lock.release()
+	l.lock = lockFile{}
+	return err
 }
 
 // lockRepo opens ledgerdb.lock in the git directory of repoPath and takes
@@ -96,7 +133,7 @@ func (l *RepoLock) Unlock() error {
 // Time: O(a) | Space: O(1), where a ≤ 8 + timeout/320ms is the number of
 // attempts, each one system call.
 func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time.Duration) (*RepoLock, error) {
-	f, err := os.OpenFile(filepath.Join(resolveGitDir(repoPath), domain.RepoLockFile), os.O_RDWR|os.O_CREATE, 0o644)
+	lock, err := openLockFile(filepath.Join(resolveGitDir(repoPath), domain.RepoLockFile))
 	if err != nil {
 		return nil, fmt.Errorf("open repository lock: %w", err)
 	}
@@ -104,21 +141,21 @@ func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time
 	deadline := time.Now().Add(timeout)
 	delay := 5 * time.Millisecond
 	for {
-		acquired, err := tryLockFile(f, exclusive)
+		acquired, err := tryLockFile(lock.file, exclusive)
 		if err != nil {
-			_ = f.Close()
+			_ = lock.file.Close()
 			return nil, fmt.Errorf("lock repository: %w", err)
 		}
 		if acquired {
-			return &RepoLock{file: f}, nil
+			return &RepoLock{lock: lock}, nil
 		}
 		if timeout <= 0 || time.Now().After(deadline) {
-			_ = f.Close()
+			_ = lock.file.Close()
 			return nil, domain.ErrRepoBusy
 		}
 		select {
 		case <-ctx.Done():
-			_ = f.Close()
+			_ = lock.file.Close()
 			return nil, ctx.Err()
 		case <-time.After(delay):
 		}

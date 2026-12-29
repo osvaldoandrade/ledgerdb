@@ -353,7 +353,7 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 		if err := exclusive.Unlock(); err != nil {
 			t.Fatalf("Unlock: %v", err)
 		}
-		compaction.release()
+		_ = compaction.release()
 
 		want := append(append([]string{}, before...), "ledgerdb.lock", "ledgerdb-compact.lock")
 		sort.Strings(want)
@@ -592,7 +592,7 @@ func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
 		gitSetenv(rt, "TZ=LDB5")
 	}
 
-	execution, err := store.Truncate(ctx, charTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, charTruncatePlan(), "")
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
@@ -677,7 +677,7 @@ func TestCharacterizationTruncateWithoutGit(t *testing.T) {
 	listing := charListing(t, repo)
 	t.Setenv("PATH", "")
 
-	execution, err := store.Truncate(ctx, charTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, charTruncatePlan(), "")
 	if err != nil {
 		t.Fatalf("Truncate without git: %v", err)
 	}

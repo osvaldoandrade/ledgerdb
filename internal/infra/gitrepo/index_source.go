@@ -95,11 +95,12 @@ func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]indexapp.Co
 // bounded by limits.
 //
 // The head commit, its state tree and the base state tree are resolved once
-// and pinned by hash; every batch then re-acquires the repository, resumes
-// the diff walk right after the last path of the previous batch and reads the
-// blobs of the next batch. The repository handle is released before fn runs,
-// so neither the blob bytes of the whole state nor the repository lock are
-// held while the index applies a batch.
+// and pinned by hash; every batch then re-acquires the repository, goes on
+// with the diff walk where the batch before it stopped (the walker keeps the
+// decoded directories of its path, so no batch descends from the root
+// again) and reads the blobs of the next batch. The repository handle is
+// released before fn runs, so neither the blob bytes of the whole state nor
+// the repository lock are held while the index applies a batch.
 //
 // Guarantees: when main exists fn is called at least once, every call with
 // the same pinned head and state tree, and the last one has Last set; when
@@ -112,10 +113,10 @@ func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]indexapp.Co
 // source.
 //
 // Time: O(e + b) | Space: O(w + B), where e is the entries of the state
-// directories whose hashes differ, which the walk visits (each batch after
-// the first also descends again to its resume point), b the bytes of the
-// changed transactions, w the entries of the directories along one path and
-// B the bytes of one batch.
+// directories whose hashes differ, which the walk visits once whatever the
+// number of batches, b the bytes of the changed transactions, w the entries
+// of the directories along one path, which the walker keeps between
+// batches, and B the bytes of one batch.
 func (s *Store) StateTxsSince(ctx context.Context, state indexapp.State, limits indexapp.BatchLimits, fn indexapp.StateBatchFunc) (indexapp.StateTxsResult, error) {
 	if err := ctx.Err(); err != nil {
 		return indexapp.StateTxsResult{}, err
@@ -134,9 +135,9 @@ func (s *Store) StateTxsSince(ctx context.Context, state indexapp.State, limits 
 	}
 
 	limits = limits.Normalize()
-	var resume []string
+	var walker *changedTxWalker
 	for {
-		batch, err := s.rt.readStateBatch(ctx, s.repoPath, plan, resume, limits)
+		batch, err := s.rt.readStateBatch(ctx, s.repoPath, plan, &walker, limits)
 		if err != nil {
 			return result, err
 		}
@@ -149,7 +150,6 @@ func (s *Store) StateTxsSince(ctx context.Context, state indexapp.State, limits 
 		if err != nil || !batch.more {
 			return result, err
 		}
-		resume = batch.resume
 	}
 }
 
@@ -169,9 +169,9 @@ type stateDiffPlan struct {
 // last built from. found is false when main does not exist yet.
 //
 // Errors: indexapp.ErrStateUnavailable, bare, when the head of main has no
-// state tree; "read main ref: ...", "read main commit: ...", "read main
-// tree: ..." and "read state tree: ..." wrapping go-git's errors; those of
-// indexedStateTree and of opening the repository.
+// state tree; loadMain's "read main ref: ...", "read main commit: ..." and
+// "read main tree: ...", and "read state tree: ...", wrapping go-git's
+// errors; those of indexedStateTree and of opening the repository.
 // Concurrency: holds the cached handle while it reads.
 //
 // Time: O(n) | Space: O(n), where n is the number of entries of the root and
@@ -183,20 +183,12 @@ func (rt *Runtime) planStateDiff(repoPath string, state indexapp.State) (stateDi
 	}
 	defer release()
 
-	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
-	if err != nil {
-		if errors.Is(err, plumbing.ErrReferenceNotFound) {
-			return stateDiffPlan{}, false, nil
-		}
-		return stateDiffPlan{}, false, fmt.Errorf("read main ref: %w", err)
+	headCommit, headTree, err := loadMain(repo)
+	if errors.Is(err, domain.ErrDocNotFound) {
+		return stateDiffPlan{}, false, nil
 	}
-	headCommit, err := repo.CommitObject(ref.Hash())
 	if err != nil {
-		return stateDiffPlan{}, false, fmt.Errorf("read main commit: %w", err)
-	}
-	headTree, err := headCommit.Tree()
-	if err != nil {
-		return stateDiffPlan{}, false, fmt.Errorf("read main tree: %w", err)
+		return stateDiffPlan{}, false, err
 	}
 	headState, err := headTree.Tree(domain.StateRoot)
 	if err != nil {
@@ -263,55 +255,59 @@ func indexedStateTree(repo *git.Repository, state indexapp.State, headState plum
 }
 
 // stateBatch is one batch readStateBatch read.
-//
-// Invariants: resume is set exactly when more is.
 type stateBatch struct {
 	txs []indexapp.CommitTx
-	// more reports that at least one changed tx follows this batch; resume
-	// is then the path (relative to the state root) of the last tx read.
-	more   bool
-	resume []string
+	// more reports that at least one changed tx follows this batch: the
+	// walker stands at it.
+	more bool
 }
 
-// readStateBatch reads the next batch of changed state txs after resume: up
-// to limits.MaxTxs transactions, closed early once it holds limits.MaxBytes
+// readStateBatch reads the next batch of changed state txs of plan: up to
+// limits.MaxTxs transactions, closed early once it holds limits.MaxBytes
 // bytes; a single larger transaction still forms a batch of its own.
 //
-// Requires: limits is normalized; resume is nil or the resume of the
-// previous batch of the same plan.
+// Requires: limits is normalized; *walker is nil for the first batch of a
+// stream, and what the batch before it left for the others.
+// Guarantees: the first batch starts the walk, which the next ones go on
+// with: *walker stands at the first transaction this batch did not take.
 // Errors: "read state tree: ..." and "read indexed state tree: ..." wrapping
-// go-git's errors; "read tx file <path>: ..." when a blob cannot be read;
-// those of the walk (changedTxWalker) and of opening the repository.
-// Concurrency: holds the cached handle for the whole batch.
+// go-git's errors, for the first batch, which reads the two roots; "read tx
+// file <path>: ..." when a blob cannot be read; those of the walk
+// (changedTxWalker) and of opening the repository.
+// Concurrency: holds the cached handle for the whole batch, and leaves the
+// walker with nothing that belongs to it.
 // Why it stops before the first transaction that does not fit: that blob is
 // never read, so a batch reads only what it returns.
 //
 // Time: O(e + b) | Space: O(w + b), where e is the entries of the changed
-// directories the batch walks from its resume point, b the bytes of its
-// transactions and w the entries of the directories along one path.
-func (rt *Runtime) readStateBatch(ctx context.Context, repoPath string, plan stateDiffPlan, resume []string, limits indexapp.BatchLimits) (stateBatch, error) {
+// directories the batch walks, b the bytes of its transactions and w the
+// entries of the directories along one path.
+func (rt *Runtime) readStateBatch(ctx context.Context, repoPath string, plan stateDiffPlan, walker **changedTxWalker, limits indexapp.BatchLimits) (stateBatch, error) {
 	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return stateBatch{}, err
 	}
 	defer release()
 
-	head, err := repo.TreeObject(plan.headState)
-	if err != nil {
-		return stateBatch{}, fmt.Errorf("read state tree: %w", err)
-	}
-	var base *object.Tree
-	if !plan.baseState.IsZero() {
-		base, err = repo.TreeObject(plan.baseState)
+	if *walker == nil {
+		head, err := repo.TreeObject(plan.headState)
 		if err != nil {
-			return stateBatch{}, fmt.Errorf("read indexed state tree: %w", err)
+			return stateBatch{}, fmt.Errorf("read state tree: %w", err)
 		}
+		var base *object.Tree
+		if !plan.baseState.IsZero() {
+			base, err = repo.TreeObject(plan.baseState)
+			if err != nil {
+				return stateBatch{}, fmt.Errorf("read indexed state tree: %w", err)
+			}
+		}
+		started := newChangedTxWalker(base, head)
+		*walker = &started
 	}
 
 	var batch stateBatch
 	var size int64
-	last := ""
-	walker := changedTxWalker{ctx: ctx, repo: repo, visit: func(relPath string, hash plumbing.Hash) (bool, error) {
+	_, err = (*walker).walk(ctx, repo, func(relPath string, hash plumbing.Hash) (bool, error) {
 		if len(batch.txs) >= limits.MaxTxs || (len(batch.txs) > 0 && size >= limits.MaxBytes) {
 			// The batch is full and another tx exists: stop before reading it.
 			batch.more = true
@@ -323,14 +319,10 @@ func (rt *Runtime) readStateBatch(ctx context.Context, repoPath string, plan sta
 		}
 		batch.txs = append(batch.txs, indexapp.CommitTx{Path: path.Join(domain.StateRoot, relPath), Bytes: data})
 		size += int64(len(data))
-		last = relPath
 		return false, nil
-	}}
-	if _, err := walker.walk(base, head, "", resume); err != nil {
+	})
+	if err != nil {
 		return stateBatch{}, err
-	}
-	if batch.more {
-		batch.resume = strings.Split(last, "/")
 	}
 	return batch, nil
 }
@@ -346,14 +338,7 @@ func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := blob.Reader()
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = reader.Close()
-	}()
-	return io.ReadAll(reader)
+	return blobBytes(blob)
 }
 
 // commitTxsForRoot returns the transaction files below root that the commit
@@ -361,10 +346,8 @@ func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 // a commit without parent; deleted files are left out.
 //
 // Errors: the context's error; indexapp.ErrMergeCommitUnsupported, bare, for
-// a commit with more than one parent; "read commit: ...", "read commit tree:
-// ...", "read commit parent: ...", "read parent tree: ...", "diff trees:
-// ..." and "read change action: ..." wrapping go-git's errors; those of
-// readTreeFile, listAllTxs and of opening the repository.
+// a commit with more than one parent; "read commit: ..." wrapping go-git's
+// error; those of commitTxFiles and of opening the repository.
 // Concurrency: holds the cached handle while it reads.
 //
 // Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
@@ -387,12 +370,59 @@ func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) (
 	if commit.NumParents() > 1 {
 		return nil, indexapp.ErrMergeCommitUnsupported
 	}
+	return commitTxFiles(ctx, commit, root)
+}
+
+// commitTxFiles returns the transaction files commit added or changed, with
+// their content: those its tree holds and the tree of its parent does not
+// hold the same way, or, for a commit that has no parent or several, every
+// one of its tree, in tree order. root limits them to the files below one
+// root directory (documents or state); the empty root takes both. It is
+// the one listing of the transactions of a commit, for the index sync and
+// for the statistics.
+//
+// Guarantees: deleted files are left out; nothing is decoded.
+// Errors: the context's error, checked before each file; "read commit tree:
+// ...", "read commit parent: ...", "read parent tree: ...", "diff trees:
+// ..." and "read change action: ..." wrapping go-git's errors; those of
+// readTreeFile for a changed file; "read tx file <path>: ..." for a file of
+// the whole tree, and the errors of walking it.
+// Concurrency: the caller holds the handle commit was read through.
+// Why the type of the index sync: it hands the slice on as it is, once per
+// commit of a history sync; the statistics decode each element.
+//
+// Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
+// trees the diff visits (of the whole tree without a single parent) and b
+// the bytes of the transactions returned.
+func commitTxFiles(ctx context.Context, commit *object.Commit, root string) ([]indexapp.CommitTx, error) {
 	tree, err := commit.Tree()
 	if err != nil {
 		return nil, fmt.Errorf("read commit tree: %w", err)
 	}
-	if commit.NumParents() == 0 {
-		return listAllTxs(ctx, tree, root)
+	var txs []indexapp.CommitTx
+	if commit.NumParents() != 1 {
+		files := tree.Files()
+		defer files.Close()
+		for {
+			file, err := files.Next()
+			if errors.Is(err, io.EOF) {
+				return txs, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !isTxPathForRoot(file.Name, root) {
+				continue
+			}
+			data, err := blobBytes(&file.Blob)
+			if err != nil {
+				return nil, fmt.Errorf("read tx file %s: %w", file.Name, err)
+			}
+			txs = append(txs, indexapp.CommitTx{Path: file.Name, Bytes: data})
+		}
 	}
 
 	parent, err := commit.Parent(0)
@@ -407,8 +437,6 @@ func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) (
 	if err != nil {
 		return nil, fmt.Errorf("diff trees: %w", err)
 	}
-
-	var txs []indexapp.CommitTx
 	for _, change := range changes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -417,57 +445,14 @@ func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) (
 		if err != nil {
 			return nil, fmt.Errorf("read change action: %w", err)
 		}
-		if action == merkletrie.Delete {
+		if action == merkletrie.Delete || !isTxPathForRoot(change.To.Name, root) {
 			continue
 		}
-		name := change.To.Name
-		if !isTxPathForRoot(name, root) {
-			continue
-		}
-		txBytes, err := readTreeFile(tree, name)
+		txBytes, err := readTreeFile(tree, change.To.Name)
 		if err != nil {
 			return nil, err
 		}
-		txs = append(txs, indexapp.CommitTx{Path: name, Bytes: txBytes})
-	}
-	return txs, nil
-}
-
-// listAllTxs returns every transaction file below root in tree, in tree
-// order.
-//
-// Errors: the context's error; "read tx file <path>: ..." wrapping go-git's
-// error; those of walking the tree.
-// Concurrency: the caller holds the handle tree was read through.
-//
-// Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
-// tree and b the bytes of the transactions returned.
-func listAllTxs(ctx context.Context, tree *object.Tree, root string) ([]indexapp.CommitTx, error) {
-	iter := tree.Files()
-	var txs []indexapp.CommitTx
-	err := iter.ForEach(func(file *object.File) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !isTxPathForRoot(file.Name, root) {
-			return nil
-		}
-		reader, err := file.Reader()
-		if err != nil {
-			return fmt.Errorf("read tx file %s: %w", file.Name, err)
-		}
-		defer func() {
-			_ = reader.Close()
-		}()
-		data, err := io.ReadAll(reader)
-		if err != nil {
-			return fmt.Errorf("read tx file %s: %w", file.Name, err)
-		}
-		txs = append(txs, indexapp.CommitTx{Path: file.Name, Bytes: data})
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		txs = append(txs, indexapp.CommitTx{Path: change.To.Name, Bytes: txBytes})
 	}
 	return txs, nil
 }
@@ -481,9 +466,10 @@ func isTxPath(filePath string) bool {
 }
 
 // isTxPathForRoot reports whether filePath names a transaction file below
-// the root directory root (documents or state).
+// the root directory root (documents or state), or, for the empty root,
+// anywhere.
 //
 // Time: O(n) | Space: O(1), where n is len(filePath).
 func isTxPathForRoot(filePath, root string) bool {
-	return strings.HasPrefix(filePath, root+"/") && isTxPath(filePath)
+	return (root == "" || strings.HasPrefix(filePath, root+"/")) && isTxPath(filePath)
 }

@@ -24,13 +24,18 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// The ledger's branch and the retry policy of a write that loses the
-// compare-and-swap on it: at most casMaxRetries attempts, the n-th (from 0)
-// after a random wait below casBackoffBase << n.
+// The ledger's branch (domain.MainRef) and the retry policy of a write that
+// loses the compare-and-swap on it: at most casMaxRetries attempts, and
+// between them waits that add up to less than casWaitBudget, the sum of
+// casBackoffBase << n over the attempts that are followed by another (375
+// ms). refLockPoll is how often a write that waits for the lock of main
+// looks whether it is gone (awaitRetry).
 const (
-	mainRefName    = "refs/heads/main"
+	mainRefName    = domain.MainRef
 	casMaxRetries  = 5
 	casBackoffBase = 25 * time.Millisecond
+	casWaitBudget  = casBackoffBase * (1<<(casMaxRetries-1) - 1)
+	refLockPoll    = time.Millisecond
 )
 
 // errMainRefEmpty reports a zero-length refs/heads/main: what the old
@@ -44,34 +49,23 @@ var errMainRefEmpty = errors.New("refs/heads/main is empty, probably torn by a c
 // the HEAD file of streamPath names on main of the repository of s, or ""
 // when main, the stream or its HEAD does not exist, or HEAD is blank.
 //
-// Errors: ctx.Err() before anything is read; the errors of acquireRepo;
-// "read main ref: ...", "read main commit: ..." or "read main tree: ..."
-// wrapping go-git's error; "stream tx missing at <path>" (no sentinel) when
-// HEAD names a file that does not exist.
+// Errors: those of withMainTree, but a missing main; "stream tx missing at
+// <path>" (no sentinel) when HEAD names a file that does not exist.
 // Concurrency: holds the handle of the repository for the read; main is
 // resolved once, so the result is one commit's view.
 //
-// Time: O(p·log p + T + x) | Space: O(p + T + x), where p is the number of
-// files in objects/pack (see acquireRepo), T the size of the trees on the
-// path to the stream and x the size of the transaction.
+// Time: O(p + T + x) | Space: O(T + x), where p is the cost of taking the
+// handle (see acquireRepo), T the size of the trees on the path to the
+// stream and x the size of the transaction.
 func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
-	if err != nil {
-		return "", err
-	}
-	defer release()
-
-	tree, err := loadMainTree(repo)
+	tree, release, err := s.withMainTree(ctx)
 	if err != nil {
 		if errors.Is(err, domain.ErrDocNotFound) {
 			return "", nil
 		}
 		return "", err
 	}
+	defer release()
 	return loadStreamHeadHash(tree, normalizeTreePath(streamPath))
 }
 
@@ -95,7 +89,9 @@ func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, 
 //
 // Guarantees: once the write succeeded, and its locks are released, the
 // packs are compacted when due: inline, or on the runtime's goroutine when
-// background compaction is on. A compaction never fails or undoes the write.
+// background compaction is on. A compaction never fails or undoes the
+// write: its failure goes to the owner of the runtime
+// (RuntimeOptions.CompactionFailed), and an inline one stops when ctx ends.
 // Errors: those of putTx.
 //
 // Time: O(W + c·T) | Space: O(W + T), where W is the size of the
@@ -112,7 +108,7 @@ func (s *Store) PutTx(ctx context.Context, write chain.TxWrite) (chain.PutResult
 	if s.rt.background.Load() {
 		s.rt.scheduleCompaction(s.repoPath, out.gitDir, out.sync)
 	} else {
-		_, _ = s.rt.compactPacksIfDue(context.WithoutCancel(ctx), s.repoPath, out.gitDir, out.sync)
+		s.rt.compact(ctx, s.repoPath, out.gitDir, out.sync)
 	}
 	return out.result, nil
 }
@@ -126,37 +122,47 @@ type putOutcome struct {
 	sync   bool
 }
 
+// pendingTx is a write between its attempts: what the first attempt made
+// and the later ones use again.
+//
+// Invariants: objects is nil until the first attempt took the handle; from
+// then on gitDir is the git directory of the repository and edits place the
+// blobs of the write, which objects holds staged.
+type pendingTx struct {
+	objects *objectBatch
+	edits   []treeEdit
+	gitDir  string
+}
+
 // putTx is PutTx without the compaction: it takes the repository lock and
-// the handle, stores the blobs of the write once, and tries commitTx until
-// main stays still long enough.
+// tries attemptTx until main stays still long enough.
 //
 // Guarantees: on error main is unmoved by this write. The objects it
 // published before it failed (an attempt that failed after publish, or a
 // signed commit, whose trees are published before the compare-and-swap)
 // stay unreferenced until gc prunes them.
 // Errors: ctx.Err(); the error of domain.ParseDurability, wrapping
-// domain.ErrInvalidDurability; "open git repo: ..." wrapping
-// git.ErrRepositoryNotExists when the path holds no repository;
-// domain.ErrRepoBusy when maintenance holds the repository lock past the
-// write timeout; domain.ErrHeadChanged, bare, when the stream's head is not
-// the expected one; after casMaxRetries lost compare-and-swaps,
-// domain.ErrHeadChanged wrapping the last ref error, which also matches
-// domain.ErrRefChanged; the other errors of the steps, as they are.
-// Concurrency: takes the repository lock shared, then the handle, and
-// releases both before it returns. It keeps both while it sleeps between
-// attempts, so the other operations of the process on the repository wait
-// for its retries too.
+// domain.ErrInvalidDurability, for a store whose durability does not exist;
+// "open git repo: ..." wrapping git.ErrRepositoryNotExists when the path
+// holds no repository; domain.ErrRepoBusy when maintenance holds the
+// repository lock past the write timeout; domain.ErrHeadChanged, bare, when
+// the stream's head is not the expected one; after casMaxRetries lost
+// compare-and-swaps, domain.ErrHeadChanged wrapping the last ref error,
+// which also matches domain.ErrRefChanged; the other errors of the steps,
+// as they are.
+// Concurrency: takes the repository lock shared for the whole write, and
+// the handle for each attempt only: while it waits between two attempts the
+// other operations of the process on the repository run, reads included.
 //
 // Time: O(W + c·T) | Space: O(W + T), as for PutTx.
 func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return putOutcome{}, err
 	}
-	durability, err := domain.ParseDurability(string(s.options.Durability))
-	if err != nil {
-		return putOutcome{}, err
+	if s.durabilityErr != nil {
+		return putOutcome{}, s.durabilityErr
 	}
-	if err := requireRepository(s.repoPath); err != nil {
+	if _, err := requireRepository(s.repoPath); err != nil {
 		return putOutcome{}, err
 	}
 
@@ -168,38 +174,17 @@ func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, err
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
-	if err != nil {
-		return putOutcome{}, err
-	}
-	defer release()
-
-	gitDir, err := gitDirOf(repo)
-	if err != nil {
-		return putOutcome{}, err
-	}
-	objects := newObjectBatch(repo.Storer, gitDir, durability, s.rt.durability)
-	defer objects.discard()
-
-	// Blobs do not depend on the base commit: store them once for all attempts.
-	edits, err := s.writeTxBlobs(objects, write)
-	if err != nil {
-		return putOutcome{}, err
-	}
-
+	var pending pendingTx
+	wait := casWaitBudget
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return putOutcome{}, err
 		}
-		mark := objects.mark()
-		commitHash, err := s.commitTx(ctx, repo, gitDir, objects, write, edits)
+		commitHash, err := s.attemptTx(ctx, write, &pending)
 		if err == nil {
 			result := chain.PutResult{CommitHash: commitHash.String(), TxHash: write.TxHash, TxID: write.Tx.TxID}
-			return putOutcome{result: result, gitDir: gitDir, sync: objects.sync}, nil
+			return putOutcome{result: result, gitDir: pending.gitDir, sync: pending.objects.sync}, nil
 		}
-		// Drop the trees and the commit of the attempt: a retry builds them
-		// again on the new main. The blobs, staged before the mark, stay.
-		objects.rollback(mark)
 		if !errors.Is(err, storage.ErrReferenceHasChanged) {
 			return putOutcome{}, err
 		}
@@ -212,10 +197,54 @@ func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, err
 			// this document.
 			return putOutcome{}, fmt.Errorf("%w: %w", domain.ErrHeadChanged, err)
 		}
-		if err := sleepWithBackoff(ctx, attempt); err != nil {
+		if err := awaitRetry(ctx, pending.gitDir, attempt, errors.Is(err, errRefLocked), &wait); err != nil {
 			return putOutcome{}, err
 		}
 	}
+}
+
+// attemptTx is one attempt of a write, inside one acquisition of the
+// handle: the first one stores the blobs of the write, which do not depend
+// on the base commit, and every one tries commitTx on main as it is now.
+//
+// Guarantees: the handle is released when it returns, whatever happened.
+// After a failed attempt the trees and the commit it staged are dropped, so
+// that the next one builds them again on the new main; the blobs stay.
+// Errors: those of acquireRepo, gitDirOf, writeTxBlobs and commitTx.
+// Concurrency: holds the handle of the repository from its first line to
+// its return. The handle may have been reopened since the attempt before
+// (ForgetRepo), so the batch reads through the storer of this acquisition.
+//
+// Time: O(W + T) for the first attempt, O(T) for the others | Space: O(W +
+// T), with the variables of PutTx.
+func (s *Store) attemptTx(ctx context.Context, write chain.TxWrite, pending *pendingTx) (plumbing.Hash, error) {
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	defer release()
+
+	if pending.objects == nil {
+		gitDir, err := gitDirOf(repo)
+		if err != nil {
+			return plumbing.ZeroHash, err
+		}
+		objects := newObjectBatch(repo.Storer, gitDir, s.options.Durability, s.rt.durability)
+		edits, err := s.writeTxBlobs(objects, write)
+		if err != nil {
+			return plumbing.ZeroHash, err
+		}
+		*pending = pendingTx{objects: objects, edits: edits, gitDir: gitDir}
+	}
+	objects := pending.objects
+	objects.EncodedObjectStorer = repo.Storer
+
+	mark := objects.mark()
+	commitHash, err := s.commitTx(ctx, repo, pending.gitDir, objects, write, pending.edits)
+	if err != nil {
+		objects.rollback(mark)
+	}
+	return commitHash, err
 }
 
 // writeTxBlobs stores the blobs of a write and returns the tree edits that
@@ -440,18 +469,22 @@ func ensureMainRefIntact(gitDir string) error {
 	return nil
 }
 
-// requireRepository fails like acquireRepo when repoPath is not a git
-// repository, so the write lock file is never created outside a repository.
+// requireRepository returns the git directory of repoPath (resolveGitDir),
+// and fails like acquireRepo when it is not a git repository, so that the
+// callers that would create a lock file there, or read a ref, stop first.
 //
+// Guarantees: the directory is spelled as repoPath is, its links not
+// resolved; it holds a HEAD.
 // Errors: "open git repo: ..." wrapping git.ErrRepositoryNotExists when the
 // git directory resolveGitDir names has no HEAD.
 //
 // Time: O(l) | Space: O(l), where l is len(repoPath); two stat calls.
-func requireRepository(repoPath string) error {
-	if _, err := os.Stat(filepath.Join(resolveGitDir(repoPath), "HEAD")); err != nil {
-		return fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
+func requireRepository(repoPath string) (string, error) {
+	gitDir := resolveGitDir(repoPath)
+	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+		return "", fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
 	}
-	return nil
+	return gitDir, nil
 }
 
 // loadStreamHeadHash returns the content hash of the transaction the HEAD
@@ -459,9 +492,8 @@ func requireRepository(repoPath string) error {
 // the HEAD file is missing or blank.
 //
 // Errors: "stream tx missing at <path>" (no sentinel) when HEAD names a file
-// that does not exist; the errors of readTreeFile.
+// that does not exist; the errors of resolveHead and readTreeFile.
 // Requires: the caller holds the handle the tree was read through.
-// Why the HEAD file is read inline: see LoadHeadTx; every write reads it.
 //
 // Time: O(T + x) | Space: O(T + x), where T is the size of the trees on the
 // path to the stream and x the size of the transaction.
@@ -469,22 +501,11 @@ func loadStreamHeadHash(tree *object.Tree, streamPath string) (string, error) {
 	if tree == nil {
 		return "", nil
 	}
-
-	headPath := path.Join(streamPath, domain.StreamHeadFile)
-	headContent, err := readTreeFile(tree, headPath)
-	if err != nil {
-		if errors.Is(err, object.ErrFileNotFound) {
-			return "", nil
-		}
+	rel, err := resolveHead(tree, path.Join(streamPath, domain.StreamHeadFile))
+	if err != nil || len(rel) == 0 {
 		return "", err
 	}
-
-	relPath := strings.TrimSpace(string(headContent))
-	if relPath == "" {
-		return "", nil
-	}
-
-	txPath := path.Join(streamPath, relPath)
+	txPath := path.Join(streamPath, string(rel))
 	txBytes, err := readTreeFile(tree, txPath)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
@@ -492,19 +513,94 @@ func loadStreamHeadHash(tree *object.Tree, streamPath string) (string, error) {
 		}
 		return "", err
 	}
-
 	return domain.TxHash(txBytes), nil
 }
 
-// sleepWithBackoff waits before the retry that follows attempt, a random
-// time below casBackoffBase << attempt (full jitter, the AWS pattern: writers
-// that collided once spread their retries instead of colliding again).
+// resolveHead returns what the HEAD file at headPath of tree names: the
+// text of the file without the white space around it, the path of the
+// newest transaction relative to the directory of the file. It is the one
+// reading of a HEAD file, of a stream and of a state entry alike.
+//
+// Guarantees: nil, without error, when there is no file at headPath or it
+// is blank.
+// Errors: those of readTreeFile, but a missing file.
+// Requires: the caller holds the handle the tree was read through.
+// Why bytes and not a string: every caller joins the name to a path at
+// once, and a conversion that does not outlive that expression stays in a
+// stack buffer (a state entry's HEAD is 16 bytes); a string returned from
+// here would be allocated on every read and every write.
+//
+// Time: O(T + h) | Space: O(T + h), where T is the size of the trees on the
+// path to the file and h its size.
+func resolveHead(tree *object.Tree, headPath string) ([]byte, error) {
+	content, err := readTreeFile(tree, headPath)
+	if errors.Is(err, object.ErrFileNotFound) {
+		return nil, nil
+	}
+	return bytes.TrimSpace(content), err
+}
+
+// awaitRetry waits before the retry that follows attempt, and takes what it
+// waited out of budget, the time the write may still wait in all.
+//
+// A write that lost because main had moved first waits a random time below
+// casBackoffBase << attempt (jitteredBackoff: writers that collided once
+// spread their retries instead of colliding again); one that lost because
+// the ref was locked does not. Then either waits for as long as the lock of
+// main is there: its holder is about to move main, so an attempt made
+// before it has is lost in advance, and one made long after it meets the
+// next holder's lock.
+//
+// Guarantees: it returns as soon as the lock file of main is gone (looked
+// at every refLockPoll), and when budget is spent at the latest: the waits
+// of a write stay what they were, five attempts and less than 375 ms in
+// all. With no budget left it returns at once, and the attempts that
+// remain follow each other without a wait.
+// Errors: ctx.Err() when ctx ends first.
+// Why the lock is waited for: with waits drawn at random whatever the
+// reason, a writer in a loop took the lock again within its own turnaround
+// while the others slept tens of milliseconds, and they found it locked at
+// every attempt, each attempt made into a held lock costing them the moment
+// it was released. That starved a writer for all hundred attempts of
+// TestCompactionRunsAlongsideWriters on a slow disk, where a lock is held
+// for long.
+//
+// Time: O(1) per look | Space: O(1): three timers at most.
+func awaitRetry(ctx context.Context, gitDir string, attempt int, locked bool, budget *time.Duration) error {
+	started := time.Now()
+	defer func() { *budget -= time.Since(started) }()
+	if !locked {
+		if err := jitterSleep(ctx, min(jitteredBackoff(attempt), *budget)); err != nil {
+			return err
+		}
+	}
+	deadline := time.NewTimer(*budget - time.Since(started))
+	defer deadline.Stop()
+	poll := time.NewTicker(refLockPoll)
+	defer poll.Stop()
+	lockPath := filepath.Join(gitDir, filepath.FromSlash(mainRefName)) + ".lock"
+	for {
+		if _, err := os.Lstat(lockPath); err != nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return nil
+		case <-poll.C:
+		}
+	}
+}
+
+// jitterSleep waits for delay, or until ctx ends: the one wait of the retry
+// loops of this package, whose callers draw the delay at random (full
+// jitter, the AWS pattern).
 //
 // Errors: ctx.Err() when ctx ends first.
 //
 // Time: O(1) | Space: O(1): one timer.
-func sleepWithBackoff(ctx context.Context, attempt int) error {
-	delay := jitteredBackoff(attempt)
+func jitterSleep(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -544,20 +640,36 @@ func readTreeFile(tree *object.Tree, filePath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	reader, err := file.Reader()
+	data, err := blobBytes(&file.Blob)
 	if err != nil {
 		return nil, fmt.Errorf("read file %s: %w", filePath, err)
 	}
-	defer func() {
-		_ = reader.Close()
-	}()
+	return data, nil
+}
 
-	data, err := io.ReadAll(reader)
+// blobBytes returns the content of blob in one buffer of the size the blob
+// declares: the one read of a blob of this package, behind the texts each
+// caller gives its failures.
+//
+// Guarantees: exactly blob.Size bytes, never nil.
+// Errors: the error of opening the blob's reader, or of reading it, as it
+// is; io.ErrUnexpectedEOF when the content ends before the declared size.
+// Requires: the caller holds the handle the blob was read through.
+// Why not io.ReadAll: it starts from 512 bytes and grows, copying what it
+// read each time, although the size is known before the first byte.
+//
+// Time: O(b) | Space: O(b), where b is the size of the blob: one allocation.
+func blobBytes(blob *object.Blob) ([]byte, error) {
+	reader, err := blob.Reader()
 	if err != nil {
-		return nil, fmt.Errorf("read file %s: %w", filePath, err)
+		return nil, err
 	}
-
+	data := make([]byte, blob.Size)
+	_, err = io.ReadFull(reader, data)
+	_ = reader.Close()
+	if err != nil {
+		return nil, err
+	}
 	return data, nil
 }
 

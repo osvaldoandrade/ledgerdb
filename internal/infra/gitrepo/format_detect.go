@@ -95,8 +95,8 @@ func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (Str
 		return StreamFormat{}, err
 	}
 	result := StreamFormat{Ref: ref.String()}
-	docsEntry, ok := formatTreeDir(root, domain.DocumentsRoot)
-	if !ok {
+	docsEntry := childEntry(root, domain.DocumentsRoot)
+	if docsEntry == nil || docsEntry.Mode != filemode.Dir {
 		return result, nil
 	}
 	docs, err := object.GetTree(repo.Storer, docsEntry.Hash)
@@ -257,8 +257,8 @@ func formatStreamCompacted(s storer.EncodedObjectStorer, stream object.TreeEntry
 	if err != nil {
 		return false, err
 	}
-	txEntry, ok := formatTreeDir(streamTree, domain.TxDirName)
-	if !ok {
+	txEntry := childEntry(streamTree, domain.TxDirName)
+	if txEntry == nil || txEntry.Mode != filemode.Dir {
 		return false, nil
 	}
 	txTree, err := object.GetTree(s, txEntry.Hash)
@@ -322,19 +322,6 @@ func summarizeFormatCollections(names []string) string {
 		return strings.Join(names, ", ")
 	}
 	return fmt.Sprintf("%s and %d more", strings.Join(names[:maxNames], ", "), len(names)-maxNames)
-}
-
-// formatTreeDir returns the entry called name; ok is false when it is missing
-// or not a directory.
-//
-// Time: O(e) | Space: O(1), where e is the number of entries of tree.
-func formatTreeDir(tree *object.Tree, name string) (object.TreeEntry, bool) {
-	for _, entry := range tree.Entries {
-		if entry.Name == name {
-			return entry, entry.Mode == filemode.Dir
-		}
-	}
-	return object.TreeEntry{}, false
 }
 
 // formatFirstDir returns the first directory entry whose name matches.

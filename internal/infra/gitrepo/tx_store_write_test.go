@@ -300,7 +300,7 @@ func mainTreeEntryHash(t *testing.T, repoDir, entryPath string) string {
 		t.Fatal(err)
 	}
 	defer release()
-	tree, err := loadMainTree(repo)
+	_, tree, err := loadMain(repo)
 	if err != nil {
 		t.Fatal(err)
 	}

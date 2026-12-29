@@ -75,10 +75,10 @@ func (s *Store) WriteSchema(ctx context.Context, collection string, schema []byt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	durability, err := domain.ParseDurability(string(s.options.Durability))
-	if err != nil {
-		return err
+	if s.durabilityErr != nil {
+		return s.durabilityErr
 	}
+	durability := s.options.Durability
 	dir := filepath.Join(s.repoPath, collectionsDir, collection)
 	entered, err := makeCollectionDir(dir)
 	if err != nil {
@@ -215,10 +215,10 @@ func (s *Store) WriteCollectionPolicy(ctx context.Context, collection string, po
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	durability, err := domain.ParseDurability(string(s.options.Durability))
-	if err != nil {
-		return err
+	if s.durabilityErr != nil {
+		return s.durabilityErr
 	}
+	durability := s.options.Durability
 	dir := filepath.Join(s.repoPath, collectionsDir, collection)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create collection dir: %w", err)

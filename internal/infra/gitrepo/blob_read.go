@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -45,15 +44,7 @@ func (s *Store) ReadBlob(ctx context.Context, objectHash string) ([]byte, error)
 		return nil, fmt.Errorf("read blob: %w", err)
 	}
 
-	reader, err := blob.Reader()
-	if err != nil {
-		return nil, fmt.Errorf("read blob: %w", err)
-	}
-	defer func() {
-		_ = reader.Close()
-	}()
-
-	data, err := io.ReadAll(reader)
+	data, err := blobBytes(blob)
 	if err != nil {
 		return nil, fmt.Errorf("read blob: %w", err)
 	}

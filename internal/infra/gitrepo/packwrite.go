@@ -176,19 +176,13 @@ func encodeEntryHeader(buf []byte, code byte, size uint64) int {
 // writePackFiles stores an encoded pack under objects/pack. In synced
 // durability both files are written out and ordered by one barrier before they
 // become visible; the barrier also orders everything written out before it
-// (the ref lock of the write). The index is renamed into place before the pack:
-// go-git lists packs by their .pack file and needs the index to exist, git and
-// packread list indexes and skip one whose pack is missing.
+// (the ref lock of the write).
 //
 // Guarantees: it returns the base path objects/pack/pack-<checksum>, whose
-// files are read only, as git makes them. A failure before the renames
-// removes the temporary files (best effort: Windows refuses to delete a
-// read-only file); a failed rename of the pack leaves its temporary file,
-// and the index in place, which readers skip without its pack; a failed
-// flush of the directory comes after both renames.
-// Errors: "create pack directory: ...", "flush pack: ...", "sync pack
-// directory: ..." and the errors of writeTempPackFile and renameIntoPlace,
-// each wrapping the cause.
+// files are read only, as git makes them. A failure leaves no temporary
+// file behind (see publishPack).
+// Errors: "create pack directory: ..." and the errors of writeTempPackFile
+// and publishPack, each wrapping the cause.
 // Concurrency: two writers of one repository write distinct temporary files;
 // two packs with the same checksum hold the same bytes, so either rename
 // wins (see renameIntoPlace).
@@ -200,30 +194,63 @@ func writePackFiles(gitDir string, files packFiles, sync bool, ops durabilityOps
 	if err := os.MkdirAll(packDir, 0o755); err != nil {
 		return "", fmt.Errorf("create pack directory: %w", err)
 	}
-	base := filepath.Join(packDir, "pack-"+files.checksum.String())
 	tmpPack, err := writeTempPackFile(packDir, "tmp_pack_", files.pack, sync, ops)
 	if err != nil {
 		return "", err
 	}
 	tmpIdx, err := writeTempPackFile(packDir, "tmp_idx_", files.idx, sync, ops)
 	if err != nil {
-		_ = os.Remove(tmpPack)
+		removeReadOnly(tmpPack)
 		return "", err
 	}
+	return publishPack(packDir, tmpPack, tmpIdx, files.checksum, sync, ops)
+}
+
+// publishPack makes a finished pack visible: tmpPack and tmpIdx, temporary
+// files of packDir that hold the pack whose trailer is checksum and its
+// index, become pack-<checksum>.pack and pack-<checksum>.idx. It is the one
+// publication of a pack, for the pack of a write (writePackFiles) and for
+// the pack of a merge (mergePacks).
+//
+// The index is renamed into place before the pack: go-git lists packs by
+// their .pack file and needs the index to exist, git and packread list
+// indexes and skip one whose pack is missing. With sync, one barrier orders
+// both files, and everything written out before it, ahead of the renames,
+// and the directory is written out after them.
+//
+// Requires: both files are complete, closed and, with sync, written out.
+// Guarantees: it returns the base path packDir/pack-<checksum>. The one
+// cleanup rule: when it fails before both files are in place, it removes
+// every temporary file that is still there (best effort), and an index
+// already in place stays, which readers skip without its pack and
+// maintenance removes (removeOrphanPacks). A failed flush of the directory
+// comes after both renames and removes nothing.
+// Errors: "flush pack: ..." and "sync pack directory: ..." wrapping the
+// error of a flush primitive; the errors of renameIntoPlace.
+// Concurrency: see writePackFiles.
+//
+// Time: O(1) | Space: O(1): two renames and, with sync, two flushes.
+func publishPack(packDir, tmpPack, tmpIdx string, checksum plumbing.Hash, sync bool, ops durabilityOps) (base string, err error) {
+	inPlace := false
+	defer func() {
+		if !inPlace {
+			removeReadOnly(tmpPack)
+			removeReadOnly(tmpIdx)
+		}
+	}()
 	if sync {
 		if err := ops.barrier(tmpIdx); err != nil {
-			_ = os.Remove(tmpPack)
-			_ = os.Remove(tmpIdx)
 			return "", fmt.Errorf("flush pack: %w", err)
 		}
 	}
+	base = filepath.Join(packDir, "pack-"+checksum.String())
 	if err := renameIntoPlace(tmpIdx, base+".idx"); err != nil {
-		_ = os.Remove(tmpPack)
 		return "", err
 	}
 	if err := renameIntoPlace(tmpPack, base+".pack"); err != nil {
 		return "", err
 	}
+	inPlace = true
 	if sync {
 		if err := ops.dir(packDir); err != nil {
 			return "", fmt.Errorf("sync pack directory: %w", err)

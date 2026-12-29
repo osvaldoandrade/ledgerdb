@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
-	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -415,16 +414,22 @@ func TestConfigurationWritesRefuseADurabilityThatDoesNotExist(t *testing.T) {
 	}
 }
 
-// TestTruncateFlushesItsTwoBranchesOnly pins the flushes of `truncate
-// --yes`: each of its two branches moves as any ref does outside a write
-// (the lock written out and ordered, then the device flushed through
-// refs/heads), and nothing else is flushed. The plan commit in particular,
-// a loose object git writes in between, is not: neither is git asked to
-// flush it (the git of the test records its arguments, then runs the real
-// one) nor does the store flush it, so the command costs two device
-// flushes, as it always did, and the plan branch is not safe from a power
-// loss (see Store.Truncate).
-func TestTruncateFlushesItsTwoBranchesOnly(t *testing.T) {
+// TestTruncateFlushesTheDeviceTwice pins the flushes of `truncate --yes`:
+// each of its two branches moves as any ref does outside a write (the lock
+// written out and ordered, then the device flushed through refs/heads), and
+// between the two the plan commit, a loose object git writes, is written
+// out with the two directories that name it: git is asked to flush the
+// object it writes (the git of the test records its arguments, then runs
+// the real one), and the store writes it out again where it can. Nothing
+// else is flushed, so the command flushes the device twice, as it always
+// did, and the plan branch never names a commit a power loss took (see
+// Store.Truncate).
+//
+// It was TestTruncateFlushesItsTwoBranchesOnly while the plan commit was
+// not flushed at all, and pinned that: the owner of the project decided
+// that it is (2026-12-29), so the three writeouts are in the list and git
+// is asked to flush.
+func TestTruncateFlushesTheDeviceTwice(t *testing.T) {
 	t.Parallel()
 	requireGitOnPath(t)
 	rt, record := fakeGit(t, `exec git "$@"`)
@@ -433,7 +438,7 @@ func TestTruncateFlushesItsTwoBranchesOnly(t *testing.T) {
 	var log flushLog
 	log.install(rt)
 
-	execution, err := store.Truncate(context.Background(), charTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(context.Background(), charTruncatePlan(), "")
 	if err != nil || !plumbing.IsHash(execution.PlanCommit) {
 		t.Fatalf("Truncate = %+v, %v", execution, err)
 	}
@@ -442,15 +447,24 @@ func TestTruncateFlushesItsTwoBranchesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var want []string
-	for _, branch := range []string{execution.BackupBranch, execution.NewBranch} {
-		lock := "./" + regexp.MustCompile(`[0-9]+`).ReplaceAllString(branch, "*") + ".lock"
-		want = append(want, "write out "+lock, "barrier "+lock, "flush dir ./refs/heads")
+	// take writes every number of an event as "*".
+	starred := func(name string) string { return regexp.MustCompile(`[0-9]+`).ReplaceAllString(name, "*") }
+	branch := func(name string) []string {
+		lock := "./" + starred(name) + ".lock"
+		return []string{"write out " + lock, "barrier " + lock, "flush dir ./refs/heads"}
 	}
-	charEqualStrings(t, "flushes of a truncate", log.take(gitDir), want)
+	id := execution.PlanCommit
+	want := branch(execution.BackupBranch)
+	want = append(want, "write out object ./objects/"+starred(id[:2]+"/"+id[2:]), "write out dir ./objects/"+starred(id[:2]), "write out dir ./objects")
+	want = append(want, branch(execution.NewBranch)...)
+	got := log.take(gitDir)
+	charEqualStrings(t, "flushes of a truncate", got, want)
+	if n := deviceFlushes(got); n != 2 {
+		t.Fatalf("a truncate flushed the device %d times, want 2: %q", n, got)
+	}
 	args, err := os.ReadFile(record)
-	if err != nil || !strings.Contains(string(args), "commit-tree\n") || strings.Contains(string(args), "fsync") {
-		t.Fatalf("git was run with %q (%v); want a commit-tree that is not asked to flush", args, err)
+	if err != nil || !strings.Contains(string(args), "commit-tree\n") || !strings.Contains(string(args), "core.fsync=loose-object\n") {
+		t.Fatalf("git was run with %q (%v); want a commit-tree that is asked to flush the object it writes", args, err)
 	}
 }
 

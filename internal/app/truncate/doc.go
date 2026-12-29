@@ -5,9 +5,11 @@
 // Per stream, a plan keeps the transactions from the oldest one at or after
 // the threshold to the head, and at least the head; it counts the older ones
 // as dropped, and names the first kept one as the new base when it carries
-// the whole document. The executor records the plan on a branch of its own
-// and keeps a safety branch at main, for an operator or a future history
-// compaction to act on.
+// the whole document. A plan is bound to the commit of main it was computed
+// on: the executor records its threshold and its totals on a branch of its
+// own, on top of that commit, and keeps a safety branch at main, for an
+// operator or a future history compaction to act on; when main moved while
+// the plan was computed, nothing is recorded and the truncate is run again.
 //
 // The package does no I/O itself: the streams are listed and read through
 // the stream ports of package chain, the plan is recorded through the

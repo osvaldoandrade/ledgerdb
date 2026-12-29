@@ -73,11 +73,12 @@
 //     (packcompact.go) and maintenance repacks them with git. Objects git
 //     wrote itself (signed commits, fetches, older releases) may be loose.
 //   - ledgerdb.lock (the repository lock, repolock.go), ledgerdb-compact.lock
-//     (the compaction lock), ledgerdb-reflock.lock (the lock that serializes
-//     the takeover of a stale ref lock, refupdate.go) and
-//     ledgerdb-maintenance.json (the record of the last maintenance run) are
-//     LedgerDB's own files, outside git history: `git clone` carries none of
-//     them.
+//     (the compaction lock, which is empty but after a merge that failed: it
+//     then names the packs that did not merge, packcompact.go),
+//     ledgerdb-reflock.lock (the lock that serializes the takeover of a
+//     stale ref lock, refupdate.go) and ledgerdb-maintenance.json (the
+//     record of the last maintenance run) are LedgerDB's own files, outside
+//     git history: `git clone` carries none of them.
 //
 // The repository path itself, which a checkout keeps apart from .git, holds
 // db.yaml, the manifest, and collections/<name>/, the schema, the indexes

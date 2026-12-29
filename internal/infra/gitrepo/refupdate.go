@@ -12,13 +12,13 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // staleRefLockAge is how old a leftover "<ref>.lock" must be before it is
-// treated as abandoned by a crashed writer. A writer holds a ref lock for the
-// milliseconds its objects take to reach the disk, so a lock older than this
-// is not a live writer's.
-const staleRefLockAge = 30 * time.Second
+// treated as abandoned by a crashed writer: domain.StaleRefLockAge, the age
+// from which the health report calls a lock stale too.
+const staleRefLockAge = domain.StaleRefLockAge
 
 // refTakeoverLockFile is the file, in the git directory, whose advisory
 // lock serializes the takeovers of stale ref locks (takeOverRefLock).
@@ -454,15 +454,15 @@ func createRefLock(gitDir, lockPath string) (*os.File, error) {
 //
 // Time: O(1) | Space: O(1): one open, one lock, one stat and one unlink.
 func takeOverRefLock(gitDir, lockPath string, found os.FileInfo) bool {
-	takeover, err := os.OpenFile(filepath.Join(gitDir, refTakeoverLockFile), os.O_RDWR|os.O_CREATE, 0o644)
+	takeover, err := openLockFile(filepath.Join(gitDir, refTakeoverLockFile))
 	if err != nil {
 		return false
 	}
-	defer func() { _ = takeover.Close() }()
-	if taken, err := tryLockFile(takeover, true); err != nil || !taken {
+	if taken, err := tryLockFile(takeover.file, true); err != nil || !taken {
+		_ = takeover.file.Close()
 		return false
 	}
-	defer func() { _ = unlockFile(takeover) }()
+	defer func() { _ = takeover.release() }()
 
 	now, err := os.Stat(lockPath)
 	switch {

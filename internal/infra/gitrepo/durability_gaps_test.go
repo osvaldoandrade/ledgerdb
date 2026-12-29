@@ -3,9 +3,12 @@ package gitrepo
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -63,4 +66,46 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTruncateFlushesThePlanCommitBeforeItsBranch checks the order of a
+// truncate's writes: the plan commit, a loose object git wrote, is written
+// out with the two directories that name it after the safety branch exists
+// and before the plan branch moves to it. The commit used not to be flushed
+// at all, so a power loss could leave a branch whose flushed ref named an
+// object that was gone.
+func TestTruncateFlushesThePlanCommitBeforeItsBranch(t *testing.T) {
+	t.Parallel()
+	rt := requireGit(t)
+	store, repo := charRepoWithDocs(t, rt, "a")
+	var log flushLog
+	log.install(rt)
+
+	execution, err := store.Truncate(context.Background(), charTruncatePlan(), "")
+	if err != nil || !plumbing.IsHash(execution.PlanCommit) {
+		t.Fatalf("Truncate = %+v, %v", execution, err)
+	}
+	// The handle names the git directory with its links resolved.
+	gitDir, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The flushes of the objects and of the device, without the writeouts
+	// and barriers of the two ref locks; the log writes every number as "*".
+	var got []string
+	for _, event := range log.take(gitDir) {
+		if strings.HasPrefix(event, "write out object ") || strings.HasPrefix(event, "write out dir ") || strings.HasPrefix(event, "flush dir ") {
+			got = append(got, event)
+		}
+	}
+	id := regexp.MustCompile(`[0-9]+`).ReplaceAllString(execution.PlanCommit[:2]+"/"+execution.PlanCommit[2:], "*")
+	const heads = "flush dir ./refs/heads"
+	want := []string{
+		heads, // the safety branch
+		"write out object ./objects/" + id,
+		"write out dir ./objects/" + strings.SplitN(id, "/", 2)[0],
+		"write out dir ./objects",
+		heads, // the plan branch
+	}
+	charEqualStrings(t, "flushes of a truncate", got, want)
 }

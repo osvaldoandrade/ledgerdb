@@ -160,7 +160,7 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	before := allObjectIDs(t, rt, repoDir)
 
 	counter := &syncCounter{}
-	base, err := mergePacks(repoDir, packs, true, counter.ops())
+	base, err := mergePacks(ctx, repoDir, packs, true, counter.ops())
 	if err != nil {
 		t.Fatalf("mergePacks: %v", err)
 	}
@@ -235,7 +235,7 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mergePacks(repoDir, packs, false, platformDurabilityOps); err == nil || !strings.Contains(err.Error(), "CRC") {
+	if _, err := mergePacks(ctx, repoDir, packs, false, platformDurabilityOps); err == nil || !strings.Contains(err.Error(), "CRC") {
 		t.Fatalf("mergePacks error = %v, want a CRC failure", err)
 	}
 	if left := stagedTempFiles(t, repoDir); len(left) != 0 {
@@ -418,5 +418,51 @@ func TestListPacksSkipsKeptAndCruftPacks(t *testing.T) {
 	packs, err := listPacks(dir)
 	if err != nil || len(packs) != 1 || filepath.Base(packs[0].base) != "pack-"+strings.Repeat("a", 40) {
 		t.Fatalf("listPacks = %v, %v; want only the plain pack", packs, err)
+	}
+}
+
+// TestPublishPackRemovesItsTemporaryFilesWhenItFails pins the one cleanup
+// rule of the one publication of a pack, for the pack of a write and for
+// the pack of a merge: when the barrier before the renames fails, nothing
+// was renamed, the error names the flush and wraps its cause, and no
+// temporary file stays in objects/pack; the packs that were there are
+// untouched.
+func TestPublishPackRemovesItsTemporaryFilesWhenItFails(t *testing.T) {
+	t.Parallel()
+	gitDir := newBareRepo(t)
+	pack := func(content string) packFiles {
+		t.Helper()
+		data := []byte(content)
+		files, err := encodePack([]packObject{{hash: plumbing.ComputeHash(plumbing.BlobObject, data), typ: plumbing.BlobObject, data: data}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	failed := errors.New("the device said no")
+	failing := (&syncCounter{}).ops()
+	failing.barrier = func(string) error { return failed }
+
+	if _, err := writePackFiles(gitDir, pack("one"), true, failing); !errors.Is(err, failed) || !strings.HasPrefix(err.Error(), "flush pack: ") {
+		t.Fatalf("writePackFiles whose barrier fails: %v", err)
+	}
+	if left := packFilesIn(t, gitDir, "*"); len(left) != 0 {
+		t.Fatalf("a write pack that was not published left %v", left)
+	}
+
+	for _, content := range []string{"one", "two"} {
+		if _, err := writePackFiles(gitDir, pack(content), false, failing); err != nil {
+			t.Fatal(err)
+		}
+	}
+	packs, err := listPacks(filepath.Join(gitDir, "objects", "pack"))
+	if err != nil || len(packs) != 2 {
+		t.Fatalf("listPacks = %d, %v", len(packs), err)
+	}
+	if _, err := mergePacks(context.Background(), gitDir, packs, true, failing); !errors.Is(err, failed) || !strings.HasPrefix(err.Error(), "flush pack: ") {
+		t.Fatalf("mergePacks whose barrier fails: %v", err)
+	}
+	if left := stagedTempFiles(t, gitDir); len(left) != 0 || len(packFilesIn(t, gitDir, "pack-*.pack")) != 2 {
+		t.Fatalf("a merged pack that was not published left %v and %d packs", left, len(packFilesIn(t, gitDir, "pack-*.pack")))
 	}
 }

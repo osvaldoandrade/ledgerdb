@@ -121,7 +121,7 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := mergePacks(repoDir, packs, false, platformDurabilityOps); err != nil {
+		if _, err := mergePacks(ctx, repoDir, packs, false, platformDurabilityOps); err != nil {
 			t.Fatal(err)
 		}
 		if removed := rt.removePacks(packs); removed != len(packs) {

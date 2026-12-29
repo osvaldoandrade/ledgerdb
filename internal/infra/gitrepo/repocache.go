@@ -2,13 +2,12 @@ package gitrepo
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/helper/chroot"
@@ -64,8 +63,9 @@ type repoHandle struct {
 // spells it (the path the driver resolved): the cache keys on the path as
 // given (repoCacheKey).
 // Guarantees: the handle sees the packs on disk as they are now: a handle
-// opened earlier reloads its pack indexes when the set of pack files changed
-// since its last operation (refreshPacks).
+// opened earlier reloads its pack indexes when the pack files changed since
+// its last operation (refreshPacks), and again, whatever the directory
+// says, when a lookup misses.
 // Errors: "open git repo: empty path" for a blank path; "open git repo: ..."
 // wrapping git.ErrRepositoryNotExists when repoPath holds no repository,
 // and the cause otherwise (see openStableRepo). On error nothing is held.
@@ -74,9 +74,9 @@ type repoHandle struct {
 // run one at a time. With the uncached hook every call gets a handle of its
 // own and holds no lock.
 //
-// Time: O(p·log p) | Space: O(p), where p is the number of files in
-// objects/pack, which refreshPacks lists on every call; the first call on a
-// path also opens the repository.
+// Time: O(1) | Space: O(1) while objects/pack is quiet: one stat; O(p) for
+// the p files of objects/pack when it changed lately, which refreshPacks
+// then lists; the first call on a path also opens the repository.
 func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error) {
 	key, err := repoCacheKey(repoPath)
 	if err != nil {
@@ -129,7 +129,7 @@ func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error)
 	// A repack, gc or fetch from another process (or another handle) may have
 	// added or removed packfiles. Re-read the pack indexes when the set changed.
 	if handle.storage != nil {
-		handle.storage.refreshPacks()
+		handle.storage.refreshPacks(false)
 	}
 	return handle.repo, release, nil
 }
@@ -158,7 +158,8 @@ func (rt *Runtime) installReindexingStorage(repo *git.Repository) *reindexingSto
 	objects := cache.NewObjectLRUDefault()
 	tuned := filesystem.NewStorageWithOptions(fsStorage.Filesystem(), objects,
 		filesystem.Options{MaxOpenDescriptors: maxOpenPackDescriptors})
-	wrapped := &reindexingStorage{Storage: tuned, stamp: storagePackStamp(tuned), objects: objects, hooks: &rt.hooks}
+	packDir := filepath.Join(tuned.Filesystem().Root(), "objects", "pack")
+	wrapped := &reindexingStorage{Storage: tuned, packDir: packDir, stamp: stampPacks(packDir, packStamp{}, time.Now()), objects: objects, hooks: &rt.hooks}
 	if dir, ok := osObjectsDir(tuned.Filesystem()); ok && !rt.hooks.goGitOnly {
 		wrapped.objectsDir = dir
 		wrapped.packs = packread.NewReader(dir)
@@ -273,13 +274,15 @@ func closePackDescriptors(repo *git.Repository) {
 // access to a cached handle happens under the handle mutex.
 //
 // Invariants: packs and objectsDir are set together, or neither is (go-git
-// reads every object); stamp is storagePackStamp of the pack files when
-// go-git last loaded its indexes.
+// reads every object); packDir is objects/pack of the storage, and stamp
+// what was seen of its pack files when go-git last loaded its indexes, or
+// since without a change (stampPacks).
 // Concurrency: every method requires the handle's mutex (see repoHandle);
 // only the counters may be read without it.
 type reindexingStorage struct {
 	*filesystem.Storage
-	stamp string
+	packDir string
+	stamp   packStamp
 
 	objects    cache.Object     // shared with go-git's loose object reads
 	objectsDir string           // "" when packs are read by go-git only
@@ -320,14 +323,35 @@ func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 		// decides.
 		s.fellBack(h, err)
 	}
-	obj, err := s.Storage.EncodedObject(t, h)
-	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(); refreshes++ {
+	var obj plumbing.EncodedObject
+	err := s.retryStale(func() (err error) {
+		obj, err = s.Storage.EncodedObject(t, h)
+		return err
+	})
+	return obj, err
+}
+
+// retryStale runs lookup, a lookup of go-git, and runs it again for as long
+// as it fails the way a stale pack list explains (packsMayHaveChanged) and
+// the pack files did change since the list was loaded, at most
+// maxPackRefreshes times: the one retry of the three lookups go-git answers.
+//
+// Guarantees: the result of the last run; before each run after the first
+// the indexes were reloaded, and the goGitRetry hook called.
+// Requires: the handle's mutex.
+//
+// Time: O(l + f·p) | Space: O(p), where l is the cost of the lookup, f ≤
+// maxPackRefreshes the number of reloads and p the number of files in
+// objects/pack, listed before each one.
+func (s *reindexingStorage) retryStale(lookup func() error) error {
+	err := lookup()
+	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(true); refreshes++ {
 		if hook := s.hooks.goGitRetry; hook != nil {
 			hook()
 		}
-		obj, err = s.Storage.EncodedObject(t, h)
+		err = lookup()
 	}
-	return obj, err
+	return err
 }
 
 // maxPackRefreshes bounds how often one go-git lookup reloads the pack
@@ -418,11 +442,7 @@ func (s *reindexingStorage) HasEncodedObject(h plumbing.Hash) error {
 		}
 		s.fellBack(h, err)
 	}
-	err := s.Storage.HasEncodedObject(h)
-	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(); refreshes++ {
-		err = s.Storage.HasEncodedObject(h)
-	}
-	return err
+	return s.retryStale(func() error { return s.Storage.HasEncodedObject(h) })
 }
 
 // EncodedObjectSize implements storer.EncodedObjectSizer. The direct reader
@@ -444,10 +464,11 @@ func (s *reindexingStorage) EncodedObjectSize(h plumbing.Hash) (int64, error) {
 		}
 		s.fellBack(h, err)
 	}
-	size, err := s.Storage.EncodedObjectSize(h)
-	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(); refreshes++ {
+	var size int64
+	err := s.retryStale(func() (err error) {
 		size, err = s.Storage.EncodedObjectSize(h)
-	}
+		return err
+	})
 	return size, err
 }
 
@@ -467,16 +488,29 @@ func (s *reindexingStorage) isLoose(h plumbing.Hash) bool {
 // refreshPacks reloads the pack indexes when the packfiles on disk changed and
 // reports whether it did.
 //
+// Without certain, the check an operation makes when it takes the handle, a
+// directory that proves it did not change is not listed (packStamp.quiet):
+// such a check costs one stat. With certain, the check a lookup makes after
+// it missed, the files are always listed, which also catches a file rewritten
+// in place under its name, something the directory does not show.
+//
 // Guarantees: go-git and the direct reader both see the new set; the direct
 // reader keeps the packs that did not change open. An error refreshing the
 // direct reader is dropped: its next lookup lists the directory again.
 // Requires: the handle's mutex.
 //
-// Time: O(p·log p) | Space: O(p), where p is the number of files in
-// objects/pack; a reload adds the direct reader's listing.
-func (s *reindexingStorage) refreshPacks() bool {
-	stamp := storagePackStamp(s.Storage)
-	if stamp == s.stamp {
+// Time: O(1) for a quiet directory, else O(p) | Space: O(p), where p is the
+// number of files in objects/pack; a reload adds the direct reader's
+// listing.
+func (s *reindexingStorage) refreshPacks(certain bool) bool {
+	if !certain && s.stamp.quiet(s.packDir) {
+		return false
+	}
+	now := time.Now()
+	stamp := stampPacks(s.packDir, s.stamp, now)
+	changed := stamp.digest != s.stamp.digest
+	s.stamp = stamp
+	if !changed {
 		return false
 	}
 	s.Reindex()
@@ -485,7 +519,6 @@ func (s *reindexingStorage) refreshPacks() bool {
 		// place under the same name.
 		_ = s.packs.Refresh()
 	}
-	s.stamp = stamp
 	return true
 }
 
@@ -565,27 +598,95 @@ func repoCacheKey(repoPath string) (string, error) {
 	return repoPath, nil
 }
 
-// storagePackStamp returns a cheap signature of the pack files on disk: name,
-// size and modification time of every .pack and .idx. Names alone are not
-// enough: go-git (fetch) writes pack-X.idx before renaming pack-X.pack into
-// place, and two fetches of the same objects rewrite the same pack-X.idx in
-// place. A reindex in between sees a missing pack or a half-written index and
-// keeps it until the next Reindex, so any later change to either file must
-// trigger one.
+// packDirSettle is how long after its last change a listing of objects/pack
+// must run before the time of the directory alone proves that nothing was
+// added or removed since: filesystems with coarse timestamps can change a
+// directory twice within one tick. It is the pack reader's margin for the
+// same question.
+const packDirSettle = 2 * time.Second
+
+// packStamp is what a handle remembers of the pack files of its repository,
+// to tell whether they changed: a digest of the name, size and modification
+// time of every .pack and .idx, and the times that let the next check skip
+// the listing.
 //
-// Guarantees: "" when objects/pack cannot be read; a file that disappears
-// while it is listed is left out, and the next call sees the change.
+// Names alone are not enough: go-git (fetch) writes pack-X.idx before
+// renaming pack-X.pack into place, and two fetches of the same objects
+// rewrite the same pack-X.idx in place. A reindex in between sees a missing
+// pack or a half-written index and keeps it until the next Reindex, so any
+// later change to either file must trigger one.
 //
-// Time: O(p·log p) | Space: O(p), where p is the number of files in
-// objects/pack: one directory read, one lstat per .pack and .idx, a sort.
-func storagePackStamp(storage *filesystem.Storage) string {
-	packDir := storage.Filesystem().Join("objects", "pack")
-	root := storage.Filesystem().Root()
-	entries, err := os.ReadDir(filepath.Join(root, packDir))
-	if err != nil {
-		return ""
+// Invariants: digest is of the files as stampPacks listed them at listed;
+// newest is the latest modification time among them, the zero time without
+// files; dirTime is the modification time of the directory read just before
+// that listing, the zero time when it was not read. The zero value is the
+// stamp before any listing, which is not settled.
+type packStamp struct {
+	digest  uint64
+	listed  time.Time
+	newest  time.Time
+	dirTime time.Time
+}
+
+// settled reports whether, at now, the listing holds pack files and every
+// one of them is older than packDirSettle: the directory was not written to
+// lately, as far as the listing saw, so its own time is worth reading. A
+// directory without a pack file is listed each time, which costs what
+// asking for its time would.
+func (p packStamp) settled(now time.Time) bool {
+	return !p.newest.IsZero() && now.Sub(p.newest) > packDirSettle
+}
+
+// quiet reports whether the stamp still describes packDir at now, without
+// listing it: the directory has the modification time it had when it was
+// listed, and that listing ran more than packDirSettle after it, so that a
+// change since would show as another time.
+//
+// Guarantees: true means that no file was added, removed or renamed; a file
+// rewritten in place does not show (see refreshPacks). The directory is not
+// even asked while the stamp does not hold its time, which is while a file
+// of the listing before was younger than packDirSettle: a directory that
+// was written to that lately cannot prove anything yet, and a burst of
+// writes pays no stat for the question.
+//
+// Time: O(1) | Space: O(1): one stat at most.
+func (p packStamp) quiet(packDir string) bool {
+	if p.dirTime.IsZero() || p.listed.Sub(p.dirTime) <= packDirSettle {
+		return false
 	}
-	stamps := make([]string, 0, len(entries))
+	info, err := os.Stat(packDir)
+	return err == nil && info.ModTime().Equal(p.dirTime)
+}
+
+// stampPacks lists packDir at now and returns the stamp of its pack files,
+// previous being the stamp before it. The digest is FNV-1a (64 bits) over
+// the name, the size and the modification time of every .pack and .idx, in
+// the order of the listing, which os.ReadDir sorts by name.
+//
+// Guarantees: a directory that cannot be read has the digest of an empty
+// one; a file that disappears while it is listed is left out, and the next
+// stamp sees the change. The time of the directory is read, before the
+// listing, only when previous was settled; a change between the two
+// readings then shows at the next check as a newer time.
+// Why a digest and not the listing itself: the stamp is compared on every
+// operation of a handle, and it used to be a string built with one
+// formatted piece per file, sorted and joined.
+//
+// Time: O(p) | Space: O(p), where p is the number of files in packDir: one
+// directory read and one lstat per .pack and .idx; one stat more for a
+// directory nothing was written to lately.
+func stampPacks(packDir string, previous packStamp, now time.Time) packStamp {
+	const offset, prime = 14695981039346656037, 1099511628211
+	stamp := packStamp{digest: offset, listed: now}
+	if previous.settled(now) {
+		if dir, err := os.Stat(packDir); err == nil {
+			stamp.dirTime = dir.ModTime()
+		}
+	}
+	entries, err := os.ReadDir(packDir)
+	if err != nil {
+		return stamp
+	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".pack") && !strings.HasSuffix(name, ".idx") {
@@ -593,11 +694,21 @@ func storagePackStamp(storage *filesystem.Storage) string {
 		}
 		info, err := entry.Info()
 		if err != nil {
-			// Removed while listing (repack): the next acquire sees the change.
+			// Removed while listing (repack): the next check sees the change.
 			continue
 		}
-		stamps = append(stamps, fmt.Sprintf("%s:%d:%d", name, info.Size(), info.ModTime().UnixNano()))
+		for i := 0; i < len(name); i++ {
+			stamp.digest = (stamp.digest ^ uint64(name[i])) * prime
+		}
+		for _, v := range [2]uint64{uint64(info.Size()), uint64(info.ModTime().UnixNano())} {
+			for i := 0; i < 8; i++ {
+				stamp.digest = (stamp.digest ^ (v & 0xff)) * prime
+				v >>= 8
+			}
+		}
+		if info.ModTime().After(stamp.newest) {
+			stamp.newest = info.ModTime()
+		}
 	}
-	sort.Strings(stamps)
-	return strings.Join(stamps, "|")
+	return stamp
 }

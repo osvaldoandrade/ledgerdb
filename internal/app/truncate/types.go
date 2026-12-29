@@ -33,7 +33,8 @@ type TruncateOptions struct {
 }
 
 // TruncatePlan describes what a history truncation would do. Truncate
-// records it (see TruncateExecution); no transaction is removed.
+// records its threshold, its collection and its totals (see
+// TruncateExecution); no transaction is removed.
 type TruncatePlan struct {
 	// ThresholdTimestamp is the threshold in Unix nanoseconds, zero when it
 	// is a transaction id.
@@ -63,8 +64,12 @@ type TruncateStreamPlan struct {
 
 // TruncateExecution describes what truncate recorded. History is NOT
 // rewritten and no data is removed: BackupBranch points at main as it was,
-// and NewBranch holds a commit (PlanCommit, same tree as main) whose message
-// records the plan for an operator or a future compaction to act on.
+// and NewBranch holds a commit (PlanCommit, same tree as main) on top of
+// the commit the plan was computed on, whose message records the threshold
+// and the collection of the plan and the totals of its streams. The streams
+// themselves are not listed there: an operator or a future compaction that
+// acts on the plan computes them again from the parent of the commit and
+// the threshold.
 type TruncateExecution struct {
 	// BackupBranch is the full name of the safety branch, e.g.
 	// refs/heads/ledgerdb-backup-pretruncate-<utc>.

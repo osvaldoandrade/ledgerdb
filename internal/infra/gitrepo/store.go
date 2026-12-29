@@ -17,11 +17,12 @@ import (
 // and writes the repository at repoPath, with its options, through the
 // handles of its runtime.
 //
-// Invariants: rt is never nil, and repoPath and options never change once
-// NewStore returned. repoPath is used as given: the composition root binds
-// the path its driver resolved once (absolute and clean), so the handle
-// cache, the locks and the git commands key on it as it is and resolve
-// nothing (see repoCacheKey).
+// Invariants: rt is never nil, and repoPath, options and durabilityErr
+// never change once NewStore returned. repoPath is used as given: the
+// composition root binds the path its driver resolved once (absolute and
+// clean), so the handle cache, the locks and the git commands key on it as
+// it is and resolve nothing (see repoCacheKey). options.Durability is a
+// level domain.ParseDurability read, unless durabilityErr is set.
 // Concurrency: safe for concurrent use. A store keeps no mutable state of
 // its own: every operation goes through the handle of repoPath in rt, which
 // puts the operations of one process on one repository in line (see
@@ -36,6 +37,10 @@ type Store struct {
 	rt       *Runtime
 	repoPath string
 	options  StoreOptions
+	// durabilityErr is the error of domain.ParseDurability for the
+	// durability the root chose, when it is not one: every write of the
+	// store returns it, as each used to find it out for itself.
+	durabilityErr error
 }
 
 // StoreOptions are what a composition root chooses for the writes of a
@@ -66,11 +71,21 @@ type StoreOptions struct {
 // Requires: repoPath is the path the driver resolved (absolute and clean)
 // or, to let an operation fail as it always did, the blank path the user
 // gave; nothing here resolves or checks it.
+// Guarantees: the durability is read once, here (domain.ParseDurability),
+// and the store keeps the level it names, DurabilityFull for the empty one.
+// A durability that does not exist is not refused here: the store keeps
+// the value as given, and its writes fail with the parser's error.
 // Concurrency: safe from any goroutine; it reads nothing of rt.
 //
 // Time: O(1) | Space: O(1).
 func (rt *Runtime) NewStore(repoPath string, options StoreOptions) *Store {
-	return &Store{rt: rt, repoPath: repoPath, options: options}
+	s := &Store{rt: rt, repoPath: repoPath, options: options}
+	if durability, err := domain.ParseDurability(string(options.Durability)); err != nil {
+		s.durabilityErr = err
+	} else {
+		s.options.Durability = durability
+	}
+	return s
 }
 
 // Init creates a bare repository at the path of s; see initRepo.
@@ -87,8 +102,8 @@ func (s *Store) Init(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := domain.ParseDurability(string(s.options.Durability)); err != nil {
-		return err
+	if s.durabilityErr != nil {
+		return s.durabilityErr
 	}
 	return initRepo(ctx, s.repoPath)
 }
@@ -224,12 +239,11 @@ func (s *Store) WriteManifest(ctx context.Context, manifest domain.Manifest) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	durability, err := domain.ParseDurability(string(s.options.Durability))
-	if err != nil {
-		return err
+	if s.durabilityErr != nil {
+		return s.durabilityErr
 	}
 	file := platform.Overwrite{Path: filepath.Join(s.repoPath, domain.ManifestFileName), Data: []byte(renderManifest(manifest)), Perm: 0o644}
-	if _, err := platform.OverwriteFilesAtomic([]platform.Overwrite{file}, s.rt.persistConfig(durability)); err != nil {
+	if _, err := platform.OverwriteFilesAtomic([]platform.Overwrite{file}, s.rt.persistConfig(s.options.Durability)); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 	return nil

@@ -12,7 +12,8 @@ import (
 )
 
 // txVisitFunc receives a changed tx file (path relative to the walk root).
-// Returning stop=true ends the walk without error.
+// Returning stop=true ends the walk without error and without taking the
+// file: the next walk of the same walker visits it again, first.
 type txVisitFunc func(relPath string, hash plumbing.Hash) (stop bool, err error)
 
 // changedTxWalker visits, in tree order, the tx files of a head tree that are
@@ -20,120 +21,143 @@ type txVisitFunc func(relPath string, hash plumbing.Hash) (stop bool, err error)
 // hash, so an incremental walk costs O(changes x depth). A nil base visits
 // every tx file.
 //
-// The walk can resume right after a previously visited path. Because trees
-// are content-addressed, resuming on the same (base, head) pair is exact even
-// when the repository handle was released in between, which lets callers
-// stream a large diff in batches without holding the repository lock while
-// each batch is processed.
+// A walker keeps its place between two walks: the directories on the path
+// to the file it stopped at, each decoded once, with its base entries and
+// the entry to look at next. A caller that streams a large diff in batches
+// therefore releases the repository handle while each batch is processed
+// and goes on where it stopped, without descending from the root and
+// indexing the base directories again for every batch, which cost a flat
+// collection of N documents O(N²/B) entries for batches of B.
 //
-// Concurrency: a walker belongs to one walk on one goroutine, which holds the
-// handle of repo while it walks (index sync reads its state batches so).
+// Invariants: stack holds the open directories, the root first; a level is
+// popped once every entry of it was looked at. The zero value is a walk
+// that is over; newChangedTxWalker starts one.
+// Concurrency: a walker belongs to one stream on one goroutine. It keeps
+// only decoded entries, which belong to no handle, and reads trees through
+// the repository each walk is given, whose handle that walk holds: trees
+// are content-addressed, so going on through another handle of the same
+// repository is exact.
 type changedTxWalker struct {
-	ctx   context.Context
-	repo  *git.Repository
-	visit txVisitFunc
+	stack []walkLevel
 }
 
-// walk visits the changes below dir. resume holds the remaining components of
-// the last path visited by a previous walk (nil to start from the beginning).
+// walkLevel is one open directory of a walk.
+type walkLevel struct {
+	// dir is the path of the directory, relative to the walk root.
+	dir string
+	// entries are the entries of the directory in the head tree, in tree
+	// order, and next the index of the one the walk looks at next.
+	entries []object.TreeEntry
+	next    int
+	// base maps the names of the same directory in the base tree to their
+	// entries; nil when the base has no such directory.
+	base map[string]object.TreeEntry
+}
+
+// newChangedTxWalker returns a walker at the start of the changes of head
+// against base, a nil base standing for an empty tree.
 //
-// Requires: base and head are trees at the same path dir (base nil when that
-// path does not exist on the base side); resume names a path of head.
-// Guarantees: visit sees each tx file of head below dir whose entry is not in
-// base with the same hash and mode, in the order of head's entries, the
-// path joined below dir; an entry that is a directory in head and a file in
-// base is walked as if base had none; a resumed walk starts right after the
-// resume path. It reports whether visit stopped the walk.
-// Errors: ctx.Err() itself, checked before each entry; "resume state walk:
-// <path> not found" when resume does not name an entry of head; walkSubtree's;
-// visit's, as it is. Each error stops the walk.
+// Time: O(e) | Space: O(e), where e is the number of entries of the two
+// root trees.
+func newChangedTxWalker(base, head *object.Tree) changedTxWalker {
+	return changedTxWalker{stack: []walkLevel{newWalkLevel("", base, head)}}
+}
+
+// newWalkLevel opens the directory at dir, whose trees are head and, when
+// the base has it, base.
+//
+// Why a map and not a merge of two sorted lists: LedgerDB trees are written
+// with go-git's name sort, which differs from git's canonical order in
+// corner cases, so the two sides need not be in one order.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries of base.
+func newWalkLevel(dir string, base, head *object.Tree) walkLevel {
+	level := walkLevel{dir: dir, entries: head.Entries}
+	if base != nil {
+		level.base = make(map[string]object.TreeEntry, len(base.Entries))
+		for _, entry := range base.Entries {
+			level.base[entry.Name] = entry
+		}
+	}
+	return level
+}
+
+// walk visits the changes from where the walker stands, reading the
+// directories it enters through repo.
+//
+// Requires: the caller holds the handle of repo, a handle of the repository
+// the walker was started on.
+// Guarantees: visit sees each tx file of head whose entry is not in base
+// with the same hash and mode, in the order of head's entries, each once
+// over all the walks of the walker, but the file a visit stopped at, which
+// the next walk visits again; an entry that is a directory in head and a
+// file in base is walked as if base had none. It reports whether visit
+// stopped the walk; false means that the walk is over.
+// Errors: ctx.Err() itself, checked before each entry; openSubtree's;
+// visit's, as it is. Each error stops the walk, which cannot go on after
+// one.
 //
 // Time: O(k·e) | Space: O(e·depth), where k is the number of changed
 // directories walked, e the number of entries of the largest of them, and
-// depth that of the deepest changed path: each level keeps a map of its
-// base entries.
-func (w *changedTxWalker) walk(base, head *object.Tree, dir string, resume []string) (bool, error) {
-	start := 0
-	if len(resume) > 0 {
-		// Found by name, not binary search: LedgerDB trees are written with
-		// go-git's name sort, which differs from git's canonical order in
-		// corner cases.
-		start = -1
-		for i := range head.Entries {
-			if head.Entries[i].Name == resume[0] {
-				start = i
-				break
-			}
-		}
-		if start < 0 {
-			return true, fmt.Errorf("resume state walk: %s not found", path.Join(dir, resume[0]))
-		}
-	}
-	var baseEntries map[string]object.TreeEntry
-	if base != nil {
-		baseEntries = make(map[string]object.TreeEntry, len(base.Entries))
-		for _, entry := range base.Entries {
-			baseEntries[entry.Name] = entry
-		}
-	}
-
-	for i := start; i < len(head.Entries); i++ {
-		if err := w.ctx.Err(); err != nil {
+// depth that of the deepest changed path: each open level keeps a map of
+// its base entries.
+func (w *changedTxWalker) walk(ctx context.Context, repo *git.Repository, visit txVisitFunc) (bool, error) {
+	for len(w.stack) > 0 {
+		if err := ctx.Err(); err != nil {
 			return true, err
 		}
-		entry := head.Entries[i]
-		resuming := i == start && len(resume) > 0
-		prev, inBase := baseEntries[entry.Name]
-		if inBase && prev.Hash == entry.Hash && prev.Mode == entry.Mode {
+		top := &w.stack[len(w.stack)-1]
+		if top.next == len(top.entries) {
+			*top = walkLevel{} // let go of the directory with its level
+			w.stack = w.stack[:len(w.stack)-1]
 			continue
 		}
-		entryPath := path.Join(dir, entry.Name)
-
-		if entry.Mode == filemode.Dir {
-			var rest []string
-			if resuming {
-				rest = resume[1:]
+		entry := top.entries[top.next]
+		prev, inBase := top.base[entry.Name]
+		if inBase && prev.Hash == entry.Hash && prev.Mode == entry.Mode {
+			top.next++
+			continue
+		}
+		entryPath := path.Join(top.dir, entry.Name)
+		switch {
+		case entry.Mode == filemode.Dir:
+			level, err := openSubtree(repo, entry, prev, inBase, entryPath)
+			if err != nil {
+				return true, err
 			}
-			stop, err := w.walkSubtree(entry, prev, inBase, entryPath, rest)
-			if stop || err != nil {
+			top.next++
+			w.stack = append(w.stack, level)
+		case entry.Mode.IsFile() && isTxPath(entryPath):
+			if stop, err := visit(entryPath, entry.Hash); stop || err != nil {
 				return stop, err
 			}
-			continue
-		}
-		if resuming {
-			// Visited by the previous batch.
-			continue
-		}
-		if !entry.Mode.IsFile() || !isTxPath(entryPath) {
-			continue
-		}
-		stop, err := w.visit(entryPath, entry.Hash)
-		if stop || err != nil {
-			return stop, err
+			top.next++
+		default:
+			top.next++
 		}
 	}
 	return false, nil
 }
 
-// walkSubtree descends into the changed directory entry of head, at
-// entryPath, against prev, its counterpart in base when inBase, and walks it
-// from resume.
+// openSubtree opens the changed directory entry of head, at entryPath,
+// against prev, its counterpart in base when inBase.
 //
 // Errors: "read tree <path>: <cause>" and "read base tree <path>: <cause>"
-// for a tree that cannot be read; walk's.
+// for a tree that cannot be read.
 //
-// Time: O(k·e) | Space: O(e·depth), as walk, below entryPath.
-func (w *changedTxWalker) walkSubtree(entry, prev object.TreeEntry, inBase bool, entryPath string, resume []string) (bool, error) {
-	sub, err := w.repo.TreeObject(entry.Hash)
+// Time: O(e) | Space: O(e), where e is the number of entries of the two
+// trees.
+func openSubtree(repo *git.Repository, entry, prev object.TreeEntry, inBase bool, entryPath string) (walkLevel, error) {
+	sub, err := repo.TreeObject(entry.Hash)
 	if err != nil {
-		return true, fmt.Errorf("read tree %s: %w", entryPath, err)
+		return walkLevel{}, fmt.Errorf("read tree %s: %w", entryPath, err)
 	}
 	var subBase *object.Tree
 	if inBase && prev.Mode == filemode.Dir {
-		subBase, err = w.repo.TreeObject(prev.Hash)
+		subBase, err = repo.TreeObject(prev.Hash)
 		if err != nil {
-			return true, fmt.Errorf("read base tree %s: %w", entryPath, err)
+			return walkLevel{}, fmt.Errorf("read base tree %s: %w", entryPath, err)
 		}
 	}
-	return w.walk(subBase, sub, entryPath, resume)
+	return newWalkLevel(entryPath, subBase, sub), nil
 }

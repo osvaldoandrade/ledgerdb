@@ -67,11 +67,15 @@ var (
 	errStaleRepoView = errors.New("cached repository view is stale")
 )
 
-// MainHead implements remoteapp.Repository: local main of the repository of
-// s, "" when the branch does not exist, read from the files of the git
-// directory without opening the repository. It does not consult ctx: the
-// read is one small file.
+// MainHead implements remoteapp.Repository and truncate.Executor: local
+// main of the repository of s, "" when the branch does not exist, read from
+// the files of the git directory without opening the repository. It does
+// not consult ctx: the read is one small file.
 //
+// Guarantees: a path that holds no repository has no main, so the answer
+// there is "" and no error: saying what is wrong with the path is left to
+// the call that opens the repository next (the listing of the streams, for
+// a truncate), which says it as it always did.
 // Errors: those of readRefValue (an unreadable, symbolic or invalid ref).
 // Concurrency: no lock: a ref is replaced atomically, so the value is one
 // main had.

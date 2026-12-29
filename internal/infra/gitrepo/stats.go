@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,7 +13,6 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/utils/merkletrie"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -141,18 +139,26 @@ func (s *Store) CountObjects(ctx context.Context) (statsapp.CountObjects, error)
 //
 // Both refs are any revision go-git resolves (a ref, a branch name, a hash).
 // Let L and R be the sets of commits reachable from local and from remote:
-// ahead is |L \ R| and behind |R \ L|, which is |R| - (|L| - |L \ R|), so one
-// walk of each side gives both.
+// ahead is |L \ R| and behind |R \ L|.
+//
+// Two refs at one commit are zero apart, and nothing is walked. Otherwise
+// the two histories are walked in lockstep, a commit of each at a time,
+// until one side reaches a commit the other has seen (aheadBehindLinear):
+// LedgerDB's own histories are lines, so that commit is where they join,
+// and the walk costs the commits the two sides do not share, not the
+// history they do. A history with a merge commit, which only another tool
+// makes, is counted by walking both sides whole.
 //
 // Errors: ctx.Err() itself; the handle cache's; "resolve <ref>: <cause>",
 // but for a ref that does not exist; "read local commit: <cause>" and "read
-// remote commit: <cause>"; walkHistory's "walk exclude: <cause>" for the
-// walk of remote and "walk from: <cause>" for the walk of local, the cause
-// being ctx's error when ctx ends during a walk.
+// remote commit: <cause>"; "walk from: <cause>" for a commit of the local
+// side that cannot be read, and "walk exclude: <cause>" for one of the
+// remote side, the cause being ctx's error when ctx ends during a walk.
 // Concurrency: holds the handle of the repository for the whole call.
 //
-// Time: O(|L| + |R|) | Space: O(|L| + |R|): R is kept as a set while L is
-// walked, and the walk of each side remembers what it has seen.
+// Time: O(a + b) | Space: O(a + b) for two lines, where a and b are the two
+// results, and one side walks at most as far as the other; O(|L| + |R|) for
+// histories with a merge.
 func (s *Store) AheadBehind(ctx context.Context, localRef, remoteRef string) (int, int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -172,20 +178,28 @@ func (s *Store) AheadBehind(ctx context.Context, localRef, remoteRef string) (in
 			return 0, 0, fmt.Errorf("resolve %s: %w", ref, err)
 		}
 	}
-	var commits [2]*object.Commit
-	for i, side := range [2]string{"local", "remote"} {
-		if commits[i], err = repo.CommitObject(*hashes[i]); err != nil {
-			return 0, 0, fmt.Errorf("read %s commit: %w", side, err)
-		}
+	local, err := repo.CommitObject(*hashes[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("read local commit: %w", err)
+	}
+	if *hashes[0] == *hashes[1] {
+		return 0, 0, nil
+	}
+	remote, err := repo.CommitObject(*hashes[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("read remote commit: %w", err)
+	}
+	if ahead, behind, linear, err := aheadBehindLinear(ctx, local, remote); linear || err != nil {
+		return ahead, behind, err
 	}
 
 	inRemote := make(map[plumbing.Hash]struct{})
-	if err := walkHistory(ctx, commits[1], "walk exclude", func(c *object.Commit) { inRemote[c.Hash] = struct{}{} }); err != nil {
+	if err := walkHistory(ctx, remote, "walk exclude", func(c *object.Commit) { inRemote[c.Hash] = struct{}{} }); err != nil {
 		return 0, 0, err
 	}
-	local, ahead := 0, 0
-	err = walkHistory(ctx, commits[0], "walk from", func(c *object.Commit) {
-		local++
+	localCount, ahead := 0, 0
+	err = walkHistory(ctx, local, "walk from", func(c *object.Commit) {
+		localCount++
 		if _, ok := inRemote[c.Hash]; !ok {
 			ahead++
 		}
@@ -193,7 +207,82 @@ func (s *Store) AheadBehind(ctx context.Context, localRef, remoteRef string) (in
 	if err != nil {
 		return 0, 0, err
 	}
-	return ahead, len(inRemote) - (local - ahead), nil
+	return ahead, len(inRemote) - (localCount - ahead), nil
+}
+
+// aheadBehindLinear counts ahead and behind for two histories that are
+// lines: it follows the single parent of each side in turn, a commit at a
+// time, and stops when one side reaches a commit the other has seen. On two
+// lines the commits both sides share are the tail of each, so the first
+// such commit is where they join, and its distance from each tip is the
+// count of that side. Two lines that never join count whole.
+//
+// Guarantees: linear is false, with no counts, as soon as a commit with
+// more than one parent is met: the caller then counts by sets, which is
+// right for any history. Each side has walked at most one commit more than
+// the other when the walk stops. A side whose next commit cannot be read
+// stops there, and that is an error only when the other side does not reach
+// a commit it has seen: the history below the join is nobody's count.
+// Errors: "walk from: <cause>" for the local side and "walk exclude:
+// <cause>" for the remote side, the labels of the walks this replaces: ctx's
+// error, looked at before each commit, or a parent that cannot be read; of
+// two sides that failed, the remote one's.
+// Concurrency: the caller holds the handle the commits were read through.
+// Why the first meeting is the join: a commit of one side is looked up
+// among those the other side has reached so far. Say the lines join at the
+// a-th commit of the local side and the b-th of the remote one. The side
+// with the longer way reaches the join when the other has passed it, and
+// finds it seen; no shared commit is reached earlier by either side with
+// the other already there, because the other would need a shorter way.
+//
+// Time: O(max(a, b)) | Space: O(max(a, b)), where a and b are the results.
+func aheadBehindLinear(ctx context.Context, local, remote *object.Commit) (ahead, behind int, linear bool, err error) {
+	sides := [2]struct {
+		label string
+		at    *object.Commit        // the tip, then the commit visited last
+		seen  map[plumbing.Hash]int // commit -> its distance from the tip
+		done  bool                  // the line ended, or could not be followed
+		err   error                 // why it could not
+	}{
+		{label: "walk from", at: local, seen: make(map[plumbing.Hash]int)},
+		{label: "walk exclude", at: remote, seen: make(map[plumbing.Hash]int)},
+	}
+	for !sides[0].done || !sides[1].done {
+		for i := range sides {
+			side, other := &sides[i], &sides[1-i]
+			if side.done {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, 0, false, fmt.Errorf("%s: %w", side.label, err)
+			}
+			c, distance := side.at, len(side.seen)
+			if distance > 0 {
+				if c.NumParents() == 0 {
+					side.done = true
+					continue
+				}
+				if c, side.err = c.Parent(0); side.err != nil {
+					side.done = true
+					continue
+				}
+			}
+			if c.NumParents() > 1 {
+				return 0, 0, false, nil
+			}
+			if met, ok := other.seen[c.Hash]; ok {
+				counts := [2]int{distance, met}
+				return counts[i], counts[1-i], true, nil
+			}
+			side.seen[c.Hash], side.at = distance, c
+		}
+	}
+	for i := len(sides) - 1; i >= 0; i-- {
+		if sides[i].err != nil {
+			return 0, 0, false, fmt.Errorf("%s: %w", sides[i].label, sides[i].err)
+		}
+	}
+	return len(sides[0].seen), len(sides[1].seen), true, nil
 }
 
 // walkHistory calls visit with every commit reachable from tip, tip
@@ -318,9 +407,10 @@ func (s *Store) CommitsInRange(ctx context.Context, from, to string) ([]string, 
 // order. Deleted files have no record.
 // Errors: ctx.Err() itself, checked before each change; the handle cache's;
 // "read commit: <cause>", wrapping plumbing.ErrObjectNotFound for a commit
-// that is not in the repository; "read commit tree: ", "read commit parent:
-// ", "read parent tree: ", "diff trees: " and "read change action: ", each
-// with its cause; readTreeFile's and decodeTxRecord's for a tx file.
+// that is not in the repository; commitTxFiles' ("read commit tree: ", "read
+// commit parent: ", "read parent tree: ", "diff trees: " and "read change
+// action: ", each with its cause, and those of reading a tx file);
+// decodeTxRecord's for a tx file.
 // Concurrency: holds the handle of the repository for the whole call.
 //
 // Time: O(t + b) | Space: O(t + b), where t is the size of the trees the
@@ -339,86 +429,17 @@ func (s *Store) CollectCommitTxs(ctx context.Context, commitHash string) ([]stat
 	if err != nil {
 		return nil, fmt.Errorf("read commit: %w", err)
 	}
-	tree, err := commit.Tree()
-	if err != nil {
-		return nil, fmt.Errorf("read commit tree: %w", err)
-	}
-	if commit.NumParents() != 1 {
-		return collectTxsFromTree(ctx, tree)
-	}
-	parent, err := commit.Parent(0)
-	if err != nil {
-		return nil, fmt.Errorf("read commit parent: %w", err)
-	}
-	parentTree, err := parent.Tree()
-	if err != nil {
-		return nil, fmt.Errorf("read parent tree: %w", err)
-	}
-	changes, err := object.DiffTreeContext(ctx, parentTree, tree)
-	if err != nil {
-		return nil, fmt.Errorf("diff trees: %w", err)
-	}
-
-	var records []statsapp.TxRecord
-	for _, change := range changes {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		action, err := change.Action()
-		if err != nil {
-			return nil, fmt.Errorf("read change action: %w", err)
-		}
-		if action == merkletrie.Delete || !isTxPath(change.To.Name) {
-			continue
-		}
-		data, err := readTreeFile(tree, change.To.Name)
-		if err != nil {
-			return nil, err
-		}
-		rec, err := decodeTxRecord(change.To.Name, data)
-		if err != nil {
-			return nil, err
-		}
-		records = append(records, rec)
-	}
-	return records, nil
-}
-
-// collectTxsFromTree decodes every tx file of tree, below documents/ and
-// state/ alike, in tree order.
-//
-// Errors: ctx.Err() itself, checked before each file; "read tx file <path>:
-// <cause>"; decodeTxRecord's.
-//
-// Time: O(t + b) | Space: O(t + b), where t is the size of the trees walked
-// and b the bytes of the tx files.
-func collectTxsFromTree(ctx context.Context, tree *object.Tree) ([]statsapp.TxRecord, error) {
-	var records []statsapp.TxRecord
-	err := tree.Files().ForEach(func(file *object.File) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !isTxPath(file.Name) {
-			return nil
-		}
-		reader, err := file.Reader()
-		if err != nil {
-			return fmt.Errorf("read tx file %s: %w", file.Name, err)
-		}
-		defer func() { _ = reader.Close() }()
-		data, err := io.ReadAll(reader)
-		if err != nil {
-			return fmt.Errorf("read tx file %s: %w", file.Name, err)
-		}
-		rec, err := decodeTxRecord(file.Name, data)
-		if err != nil {
-			return err
-		}
-		records = append(records, rec)
-		return nil
-	})
+	files, err := commitTxFiles(ctx, commit, "")
 	if err != nil {
 		return nil, err
+	}
+	var records []statsapp.TxRecord
+	for _, file := range files {
+		rec, err := decodeTxRecord(file.Path, file.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
 	}
 	return records, nil
 }
