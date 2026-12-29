@@ -285,7 +285,11 @@ R2-5b); the other packages run in parallel on disjoint files, in three
 batches: R2-6a, R2-8 and R2-10; then R2-6b, R2-7 and R2-10b, which build on
 the git runner, the atomic writer and the use cases of the first; then R2-9,
 because the sync package adds the class of its "committed, not published"
-error to the CLI's error table, a file the CLI package rewrites.
+error to the CLI's error table, a file the CLI package rewrites, and beside
+it R2-11, which moves the git adapter's files and so waits for every package
+that edits them. Where those two meet they keep to one side each: the names
+the CLI's tests import from the adapter stay where they are, R2-11 adds only
+its own rows to the import rules, and only new files to `internal/platform`.
 
 Items that span packages are split by file. The due policy of A14, the
 doctor verdict of B7 and the remedies of A16 are added by R2-10 and adopted
