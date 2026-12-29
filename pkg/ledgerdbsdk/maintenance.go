@@ -93,7 +93,7 @@ func (c *Client) Maintain(ctx context.Context, opts MaintainOptions) (MaintainRe
 	if !opts.SkipIndex {
 		runOpts.DBPath = c.cfg.Index.DBPath
 	}
-	result, err := process.RunService(c.repoPath).Run(ctx, runOpts)
+	result, err := process().RunService(c.repoPath).Run(ctx, runOpts)
 	out := toMaintainResult(result)
 	if errors.Is(err, maintenanceapp.ErrFsckFailed) {
 		return out, fmt.Errorf("%w: %w", ErrFsckFailed, err)
@@ -225,7 +225,7 @@ func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	} else if exists {
 		opts.DBPath = c.cfg.Index.DBPath
 	}
-	report, err := process.DoctorService(c.repoPath).Diagnose(ctx, opts)
+	report, err := process().DoctorService(c.repoPath).Diagnose(ctx, opts)
 	if err != nil {
 		return DoctorReport{}, err
 	}

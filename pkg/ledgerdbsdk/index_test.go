@@ -2,12 +2,68 @@ package ledgerdbsdk
 
 import (
 	"context"
+	"errors"
+	"os"
 	"slices"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
+
+// TestConcurrentOpenIndexKeepsOneHandle calls OpenIndex from eight
+// goroutines at once on a client whose sidecar is closed, five times over.
+// Every call must succeed, and the client must end with one handle: once
+// Close has closed it, no connection to the sidecar may be left.
+//
+// The test sees an open connection through SQLite itself: the last
+// connection to close removes the -wal and -shm files of the database, so
+// they are still there exactly when a handle was left open. The sidecar is
+// created before the race, so every racing call opens it with reads only.
+//
+// Of two calls that both found the sidecar closed, each opened a handle and
+// set it as the client's: the first one set was replaced and never closed.
+func TestConcurrentOpenIndexKeepsOneHandle(t *testing.T) {
+	ctx := context.Background()
+	cfg := offlineTestConfig(newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend))
+	client := newFormatTestClient(t, cfg)
+	if err := client.OpenIndex(ctx); err != nil {
+		t.Fatalf("OpenIndex: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	const callers = 8
+	for round := 0; round < 5; round++ {
+		begin := make(chan struct{})
+		errs := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			go func() {
+				<-begin
+				errs <- client.OpenIndex(ctx)
+			}()
+		}
+		close(begin)
+		for i := 0; i < callers; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: OpenIndex: %v", round, err)
+			}
+		}
+		if _, err := client.DB(); err != nil {
+			t.Fatalf("round %d: DB after OpenIndex: %v", round, err)
+		}
+		if err := client.Close(); err != nil {
+			t.Fatalf("round %d: Close: %v", round, err)
+		}
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if _, err := os.Stat(cfg.Index.DBPath + suffix); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("round %d: %s%s is still there after Close (stat error: %v): a racing OpenIndex left its handle open",
+					round, cfg.Index.DBPath, suffix, err)
+			}
+		}
+	}
+}
 
 // TestGetIndexedReadsTheTableOfItsOwnCollection checks GetIndexed on two
 // collections whose names differ only in letter case. SQLite ignores the
@@ -75,7 +131,7 @@ func TestSyncIndexBuildsDeclaredIndexesAndCountsViolations(t *testing.T) {
 				{Name: "by_email", Fields: []string{"email"}, Unique: true},
 				{Name: "by_name", Fields: []string{"name"}},
 			}
-			if err := process.Git.NewStore(repoPath, gitrepo.StoreOptions{}).WriteSchema(ctx, "users", []byte(`{}`), specs); err != nil {
+			if err := process().Git.NewStore(repoPath, gitrepo.StoreOptions{}).WriteSchema(ctx, "users", []byte(`{}`), specs); err != nil {
 				t.Fatalf("declare the indexes of users: %v", err)
 			}
 			cfg := offlineTestConfig(repoPath)
