@@ -341,14 +341,14 @@ func TestCharOpenPathRules(t *testing.T) {
 	work := t.TempDir()
 	t.Chdir(work)
 	for _, path := range []string{"", " ", "\t\n"} {
-		if store, err := Open(path); err == nil || err.Error() != "sqlite path required" || store != nil {
+		if store, err := Open(context.Background(), path); err == nil || err.Error() != "sqlite path required" || store != nil {
 			t.Errorf("Open(%q) = %v, %v", path, store, err)
 		}
 	}
 
 	dir := t.TempDir()
 	questionable := filepath.Join(dir, "a?b", "index.db")
-	store, err := Open(questionable)
+	store, err := Open(context.Background(), questionable)
 	if err == nil || err.Error() != "sqlite path must not contain '?': "+questionable || store != nil {
 		t.Fatalf("Open of a path with '?' = %v, %v", store, err)
 	}
@@ -367,13 +367,13 @@ func TestCharOpenPathRules(t *testing.T) {
 
 	// A URI: no directory is created for it.
 	missingDir := filepath.Join(dir, "uri dir")
-	if store, err := Open(fileURI(filepath.Join(missingDir, "index.db"), url.Values{"mode": {"rwc"}})); err == nil || !strings.HasPrefix(err.Error(), "open sqlite index: ") || store != nil {
+	if store, err := Open(context.Background(), fileURI(filepath.Join(missingDir, "index.db"), url.Values{"mode": {"rwc"}})); err == nil || !strings.HasPrefix(err.Error(), "open sqlite index: ") || store != nil {
 		t.Fatalf("Open of a URI in a missing directory = %v, %v", store, err)
 	}
 	if _, err := os.Stat(missingDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Open created the directory of a URI: %v", err)
 	}
-	viaURI, err := Open(fileURI(filepath.Join(dir, "by uri.db"), url.Values{"mode": {"rwc"}}))
+	viaURI, err := Open(context.Background(), fileURI(filepath.Join(dir, "by uri.db"), url.Values{"mode": {"rwc"}}))
 	if err != nil {
 		t.Fatalf("Open of a URI: %v", err)
 	}
@@ -388,12 +388,12 @@ func TestCharOpenPathRules(t *testing.T) {
 	}
 
 	// In memory: nothing appears on disk.
-	memory, err := Open(":memory:")
+	memory, err := Open(context.Background(), ":memory:")
 	if err != nil {
 		t.Fatalf("Open(:memory:): %v", err)
 	}
 	charTx(t, memory, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1"}); err != nil {
 			t.Errorf("set state: %v", err)
 		}
 	})
@@ -675,7 +675,7 @@ func TestCharDocumentRows(t *testing.T) {
 	if err := tx.UpsertDoc(ctx, "docs", indexapp.DocRecord{DocID: "kept", TxHash: "x", TxID: "x", Op: "delete", Deleted: true}); err != nil {
 		t.Fatalf("UpsertDoc: %v", err)
 	}
-	if err := tx.SetState(ctx, indexapp.State{LastCommit: "never"}); err != nil {
+	if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "never"}); err != nil {
 		t.Fatalf("SetState: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
@@ -753,7 +753,7 @@ func TestCharStoreTxErrors(t *testing.T) {
 	if err := tx.UpsertDoc(ctx, "users", record); err == nil || !strings.HasPrefix(err.Error(), "upsert doc: ") || !errors.Is(err, sql.ErrTxDone) {
 		t.Errorf("UpsertDoc after Commit = %v", err)
 	}
-	if err := tx.SetState(ctx, indexapp.State{}); err == nil || !strings.HasPrefix(err.Error(), "update index state: ") || !errors.Is(err, sql.ErrTxDone) {
+	if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{}); err == nil || !strings.HasPrefix(err.Error(), "update index state: ") || !errors.Is(err, sql.ErrTxDone) {
 		t.Errorf("SetState after Commit = %v", err)
 	}
 
@@ -866,7 +866,7 @@ func TestCharDamagedSidecarErrors(t *testing.T) {
 	_, err = noState.GetState(ctx)
 	expect("GetState without state table", err, "read index state: ")
 	inTx(noState, func(tx indexapp.StoreTx) {
-		expect("SetState without state table", tx.SetState(ctx, indexapp.State{LastCommit: "c1"}), "update index state: ")
+		expect("SetState without state table", tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1"}), "update index state: ")
 	})
 	// A failed reset changes nothing: its transaction is rolled back.
 	charEqualText(t, "registry after a failed reset", charRows(t, noState.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
@@ -919,7 +919,7 @@ func TestCharIndexState(t *testing.T) {
 		t.Fatalf("state of a fresh sidecar = %+v, %v", state, err)
 	}
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "0123abcd", LastStateTree: "feed5678"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "0123abcd", LastStateTree: "feed5678"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -927,7 +927,7 @@ func TestCharIndexState(t *testing.T) {
 
 	// History mode writes an empty state tree over the previous one.
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "9999"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{LastCommit: "0123abcd", LastStateTree: "feed5678"}, indexapp.State{LastCommit: "9999"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -948,7 +948,7 @@ func TestCharIndexState(t *testing.T) {
 		t.Fatalf("state without its row = %+v, %v", state, err)
 	}
 	charTx(t, reopened, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "back"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "back"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -991,7 +991,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 
-		store, err := OpenWithOptions(path, OpenOptions{Fast: true})
+		store, err := OpenWithOptions(context.Background(), path, OpenOptions{Fast: true})
 		if tc.wantErr != "" {
 			if err == nil || err.Error() != tc.wantErr || store != nil {
 				t.Errorf("version %q: Open = %v, %v; want %q", tc.stored, store, err, tc.wantErr)
@@ -1046,7 +1046,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		t.Fatalf("take the write lock: %v", err)
 	}
-	reader, err := Open(path)
+	reader, err := Open(context.Background(), path)
 	if err != nil {
 		t.Fatalf("Open while another connection writes: %v", err)
 	}
@@ -1159,7 +1159,7 @@ func TestCharResetReturnsToAFreshSchema(t *testing.T) {
 		writeDocs(t, store, collection, unique, map[string]string{"d1": `{"email":"a"}`, "d2": `{"email":"a"}`}, &indexapp.ViolationScope{Full: true})
 	}
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -1370,7 +1370,7 @@ func TestCharSnapshotOfALiveSidecar(t *testing.T) {
 	specs := []domain.IndexSpec{emailUnique()}
 	writeDocs(t, store, "users", specs, map[string]string{"u1": `{"email":"a@x"}`, "u2": `{"email":"a@x"}`, "u3": ""}, &indexapp.ViolationScope{Full: true})
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})

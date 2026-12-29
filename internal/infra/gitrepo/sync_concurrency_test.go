@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -29,22 +28,22 @@ import (
 // which still reads afterwards, and a later sync carries it to the other
 // clone.
 func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
-	syncTestRequireGit(t)
-	simulateIndependentProcesses(t)
+	rt := syncTestRequireGit(t)
+	simulateIndependentProcesses(t, rt)
 	ctx := context.Background()
-	_, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
+	_, a, b := syncTestSeededPair(t, rt, StoreOptions{}, domain.HistoryModeAppend)
 	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 
 	var raced string
-	testRuntime.hooks.beforeMainMove = func() {
+	rt.hooks.beforeMainMove = func() {
 		if raced == "" {
 			raced = syncTestPut(t, a, "users", "raced", `{"v":1}`)
 		}
 	}
-	t.Cleanup(func() { testRuntime.hooks.beforeMainMove = nil })
+	t.Cleanup(func() { rt.hooks.beforeMainMove = nil })
 
 	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
@@ -56,7 +55,7 @@ func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 		t.Fatalf("write that raced the fast-forward was lost (head %q)", got)
 	}
 
-	testRuntime.hooks.beforeMainMove = nil
+	rt.hooks.beforeMainMove = nil
 	if _, err := a.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
@@ -75,10 +74,10 @@ func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 // must notice that main moved, take another pass (Attempts ≥ 2) and publish
 // both the replayed and the raced transaction.
 func TestSyncReplayRacingLocalWrite(t *testing.T) {
-	syncTestRequireGit(t)
-	simulateIndependentProcesses(t)
+	rt := syncTestRequireGit(t)
+	simulateIndependentProcesses(t, rt)
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, StoreOptions{}, domain.HistoryModeAppend)
+	remote, a, b := syncTestSeededPair(t, rt, StoreOptions{}, domain.HistoryModeAppend)
 	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
@@ -86,12 +85,12 @@ func TestSyncReplayRacingLocalWrite(t *testing.T) {
 	first := syncTestPut(t, a, "users", "first", `{"v":1}`)
 
 	var raced string
-	testRuntime.hooks.beforeMainMove = func() {
+	rt.hooks.beforeMainMove = func() {
 		if raced == "" {
 			raced = syncTestPut(t, a, "users", "raced", `{"v":1}`)
 		}
 	}
-	t.Cleanup(func() { testRuntime.hooks.beforeMainMove = nil })
+	t.Cleanup(func() { rt.hooks.beforeMainMove = nil })
 
 	result, err := a.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
@@ -112,18 +111,18 @@ func TestSyncReplayRacingLocalWrite(t *testing.T) {
 // one process (the Go SDK, `serve`): the cached handle serializes writers
 // with fetch and sync.
 func TestSyncConcurrentWritersKeepEveryAcknowledgedWrite(t *testing.T) {
-	syncTestRequireGit(t)
-	runConcurrentSyncScenario(t, StoreOptions{})
+	rt := syncTestRequireGit(t)
+	runConcurrentSyncScenario(t, rt, StoreOptions{})
 }
 
 // TestSyncConcurrentIndependentProcessesKeepEveryAcknowledgedWrite runs the
 // stress with independent handles per goroutine, which is how separate CLI
 // processes race on refs/heads/main.
 func TestSyncConcurrentIndependentProcessesKeepEveryAcknowledgedWrite(t *testing.T) {
-	syncTestRequireGit(t)
+	rt := syncTestRequireGit(t)
 	requireLockfileRefProtocol(t)
-	simulateIndependentProcesses(t)
-	runConcurrentSyncScenario(t, StoreOptions{})
+	simulateIndependentProcesses(t, rt)
+	runConcurrentSyncScenario(t, rt, StoreOptions{})
 }
 
 // requireLockfileRefProtocol skips the free-running cross-process stress
@@ -141,7 +140,7 @@ func TestSyncConcurrentIndependentProcessesKeepEveryAcknowledgedWrite(t *testing
 // Time: O(1) | Space: O(1): one repository and one write.
 func requireLockfileRefProtocol(t *testing.T) {
 	t.Helper()
-	store := syncTestRepo(t, StoreOptions{}, "")
+	store := syncTestRepo(t, testRuntime, StoreOptions{}, "")
 	syncTestPut(t, store, "probe", "p1", `{"v":1}`)
 	if _, err := os.Stat(filepath.Join(store.repoPath, "logs", "refs", "heads", "main")); err != nil {
 		t.Skip("PutTx does not move refs/heads/main with updateRefCAS; free-running cross-process stress needs a shared ref lock")
@@ -201,9 +200,9 @@ func syncTestRetryable(err error) bool {
 // Time: O(n·s) | Space: O(H), where n is the number of rounds (6), s the
 // cost of a round's writes, fetch and syncs, and H the size of the history
 // the final checks read.
-func runConcurrentSyncScenario(t *testing.T, opts StoreOptions) {
+func runConcurrentSyncScenario(t *testing.T, rt *Runtime, opts StoreOptions) {
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
+	remote, a, b := syncTestSeededPair(t, rt, opts, domain.HistoryModeAppend)
 
 	const rounds = 6
 	acked := &syncAckedWrites{txs: map[string]string{}}
@@ -285,7 +284,7 @@ func runConcurrentSyncScenario(t *testing.T, opts StoreOptions) {
 		t.Errorf("a-hot chain has %d txs, want %d", got, rounds)
 	}
 	for _, repo := range []string{remote, a.repoPath, b.repoPath} {
-		if out, err := exec.Command("git", "-C", repo, "fsck", "--connectivity-only").CombinedOutput(); err != nil {
+		if out, err := gitCommand(rt, "-C", repo, "fsck", "--connectivity-only").CombinedOutput(); err != nil {
 			t.Errorf("git fsck %s: %v\n%s", repo, err, out)
 		}
 	}
@@ -313,14 +312,18 @@ type syncPackTestRepo struct {
 }
 
 // newSyncPackTestRepo creates a repository holding one document (users/u1)
-// and a staging directory for packs; it skips the test when git is missing
-// (syncTestRequireGit, which also sets the environment of git).
+// and a staging directory for packs; it skips the test when git is missing.
+// The store belongs to a runtime of the test's own, whose git has the
+// settings of the sync tests (syncTestGitEnv): the repository has no remote,
+// so no git starts outside that runtime and gitCommand, and the test may be
+// parallel.
 //
 // Time: O(1) | Space: O(1): one repository and one write.
 func newSyncPackTestRepo(t *testing.T) *syncPackTestRepo {
 	t.Helper()
-	syncTestRequireGit(t)
-	store := syncTestRepo(t, StoreOptions{}, "")
+	requireGitOnPath(t)
+	rt := newTestRuntime(t, syncTestGitEnv...)
+	store := syncTestRepo(t, rt, StoreOptions{}, "")
 	repo := store.repoPath
 	syncTestPut(t, store, "users", "u1", `{"v":1}`)
 	packDir := filepath.Join(repo, "objects", "pack")
@@ -332,16 +335,17 @@ func newSyncPackTestRepo(t *testing.T) *syncPackTestRepo {
 
 // newPack returns the name of a staged pack and the commit it holds: the
 // history of a new repository with one put of users/docID, packed by git
-// pack-objects into the staging directory. A failure fails the test.
+// pack-objects into the staging directory. The donor repository and git run
+// with the runtime of the store. A failure fails the test.
 //
 // Time: O(1) | Space: O(1): one repository, one write and one git process
 // over a history of one commit.
 func (p *syncPackTestRepo) newPack(docID string) (string, string) {
 	p.t.Helper()
-	donor := syncTestRepo(p.t, p.store.options, "")
+	donor := syncTestRepo(p.t, p.store.rt, p.store.options, "")
 	syncTestPut(p.t, donor, "users", docID, `{"v":2}`)
 	tip := syncTestMain(p.t, donor.repoPath).String()
-	cmd := exec.Command("git", "-C", donor.repoPath, "pack-objects", "--revs", filepath.Join(p.staging, "pack"))
+	cmd := gitCommand(p.store.rt, "-C", donor.repoPath, "pack-objects", "--revs", filepath.Join(p.staging, "pack"))
 	cmd.Stdin = strings.NewReader(tip + "\n")
 	out, err := cmd.Output()
 	if err != nil {
@@ -382,6 +386,7 @@ func (p *syncPackTestRepo) readCommit(hash string) error {
 // commits fetched by Fetch/Sync stay invisible to every later read in the
 // process ("object not found").
 func TestCachedHandleSeesPackPublishedAfterItsIndex(t *testing.T) {
+	t.Parallel()
 	p := newSyncPackTestRepo(t)
 	name, tip := p.newPack("u2")
 
@@ -403,6 +408,7 @@ func TestCachedHandleSeesPackPublishedAfterItsIndex(t *testing.T) {
 // partial index; the handle must reindex once the rewrite completes even
 // though no pack name changed.
 func TestCachedHandleRecoversFromIndexRewrittenDuringReindex(t *testing.T) {
+	t.Parallel()
 	p := newSyncPackTestRepo(t)
 	first, firstTip := p.newPack("u2")
 	p.publish(first, ".idx")

@@ -588,7 +588,9 @@ func TestCharRunLockFailure(t *testing.T) {
 // TestCharRunUnlockErrors pins what a failing unlock means: after a clean git
 // run it becomes the error of the run ("unlock repository: ..."), the run is
 // recorded as failed and the sidecar is not touched; after a failed step the
-// step's error is the one returned and the unlock error is dropped.
+// step's error and the unlock error are returned together, joined, the
+// step's first. (Until the unlock was deferred, the unlock error was dropped
+// there, and a lock left behind went unreported.)
 func TestCharRunUnlockErrors(t *testing.T) {
 	unlockErr := errors.New("remove lock file: permission denied")
 
@@ -611,11 +613,12 @@ func TestCharRunUnlockErrors(t *testing.T) {
 	}
 
 	repo = newCharMaintainer(domain.ObjectStats{LooseObjects: 1})
-	repo.fail["repack"] = errors.New("disk full")
+	diskFull := errors.New("disk full")
+	repo.fail["repack"] = diskFull
 	repo.fail["unlock"] = unlockErr
 	_, err = NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: repo.clock}).Run(context.Background(), RunOptions{})
-	if err == nil || err.Error() != "maintenance repack: disk full" || errors.Is(err, unlockErr) {
-		t.Fatalf("error %q, want the step's error alone", err)
+	if err == nil || err.Error() != "maintenance repack: disk full\nunlock repository: remove lock file: permission denied" || !errors.Is(err, diskFull) || !errors.Is(err, unlockErr) {
+		t.Fatalf("error %q, want the step's error joined with the unlock's", err)
 	}
 }
 

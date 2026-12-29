@@ -209,7 +209,7 @@ func (s *Store) syncOnce(ctx context.Context, opts domain.SyncOptions, attempt i
 	if hook := s.rt.hooks.beforePush; hook != nil {
 		hook(attempt)
 	}
-	outcome, err := pushMain(ctx, s.repoPath, fetched.tip)
+	outcome, err := s.rt.pushMain(ctx, s.repoPath, step.localAfter, fetched.tip)
 	if err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func (rt *Runtime) pushFirst(ctx context.Context, repoPath string, result *domai
 	if err != nil {
 		return false, err
 	}
-	outcome, err := pushMain(ctx, repoPath, expected)
+	outcome, err := rt.pushMain(ctx, repoPath, local, expected)
 	if errors.Is(err, errPushRejected) {
 		return false, nil
 	}

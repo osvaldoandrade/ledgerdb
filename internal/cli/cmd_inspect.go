@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 
@@ -12,6 +13,15 @@ import (
 // what LedgerDB stores in git.
 func newInspectCmd(*RootOptions) *cobra.Command {
 	return groupCmd("inspect", "Decode internal blobs")
+}
+
+// BlobInspector is what `inspect blob` calls on its use case, which is
+// bound to the repository of the invocation. inspectapp.Service implements
+// it.
+type BlobInspector interface {
+	// InspectBlob reads the git blob objectHash names and decodes it as a
+	// transaction.
+	InspectBlob(ctx context.Context, objectHash string) (inspectapp.BlobResult, error)
 }
 
 // newInspectBlobCmd builds `inspect blob`, which decodes the TxV3

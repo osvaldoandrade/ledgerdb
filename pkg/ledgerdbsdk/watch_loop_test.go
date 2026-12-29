@@ -1,20 +1,40 @@
 package ledgerdbsdk
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
-// scriptedWatchSync scripts the outcome of each sync call, for runWatchLoop
-// to run without a repository or a sidecar: results[i] is the error of call
-// i (nil, or past the end, for a success), and changed makes every success
-// report changes.
+// watchLoopConfig is what a test gives the loop of a watch: its schedule,
+// the poll interval and the cap of the backoff after failures, and what it
+// reports, as IndexConfig.EmitResults and OnlyChanges say. A zero maxBackoff
+// caps the backoff at the interval. StartIndexWatch takes the same from the
+// configuration of its client, with watchMaxBackoff as the cap.
+type watchLoopConfig struct {
+	interval    time.Duration
+	maxBackoff  time.Duration
+	emit        bool
+	onlyChanges bool
+}
+
+// loop returns the loop StartIndexWatch would hand its watch for cfg, around
+// sync: the use case's (indexapp.WatchLoop), which watchState.run runs.
+func (cfg watchLoopConfig) loop(sync func(context.Context) (indexapp.SyncResult, error)) indexapp.WatchLoop {
+	return indexapp.WatchLoop{Interval: cfg.interval, MaxBackoff: cmp.Or(cfg.maxBackoff, cfg.interval), Sync: sync}
+}
+
+// scriptedWatchSync scripts the outcome of each sync call, for the loop of a
+// watch (watchState.run) to run without a repository or a sidecar:
+// results[i] is the error of call i (nil, or past the end, for a success),
+// and changed makes every success report changes.
 //
 // Concurrency: the loop calls sync on its goroutine while the test reads
 // count on its own; mu guards calls. results and changed are set before the
@@ -54,16 +74,16 @@ func (f *scriptedWatchSync) count() int {
 	return f.calls
 }
 
-// startScriptedWatchLoop runs runWatchLoop with cfg and sync on a goroutine
-// of its own, as StartIndexWatch does, and returns the watch's state and the
-// cancel of its context. When the test ends the loop is canceled and its end
-// awaited, so it never outlives the test; a test may cancel it earlier and
-// wait on done itself.
+// startScriptedWatchLoop runs the loop of a watch (watchState.run) with cfg
+// and sync on a goroutine of its own, as StartIndexWatch does, and returns
+// the watch's state and the cancel of its context. When the test ends the
+// loop is canceled and its end awaited, so it never outlives the test; a
+// test may cancel it earlier and wait on done itself.
 func startScriptedWatchLoop(t *testing.T, cfg watchLoopConfig, sync func(context.Context) (indexapp.SyncResult, error)) (*watchState, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	w := newWatchState(cancel)
-	go runWatchLoop(ctx, cfg, sync, w)
+	go w.run(ctx, cfg.loop(sync), cfg.emit, cfg.onlyChanges)
 	t.Cleanup(func() {
 		cancel()
 		<-w.done
@@ -208,24 +228,62 @@ func TestWatchLoopDoesNotReportCancellation(t *testing.T) {
 	close(release)
 }
 
+// watchWaits runs the loop of a watch with cfg on the fake clock of a
+// synctest bubble, around a sync that succeeds once and then fails every
+// time, and returns how long the loop waited after each of its first
+// failures+1 syncs: waits[0] follows the success and waits[n] the n-th
+// failure in a row. The schedule has no jitter, and the clock only moves
+// when the loop waits, so every wait is exact. The loop ends inside the
+// bubble: the sync after the last wait cancels it.
+//
+// Time: O(f) | Space: O(f), where f is failures; no real time passes.
+func watchWaits(t *testing.T, cfg watchLoopConfig, failures int) []time.Duration {
+	t.Helper()
+	var began []time.Time // when each sync began: written by the loop, read once it has ended
+	synctest.Test(t, func(*testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		w := newWatchState(cancel)
+		go w.run(ctx, cfg.loop(func(ctx context.Context) (indexapp.SyncResult, error) {
+			began = append(began, time.Now())
+			switch call := len(began) - 1; {
+			case call == 0:
+				return indexapp.SyncResult{}, nil
+			case call <= failures:
+				return indexapp.SyncResult{}, errors.New("remote unreachable")
+			}
+			cancel()
+			return indexapp.SyncResult{}, ctx.Err()
+		}), cfg.emit, cfg.onlyChanges)
+		<-w.done
+	})
+	waits := make([]time.Duration, failures+1)
+	for i := range waits {
+		waits[i] = began[i+1].Sub(began[i])
+	}
+	return waits
+}
+
 // TestWatchRetryDelay pins the backoff of the watch after failures: the poll
 // interval after none or one, doubled per further failure up to the cap
 // (maxBackoff, here a minute), the cap for any larger count, and the
-// interval itself when it is longer than the cap.
+// interval itself when it is longer than the cap. The waits are those of
+// the loop a watch runs, the use case's, measured on a fake clock
+// (watchWaits): the SDK has no backoff of its own to ask.
 func TestWatchRetryDelay(t *testing.T) {
 	cfg := watchLoopConfig{interval: time.Second, maxBackoff: time.Minute}
 	want := []time.Duration{time.Second, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute}
+	waits := watchWaits(t, cfg, 10_000)
 	for failures, expected := range want {
-		if got := cfg.retryDelay(failures); got != expected {
+		if got := waits[failures]; got != expected {
 			t.Fatalf("retryDelay(%d) = %s, want %s", failures, got, expected)
 		}
 	}
-	if got := cfg.retryDelay(10_000); got != time.Minute {
+	if got := waits[10_000]; got != time.Minute {
 		t.Fatalf("expected the cap for huge failure counts, got %s", got)
 	}
 
 	slow := watchLoopConfig{interval: 5 * time.Minute, maxBackoff: time.Minute}
-	if got := slow.retryDelay(3); got != 5*time.Minute {
+	if got := watchWaits(t, slow, 3)[3]; got != 5*time.Minute {
 		t.Fatalf("backoff must never retry faster than the poll interval, got %s", got)
 	}
 }

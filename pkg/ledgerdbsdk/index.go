@@ -7,13 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math"
+	"regexp"
 	"strings"
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 )
 
 // IndexSyncResult reports what one index sync did, or what the syncs a
@@ -36,7 +36,9 @@ type IndexSyncResult struct {
 	LastCommit string
 	// UniqueViolations is the number of duplicate keys currently recorded for
 	// unique index specs (ledger_index_violations). Uniqueness is not enforced
-	// at write time; the sidecar reports violations instead of failing.
+	// at write time; the sidecar reports violations instead of failing. Every
+	// sync re-checks the unique specs its collections declare, so the count
+	// is the one of the sidecar as the sync left it.
 	UniqueViolations int
 }
 
@@ -61,13 +63,25 @@ type IndexedDoc struct {
 // directories and bringing its schema up to date, and checks that it
 // answers. It does nothing when the sidecar is open.
 //
-// Requires: no other call opens the sidecar of the client at the same time:
-// the opening runs outside mu, and of two racing first calls the handle set
-// first is replaced and stays open. Open opens it before the client is
-// shared.
-// Errors: those of opening the sidecar (see sqliteindex.OpenWithOptions);
-// "ping sqlite: <cause>" when it does not answer, with the handle closed.
-// Concurrency: takes mu, but not while it opens the sidecar.
+// Guarantees: a ctx that has ended opens and creates nothing; one that ends
+// while the schema is checked or migrated stops the opening there, with
+// nothing left open. Of the calls that open the sidecar at the same time,
+// one handle becomes the client's and every other is closed before its call
+// returns: the client never holds, or leaves open, more than one.
+// Errors: "ping sqlite: <cause>" for a ctx that has ended, and when the
+// sidecar does not answer, with the handle closed; those of opening the
+// sidecar (see sqliteindex.OpenWithOptions), among them the error of a ctx
+// that ended meanwhile, wrapped. A call whose handle lost returns nil: the
+// sidecar is open.
+// Concurrency: safe from any goroutine. Takes mu to look and to set, not
+// while it opens the sidecar.
+// Why the opening runs outside mu: it may migrate the schema or wait out
+// the lock of another process, and DB, Query, GetIndexed and Close, which
+// take mu, must answer meanwhile instead of waiting behind it. The price is
+// a second look under mu, and a handle opened for nothing when two calls
+// race.
+// Why an ended ctx reads as a failed ping: it always did (the opening
+// ignored ctx and the ping then failed on it), and callers match the text.
 //
 // Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
 // schema costs what sqliteindex documents.
@@ -79,7 +93,10 @@ func (c *Client) OpenIndex(ctx context.Context) error {
 		return nil
 	}
 
-	store, err := core.OpenSidecar(c.cfg.Index.DBPath, c.cfg.Index.Fast)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ping sqlite: %w", err)
+	}
+	store, err := sqliteindex.OpenWithOptions(ctx, c.cfg.Index.DBPath, sqliteindex.OpenOptions{Fast: c.cfg.Index.Fast})
 	if err != nil {
 		return err
 	}
@@ -89,9 +106,17 @@ func (c *Client) OpenIndex(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	c.indexStore = store
-	c.db = store.DB()
+	lost := c.indexStore != nil
+	if !lost {
+		c.indexStore, c.db = store, store.DB()
+	}
 	c.mu.Unlock()
+	if lost {
+		// Another call opened the sidecar meanwhile, and its handle is the
+		// client's. This one holds nothing uncommitted, so closing it has
+		// nothing to report.
+		_ = store.Close()
+	}
 	return nil
 }
 
@@ -147,13 +172,27 @@ type queryCursor struct {
 	Offset  int `json:"off"`
 }
 
+// maxQueryPageLimit is the largest limit QueryPaginated accepts.
+//
+// Why a maximum: SQLite is asked for one row more than the limit, a sum the
+// largest int overflows.
+// Why this one: it is far above any page that fits in memory, so the bound
+// costs no caller a page it could read, and one more than it still fits an
+// int64 where an int has 32 bits.
+const maxQueryPageLimit = math.MaxInt32
+
 // QueryPaginated runs a SQL query with cursor-based pagination.
 //
 // Constraints:
 //   - query MUST include an ORDER BY clause so that pages are stable across
 //     calls; otherwise SQLite is free to return rows in any order. The check is
-//     a best-effort textual scan.
-//   - query MUST NOT include its own LIMIT/OFFSET; QueryPaginated appends them.
+//     a best-effort textual scan (see hasOrderBy).
+//   - query MUST NOT include its own LIMIT/OFFSET; QueryPaginated appends
+//     them on a line of their own, after dropping a final ';', so query may
+//     end in a "--" comment. A ';' with a comment after it stays, and SQLite
+//     then refuses the clause that follows it.
+//   - limit is at most 2,147,483,647 (math.MaxInt32); zero or less means
+//     DefaultQueryPageLimit.
 //
 // The cursor is opaque (base64-encoded JSON). Pass "" to read the first page;
 // when the returned nextCursor is empty there are no more rows.
@@ -161,13 +200,24 @@ type queryCursor struct {
 // Rows are materialized into memory because pagination already implies bounded
 // page size. Use Query() for streaming reads when you do not need pagination.
 //
+// Guarantees: args reach SQLite as they are, and only they are bound, so a
+// query binds what it binds through Query. The memory a call takes follows
+// the rows it returns, not limit.
 // Errors, in this order: ErrIndexNotOpen; ErrMissingOrderBy, itself;
-// ErrInvalidCursor, wrapped with the reason; those of database/sql, as they
-// are.
+// ErrInvalidCursor, wrapped with the reason, for a cursor that does not
+// decode and then for a limit above the maximum; those of database/sql, as
+// they are.
 // Concurrency: see DB.
+// Why the limit and the offset are written into the statement, not bound:
+// the driver ignores the arguments a statement has no parameter for and
+// names the first parameter it has no argument for, and a query may give
+// its parameters numbers or names; two more arguments would shift what a
+// call with one argument too many or too few binds and reports today. Both
+// are integers the SDK made, so there is nothing to escape.
 //
-// Time: O(o + l·k) | Space: O(l·k), plus the cost of the query, where o is
-// the offset SQLite skips, l the limit and k the number of columns.
+// Time: O(q + o + r·k) | Space: O(q + r·k), plus the cost of the query,
+// where q is the length of query, o the offset SQLite skips, r the number
+// of rows returned, at most limit, and k the number of columns.
 func (c *Client) QueryPaginated(ctx context.Context, query string, args []any, cursor string, limit int) ([]QueryRow, string, error) {
 	db, err := c.DB()
 	if err != nil {
@@ -187,10 +237,15 @@ func (c *Client) QueryPaginated(ctx context.Context, query string, args []any, c
 		}
 		offset = decoded.Offset
 	}
+	if limit > maxQueryPageLimit {
+		return nil, "", fmt.Errorf("%w: limit %d exceeds %d", ErrInvalidCursor, limit, maxQueryPageLimit)
+	}
 
 	// One row more than the page tells whether another page follows,
-	// without a separate count.
-	paged := fmt.Sprintf("%s LIMIT %d OFFSET %d", strings.TrimRight(strings.TrimSpace(query), ";"), limit+1, offset)
+	// without a separate count. The line break ends a "--" comment the
+	// query may end in, which would otherwise swallow the clause and return
+	// the first page for every cursor.
+	paged := fmt.Sprintf("%s\nLIMIT %d OFFSET %d", strings.TrimRight(strings.TrimSpace(query), ";"), int64(limit)+1, offset)
 	rows, err := db.QueryContext(ctx, paged, args...)
 	if err != nil {
 		return nil, "", err
@@ -207,7 +262,9 @@ func (c *Client) QueryPaginated(ctx context.Context, query string, args []any, c
 	for i := range raw {
 		ptrs[i] = &raw[i]
 	}
-	out := make([]QueryRow, 0, limit)
+	// Room for a small page only: limit is the caller's number, and the
+	// query may have far fewer rows than a large one promises.
+	out := make([]QueryRow, 0, min(limit, 256))
 	hasMore := false
 	for rows.Next() {
 		if len(out) >= limit {
@@ -232,12 +289,21 @@ func (c *Client) QueryPaginated(ctx context.Context, query string, args []any, c
 	return out, encodeQueryCursor(offset + limit), nil
 }
 
+// orderBy matches the two keywords of an ORDER BY clause: whole words, in
+// any letter case, with any white space between them, a line break
+// included. Read-only.
+var orderBy = regexp.MustCompile(`(?i)\border\s+by\b`)
+
 // hasOrderBy is a best-effort textual check that the query contains an ORDER BY
-// clause. It does not attempt to parse SQL.
+// clause. It does not attempt to parse SQL: the keywords count wherever they
+// stand, in a string or a comment too, but not as part of a longer word
+// ("reorder by").
 //
-// Time: O(q) | Space: O(q), where q is the length of query.
+// Concurrency: a compiled regexp is safe from any goroutine.
+//
+// Time: O(q) | Space: O(1), where q is the length of query.
 func hasOrderBy(query string) bool {
-	return strings.Contains(strings.ToUpper(query), "ORDER BY")
+	return orderBy.MatchString(query)
 }
 
 // encodeQueryCursor returns the cursor of the page that starts at offset:
@@ -276,42 +342,46 @@ func decodeQueryCursor(token string) (queryCursor, error) {
 	return c, nil
 }
 
-// GetIndexed reads a document from the SQLite sidecar (key-value path).
+// GetIndexed reads a document from the SQLite sidecar (key-value path),
+// through the sidecar adapter (sqliteindex.Store.ReadDoc), which knows the
+// table of every collection.
 //
 // Guarantees: a deleted document is returned with Deleted set, not as
-// ErrNotFound.
+// ErrNotFound. The row is the one of collection itself, also when another
+// collection has the same name in another letter case, whose table SQLite
+// would otherwise take for it.
 // Errors: ErrIndexNotOpen; ErrNotFound when the sidecar has no row for the
 // document; those of database/sql, as they are, among them SQLite's for a
 // collection the sidecar has no table for.
-// Concurrency: see DB.
+// Concurrency: see DB; takes mu to read the handle of the sidecar.
 //
-// Time: O(log r + p) | Space: O(p), where r is the number of rows of the
-// collection and p the size of the payload.
+// Time: O(log c + log r + p) | Space: O(p), where c is the number of
+// collections, r the number of rows of the collection and p the size of the
+// payload.
 func (c *Client) GetIndexed(ctx context.Context, collection, docID string) (IndexedDoc, error) {
-	db, err := c.DB()
+	c.mu.Lock()
+	store := c.indexStore
+	c.mu.Unlock()
+	if store == nil {
+		return IndexedDoc{}, ErrIndexNotOpen
+	}
+	record, found, err := store.ReadDoc(ctx, collection, docID)
 	if err != nil {
 		return IndexedDoc{}, err
 	}
-	stmt := fmt.Sprintf(
-		`SELECT doc_id, payload, tx_hash, tx_id, op, schema_version, updated_at, deleted FROM %s WHERE doc_id = ?`,
-		core.SidecarTable(collection),
-	)
-	var (
-		record        IndexedDoc
-		payload       []byte         // a []byte takes a TEXT value too
-		schemaVersion sql.NullString // NULL reads as ""
-		deleted       int
-	)
-	err = db.QueryRowContext(ctx, stmt, docID).Scan(&record.DocID, &payload, &record.TxHash, &record.TxID,
-		&record.Op, &schemaVersion, &record.UpdatedAtUnixNano, &deleted)
-	if errors.Is(err, sql.ErrNoRows) {
+	if !found {
 		return IndexedDoc{}, ErrNotFound
 	}
-	if err != nil {
-		return IndexedDoc{}, err
-	}
-	record.Payload, record.SchemaVersion, record.Deleted = payload, schemaVersion.String, deleted == 1
-	return record, nil
+	return IndexedDoc{
+		DocID:             record.DocID,
+		Payload:           record.Payload,
+		TxHash:            record.TxHash,
+		TxID:              record.TxID,
+		Op:                record.Op,
+		SchemaVersion:     record.SchemaVersion,
+		UpdatedAtUnixNano: record.UpdatedAt,
+		Deleted:           record.Deleted,
+	}, nil
 }
 
 // GetIndexedInto reads a document from the SQLite sidecar and unmarshals it.
@@ -360,12 +430,18 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 // repository, and the options its index settings give: SyncIndex runs them
 // once, the watch every round.
 //
+// Guarantees: the sync is the one the CLI runs (core.Repo.IndexSyncService):
+// it materializes the secondary indexes the collections declare and
+// re-checks the duplicate keys of the unique ones.
 // Errors, in this order: ErrIndexNotOpen; "invalid index mode: <mode>" for a
 // mode New let through (it does not check it).
 // Concurrency: takes mu.
-// Why AllowReset in amend mode: every commit is a root there, so the commit
-// the sidecar recorded leaves the history of main, and the sync must
-// rebuild the sidecar instead of failing.
+// Why AllowReset follows the history mode (indexapp.ResetAllowed): in amend
+// mode every commit is a root, so the commit the sidecar recorded leaves
+// the history of main, and the sync must rebuild the sidecar instead of
+// failing.
+// Why the options are not validated: New already made BatchCommits at
+// least one, the only rule indexapp.SyncOptions.Validate has.
 //
 // Time: O(1) | Space: O(1).
 func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions, error) {
@@ -379,9 +455,9 @@ func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions
 	if err != nil {
 		return nil, indexapp.SyncOptions{}, err
 	}
-	return c.repo.IndexSyncService(store, indexapp.Options{}), indexapp.SyncOptions{
+	return c.repo.IndexSyncService(store, nil), indexapp.SyncOptions{
 		Fetch:        c.cfg.Index.Fetch,
-		AllowReset:   c.historyMode == domain.HistoryModeAmend,
+		AllowReset:   indexapp.ResetAllowed(c.historyMode),
 		BatchCommits: c.cfg.Index.BatchCommits,
 		Mode:         mode,
 	}, nil
@@ -407,17 +483,21 @@ func toIndexSyncResult(result indexapp.SyncResult) IndexSyncResult {
 // (unless Index.Interval is longer, which is then used as is).
 const watchMaxBackoff = time.Minute
 
-// watchState is one running index watch: how to stop its loop, how to know
-// it ended, and the two channels it reports on.
+// watchState is one index watch: how to stop its loop, how to know it
+// ended, and the two channels it reports on.
 //
-// Invariants: made by newWatchState; the loop is the only sender on results
-// and errs and closes done, errs and results, in this order, when it ends.
+// Invariants: made by newWatchState; run is its loop, the only sender on
+// results and errs, and closes done, errs and results, in this order, when
+// it ends. A watch is running, then stopping once cancel was called, then
+// ended once done is closed; a context that ends takes it from running to
+// ended by itself.
 // Concurrency: the channels and cancel are safe from any goroutine; the
 // Client guards the pointer to the state with watchMu.
 type watchState struct {
-	// cancel cancels the context of the loop.
+	// cancel cancels the context of the loop; calling it again does
+	// nothing.
 	cancel context.CancelFunc
-	// done is closed after the loop has returned and closed both channels.
+	// done is closed after the loop has returned.
 	done chan struct{}
 	// results and errs hold at most one pending value each; the loop never
 	// blocks on them (see offer).
@@ -437,28 +517,46 @@ func newWatchState(cancel context.CancelFunc) *watchState {
 	}
 }
 
-// watchLoopConfig is the subset of IndexConfig that drives the loop.
-type watchLoopConfig struct {
-	interval    time.Duration
-	jitter      time.Duration
-	maxBackoff  time.Duration
-	emit        bool
-	onlyChanges bool
-}
-
-// retryDelay returns the wait before the next sync after failures
-// consecutive failures: the poll interval, doubled per extra failure and
-// capped at maxBackoff (never shorter than the interval itself).
+// run is the body of the goroutine of a watch: the watch loop of the use
+// case (indexapp.WatchLoop.Run), on the schedule and with the sync of loop,
+// reporting on the channels of w: every failure on errs and, with emit, the
+// result of every sync, or with onlyChanges only of those that changed
+// something, on results.
 //
-// Time: O(log(maxBackoff/interval)) | Space: O(1): the doubling stops at the
-// cap.
-func (cfg watchLoopConfig) retryDelay(failures int) time.Duration {
-	delay := cfg.interval
-	limit := max(cfg.maxBackoff, cfg.interval)
-	for i := 1; i < failures && delay < limit; i++ {
-		delay *= 2
+// Requires: loop has its Sync, and neither Once nor ExitAfterErrors, so
+// that only the end of ctx ends it; its OnResult and OnError are replaced.
+// Guarantees: the timing is the use case's: a sync at once, then one every
+// Interval, and after failures the wait doubles per failure up to
+// max(MaxBackoff, Interval), each wait lengthened by a random part below
+// Jitter. It only ever blocks inside the sync and while waiting for the
+// next round, both of which honor ctx, so canceling ctx always ends it
+// promptly. A sync that fails because ctx ended is not reported. When it
+// returns, done is closed before the channels: a caller that sees
+// WatchResults or WatchErrors closed also sees the loop as finished, so
+// StartIndexWatch right after does not report ErrWatchRunning.
+// Concurrency: runs on a goroutine of its own, which the owner of w stops
+// through ctx and awaits on done; the only sender on the channels of w.
+// Why loop comes by value: the callbacks are set on a copy no one else
+// holds, and a WatchLoop must not change while it runs.
+//
+// Time: O(r) | Space: O(1) per round, besides the sync, where r is the
+// number of rounds.
+func (w *watchState) run(ctx context.Context, loop indexapp.WatchLoop, emit, onlyChanges bool) {
+	defer func() {
+		close(w.done)
+		close(w.errs)
+		close(w.results)
+	}()
+	loop.OnResult = func(result indexapp.SyncResult) error {
+		if emit && (!onlyChanges || result.Changed()) {
+			offer(w.results, toIndexSyncResult(result), mergeIndexSyncResults)
+		}
+		return nil
 	}
-	return min(delay, limit)
+	loop.OnError = func(failure indexapp.WatchFailure) {
+		offer(w.errs, failure.Err, func(_, newer error) error { return newer })
+	}
+	_ = loop.Run(ctx) // nil: with Sync set and no stop condition, Run ends with ctx only
 }
 
 // StartIndexWatch starts a polling loop that keeps SQLite in sync until ctx
@@ -470,20 +568,25 @@ func (cfg watchLoopConfig) retryDelay(failures int) time.Duration {
 // (see WatchResults and WatchErrors), so reading the channels is optional.
 //
 // Errors, in this order: "index watch interval must be > 0" and "index
-// watch jitter must be >= 0"; ErrWatchRunning while a watch runs; those of
-// indexSyncService.
+// watch jitter must be >= 0" (the rules of indexapp.WatchLoop.Validate, in
+// the words this package always gave them); ErrWatchRunning while a watch
+// runs, one that StopIndexWatch or Close is still waiting for included;
+// those of indexSyncService.
 // Concurrency: safe from any goroutine: watchMu is held for the whole start,
-// so two calls never both start a loop. The loop runs on a goroutine of its
-// own (runWatchLoop), which the client owns through its watch: StopIndexWatch
-// and Close cancel it and wait for its end. It also ends by itself when ctx
-// ends; the next start then drops it.
+// so two calls never both start a loop, and a watch stays the client's
+// until its loop has ended, so no loop starts next to one that is stopping.
+// The loop runs on a goroutine of its own (watchState.run), which the
+// client owns through its watch: StopIndexWatch and Close cancel it and
+// wait for its end. It also ends by itself when ctx ends; the next start
+// then drops it.
 //
 // Time: O(1) | Space: O(1).
 func (c *Client) StartIndexWatch(ctx context.Context) error {
-	if c.cfg.Index.Interval <= 0 {
+	loop := indexapp.WatchLoop{Interval: c.cfg.Index.Interval, Jitter: c.cfg.Index.Jitter, MaxBackoff: watchMaxBackoff}
+	switch err := loop.Validate(); {
+	case errors.Is(err, indexapp.ErrInvalidInterval):
 		return errors.New("index watch interval must be > 0")
-	}
-	if c.cfg.Index.Jitter < 0 {
+	case errors.Is(err, indexapp.ErrInvalidJitter):
 		return errors.New("index watch jitter must be >= 0")
 	}
 
@@ -503,79 +606,13 @@ func (c *Client) StartIndexWatch(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	watchCtx, cancel := context.WithCancel(ctx)
-	w := newWatchState(cancel)
-	cfg := watchLoopConfig{
-		interval:    c.cfg.Index.Interval,
-		jitter:      c.cfg.Index.Jitter,
-		maxBackoff:  watchMaxBackoff,
-		emit:        c.cfg.Index.EmitResults,
-		onlyChanges: c.cfg.Index.OnlyChanges,
-	}
-	syncOnce := func(ctx context.Context) (indexapp.SyncResult, error) {
+	loop.Sync = func(ctx context.Context) (indexapp.SyncResult, error) {
 		return service.Sync(ctx, opts)
 	}
-	go runWatchLoop(watchCtx, cfg, syncOnce, w)
-
-	c.watch = w
+	watchCtx, cancel := context.WithCancel(ctx)
+	c.watch = newWatchState(cancel)
+	go c.watch.run(watchCtx, loop, c.cfg.Index.EmitResults, c.cfg.Index.OnlyChanges)
 	return nil
-}
-
-// runWatchLoop syncs until ctx is canceled. It only ever blocks inside
-// syncOnce and while waiting for the next round, both of which honor ctx, so
-// canceling ctx always ends it promptly.
-//
-// Guarantees: a sync that fails because ctx ended is not reported. When it
-// returns, done is closed before the channels: a caller that sees
-// WatchResults or WatchErrors closed also sees the loop as finished, so
-// StartIndexWatch right after does not report ErrWatchRunning.
-// Concurrency: the body of the watch goroutine, which w's owner stops
-// through ctx and awaits on done; the only sender on w's channels.
-//
-// Time: O(r) | Space: O(1) per round, besides syncOnce, where r is the
-// number of rounds.
-func runWatchLoop(ctx context.Context, cfg watchLoopConfig, syncOnce func(context.Context) (indexapp.SyncResult, error), w *watchState) {
-	defer func() {
-		close(w.done)
-		close(w.errs)
-		close(w.results)
-	}()
-
-	failures := 0
-	for {
-		result, err := syncOnce(ctx)
-		if ctx.Err() != nil {
-			// Errors caused by the cancellation itself are not failures.
-			return
-		}
-		if err != nil {
-			failures++
-			offer(w.errs, err, func(_, newer error) error { return newer })
-		} else {
-			failures = 0
-			if cfg.emit && (!cfg.onlyChanges || hasIndexChanges(result)) {
-				offer(w.results, toIndexSyncResult(result), mergeIndexSyncResults)
-			}
-		}
-
-		wait := cfg.retryDelay(failures)
-		if cfg.jitter > 0 {
-			wait += time.Duration(rand.Int64N(int64(cfg.jitter)))
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
-}
-
-// hasIndexChanges reports whether a sync applied anything to the sidecar,
-// which a watch with OnlyChanges reports.
-func hasIndexChanges(result indexapp.SyncResult) bool {
-	return result.Commits > 0 || result.TxsApplied > 0 || result.DocsUpserted > 0 || result.DocsDeleted > 0
 }
 
 // offer delivers v on ch without blocking. ch holds at most one value: when
@@ -621,11 +658,12 @@ func mergeIndexSyncResults(older, newer IndexSyncResult) IndexSyncResult {
 }
 
 // WatchResults returns the channel of index sync summaries of the current
-// watch, or nil when none was started or after StopIndexWatch (receiving from
-// nil blocks forever). It holds at most one unread summary: when the consumer
-// falls behind, newer summaries are merged into it (counters summed, flags
-// OR-ed, LastCommit newest, Collections the largest per-sync count) instead
-// of blocking the watch. The channel is closed when the watch stops.
+// watch, or nil when none was started or once StopIndexWatch or Close has
+// stopped it (receiving from nil blocks forever). It holds at most one
+// unread summary: when the consumer falls behind, newer summaries are merged
+// into it (counters summed, flags OR-ed, LastCommit newest, Collections the
+// largest per-sync count) instead of blocking the watch. The channel is
+// closed when the watch stops.
 //
 // Concurrency: takes watchMu.
 func (c *Client) WatchResults() <-chan IndexSyncResult {
@@ -638,9 +676,10 @@ func (c *Client) WatchResults() <-chan IndexSyncResult {
 }
 
 // WatchErrors returns the channel of sync failures of the current watch, or
-// nil when none was started or after StopIndexWatch. Failures do not stop the
-// watch, which keeps retrying with backoff. It holds at most one unread
-// failure, the most recent one. The channel is closed when the watch stops.
+// nil when none was started or once StopIndexWatch or Close has stopped it.
+// Failures do not stop the watch, which keeps retrying with backoff. It
+// holds at most one unread failure, the most recent one. The channel is
+// closed when the watch stops.
 //
 // Concurrency: takes watchMu.
 func (c *Client) WatchErrors() <-chan error {
@@ -656,21 +695,45 @@ func (c *Client) WatchErrors() <-chan error {
 // waits for channel consumers; an in-flight sync is interrupted through its
 // context. Sync failures are reported only on WatchErrors, so it returns nil.
 //
-// Concurrency: safe from any goroutine, any number of times: it detaches the
-// watch under watchMu and waits for the loop without the lock, so a start
-// or another stop never waits behind it.
+// Guarantees: when it returns, the loop of the watch it found has ended,
+// also when another StopIndexWatch or Close was already stopping that
+// watch.
+// Concurrency: safe from any goroutine, any number of times: it reads the
+// watch under watchMu and waits for the loop without the lock (endWatch),
+// so WatchResults, WatchErrors and a start answer meanwhile.
 //
 // Time: O(1) | Space: O(1), besides the wait for the sync in flight.
 func (c *Client) StopIndexWatch() error {
 	c.watchMu.Lock()
 	w := c.watch
-	c.watch = nil
 	c.watchMu.Unlock()
+	c.endWatch(w)
+	return nil
+}
 
+// endWatch stops w, the watch a stopper read from the client, or does
+// nothing for nil: it cancels the loop, waits for its end, and then takes w
+// off the client, unless a newer watch already took its place.
+//
+// Guarantees: when it returns, the loop of w has ended. Every stopper of
+// one watch waits for the same end, because the watch stays the client's
+// until then: the one that comes while another waits finds it too.
+// Concurrency: safe from any goroutine; takes watchMu only after the wait,
+// never during it.
+// Why the watch stays until its loop has ended: taken off first, a second
+// stopper would find none and return while the loop still ran, and a start
+// would run a second loop next to it.
+//
+// Time: O(1) | Space: O(1), besides the wait for the sync in flight.
+func (c *Client) endWatch(w *watchState) {
 	if w == nil {
-		return nil
+		return
 	}
 	w.cancel()
 	<-w.done
-	return nil
+	c.watchMu.Lock()
+	if c.watch == w {
+		c.watch = nil
+	}
+	c.watchMu.Unlock()
 }

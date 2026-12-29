@@ -13,8 +13,9 @@ import (
 //
 // The use cases also return sentinels of the domain, each one itself: for
 // the caller's arguments domain.ErrCollectionRequired,
-// domain.ErrInvalidCollectionName, domain.ErrDocIDRequired and
-// domain.ErrMissingPayload (a put without a document, a patch without
+// domain.ErrInvalidCollectionName (also the answer of a put into a
+// collection named as git names its own directory), domain.ErrDocIDRequired
+// and domain.ErrMissingPayload (a put without a document, a patch without
 // operations); domain.ErrDocNotFound for a document without a stream, or
 // whose stream has no HEAD.
 var (
@@ -33,7 +34,13 @@ var (
 	// ErrTxReferenceRequired: a revert names neither a tx id nor a tx hash.
 	ErrTxReferenceRequired = errors.New("tx id or tx hash is required")
 	// ErrTxReferenceAmbiguous: a revert names both a tx id and a tx hash, or
-	// a tx id that two transactions of the stream carry.
+	// a tx id that two of the transactions the revert read carry (see
+	// RevertService.Revert for those it does not read).
+	// Why the second case has no sentinel of its own, although the text
+	// speaks only of the first: the text cannot change (the CLI prints it),
+	// and the use cases return each sentinel itself, which
+	// TestCharRevertErrors pins by identity for a repeated tx id; a second
+	// value with the same text would tell a caller nothing it can see.
 	ErrTxReferenceAmbiguous = errors.New("tx id and tx hash cannot be used together")
 	// ErrTxNotFound: no transaction of the stream has the id or the hash a
 	// revert names.

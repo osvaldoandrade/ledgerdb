@@ -3,6 +3,7 @@ package integrity
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 )
@@ -111,6 +112,12 @@ var (
 	ErrIncrementalUnsupported = errors.New("store does not support incremental verification")
 	// ErrConflictingOptions reports Incremental combined with Since.
 	ErrConflictingOptions = errors.New("incremental and since cannot be combined")
+	// ErrWorkerPanic reports that verifying a stream panicked: a defect of
+	// this program or of a codec, never the state of the repository. Verify
+	// returns it wrapped, followed by the stream, the value of the panic
+	// (which errors.Is and errors.As reach when it is an error) and the
+	// stack of the worker, instead of letting the panic end the process.
+	ErrWorkerPanic = errors.New("verify worker panicked")
 )
 
 // VerifyOptions controls VerifyService.Verify.
@@ -130,6 +137,23 @@ type VerifyOptions struct {
 	Workers int
 }
 
+// Validate checks that the options ask for one scope: a full verify, an
+// incremental one or one since a commit. Verify calls it first, and a
+// driver that words the mistake for its user (the CLI names its flags)
+// calls it before.
+//
+// Errors: ErrConflictingOptions, itself, for Incremental together with a
+// Since that is not blank.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(n) | Space: O(1), where n is the length of Since.
+func (o VerifyOptions) Validate() error {
+	if o.Incremental && strings.TrimSpace(o.Since) != "" {
+		return ErrConflictingOptions
+	}
+	return nil
+}
+
 // VerifyResult is the report of VerifyService.Verify. Every verified stream
 // counts once in Streams, and either in Valid or with its issues in Issues.
 type VerifyResult struct {
@@ -141,8 +165,10 @@ type VerifyResult struct {
 	// Issues lists the issues found, ordered by stream path; the issues of
 	// one stream keep the order of the checks. A stream gets at most one of
 	// the codes chain.IssueHeadRead to chain.IssueChain, the first that
-	// applies in that order, and then nothing else; chain.IssueOrphanTx,
-	// chain.IssueRehydrate and chain.IssueStateMismatch add up.
+	// applies in that order, and then nothing else;
+	// chain.IssueStreamMismatch, chain.IssueOrphanTx, chain.IssueRehydrate
+	// and chain.IssueStateMismatch add up, each at most once, in that
+	// order.
 	Issues []chain.Issue
 	// Mode is ModeFull, ModeIncremental or ModeSince.
 	Mode string

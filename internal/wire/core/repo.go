@@ -9,24 +9,18 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
-// StoreOptions are the settings of a git store: commit signing and the
-// durability of its writes, which the store validates when it writes. An
-// alias, so that a composition root that may not import the git adapter can
-// still name them. The history mode is not one of them: every write carries
-// the mode of the use case that built it.
-type StoreOptions = gitrepo.StoreOptions
-
 // Repo is a git store of a process bound to one repository, together with
 // the path of that repository and the process it came from: what the use
 // cases of one SDK client, or of one CLI invocation, are built on, each
 // bound to the same repository and built with the codecs of the process.
 //
-// Invariants: made by Process.Repo; a value, cheap to copy, whose copies
-// share one store. Store works on repoPath, and so does every use case r
-// builds. Its methods take a pointer, so that the binary carries one copy of
-// each, but never keep it.
+// Invariants: made by Process.Repo; a value of four words, cheap to copy,
+// whose copies share one store. Store works on repoPath, and so does every
+// use case r builds.
 // Concurrency: safe for use from any goroutine; each use case it builds is a
 // new value.
+// Why value receivers: a root builds a use case in one expression
+// (p.Repo(...).PutService(...)), without a variable to take the address of.
 type Repo struct {
 	// Store is the git adapter of the use cases, bound to the repository.
 	// Its owner calls it directly for what has no use case: fetch, sync and
@@ -41,7 +35,9 @@ type Repo struct {
 }
 
 // Repo returns a store of p bound to the repository at repoPath, with
-// options.
+// options: commit signing and the durability of its writes, which the store
+// validates when it writes. The history mode is not one of them: every write
+// carries the mode of the use case that built it.
 //
 // Requires: repoPath is the path the driver resolved (absolute and clean, so
 // that two clients or invocations of one repository share its handle), or a
@@ -49,7 +45,7 @@ type Repo struct {
 // where they check their arguments.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) Repo(repoPath string, options StoreOptions) Repo {
+func (p *Process) Repo(repoPath string, options gitrepo.StoreOptions) Repo {
 	return Repo{Store: p.Git.NewStore(repoPath, options), repoPath: repoPath, p: p}
 }
 
@@ -57,21 +53,21 @@ func (p *Process) Repo(repoPath string, options StoreOptions) Repo {
 // which reads and writes.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) docPorts() docapp.Ports {
+func (r Repo) docPorts() docapp.Ports {
 	return docapp.Ports{Read: r.Store, Write: r.Store}
 }
 
 // GetService returns the read of a document, in a repository with layout.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) GetService(layout domain.StreamLayout) *docapp.GetService {
+func (r Repo) GetService(layout domain.StreamLayout) *docapp.GetService {
 	return docapp.NewGetService(r.repoPath, r.docPorts(), r.p.Codecs, layout)
 }
 
 // LogService returns the history of a document, in a repository with layout.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) LogService(layout domain.StreamLayout) *docapp.LogService {
+func (r Repo) LogService(layout domain.StreamLayout) *docapp.LogService {
 	return docapp.NewLogService(r.repoPath, r.docPorts(), r.p.Codecs, layout)
 }
 
@@ -79,7 +75,7 @@ func (r *Repo) LogService(layout domain.StreamLayout) *docapp.LogService {
 // layout and mode, whose collections validate what they enforce.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) PutService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PutService {
+func (r Repo) PutService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PutService {
 	return docapp.NewPutService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode, docapp.Options{Schema: r.validator()})
 }
 
@@ -87,7 +83,7 @@ func (r *Repo) PutService(layout domain.StreamLayout, mode domain.HistoryMode) *
 // layout and mode, whose collections validate what they enforce.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) PatchService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PatchService {
+func (r Repo) PatchService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PatchService {
 	return docapp.NewPatchService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode, docapp.Options{Schema: r.validator()})
 }
 
@@ -95,7 +91,7 @@ func (r *Repo) PatchService(layout domain.StreamLayout, mode domain.HistoryMode)
 // repository with layout and mode.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) DeleteService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.DeleteService {
+func (r Repo) DeleteService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.DeleteService {
 	return docapp.NewDeleteService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode)
 }
 
@@ -104,7 +100,7 @@ func (r *Repo) DeleteService(layout domain.StreamLayout, mode domain.HistoryMode
 // enforce.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) RevertService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.RevertService {
+func (r Repo) RevertService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.RevertService {
 	return docapp.NewRevertService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode, docapp.Options{Schema: r.validator()})
 }
 
@@ -113,24 +109,32 @@ func (r *Repo) RevertService(layout domain.StreamLayout, mode domain.HistoryMode
 // compiles in the cache of the process. Put, patch and revert share it.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) validator() *schema.DocumentValidator {
+func (r Repo) validator() *schema.DocumentValidator {
 	return schema.NewDocumentValidator(r.Store, r.p.schemas)
 }
 
 // IndexSyncService returns the sync of sidecar from the repository: the
-// store fetches and lists the commits and transactions, the sidecar takes
-// the rows, the codecs of the process decode and replay them, the monotonic
-// clock times the sync for its observer, and opts carries the optional
-// ports: the CLI adds an observer and a reader of the index specs, the SDK
-// neither.
+// store fetches, lists the commits and transactions and reads the index
+// specs the collections declare, the sidecar takes the rows, the codecs of
+// the process decode and replay them, the monotonic clock times the sync
+// for observer, and observer hears about every sync (nil: nothing is
+// reported; the CLI's watch passes its metrics and audit log, the SDK
+// none).
+//
+// Guarantees: both roots sync alike: a sync of the SDK materializes the
+// declared secondary indexes and re-checks the duplicate keys of the unique
+// ones, as a sync of the CLI does, so the count of violations it returns is
+// the current one.
+// Requires: observer is nil or holds a value, never a typed nil pointer,
+// which the sync would call.
 // Why no repository path: the sync takes none (it checks none); it reaches
 // the repository only through the store, which is bound to it.
 // Why the monotonic clock: the sync's clock only times syncs for the
 // observer, and a duration must not follow changes of the wall clock.
 //
 // Time: O(1) | Space: O(1).
-func (r *Repo) IndexSyncService(sidecar indexapp.Store, opts indexapp.Options) *indexapp.SyncService {
+func (r Repo) IndexSyncService(sidecar indexapp.Store, observer indexapp.Observer) *indexapp.SyncService {
 	codecs := r.p.Codecs
 	codecs.Clock = platform.MonotonicClock{}
-	return indexapp.NewSyncService(indexapp.Ports{Fetcher: r.Store, Commits: r.Store, Store: sidecar}, codecs, opts)
+	return indexapp.NewSyncService(indexapp.Ports{Fetcher: r.Store, Commits: r.Store, Store: sidecar}, codecs, indexapp.Options{Observer: observer, IndexSpecs: r.Store})
 }

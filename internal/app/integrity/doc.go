@@ -4,13 +4,16 @@
 // instead of failing.
 //
 // A stream is valid when its HEAD names a transaction, every transaction
-// decodes and passes validation, and the transactions link from the head
-// back to a root by their content hashes, with no two files of one content,
-// no cycle, no missing parent and no transaction the chain does not reach. A
-// deep verify also replays every patch, even those a later snapshot hides
-// from readers, and compares the document at the head with the stream's
-// state/ entry. Restore (internal/app/dr) runs a deep verify on every
-// repository it creates.
+// decodes and passes validation, the transactions link from the head back to
+// a root by their content hashes, with no two files of one content, no
+// cycle, no missing parent and no transaction the chain does not reach, and
+// every transaction is of the document the stream is filed under: the
+// stream's directory is DOC_<hash of the transaction's collection and
+// document id>, below documents/<collection>/, so that a read by key never
+// serves another document's history. A deep verify also replays every
+// patch, even those a later snapshot hides from readers, and compares the
+// document at the head with the stream's state/ entry. Restore
+// (internal/app/dr) runs a deep verify on every repository it creates.
 //
 // An incremental verify reads only the streams whose subtree changed since
 // the commit recorded in refs/ledgerdb/verified (refs/ledgerdb/verified-deep
@@ -31,7 +34,8 @@
 // it was built with and never changes them, so it is safe for concurrent use
 // whenever its ports are. Each Verify call owns a pool of worker goroutines
 // that decode, hash and replay streams while the scan reads the next ones;
-// the pool has ended when Verify returns. Every function that is not a
-// method reads only its arguments and the package's read-only table, so any
-// goroutine may call it.
+// the pool has ended when Verify returns, and a worker that panics ends the
+// call with an error (ErrWorkerPanic), not the process. Every function that
+// is not a method reads only its arguments and the package's read-only
+// table, so any goroutine may call it.
 package integrity

@@ -265,7 +265,7 @@ func TestCharacterizationManifestLenientReading(t *testing.T) {
 			charProblems(t, file.Problems, tc.problems)
 
 			resolved, source, err := testRuntime.ResolveManifest(context.Background(), dir, dir)
-			loaded, loadErr := testRuntime.LoadManifest(dir)
+			loaded, loadErr := NewStore(dir).LoadManifest(context.Background())
 			if len(tc.problems) == 0 {
 				if err != nil || source != ManifestSourceFile || !charSameManifest(resolved, tc.manifest) {
 					t.Fatalf("ResolveManifest = %+v from %q, %v; want the manifest of the file", resolved, source, err)

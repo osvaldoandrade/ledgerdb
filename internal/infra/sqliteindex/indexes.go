@@ -13,7 +13,9 @@ import (
 // EnsureIndexes materializes specs as plain indexes, unique specs included:
 // uniqueness is reported through RefreshUniqueViolations so a duplicate
 // never blocks the sync. An index whose stored statement differs from the
-// spec's is rebuilt; one that matches is left alone.
+// spec's is rebuilt; one that matches is left alone. A table one of whose
+// indexes was created or rebuilt is marked, so that the next full refresh
+// of its duplicates scans every key instead of trusting what is recorded.
 //
 // Errors: "collection not initialized: <collection>" when EnsureCollection
 // did not register it; table's; "index name is required" for a blank spec
@@ -43,8 +45,13 @@ func (s *storeTx) EnsureIndexes(ctx context.Context, collection string, specs []
 		if err != nil {
 			return err
 		}
-		if err := s.ensureIndex(ctx, t.name, spec.Name, strings.Join(exprs, ", ")); err != nil {
+		built, err := s.ensureIndex(ctx, t.name, spec.Name, strings.Join(exprs, ", "))
+		if err != nil {
 			return fmt.Errorf("create index %s: %w", spec.Name, err)
+		}
+		if built && !t.rebuilt {
+			t.rebuilt = true
+			s.tables[collection] = t
 		}
 	}
 	return nil
@@ -63,7 +70,8 @@ func (s *storeTx) EnsureIndexes(ctx context.Context, collection string, specs []
 // derives from it that is free or already its own.
 //
 // Guarantees: an index is dropped only when it is this table's under this
-// exact name, so no collection drops another's index.
+// exact name, so no collection drops another's index. built reports that
+// the index was created or rebuilt, false for one that was up to date.
 // Errors: the driver's, unwrapped; EnsureIndexes names the spec.
 // Why a taken name is not an error: sidecars written before this rule hold
 // such pairs, and both collections sync today; now each keeps its index
@@ -72,7 +80,7 @@ func (s *storeTx) EnsureIndexes(ctx context.Context, collection string, specs []
 // Time: O(m) when unchanged; O(m + r log r) to build, where m is the number
 // of objects of the schema and r the number of rows of the table | Space:
 // O(n), where n is the length of the statement.
-func (s *storeTx) ensureIndex(ctx context.Context, table, spec, exprs string) error {
+func (s *storeTx) ensureIndex(ctx context.Context, table, spec, exprs string) (built bool, err error) {
 	base := indexNameForCollection(table, spec)
 	name := base
 	for attempt := 1; ; attempt++ {
@@ -85,18 +93,18 @@ func (s *storeTx) ensureIndex(ctx context.Context, table, spec, exprs string) er
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			_, err = s.tx.ExecContext(ctx, stmt)
-			return err
+			return err == nil, err
 		case err != nil:
-			return err
+			return false, err
 		case kind == "index" && exact == name && owner == table:
 			if existing == stmt {
-				return nil
+				return false, nil
 			}
 			if _, err := s.tx.ExecContext(ctx, "DROP INDEX "+QuoteIdent(name)); err != nil {
-				return err
+				return false, err
 			}
 			_, err = s.tx.ExecContext(ctx, stmt)
-			return err
+			return err == nil, err
 		}
 		name = suffixed(base, table+"\x00"+spec, attempt)
 	}

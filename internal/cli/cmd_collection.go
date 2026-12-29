@@ -15,6 +15,24 @@ func newCollectionCmd(*RootOptions) *cobra.Command {
 	return groupCmd("collection", "Manage collections and schemas")
 }
 
+// CollectionApplier is what `collection apply` calls to store a schema, on a
+// use case bound to the repository of the invocation.
+// collectionapp.Service implements it.
+type CollectionApplier interface {
+	// Apply checks schema and stores it, with indexes, as the definition of
+	// collection.
+	Apply(ctx context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error
+}
+
+// SchemaEnforcer is what `collection apply --enforce-schema` calls, on a use
+// case bound to the repository of the invocation.
+// collectionapp.PolicyService implements it.
+type SchemaEnforcer interface {
+	// SetSchemaEnforcement makes the writes of collection validate against
+	// its schema, or stop validating.
+	SetSchemaEnforcement(ctx context.Context, collection string, enforce bool) error
+}
+
 // newCollectionApplyCmd builds `collection apply`, which reads the schema
 // file of --schema (applySchema) and stores it with the index specs of the
 // collection (collectionapp.Service.Apply) under auto-sync and, only when
@@ -99,7 +117,7 @@ outside the git history: backups include it, but clones do not.`,
 //
 // Time: O(b + s) | Space: O(b), plus the apply, where b is the size of the
 // schema file and s the length of the arguments.
-func applySchema(ctx context.Context, service *collectionapp.Service, collection, schemaPath string, indexes []domain.IndexSpec) error {
+func applySchema(ctx context.Context, service CollectionApplier, collection, schemaPath string, indexes []domain.IndexSpec) error {
 	if _, err := collectionapp.CheckName(collection); err != nil {
 		return err
 	}

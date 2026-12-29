@@ -2,13 +2,11 @@ package gitrepo
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -92,8 +90,10 @@ func dirSize(ctx context.Context, root string) (int64, error) {
 // Guarantees: SizeBytes is git's "size" (KiB) in bytes, SizePackKB git's
 // "size-pack" as git gives it, in KiB; a key git leaves out, or writes
 // without a number, reads as 0.
-// Errors: ctx.Err() itself; gitFailure's "git count-objects: <cause>:
-// <stderr>"; "parse count-objects: <cause>" for a line too long to scan.
+// Errors: ctx.Err() itself; runGitIn's "git count-objects: <cause>:
+// <stderr>", among them git's "not a git repository" for a path that is not
+// one, whatever encloses it; "parse count-objects: <cause>" for a line too
+// long to scan.
 // Concurrency: no lock: git reads the repository as another process would.
 // Why git and not objectStats: the stats report git's own numbers, in its
 // units; its loose size is the disk space the objects take (the blocks in
@@ -106,19 +106,16 @@ func (s *Store) CountObjects(ctx context.Context) (statsapp.CountObjects, error)
 		return statsapp.CountObjects{}, err
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", s.repoPath, "count-objects", "-v")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return statsapp.CountObjects{}, gitFailure("git count-objects", err, stderr.String())
+	counted, err := s.rt.runGitIn(ctx, s.repoPath, gitCall{}, "count-objects", "-v")
+	if err != nil {
+		return statsapp.CountObjects{}, err
 	}
 
 	out := statsapp.CountObjects{}
 	// fields maps the keys of git's report that are kept to their field;
 	// the others (in-pack, prune-packable, garbage...) are skipped.
 	fields := map[string]*int64{"count": &out.LooseObjects, "size": &out.SizeBytes, "packs": &out.PackCount, "size-pack": &out.SizePackKB}
-	scanner := bufio.NewScanner(&stdout)
+	scanner := bufio.NewScanner(strings.NewReader(counted.stdout))
 	for scanner.Scan() {
 		key, value, ok := strings.Cut(scanner.Text(), ":")
 		field := fields[strings.TrimSpace(key)]
@@ -448,7 +445,7 @@ func decodeTxRecord(filePath string, data []byte) (statsapp.TxRecord, error) {
 		Collection: collection,
 		DocID:      tx.DocID,
 		Op:         tx.Op,
-		TxHash:     hashBytes(data),
+		TxHash:     domain.TxHash(data),
 		Timestamp:  tx.Timestamp,
 	}, nil
 }

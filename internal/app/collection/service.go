@@ -129,11 +129,13 @@ func (s *PolicyService) SetSchemaEnforcement(ctx context.Context, collection str
 	return s.store.WriteCollectionPolicy(ctx, collection, policy)
 }
 
-// CheckName returns the collection name trimmed, once it is a valid name
-// (domain.IsValidCollectionName): the first check of every use case of the
-// package, which a driver that reads input of its own before it calls one
-// (the CLI reads the schema file of `collection apply`) makes first too, so
-// that a caller with several mistakes sees the one it always saw.
+// CheckName returns the collection name trimmed, once it is a valid name:
+// the name rule the document use cases apply too
+// (domain.CheckCollectionName), with this package's sentinel for a blank
+// name. It is the first check of every use case of the package, which a
+// driver that reads input of its own before it calls one (the CLI reads the
+// schema file of `collection apply`) makes first too, so that a caller with
+// several mistakes sees the one it always saw.
 //
 // Errors: ErrCollectionRequired for a blank name;
 // domain.ErrInvalidCollectionName.
@@ -142,11 +144,8 @@ func (s *PolicyService) SetSchemaEnforcement(ctx context.Context, collection str
 // Time: O(n) | Space: O(1), where n is len(collection).
 func CheckName(collection string) (string, error) {
 	collection = strings.TrimSpace(collection)
-	if collection == "" {
-		return "", ErrCollectionRequired
-	}
-	if !domain.IsValidCollectionName(collection) {
-		return "", domain.ErrInvalidCollectionName
+	if err := domain.CheckCollectionName(collection, ErrCollectionRequired); err != nil {
+		return "", err
 	}
 	return collection, nil
 }

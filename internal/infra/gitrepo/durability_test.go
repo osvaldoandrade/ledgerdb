@@ -111,19 +111,18 @@ func (c *syncCounter) ops() durabilityOps {
 }
 
 // installSyncCounter makes every batch created by PutTx (through a store of
-// testRuntime) use counting ops.
+// rt) use counting ops.
 //
-// The counting table replaces testRuntime's flush primitives (those of
-// batches, compactions and ref updates alike) until the test ends, when the
-// previous ones come back. It returns the counter, with no field set.
-// Requires: no write of testRuntime runs while it swaps the table (a plain
-// field).
-func installSyncCounter(tb testing.TB) *syncCounter {
+// The counting table replaces rt's flush primitives (those of batches,
+// compactions and ref updates alike) until the test ends, when the previous
+// ones come back. It returns the counter, with no field set.
+// Requires: no write of rt runs while it swaps the table (a plain field).
+func installSyncCounter(tb testing.TB, rt *Runtime) *syncCounter {
 	tb.Helper()
 	counter := &syncCounter{}
-	previous := testRuntime.durability
-	testRuntime.durability = counter.ops()
-	tb.Cleanup(func() { testRuntime.durability = previous })
+	previous := rt.durability
+	rt.durability = counter.ops()
+	tb.Cleanup(func() { rt.durability = previous })
 	return counter
 }
 
@@ -269,7 +268,8 @@ func TestObjectBatchPublishesOnePack(t *testing.T) {
 // write could still read through go-git and yet break git's own tools on a
 // ledger.
 func TestEncodePackIndexMatchesGitIndexPack(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	var objects []packObject
 	add := func(typ plumbing.ObjectType, data string) {
 		objects = append(objects, packObject{hash: plumbing.ComputeHash(typ, []byte(data)), typ: typ, data: []byte(data)})
@@ -290,7 +290,7 @@ func TestEncodePackIndexMatchesGitIndexPack(t *testing.T) {
 	if err := os.WriteFile(packPath, files.pack, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command("git", "index-pack", "--strict", packPath).CombinedOutput()
+	out, err := gitCommand(rt, "index-pack", "--strict", packPath).CombinedOutput()
 	if err != nil {
 		t.Fatalf("git index-pack rejected the pack: %v\n%s", err, out)
 	}
@@ -361,22 +361,23 @@ func TestObjectBatchRelaxedNeverSyncs(t *testing.T) {
 // pack. Duplicates are harmless; relying on an existing copy is not (a loose
 // copy may have been left torn by an older writer).
 func TestObjectBatchStoresObjectsAgain(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	gitDir := newBareRepo(t)
-	cmd := exec.Command("git", "-C", gitDir, "hash-object", "-w", "--stdin")
+	cmd := gitCommand(rt, "-C", gitDir, "hash-object", "-w", "--stdin")
 	cmd.Stdin = strings.NewReader("packed content")
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("hash-object: %v", err)
 	}
 	packedHash := strings.TrimSpace(string(out))
-	pack := exec.Command("git", "-C", gitDir, "pack-objects", "objects/pack/pack")
+	pack := gitCommand(rt, "-C", gitDir, "pack-objects", "objects/pack/pack")
 	pack.Dir = gitDir
 	pack.Stdin = strings.NewReader(packedHash + "\n")
 	if out, err := pack.CombinedOutput(); err != nil {
 		t.Fatalf("pack-objects: %v %s", err, out)
 	}
-	if out, err := exec.Command("git", "-C", gitDir, "prune-packed").CombinedOutput(); err != nil {
+	if out, err := gitCommand(rt, "-C", gitDir, "prune-packed").CombinedOutput(); err != nil {
 		t.Fatalf("prune-packed: %v %s", err, out)
 	}
 
@@ -384,11 +385,11 @@ func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	testRuntime.installReindexingStorage(repo)
+	rt.installReindexingStorage(repo)
 	// An uncached handle: close its pack files before the temporary
 	// repository is removed (Windows refuses to delete open files).
 	t.Cleanup(func() { closePackDescriptors(repo) })
-	batch := newObjectBatch(repo.Storer, gitDir, domain.DurabilityFull, testRuntime.durability)
+	batch := newObjectBatch(repo.Storer, gitDir, domain.DurabilityFull, rt.durability)
 	got, err := writeBlob(batch, []byte("packed content"))
 	if err != nil {
 		t.Fatal(err)
@@ -402,7 +403,7 @@ func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 	if n := len(packFilesIn(t, gitDir, "pack-*.pack")); n != 2 {
 		t.Fatalf("expected the object stored again in a second pack, have %d packs", n)
 	}
-	gitFsck(t, gitDir, "--full", "--strict")
+	gitFsck(t, rt, gitDir, "--full", "--strict")
 	blob, err := repo.BlobObject(got)
 	if err != nil || blob.Size != int64(len("packed content")) {
 		t.Fatalf("object unreadable after storing it twice: %v", err)
@@ -413,10 +414,11 @@ func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 // writer left torn by a power loss must not be what readers get once a write
 // stored the object again.
 func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(repoDir, domain.DurabilityFull)
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityFull})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +432,7 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	if err := os.WriteFile(loose, []byte("\x78\x01torn"), 0o444); err != nil {
 		t.Fatal(err)
 	}
-	testRuntime.invalidateRepo(repoDir)
+	rt.invalidateRepo(repoDir)
 
 	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 	if _, err := put.Put(ctx, "users", "u1", []byte(`{"ok":true}`)); err != nil {
@@ -440,7 +442,7 @@ func TestPackedCopyShadowsTornLooseObject(t *testing.T) {
 	if err != nil || string(got.Payload) != `{"ok":true}` {
 		t.Fatalf("Get = %s, %v", got.Payload, err)
 	}
-	repo, release, err := testRuntime.acquireRepo(repoDir)
+	repo, release, err := rt.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,19 +539,20 @@ func runDocLifecycle(t *testing.T, ctx context.Context, store *Store) {
 // makes none. The counts are the cost of the protocol: one more flush per
 // write is a slower write path, one less a hole in durability.
 func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	for _, mode := range []domain.Durability{domain.DurabilityFull, domain.DurabilityRelaxed} {
 		t.Run(string(mode), func(t *testing.T) {
-			counter := installSyncCounter(t)
+			counter := installSyncCounter(t, rt)
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := newDurabilityStore(repoDir, mode)
+			store := rt.NewStore(repoDir, StoreOptions{Durability: mode})
 			if err := store.Init(ctx); err != nil {
 				t.Fatal(err)
 			}
 			runDocLifecycle(t, ctx, store)
 
-			gitFsck(t, repoDir, "--full", "--strict")
+			gitFsck(t, rt, repoDir, "--full", "--strict")
 			if left := stagedTempFiles(t, repoDir); len(left) != 0 {
 				t.Fatalf("temporary objects left behind: %v", left)
 			}
@@ -594,7 +597,7 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	counter := installSyncCounter(t)
+	counter := installSyncCounter(t, testRuntime)
 	counter.packDir = filepath.Join(repoDir, "objects", "pack")
 	counter.lockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
 	testRuntime.durability = counter.ops()
@@ -627,7 +630,7 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	counter := installSyncCounter(t)
+	counter := installSyncCounter(t, testRuntime)
 	counter.packDir = filepath.Join(repoDir, "objects", "pack")
 	counter.lockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
 	testRuntime.durability = counter.ops()
@@ -646,7 +649,7 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 	case counter.dirs.Load() != 2:
 		t.Fatalf("expected the pack and ref directories written out, got %d", counter.dirs.Load())
 	}
-	gitFsck(t, repoDir, "--full", "--strict")
+	gitFsck(t, testRuntime, repoDir, "--full", "--strict")
 }
 
 // TestPutTxRejectsInvalidDurability checks that a store with a durability
@@ -673,7 +676,8 @@ func TestPutTxRejectsInvalidDurability(t *testing.T) {
 // commit-tree -S`: the staged trees must be published before git reads them
 // and the commit object must be flushed before the ref moves.
 func TestPutTxSignedCommitIsDurable(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	keygen, err := exec.LookPath("ssh-keygen")
 	if err != nil {
 		t.Skip("ssh-keygen not available for ssh commit signing")
@@ -684,15 +688,15 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 		t.Skipf("ssh-keygen failed: %v %s", err, out)
 	}
 
-	counter := installSyncCounter(t)
+	counter := installSyncCounter(t, rt)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := testRuntime.NewStore(repoDir, StoreOptions{SignCommits: true, Durability: domain.DurabilityFull})
+	store := rt.NewStore(repoDir, StoreOptions{SignCommits: true, Durability: domain.DurabilityFull})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for _, kv := range [][2]string{{"gpg.format", "ssh"}, {"user.signingkey", key}} {
-		if out, err := exec.Command("git", "-C", repoDir, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
+		if out, err := gitCommand(rt, "-C", repoDir, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
 			t.Fatalf("git config: %v %s", err, out)
 		}
 	}
@@ -703,14 +707,14 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PutTx (signed): %v", err)
 	}
-	out, err := exec.Command("git", "-C", repoDir, "cat-file", "-p", res.CommitHash).Output()
+	out, err := gitCommand(rt, "-C", repoDir, "cat-file", "-p", res.CommitHash).Output()
 	if err != nil || !strings.Contains(string(out), "gpgsig") {
 		t.Fatalf("commit is not signed: %s (%v)", out, err)
 	}
 	if counter.externals.Load() != 1 {
 		t.Fatalf("expected the signed commit object to be flushed once, got %d", counter.externals.Load())
 	}
-	gitFsck(t, repoDir, "--full")
+	gitFsck(t, rt, repoDir, "--full")
 }
 
 // BenchmarkPutTxDurability measures one document put (stream + state, sharded

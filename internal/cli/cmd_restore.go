@@ -1,12 +1,27 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/spf13/cobra"
 )
+
+// Restorer is what `restore` and `backup verify` call on their use case,
+// which works on a target of its own, not on the repository of the
+// invocation: `restore` calls Restore and `backup verify` calls
+// VerifyBackup. drapp.RestoreService implements it.
+type Restorer interface {
+	// Restore restores the archive of opts into its target and verifies the
+	// result, unless opts skips the verify.
+	Restore(ctx context.Context, opts drapp.RestoreOptions) (drapp.RestoreResult, error)
+	// VerifyBackup restores the archive at inputPath into a temporary
+	// directory, verifies it and removes it. Its result is meaningful also
+	// with an error that wraps drapp.ErrIntegrityFailed.
+	VerifyBackup(ctx context.Context, inputPath string) (drapp.BackupVerifyResult, error)
+}
 
 // newRestoreCmd builds `restore`, which restores a repository from a backup
 // archive into --target (drapp.RestoreService.Restore) behind the spinner

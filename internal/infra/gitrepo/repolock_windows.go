@@ -14,6 +14,14 @@ import (
 // it grows to.
 const lockAllBytes = ^uint32(0)
 
+// keepsRefLockOpen is false on Windows, which refuses to remove a file that
+// is open (Go opens files without FILE_SHARE_DELETE): a lock held open could
+// not be taken over, however stale, while its writer lived, and a writer that
+// hung would block every other one. So a ref update closes its lock file once
+// it is written, as it always did here, and later knows the lock by what it
+// wrote into it (refTxn.ownsLock).
+const keepsRefLockOpen = false
+
 // tryLockFile takes the lock of f, shared or exclusive, without waiting:
 // LockFileEx with LOCKFILE_FAIL_IMMEDIATELY over the whole file.
 //

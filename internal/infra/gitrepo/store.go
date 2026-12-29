@@ -156,44 +156,51 @@ func applyRepoDefaults(repo *git.Repository) error {
 	return nil
 }
 
-// LoadManifest is Runtime.LoadManifest of the repository of s, for the
-// runtime of s. With WriteManifest it lets a store read and write db.yaml
-// for the migrations.
+// LoadManifest returns the manifest of the repository of s, without where
+// it came from: db.yaml when it exists, else the format detected from the
+// documents, else the defaults (see Runtime.ResolveManifest, which it calls
+// with the path of s as both the resolved and the given path). With
+// WriteManifest it is the manifest port of the migrations.
 //
-// Errors and concurrency: those of Runtime.LoadManifest.
-// Why it forwards: the migrate use case takes one port that reads and
-// writes the manifest of its repository, and a store is what the
-// composition root has at hand.
+// Errors and concurrency: those of Runtime.ResolveManifest; ctx ends a
+// detection between two collections.
 //
 // Time: O(m) | Space: O(m), where m is the size of db.yaml; without one,
-// the cost of detecting the layout (see Runtime.ResolveManifest).
-func (s *Store) LoadManifest() (domain.Manifest, error) {
-	return s.rt.LoadManifest(s.repoPath)
+// the cost of detecting the format (see Runtime.ResolveManifest).
+func (s *Store) LoadManifest(ctx context.Context) (domain.Manifest, error) {
+	manifest, _, err := s.rt.ResolveManifest(ctx, s.repoPath, s.repoPath)
+	return manifest, err
 }
 
 // WriteManifest writes db.yaml, rendered from manifest, at the path of s
-// (outside .git in a checkout), replacing the file that is there.
+// (outside .git in a checkout), in place of the content that is there
+// (platform.FileWriter.OverwriteFileAtomic).
 //
-// Guarantees: the bytes renderManifest gives, with mode 0644 for a new file.
-// The file is written in place, without a temporary file and without an
-// fsync: a crash during the write can leave it torn, which
-// WriteManifestFile, the atomic writer, avoids.
+// Guarantees: db.yaml holds the bytes renderManifest gives, or keeps its old
+// content: a crash of the process during `init` or `migrate apply` cannot
+// tear the manifest of the repository, and a reader in another process
+// never reads half of it. Everything else is as the plain write it used to
+// be left it: a new file gets mode 0644, a file that exists keeps its mode,
+// a symbolic link at db.yaml stays, the file it names being the one
+// written, and nothing is flushed, at any durability: what a power loss
+// leaves of the file is the file system's to say, as it was
+// (TestConfigurationWritesFlushWhatTheyAlwaysDid pins the flushes). A
+// db.yaml that already holds these bytes is not written at all, and keeps
+// its modification time, which nothing reads.
 // Errors: ctx.Err() before anything is written; "write manifest: ..."
-// wrapping the error of the file system.
-// Concurrency: takes no lock; a reader that opens the file during the write
-// can read part of it.
+// wrapping the error of the file system, which names db.yaml ("write
+// manifest: open <path>: permission denied" for a file the process may not
+// write, with nothing written).
+// Concurrency: takes no lock; writers race and the last rename wins, whole.
 //
 // Time: O(m) | Space: O(m), where m is the size of the manifest.
 func (s *Store) WriteManifest(ctx context.Context, manifest domain.Manifest) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	manifestPath := filepath.Join(s.repoPath, domain.ManifestFileName)
-	payload := renderManifest(manifest)
-	if err := os.WriteFile(manifestPath, []byte(payload), 0o644); err != nil {
+	path := filepath.Join(s.repoPath, domain.ManifestFileName)
+	if err := s.rt.files.OverwriteFileAtomic(path, []byte(renderManifest(manifest)), 0o644); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
-
 	return nil
 }

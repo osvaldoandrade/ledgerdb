@@ -87,12 +87,23 @@ type StoreTx interface {
 	GetDoc(ctx context.Context, collection, docID string) (DocRecord, bool, error)
 	// UpsertDoc writes the row of record.DocID, replacing any earlier one.
 	UpsertDoc(ctx context.Context, collection string, record DocRecord) error
-	// RefreshUniqueViolations recomputes the duplicate keys of the given
-	// unique specs (non-deleted rows, keys without NULL components) and
-	// records them, replacing resolved entries.
+	// RefreshUniqueViolations makes the recorded duplicate keys of the given
+	// unique specs (non-deleted rows, keys without NULL components) exact
+	// again, replacing resolved entries. scope says what the caller knows
+	// changed: every key (Full), or the documents it wrote since the last
+	// refresh of the collection in this sync (see ViolationScope). The
+	// documents of an incremental refresh are checked against the duplicates
+	// a full one of the same specs recorded, in this transaction or in an
+	// earlier one of the sync.
 	RefreshUniqueViolations(ctx context.Context, collection string, specs []domain.IndexSpec, scope ViolationScope) error
-	// SetState records the commit and the state tree the rows correspond to.
-	SetState(ctx context.Context, state State) error
+	// SetState makes the transaction conditional on the recorded state: it
+	// records next as the commit and the state tree the rows correspond to
+	// when the sidecar still records expected, and fails with
+	// ErrStateChanged, wrapped or not, when it records anything else, which
+	// means that another sync committed since expected was read. The caller
+	// then rolls the transaction back. expected and next may be equal: the
+	// call then only checks.
+	SetState(ctx context.Context, expected, next State) error
 	Commit() error
 	Rollback() error
 }

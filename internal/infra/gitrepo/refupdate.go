@@ -20,10 +20,31 @@ import (
 // is not a live writer's.
 const staleRefLockAge = 30 * time.Second
 
+// refTakeoverLockFile is the file, in the git directory, whose advisory
+// lock serializes the takeovers of stale ref locks (takeOverRefLock).
+// It sits outside refs/, where git reads every file as a ref. Like
+// ledgerdb.lock it is created on first use, stays empty and is never
+// removed: it is the target of a lock, not a marker.
+const refTakeoverLockFile = "ledgerdb-reflock.lock"
+
 // errRefLocked reports that another process currently holds the ref lock.
 // It wraps errRefChanged so CAS loops retry it and drivers see
 // domain.ErrRefChanged.
 var errRefLocked = fmt.Errorf("%w: ref is locked by another writer", errRefChanged)
+
+// errRefLockLost reports that the lock of an update was taken over as stale
+// while the update still ran: it held the lock for staleRefLockAge or more.
+// Whoever took it over may have moved the ref, so the comparison the update
+// made no longer holds; it wraps errRefChanged, and the caller starts again
+// from the ref as it is now.
+var errRefLockLost = fmt.Errorf("%w: ref lock was taken over as stale", errRefChanged)
+
+// errDurabilityUnknown reports a ref that moved, so that the write is
+// committed and every reader sees it, but whose final device flush failed:
+// after a power loss the ref may read as it did before. It is not a failed
+// write, and matches neither errRefChanged nor any error a caller retries:
+// a retry would apply the write a second time.
+var errDurabilityUnknown = errors.New("write committed, durability unknown: the ref moved but its flush to disk failed")
 
 // refUpdate describes one compare-and-swap of a reference.
 //
@@ -66,7 +87,8 @@ func gitDirOf(repo *git.Repository) (string, error) {
 // interoperates with concurrent git processes (receive-pack, fetch, pack-refs,
 // gc) and never leaves a torn or empty ref after a crash:
 //
-//  1. create "<ref>.lock" with O_EXCL (another writer holding it -> retryable error);
+//  1. create "<ref>.lock" with O_EXCL (another writer holding it -> retryable
+//     error; a lock abandoned by a crashed writer is taken over first);
 //  2. read the current value from the loose ref or packed-refs;
 //  3. compare it with Expected (ZeroHash = must not exist);
 //  4. write the new value into the lock file and fsync it;
@@ -78,15 +100,20 @@ func gitDirOf(repo *git.Repository) (string, error) {
 // fsyncs use the flush primitives of rt.
 //
 // Guarantees: on success the ref holds update.Next; on error it is
-// unchanged and the lock this call took is removed (best effort: see abort).
+// unchanged and the lock this call took is removed (best effort: see abort),
+// with one exception: errDurabilityUnknown means the ref does hold
+// update.Next, and only the device flush that makes the move durable failed.
 // Errors: errRefLocked while another writer holds a fresh lock; the
 // mismatch, "<ref> is at <current>, expected <expected>" after errRefChanged's
-// text; the errors of beginRefUpdate and refTxn.commit otherwise, none of
-// which matches errRefChanged.
+// text; errRefLockLost, which matches errRefChanged too; the errors of
+// beginRefUpdate and refTxn.commit otherwise, none of which matches
+// errRefChanged.
 // Concurrency: safe against any number of updates of the same ref, from
-// this process or another one that follows git's protocol: exactly one
-// creates the lock, and the others fail fast. It takes no lock of the
-// process.
+// this process or another one that follows git's protocol: O_EXCL lets
+// exactly one of them create the lock, and the others fail fast. A lock
+// left by a crashed writer is removed by one updater at a time, which
+// removes that lock and no other (takeOverRefLock), so two updaters never
+// both believe they hold the ref. It takes no lock of the process.
 //
 // Time: O(r) | Space: O(1), where r is the size of packed-refs, read only
 // when the loose ref is missing or empty.
@@ -104,23 +131,37 @@ func (rt *Runtime) updateRefCAS(gitDir string, update refUpdate) error {
 // ref has not moved. A write publishes its objects in between, so the barrier
 // that orders the objects also orders the new ref value.
 //
-// Invariants: the lock file exists until done is set, by commit (the lock
-// became the ref) or by abort (the lock was removed).
+// Invariants: the lock file exists, and lock is its open descriptor, until
+// commit or abort releases it; done is set once nothing of the update is
+// left to release: by commit (the lock became the ref), by abort (the lock
+// was removed) or when the lock turned out to be lost (errRefLockLost).
 // Concurrency: owned by the goroutine that began it; the ref lock keeps
 // every other writer of the ref out until commit or abort.
+// Why the field order: done sits in the padding after current, so the open
+// lock and its age add nothing to the size class of the value, which every
+// write allocates.
 type refTxn struct {
 	gitDir   string
 	update   refUpdate
 	refPath  string
 	lockPath string
 	current  plumbing.Hash
+	done     bool
 	ops      durabilityOps
 	// batch, when set, is the object batch published while the lock is
 	// held; its barrier count tells commit whether the lock content was
 	// already ordered.
 	batch      *objectBatch
 	barriersAt int
-	done       bool
+	// lock is the lock file as this update created it, kept open until the
+	// ref moves or the update is abandoned: it is the identity of the lock,
+	// which closeLock compares with what sits at lockPath by then. It is nil
+	// where a lock cannot be held open (keepsRefLockOpen): there the update
+	// closed the file once it was written, and knows it by its content.
+	// begun is when the update started, in Unix nanoseconds of the wall
+	// clock, the clock other writers judge the age of the lock file by.
+	lock  *os.File
+	begun int64
 }
 
 // beginRefUpdate takes the lock of update.Name, checks Expected and writes
@@ -132,9 +173,10 @@ type refTxn struct {
 // Errors: "invalid ref name ..." for a name outside refs/; "create ref
 // directory: ..."; errRefLocked and the other errors of createRefLock; the
 // mismatch, wrapping errRefChanged; the errors of readRefValue; "write ref
-// lock: ...", "sync ref lock: ..." or "close ref lock: ..." wrapping the
-// error of the file system.
-// Concurrency: see updateRefCAS; the lock is held when it returns a refTxn.
+// lock: ..." or "sync ref lock: ..." wrapping the error of the file system,
+// and "close ref lock: ..." where the file is closed here (keepsRefLockOpen).
+// Concurrency: see updateRefCAS; the lock is held when it returns a refTxn,
+// and its file open where it can be (keepsRefLockOpen).
 //
 // Time: O(r) | Space: O(1), where r is the size of packed-refs, read only
 // when the loose ref is missing or empty.
@@ -149,7 +191,10 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 		return nil, fmt.Errorf("create ref directory: %w", err)
 	}
 
-	lock, err := createRefLock(lockPath)
+	// Read before the lock exists: the age closeLock derives from it is
+	// then never less than the age other writers see in the file's time.
+	begun := time.Now().UnixNano()
+	lock, err := createRefLock(gitDir, lockPath)
 	if err != nil {
 		return nil, err
 	}
@@ -176,13 +221,15 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 			return fail(fmt.Errorf("sync ref lock: %w", err))
 		}
 	}
-	if err := lock.Close(); err != nil {
-		_ = removeShared(lockPath)
-		return nil, fmt.Errorf("close ref lock: %w", err)
+	if !keepsRefLockOpen {
+		if err := lock.Close(); err != nil {
+			return fail(fmt.Errorf("close ref lock: %w", err))
+		}
+		lock = nil
 	}
 	txn := &refTxn{
 		gitDir: gitDir, update: update, refPath: refPath, lockPath: lockPath,
-		current: current, ops: ops, batch: batch,
+		current: current, ops: ops, batch: batch, lock: lock, begun: begun,
 	}
 	if batch != nil {
 		txn.barriersAt = batch.barriers
@@ -199,17 +246,26 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 // Guarantees: on success the ref holds the new value and the lock is gone.
 // The reflog line is appended before the rename, while the lock is held, as
 // git does; a rename that then fails leaves that line behind.
-// Errors: "ref update already committed" on a second call; "flush ref lock:
-// ..." when the barrier fails and "commit ref: ..." when the rename fails,
-// both with the ref unmoved and the lock still held for abort to remove. A
-// failure of the final directory flush is not reported: the ref already
-// moved, and a retry would apply the write twice.
+// Errors: "ref update already committed" on a second call; errRefLockLost
+// when the lock was taken over as stale meanwhile, and "close ref lock:
+// ..." (where the lock is held open until here: keepsRefLockOpen),
+// "flush ref lock: ..." when the barrier fails and "commit ref: ..."
+// when the rename fails, all with the ref unmoved (and, but for a lost
+// lock, the lock still held for abort to remove). In full durability a
+// failure of the final device flush is errDurabilityUnknown wrapping the
+// cause: the ref did move, the write is committed, and the caller must not
+// retry it. In ordered durability the final writeout is best effort, as the
+// mode promises no device flush.
 // Concurrency: see refTxn.
 //
 // Time: O(1) | Space: O(1): a fixed number of system calls.
 func (t *refTxn) commit() error {
 	if t.done {
 		return errors.New("ref update already committed")
+	}
+	now := time.Now()
+	if err := t.closeLock(now); err != nil {
+		return err
 	}
 	if !t.update.NoSync && (t.batch == nil || t.batch.barriers == t.barriersAt) {
 		if err := t.ops.barrier(t.lockPath); err != nil {
@@ -218,7 +274,7 @@ func (t *refTxn) commit() error {
 	}
 
 	// The reflog is written while the lock is held, like git does.
-	appendReflog(t.gitDir, t.update, t.current)
+	appendReflog(t.gitDir, t.update, t.current, now)
 
 	// On Windows the rename fails while another process reads the ref; it is
 	// retried, as git for Windows does.
@@ -229,11 +285,14 @@ func (t *refTxn) commit() error {
 	switch {
 	case t.update.NoSync:
 	case t.update.NoFullFlush:
-		// The ref already moved: a failing flush cannot be reported as a
-		// failed write (a retry would apply it twice).
+		// The ref already moved: a failing writeout cannot be reported as a
+		// failed write (a retry would apply it twice), and ordered
+		// durability promises no more than the order of what was written.
 		_ = t.ops.dir(filepath.Dir(t.refPath))
 	default:
-		_ = t.ops.fullDir(filepath.Dir(t.refPath))
+		if err := t.ops.fullDir(filepath.Dir(t.refPath)); err != nil {
+			return fmt.Errorf("%w: flush %s: %w", errDurabilityUnknown, filepath.Dir(t.refPath), err)
+		}
 	}
 	return nil
 }
@@ -241,36 +300,111 @@ func (t *refTxn) commit() error {
 // abort releases the lock of an uncommitted update; after commit it does
 // nothing, so callers defer it right after beginRefUpdate.
 //
-// Guarantees: an error removing the lock is dropped: a lock left behind goes
-// stale after staleRefLockAge, and the next writer removes it.
+// Guarantees: the lock file is removed only while it is still the one this
+// update created (closeLock); an error removing it is dropped: a lock left
+// behind goes stale after staleRefLockAge, and the next writer removes it.
 // Concurrency: see refTxn.
 //
-// Time: O(1) | Space: O(1): one unlink, retried on Windows.
+// Time: O(1) | Space: O(1): one close and one unlink, retried on Windows.
 func (t *refTxn) abort() {
-	if !t.done {
-		// A lock left behind blocks every writer until it goes stale.
-		_ = removeShared(t.lockPath)
-		t.done = true
+	if t.done {
+		return
 	}
+	// A lock left behind blocks every writer until it goes stale.
+	if !errors.Is(t.closeLock(time.Now()), errRefLockLost) {
+		_ = removeShared(t.lockPath)
+	}
+	t.done = true
+}
+
+// closeLock closes the lock file, which must happen before it is renamed or
+// removed (Windows refuses both on an open file), and makes sure the file
+// at lockPath is still the one this update created.
+//
+// A writer that held its lock for staleRefLockAge looks crashed to the
+// others, and one of them may have taken the lock over, moved the ref and
+// left a lock of its own at the same path: renaming or removing that file
+// would publish, or destroy, another writer's update. So once the update is
+// half that age at now, the file at lockPath is checked to be this update's
+// (ownsLock). Younger, no writer may have touched it, and the common write
+// pays no system call for the check.
+//
+// Guarantees: lock is closed and nil afterwards, whatever is returned; a
+// second call closes nothing. On errRefLockLost done is set: nothing at
+// lockPath belongs to this update.
+// Errors: errRefLockLost; "close ref lock: ..." wrapping the error of the
+// file system, with the lock still at lockPath.
+// Concurrency: see refTxn. The check and the rename that follows are two
+// steps: a takeover in the instant between them is not seen, a window of
+// microseconds once in staleRefLockAge.
+//
+// Time: O(1) | Space: O(1): one close; for an old lock, two stats more, or
+// one read of the lock file where it is not held open.
+func (t *refTxn) closeLock(now time.Time) error {
+	lock := t.lock
+	if lock == nil && keepsRefLockOpen {
+		return nil // closed by an earlier call
+	}
+	t.lock = nil
+	if now.UnixNano()-t.begun >= int64(staleRefLockAge/2) && !t.ownsLock(lock) {
+		if lock != nil {
+			_ = lock.Close()
+		}
+		t.done = true
+		return errRefLockLost
+	}
+	if lock == nil {
+		return nil // closed when it was written: see beginRefUpdate
+	}
+	if err := lock.Close(); err != nil {
+		return fmt.Errorf("close ref lock: %w", err)
+	}
+	return nil
+}
+
+// ownsLock reports whether the file at lockPath is still the lock this
+// update created. Held open (lock is not nil), it is the file lock has open
+// (os.SameFile). Where the update had to close it (keepsRefLockOpen), it is
+// the file that holds exactly what the update wrote: a writer that took the
+// lock over wrote its own next value there, or nothing yet, and two updates
+// to one value cannot both be under way, since the value is the hash of a
+// commit each of them made.
+//
+// A path that names nothing, or cannot be read, is not the lock.
+//
+// Time: O(1) | Space: O(1): two stats, or one read of at most a line.
+func (t *refTxn) ownsLock(lock *os.File) bool {
+	if lock == nil {
+		data, err := os.ReadFile(t.lockPath)
+		return err == nil && string(data) == t.update.Next.String()+"\n"
+	}
+	opened, err := lock.Stat()
+	if err != nil {
+		return false
+	}
+	named, err := os.Stat(t.lockPath)
+	return err == nil && os.SameFile(opened, named)
 }
 
 // createRefLock creates the lock file at lockPath, exclusively, and opens it
 // for writing.
 //
 // Guarantees: a lock older than staleRefLockAge, left by a writer that
-// crashed between create and rename, is removed and the creation tried once
-// more.
-// Errors: errRefLocked when a fresh lock exists, or when the lock existed
-// and was gone at the next look (its writer just finished); "create ref
+// crashed between create and rename, is taken over (takeOverRefLock) and
+// the creation tried once more.
+// Errors: errRefLocked when a fresh lock exists, when the lock existed and
+// was gone at the next look (its writer just finished), when another writer
+// is taking the stale lock over, or created its own first; "create ref
 // lock: ..." wrapping any other error of the file system.
 // Concurrency: O_EXCL makes exactly one of the concurrent callers, in any
-// process, own the lock.
+// process, create the lock; it says nothing about a lock being removed,
+// which is why a stale one is removed under a lock of its own.
 // Why it takes a stale lock over: git leaves a stale lock for a person to
 // delete, which would stop every write of an unattended database for good.
 //
 // Time: O(1) | Space: O(1): at most two attempts, each retried on Windows
 // while the file is shared.
-func createRefLock(lockPath string) (*os.File, error) {
+func createRefLock(gitDir, lockPath string) (*os.File, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		// On Windows a lock another writer is renaming or deleting at this
 		// moment refuses to be created with a sharing violation instead of
@@ -287,14 +421,58 @@ func createRefLock(lockPath string) (*os.File, error) {
 		if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("create ref lock: %w", err)
 		}
-		info, statErr := os.Stat(lockPath)
-		if statErr != nil || time.Since(info.ModTime()) < staleRefLockAge {
+		found, err := os.Stat(lockPath)
+		if attempt > 0 || err != nil || time.Since(found.ModTime()) < staleRefLockAge || !takeOverRefLock(gitDir, lockPath, found) {
 			return nil, errRefLocked
 		}
-		// Left behind by a writer that crashed between create and rename.
-		_ = removeShared(lockPath)
 	}
 	return nil, errRefLocked
+}
+
+// takeOverRefLock removes the lock file at lockPath, which the caller found
+// to be found, a lock a crashed writer left (older than staleRefLockAge),
+// and reports whether the caller may try to create its own.
+//
+// Removing a lock is the one step of the protocol O_EXCL does not protect:
+// two writers that both find the old lock stale would each remove "the
+// stale lock", and the second would remove the lock the first had just
+// created in its place, after which both hold the ref. So takeovers are
+// serialized under an exclusive advisory lock on refTakeoverLockFile, and
+// under it the lock is looked at again: it is removed only when it is still
+// the file the caller found (os.SameFile) and still stale (a new lock can
+// get the inode number of the one it replaced).
+//
+// Guarantees: false, with nothing removed, when another writer is taking a
+// lock over at this moment (the takeover lock is not waited for) and when
+// the lock was replaced since the caller looked. True when the stale lock
+// is gone, removed by this call or by another taker in between.
+// Errors: none: a takeover lock that cannot be opened or taken, and a lock
+// that cannot be removed, read as "locked", which the caller retries.
+// Concurrency: safe against takers in any process; the takeover lock is
+// released before it returns. It is taken only on this path: a write that
+// meets no stale lock never touches the file.
+//
+// Time: O(1) | Space: O(1): one open, one lock, one stat and one unlink.
+func takeOverRefLock(gitDir, lockPath string, found os.FileInfo) bool {
+	takeover, err := os.OpenFile(filepath.Join(gitDir, refTakeoverLockFile), os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = takeover.Close() }()
+	if taken, err := tryLockFile(takeover, true); err != nil || !taken {
+		return false
+	}
+	defer func() { _ = unlockFile(takeover) }()
+
+	now, err := os.Stat(lockPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return true // another taker removed it since the caller looked
+	case err != nil, !os.SameFile(found, now), time.Since(now.ModTime()) < staleRefLockAge:
+		return false
+	}
+	// Left behind by a writer that crashed between create and rename.
+	return removeShared(lockPath) == nil
 }
 
 // readRefValue returns the hash a direct reference points to, or ZeroHash
@@ -378,8 +556,9 @@ func readPackedRef(gitDir string, name plumbing.ReferenceName) (plumbing.Hash, e
 	return plumbing.ZeroHash, nil
 }
 
-// appendReflog records a ref move in logs/<ref>. It is best effort: a reflog
-// failure must never fail a write that is otherwise committed.
+// appendReflog records a ref move, made at now, in logs/<ref>. It is best
+// effort: a reflog failure must never fail a write that is otherwise
+// committed.
 //
 // Guarantees: one line in git's format, "<previous> <next> ledgerdb
 // <ledgerdb@local> <unix seconds> +0000\t<message>\n", with the message
@@ -389,7 +568,7 @@ func readPackedRef(gitDir string, name plumbing.ReferenceName) (plumbing.Hash, e
 // logged in the order they happen.
 //
 // Time: O(m) | Space: O(m), where m is the length of the message.
-func appendReflog(gitDir string, update refUpdate, previous plumbing.Hash) {
+func appendReflog(gitDir string, update refUpdate, previous plumbing.Hash, now time.Time) {
 	logPath := filepath.Join(gitDir, "logs", filepath.FromSlash(update.Name.String()))
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return
@@ -403,17 +582,7 @@ func appendReflog(gitDir string, update refUpdate, previous plumbing.Hash) {
 		message = "ledgerdb: update"
 	}
 	line := fmt.Sprintf("%s %s ledgerdb <ledgerdb@local> %d +0000\t%s\n",
-		previous, update.Next, time.Now().UTC().Unix(), message)
+		previous, update.Next, now.Unix(), message)
 	_, _ = f.WriteString(line)
 	_ = f.Close()
-}
-
-// syncDir flushes a directory entry (rename) to stable storage, device cache
-// included, exactly as syncDirFull does, but reports nothing. Its callers
-// (the manifest writer, maintenance, sync) flush after a rename that already
-// happened: the change is made, and a failed flush cannot undo it.
-//
-// Time: O(1) | Space: O(1): three system calls, none on Windows.
-func syncDir(dir string) {
-	_ = syncDirFull(dir)
 }

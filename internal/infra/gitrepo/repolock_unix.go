@@ -9,6 +9,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// keepsRefLockOpen says that a ref update holds its lock file open until the
+// ref moves (refTxn.lock): here an open file can still be removed, so another
+// writer can take a stale lock over, and the open file is the identity the
+// update later compares, at no cost to a write that is not old.
+const keepsRefLockOpen = true
+
 // tryLockFile takes the advisory lock of f, shared or exclusive, without
 // waiting: flock(2) with LOCK_NB.
 //

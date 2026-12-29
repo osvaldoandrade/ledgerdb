@@ -11,6 +11,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
 // newTestRepo creates a repository in a new temporary directory of the test,
@@ -23,7 +24,7 @@ import (
 func newTestRepo(t *testing.T, p *Process) (Repo, domain.Manifest) {
 	t.Helper()
 	ctx := context.Background()
-	r := p.Repo(filepath.Join(t.TempDir(), "repo"), StoreOptions{Durability: domain.DurabilityRelaxed})
+	r := p.Repo(filepath.Join(t.TempDir(), "repo"), gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := r.Store.Init(ctx); err != nil {
 		t.Fatalf("init repository: %v", err)
 	}
@@ -172,8 +173,8 @@ func TestReposOfAProcessShareItsCodecs(t *testing.T) {
 
 	dir := t.TempDir()
 	repos := []Repo{
-		p.Repo(filepath.Join(dir, "a"), StoreOptions{}),
-		p.Repo(filepath.Join(dir, "b"), StoreOptions{Durability: domain.DurabilityRelaxed, SignKey: "KEY"}),
+		p.Repo(filepath.Join(dir, "a"), gitrepo.StoreOptions{}),
+		p.Repo(filepath.Join(dir, "b"), gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed, SignKey: "KEY"}),
 	}
 	for i, r := range repos {
 		if r.p != p {

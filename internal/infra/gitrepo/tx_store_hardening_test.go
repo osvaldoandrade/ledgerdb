@@ -24,27 +24,54 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
+// gitIsolatedEnv keeps the developer's global and system git configuration
+// out of a git process: GIT_CONFIG_GLOBAL is the null device and
+// GIT_CONFIG_NOSYSTEM is set. Read-only.
+var gitIsolatedEnv = []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+
 // requireGit skips tests that shell out to the git CLI and isolates them from
-// the developer's global/system git configuration.
+// the developer's global/system git configuration. It returns the runtime
+// the test works with.
 //
-// Guarantees: for the rest of the test, every git the test runs, directly or
-// through the store, reads neither ~/.gitconfig nor the system file
-// (GIT_CONFIG_GLOBAL is the null device, GIT_CONFIG_NOSYSTEM is set), so a
-// developer's init.defaultRefFormat, signing or template settings cannot
-// change what git writes. t.Setenv restores both at the end of the test.
-// Requires: a test that does not call t.Parallel (t.Setenv panics there).
+// Guarantees: every git that runtime starts, and every git the test runs
+// itself with gitCommand, reads neither ~/.gitconfig nor the system file
+// (gitIsolatedEnv), so a developer's init.defaultRefFormat, signing or
+// template settings cannot change what git writes. The environment of the
+// test process is not touched, so the test may call t.Parallel.
+// Requires: the test makes its stores, maintainers and clones from the
+// runtime returned (those of testRuntime run git in the environment of the
+// process), and no git process of the test starts any other way. A test
+// that reaches a local remote through go-git, which starts git's
+// upload-pack and receive-pack itself, calls requireGitInEnv.
 // Why apart from requireGitOnPath: folding the two together would change
 // the environment of the tests that use the other one.
 //
 // Time: O(p) | Space: O(1), where p is the number of directories on PATH,
 // which exec.LookPath searches.
-func requireGit(tb testing.TB) {
+func requireGit(tb testing.TB) *Runtime {
 	tb.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		tb.Skip("git binary not available")
 	}
-	tb.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	tb.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	return newTestRuntime(tb, gitIsolatedEnv...)
+}
+
+// requireGitInEnv is requireGit for the tests in which a git process starts
+// outside the runner (go-git's own upload-pack and receive-pack for a local
+// remote): it sets gitIsolatedEnv in the environment of the test process
+// (processGitEnv), where every git process of the test reads it, whoever
+// starts it, and returns a runtime of the test's own.
+//
+// Requires: a test that does not call t.Parallel (tb.Setenv panics there).
+//
+// Time: O(p) | Space: O(1), as for requireGit.
+func requireGitInEnv(tb testing.TB) *Runtime {
+	tb.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		tb.Skip("git binary not available")
+	}
+	processGitEnv(tb, gitIsolatedEnv...)
+	return newTestRuntime(tb)
 }
 
 // requireGitOnPath skips the test when the git binary is not on PATH, and
@@ -64,36 +91,37 @@ func requireGitOnPath(tb testing.TB) {
 // gitFsck fails the test when git reports a broken or corrupt repository.
 //
 // It runs `git -C repoDir fsck --no-dangling` followed by args (--full,
-// --strict, --connectivity-only, ...): dangling objects, which writes and
-// compactions leave until gc prunes them, are not reported.
+// --strict, --connectivity-only, ...), as gitCommand runs git for rt:
+// dangling objects, which writes and compactions leave until gc prunes
+// them, are not reported.
 // Requires: git on PATH (the caller ran requireGit or requireGitOnPath).
 // Fails the test with t.Fatalf, showing git's output, when git exits with an
 // error.
 //
 // Time: O(R) | Space: O(1), plus git's, where R is the size of the objects
 // git checks: every object with --full, the reachable ones otherwise.
-func gitFsck(tb testing.TB, repoDir string, args ...string) {
+func gitFsck(tb testing.TB, rt *Runtime, repoDir string, args ...string) {
 	tb.Helper()
 	cmdArgs := append([]string{"-C", repoDir, "fsck", "--no-dangling"}, args...)
-	out, err := exec.Command("git", cmdArgs...).CombinedOutput()
+	out, err := gitCommand(rt, cmdArgs...).CombinedOutput()
 	if err != nil {
 		tb.Fatalf("git fsck %v failed: %v\n%s", args, err, out)
 	}
 }
 
 // countMainCommits returns the number of commits on the first-parent chain
-// of refs/heads/main, read through the handle testRuntime caches, so it sees
-// what every store of testRuntime wrote. Each write of the ledger adds one
-// commit there, so it counts writes.
+// of refs/heads/main, read through the handle rt caches, so it sees what
+// every store of rt wrote. Each write of the ledger adds one commit there,
+// so it counts writes.
 //
 // Requires: main exists; the test fails with t.Fatalf otherwise, or when a
 // commit cannot be read.
 //
 // Time: O(p·log p + c) | Space: O(p), where p is the number of files in
 // objects/pack (acquireRepo lists them) and c the number of commits.
-func countMainCommits(tb testing.TB, repoDir string) int {
+func countMainCommits(tb testing.TB, rt *Runtime, repoDir string) int {
 	tb.Helper()
-	repo, release, err := testRuntime.acquireRepo(repoDir)
+	repo, release, err := rt.acquireRepo(repoDir)
 	if err != nil {
 		tb.Fatalf("acquireRepo: %v", err)
 	}
@@ -126,7 +154,7 @@ func countMainCommits(tb testing.TB, repoDir string) int {
 // lose with domain.ErrHeadChanged, but every acknowledged write must stay
 // readable, and main must hold exactly one commit per acknowledged write.
 func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
-	simulateIndependentProcesses(t)
+	simulateIndependentProcesses(t, testRuntime)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -187,7 +215,7 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 	}
 	// Exactly one commit wins each CAS round: the history is a single chain
 	// with one commit per acknowledged write.
-	if got := countMainCommits(t, repoDir); got != acknowledged {
+	if got := countMainCommits(t, testRuntime, repoDir); got != acknowledged {
 		t.Fatalf("expected %d commits on main, got %d", acknowledged, got)
 	}
 }
@@ -201,10 +229,11 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 // write resumes both succeed, the repository is connected and the new
 // document reads back.
 func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore(repoDir)
+	store := rt.NewStore(repoDir, StoreOptions{})
 	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
@@ -216,13 +245,13 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 	reached := make(chan struct{})
 	resume := make(chan struct{})
 	var once sync.Once
-	testRuntime.hooks.beforeRefUpdate = func() {
+	rt.hooks.beforeRefUpdate = func() {
 		once.Do(func() {
 			close(reached)
 			<-resume
 		})
 	}
-	t.Cleanup(func() { testRuntime.hooks.beforeRefUpdate = nil })
+	t.Cleanup(func() { rt.hooks.beforeRefUpdate = nil })
 
 	tx := domain.Transaction{
 		TxID: "01HGCWRITE", Timestamp: 2, Collection: "users", DocID: "inflight",
@@ -261,7 +290,7 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 	if err := <-gcDone; err != nil {
 		t.Fatalf("RunGC returned error: %v", err)
 	}
-	gitFsck(t, repoDir, "--connectivity-only")
+	gitFsck(t, rt, repoDir, "--connectivity-only")
 	head, err := store.LoadStreamHead(ctx, stream)
 	if err != nil || head != write.TxHash {
 		t.Fatalf("in-flight write not readable after gc: head=%q err=%v", head, err)
@@ -278,11 +307,12 @@ func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("gc stress skipped under -short")
 	}
-	requireGit(t)
-	simulateIndependentProcesses(t)
+	t.Parallel()
+	rt := requireGit(t)
+	simulateIndependentProcesses(t, rt)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore(repoDir)
+	store := rt.NewStore(repoDir, StoreOptions{})
 	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
@@ -336,7 +366,7 @@ func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 	for err := range errs {
 		t.Fatalf("PutTx: %v", err)
 	}
-	gitFsck(t, repoDir, "--connectivity-only")
+	gitFsck(t, rt, repoDir, "--connectivity-only")
 }
 
 // barrierWriteStore parks every PutTx until `parties` writers arrived, so
@@ -438,7 +468,7 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 	for _, independent := range []bool{false, true} {
 		t.Run(fmt.Sprintf("independentProcesses=%v", independent), func(t *testing.T) {
 			if independent {
-				simulateIndependentProcesses(t)
+				simulateIndependentProcesses(t, testRuntime)
 			}
 			ctx := context.Background()
 			repoDir := t.TempDir()

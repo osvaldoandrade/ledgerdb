@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -87,10 +86,11 @@ func writeDocs(t *testing.T, ctx context.Context, store *Store, n int, prefix st
 // reader searches the index of every pack, so unbounded packs would make
 // every lookup slower.
 func TestWritesKeepPackCountBounded(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -103,9 +103,9 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	if left := stagedTempFiles(t, repoDir); len(left) != 0 {
 		t.Fatalf("temporary files left behind: %v", left)
 	}
-	gitFsck(t, repoDir, "--full", "--strict")
+	gitFsck(t, rt, repoDir, "--full", "--strict")
 	for _, idx := range packFilesIn(t, repoDir, "pack-*.idx") {
-		if out, err := exec.Command("git", "-C", repoDir, "verify-pack", idx).CombinedOutput(); err != nil {
+		if out, err := gitCommand(rt, "-C", repoDir, "verify-pack", idx).CombinedOutput(); err != nil {
 			t.Fatalf("git verify-pack %s: %v\n%s", filepath.Base(idx), err, out)
 		}
 	}
@@ -113,7 +113,7 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	// cached handle and through a fresh one.
 	for _, fresh := range []bool{false, true} {
 		if fresh {
-			testRuntime.invalidateRepo(repoDir)
+			rt.invalidateRepo(repoDir)
 		}
 		for d := 0; d < 7; d++ {
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("doc-%d", d))
@@ -136,16 +136,17 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 // Compaction must read packs it did not write: a user's git gc or repack
 // makes delta packs.
 func TestMergePacksResolvesDeltaEntries(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	writeDocs(t, ctx, store, 12, "a")
 	// A git-made pack full of deltas next to write packs.
-	if out, err := exec.Command("git", "-C", repoDir, "repack", "-adf", "--quiet").CombinedOutput(); err != nil {
+	if out, err := gitCommand(rt, "-C", repoDir, "repack", "-adf", "--quiet").CombinedOutput(); err != nil {
 		t.Fatalf("repack: %v\n%s", err, out)
 	}
 	writeDocs(t, ctx, store, 6, "b")
@@ -156,27 +157,27 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	if len(packs) < 3 {
 		t.Fatalf("want a delta pack and write packs, have %d packs", len(packs))
 	}
-	before := allObjectIDs(t, repoDir)
+	before := allObjectIDs(t, rt, repoDir)
 
 	counter := &syncCounter{}
 	base, err := mergePacks(repoDir, packs, true, counter.ops())
 	if err != nil {
 		t.Fatalf("mergePacks: %v", err)
 	}
-	testRuntime.invalidateRepo(repoDir)
+	rt.invalidateRepo(repoDir)
 	for _, p := range packs {
-		if err := testRuntime.removePack(p.base); err != nil {
+		if err := rt.removePack(p.base); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n != 1 {
 		t.Fatalf("expected only the merged pack, have %d", n)
 	}
-	if out, err := exec.Command("git", "-C", repoDir, "verify-pack", base+".idx").CombinedOutput(); err != nil {
+	if out, err := gitCommand(rt, "-C", repoDir, "verify-pack", base+".idx").CombinedOutput(); err != nil {
 		t.Fatalf("git verify-pack: %v\n%s", err, out)
 	}
-	gitFsck(t, repoDir, "--full", "--strict")
-	after := allObjectIDs(t, repoDir)
+	gitFsck(t, rt, repoDir, "--full", "--strict")
+	after := allObjectIDs(t, rt, repoDir)
 	if len(after) != len(before) {
 		t.Fatalf("merged pack holds %d objects, the sources held %d", len(after), len(before))
 	}
@@ -187,13 +188,13 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 }
 
 // allObjectIDs returns the id of every object of the repository, loose or
-// packed, as a set (git cat-file --batch-all-objects). Fails the test when
-// git fails.
+// packed, as a set (git cat-file --batch-all-objects, run as gitCommand
+// runs git for rt). Fails the test when git fails.
 //
 // Time: O(o) | Space: O(o), where o is the number of objects.
-func allObjectIDs(t *testing.T, repoDir string) map[string]bool {
+func allObjectIDs(t *testing.T, rt *Runtime, repoDir string) map[string]bool {
 	t.Helper()
-	out, err := exec.Command("git", "-C", repoDir, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").Output()
+	out, err := gitCommand(rt, "-C", repoDir, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,10 +211,11 @@ func allObjectIDs(t *testing.T, repoDir string) map[string]bool {
 // they were. Copying the entry would carry the corruption into the merged
 // pack, and the merge would then delete the pack it came from.
 func TestMergePacksRejectsCorruptEntries(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -248,11 +250,12 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 // "processes" while compaction keeps merging: no write is lost and the
 // repository stays consistent.
 func TestCompactionRunsAlongsideWriters(t *testing.T) {
-	requireGit(t)
-	simulateIndependentProcesses(t)
+	t.Parallel()
+	rt := requireGit(t)
+	simulateIndependentProcesses(t, rt)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	if err := newDurabilityStore(repoDir, domain.DurabilityRelaxed).Init(ctx); err != nil {
+	if err := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed}).Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	// On a failure, report what the direct pack reader handed to go-git and
@@ -262,12 +265,12 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 		sync.Mutex
 		errs []string
 	}
-	testRuntime.hooks.fallback = func(h plumbing.Hash, err error) {
+	rt.hooks.fallback = func(h plumbing.Hash, err error) {
 		fallbacks.Lock()
 		defer fallbacks.Unlock()
 		fallbacks.errs = append(fallbacks.errs, fmt.Sprintf("%s: %v", h, err))
 	}
-	t.Cleanup(func() { testRuntime.hooks.fallback = nil })
+	t.Cleanup(func() { rt.hooks.fallback = nil })
 	defer func() {
 		if !t.Failed() {
 			return
@@ -290,7 +293,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+			store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 			put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 			for i := 0; i < perWriter; i++ {
 				id := fmt.Sprintf("w%d-%d", w, i)
@@ -315,8 +318,8 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	gitFsck(t, repoDir, "--full", "--strict")
-	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	gitFsck(t, rt, repoDir, "--full", "--strict")
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 	for w := 0; w < writers; w++ {
 		for i := 0; i < perWriter; i++ {
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("w%d-%d", w, i))
@@ -348,24 +351,25 @@ func TestEncodePackRejectsDuplicates(t *testing.T) {
 // The cleanup waits for the compactions before it switches back, so none
 // outlives the test.
 func TestBackgroundCompactionBoundsPacks(t *testing.T) {
-	requireGit(t)
-	testRuntime.SetBackgroundCompaction(true)
+	t.Parallel()
+	rt := requireGit(t)
+	rt.SetBackgroundCompaction(true)
 	t.Cleanup(func() {
-		testRuntime.WaitBackgroundCompaction()
-		testRuntime.SetBackgroundCompaction(false)
+		rt.WaitBackgroundCompaction()
+		rt.SetBackgroundCompaction(false)
 	})
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	writeDocs(t, ctx, store, 120, "bg")
-	testRuntime.WaitBackgroundCompaction()
+	rt.WaitBackgroundCompaction()
 	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= compactTriggerPacks+12 {
 		t.Fatalf("%d packs: background compaction did not run", n)
 	}
-	gitFsck(t, repoDir, "--full", "--strict")
+	gitFsck(t, rt, repoDir, "--full", "--strict")
 	for d := 0; d < 7; d++ {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("bg-%d", d))
 		if txs, err := store.LoadStreamTxs(ctx, stream); err != nil || len(txs) < 17 {

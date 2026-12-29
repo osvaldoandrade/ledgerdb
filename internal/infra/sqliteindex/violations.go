@@ -27,17 +27,23 @@ func (s *Store) UniqueViolationCount(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-// RefreshUniqueViolations recomputes the duplicate keys of the given unique
-// specs and records them in ledger_index_violations, keeping detected_at for
-// keys that still collide and deleting the resolved ones. Keys follow SQL
-// UNIQUE semantics: deleted rows and keys with a NULL (missing) component
-// never collide.
+// RefreshUniqueViolations makes the duplicate keys recorded in
+// ledger_index_violations for the given unique specs exact again, keeping
+// detected_at for keys that still collide and deleting the resolved ones.
+// Keys follow SQL UNIQUE semantics: deleted rows and keys with a NULL
+// (missing) component never collide.
 //
 // A full scope first drops the violations of index names no longer among
-// specs, then re-scans every key; an incremental one re-evaluates the keys of
-// scope.DocIDs and the keys already recorded (see duplicateKeysQuery), and
-// with no document it does nothing. An unregistered collection has no keys
-// to refresh.
+// specs, then re-scans every key, unless the Store vouches that what is
+// recorded is exact for these very specs (vouchedFor): it then does
+// nothing, which is what a sync of a collection whose specs did not change
+// costs. An incremental scope re-evaluates the keys of scope.DocIDs and the
+// keys already recorded (see duplicateKeysQuery), and with no document it
+// does nothing. An unregistered collection has no keys to refresh.
+//
+// Guarantees: after a full refresh, scanned or vouched for, the recorded
+// duplicates are those a scan of every key finds; the transaction books the
+// refresh (settled), so the Store can vouch for the next one.
 // Errors: pruneViolations'; table's; "detect duplicates for index <spec>: "
 // and the cause, indexExpressions' errors among them; replaceViolations'.
 // Why detected_at is read here: one refresh stamps every key it finds with
@@ -49,9 +55,17 @@ func (s *Store) UniqueViolationCount(ctx context.Context) (int, error) {
 // before otherwise), v the violations found and w those recorded before; r
 // the rows of the table, t those of the violations table and q the
 // violations of the collection a full scope's prune reads. One spec's
-// violations are held at a time.
+// violations are held at a time. A full refresh the Store vouches for is
+// O(n) | O(n) for the length n of the specs' names and fields, and O(1)
+// without specs.
 func (s *storeTx) RefreshUniqueViolations(ctx context.Context, collection string, specs []domain.IndexSpec, scope indexapp.ViolationScope) error {
+	unique := ""
 	if scope.Full {
+		unique = fingerprint(specs)
+		if s.vouchedFor(collection, unique, scope.Recorded) {
+			s.settled(collection, true, unique)
+			return nil
+		}
 		if err := s.pruneViolations(ctx, collection, specs); err != nil {
 			return err
 		}
@@ -59,6 +73,7 @@ func (s *storeTx) RefreshUniqueViolations(ctx context.Context, collection string
 		return nil
 	}
 	if len(specs) == 0 {
+		s.settled(collection, scope.Full, unique)
 		return nil
 	}
 	t, ok, err := s.table(ctx, collection)
@@ -75,7 +90,78 @@ func (s *storeTx) RefreshUniqueViolations(ctx context.Context, collection string
 			return err
 		}
 	}
+	s.settled(collection, scope.Full, unique)
 	return nil
+}
+
+// fingerprint renders the names and fields of specs, in order, as one
+// string that no other list of specs renders: what a full refresh of the
+// duplicates was asked for, which the Store compares with the next one. No
+// spec renders as "".
+//
+// Why lengths before the texts: a name or a field may hold any byte, so no
+// separator alone tells two lists apart.
+//
+// Time: O(n) | Space: O(n), where n is the length of the names and fields;
+// nothing is allocated without specs.
+func fingerprint(specs []domain.IndexSpec) string {
+	if len(specs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, spec := range specs {
+		b.WriteString(strconv.Itoa(len(spec.Fields)))
+		for _, text := range append([]string{spec.Name}, spec.Fields...) {
+			b.WriteByte(' ')
+			b.WriteString(strconv.Itoa(len(text)))
+			b.WriteByte(':')
+			b.WriteString(text)
+		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// vouchedFor reports whether a full refresh of collection for the unique
+// specs of fingerprint unique can skip its scan: the transaction looked the
+// collection up, rebuilt none of its indexes and wrote none of its rows
+// since the last refresh, the caller names the state it read the sidecar at
+// (recorded), and the Store made the duplicates exact for these specs in a
+// transaction that left that state (Store.vouches).
+//
+// Why this is safe: the caller's transaction fails unless the sidecar still
+// records that state (SetState), and every transaction of a sync moves or
+// checks the state it finds, so nothing was written since the Store made
+// the duplicates exact, or this transaction is rolled back. What it cannot
+// see: a writer that changes rows and leaves the state as it was, which no
+// sync of this release does but a state sync of several transactions that
+// started from the same state (it keeps the duplicates exact itself) and a
+// tool that edits the file; a new process scans, since the Store of one
+// remembers nothing of another.
+//
+// Time: O(1) | Space: O(1).
+func (s *storeTx) vouchedFor(collection, unique string, recorded indexapp.State) bool {
+	t, ok := s.tables[collection]
+	return ok && !t.rebuilt && !t.dirty && recorded != (indexapp.State{}) && s.store.vouches(collection, unique, recorded)
+}
+
+// settled books a refresh of the duplicates of collection in the
+// transaction: its rows are covered again and, after a full one, the
+// recorded duplicates are exact for the unique specs of fingerprint unique.
+// A collection the transaction did not look up is not booked: the Store
+// then vouches for nothing about it.
+//
+// Time: O(1) | Space: O(1).
+func (s *storeTx) settled(collection string, full bool, unique string) {
+	t, ok := s.tables[collection]
+	if !ok {
+		return
+	}
+	t.dirty = false
+	if full {
+		t.exact, t.unique = true, unique
+	}
+	s.tables[collection] = t
 }
 
 // pruneViolations drops the violations of index names that are no longer

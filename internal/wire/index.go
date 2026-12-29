@@ -6,34 +6,36 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/telemetry"
-	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
 )
 
-// IndexSync implements cli.Index: it opens the sidecar at db and returns a
-// constructor of the sync of it from the repository of cfg, which also
-// materializes the index specs of the collections and reports to the
-// observer the constructor is given, and the sidecar to close. Opening a
-// sidecar has no context to consult.
+// IndexSync implements cli.Index: it opens the sidecar at db, creating it
+// and bringing its schema up to date under ctx, with relaxed SQLite
+// durability when fast, and returns a constructor of the sync of it from the
+// repository of cfg, built as the SDK builds its own (core.Repo), which
+// reports to the observer the constructor is given, and the sidecar to
+// close.
 //
-// Errors: those of opening the sidecar (core.OpenSidecar), with nothing
-// built.
+// Errors: those of opening the sidecar (sqliteindex.OpenWithOptions), the
+// error of a ctx that ended meanwhile among them, with nothing built and
+// nothing left open.
 // Why a constructor: index watch makes its observers only once the sidecar
 // opened, so that a failure to open it comes first, and a sync is complete
 // once built.
 //
 // Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
 // schema costs what sqliteindex documents.
-func (p *Process) IndexSync(_ context.Context, cfg cli.Config, db string, fast bool) (func(indexapp.Observer) *indexapp.SyncService, io.Closer, error) {
-	sidecar, err := core.OpenSidecar(db, fast)
+func (p *Process) IndexSync(ctx context.Context, cfg cli.Config, db string, fast bool) (func(indexapp.Observer) cli.IndexSyncer, io.Closer, error) {
+	sidecar, err := sqliteindex.OpenWithOptions(ctx, db, sqliteindex.OpenOptions{Fast: fast})
 	if err != nil {
 		return nil, nil, err
 	}
 	repo := p.repo(cfg)
-	build := func(observer indexapp.Observer) *indexapp.SyncService {
-		return repo.IndexSyncService(sidecar, indexapp.Options{Observer: observer, IndexSpecs: repo.Store})
+	build := func(observer indexapp.Observer) cli.IndexSyncer {
+		return repo.IndexSyncService(sidecar, observer)
 	}
 	return build, sidecar, nil
 }
@@ -81,23 +83,12 @@ func (*Process) OpenAuditLog(ctx context.Context, path string, stdout io.Writer,
 	return audit, audit, nil
 }
 
-// ExplainQueryPlan implements cli.Index: the plan of query on the sidecar at
-// db, from the sidecar adapter (sqliteindex.ExplainQueryPlan), as the rows
-// the CLI prints.
+// ExplainService implements cli.Index: `query explain`, which asks the
+// sidecar adapter (sqliteindex.Sidecar) for the plan of a query on the
+// sidecar the command names, on a query-only connection that creates and
+// writes nothing.
 //
-// Errors: the adapter's, as they are: domain.ErrInvalidSQL, wrapped, for SQL
-// the sidecar cannot run.
-//
-// Time: O(s) | Space: O(s), where s is the number of steps of the plan, plus
-// the cost of the query.
-func (*Process) ExplainQueryPlan(ctx context.Context, db, query string) ([]cli.PlanRow, error) {
-	rows, err := sqliteindex.ExplainQueryPlan(ctx, db, query)
-	if err != nil {
-		return nil, err
-	}
-	plan := make([]cli.PlanRow, len(rows))
-	for i, row := range rows {
-		plan[i] = cli.PlanRow(row)
-	}
-	return plan, nil
+// Time: O(1) | Space: O(1).
+func (*Process) ExplainService() cli.QueryExplainer {
+	return queryapp.NewExplainService(sqliteindex.Sidecar{})
 }

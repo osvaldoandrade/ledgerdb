@@ -91,7 +91,7 @@ func patchStreamFiles(tb testing.TB, docID string, n, snapshotAt int) map[string
 		name := fmt.Sprintf("%d_%s%s", tx.Timestamp, tx.Op, domain.TxFileExt)
 		files[path.Join(stream, domain.TxDirName, name)] = data
 		files[path.Join(stream, domain.StreamHeadFile)] = []byte(path.Join(domain.TxDirName, name) + "\n")
-		parent = hashBytes(data)
+		parent = domain.TxHash(data)
 	}
 	return files
 }

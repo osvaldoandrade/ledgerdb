@@ -633,12 +633,14 @@ func (c *countingTx) UpsertDoc(ctx context.Context, collection string, record in
 	return c.StoreTx.UpsertDoc(ctx, collection, record)
 }
 
-// SetState notes that the transaction records the state, and forwards it.
+// SetState notes that the transaction records a commit as the indexed
+// state (every transaction checks the state; one that is not the last of a
+// state sync records no commit), and forwards it.
 //
 // Time: O(1) | Space: O(1), on top of the SQLite write.
-func (c *countingTx) SetState(ctx context.Context, state indexapp.State) error {
-	c.state = true
-	return c.StoreTx.SetState(ctx, state)
+func (c *countingTx) SetState(ctx context.Context, expected, next indexapp.State) error {
+	c.state = next.LastCommit != ""
+	return c.StoreTx.SetState(ctx, expected, next)
 }
 
 // Commit commits the transaction and records its upserts and, when it set
@@ -694,12 +696,12 @@ func countRows(t *testing.T, store *sqliteindex.Store, query string, args ...any
 
 // TestIndexSyncStreamsLargeStateAndRecoversFromACrash checks the state sync
 // of 10,000 documents into the real SQLite sidecar: the first sync commits
-// five transactions of 2,000 documents and records the state in the last
+// five transactions of 2,000 documents and records the head in the last
 // one only. An incremental sync of 5,000 changed documents that crashes
-// after its first batch leaves the previous recorded state, with that
-// batch's 2,000 rows already updated; the next sync diffs again from that
-// state and converges. Recording the state early would make a crash skip
-// the documents of the batches that never committed.
+// after its first batch leaves the state tree it diffed from recorded,
+// without a commit, with that batch's 2,000 rows already updated; the next
+// sync diffs again from that tree and converges. Recording the head early
+// would make a crash skip the documents of the batches that never committed.
 func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -708,7 +710,7 @@ func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
 	state := usersState(docs, func(i int) string { return fmt.Sprintf(`{"n":%d,"rev":1}`, i) })
 	first := repo.commit(state)
 
-	sqlite, err := sqliteindex.OpenWithOptions(filepath.Join(t.TempDir(), "index.db"), sqliteindex.OpenOptions{Fast: true})
+	sqlite, err := sqliteindex.OpenWithOptions(context.Background(), filepath.Join(t.TempDir(), "index.db"), sqliteindex.OpenOptions{Fast: true})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -744,8 +746,8 @@ func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
 		t.Fatal("expected the injected crash")
 	}
 	indexed, err := sqlite.GetState(ctx)
-	if err != nil || indexed.LastCommit != first.String() {
-		t.Fatalf("a crash must leave the previous state, got %+v (%v)", indexed, err)
+	if err != nil || indexed.LastCommit != "" || indexed.LastStateTree != repo.stateTree(first).String() {
+		t.Fatalf("a crash must leave the state tree the sync diffed from, and no commit, got %+v (%v)", indexed, err)
 	}
 	partial := countRows(t, sqlite, `SELECT COUNT(*) FROM collection_users WHERE json_extract(payload, '$.rev') = 2`)
 	if partial != 2000 {
@@ -806,7 +808,7 @@ func TestIndexSyncRecordsUniqueViolationsInsteadOfFailing(t *testing.T) {
 	}}
 	repo.commit(state)
 
-	sqlite, err := sqliteindex.Open(filepath.Join(t.TempDir(), "index.db"))
+	sqlite, err := sqliteindex.Open(context.Background(), filepath.Join(t.TempDir(), "index.db"))
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}

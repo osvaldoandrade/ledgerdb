@@ -67,8 +67,14 @@ type TxWrite struct {
 	// StateTxBytes leaves the state entry as it is.
 	StatePath    string
 	StateTxBytes []byte
-	StateTxHash  string
-	StateTx      domain.Transaction
+	// StateTxHash and StateTx describe StateTxBytes as TxHash and Tx
+	// describe TxBytes. No store reads them: the git store writes the state
+	// bytes and needs nothing else of the state entry. They stay, and the
+	// document use cases keep filling them, because the characterization
+	// tests of the writes compare whole TxWrites (see writer.commit in
+	// package doc).
+	StateTxHash string
+	StateTx     domain.Transaction
 }
 
 // PutResult is what a write returns: the commit that holds it, and the hash

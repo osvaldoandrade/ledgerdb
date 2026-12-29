@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"os/exec"
 	"strings"
 
@@ -22,15 +20,13 @@ import (
 // ended. When git does not run at all the answer is nil: gc then reports
 // that.
 // Concurrency: no shared state; git has exited when it returns.
+// Why no repository: the value is checked before anything looks at the
+// path, so git reads it from its command line alone (-c).
 //
 // Time: O(1) | Space: O(1), plus one run of git config.
-func checkPruneExpiry(ctx context.Context, prune string) error {
-	cmd := exec.CommandContext(ctx, "git", "-c", "ledgerdb.prune="+prune,
+func (rt *Runtime) checkPruneExpiry(ctx context.Context, prune string) error {
+	_, err := rt.runGit(ctx, gitCall{label: "git config"}, "-c", "ledgerdb.prune="+prune,
 		"config", "--type=expiry-date", "--get", "ledgerdb.prune")
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	err := cmd.Run()
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
@@ -60,8 +56,9 @@ func checkPruneExpiry(ctx context.Context, prune string) error {
 // checked before anything else (checkPruneExpiry).
 // Errors: ctx.Err() itself; checkPruneExpiry's (domain.ErrInvalidPrune);
 // requireRepository's, before any lock file is created; LockRepoExclusive's,
-// domain.ErrRepoBusy itself among them; the handle cache's; runGitInRepo's
-// "git gc: <cause>: <stderr>".
+// domain.ErrRepoBusy itself among them; the handle cache's; runGitIn's
+// "git gc: <cause>: <stderr>", or "git gc: <ctx.Err()>" when ctx ended
+// while git ran.
 // Concurrency: while git gc runs, blocks every LedgerDB writer of the
 // repository, in every process, and every operation of the runtime on it.
 //
@@ -73,7 +70,7 @@ func (s *Store) RunGC(ctx context.Context, prune string) error {
 	}
 	prune = strings.TrimSpace(prune)
 	if prune != "" {
-		if err := checkPruneExpiry(ctx, prune); err != nil {
+		if err := s.rt.checkPruneExpiry(ctx, prune); err != nil {
 			return err
 		}
 	}
@@ -100,5 +97,6 @@ func (s *Store) RunGC(ctx context.Context, prune string) error {
 	if prune != "" {
 		args = append(args, "--prune="+prune)
 	}
-	return runGitInRepo(ctx, s.repoPath, "git gc", args...)
+	_, err = s.rt.runGitIn(ctx, s.repoPath, gitCall{label: "git gc"}, args...)
+	return err
 }

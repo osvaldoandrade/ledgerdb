@@ -48,7 +48,7 @@ type charHistory struct {
 // the use cases.
 func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 	t.Helper()
-	w := newCharWriter(t, domain.StreamLayoutSharded, mode, domain.DurabilityRelaxed)
+	w := newCharWriter(t, testRuntime, domain.StreamLayoutSharded, mode, domain.DurabilityRelaxed)
 	h := charHistory{store: w.store, repo: w.repo}
 	users, orders := "users/bf/fe/"+charDocDir, "orders/2b/7f/"+charOrderDir
 	steps := []struct {
@@ -178,7 +178,7 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 		if !ok {
 			t.Fatalf("commit %d has no %s", commit+1, path)
 		}
-		return statsapp.TxRecord{Collection: collection, DocID: id, Op: op, TxHash: hashBytes([]byte(data)), Timestamp: charTxNanos(commit + 1)}
+		return statsapp.TxRecord{Collection: collection, DocID: id, Op: op, TxHash: domain.TxHash([]byte(data)), Timestamp: charTxNanos(commit + 1)}
 	}
 	wantRecords := [][]statsapp.TxRecord{
 		{record("users", "u1", domain.TxOpPut, 0, h.txPaths[0]), record("users", "u1", domain.TxOpPut, 0, h.statePaths[0])},
@@ -295,7 +295,7 @@ func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
 func TestCharacterizationStatsRecordsOfUnusualTransactions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t)
+	store, repo := charRepoWithDocs(t, testRuntime)
 	unnamed, err := proto.Marshal(&txv3.Transaction{
 		TxId: "01CHARUNNAMED", Timestamp: 5, DocId: "a", Op: txv3.Transaction_PUT,
 		Payload: &txv3.Transaction_Snapshot{Snapshot: []byte(`{}`)},
@@ -312,7 +312,7 @@ func TestCharacterizationStatsRecordsOfUnusualTransactions(t *testing.T) {
 	}
 	commitFiles(t, repo, files)
 	records, err := store.CollectCommitTxs(ctx, charReadMain(t, repo).hash.String())
-	record := statsapp.TxRecord{DocID: "a", Op: domain.TxOpPut, TxHash: hashBytes(unnamed), Timestamp: 5}
+	record := statsapp.TxRecord{DocID: "a", Op: domain.TxOpPut, TxHash: domain.TxHash(unnamed), Timestamp: 5}
 	inLegacy := record
 	inLegacy.Collection = "legacy"
 	// Tree order: documents, elsewhere, state.
@@ -431,10 +431,11 @@ func charDirBytes(t *testing.T, root string, keep func(rel string) bool) int64 {
 // These are the adapter's own arithmetic over file names; the refactor of
 // stats.go and maintenance.go must keep the same files counted.
 func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a", "b", "c")
-	maintainer := testRuntime.NewMaintainer(repo)
+	store, repo := charRepoWithDocs(t, rt, "a", "b", "c")
+	maintainer := rt.NewMaintainer(repo)
 	if err := store.WriteManifest(ctx, domain.Manifest{Version: 2, Name: "counted"}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
 	}
@@ -516,7 +517,7 @@ func TestCharacterizationObjectCountsAndSizes(t *testing.T) {
 func TestCharacterizationStorageFindsPackedAndLooseObjects(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repoDir := charRepoWithDocs(t, "a")
+	store, repoDir := charRepoWithDocs(t, testRuntime, "a")
 	main := charReadMain(t, repoDir)
 
 	other, err := git.PlainOpen(repoDir)
@@ -587,7 +588,7 @@ func TestCharacterizationStorageFindsPackedAndLooseObjects(t *testing.T) {
 func TestCharacterizationLoadStatus(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t)
+	store, repo := charRepoWithDocs(t, testRuntime)
 
 	status, err := store.LoadStatus(ctx)
 	if err != nil || !reflect.DeepEqual(status, domain.RepoStatus{IsBare: true}) {
@@ -628,7 +629,7 @@ func TestCharacterizationLoadStatus(t *testing.T) {
 func TestCharacterizationSetRemote(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t)
+	store, repo := charRepoWithDocs(t, testRuntime)
 	initial := charReadFile(t, repo, "config")
 
 	if err := store.SetRemote(ctx, "origin", " \t"); err != nil {
@@ -685,18 +686,24 @@ func TestCharacterizationSetRemote(t *testing.T) {
 }
 
 // TestCharacterizationRemoteCredentialsFromEnvironment pins the environment
-// variables that give a remote over HTTP its credentials, part of the
+// variables that give a remote over HTTPS its credentials, part of the
 // configuration users have in their shells and CI: the token is the first
 // non-blank of LEDGERDB_GIT_TOKEN, GITHUB_TOKEN and GH_TOKEN, the user name is
 // LEDGERDB_GIT_USERNAME or else "x-access-token", and no other kind of URL
 // gets any.
 //
-// Pinned as found, though they look like oversights: the token is sent with
-// the blanks around it (only the test for "blank" trims), and a plain http://
-// URL gets the token too.
+// Pinned as found, though it looks like an oversight: the token is sent with
+// the blanks around it (only the test for "blank" trims).
+//
+// It used to pin a leak as well, which is fixed: GITHUB_TOKEN and GH_TOKEN
+// went to whatever host the remote named, and every token went over plain
+// http://. The two tokens of GitHub now go to GitHub alone, and no token
+// goes over http:// (TestRemoteTokensGoOnlyWhereTheyBelong has the rest of
+// the rule); the assertions about them changed with it.
 func TestCharacterizationRemoteCredentialsFromEnvironment(t *testing.T) {
 	const url = "https://example.com/org/ledger.git"
-	for _, name := range []string{"LEDGERDB_GIT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "LEDGERDB_GIT_USERNAME"} {
+	const github = "https://github.com/org/ledger.git"
+	for _, name := range []string{"LEDGERDB_GIT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "LEDGERDB_GIT_USERNAME", "GITHUB_SERVER_URL", "GH_HOST"} {
 		t.Setenv(name, "")
 	}
 	credentials := func(rawURL string) *http.BasicAuth {
@@ -725,18 +732,23 @@ func TestCharacterizationRemoteCredentialsFromEnvironment(t *testing.T) {
 		t.Fatalf("credentials without any token: %+v", got)
 	}
 	t.Setenv("GH_TOKEN", "from-gh")
-	expect("GH_TOKEN alone", credentials(url), "x-access-token", "from-gh")
+	expect("GH_TOKEN alone", credentials(github), "x-access-token", "from-gh")
 	t.Setenv("GITHUB_TOKEN", "from-github")
-	expect("GITHUB_TOKEN before GH_TOKEN", credentials(url), "x-access-token", "from-github")
+	expect("GITHUB_TOKEN before GH_TOKEN", credentials(github), "x-access-token", "from-github")
+	if got := credentials(url); got != nil {
+		t.Fatalf("the tokens of GitHub were offered to another host: %+v", got)
+	}
 	t.Setenv("LEDGERDB_GIT_TOKEN", "from-ledgerdb")
 	expect("LEDGERDB_GIT_TOKEN first", credentials(url), "x-access-token", "from-ledgerdb")
 	t.Setenv("LEDGERDB_GIT_USERNAME", "  deploy  ")
 	expect("LEDGERDB_GIT_USERNAME", credentials(url), "deploy", "from-ledgerdb")
 	t.Setenv("LEDGERDB_GIT_TOKEN", "   ")
-	expect("a blank LEDGERDB_GIT_TOKEN is skipped", credentials(url), "deploy", "from-github")
+	expect("a blank LEDGERDB_GIT_TOKEN is skipped", credentials(github), "deploy", "from-github")
 	t.Setenv("LEDGERDB_GIT_TOKEN", " padded ")
 	expect("a token keeps its blanks", credentials(url), "deploy", " padded ")
-	expect("plain http gets the token too", credentials("http://example.com/org/ledger.git"), "deploy", " padded ")
+	if got := credentials("http://example.com/org/ledger.git"); got != nil {
+		t.Fatalf("plain http got the token: %+v", got)
+	}
 
 	for _, other := range []string{"", "  ", "ssh://git@example.com/org/ledger.git", "git@example.com:org/ledger.git", "/srv/git/ledger", "file:///srv/git/ledger"} {
 		if got := credentials(other); got != nil {
@@ -759,7 +771,7 @@ func TestCharacterizationRemoteCredentialsFromEnvironment(t *testing.T) {
 // The test hides git by emptying PATH.
 func TestCharacterizationWithoutGitProgram(t *testing.T) {
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	maintainer := testRuntime.NewMaintainer(repo)
 	out := t.TempDir()
 	bundle := filepath.Join(out, "backups", "today", "ledger.bundle")
@@ -804,9 +816,10 @@ func TestCharacterizationWithoutGitProgram(t *testing.T) {
 // the refs it asks git for (heads only, say) silently drops the verified
 // marker and the preserved conflicts from every backup.
 func TestCharacterizationBundleCarriesEveryRefAndNothingElse(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a", "b")
+	store, repo := charRepoWithDocs(t, rt, "a", "b")
 	main := charReadMain(t, repo).hash.String()
 	if err := store.WriteManifest(ctx, domain.Manifest{Version: 2, Name: "source"}); err != nil {
 		t.Fatalf("WriteManifest: %v", err)
@@ -830,7 +843,7 @@ func TestCharacterizationBundleCarriesEveryRefAndNothingElse(t *testing.T) {
 		t.Fatalf("Bundle: %v", err)
 	}
 	restored := filepath.Join(out, "restored")
-	if err := testRuntime.RestoreBundle(ctx, bundle, restored); err != nil {
+	if err := rt.RestoreBundle(ctx, bundle, restored); err != nil {
 		t.Fatalf("RestoreBundle: %v", err)
 	}
 	charEqualStrings(t, "refs of the restored repository", charRefs(t, restored), refs)
@@ -846,7 +859,7 @@ func TestCharacterizationBundleCarriesEveryRefAndNothingElse(t *testing.T) {
 		}
 	}
 	for _, id := range []string{"a", "b"} {
-		if got, want := charHead(t, testRuntime.NewStore(restored, store.options), id), charHead(t, store, id); got == "" || got != want {
+		if got, want := charHead(t, rt.NewStore(restored, store.options), id), charHead(t, store, id); got == "" || got != want {
 			t.Fatalf("head of %s in the restored repository = %q, want %q", id, got, want)
 		}
 	}

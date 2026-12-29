@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -22,6 +23,15 @@ func newRepairCmd(opts *RootOptions) *cobra.Command {
 	cmd := groupCmd("repair", "Repair repository metadata")
 	cmd.PersistentPreRunE = opts.bind
 	return cmd
+}
+
+// ManifestRepairer is what `repair manifest` calls on its use case, which
+// is bound to the repository whose db.yaml it writes.
+// repoapp.RepairManifestService implements it.
+type ManifestRepairer interface {
+	// Repair writes db.yaml from the documents, the existing file and opts,
+	// and returns what it decided, also when it refuses or fails.
+	Repair(ctx context.Context, opts repoapp.RepairManifestOptions) (repoapp.RepairManifestResult, error)
 }
 
 // newRepairManifestCmd builds `repair manifest`, which writes db.yaml from

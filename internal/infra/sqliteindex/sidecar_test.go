@@ -1,4 +1,4 @@
-package sqlitemaint
+package sqliteindex
 
 import (
 	"context"
@@ -65,7 +65,7 @@ func TestMaintainCheckpointsAndTruncatesWAL(t *testing.T) {
 		t.Fatalf("expected a non-empty WAL before maintenance: %v", err)
 	}
 
-	report, err := New().Maintain(context.Background(), path)
+	report, err := Sidecar{}.Maintain(context.Background(), path)
 	if err != nil {
 		t.Fatalf("Maintain: %v", err)
 	}
@@ -86,11 +86,11 @@ func TestMaintainCheckpointsAndTruncatesWAL(t *testing.T) {
 // create a sidecar they were only asked to compact or inspect.
 func TestMaintainAndProbeNeverCreateADatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "index.db")
-	report, err := New().Maintain(context.Background(), path)
+	report, err := Sidecar{}.Maintain(context.Background(), path)
 	if err != nil || !report.Skipped || report.Reason == "" {
 		t.Fatalf("expected a skipped report, got %+v err=%v", report, err)
 	}
-	head, err := New().IndexHead(context.Background(), path)
+	head, err := Sidecar{}.IndexHead(context.Background(), path)
 	if err != nil || head.Exists {
 		t.Fatalf("expected a missing sidecar, got %+v err=%v", head, err)
 	}
@@ -108,14 +108,14 @@ func TestMaintainAndProbeNeverCreateADatabase(t *testing.T) {
 // an error.
 func TestIndexHeadReadsLastCommit(t *testing.T) {
 	path, writer := newWALSidecar(t, "0123456789abcdef0123456789abcdef01234567")
-	head, err := New().IndexHead(context.Background(), path)
+	head, err := Sidecar{}.IndexHead(context.Background(), path)
 	if err != nil || !head.Exists || head.LastCommit != "0123456789abcdef0123456789abcdef01234567" {
 		t.Fatalf("unexpected head %+v err=%v", head, err)
 	}
 	if _, err := writer.Exec("DELETE FROM ledger_index_state"); err != nil {
 		t.Fatal(err)
 	}
-	head, err = New().IndexHead(context.Background(), path)
+	head, err = Sidecar{}.IndexHead(context.Background(), path)
 	if err != nil || !head.Exists || head.LastCommit != "" {
 		t.Fatalf("a missing state row means never synced, got %+v err=%v", head, err)
 	}
@@ -134,7 +134,7 @@ func TestIndexHeadRejectsForeignDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = db.Close()
-	head, err := New().IndexHead(context.Background(), path)
+	head, err := Sidecar{}.IndexHead(context.Background(), path)
 	if err == nil || !head.Exists {
 		t.Fatalf("expected an error for a database without ledger_index_state, got %+v", head)
 	}
@@ -145,17 +145,17 @@ func TestIndexHeadRejectsForeignDatabase(t *testing.T) {
 // file, are refused.
 func TestSidecarRejectsAmbiguousPaths(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := New().IndexHead(context.Background(), dir); err == nil {
+	if _, err := (Sidecar{}).IndexHead(context.Background(), dir); err == nil {
 		t.Fatal("a directory is not a database")
 	}
-	if _, err := New().Maintain(context.Background(), " "); err == nil {
+	if _, err := (Sidecar{}).Maintain(context.Background(), " "); err == nil {
 		t.Fatal("an empty path must be rejected")
 	}
 	weird := filepath.Join(dir, "a?b.db")
 	if err := os.WriteFile(weird, nil, 0o644); err != nil {
 		t.Skipf("cannot create a file with '?' here: %v", err)
 	}
-	if _, err := New().Maintain(context.Background(), weird); err == nil {
+	if _, err := (Sidecar{}).Maintain(context.Background(), weird); err == nil {
 		t.Fatal("paths with '?' would be split by the driver and must be rejected")
 	}
 }
@@ -195,11 +195,11 @@ func TestSidecarOpensTheFileItsPathNames(t *testing.T) {
 	}
 	path := filepath.Join(dir, "index.db")
 	closedWALSidecar(t, path, "abc")
-	head, err := New().IndexHead(context.Background(), path)
+	head, err := Sidecar{}.IndexHead(context.Background(), path)
 	if err != nil || !head.Exists || head.LastCommit != "abc" {
 		t.Fatalf("IndexHead = %+v, %v; want the commit abc", head, err)
 	}
-	report, err := New().Maintain(context.Background(), path)
+	report, err := Sidecar{}.Maintain(context.Background(), path)
 	if err != nil || report.Skipped || !report.Optimized || report.LogFrames != 0 {
 		t.Fatalf("Maintain = %+v, %v", report, err)
 	}
@@ -215,7 +215,7 @@ func TestSidecarOpensTheFileItsPathNames(t *testing.T) {
 func TestIndexHeadLeavesNoWALFilesBehind(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
 	closedWALSidecar(t, path, "abc")
-	if head, err := New().IndexHead(context.Background(), path); err != nil || head.LastCommit != "abc" {
+	if head, err := (Sidecar{}).IndexHead(context.Background(), path); err != nil || head.LastCommit != "abc" {
 		t.Fatalf("IndexHead = %+v, %v", head, err)
 	}
 	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
@@ -231,9 +231,9 @@ func TestIndexHeadLeavesNoWALFilesBehind(t *testing.T) {
 func TestOpenNeverCreatesTheDatabase(t *testing.T) {
 	for _, queryOnly := range []bool{false, true} {
 		path := filepath.Join(t.TempDir(), "index.db")
-		db, err := open(path, queryOnly)
+		db, err := openSidecar(path, queryOnly)
 		if err != nil {
-			t.Fatalf("open: %v", err)
+			t.Fatalf("openSidecar: %v", err)
 		}
 		_, err = db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 		_ = db.Close()

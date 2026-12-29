@@ -171,6 +171,10 @@ func (s *PatchService) currentDoc(ctx context.Context, streamPath, statePath, he
 // Errors: the canonicalizer's and the encoder's, as they are (not
 // ErrInvalidJSON: patched is the patcher's output, not the caller's input).
 // Concurrency: as the canonicalizer, the encoder and the hasher.
+// Why it is hashed in append mode too, where it is only the state entry and
+// nothing reads the hash of a state entry: TestCharPatchWritesStreamAndStateTxs
+// pins that hash in the write (chain.TxWrite.StateTxHash), so the one
+// SHA-256 a patch could spare stays.
 //
 // Time: O(m log m) | Space: O(m), where m is the size of patched.
 func (s *PatchService) merge(ctx context.Context, tx domain.Transaction, patched []byte) (sealed, error) {

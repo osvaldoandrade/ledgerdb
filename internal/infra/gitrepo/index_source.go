@@ -17,25 +17,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Fetch updates refs/remotes/origin/main of the repository of s and
-// fast-forwards local main to it only when that cannot discard anything: local main is missing or is an
-// ancestor of origin's main. Unpublished or diverged local commits are left
-// untouched (Sync integrates them). A repository without origin is a no-op.
-// It is the indexapp.Fetcher of the index sync, and backs `ledgerdb fetch`.
-//
-// It used to fetch "+refs/heads/*:refs/heads/*", which force-overwrote local
-// main and silently dropped commits that had not been pushed yet.
-//
-// Errors: those of fetchAndFastForward.
-// Concurrency: as Sync.
-//
-// Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
-// transfers and d the commits relateHistories walks.
-func (s *Store) Fetch(ctx context.Context) error {
-	_, _, err := s.fetchAndFastForward(ctx)
-	return err
-}
-
 // ListCommitHashes returns the hashes of the commits of main of the
 // repository of s after sinceHash, oldest first (indexapp.CommitSource): all of them when
 // sinceHash is empty, none when main does not exist.

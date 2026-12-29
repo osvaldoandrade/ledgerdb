@@ -35,7 +35,9 @@
 //     → pkg/ledgerdb) and of the SDK (pkg/ledgerdbsdk → internal/wire/core),
 //     and nothing the SDK reaches, however deep, links cobra, pflag or
 //     Prometheus: a program that embeds the SDK must carry neither the CLI's
-//     framework nor collectors that register themselves at start-up.
+//     framework nor collectors that register themselves at start-up. A root
+//     imports any use case and any adapter: the SDK names the git store and
+//     the SQLite sidecar itself.
 //   - A leaf imports nothing of the module.
 //
 // The package has no code of its own: its only file besides this one is the

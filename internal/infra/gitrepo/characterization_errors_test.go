@@ -277,7 +277,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 
 	t.Run("repository without commits", func(t *testing.T) {
 		t.Parallel()
-		store, repo := charRepoWithDocs(t)
+		store, repo := charRepoWithDocs(t, testRuntime)
 		check(t, store)
 		if streams, err := store.ListDocStreams(ctx); err != nil || streams != nil {
 			t.Errorf("ListDocStreams = %v, %v; want nil", streams, err)
@@ -306,7 +306,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 
 	t.Run("repository with other documents", func(t *testing.T) {
 		t.Parallel()
-		store, repo := charRepoWithDocs(t, "a")
+		store, repo := charRepoWithDocs(t, testRuntime, "a")
 		main := charReadMain(t, repo)
 		check(t, store)
 
@@ -366,7 +366,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 func TestCharacterizationDanglingStreamHead(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t)
+	store, repo := charRepoWithDocs(t, testRuntime)
 	const dangling, blank = "documents/users/DOC_dangling", "documents/users/DOC_blank"
 	commitFiles(t, repo, map[string][]byte{
 		dangling + "/HEAD":          []byte("tx/9_put.txpb\n"),
@@ -418,7 +418,7 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 func TestCharacterizationTornMainRef(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "a")
 	refPath := filepath.Join(repo, "refs", "heads", "main")
 	packs := charPacks(t, repo)
@@ -490,7 +490,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	t.Parallel()
 	started := time.Now()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "a")
 	head, err := store.LoadStreamHead(ctx, stream)
 	if err != nil {
@@ -566,7 +566,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	shortenLockTimeout(t, &testRuntime.writeLockTimeout)
 	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	maintainer := testRuntime.NewMaintainer(repo)
 	packs := charPacks(t, repo)
 
@@ -633,7 +633,7 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 		t.Fatalf("lock timeouts are %v for a write and %v for gc, want 30s and 2m", testRuntime.writeLockTimeout, testRuntime.gcLockTimeout)
 	}
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	tx := putTxDoc("b", 2)
 	write := buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
 
@@ -684,7 +684,7 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	_, repo := charRepoWithDocs(t, "a")
+	_, repo := charRepoWithDocs(t, testRuntime, "a")
 	missing := filepath.Join(t.TempDir(), "missing")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "b")
 	write := buildTxWrite(t, stream, putTxDoc("b", 2))
@@ -751,8 +751,9 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 // expiry git cannot read as a date: domain.ErrInvalidPrune, with the value
 // and what to write instead. It is found before the lock is asked for.
 func TestCharacterizationPruneExpiryError(t *testing.T) {
-	requireGit(t)
-	store, _ := charRepoWithDocs(t, "a")
+	t.Parallel()
+	rt := requireGit(t)
+	store, _ := charRepoWithDocs(t, rt, "a")
 	err := store.RunGC(context.Background(), " next tuesday-ish ")
 	const want = `invalid prune expiry "next tuesday-ish": git does not read it as a date (use "now", "never" or a date such as "2.weeks.ago")`
 	if !errors.Is(err, domain.ErrInvalidPrune) || err.Error() != want {

@@ -31,6 +31,7 @@ func TestIssueCodeValues(t *testing.T) {
 		{chain.IssueTxDecode, "tx_decode"},
 		{chain.IssueTxInvalid, "tx_invalid"},
 		{chain.IssueChain, "chain_invalid"},
+		{chain.IssueStreamMismatch, "stream_mismatch"},
 		{chain.IssueOrphanTx, "orphan_tx"},
 		{chain.IssueRehydrate, "rehydrate_failed"},
 		{chain.IssueStateMismatch, "state_mismatch"},

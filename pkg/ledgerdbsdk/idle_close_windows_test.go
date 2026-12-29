@@ -10,4 +10,4 @@ package ledgerdbsdk
 // Why an init: every test needs it, and the runtime it switches is the one
 // every client of the process shares (process), as in production; it is
 // set before any test runs, through an atomic switch of the runtime.
-func init() { process.Git.SetClosePackFilesWhenIdle(true) }
+func init() { process().Git.SetClosePackFilesWhenIdle(true) }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-git/go-git/v5"
+	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -80,7 +82,7 @@ func TestLoadManifestWithoutFileDetectsShardedLayout(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 
-	manifest, err := testRuntime.LoadManifest(repoPath)
+	manifest, err := NewStore(repoPath).LoadManifest(context.Background())
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -143,7 +145,7 @@ func TestLoadManifestOutsideRepositoryUsesDefaults(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	for _, repoPath := range []string{dir, filepath.Join(dir, "missing")} {
-		manifest, err := testRuntime.LoadManifest(repoPath)
+		manifest, err := NewStore(repoPath).LoadManifest(context.Background())
 		if err != nil {
 			t.Fatalf("LoadManifest(%s): %v", repoPath, err)
 		}
@@ -163,7 +165,7 @@ func TestLoadManifestWithoutFileAmbiguousPointsToRepair(t *testing.T) {
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "users", "u2")
 
-	_, err := testRuntime.LoadManifest(repoPath)
+	_, err := NewStore(repoPath).LoadManifest(context.Background())
 	if !errors.Is(err, domain.ErrFormatAmbiguous) {
 		t.Fatalf("expected ErrFormatAmbiguous, got %v", err)
 	}
@@ -234,7 +236,7 @@ func TestLoadManifestLegacyVersionOneFileStaysFlat(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	writeManifestTestFile(t, repoPath, "version: 1\nname: legacy\n")
 
-	manifest, err := testRuntime.LoadManifest(repoPath)
+	manifest, err := NewStore(repoPath).LoadManifest(context.Background())
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -252,7 +254,7 @@ func TestLoadManifestCorruptFileFails(t *testing.T) {
 	repoPath := initFormatTestRepo(t)
 	writeManifestTestFile(t, repoPath, "version: 2\nstream_layout: shardd\n")
 
-	_, err := testRuntime.LoadManifest(repoPath)
+	_, err := NewStore(repoPath).LoadManifest(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "stream_layout") || !strings.Contains(err.Error(), "repair manifest") {
 		t.Fatalf("expected a stream_layout parse error pointing to repair, got %v", err)
 	}
@@ -325,7 +327,7 @@ func TestWriteManifestFileCreateOnlyAndReplace(t *testing.T) {
 	if err := WriteManifestFile(repoPath, second, true); err != nil {
 		t.Fatalf("replace: %v", err)
 	}
-	manifest, err := testRuntime.LoadManifest(repoPath)
+	manifest, err := NewStore(repoPath).LoadManifest(context.Background())
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -351,5 +353,97 @@ func writeManifestTestFile(t *testing.T, repoPath, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(repoPath, "db.yaml"), []byte(content), 0o644); err != nil {
 		t.Fatalf("write db.yaml: %v", err)
+	}
+}
+
+// TestManifestRepairSpeaksTheVocabularyOfTheRepair checks the port `ledgerdb
+// repair manifest` reads and writes a repository through
+// (repoapp.ManifestRepairStore), which the git adapter implements itself:
+// the format of the documents as the repair names it, documents that
+// disagree reported as Ambiguous with the text of the error instead of
+// failing, db.yaml read leniently with the problems of its fields as their
+// texts, in file order, and db.yaml replaced whole, a damaged one included.
+// The composition root used to translate these; a field lost on the way
+// would make the repair write another format than the documents have.
+func TestManifestRepairSpeaksTheVocabularyOfTheRepair(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repoPath := initFormatTestRepo(t)
+	var _ repoapp.ManifestRepairStore = testRuntime.NewManifestRepair(repoPath)
+	repair := testRuntime.NewManifestRepair(repoPath)
+
+	// Nothing to sample, no db.yaml.
+	if format, err := repair.DetectFormat(ctx); err != nil || format != (repoapp.DetectedFormat{}) {
+		t.Fatalf("DetectFormat of an empty repository = %+v, %v; want the zero format", format, err)
+	}
+	if file, err := repair.ReadManifestFile(ctx); err != nil || file.Exists || len(file.Problems) != 0 {
+		t.Fatalf("ReadManifestFile without db.yaml = %+v, %v; want a file that does not exist", file, err)
+	}
+
+	// One format: what DetectStreamFormat found, field by field.
+	putFormatTestDoc(t, repoPath, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
+	sampled, err := testRuntime.DetectStreamFormat(ctx, repoPath)
+	if err != nil || !sampled.Found {
+		t.Fatalf("DetectStreamFormat = %+v, %v", sampled, err)
+	}
+	want := repoapp.DetectedFormat{Found: true, Layout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend, Ref: sampled.Ref, Collections: 1}
+	if format, err := repair.DetectFormat(ctx); err != nil || format != want || format.Ref == "" {
+		t.Fatalf("DetectFormat = %+v, %v; want %+v", format, err, want)
+	}
+
+	// A damaged db.yaml: the fields that read, and the problems as texts.
+	writeManifestTestFile(t, repoPath, "version: 2\nname: kept\nstream_layout: shardd\nhistory_mode: sideways\napplied_migrations: 0001_a\n")
+	raw, err := ReadManifestFile(repoPath)
+	if err != nil || len(raw.Problems) != 2 {
+		t.Fatalf("ReadManifestFile = %+v, %v; want two problems", raw, err)
+	}
+	file, err := repair.ReadManifestFile(ctx)
+	if err != nil || !file.Exists || !charSameManifest(file.Manifest, raw.Manifest) {
+		t.Fatalf("ReadManifestFile of the repair = %+v, %v; want the manifest %+v", file, err, raw.Manifest)
+	}
+	if len(file.Problems) != 2 || file.Problems[0] != raw.Problems[0].Error() || file.Problems[1] != raw.Problems[1].Error() ||
+		!strings.HasPrefix(file.Problems[0], "parse manifest stream_layout: ") || !strings.HasPrefix(file.Problems[1], "parse manifest history_mode: ") {
+		t.Fatalf("problems = %q; want the texts of %v, in file order", file.Problems, raw.Problems)
+	}
+
+	// The replacement is the whole file, and reads back without a problem.
+	next := domain.Manifest{Version: domain.ManifestVersion, Name: "kept", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend, AppliedMigrations: []string{"0001_a"}}
+	if err := repair.ReplaceManifest(ctx, next); err != nil {
+		t.Fatalf("ReplaceManifest: %v", err)
+	}
+	if file, err := repair.ReadManifestFile(ctx); err != nil || !file.Exists || len(file.Problems) != 0 || !charSameManifest(file.Manifest, next) {
+		t.Fatalf("db.yaml after ReplaceManifest = %+v, %v; want %+v", file, err, next)
+	}
+
+	// Documents that disagree are a finding, not a failure.
+	putFormatTestDoc(t, repoPath, domain.StreamLayoutFlat, domain.HistoryModeAppend, "orders", "o1")
+	_, detectErr := testRuntime.DetectStreamFormat(ctx, repoPath)
+	if !errors.Is(detectErr, domain.ErrFormatAmbiguous) {
+		t.Fatalf("DetectStreamFormat of mixed formats: %v; want ErrFormatAmbiguous", detectErr)
+	}
+	if format, err := repair.DetectFormat(ctx); err != nil || format != (repoapp.DetectedFormat{Ambiguous: true, Detail: detectErr.Error()}) {
+		t.Fatalf("DetectFormat of mixed formats = %+v, %v; want Ambiguous with the detail %q", format, err, detectErr)
+	}
+
+	// A context that ended stops each of the three before it reads or writes.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := repair.DetectFormat(cancelled); err != context.Canceled {
+		t.Errorf("DetectFormat under a cancelled context: %v; want context.Canceled itself", err)
+	}
+	if _, err := repair.ReadManifestFile(cancelled); err != context.Canceled {
+		t.Errorf("ReadManifestFile under a cancelled context: %v; want context.Canceled itself", err)
+	}
+	if err := repair.ReplaceManifest(cancelled, domain.Manifest{Name: "never written"}); err != context.Canceled {
+		t.Errorf("ReplaceManifest under a cancelled context: %v; want context.Canceled itself", err)
+	}
+	if file, err := repair.ReadManifestFile(ctx); err != nil || file.Manifest.Name != "kept" {
+		t.Fatalf("a cancelled ReplaceManifest wrote db.yaml: %+v, %v", file, err)
+	}
+
+	// Outside a repository the adapter's error passes as it is.
+	outside := testRuntime.NewManifestRepair(t.TempDir())
+	if _, err := outside.DetectFormat(ctx); !errors.Is(err, git.ErrRepositoryNotExists) {
+		t.Fatalf("DetectFormat outside a repository: %v; want git.ErrRepositoryNotExists", err)
 	}
 }

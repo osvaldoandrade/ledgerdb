@@ -27,7 +27,8 @@ var (
 	// format contradicts the repository's (see Config.StreamLayout).
 	ErrManifestMismatch = errors.New("ledgerdb-sdk: config does not match repository manifest")
 	// ErrInvalidCursor is returned for a cursor that does not decode: itself
-	// by LogPaginated, wrapped with the reason by QueryPaginated.
+	// by LogPaginated, wrapped with the reason by QueryPaginated, which
+	// also wraps it for a limit above the largest page it accepts.
 	ErrInvalidCursor = errors.New("ledgerdb-sdk: invalid cursor")
 	// ErrMissingOrderBy is returned, itself, by QueryPaginated for a query
 	// without ORDER BY.
@@ -71,8 +72,9 @@ var (
 // The local tip is preserved under Ref, so no local commit is lost.
 //
 // Invariants: mapSyncErr makes it, with the error of the git adapter as its
-// cause, which Error requires; errors.Is matches ErrSyncConflict, and
-// through the cause the conflict error of the git adapter.
+// cause; errors.Is matches ErrSyncConflict, and through the cause the
+// conflict error of the git adapter. One a caller builds has no cause: it
+// still matches ErrSyncConflict, and reads as it.
 type SyncConflictError struct {
 	Conflicts []SyncConflict
 	// Ref is where the local commits from before the sync are kept.
@@ -84,8 +86,11 @@ type SyncConflictError struct {
 }
 
 // Error returns the text of the cause, which lists the conflicts, prefixed
-// with "ledgerdb-sdk: ".
+// with "ledgerdb-sdk: "; without a cause, the text of ErrSyncConflict.
 func (e *SyncConflictError) Error() string {
+	if e.cause == nil {
+		return ErrSyncConflict.Error()
+	}
 	return "ledgerdb-sdk: " + e.cause.Error()
 }
 
@@ -94,7 +99,8 @@ func (e *SyncConflictError) Is(target error) bool {
 	return target == ErrSyncConflict
 }
 
-// Unwrap returns the error of the git adapter the conflict came from.
+// Unwrap returns the error of the git adapter the conflict came from; nil
+// without one.
 func (e *SyncConflictError) Unwrap() error {
 	return e.cause
 }

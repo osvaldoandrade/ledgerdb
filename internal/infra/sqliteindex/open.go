@@ -14,9 +14,13 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// busyTimeout is how long every connection this package opens, and those of
-// sqlitemaint, waits for a lock that another connection holds (another
-// sync, a checkpoint, a writer's commit) before it fails with SQLITE_BUSY.
+// ErrPathRequired reports a blank sidecar path. OpenWithOptions and the
+// methods of Sidecar return it, itself; the CLI prints its text.
+var ErrPathRequired = errors.New("sqlite path required")
+
+// busyTimeout is how long every connection this package opens waits for a
+// lock that another connection holds (another sync, a checkpoint, a writer's
+// commit) before it fails with SQLITE_BUSY.
 const busyTimeout = 5 * time.Second
 
 // walSizeLimit truncates the WAL after checkpoints so one large batch does not
@@ -34,8 +38,8 @@ type OpenOptions struct {
 // Open opens the sidecar at path with the default, durable settings; see
 // OpenWithOptions. Only tests call it, in this package, in gitrepo and in
 // the SDK: production code chooses its settings through OpenWithOptions.
-func Open(path string) (*Store, error) {
-	return OpenWithOptions(path, OpenOptions{})
+func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenWithOptions(ctx, path, OpenOptions{})
 }
 
 // OpenWithOptions opens the sidecar at path, creating it and its directories
@@ -45,20 +49,23 @@ func Open(path string) (*Store, error) {
 //
 // Guarantees: an up-to-date sidecar opens with reads only, so it opens while
 // another process writes to it; any other sidecar is created or migrated in
-// one transaction. A refused path creates nothing.
-// Errors: "sqlite path required" for a blank path, and dataSourceName's for
-// a path with '?', both exact; ErrSchemaTooNew, wrapped, for a sidecar of a
+// one transaction, which a ctx that ends rolls back. A refused path creates
+// nothing.
+// Errors: ErrPathRequired, itself, for a blank path, and dataSourceName's
+// for a path with '?', exact; ErrSchemaTooNew, wrapped, for a sidecar of a
 // newer release; "invalid index schema version" and the quoted value for a
 // marker that is not a number. Other errors name the failed step ("open
-// sqlite index: " when the file cannot be read) and wrap the cause.
-// Why no context: the CLI and the SDK call this signature, which is frozen;
-// SQLite's busy timeout bounds what the schema check waits for.
+// sqlite index: " when the file cannot be read, or ctx ended before the
+// schema check) and wrap the cause, the error of ctx among them.
+// Concurrency: safe from any goroutine; each call opens a handle of its own.
+// The schema check and the migration run under ctx, and wait for the locks
+// of other connections up to the busy timeout.
 //
 // Time: O(c + i) | Space: O(u), as schemaCurrent, for an up-to-date sidecar;
 // a migration adds migrateSchema's cost.
-func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
+func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil, errors.New("sqlite path required")
+		return nil, ErrPathRequired
 	}
 	dsn, err := dataSourceName(path, opts)
 	if err != nil {
@@ -80,7 +87,6 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	store := &Store{db: db}
-	ctx := context.Background()
 	current, err := store.schemaCurrent(ctx)
 	if err == nil && !current {
 		err = store.migrateSchema(ctx)
@@ -144,7 +150,7 @@ func dataSourceName(path string, opts OpenOptions) (string, error) {
 
 // OpenExisting opens the SQLite file at path, which must exist, on a pool of
 // one connection, for the callers that inspect or maintain a sidecar without
-// migrating it: ExplainQueryPlan, SnapshotTo and the sqlitemaint package.
+// migrating it: SnapshotTo and the methods of Sidecar.
 // The open string is fileURI's, so '?', '#' and '%' stay part of the file
 // name, with mode=rw, the busy timeout and, when queryOnly, query_only(1).
 //

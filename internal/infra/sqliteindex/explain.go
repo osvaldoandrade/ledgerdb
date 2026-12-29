@@ -7,18 +7,10 @@ import (
 	"slices"
 	"strings"
 
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"modernc.org/sqlite"
 )
-
-// PlanRow is one step of the plan SQLite chose for a query: the step's id,
-// the id of the step it belongs to (0 at the top level) and what it does
-// ("SEARCH tasks USING INDEX ...").
-type PlanRow struct {
-	ID     int
-	Parent int
-	Detail string
-}
 
 // sqliteError is SQLITE_ERROR, the primary result code of SQL that SQLite
 // cannot run on this database: a syntax error, a table, column or function
@@ -27,16 +19,17 @@ const sqliteError = 1
 
 // ExplainQueryPlan runs query under EXPLAIN QUERY PLAN on a query-only
 // connection to the SQLite database at path, a sidecar, and returns the plan
-// in the order SQLite gives its steps.
+// in the order SQLite gives its steps, in the vocabulary of the query use
+// case, whose Explainer port it implements.
 //
-// Requires: query is not blank; the CLI reports a blank one as a usage error
-// before it gets here.
+// Requires: query is not blank; the use case refuses a blank one before it
+// gets here.
 // Guarantees: the database is opened by OpenExisting with query_only(1), so
 // nothing is created, a missing file included, and nothing is written; a
 // path with '?', '#' or '%' opens the file it names; a WAL sidecar nobody
 // else has open is left without -wal and -shm files. A plan without steps
 // is nil.
-// Errors: "sqlite path required" for a blank path; domain.ErrInvalidSQL,
+// Errors: ErrPathRequired, itself, for a blank path; domain.ErrInvalidSQL,
 // wrapped in front of SQLite's message ("invalid SQL: SQL logic error: no
 // such table: x"), when SQLite rejects the query itself, and with "explain
 // takes one statement, and the query has more" when the query holds a second
@@ -51,9 +44,9 @@ const sqliteError = 1
 //
 // Time: O(n + s) | Space: O(s), where n is the length of the query and s the
 // number of steps of the plan.
-func ExplainQueryPlan(ctx context.Context, path, query string) ([]PlanRow, error) {
+func (Sidecar) ExplainQueryPlan(ctx context.Context, path, query string) ([]queryapp.PlanRow, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil, errors.New("sqlite path required")
+		return nil, ErrPathRequired
 	}
 	db, err := OpenExisting(path, true)
 	if err != nil {
@@ -79,9 +72,9 @@ func ExplainQueryPlan(ctx context.Context, path, query string) ([]PlanRow, error
 		return nil, fmt.Errorf("%w: explain takes one statement, and the query has more", domain.ErrInvalidSQL)
 	}
 
-	var plan []PlanRow
+	var plan []queryapp.PlanRow
 	for rows.Next() {
-		var row PlanRow
+		var row queryapp.PlanRow
 		var notused int
 		if err := rows.Scan(&row.ID, &row.Parent, &notused, &row.Detail); err != nil {
 			return nil, fmt.Errorf("scan plan row: %w", err)

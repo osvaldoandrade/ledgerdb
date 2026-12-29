@@ -18,17 +18,20 @@ import (
 // The output types of the commands (the *Output structs) are plain values
 // that one call builds and encodes; none is shared between goroutines.
 
-// groupCmd returns a command that only groups subcommands: called alone it
-// prints its help (runHelp), and an argument fails like an unknown command
-// of the root (groupArgs), exit 2.
+// groupCmd returns a command that only groups subcommands, such as doc or
+// index: called alone it prints its help on its stdout, and an argument
+// fails like an unknown command of the root (groupArgs), exit 2.
 //
 // Guarantees: a new command on every call, without flags of its own and
 // without Long, so its help shows short.
+// Errors: of the command it returns, called alone: the writer's.
 // Concurrency: builds a value its caller owns.
 //
 // Time: O(1) | Space: O(1).
 func groupCmd(use, short string) *cobra.Command {
-	return &cobra.Command{Use: use, Short: short, Args: groupArgs, RunE: runHelp}
+	return &cobra.Command{Use: use, Short: short, Args: groupArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return cmd.Help()
+	}}
 }
 
 // spin runs step, the use case of a long command or an exchange with origin,

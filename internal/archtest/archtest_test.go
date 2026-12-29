@@ -135,11 +135,13 @@ func isStd(imp string) bool {
 
 // rootEdges are the only imports allowed between composition roots: the CLI
 // entry hands internal/wire to the CLI; internal/wire and the SDK build their
-// use cases and adapters with the constructors of internal/wire/core; the
-// binary calls the CLI entry. The SDK may not import internal/wire itself:
-// that package links the CLI and cobra, which every program embedding the
-// SDK would then carry (TestSDKLinksNeitherCobraNorPrometheus
-// checks the whole graph). Read-only.
+// use cases with the constructors of internal/wire/core; the binary calls
+// the CLI entry. The SDK may not import internal/wire itself: that package
+// links the CLI and cobra, which every program embedding the SDK would then
+// carry (TestSDKLinksNeitherCobraNorPrometheus checks the whole graph). The
+// table is about roots only: a root imports any adapter and any use case, so
+// the SDK names the git store and the sidecar it configures itself, with no
+// alias of them in internal/wire/core. Read-only.
 var rootEdges = map[[2]string]bool{
 	{"pkg/ledgerdb", "internal/wire"}:         true,
 	{"internal/wire", "internal/wire/core"}:   true,
@@ -580,17 +582,27 @@ func TestViolationRules(t *testing.T) {
 		{"internal/app/doc", "io", false},
 		{"internal/app/doc", "path/filepath", false},
 		{"internal/app/doc", "osx", false}, // whole elements: not os
+		{"internal/app/query", module + "internal/domain", false},
+		{"internal/app/query", module + "internal/infra/sqliteindex", true}, // the plan comes through a port
+		{"internal/app/query", "database/sql", true},
 		{"internal/infra/gitrepo", "github.com/go-git/go-git/v5", false},
 		{"internal/infra/gitrepo", module + "internal/app/doc", false},
 		{"internal/infra/gitrepo", module + "internal/cli", true},
 		{"internal/infra/gitrepo", module + "internal/wire", true},
-		{"internal/infra/gitrepo", module + "internal/client", false}, // whole elements: not the CLI
+		{"internal/infra/gitrepo", module + "internal/client", false},         // whole elements: not the CLI
+		{"internal/infra/gitrepo", module + "internal/app/repo", false},       // the manifest repair port and its types
+		{"internal/infra/sqliteindex", module + "internal/app/query", false},  // the plan rows of the explainer port
+		{"internal/infra/sqliteindex", module + "internal/app/doctor", false}, // the sidecar probe
+		{"internal/infra/sqliteindex", module + "internal/wire/core", true},   // an adapter names no root
+		{"internal/infra/sqliteindex", module + "pkg/ledgerdbsdk", true},      // nor the SDK that reads through it
 		{"internal/cli", module + "internal/app/doc", false},
 		{"internal/cli", module + "internal/platform", false},
 		{"internal/cli", module + "internal/buildinfo", false},
 		{"internal/cli", module + "internal/thirdparty/jsonschema", true},
 		{"internal/cli", "github.com/spf13/cobra", false},
+		{"internal/cli", module + "internal/app/query", false},
 		{"internal/cli", module + "internal/infra/gitrepo", true},
+		{"internal/cli", module + "internal/infra/sqliteindex", true},
 		{"internal/cli", module + "internal/wire", true},
 		{"internal/cli", "github.com/go-git/go-git/v5", true},
 		{"internal/cli", "database/sql", true},
@@ -598,7 +610,13 @@ func TestViolationRules(t *testing.T) {
 		{"pkg/ledgerdb", module + "internal/wire", false},
 		{"pkg/ledgerdbx", module + "internal/wire/core", false}, // whole elements: not a composition root
 		{"internal/wire", module + "internal/wire/core", false},
+		{"internal/wire", module + "internal/infra/sqliteindex", false},
+		{"internal/wire/core", module + "internal/infra/sqliteindex", false},
+		{"internal/wire/core", module + "internal/wire", true}, // the shared constructors link no CLI
 		{"pkg/ledgerdbsdk", module + "internal/wire/core", false},
+		{"pkg/ledgerdbsdk", module + "internal/infra/gitrepo", false},     // a root names the adapters it configures
+		{"pkg/ledgerdbsdk", module + "internal/infra/sqliteindex", false}, // and the one it reads through
+		{"pkg/ledgerdbsdk", module + "internal/app/index", false},
 		{"pkg/ledgerdbsdk", module + "internal/wire", true},
 		{"pkg/ledgerdbsdk", module + "pkg/ledgerdb", true},
 		{"cmd/ledgerdb", module + "pkg/ledgerdb", false},
@@ -614,19 +632,22 @@ func TestViolationRules(t *testing.T) {
 	}
 
 	for pkg, want := range map[string]ring{
-		"internal/cli":            driver,
-		"internal/cli/sub":        driver,
-		"internal/client":         unchecked,
-		"internal/infrastructure": unchecked,
-		"internal/domainx":        unchecked,
-		"internal/app/doc":        usecase,
-		"internal/application":    unchecked,
-		"pkg/ledgerdb":            root,
-		"pkg/ledgerdbx":           unchecked,
-		"pkg/ledgerdbsdk":         root,
-		"cmd/ledgerdb":            root,
-		"cmdx":                    unchecked,
-		"internal/thirdparty/x":   leaf,
+		"internal/cli":               driver,
+		"internal/cli/sub":           driver,
+		"internal/client":            unchecked,
+		"internal/infrastructure":    unchecked,
+		"internal/domainx":           unchecked,
+		"internal/app/doc":           usecase,
+		"internal/app/query":         usecase,
+		"internal/infra/sqliteindex": adapter,
+		"internal/wire/core":         root,
+		"internal/application":       unchecked,
+		"pkg/ledgerdb":               root,
+		"pkg/ledgerdbx":              unchecked,
+		"pkg/ledgerdbsdk":            root,
+		"cmd/ledgerdb":               root,
+		"cmdx":                       unchecked,
+		"internal/thirdparty/x":      leaf,
 	} {
 		if got := ringOf(pkg); got != want {
 			t.Errorf("ringOf(%q) = %d, want %d", pkg, got, want)

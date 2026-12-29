@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // State is what ledger_index_state records: the commit of main the rows of
@@ -72,8 +74,10 @@ func (l BatchLimits) Normalize() BatchLimits {
 // ViolationScope selects which keys StoreTx.RefreshUniqueViolations
 // re-evaluates.
 type ViolationScope struct {
-	// Full re-scans every key of the collection and drops the violations of
-	// index names that are no longer unique specs.
+	// Full asks for the duplicates of every key of the collection: the
+	// violations of index names that are no longer unique specs are dropped
+	// and every key is scanned again, unless the store can vouch that what
+	// it recorded is already exact for these specs (see Recorded).
 	Full bool
 	// DocIDs lists the documents written since the previous refresh. Their
 	// current keys and the keys already recorded as violations are
@@ -81,6 +85,15 @@ type ViolationScope struct {
 	// key can only start or stop colliding when one of its documents changes.
 	// Ignored when Full is set.
 	DocIDs []string
+	// Recorded is the state the caller read the sidecar at, the one its
+	// transaction is conditional on (the expected state of its SetState). A
+	// store that made the duplicates of the collection exact for these very
+	// specs in a transaction that left the sidecar at Recorded, and rebuilt
+	// no index of the collection since, answers a Full refresh without
+	// scanning: nothing was written in between, or SetState fails and the
+	// transaction is rolled back. The zero State claims nothing, and the
+	// store scans. Ignored without Full.
+	Recorded State
 }
 
 // Mode selects where a sync reads from (see the package comment). Its values
@@ -162,6 +175,36 @@ type SyncOptions struct {
 	StateBatchSize int
 }
 
+// Validate checks the options a driver took from its user, before a sync
+// runs with them, so that every driver refuses the same values.
+//
+// Errors: ErrInvalidBatchCommits, itself, for a BatchCommits below one.
+// Concurrency: pure; safe from any goroutine.
+// Why Sync does not call it: Sync reads a BatchCommits that is not positive
+// as one, which the zero SyncOptions relies on; a driver whose user typed
+// the number refuses it instead of correcting it. StateBatchSize and Mode
+// have no rule here: zero is the default batch, and a Mode that is not one
+// syncs history (NormalizeMode).
+func (o SyncOptions) Validate() error {
+	if o.BatchCommits < 1 {
+		return ErrInvalidBatchCommits
+	}
+	return nil
+}
+
+// ResetAllowed reports whether a sync of a repository in mode may rebuild
+// the sidecar on its own (SyncOptions.AllowReset): in amend mode only.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why amend: every commit is a root there, so the commit the sidecar
+// recorded leaves the history of main with the next write, and a sync that
+// could not rebuild would fail after every write. In append mode a recorded
+// commit that vanished means the history was rewritten, which a sync
+// reports (ErrCommitNotFound) unless its caller asked for the rebuild.
+func ResetAllowed(mode domain.HistoryMode) bool {
+	return mode == domain.HistoryModeAmend
+}
+
 // SyncResult reports what one sync did. TxsApplied, DocsUpserted,
 // DocsDeleted and Batches count only the SQLite transactions that
 // committed, so a failed sync reports the progress it kept.
@@ -188,4 +231,14 @@ type SyncResult struct {
 	// UniqueViolations is the number of duplicate keys recorded for unique
 	// index specs after the sync (see ledger_index_violations).
 	UniqueViolations int
+}
+
+// Changed reports whether the sync applied anything to the sidecar: a
+// commit, a transaction, a document written or deleted. A watch that
+// reports only changes reports the syncs it is true for.
+//
+// Why Reset and Fetched do not count: a rebuild that found nothing to apply
+// and a fetch that brought nothing left the rows as they were.
+func (r SyncResult) Changed() bool {
+	return r.Commits > 0 || r.TxsApplied > 0 || r.DocsUpserted > 0 || r.DocsDeleted > 0
 }

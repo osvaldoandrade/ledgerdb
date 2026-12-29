@@ -66,12 +66,11 @@ type CollectionApplier interface {
 
 // ManifestStore reads and writes the manifest of the repository it is bound
 // to.
-//
-// Why LoadManifest takes no context: the git adapter's store reads one
-// small file through a function that takes none; the cancellation of a
-// migration is noticed by the collection applier and by WriteManifest.
 type ManifestStore interface {
-	LoadManifest() (domain.Manifest, error)
+	// LoadManifest returns the manifest: db.yaml, or, without it, the
+	// format the store detects from the documents, which ctx can end.
+	LoadManifest(ctx context.Context) (domain.Manifest, error)
+	// WriteManifest writes manifest as db.yaml.
 	WriteManifest(ctx context.Context, manifest domain.Manifest) error
 }
 
@@ -265,7 +264,7 @@ func (s *Service) load(ctx context.Context) (domain.Manifest, []Migration, error
 	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return domain.Manifest{}, nil, err
 	}
-	manifest, err := s.manifest.LoadManifest()
+	manifest, err := s.manifest.LoadManifest(ctx)
 	if err != nil {
 		return domain.Manifest{}, nil, err
 	}

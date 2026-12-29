@@ -11,10 +11,7 @@
 // use.
 package hash
 
-import (
-	"crypto/sha256"
-	"encoding/hex"
-)
+import "github.com/osvaldoandrade/ledgerdb/internal/domain"
 
 // SHA256 implements the hasher ports of the use cases (doc.Hasher,
 // chain.Hasher, index.Hasher and their kin).
@@ -28,9 +25,10 @@ type SHA256 struct{}
 // slice hashes like an empty one, and data is left untouched.
 //
 // Concurrency: no shared state; safe from any goroutine.
+// Why domain.TxHash: the git adapter hashes the transactions it reads back
+// with the same function, so the two cannot drift apart.
 //
 // Time: O(n) | Space: O(1), where n is len(data).
 func (SHA256) SumHex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return domain.TxHash(data)
 }

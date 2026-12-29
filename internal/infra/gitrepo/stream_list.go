@@ -420,7 +420,7 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 	}
 	if dir, name := path.Split(relPath); path.Clean(dir) == domain.TxDirName {
 		if blob, ok := byName[name]; ok {
-			data.HeadHash = hashBytes(blob)
+			data.HeadHash = domain.TxHash(blob)
 			return data
 		}
 	}
@@ -431,7 +431,7 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 	case err != nil:
 		data.HeadErr = err
 	default:
-		data.HeadHash = hashBytes(blob)
+		data.HeadHash = domain.TxHash(blob)
 	}
 	return data
 }

@@ -2,7 +2,10 @@ package gitrepo
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +30,77 @@ import (
 // starts. On Windows, idle_close_windows_test.go turns on closing pack files
 // when idle before any test runs.
 var testRuntime = NewRuntime()
+
+// newTestRuntime returns a runtime that belongs to one test, whose git
+// starts from the environment of the test process with env ("NAME=value")
+// set over it. A test that must configure git (its configuration files, its
+// identity, its prompts) gives the settings to such a runtime instead of
+// calling t.Setenv: the environment of the process stays as it was, so the
+// test can run beside others (t.Parallel), and it sets hooks, timeouts and
+// flush primitives on its own runtime without restoring them. The
+// environment is read when a command runs, so what a serial test still sets
+// with t.Setenv is seen too.
+//
+// The settings reach the git processes the runtime starts (and those the
+// test starts with gitCommand), and no other: a test in which git starts
+// some other way (go-git runs git's upload-pack and receive-pack itself for
+// a local remote) sets them in the process instead (processGitEnv).
+//
+// Guarantees: the runtime closes its pack files when idle exactly as
+// testRuntime does (on Windows, where an open file cannot be removed with
+// the test's directory), and is closed when tb ends. Everything else is as
+// NewRuntime made it.
+//
+// Time: O(1) | Space: O(1).
+func newTestRuntime(tb testing.TB, env ...string) *Runtime {
+	tb.Helper()
+	rt := NewRuntime()
+	rt.SetClosePackFilesWhenIdle(testRuntime.closeIdle.Load())
+	rt.git.env = func() []string { return append(os.Environ(), env...) }
+	tb.Cleanup(rt.Close)
+	return rt
+}
+
+// gitSetenv sets env ("NAME=value") over the environment the git of rt
+// starts from, after what it already sets: for the tests that give git one
+// more setting than their helper does (a time zone, a global configuration
+// of their own).
+//
+// Requires: rt came from newTestRuntime, and runs no git meanwhile.
+//
+// Time: O(1) | Space: O(1).
+func gitSetenv(rt *Runtime, env ...string) {
+	base := rt.git.env
+	rt.git.env = func() []string { return append(base(), env...) }
+}
+
+// processGitEnv sets env ("NAME=value") in the environment of the test
+// process for the rest of the test (tb.Setenv), so the test must not be
+// parallel. It is for the tests in which a git process starts outside the
+// runner: for a local remote go-git starts git's upload-pack and
+// receive-pack itself, and they read the environment of the process, which
+// no runtime can give them. The runner and gitCommand read it too.
+//
+// Time: O(v) | Space: O(1), where v is len(env).
+func processGitEnv(tb testing.TB, env ...string) {
+	tb.Helper()
+	for _, kv := range env {
+		name, value, _ := strings.Cut(kv, "=")
+		tb.Setenv(name, value)
+	}
+}
+
+// gitCommand returns git with args as a test runs it itself, to prepare a
+// repository or to check one: the binary and the environment the runner of
+// rt starts from. A test and the code it tests thus read one configuration;
+// with testRuntime that is the environment of the test process, as it is.
+//
+// Time: O(v) | Space: O(v), where v is the number of variables.
+func gitCommand(rt *Runtime, args ...string) *exec.Cmd {
+	cmd := exec.Command(rt.git.name(), args...)
+	cmd.Env = rt.git.environ()
+	return cmd
+}
 
 // NewStore returns a store of testRuntime bound to repoPath with the default
 // options, so that the tests written before stores came from a runtime read
@@ -64,7 +138,7 @@ func TestRuntimesDoNotShareHandles(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	first, second := NewRuntime(), NewRuntime()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	written := charHead(t, store, "a")
 
 	if got := charHead(t, first.NewStore(repo, StoreOptions{}), "a"); got != written {

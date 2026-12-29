@@ -29,6 +29,13 @@ const (
 	// IssueChain: the transactions do not link from HEAD back to a root: two
 	// files with one content, a cycle, or a missing parent (or HEAD target).
 	IssueChain = "chain_invalid"
+	// IssueStreamMismatch (integrity): the chain links, but transactions of
+	// the stream belong to another document than the one its directory is
+	// named for: a stream filed under another document's hash or
+	// collection, or a chain that mixes documents ("<n> of <m> tx(s) belong
+	// to another document: <tx file> is of <collection>/<doc id>"). A read
+	// by key would serve them as the history of the wrong document.
+	IssueStreamMismatch = "stream_mismatch"
 	// IssueOrphanTx (integrity): transactions the chain from HEAD does not
 	// reach ("<n> orphan tx(s)").
 	IssueOrphanTx = "orphan_tx"

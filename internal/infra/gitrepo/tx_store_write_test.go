@@ -156,7 +156,7 @@ func TestPutTxExpectedStreamHead(t *testing.T) {
 func TestPutTxFollowsTheHistoryModeOfEachWrite(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "m")
 	head := ""
 	// put hands store a put of users/m at ts with parent, in mode; a write

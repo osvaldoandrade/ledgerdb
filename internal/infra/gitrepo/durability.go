@@ -14,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // objectBatch is the object store of one write. Reads go to the repository;
@@ -90,13 +91,14 @@ type durabilityOps struct {
 }
 
 // platformDurabilityOps are the flush primitives of this platform: what
-// NewRuntime gives a runtime. Never assigned.
+// NewRuntime gives a runtime. The full flush of a directory is the one the
+// whole module shares (platform.SyncDir). Never assigned.
 var platformDurabilityOps = durabilityOps{
 	writeout: syncWriteout,
 	barrier:  syncBarrier,
 	dir:      syncDirWriteout,
 	external: syncExternalObject,
-	fullDir:  syncDirFull,
+	fullDir:  platform.SyncDir,
 }
 
 // newObjectBatch returns the object store of one write over st, flushing at
@@ -299,7 +301,8 @@ func syncDirWriteout(dir string) error {
 
 // syncExternalObject writes out an object file created by git itself. On
 // Windows git creates objects read-only and FlushFileBuffers needs write
-// access; there the commit-tree call is asked to fsync (core.fsync).
+// access; there the commit-tree call is asked to fsync (core.fsync,
+// gitFsyncObject).
 //
 // Errors: the error of opening path, of the writeout or of closing it, as
 // they are; unlike a directory, a file that cannot be synced is a failure.
@@ -316,31 +319,6 @@ func syncExternalObject(path string) error {
 	err = syncWriteout(f)
 	closeErr := f.Close()
 	if err != nil {
-		return err
-	}
-	return closeErr
-}
-
-// syncDirFull makes the entries of dir durable, device cache included: on
-// darwin os.File.Sync issues F_FULLFSYNC, elsewhere fsync. Windows cannot
-// sync directories (NTFS journals metadata itself); filesystems that do not
-// support it report EINVAL, which is not a failure.
-//
-// Errors: the error of opening dir, of the flush (but EINVAL) or of closing
-// it, as they are.
-//
-// Time: O(1) | Space: O(1): three system calls, none on Windows.
-func syncDirFull(dir string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	closeErr := d.Close()
-	if err != nil && !errors.Is(err, syscall.EINVAL) {
 		return err
 	}
 	return closeErr

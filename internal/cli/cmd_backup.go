@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -9,6 +10,13 @@ import (
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/spf13/cobra"
 )
+
+// Backuper is what `backup` calls on its use case, which is bound to the
+// repository of the invocation. drapp.BackupService implements it.
+type Backuper interface {
+	// Backup writes a sealed archive of the repository as opts says.
+	Backup(ctx context.Context, opts drapp.BackupOptions) (drapp.BackupResult, error)
+}
 
 // newBackupCmd builds `backup`, which writes a sealed archive of the
 // repository (drapp.BackupService.Backup) behind the spinner and prints what

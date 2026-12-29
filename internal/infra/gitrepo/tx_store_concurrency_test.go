@@ -21,7 +21,7 @@ import (
 // Without it both patches would land and the document's chain would fork
 // silently.
 func TestPutTxConcurrentCAS(t *testing.T) {
-	simulateIndependentProcesses(t)
+	simulateIndependentProcesses(t, testRuntime)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -170,7 +170,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping CAS retry ramp under -short")
 	}
-	simulateIndependentProcesses(t)
+	simulateIndependentProcesses(t, testRuntime)
 	// 100 writes * 2 phases * 64 writers is too heavy for a -timeout 60s
 	// run; we scale writes inversely with fan-out to keep the wall clock
 	// bounded while still exercising the CAS retry loop at every level.
@@ -385,7 +385,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 // It is not in bench/gate.conf: its numbers serve investigations of
 // contention, not the performance gate.
 func BenchmarkCASContention(b *testing.B) {
-	simulateIndependentProcesses(b)
+	simulateIndependentProcesses(b, testRuntime)
 	ctx := context.Background()
 	repoDir := b.TempDir()
 	store := NewStore(repoDir)
@@ -473,17 +473,18 @@ func buildTxWrite(t testing.TB, streamPath string, tx domain.Transaction) chain.
 	}
 }
 
-// simulateIndependentProcesses disables the repository cache of the test
-// runtime so each goroutine behaves like a separate process with its own
-// handle. Within a single process the cache serializes writers, so CAS
-// retries only happen across processes.
+// simulateIndependentProcesses disables the repository cache of rt so each
+// goroutine behaves like a separate process with its own handle. Within a
+// single process the cache serializes writers, so CAS retries only happen
+// across processes.
 //
 // It sets the uncached hook for the rest of the test and restores the
-// previous value at cleanup. Requires: no operation of testRuntime runs
-// while it changes the hook (a plain field).
-func simulateIndependentProcesses(tb testing.TB) {
+// previous value at cleanup. Requires: no operation of rt runs while it
+// changes the hook (a plain field): rt is the test's own, or the test does
+// not call t.Parallel.
+func simulateIndependentProcesses(tb testing.TB, rt *Runtime) {
 	tb.Helper()
-	previous := testRuntime.hooks.uncached
-	testRuntime.hooks.uncached = true
-	tb.Cleanup(func() { testRuntime.hooks.uncached = previous })
+	previous := rt.hooks.uncached
+	rt.hooks.uncached = true
+	tb.Cleanup(func() { rt.hooks.uncached = previous })
 }

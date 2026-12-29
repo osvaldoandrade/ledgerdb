@@ -30,8 +30,10 @@ var (
 	// wrapped or not; a state sync then falls back to history.
 	ErrStateUnavailable = errors.New("state tree not available")
 	// ErrInvalidInterval, ErrInvalidJitter and ErrInvalidBatchCommits: an
-	// option of `index sync` or `index watch` is out of range. The drivers
-	// return them when they check their options; this package never does.
+	// option of `index sync` or `index watch` is out of range.
+	// WatchLoop.Validate returns the first two and SyncOptions.Validate the
+	// third, themselves, to a driver that checks what its user gave; Run and
+	// Sync never return them: they read such a value as its default.
 	ErrInvalidInterval     = errors.New("invalid sync interval")
 	ErrInvalidJitter       = errors.New("invalid sync jitter")
 	ErrInvalidBatchCommits = errors.New("invalid commit batch size")
@@ -39,4 +41,12 @@ var (
 	// consecutive failures. Run returns it wrapped together with the last
 	// failure, so both match.
 	ErrWatchGaveUp = errors.New("index watch gave up")
+	// ErrStateChanged: the sidecar no longer records the state a transaction
+	// of the sync was conditional on, so another sync committed in between.
+	// StoreTx.SetState returns it, wrapped or not; the sync rolls the
+	// transaction back and starts again from the state the sidecar then
+	// records, and returns the error only when that happened syncAttempts
+	// times in a row. classifyErr reports it as "other": it adds no value to
+	// the reason label.
+	ErrStateChanged = errors.New("index state changed by another sync")
 )

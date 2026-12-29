@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 )
 
 // explainSidecarForTest creates a SQLite file with one table, standing in for
@@ -29,8 +31,8 @@ func explainSidecarForTest(t *testing.T) string {
 }
 
 // TestQueryExplainPrintsThePlan checks that query explain --json prints the
-// plan SQLite chose as a JSON array of PlanRow that names the table the
-// query reads.
+// plan SQLite chose as a JSON array of queryapp.PlanRow that names the table
+// the query reads.
 func TestQueryExplainPrintsThePlan(t *testing.T) {
 	repo := cliInitRepoForTest(t)
 	db := explainSidecarForTest(t)
@@ -39,7 +41,7 @@ func TestQueryExplainPrintsThePlan(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	var plan []PlanRow
+	var plan []queryapp.PlanRow
 	if err := json.Unmarshal([]byte(stdout), &plan); err != nil {
 		t.Fatalf("plan is not JSON: %v: %q", err, stdout)
 	}

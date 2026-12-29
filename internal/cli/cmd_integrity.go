@@ -1,10 +1,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	"github.com/spf13/cobra"
@@ -16,13 +16,23 @@ func newIntegrityCmd(*RootOptions) *cobra.Command {
 	return groupCmd("integrity", "Verify ledger integrity")
 }
 
+// IntegrityVerifier is what `integrity verify` calls on its use case, which
+// is bound to the repository of the invocation. integrityapp.VerifyService
+// implements it.
+type IntegrityVerifier interface {
+	// Verify checks the streams opts selects and reports their problems as
+	// issues, not as an error.
+	Verify(ctx context.Context, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error)
+}
+
 // newIntegrityVerifyCmd builds `integrity verify`, which checks the streams
 // of the repository (integrityapp.VerifyService.Verify) behind the spinner,
 // prints the report (writeIntegrityResult) and, with --fail-on-issues,
 // fails when it found any issue.
 //
-// Errors: a validation error for --incremental together with --since, or
-// for negative --workers, before the repository is touched, and for a
+// Errors: a validation error for --incremental together with --since
+// (integrityapp.VerifyOptions.Validate's rule, in the words of the flags),
+// or for negative --workers, before the repository is touched, and for a
 // --since commit that does not resolve (the verify's error wraps
 // integrityapp.ErrBaseCommitNotFound), all exit 2; with --fail-on-issues, a
 // conflict (exit 4) counting the issues and the streams that have them,
@@ -63,7 +73,7 @@ By default the command exits 0 and reports issues in its output. With
 and alerting can act on the exit code.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if f.Incremental && strings.TrimSpace(f.Since) != "" {
+			if errors.Is(f.Validate(), integrityapp.ErrConflictingOptions) {
 				return validationError(errors.New("--incremental and --since cannot be used together"))
 			}
 			if f.Workers < 0 {

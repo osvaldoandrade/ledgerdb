@@ -26,14 +26,17 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
-// layout is the stream layout of every ledger of these tests: the services
-// write and streamOf names the streams in it.
+// layout is the stream layout of the ledgers newLedger makes: their
+// services write and streamOf names the streams in it. newLedgerIn makes a
+// ledger in another layout or history mode.
 const layout = domain.StreamLayoutSharded
 
-// ledger drives the production services against a real repository, in
-// append mode, failing its test on the first error: every service it builds
-// is given that mode and hands it to the store in its writes, and the store
-// and every service are bound to repoPath, as a composition root binds them.
+// ledger drives the production services against a real repository, in its
+// layout and history mode (sharded and append unless newLedgerIn was told
+// otherwise), failing its test on the first error: every service it builds
+// is given that layout and mode and hands the mode to the store in its
+// writes, and the store and every service are bound to repoPath, as a
+// composition root binds them.
 // It belongs to the test that made it and is used from that test's goroutine
 // only.
 type ledger struct {
@@ -41,6 +44,8 @@ type ledger struct {
 	ctx      context.Context
 	repoPath string
 	store    *gitrepo.Store
+	layout   domain.StreamLayout
+	mode     domain.HistoryMode
 }
 
 // gitRuntime is the git runtime of the test process: every ledger's store
@@ -53,19 +58,29 @@ type ledger struct {
 var gitRuntime = gitrepo.NewRuntime()
 
 // newLedger initialises an empty repository in a new temporary directory
-// and returns a ledger over it, with a store of gitRuntime bound to it; it
-// fails the test when the repository cannot be created. t.TempDir is
-// absolute and clean, the form a driver resolves a repository path to.
+// and returns a ledger over it, in the sharded layout and the append mode,
+// with a store of gitRuntime bound to it; it fails the test when the
+// repository cannot be created. t.TempDir is absolute and clean, the form a
+// driver resolves a repository path to.
 //
 // Time: O(1), one repository initialised | Space: O(1).
 func newLedger(t *testing.T) *ledger {
+	t.Helper()
+	return newLedgerIn(t, layout, domain.HistoryModeAppend)
+}
+
+// newLedgerIn is newLedger for a repository in the given layout and history
+// mode: every service the ledger builds writes in them.
+//
+// Time: O(1), one repository initialised | Space: O(1).
+func newLedgerIn(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode) *ledger {
 	t.Helper()
 	repoPath := t.TempDir()
 	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{})
 	if err := store.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	return &ledger{t: t, ctx: context.Background(), repoPath: repoPath, store: store}
+	return &ledger{t: t, ctx: context.Background(), repoPath: repoPath, store: store, layout: layout, mode: mode}
 }
 
 // put writes payload as document docID of collection "items" through
@@ -81,7 +96,7 @@ func (l *ledger) put(docID, payload string) {
 		Hasher:        hash.SHA256{},
 		Clock:         platform.RealClock{},
 		IDs:           ident.NewULIDGenerator(),
-	}, layout, domain.HistoryModeAppend, docapp.Options{})
+	}, l.layout, l.mode, docapp.Options{})
 	if _, err := svc.Put(l.ctx, "items", docID, []byte(payload)); err != nil {
 		l.t.Fatalf("put %s: %v", docID, err)
 	}
@@ -102,7 +117,7 @@ func (l *ledger) patch(docID, ops string) {
 		Hasher:        hash.SHA256{},
 		Clock:         platform.RealClock{},
 		IDs:           ident.NewULIDGenerator(),
-	}, layout, domain.HistoryModeAppend, docapp.Options{})
+	}, l.layout, l.mode, docapp.Options{})
 	if _, err := svc.Patch(l.ctx, "items", docID, []byte(ops)); err != nil {
 		l.t.Fatalf("patch %s: %v", docID, err)
 	}
@@ -120,7 +135,7 @@ func (l *ledger) del(docID string) {
 		Hasher:  hash.SHA256{},
 		Clock:   platform.RealClock{},
 		IDs:     ident.NewULIDGenerator(),
-	}, layout, domain.HistoryModeAppend)
+	}, l.layout, l.mode)
 	if _, err := svc.Delete(l.ctx, "items", docID); err != nil {
 		l.t.Fatalf("delete %s: %v", docID, err)
 	}
@@ -142,7 +157,7 @@ func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 		Hasher:        hash.SHA256{},
 		Clock:         platform.RealClock{},
 		IDs:           ident.NewULIDGenerator(),
-	}, domain.HistoryModeAppend)
+	}, l.mode)
 	result, err := svc.Snapshot(l.ctx, maintenanceapp.SnapshotOptions{Threshold: threshold})
 	if err != nil {
 		l.t.Fatalf("snapshot: %v", err)

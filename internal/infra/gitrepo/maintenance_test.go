@@ -93,8 +93,8 @@ func maintTestGarbage(t *testing.T, repoPath string, count int) {
 	}
 }
 
-// maintTestReadViaCache reads every stream's head tx through the handle the
-// test runtime caches, the way a long-lived process (serve, SDK) does.
+// maintTestReadViaCache reads every stream's head tx through the handle rt
+// caches, the way a long-lived process (serve, SDK) does.
 //
 // want maps a stream path to the bytes its HEAD transaction must have (what
 // maintTestWriteDocs returns). Fails the test with t.Fatalf when main, a
@@ -104,9 +104,9 @@ func maintTestGarbage(t *testing.T, repoPath string, count int) {
 // Time: O(p·log p + n·(T + x)) | Space: O(p + T + x), where p is the number
 // of files in objects/pack (acquireRepo lists them), n is len(want), T the
 // size of the trees on the path to a stream and x the size of a transaction.
-func maintTestReadViaCache(t *testing.T, repoPath string, want map[string][]byte) {
+func maintTestReadViaCache(t *testing.T, rt *Runtime, repoPath string, want map[string][]byte) {
 	t.Helper()
-	repo, release, err := testRuntime.acquireRepo(repoPath)
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	}
 	docs := maintTestWriteDocs(t, store, "maint", 0, 40)
 	maintTestGarbage(t, repoDir, 600)
-	maintTestReadViaCache(t, repoDir, docs)
+	maintTestReadViaCache(t, testRuntime, repoDir, docs)
 
 	service := maintenanceapp.NewRunService(repoDir, maintenanceapp.RunPorts{Repo: testRuntime.NewMaintainer(repoDir), Clock: platform.RealClock{}})
 	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
@@ -187,11 +187,11 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	if result.After.LooseObjects >= result.Before.LooseObjects || result.After.Packs == 0 || result.After.IdxBytes == 0 {
 		t.Fatalf("expected loose objects to be packed: before %+v after %+v", result.Before, result.After)
 	}
-	gitFsck(t, repoDir, "--full")
+	gitFsck(t, testRuntime, repoDir, "--full")
 
 	// The cached handle now has the pack index loaded; a full repack replaces
 	// that pack, so stale indexes must be detected (pack dir stamp).
-	maintTestReadViaCache(t, repoDir, docs)
+	maintTestReadViaCache(t, testRuntime, repoDir, docs)
 	more := maintTestWriteDocs(t, store, "maint", 40, 10)
 	for k, v := range more {
 		docs[k] = v
@@ -206,16 +206,16 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	if full.Strategy == RepackFullCruft && full.After.LooseObjects != 0 {
 		t.Fatalf("cruft repack must leave no loose objects, got %+v", full.After)
 	}
-	maintTestReadViaCache(t, repoDir, docs)
-	gitFsck(t, repoDir, "--full")
+	maintTestReadViaCache(t, testRuntime, repoDir, docs)
+	gitFsck(t, testRuntime, repoDir, "--full")
 
 	// Writes keep working on top of packed refs and packed objects.
 	after := maintTestWriteDocs(t, store, "maint", 50, 3)
 	for k, v := range after {
 		docs[k] = v
 	}
-	maintTestReadViaCache(t, repoDir, docs)
-	gitFsck(t, repoDir, "--full")
+	maintTestReadViaCache(t, testRuntime, repoDir, docs)
+	gitFsck(t, testRuntime, repoDir, "--full")
 
 	record, ok, err := testRuntime.NewMaintainer(repoDir).ReadRecord(ctx)
 	if err != nil || !ok {

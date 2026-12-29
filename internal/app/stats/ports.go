@@ -39,7 +39,9 @@ type StatsStore interface {
 //
 // Requires: for any commit c, the commits CommitsInRange(ctx, "", c)
 // returns, each asked to CollectCommitTxs, report together every
-// transaction reachable from c, in any order.
+// transaction reachable from c, in any order; and a commit answers
+// CollectCommitTxs the same whichever ref it was reached from, since a diff
+// reads a commit both refs reach once and uses the answer for both sides.
 // Errors: DiffService returns every error of these methods unchanged.
 // Concurrency: as StatsStore, for concurrent Diff calls.
 type DiffStore interface {

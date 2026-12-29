@@ -12,7 +12,7 @@ import (
 // hashes its bytes with the codecs of the process.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) InspectService(cfg cli.Config) *inspectapp.Service {
+func (p *Process) InspectService(cfg cli.Config) cli.BlobInspector {
 	return inspectapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
 }
 
@@ -21,7 +21,7 @@ func (p *Process) InspectService(cfg cli.Config) *inspectapp.Service {
 // the verified refs; the codecs of the process decode, link and replay.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) VerifyService(cfg cli.Config) *integrityapp.VerifyService {
+func (p *Process) VerifyService(cfg cli.Config) cli.IntegrityVerifier {
 	return integrityapp.NewVerifyService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
 }
 
@@ -30,7 +30,7 @@ func (p *Process) VerifyService(cfg cli.Config) *integrityapp.VerifyService {
 // counts.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) StatsService(cfg cli.Config) *statsapp.Service {
+func (p *Process) StatsService(cfg cli.Config) cli.StatsReader {
 	return statsapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
 }
 
@@ -38,6 +38,6 @@ func (p *Process) StatsService(cfg cli.Config) *statsapp.Service {
 // of cfg, on a store of cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) DiffService(cfg cli.Config) *statsapp.DiffService {
+func (p *Process) DiffService(cfg cli.Config) cli.Differ {
 	return statsapp.NewDiffService(cfg.RepoPath, p.repo(cfg).Store)
 }

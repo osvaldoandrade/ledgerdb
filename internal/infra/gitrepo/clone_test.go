@@ -51,7 +51,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 		t.Fatalf("expected manifest name from the clone directory, got %q", file.Manifest.Name)
 	}
 
-	manifest, err := testRuntime.LoadManifest(dst)
+	manifest, err := NewStore(dst).LoadManifest(context.Background())
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestCloneOfAmbiguousRepositoryKeepsCloneAndExplains(t *testing.T) {
 // behind, and git runs with a global configuration that would change the
 // layout if Clone let it.
 func TestCloneFallsBackToSystemGit(t *testing.T) {
-	requireGit(t)
+	rt := requireGitInEnv(t)
 	ctx := context.Background()
 	templates := filepath.Join(t.TempDir(), "templates")
 	if err := os.MkdirAll(filepath.Join(templates, "hooks"), 0o755); err != nil {
@@ -336,12 +336,12 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 			url := cloneTestFileURL(src)
 
 			want := filepath.Join(t.TempDir(), "clone")
-			if err := testRuntime.Clone(ctx, url, want); err != nil {
+			if err := rt.Clone(ctx, url, want); err != nil {
 				t.Fatalf("Clone through go-git: %v", err)
 			}
 
 			partial := ""
-			testRuntime.hooks.goGitClone = func(gotURL, path string) error {
+			rt.hooks.goGitClone = func(gotURL, path string) error {
 				if gotURL != url {
 					t.Errorf("go-git clone of %q, want %q", gotURL, url)
 				}
@@ -354,10 +354,10 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 				}
 				return fmt.Errorf("ssh: handshake failed: %w", errors.New("ssh: unable to authenticate, attempted methods [none publickey], no supported methods remain"))
 			}
-			t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
+			t.Cleanup(func() { rt.hooks.goGitClone = nil })
 
 			got := filepath.Join(t.TempDir(), "clone")
-			if err := testRuntime.Clone(ctx, url, got); err != nil {
+			if err := rt.Clone(ctx, url, got); err != nil {
 				t.Fatalf("Clone through the git fallback: %v", err)
 			}
 			if partial == "" {
@@ -369,7 +369,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(got, "hooks", "pre-push")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("the clone has the template's hooks: %v", err)
 			}
-			gitFsck(t, got)
+			gitFsck(t, rt, got)
 
 			wantLayout, gotLayout := cloneTestLayout(t, want), cloneTestLayout(t, got)
 			for key, value := range wantLayout {
@@ -385,15 +385,15 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 
 			if tc.docHead {
 				streamPath := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
-				wantHead, err := NewStore(src).LoadStreamHead(ctx, streamPath)
+				wantHead, err := rt.NewStore(src, StoreOptions{}).LoadStreamHead(ctx, streamPath)
 				if err != nil {
 					t.Fatal(err)
 				}
-				manifest, err := testRuntime.LoadManifest(got)
+				manifest, err := rt.NewStore(got, StoreOptions{}).LoadManifest(context.Background())
 				if err != nil || manifest.StreamLayout != domain.StreamLayoutSharded {
 					t.Fatalf("manifest %+v, %v", manifest, err)
 				}
-				gotHead, err := NewStore(got).LoadStreamHead(ctx, streamPath)
+				gotHead, err := rt.NewStore(got, StoreOptions{}).LoadStreamHead(ctx, streamPath)
 				if err != nil || gotHead != wantHead {
 					t.Fatalf("document head %q (%v), want %q", gotHead, err, wantHead)
 				}
@@ -405,15 +405,16 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 // A failure git would repeat, such as a refused connection, is returned as
 // is: git does not run, so nothing is cloned.
 func TestCloneDoesNotFallBackOnNetworkFailure(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
-	testRuntime.hooks.goGitClone = func(string, string) error { return refused }
-	t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
+	rt.hooks.goGitClone = func(string, string) error { return refused }
+	t.Cleanup(func() { rt.hooks.goGitClone = nil })
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	err := testRuntime.Clone(context.Background(), cloneTestFileURL(src), dst)
+	err := rt.Clone(context.Background(), cloneTestFileURL(src), dst)
 	if !errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), "fallback") {
 		t.Fatalf("expected the go-git error alone, got %v", err)
 	}
@@ -425,17 +426,18 @@ func TestCloneDoesNotFallBackOnNetworkFailure(t *testing.T) {
 // When git fails as well, the error carries both failures, and nothing is
 // left at the clone path, not even what the go-git attempt wrote there.
 func TestCloneFallbackFailureLeavesNothingBehind(t *testing.T) {
-	requireGit(t)
-	testRuntime.hooks.goGitClone = func(_, path string) error {
+	t.Parallel()
+	rt := requireGit(t)
+	rt.hooks.goGitClone = func(_, path string) error {
 		if err := os.MkdirAll(filepath.Join(path, "objects"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		return fmt.Errorf("ssh: handshake failed: %w", &knownhosts.KeyError{})
 	}
-	t.Cleanup(func() { testRuntime.hooks.goGitClone = nil })
+	t.Cleanup(func() { rt.hooks.goGitClone = nil })
 
 	dst := filepath.Join(t.TempDir(), "clone")
-	err := testRuntime.Clone(context.Background(), cloneTestFileURL(filepath.Join(t.TempDir(), "missing")), dst)
+	err := rt.Clone(context.Background(), cloneTestFileURL(filepath.Join(t.TempDir(), "missing")), dst)
 	if err == nil || !strings.Contains(err.Error(), "knownhosts: key is unknown") || !strings.Contains(err.Error(), "git clone fallback: git clone:") {
 		t.Fatalf("expected both failures, got %v", err)
 	}

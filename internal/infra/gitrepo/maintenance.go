@@ -1,17 +1,14 @@
 package gitrepo
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -147,25 +144,63 @@ func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error
 	return objectStats(ctx, gitDir)
 }
 
+// git runs git with args against exactly the repository of m, with its
+// output captured, and returns the combined output for diagnostics, also
+// with an error. Maintenance must never fall back to git's discovery, which
+// would silently operate on an enclosing repository, so the path is checked
+// before git starts.
+//
+// Requires: args[0] is the git command; errors name it.
+// Guarantees: git runs as runGitIn runs it for gitCall.gitDir: with
+// -C <path>, --git-dir=<the git directory requireGitDir found> and the
+// runner's environment, so neither discovery nor the environment can point
+// it at another repository, and it never writes to this process's stdout
+// (the serve protocol stream) nor waits for a terminal; the output is
+// stdout and stderr, each trimmed, joined by a newline and trimmed again.
+// What naming the git directory leaves out, pinned as found: git checks
+// who owns a repository only when it discovers one, so these commands
+// (pack-refs, reflog expire, repack, prune and fsck) do not get that check
+// and never did: they run on a repository another user owns, obey its
+// configuration and run its hooks (reference-transaction, when pack-refs
+// moves the refs), where every other git of the package is refused. Nor is
+// git told that the repository is bare: with the configuration of
+// `ledgerdb init` it takes the repository for a checkout of its own
+// directory, so a full repack writes no bitmap.
+// Errors: requireGitDir's; runGitIn's: "git <cmd>: <ctx.Err()>" when ctx
+// ended, which killed git; otherwise "git <cmd>: <cause>: <stderr>", with
+// stderr cut at maxFsckOutput (gitCall.cut).
+// Concurrency: no shared state; git has exited when it returns.
+//
+// Time: O(g) | Space: O(e), where g is the work of the git command and e the
+// size of its output.
+func (m *Maintainer) git(ctx context.Context, args ...string) (string, error) {
+	gitDir, err := requireGitDir(m.repoPath)
+	if err != nil {
+		return "", err
+	}
+	out, err := m.rt.runGitIn(ctx, m.repoPath, gitCall{cut: maxFsckOutput, gitDir: gitDir}, args...)
+	return out.combined(), err
+}
+
 // PackRefs moves the loose refs of the repository of m into packed-refs
 // (git pack-refs --all).
 //
-// Errors: runRepoGit's.
+// Errors: those of Maintainer.git.
 //
 // Time: O(r) | Space: O(r), in git, where r is the number of refs.
 func (m *Maintainer) PackRefs(ctx context.Context) error {
-	_, err := runRepoGit(ctx, m.repoPath, "pack-refs", "--all")
+	_, err := m.git(ctx, "pack-refs", "--all")
 	return err
 }
 
 // ExpireReflogs drops the reflog entries older than expire, a date git
 // reads (git reflog expire --all).
 //
-// Errors: runRepoGit's.
+// Errors: those of Maintainer.git.
 //
 // Time: O(e) | Space: O(e), in git, where e is the number of reflog entries.
 func (m *Maintainer) ExpireReflogs(ctx context.Context, expire string) error {
-	_, err := runRepoGit(ctx, m.repoPath, "reflog", "expire", "--expire="+expire, "--all")
+	_, err := m.git(ctx, "reflog", "expire", "--expire="+expire, "--all")
 	return err
 }
 
@@ -173,7 +208,8 @@ func (m *Maintainer) ExpireReflogs(ctx context.Context, expire string) error {
 // strategy repackPlan picks for the installed git, and returns that
 // strategy, also when git fails to repack.
 //
-// Errors: detectGitVersion's, with no strategy; then runRepoGit's.
+// Errors: detectGitVersion's, with no strategy; then those of
+// Maintainer.git.
 //
 // Time: O(o) | Space: O(o), in git, where o is the number of objects it
 // writes: the loose ones and those of the packs it merges, every reachable
@@ -184,7 +220,7 @@ func (m *Maintainer) Repack(ctx context.Context, full bool, unreachableExpire st
 		return "", err
 	}
 	strategy, args := repackPlan(version, full, unreachableExpire)
-	if _, err := runRepoGit(ctx, m.repoPath, args...); err != nil {
+	if _, err := m.git(ctx, args...); err != nil {
 		return strategy, err
 	}
 	return strategy, nil
@@ -317,13 +353,13 @@ func (rt *Runtime) removeLeftover(base, ext string, companions []string) bool {
 // PruneLoose deletes the unreachable loose objects older than expire, a date
 // git reads (git prune --expire).
 //
-// Errors: runRepoGit's.
+// Errors: those of Maintainer.git.
 //
 // Time: O(o) | Space: O(o), in git, where o is the number of objects: git
 // marks every reachable one before it deletes the loose ones it did not
 // reach.
 func (m *Maintainer) PruneLoose(ctx context.Context, expire string) error {
-	_, err := runRepoGit(ctx, m.repoPath, "prune", "--expire="+expire)
+	_, err := m.git(ctx, "prune", "--expire="+expire)
 	return err
 }
 
@@ -331,225 +367,20 @@ func (m *Maintainer) PruneLoose(ctx context.Context, expire string) error {
 // reported in the result, not as an error; an error means fsck could not run.
 //
 // Guarantees: OK is true only when fsck exited with 0; Output is git's
-// output as runRepoGit joins it, cut at maxFsckOutput.
-// Errors: runRepoGit's, but for git's non-zero exit, which is the report's
-// OK false.
+// output as Maintainer.git joins it, cut at maxFsckOutput.
+// Errors: those of Maintainer.git, but for git's non-zero exit, which is the
+// report's OK false.
 //
 // Time: O(o) | Space: O(o), in git, where o is the number of reachable
 // objects.
 func (m *Maintainer) CheckConnectivity(ctx context.Context) (maintenanceapp.FsckReport, error) {
-	output, err := runRepoGit(ctx, m.repoPath, "fsck", "--connectivity-only", "--no-dangling", "--no-progress")
+	output, err := m.git(ctx, "fsck", "--connectivity-only", "--no-dangling", "--no-progress")
 	report := maintenanceapp.FsckReport{OK: err == nil, Output: truncateOutput(output, maxFsckOutput)}
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) {
 		return report, err
 	}
 	return report, nil
-}
-
-// objectStatsFile is domain.ObjectStats as the maintenance record
-// stores it. Its fields match ObjectStats one for one, in the same order, so
-// the two convert into each other.
-type objectStatsFile struct {
-	LooseObjects int64 `json:"loose_objects"`
-	LooseBytes   int64 `json:"loose_bytes"`
-	Packs        int64 `json:"packs"`
-	PackBytes    int64 `json:"pack_bytes"`
-	IdxBytes     int64 `json:"idx_bytes"`
-	// Absent from records written before pending objects were tracked.
-	PendingObjects int64 `json:"pending_objects,omitempty"`
-}
-
-// fsckRecordFile is the "fsck" member of the record, present only when the
-// connectivity check ran.
-type fsckRecordFile struct {
-	OK bool `json:"ok"`
-}
-
-// maintenanceRecordJSON is the on-disk format of MaintenanceRecordFile.
-// Fields are only ever added, so other tools can read it; the names and the
-// order of the keys are pinned by TestCharacterizationMaintenanceRecordBytes.
-type maintenanceRecordJSON struct {
-	Version       int             `json:"version"`
-	Status        string          `json:"status"`
-	Error         string          `json:"error,omitempty"`
-	Strategy      string          `json:"strategy,omitempty"`
-	StartedAt     time.Time       `json:"started_at"`
-	FinishedAt    time.Time       `json:"finished_at"`
-	DurationMS    int64           `json:"duration_ms"`
-	Before        objectStatsFile `json:"before"`
-	After         objectStatsFile `json:"after"`
-	Fsck          *fsckRecordFile `json:"fsck,omitempty"`
-	LastSuccessAt *time.Time      `json:"last_success_at,omitempty"`
-}
-
-// ReadRecord loads the last maintenance record of the repository of m; ok
-// is false when maintenance never ran. See readRecord.
-//
-// Errors: requireGitDir's; readRecord's.
-//
-// Time: O(s) | Space: O(s), with s as in readRecord.
-func (m *Maintainer) ReadRecord(_ context.Context) (domain.MaintenanceRecord, bool, error) {
-	gitDir, err := requireGitDir(m.repoPath)
-	if err != nil {
-		return domain.MaintenanceRecord{}, false, err
-	}
-	return readRecord(gitDir)
-}
-
-// readRecord loads the maintenance record of the git directory gitDir; ok is
-// false when there is none.
-//
-// Guarantees: keys missing from the file read as empty and unknown keys are
-// ignored, so records of older and newer releases read; FsckRan reports that
-// the file has an fsck member.
-// Errors: "read maintenance record: <cause>"; "parse maintenance record:
-// <cause>" for a file that is not such a JSON object, an empty one included.
-// Each comes with a zero record and ok false.
-// Concurrency: no lock: writeFileAtomic replaces the file by renaming, so a
-// reader sees the old record or the new one, never a mix.
-//
-// Time: O(s) | Space: O(s), where s is the size of the file.
-func readRecord(gitDir string) (domain.MaintenanceRecord, bool, error) {
-	data, err := os.ReadFile(filepath.Join(gitDir, domain.MaintenanceRecordFile))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return domain.MaintenanceRecord{}, false, nil
-		}
-		return domain.MaintenanceRecord{}, false, fmt.Errorf("read maintenance record: %w", err)
-	}
-	var raw maintenanceRecordJSON
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return domain.MaintenanceRecord{}, false, fmt.Errorf("parse maintenance record: %w", err)
-	}
-	record := domain.MaintenanceRecord{
-		Version:    raw.Version,
-		Status:     raw.Status,
-		Error:      raw.Error,
-		Strategy:   raw.Strategy,
-		StartedAt:  raw.StartedAt,
-		FinishedAt: raw.FinishedAt,
-		Before:     domain.ObjectStats(raw.Before),
-		After:      domain.ObjectStats(raw.After),
-	}
-	if raw.Fsck != nil {
-		record.FsckRan = true
-		record.FsckOK = raw.Fsck.OK
-	}
-	if raw.LastSuccessAt != nil {
-		record.LastSuccessAt = *raw.LastSuccessAt
-	}
-	return record, true, nil
-}
-
-// WriteRecord replaces the maintenance record of the repository of m with
-// record, atomically.
-//
-// Guarantees: JSON indented by two spaces with a final newline; times in
-// UTC; duration_ms is FinishedAt minus StartedAt in whole milliseconds; fsck
-// and last_success_at left out when unset; replaced as writeFileAtomic says.
-// Errors: requireGitDir's; "encode maintenance record: <cause>", which no
-// record causes; writeFileAtomic's.
-// Concurrency: two writers race and the last rename wins, whole.
-//
-// Time: O(1) | Space: O(1): the record has a bounded size.
-func (m *Maintainer) WriteRecord(_ context.Context, record domain.MaintenanceRecord) error {
-	gitDir, err := requireGitDir(m.repoPath)
-	if err != nil {
-		return err
-	}
-	raw := maintenanceRecordJSON{
-		Version:    record.Version,
-		Status:     record.Status,
-		Error:      record.Error,
-		Strategy:   record.Strategy,
-		StartedAt:  record.StartedAt.UTC(),
-		FinishedAt: record.FinishedAt.UTC(),
-		DurationMS: record.FinishedAt.Sub(record.StartedAt).Milliseconds(),
-		Before:     objectStatsFile(record.Before),
-		After:      objectStatsFile(record.After),
-	}
-	if record.FsckRan {
-		raw.Fsck = &fsckRecordFile{OK: record.FsckOK}
-	}
-	if !record.LastSuccessAt.IsZero() {
-		last := record.LastSuccessAt.UTC()
-		raw.LastSuccessAt = &last
-	}
-	data, err := json.MarshalIndent(raw, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode maintenance record: %w", err)
-	}
-	return writeFileAtomic(filepath.Join(gitDir, domain.MaintenanceRecordFile), append(data, '\n'))
-}
-
-// writeFileAtomic writes data to a temp file next to path, fsyncs it and
-// renames it over path, so readers never observe a torn file.
-//
-// Guarantees: path holds data, with mode 0600 (os.CreateTemp's, whatever the
-// old file had), or keeps its old content; the temp file
-// (".<name>.<random>.tmp") never stays behind on failure; the rename is
-// flushed to disk on a best-effort basis (syncDir).
-// Errors: "create temp file: <cause>"; "write <name>: ", "sync <name>: ",
-// "close <name>: " and "replace <name>: ", each with its cause, where name
-// is the base name of path.
-//
-// Time: O(s) | Space: O(1), where s is len(data).
-func writeFileAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync %s: %w", filepath.Base(path), err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", filepath.Base(path), err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("replace %s: %w", filepath.Base(path), err)
-	}
-	committed = true
-	syncDir(dir)
-	return nil
-}
-
-// requireGitDir finds the git directory of repoPath (repoPath itself, or
-// its .git) and checks that it is a repository. Maintenance must never fall
-// back to git's discovery, which would silently operate on an enclosing
-// repository.
-//
-// Guarantees: the result holds a HEAD file and an objects directory; it is
-// resolveGitDir's, spelled as repoPath is.
-// Errors: "repository path is required" for a blank path (white space only,
-// as strings.TrimSpace defines it); "<repoPath> is not a git repository"
-// otherwise. Neither wraps a sentinel: unlike the handle cache's error, the
-// last one matches nothing (TestCharacterizationMissingRepositoryErrors).
-//
-// Time: O(l) | Space: O(l), where l is len(repoPath): three stats.
-func requireGitDir(repoPath string) (string, error) {
-	if strings.TrimSpace(repoPath) == "" {
-		return "", errors.New("repository path is required")
-	}
-	gitDir := resolveGitDir(repoPath)
-	headInfo, headErr := os.Stat(filepath.Join(gitDir, "HEAD"))
-	objectsInfo, objectsErr := os.Stat(filepath.Join(gitDir, "objects"))
-	if headErr != nil || objectsErr != nil || headInfo.IsDir() || !objectsInfo.IsDir() {
-		return "", fmt.Errorf("%s is not a git repository", repoPath)
-	}
-	return gitDir, nil
 }
 
 // objectStats walks objects/ of the git directory gitDir like `git
@@ -700,116 +531,6 @@ func packIndexObjectCount(path string) (int64, error) {
 	return int64(binary.BigEndian.Uint32(count[:])), nil
 }
 
-// isHexString reports whether value is a non-empty run of lower-case hex
-// digits, the alphabet git names objects with on disk.
-//
-// Time: O(n) | Space: O(1), where n is len(value).
-func isHexString(value string) bool {
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return value != ""
-}
-
-// gitEnvRedirects are variables that would point git at another repository,
-// object store or index than the one maintenance was asked to work on.
-// Read-only.
-var gitEnvRedirects = []string{
-	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
-}
-
-// maintenanceGitEnv returns the environment of this process for the git that
-// maintenance runs: without the gitEnvRedirects (matched in any case, as
-// Windows names variables) and with GIT_TERMINAL_PROMPT=0 in place of the
-// value it had, so git works on the repository it was given and never waits
-// for a terminal.
-//
-// Time: O(v·r) | Space: O(v), where v is the number of variables and r is
-// len(gitEnvRedirects).
-func maintenanceGitEnv() []string {
-	env := os.Environ()
-	kept := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		name, _, _ := strings.Cut(kv, "=")
-		redirects := slices.ContainsFunc(gitEnvRedirects, func(v string) bool { return strings.EqualFold(name, v) })
-		if !redirects && name != "GIT_TERMINAL_PROMPT" {
-			kept = append(kept, kv)
-		}
-	}
-	return append(kept, "GIT_TERMINAL_PROMPT=0")
-}
-
-// runRepoGit runs git against exactly one repository with its output
-// captured. Maintenance must never write to this process's stdout (the serve
-// protocol stream) nor wait for a terminal prompt, so stdin is empty and both
-// streams are buffered. The combined output is returned for diagnostics.
-//
-// Requires: args[0] is the git command; errors name it. repoPath is
-// absolute, as the composition root binds a Maintainer: git reads
-// --git-dir after -C, so a relative path would name the git directory twice
-// over.
-// Guarantees: git runs with -C <repoPath> --git-dir=<git dir> and
-// maintenanceGitEnv, so neither discovery nor the environment can point it
-// at another repository; the output, also returned with an error, is stdout
-// and stderr, each trimmed, joined by a newline and trimmed again.
-// Errors: requireGitDir's; "git <cmd>: <ctx.Err()>" when ctx ended, which
-// killed git; otherwise gitFailure's "git <cmd>: <cause>: <stderr>", with
-// stderr cut at maxFsckOutput.
-// Concurrency: no shared state; git has exited when it returns.
-//
-// Time: O(g) | Space: O(e), where g is the work of the git command and e the
-// size of its output.
-func runRepoGit(ctx context.Context, repoPath string, args ...string) (string, error) {
-	gitDir, err := requireGitDir(repoPath)
-	if err != nil {
-		return "", err
-	}
-	full := append([]string{"-C", repoPath, "--git-dir=" + gitDir}, args...)
-	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = maintenanceGitEnv()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	output := strings.TrimSpace(strings.TrimSpace(stdout.String()) + "\n" + strings.TrimSpace(stderr.String()))
-	if runErr == nil {
-		return output, nil
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return output, fmt.Errorf("git %s: %w", args[0], ctxErr)
-	}
-	return output, gitFailure("git "+args[0], runErr, truncateOutput(stderr.String(), maxFsckOutput))
-}
-
-// gitFailure is the error of a git command that failed with err: label, err
-// wrapped, and what git wrote on stderr when it wrote anything, so that the
-// user reads git's own diagnosis.
-//
-// Time: O(e) | Space: O(e), where e is len(stderr).
-func gitFailure(label string, err error, stderr string) error {
-	if msg := strings.TrimSpace(stderr); msg != "" {
-		return fmt.Errorf("%s: %w: %s", label, err, msg)
-	}
-	return fmt.Errorf("%s: %w", label, err)
-}
-
-// truncateOutput trims value and cuts what is left after limit bytes,
-// marking the cut with "...(truncated)". The cut may split a multi-byte
-// character.
-//
-// Time: O(n) | Space: O(limit), where n is len(value).
-func truncateOutput(value string, limit int) string {
-	value = strings.TrimSpace(value)
-	if len(value) <= limit {
-		return value
-	}
-	return value[:limit] + "...(truncated)"
-}
-
 // gitVersion is the version of the installed git: the numbers the repack
 // strategies depend on, and the version as `git version` wrote it.
 type gitVersion struct {
@@ -837,7 +558,9 @@ func (v gitVersion) String() string {
 //
 // Errors: "maintenance requires the git CLI: <cause>", wrapping
 // exec.ErrNotFound, when git is not on PATH; "git version: <cause>:
-// <stderr>"; parseGitVersion's.
+// <stderr>", which ends with ": " when git wrote nothing (the text this
+// call always had); "git version: <ctx.Err()>" when ctx ended git while it
+// ran; parseGitVersion's.
 // Concurrency: holds rt.versionCache's lock while git runs, so concurrent
 // first calls run git once and wait for its answer.
 //
@@ -848,18 +571,22 @@ func (rt *Runtime) detectGitVersion(ctx context.Context) (gitVersion, error) {
 	if rt.versionCache.version != nil {
 		return *rt.versionCache.version, nil
 	}
-	cmd := exec.CommandContext(ctx, "git", "version")
-	cmd.Env = maintenanceGitEnv()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			return gitVersion{}, fmt.Errorf("maintenance requires the git CLI: %w", err)
-		}
-		return gitVersion{}, fmt.Errorf("git version: %w: %s", err, strings.TrimSpace(stderr.String()))
+	// A context that ended before git starts reads as any other failure to
+	// run it did, trailing colon included.
+	started := ctx.Err() == nil
+	out, err := rt.runGit(ctx, gitCall{}, "version")
+	// The cause without the runner's label and wording: this call worded
+	// its errors itself, and their texts stay.
+	switch cause := errors.Unwrap(err); {
+	case err == nil:
+	case errors.Is(cause, exec.ErrNotFound):
+		return gitVersion{}, fmt.Errorf("maintenance requires the git CLI: %w", cause)
+	case started && ctx.Err() != nil:
+		return gitVersion{}, err
+	default:
+		return gitVersion{}, fmt.Errorf("git version: %w: %s", cause, strings.TrimSpace(out.stderr))
 	}
-	version, err := parseGitVersion(stdout.String())
+	version, err := parseGitVersion(out.stdout)
 	if err != nil {
 		return gitVersion{}, err
 	}

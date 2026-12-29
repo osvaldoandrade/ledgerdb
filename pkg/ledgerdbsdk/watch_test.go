@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -156,5 +157,124 @@ func TestConcurrentWatchControlIsRaceFree(t *testing.T) {
 	}
 	if err := watchReturnsWithin(t, "Close", client.Close); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestCloseLeavesNoWatchBehind races Close against StartIndexWatch, forty
+// times on one client whose sidecar is opened again for each round.
+// Whichever comes first, once both have returned no watch may be left: the
+// start that follows must find the sidecar closed (ErrIndexNotOpen), not a
+// watch running (ErrWatchRunning), and there is no channel to read.
+//
+// A Close that stopped the watch first and took the sidecar afterwards left
+// a gap in which a start still found the sidecar: its watch was neither
+// stopped nor seen by Close, and went on syncing a closed database (38 of
+// 40 closes in the review that reported it).
+func TestCloseLeavesNoWatchBehind(t *testing.T) {
+	client := openWatchTestClient(t)
+	defer func() { _ = client.Close() }()
+	ctx := context.Background()
+
+	for round := 0; round < 40; round++ {
+		if err := client.OpenIndex(ctx); err != nil {
+			t.Fatalf("round %d: OpenIndex: %v", round, err)
+		}
+		begin := make(chan struct{})
+		var closeErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-begin
+			_ = client.StartIndexWatch(ctx) // starts a watch, or finds the sidecar closed
+		}()
+		go func() {
+			defer wg.Done()
+			<-begin
+			closeErr = client.Close()
+		}()
+		close(begin)
+		if err := watchReturnsWithin(t, "Close racing StartIndexWatch", func() error { wg.Wait(); return closeErr }); err != nil {
+			t.Fatalf("round %d: Close: %v", round, err)
+		}
+
+		if err := client.StartIndexWatch(ctx); err != ErrIndexNotOpen {
+			t.Fatalf("round %d: StartIndexWatch after Close = %v, want ErrIndexNotOpen: a watch outlived Close", round, err)
+		}
+		if results, errs := client.WatchResults(), client.WatchErrors(); results != nil || errs != nil {
+			t.Fatalf("round %d: the client still has a watch after Close", round)
+		}
+	}
+}
+
+// TestEveryStopperWaitsForTheEndOfTheLoop stops one watch from four
+// goroutines at once, three StopIndexWatch and one Close, while its sync
+// takes its time to end after the cancellation, as a sync in the middle of
+// a SQLite transaction does. None of them may return before the loop has
+// ended, and while they wait no second loop may start next to it. Once the
+// sync ends they all return, and the watch is gone.
+//
+// A stopper that took the watch off the client before waiting left the
+// others nothing to wait for: they returned at once, with the loop still
+// running, and a start then ran a second loop on the same sidecar.
+func TestEveryStopperWaitsForTheEndOfTheLoop(t *testing.T) {
+	client := openWatchTestClient(t)
+
+	// The watch of the client, as StartIndexWatch makes it, around a sync
+	// the test controls: it lasts until the test releases it, also after
+	// its context has ended.
+	release := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	w := newWatchState(cancel)
+	schedule := watchLoopConfig{interval: time.Millisecond}
+	go w.run(ctx, schedule.loop(func(ctx context.Context) (indexapp.SyncResult, error) {
+		<-ctx.Done()
+		<-release
+		return indexapp.SyncResult{}, ctx.Err()
+	}), schedule.emit, schedule.onlyChanges)
+	client.watchMu.Lock()
+	client.watch = w
+	client.watchMu.Unlock()
+
+	stoppers := []func() error{client.StopIndexWatch, client.StopIndexWatch, client.Close, client.StopIndexWatch}
+	returned := make(chan int, len(stoppers))
+	for i, stop := range stoppers {
+		go func() {
+			_ = stop()
+			returned <- i
+		}()
+	}
+	select {
+	case <-ctx.Done(): // a stopper has canceled the loop: the watch is stopping
+	case <-time.After(watchTestTimeout):
+		close(release)
+		t.Fatal("no stopper canceled the watch")
+	}
+	if err := client.StartIndexWatch(context.Background()); !errors.Is(err, ErrWatchRunning) {
+		close(release)
+		t.Fatalf("StartIndexWatch while the watch is stopping = %v, want ErrWatchRunning: its loop has not ended", err)
+	}
+	select {
+	case i := <-returned:
+		close(release)
+		t.Fatalf("stopper %d returned while the loop of the watch was still running", i)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+	for range stoppers {
+		select {
+		case <-returned:
+		case <-time.After(watchTestTimeout):
+			t.Fatal("a stopper did not return after the loop ended")
+		}
+	}
+	select {
+	case <-w.done:
+	default:
+		t.Fatal("the stoppers returned before the loop ended")
+	}
+	if results := client.WatchResults(); results != nil {
+		t.Fatal("the client still has the watch after it was stopped")
 	}
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strconv"
@@ -14,6 +15,14 @@ import (
 // estimate the chain depths, so that a large collection costs at most this
 // many stream reads.
 const statsSampleStreams = 256
+
+// StatsReader is what `stats` calls on its use case, which is bound to the
+// repository of the invocation. statsapp.Service implements it.
+type StatsReader interface {
+	// Stats sums up the repository: disk use, objects, manifest and, per
+	// collection, documents and sampled chain depths.
+	Stats(ctx context.Context, opts statsapp.Options) (statsapp.Result, error)
+}
 
 // newStatsCmd builds `stats`, which sums up the repository
 // (statsapp.Service.Stats): disk use, git objects, the manifest, per

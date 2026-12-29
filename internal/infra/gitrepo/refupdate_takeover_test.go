@@ -1,0 +1,271 @@
+package gitrepo
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5/plumbing"
+)
+
+// TestStaleRefLockIsTakenOverByOneWriter leaves the lock of a crashed writer
+// on main and lets eight writers compare-and-swap main at once, as the
+// writers of a database do when they all retry after a crash: exactly one
+// must win, and main must hold the winner's value.
+//
+// Taking a stale lock over used to be a stat, a remove and a create, which
+// two writers could interleave: the second removed the lock the first had
+// just created in its place, both passed their comparison, and the first
+// then renamed the second's lock file over the ref. One of them reported
+// success with a value main did not hold, and the other failed although its
+// value was the one published. The interleaving needs the writers to meet
+// within microseconds, so the scenario runs many times.
+func TestStaleRefLockIsTakenOverByOneWriter(t *testing.T) {
+	t.Parallel()
+	const rounds, writers = 400, 8
+	name := plumbing.ReferenceName(mainRefName)
+	dir := newBareRepo(t)
+	lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
+	// The value writer i gives main in a round: no two are alike.
+	next := func(round, i int) plumbing.Hash { return plumbing.NewHash(fmt.Sprintf("%039x%x", round+1, i+1)) }
+	current := plumbing.ZeroHash
+	for round := 0; round < rounds; round++ {
+		if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		crashed := time.Now().Add(-2 * staleRefLockAge)
+		if err := os.Chtimes(lockPath, crashed, crashed); err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		errs := make([]error, writers)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[i] = testRuntime.updateRefCAS(dir, refUpdate{Name: name, Expected: current, Next: next(round, i), NoSync: true})
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		winner := -1
+		for i, err := range errs {
+			switch {
+			case err == nil && winner >= 0:
+				t.Fatalf("round %d: writers %d and %d both moved main", round, winner, i)
+			case err == nil:
+				winner = i
+			case !errors.Is(err, errRefChanged):
+				t.Fatalf("round %d: writer %d failed with an error it would not retry: %v", round, i, err)
+			}
+		}
+		if winner < 0 {
+			t.Fatalf("round %d: no writer moved main: %v", round, errs)
+		}
+		if got, err := readRefValue(dir, name); err != nil || got != next(round, winner) {
+			t.Fatalf("round %d: main holds %s (%v), want %s, the value of the writer that won", round, got, err, next(round, winner))
+		}
+		if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("round %d: a lock was left on main: %v", round, err)
+		}
+		current = next(round, winner)
+	}
+	// The lock that serializes takeovers is outside refs/, where git reads
+	// every file as a ref; it stays, empty, like the repository lock.
+	if info, err := os.Stat(filepath.Join(dir, refTakeoverLockFile)); err != nil || info.Size() != 0 {
+		t.Fatalf("the takeover lock file: %v", err)
+	}
+}
+
+// TestStaleRefLockTakeoverIsExclusive pins the two rules that make a
+// takeover safe, each of which the race above depends on but meets only by
+// chance:
+//
+//   - one taker at a time: while another writer holds the takeover lock, an
+//     update that finds a stale ref lock does not remove it and reports the
+//     ref as locked, to be retried;
+//   - a taker removes the lock it found stale and no other: when that lock
+//     was taken over and replaced by a live one since it looked, it removes
+//     nothing.
+func TestStaleRefLockTakeoverIsExclusive(t *testing.T) {
+	t.Parallel()
+	dir := newBareRepo(t)
+	name := plumbing.ReferenceName(mainRefName)
+	lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
+	if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crashed := time.Now().Add(-2 * staleRefLockAge)
+	if err := os.Chtimes(lockPath, crashed, crashed); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Another writer is taking a lock over.
+	other, err := os.OpenFile(filepath.Join(dir, refTakeoverLockFile), os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	if taken, err := tryLockFile(other, true); err != nil || !taken {
+		t.Fatalf("take the takeover lock: %v, %v", taken, err)
+	}
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Next: hashOf(1), NoSync: true}); !errors.Is(err, errRefLocked) {
+		t.Fatalf("update while another writer takes the stale lock over: %v; want errRefLocked", err)
+	}
+	if now, err := os.Stat(lockPath); err != nil || !os.SameFile(stale, now) {
+		t.Fatalf("the stale lock was removed while another writer held the takeover lock (%v)", err)
+	}
+	if err := unlockFile(other); err != nil {
+		t.Fatal(err)
+	}
+
+	// The takeover is free again: one writer takes the stale lock over and
+	// moves the ref, and the next one holds a lock of its own.
+	if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Next: hashOf(1), NoSync: true}); err != nil {
+		t.Fatalf("update over a stale lock: %v", err)
+	}
+	live, err := beginRefUpdate(dir, refUpdate{Name: name, Expected: hashOf(1), Next: hashOf(2), NoSync: true}, platformDurabilityOps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A writer that had found the first lock stale gets to its takeover
+	// only now: the lock at the path is no longer the one it found.
+	if takeOverRefLock(dir, lockPath, stale) {
+		t.Fatal("a taker may create its lock although the lock it found stale was replaced by a live one")
+	}
+	if got, err := os.ReadFile(lockPath); err != nil || string(got) != hashOf(2).String()+"\n" {
+		t.Fatalf("the live lock after the late takeover: %q, %v; want it untouched", got, err)
+	}
+	if err := live.commit(); err != nil {
+		t.Fatalf("commit of the writer whose lock was live: %v", err)
+	}
+}
+
+// TestRefUpdateLeavesALockThatIsNoLongerItsOwn replays what follows a
+// takeover of a writer that was slow, not dead: its lock went stale while
+// it still ran, another writer took it over and moved the ref, and a third
+// one now holds a lock of its own at the same path. The slow writer must
+// then neither rename that file over the ref (publishing a value it never
+// compared) nor remove it (letting a fourth writer in while the third still
+// believes it holds the ref): its commit fails as a lost compare-and-swap,
+// which its caller retries on the ref as it is now, and its abort leaves
+// the file alone.
+func TestRefUpdateLeavesALockThatIsNoLongerItsOwn(t *testing.T) {
+	t.Parallel()
+	name := plumbing.ReferenceName(mainRefName)
+	for _, end := range []string{"commit", "abort"} {
+		t.Run(end, func(t *testing.T) {
+			t.Parallel()
+			dir := newBareRepo(t)
+			lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
+			slow, err := beginRefUpdate(dir, refUpdate{Name: name, Next: hashOf(1), NoSync: true}, platformDurabilityOps, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The writer stalls for a minute: its lock looks abandoned.
+			stalled := time.Now().Add(-time.Minute)
+			if err := os.Chtimes(lockPath, stalled, stalled); err != nil {
+				t.Fatal(err)
+			}
+			slow.begun = stalled.UnixNano()
+
+			if err := testRuntime.updateRefCAS(dir, refUpdate{Name: name, Next: hashOf(2), NoSync: true}); err != nil {
+				t.Fatalf("the writer that takes the stale lock over: %v", err)
+			}
+			live, err := beginRefUpdate(dir, refUpdate{Name: name, Expected: hashOf(2), Next: hashOf(3), NoSync: true}, platformDurabilityOps, nil)
+			if err != nil {
+				t.Fatalf("the writer that holds the ref now: %v", err)
+			}
+
+			if end == "commit" {
+				err := slow.commit()
+				if !errors.Is(err, errRefLockLost) || !errors.Is(err, errRefChanged) {
+					t.Fatalf("commit of the writer that lost its lock: %v; want errRefLockLost, which a writer retries", err)
+				}
+			}
+			slow.abort()
+			if got, err := readRefValue(dir, name); err != nil || got != hashOf(2) {
+				t.Fatalf("main holds %s (%v) after the slow writer ended, want %s", got, err, hashOf(2))
+			}
+			if got, err := os.ReadFile(lockPath); err != nil || string(got) != hashOf(3).String()+"\n" {
+				t.Fatalf("the lock of the writer that holds the ref: %q, %v; want it untouched", got, err)
+			}
+			if err := live.commit(); err != nil {
+				t.Fatalf("commit of the writer that holds the ref: %v", err)
+			}
+			if got, err := readRefValue(dir, name); err != nil || got != hashOf(3) {
+				t.Fatalf("main holds %s (%v), want %s", got, err, hashOf(3))
+			}
+		})
+	}
+}
+
+// TestRefUpdateKnowsAClosedLockByItsContent checks the identity an update
+// falls back on where it cannot hold its lock file open (Windows, see
+// keepsRefLockOpen): the file at the lock's path is the update's own while
+// it holds exactly the value the update wrote, and no longer once another
+// writer's value, a lock not written yet, or nothing sits there.
+func TestRefUpdateKnowsAClosedLockByItsContent(t *testing.T) {
+	t.Parallel()
+	dir := newBareRepo(t)
+	name := plumbing.ReferenceName(mainRefName)
+	lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
+	txn, err := beginRefUpdate(dir, refUpdate{Name: name, Next: hashOf(1), NoSync: true}, platformDurabilityOps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txn.abort()
+	if !txn.ownsLock(nil) {
+		t.Fatal("the lock as the update wrote it does not pass for its own")
+	}
+	for what, content := range map[string]string{
+		"another writer's value": hashOf(2).String() + "\n",
+		"a lock not written yet": "",
+	} {
+		if err := os.WriteFile(lockPath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if txn.ownsLock(nil) {
+			t.Fatalf("a file that holds %s passes for the update's lock", what)
+		}
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if txn.ownsLock(nil) {
+		t.Fatal("a path that names nothing passes for the update's lock")
+	}
+}
+
+// TestRefUpdateWithAnOldLockOfItsOwnStillCommits checks the other side of
+// the identity check: an update that took long, but whose lock nobody
+// touched, still moves the ref. The check compares files; it does not time
+// the update out.
+func TestRefUpdateWithAnOldLockOfItsOwnStillCommits(t *testing.T) {
+	t.Parallel()
+	dir := newBareRepo(t)
+	name := plumbing.ReferenceName(mainRefName)
+	txn, err := beginRefUpdate(dir, refUpdate{Name: name, Next: hashOf(1), NoSync: true}, platformDurabilityOps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn.begun = time.Now().Add(-time.Hour).UnixNano()
+	if err := txn.commit(); err != nil {
+		t.Fatalf("commit of a slow update whose lock is its own: %v", err)
+	}
+	if got, err := readRefValue(dir, name); err != nil || got != hashOf(1) {
+		t.Fatalf("main holds %s (%v), want %s", got, err, hashOf(1))
+	}
+}

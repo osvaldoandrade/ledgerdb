@@ -23,18 +23,18 @@ import (
 // packedRepoForGoGit writes three documents (three packs) and returns the
 // repository, its pack directory and the commit main points at.
 //
-// It also returns the relaxed store of testRuntime that wrote them, for
-// later writes. It calls requireGit, so the test is skipped without git and
-// runs git isolated from the developer's configuration. Fails the test with
-// t.Fatalf when a write fails or main cannot be read.
+// It also returns the relaxed store that wrote them, for later writes, and
+// its runtime, the test's own: it calls requireGit, so the test is skipped
+// without git and runs git isolated from the developer's configuration.
+// Fails the test with t.Fatalf when a write fails or main cannot be read.
 //
 // Time: O(w) | Space: O(1), where w is the cost of the three writes.
-func packedRepoForGoGit(t *testing.T) (*Store, string, string, plumbing.Hash) {
+func packedRepoForGoGit(t *testing.T) (*Runtime, *Store, string, string, plumbing.Hash) {
 	t.Helper()
-	requireGit(t)
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -43,18 +43,18 @@ func packedRepoForGoGit(t *testing.T) (*Store, string, string, plumbing.Hash) {
 	if err != nil || head.IsZero() {
 		t.Fatalf("main = %v, %v", head, err)
 	}
-	return store, repoDir, filepath.Join(repoDir, "objects", "pack"), head
+	return rt, store, repoDir, filepath.Join(repoDir, "objects", "pack"), head
 }
 
 // goGitOnly makes handles opened by the test read every object through
 // go-git, the path the direct pack reader falls back to.
 //
-// It turns testRuntime's goGitOnly switch on for the rest of the test and
-// off at cleanup; only handles opened afterwards are affected.
-func goGitOnly(t *testing.T) {
+// It turns rt's goGitOnly switch on for the rest of the test and off at
+// cleanup; only handles opened afterwards are affected.
+func goGitOnly(t *testing.T, rt *Runtime) {
 	t.Helper()
-	testRuntime.hooks.goGitOnly = true
-	t.Cleanup(func() { testRuntime.hooks.goGitOnly = false })
+	rt.hooks.goGitOnly = true
+	t.Cleanup(func() { rt.hooks.goGitOnly = false })
 }
 
 // TestGoGitIgnoresPackWithoutIndex leaves a pack file without its index, as
@@ -63,7 +63,8 @@ func goGitOnly(t *testing.T) {
 // it listed, so every packed read failed with "packfile not found", although
 // the object it looked for was in another, complete pack.
 func TestGoGitIgnoresPackWithoutIndex(t *testing.T) {
-	_, repoDir, packDir, head := packedRepoForGoGit(t)
+	t.Parallel()
+	rt, _, repoDir, packDir, head := packedRepoForGoGit(t)
 	packs, err := listPacks(packDir)
 	if err != nil || len(packs) != 3 {
 		t.Fatalf("listPacks = %d, %v", len(packs), err)
@@ -90,9 +91,9 @@ func TestGoGitIgnoresPackWithoutIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	goGitOnly(t)
-	simulateIndependentProcesses(t)
-	repo, release, err := testRuntime.acquireRepo(repoDir)
+	goGitOnly(t, rt)
+	simulateIndependentProcesses(t, rt)
+	repo, release, err := rt.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,8 @@ func TestGoGitIgnoresPackWithoutIndex(t *testing.T) {
 // retry failed with "packfile not found", although the object never left
 // the repository.
 func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
-	store, repoDir, packDir, head := packedRepoForGoGit(t)
+	t.Parallel()
+	rt, store, repoDir, packDir, head := packedRepoForGoGit(t)
 	ctx := context.Background()
 	// compact writes one more document (so the merged pack gets a new name)
 	// and merges every pack into one, deleting the others.
@@ -122,17 +124,17 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 		if _, err := mergePacks(repoDir, packs, false, platformDurabilityOps); err != nil {
 			t.Fatal(err)
 		}
-		if removed := testRuntime.removePacks(packs); removed != len(packs) {
+		if removed := rt.removePacks(packs); removed != len(packs) {
 			t.Fatalf("removed %d of %d packs", removed, len(packs))
 		}
 	}
 
-	goGitOnly(t)
+	goGitOnly(t, rt)
 	repo, err := openStableRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := testRuntime.installReindexingStorage(repo)
+	s := rt.installReindexingStorage(repo)
 	if s == nil || s.packs != nil {
 		t.Fatalf("storage %T does not read through go-git only", repo.Storer)
 	}
@@ -146,7 +148,7 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 	compact("first")
 
 	retries := 0
-	testRuntime.hooks.goGitRetry = func() {
+	rt.hooks.goGitRetry = func() {
 		retries++
 		if retries > 1 {
 			return
@@ -159,7 +161,7 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 		closePackDescriptors(repo)
 		compact("second")
 	}
-	t.Cleanup(func() { testRuntime.hooks.goGitRetry = nil })
+	t.Cleanup(func() { rt.hooks.goGitRetry = nil })
 
 	if _, err := s.EncodedObject(plumbing.CommitObject, head); err != nil {
 		t.Fatalf("lookup across two compactions: %v (after %d retries)", err, retries)
@@ -169,27 +171,27 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 	}
 }
 
-// failRemovals makes testRuntime fail to delete every pack file fail
-// selects, as if another process had it open.
+// failRemovals makes rt fail to delete every pack file fail selects, as if
+// another process had it open.
 //
-// It sets testRuntime's removePackFile hook, which removePackFile consults
-// before every deletion of a pack file (by removePack and by
-// removeOrphanPacks), until the test ends; the files fail does not select
-// are deleted as usual. The error stands for Windows refusing to delete a
-// file that another process has open. A test may also clear the hook itself
-// to let the other process "close" the file.
+// It sets rt's removePackFile hook, which removePackFile consults before
+// every deletion of a pack file (by removePack and by removeOrphanPacks),
+// until the test ends; the files fail does not select are deleted as usual.
+// The error stands for Windows refusing to delete a file that another
+// process has open. A test may also clear the hook itself to let the other
+// process "close" the file.
 //
 // Time: O(1) | Space: O(1); the hook adds a call of fail to each deletion.
-func failRemovals(t *testing.T, fail func(path string) bool) {
+func failRemovals(t *testing.T, rt *Runtime, fail func(path string) bool) {
 	t.Helper()
 	openElsewhere := errors.New("the file is open in another process")
-	testRuntime.hooks.removePackFile = func(path string) error {
+	rt.hooks.removePackFile = func(path string) error {
 		if fail(path) {
 			return &os.PathError{Op: "remove", Path: path, Err: openElsewhere}
 		}
 		return nil
 	}
-	t.Cleanup(func() { testRuntime.hooks.removePackFile = nil })
+	t.Cleanup(func() { rt.hooks.removePackFile = nil })
 }
 
 // TestRemovePacksKeepsPackWhosePackFileStays deletes three packs while files
@@ -214,7 +216,7 @@ func TestRemovePacksKeepsPackWhosePackFileStays(t *testing.T) {
 		packs = append(packs, packOnDisk{base: base})
 	}
 	heldPack, heldIdx := packs[0].base+".pack", packs[1].base+".idx"
-	failRemovals(t, func(path string) bool { return path == heldPack || path == heldIdx })
+	failRemovals(t, testRuntime, func(path string) bool { return path == heldPack || path == heldIdx })
 
 	if removed := testRuntime.removePacks(packs); removed != 2 {
 		t.Fatalf("removePacks = %d, want 2", removed)
@@ -239,10 +241,11 @@ func TestRemovePacksKeepsPackWhosePackFileStays(t *testing.T) {
 // Compaction must keep that pack complete, and a later compaction must merge
 // it again and delete it.
 func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	store := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +256,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 		ids = append(ids, id+"-0")
 	}
 	held := "" // the pack whose .pack file compaction cannot delete
-	failRemovals(t, func(path string) bool {
+	failRemovals(t, rt, func(path string) bool {
 		if held == "" && strings.HasSuffix(path, ".pack") {
 			held = strings.TrimSuffix(path, ".pack")
 		}
@@ -283,11 +286,11 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	if !listed {
 		t.Fatalf("compaction no longer lists %s", filepath.Base(held))
 	}
-	gitFsck(t, repoDir, "--full", "--strict")
+	gitFsck(t, rt, repoDir, "--full", "--strict")
 
 	// The other process closed the file: a later compaction merges the pack
 	// again and deletes it.
-	testRuntime.hooks.removePackFile = nil
+	rt.hooks.removePackFile = nil
 	gone := func(path string) bool {
 		_, err := os.Stat(path)
 		return errors.Is(err, os.ErrNotExist)
@@ -298,8 +301,8 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	if !gone(held+".pack") || !gone(held+".idx") {
 		t.Fatalf("no later compaction deleted %s", filepath.Base(held))
 	}
-	gitFsck(t, repoDir, "--full", "--strict")
-	testRuntime.invalidateRepo(repoDir)
+	gitFsck(t, rt, repoDir, "--full", "--strict")
+	rt.invalidateRepo(repoDir)
 	for _, id := range ids {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "users", id)
 		if head, err := store.LoadStreamHead(ctx, stream); err != nil || head == "" {
@@ -317,15 +320,16 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 // index or one with a .keep (its pack may still be being written), a
 // temporary file or another name.
 func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore(repoDir)
+	store := rt.NewStore(repoDir, StoreOptions{})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
 	docs := maintTestWriteDocs(t, store, "orphans", 0, 30)
-	service := maintenanceapp.NewRunService(repoDir, maintenanceapp.RunPorts{Repo: testRuntime.NewMaintainer(repoDir), Clock: platform.RealClock{}})
+	service := maintenanceapp.NewRunService(repoDir, maintenanceapp.RunPorts{Repo: rt.NewMaintainer(repoDir), Clock: platform.RealClock{}})
 	// A first run consolidates the packs: the run under test has nothing to
 	// repack, so every file it removes is one it found without an index.
 	if result, err := service.Run(ctx, maintenanceapp.RunOptions{}); err != nil || result.OrphanPacksRemoved != 0 {
@@ -398,8 +402,8 @@ func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 		repack.Detail != result.Strategy+"; removed 2 pack files and indexes left without their counterpart" {
 		t.Fatalf("unexpected repack step %+v", repack)
 	}
-	gitFsck(t, repoDir, "--full")
-	maintTestReadViaCache(t, repoDir, docs)
+	gitFsck(t, rt, repoDir, "--full")
+	maintTestReadViaCache(t, rt, repoDir, docs)
 }
 
 // TestRemoveOrphanPacksRetriesWhatItCannotDelete fails the deletion of a pack
@@ -419,7 +423,7 @@ func TestRemoveOrphanPacksRetriesWhatItCannotDelete(t *testing.T) {
 		setModTime(t, path, time.Now().Add(-2*time.Hour))
 	}
 	cutoff := time.Now().Add(-time.Hour)
-	failRemovals(t, func(string) bool { return true })
+	failRemovals(t, testRuntime, func(string) bool { return true })
 	if removed, err := testRuntime.removeOrphanPacks(packDir, cutoff); err != nil || removed != 0 {
 		t.Fatalf("removeOrphanPacks = %d, %v while no file can be deleted", removed, err)
 	}

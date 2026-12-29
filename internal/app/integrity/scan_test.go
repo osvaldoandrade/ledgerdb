@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -112,10 +113,11 @@ type streamBuilder struct {
 	last  domain.Transaction
 }
 
-// newStreamBuilder returns a builder of the empty stream of document docID,
-// at the flat path documents/users/DOC_<docID>.
+// newStreamBuilder returns a builder of the empty stream of document docID
+// of "users", at its path in the flat layout (domain.StreamPath): a verify
+// reports a stream filed under any other name as a stream_mismatch.
 func newStreamBuilder(t *testing.T, docID string) *streamBuilder {
-	return &streamBuilder{t: t, path: "documents/users/DOC_" + docID, docID: docID, ts: 1_700_000_000_000_000_000}
+	return &streamBuilder{t: t, path: domain.StreamPath(domain.StreamLayoutFlat, "users", docID), docID: docID, ts: 1_700_000_000_000_000_000}
 }
 
 // add completes tx with the next id and timestamp, the document and the
@@ -182,7 +184,7 @@ func (b *streamBuilder) data(state *domain.Transaction) StreamData {
 		if err != nil {
 			b.t.Fatalf("encode state: %v", err)
 		}
-		data.State = &chain.TxBlob{Path: "state/users/DOC_" + b.docID + "/tx/current.txpb", Bytes: encoded}
+		data.State = &chain.TxBlob{Path: statePathOf(b.path) + "/tx/current.txpb", Bytes: encoded}
 	}
 	return data
 }
@@ -222,15 +224,20 @@ func TestVerifyScannerReportsIssuesInPathOrder(t *testing.T) {
 	store := &scanStore{commit: "c1"}
 	var want []string
 	for i := 0; i < 60; i++ {
-		b := newStreamBuilder(t, fmt.Sprintf("%03d", 59-i)) // delivered in reverse path order
+		b := newStreamBuilder(t, fmt.Sprintf("%03d", i))
 		b.put(`{"a":1}`).patch(`[{"op":"replace","path":"/a","value":2}]`)
 		data := b.data(nil)
 		if i%7 == 0 {
 			data.Txs = data.Txs[1:] // drop the parent: chain_invalid
-			want = append([]string{data.Path + ":" + chain.IssueChain}, want...)
+			want = append(want, data.Path+":"+chain.IssueChain)
 		}
 		store.streams = append(store.streams, data)
 	}
+	// A stream is named by the hash of its document, so the order of the
+	// paths is not that of the document ids: the streams are delivered in
+	// reverse path order, and the issues expected in path order.
+	slices.SortFunc(store.streams, func(a, b StreamData) int { return strings.Compare(b.Path, a.Path) })
+	slices.Sort(want)
 
 	result, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Workers: 8})
 	if err != nil {
@@ -487,6 +494,32 @@ func TestVerifyOptionValidation(t *testing.T) {
 	}
 }
 
+// TestVerifyOptionsValidate checks the rule the CLI asks the options for
+// instead of writing it again: Incremental together with a Since that is not
+// blank is ErrConflictingOptions itself, and every other combination passes,
+// a blank Since and a negative number of workers included (Verify reads
+// those as no commit and as GOMAXPROCS).
+func TestVerifyOptionsValidate(t *testing.T) {
+	for _, since := range []string{"c1", " c1 ", "refs/heads/main"} {
+		if err := (VerifyOptions{Incremental: true, Since: since}).Validate(); err != ErrConflictingOptions {
+			t.Errorf("Incremental with Since %q: Validate() = %v, want ErrConflictingOptions itself", since, err)
+		}
+	}
+	for _, opts := range []VerifyOptions{
+		{},
+		{Deep: true},
+		{Incremental: true},
+		{Incremental: true, Deep: true, Since: " \t"},
+		{Since: "c1"},
+		{Since: "c1", Deep: true, Workers: 4},
+		{Workers: -1},
+	} {
+		if err := opts.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v, want nil", opts, err)
+		}
+	}
+}
+
 // TestVerifyChecksOptionsBeforeTheRepositoryPath checks the order of the
 // errors of a verify that cannot start: Incremental with Since is
 // ErrConflictingOptions even from a service bound to a blank path, and
@@ -551,7 +584,7 @@ func TestVerifyDeepReadsStateFromPlainStores(t *testing.T) {
 	data := b.data(stateSnapshot(`{"a":2}`))
 	store := stateStore{
 		fakeStore: fakeStore{head: data.HeadHash, txs: data.Txs},
-		state:     map[string]chain.TxBlob{"state/users/DOC_doc": *data.State},
+		state:     map[string]chain.TxBlob{statePathOf(data.Path): *data.State},
 	}
 	service := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{streams: []string{data.Path}}, store: store}, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
 	result, err := service.Verify(context.Background(), VerifyOptions{Deep: true})

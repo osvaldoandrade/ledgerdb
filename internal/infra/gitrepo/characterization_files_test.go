@@ -192,13 +192,14 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 // clock, last success, fsck) and that the adapter counts what the writes
 // left: one pack per write, nothing loose.
 func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	ctx := context.Background()
-	_, repo := charRepoWithDocs(t, "a", "b", "c")
+	_, repo := charRepoWithDocs(t, rt, "a", "b", "c")
 
 	// A clock that advances a quarter of a second each time it is read.
 	clock := &charTickingClock{step: 250 * time.Millisecond}
-	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: testRuntime.NewMaintainer(repo), Clock: clock})
+	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: rt.NewMaintainer(repo), Clock: clock})
 	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
@@ -287,7 +288,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 		t.Fatalf("record.after = %v", after)
 	}
 
-	got, ok, err := testRuntime.NewMaintainer(repo).ReadRecord(ctx)
+	got, ok, err := rt.NewMaintainer(repo).ReadRecord(ctx)
 	want := domain.MaintenanceRecord{
 		Version: 1, Status: "ok", Strategy: result.Strategy,
 		StartedAt: result.StartedAt, FinishedAt: result.FinishedAt, LastSuccessAt: result.FinishedAt,
@@ -476,7 +477,7 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 	t.Parallel()
 	started := time.Now()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a", "b")
+	store, repo := charRepoWithDocs(t, testRuntime, "a", "b")
 	main := charReadMain(t, repo).hash.String()
 	verify := integrityapp.NewVerifyService(repo, store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
 
@@ -577,17 +578,18 @@ kept tx: 4, tx a future compaction would drop: 2
 // what backups carry: a refactor breaks them by changing the time format,
 // by using two different times, or by building the message another way.
 func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	started := time.Now()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a", "b")
+	store, repo := charRepoWithDocs(t, rt, "a", "b")
 	main := charReadMain(t, repo)
 	mainReflog := charReflog(t, repo, "refs/heads/main", started)
 	listing := charListing(t, repo)
 	if runtime.GOOS != "windows" {
 		// For git: a zone five hours behind UTC, whatever zone the machine
 		// is in.
-		t.Setenv("TZ", "LDB5")
+		gitSetenv(rt, "TZ=LDB5")
 	}
 
 	execution, err := store.Truncate(ctx, charTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
@@ -670,7 +672,7 @@ func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
 // The test hides git by emptying PATH, which is all Truncate looks at.
 func TestCharacterizationTruncateWithoutGit(t *testing.T) {
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	main := charReadMain(t, repo).hash.String()
 	listing := charListing(t, repo)
 	t.Setenv("PATH", "")

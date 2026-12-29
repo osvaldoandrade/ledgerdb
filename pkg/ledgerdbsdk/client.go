@@ -4,11 +4,13 @@
 // the repository in sync, once or with a watch, and queries it; and it
 // syncs, maintains and diagnoses the repository.
 //
-// The package is a composition root: it builds the use cases and adapters
-// of its clients with the constructors it shares with the CLI
-// (internal/wire/core), so a client writes exactly what the CLI writes; and
-// it never imports the CLI or the CLI's composition root (internal/wire), so
-// a program that embeds it links neither cobra nor Prometheus.
+// The package is a composition root: it builds the use cases of its clients
+// with the constructors it shares with the CLI (internal/wire/core), so a
+// client writes exactly what the CLI writes, and names itself the two
+// adapters it configures or reads directly, the git store and the SQLite
+// sidecar; and it never imports the CLI or the CLI's composition root
+// (internal/wire), so a program that embeds it links neither cobra nor
+// Prometheus.
 //
 // Invariants: every client of a process works on the git runtime of the
 // process (see process), so clients of one repository share its handle, its
@@ -37,25 +39,39 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
 )
 
-// process is what every client of this process shares, built by the
+// process returns what every client of this process shares, built by the
 // constructors the CLI uses too (internal/wire/core): the git runtime
 // (repository handles, background compaction, fetch locks, the version of
 // git) and the cache of compiled schemas.
 //
-// Invariants: the only mutable package-level state of the SDK. It is made
-// when the package is initialized, never replaced and never closed, so it
-// lives as long as the process: Client.Close waits for its compactions and
-// leaves its handles open for the next client.
-// Concurrency: safe for use from any number of goroutines (see
-// core.Process).
+// Invariants: the only package-level state of the SDK. The first call makes
+// it, with background pack compaction on, and every call returns that one:
+// it is never replaced and never closed, so it lives as long as the
+// process, and Client.Close waits for its compactions and leaves its
+// handles open for the next client.
+// Concurrency: safe from any number of goroutines: sync.OnceValue makes it
+// once, and core.Process is safe for concurrent use.
 // Why package-level: New and Open, the public API, have no place to receive
 // it, and callers that create a client per operation rely on the handles,
 // with their decoded objects and open pack files, and on the compiled
 // schemas surviving from one client to the next.
-var process = core.NewProcess()
+// Why made on first use: a program that links the SDK and opens no client
+// builds no runtime.
+// Why compaction is switched on here and not by New: the switch belongs to
+// the process, which has one owner; a client that failed to open has
+// nothing to say about the writes of the others.
+// Why background compaction at all: the process of a client outlives its
+// writes, so no write needs to wait for the merge of packs it triggers.
+var process = sync.OnceValue(func() *core.Process {
+	p := core.NewProcess()
+	p.Git.SetBackgroundCompaction(true)
+	return p
+})
 
 // Client is an open repository: the configuration New normalized, the
 // repository path New resolved, the format of the repository, the git store
@@ -66,10 +82,13 @@ var process = core.NewProcess()
 // never change; cfg.StreamLayout and cfg.HistoryMode name layout and
 // historyMode, and repo is bound to repoPath. indexStore and db are both nil
 // (before OpenIndex, after Close) or db is the database handle of
-// indexStore. watch is nil or the last watch started.
+// indexStore. watch is nil or the last watch started, and at most one loop
+// runs: a watch leaves the client only once its loop has ended, so a watch
+// that is being stopped stays where every stopper finds it and no start
+// takes its place meanwhile.
 // Concurrency: see the package comment. mu guards indexStore and db, watchMu
-// guards watch; StartIndexWatch takes mu while it holds watchMu, and nothing
-// takes the two in the other order.
+// guards watch; StartIndexWatch and Close take mu while they hold watchMu,
+// and nothing takes the two in the other order.
 type Client struct {
 	// cfg is the configuration as New normalized it: defaults applied, and
 	// the format of the repository in StreamLayout and HistoryMode. Its
@@ -89,8 +108,8 @@ type Client struct {
 	repo core.Repo
 
 	mu         sync.Mutex
-	indexStore *core.Sidecar // the open sidecar
-	db         *sql.DB       // the database handle of indexStore
+	indexStore *sqliteindex.Store // the open sidecar
+	db         *sql.DB            // the database handle of indexStore
 
 	watchMu sync.Mutex
 	watch   *watchState
@@ -106,11 +125,12 @@ type Client struct {
 // repository yet is accepted: every operation then fails with the error of
 // its adapter.
 //
-// Guarantees: nothing is written. Once the path is set, the writes of every
-// client of the process merge their packs in the background, even if New
-// then fails. The client works on the resolved path for its whole life,
-// whatever the working directory later is; RepoPath and the default
-// sidecar path (Config.Index.DBPath) keep the path as configured.
+// Guarantees: nothing is written, and no switch of the process is touched:
+// the writes of every client merge their packs in the background from the
+// moment the process is made (see process), whatever New returns. The
+// client works on the resolved path for its whole life, whatever the
+// working directory later is; RepoPath and the default sidecar path
+// (Config.Index.DBPath) keep the path as configured.
 // Errors, in this order: ErrRepoPathRequired for a blank path; "resolve repo
 // path: <cause>" when a relative path meets a working directory that cannot
 // be named; those of reading the manifest, among them an error wrapping
@@ -120,8 +140,6 @@ type Client struct {
 // surrounding spaces do not matter).
 // Concurrency: safe from any goroutine, as long as the process does not
 // change its working directory meanwhile.
-// Why background compaction: a client lives as long as its process, so no
-// write needs to wait for the merge of packs it triggers.
 // Why the path is resolved here: the git adapter keys its handles and locks
 // on the path it is given, and the use cases do no I/O of their own.
 // Why no context: the signature is the public API; the format is detected
@@ -134,15 +152,15 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	process.Git.SetBackgroundCompaction(true)
 	repoPath, err := filepath.Abs(strings.TrimSpace(normalized.RepoPath))
 	if err != nil {
 		return nil, fmt.Errorf("resolve repo path: %w", err)
 	}
+	p := process()
 	// The manifest as the CLI resolves it: db.yaml, which is not versioned,
 	// so a clone lacks it; else the format detected from the documents;
 	// else the defaults. db.yaml is read through the path as configured.
-	manifest, source, err := process.Git.ResolveManifest(context.Background(), repoPath, normalized.RepoPath)
+	manifest, source, err := p.Git.ResolveManifest(context.Background(), repoPath, normalized.RepoPath)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +178,7 @@ func New(cfg Config) (*Client, error) {
 		repoPath:    repoPath,
 		layout:      layout,
 		historyMode: historyMode,
-		repo: process.Repo(repoPath, core.StoreOptions{
+		repo: p.Repo(repoPath, gitrepo.StoreOptions{
 			SignCommits: normalized.SignCommits,
 			SignKey:     normalized.SignKey,
 			Durability:  durability,
@@ -195,30 +213,39 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	return client, nil
 }
 
-// Close stops the index watch and waits for it to end (StopIndexWatch),
-// waits for the background pack compactions of the process, and closes the
-// sidecar. Only the sidecar and the watch close: the document calls of the
-// client keep working, and OpenIndex opens the sidecar again.
+// Close stops the index watch and waits for its loop to end, waits for the
+// background pack compactions of the process, and closes the sidecar. Only
+// the sidecar and the watch close: the document calls of the client keep
+// working, and OpenIndex opens the sidecar again.
 //
+// Guarantees: when it returns, no watch of the client syncs the sidecar it
+// closed: the sidecar is closed only after the loop that used it has ended,
+// and a StartIndexWatch that races it either started first, and is stopped
+// here, or finds the sidecar gone and starts nothing.
 // Errors: the sidecar's when closing it fails; nil when it was not open.
-// Concurrency: safe from any goroutine, any number of times. It waits for
-// the compactions of every client of the process, which the runtime does
-// not tell apart; the repository handles stay open for the next client.
+// Concurrency: safe from any goroutine, any number of times. It takes
+// watchMu, then mu, and holds neither while it waits. It waits for the
+// compactions of every client of the process, which the runtime does not
+// tell apart; the repository handles stay open for the next client.
+// Why both locks at once: StartIndexWatch reads the sidecar and registers
+// its watch under watchMu, so taking the watch and the sidecar in one step
+// leaves it no moment in which the watch is already stopped and the sidecar
+// still there to start another on.
 //
 // Time: O(1) | Space: O(1), besides the waits for the sync the watch runs
 // and for the compactions.
 func (c *Client) Close() error {
-	_ = c.StopIndexWatch()
-	process.Git.WaitBackgroundCompaction()
-
+	c.watchMu.Lock()
 	c.mu.Lock()
-	indexStore := c.indexStore
-	c.indexStore = nil
-	c.db = nil
+	w, store := c.watch, c.indexStore
+	c.indexStore, c.db = nil, nil
 	c.mu.Unlock()
+	c.watchMu.Unlock()
 
-	if indexStore != nil {
-		return indexStore.Close()
+	c.endWatch(w)
+	process().Git.WaitBackgroundCompaction()
+	if store != nil {
+		return store.Close()
 	}
 	return nil
 }
@@ -250,10 +277,11 @@ var (
 
 // manifestOrigins says where the format of a repository came from, in the
 // words of a mismatch error, for the sources that bind the format of a
-// client. The defaults bind nothing and are absent. Read-only.
-var manifestOrigins = map[core.ManifestSource]string{
-	core.ManifestFile:     "per db.yaml",
-	core.ManifestDetected: "detected from its documents; db.yaml is missing",
+// client: db.yaml, and the format detected from the documents because
+// db.yaml is missing. The defaults bind nothing and are absent. Read-only.
+var manifestOrigins = map[gitrepo.ManifestSource]string{
+	gitrepo.ManifestSourceFile:     "per db.yaml",
+	gitrepo.ManifestSourceDetected: "detected from its documents; db.yaml is missing",
 }
 
 // setting returns the value table maps v to, v being the value of the
@@ -302,7 +330,7 @@ func override[K, V ~string](table map[K]V, name string, configured K, repository
 // Concurrency: pure; safe from any goroutine.
 // Why a mismatch fails: a client that wrote in another format than the
 // repository's would put documents where its readers do not look.
-func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source core.ManifestSource) (domain.StreamLayout, domain.HistoryMode, error) {
+func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source gitrepo.ManifestSource) (domain.StreamLayout, domain.HistoryMode, error) {
 	origin := manifestOrigins[source]
 	layout, err := override(streamLayouts, "stream layout", cfg.StreamLayout, manifest.StreamLayout, origin)
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 // configuration through go-git adds a remote; and, when git is installed,
 // that git reads the same values.
 func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -57,9 +58,9 @@ func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return
 	}
-	requireGit(t)
+	rt := requireGit(t)
 	for key, value := range map[string]string{"gc.auto": "0", "receive.autogc": "false", "core.logallrefupdates": "true"} {
-		out, err := exec.Command("git", "-C", repoDir, "config", "--get", key).Output()
+		out, err := gitCommand(rt, "-C", repoDir, "config", "--get", key).Output()
 		if err != nil || strings.TrimSpace(string(out)) != value {
 			t.Errorf("git config %s = %q (%v), want %q", key, out, err, value)
 		}

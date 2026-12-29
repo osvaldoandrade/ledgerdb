@@ -6,13 +6,15 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // Runtime is the state one process shares between its git stores,
 // maintainers and inspectors: the cache of repository handles, the switch
-// and the registry of background compaction, the fetch locks, the version of
-// the git binary, the lock timeouts, the flush primitives of writes and the
-// hooks that only tests set.
+// and the registry of background compaction, the fetch locks, the git
+// binary with its environment and its version, the lock timeouts, the flush
+// primitives of writes and of the small files, and the hooks that only
+// tests set.
 //
 // A composition root creates one per process with NewRuntime and makes from
 // it every Store, Maintainer and Inspector, each bound to one repository
@@ -35,9 +37,10 @@ import (
 // it, never removes it).
 // Concurrency: every method may be called from any goroutine. The handle
 // cache, the compaction registry, the fetch locks and the git version have
-// locks of their own, and the switches are atomic. The timeouts, the flush
-// primitives and the hooks are plain fields: a test sets them before it
-// starts the operations that read them, and restores them with t.Cleanup.
+// locks of their own, and the switches are atomic. The git program, the
+// timeouts, the flush primitives and the hooks are plain fields: a test
+// sets them before it starts the operations that read them, on a runtime of
+// its own or, on a shared one, restoring them with t.Cleanup.
 type Runtime struct {
 	// handles maps the path of a repository, as the stores were given it
 	// (the driver resolved it), to its handle (see repoCacheKey).
@@ -66,6 +69,12 @@ type Runtime struct {
 	// serializes its fetches (lockFetch).
 	fetchLocks sync.Map
 
+	// git is the binary every git process of the runtime starts and the
+	// environment it starts from (runGit). The zero value is production's:
+	// "git" from PATH and the environment of this process, read when a
+	// command runs. A test gives its runtime a git of its own.
+	git gitProgram
+
 	// versionCache holds the first `git version` that succeeded
 	// (detectGitVersion); a failure is not cached.
 	versionCache struct {
@@ -84,6 +93,12 @@ type Runtime struct {
 	// object batches, compaction and ref updates. Tests replace them to
 	// observe the protocol.
 	durability durabilityOps
+
+	// files writes the small files next to a repository (db.yaml, the
+	// collection files, the maintenance record) and holds the two flush
+	// primitives of those writes. The zero value is production's, the
+	// primitives of the platform; tests replace them to count the flushes.
+	files platform.FileWriter
 
 	hooks testHooks
 }
@@ -141,8 +156,9 @@ type testHooks struct {
 // NewRuntime returns a runtime that behaves as the package did before the
 // runtime existed, with nothing changed: no handle cached yet, compaction
 // inline, pack files kept open between operations, writes that wait up to 30
-// seconds for maintenance and gc up to two minutes for writes, the flush
-// primitives of the platform and no hook.
+// seconds for maintenance and gc up to two minutes for writes, the git of
+// PATH in the environment of the process, the flush primitives of the
+// platform and no hook.
 //
 // Concurrency: the result is not shared yet; the caller hands it to the
 // values it makes.

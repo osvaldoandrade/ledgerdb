@@ -17,10 +17,16 @@
 //     transaction per batch. It costs the documents that changed, not the
 //     commits, and falls back to history when the head has no state tree.
 //
-// Either way the rows and the recorded state move in the same SQLite
-// transaction, so an interrupted sync leaves a sidecar the next sync can
-// continue from. Unique indexes are reported, not enforced: a duplicate key
-// is recorded in ledger_index_violations and never fails a sync.
+// Either way every SQLite transaction of a sync is conditional on the state
+// the sync read: it moves the rows and the recorded state together, and
+// fails, with nothing written, when another sync moved the state first. A
+// history sync and a state sync that fits one transaction record the commit
+// their rows correspond to; a state sync that spans several records, until
+// its last one, the state tree it diffs from and no commit, because its rows
+// are then ahead of any commit it could name. So an interrupted sync leaves a
+// sidecar the next sync continues from, in either mode, without applying a
+// transaction twice. Unique indexes are reported, not enforced: a duplicate
+// key is recorded in ledger_index_violations and never fails a sync.
 //
 // The package does no I/O itself. The repository (internal/infra/gitrepo,
 // bound to one repository), the sidecar (internal/infra/sqliteindex) and the
@@ -37,7 +43,16 @@
 //
 // Concurrency: a SyncService is complete once NewSyncService returns and only
 // reads the ports it was built with, so it is safe for concurrent use
-// whenever they are. Two syncs of one sidecar are not coordinated here: the
-// sidecar's adapter decides what may run at once.
+// whenever they are. Two syncs of one sidecar may overlap, in one process (a
+// watch and a manual sync of the SDK) or in two (`index watch` and `index
+// sync`): the sidecar's adapter runs one transaction at a time, and the
+// sync whose transaction finds the state moved starts again from the state
+// then recorded (ErrStateChanged, syncAttempts). What is left to two state
+// syncs that overlap while each spans several transactions: both leave the
+// same state tree recorded between their transactions, so neither sees the
+// other until one of them finishes; the other then diffs again from the
+// tree it started from and rewrites its rows from the head, unless its
+// process ends first, which leaves the rows it wrote from the older head
+// until their documents change again or the sidecar is rebuilt.
 // A WatchLoop runs in the goroutine that calls Run.
 package index

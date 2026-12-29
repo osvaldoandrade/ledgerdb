@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,6 +15,18 @@ import (
 // newDocCmd builds `doc`, the group of the commands on one document.
 func newDocCmd(*RootOptions) *cobra.Command {
 	return groupCmd("doc", "Operate on documents")
+}
+
+// The doc commands each call one method of a use case bound to the
+// repository of the invocation, with its stream layout and, for the writes,
+// its history mode. The use cases of docapp implement these interfaces; a
+// test of a command passes a fake.
+
+// DocPutter is what `doc put` calls: docapp.PutService.
+type DocPutter interface {
+	// Put writes payload as the whole document docID of collection, as a
+	// new transaction of its stream.
+	Put(ctx context.Context, collection, docID string, payload []byte) (chain.PutResult, error)
 }
 
 // newDocPutCmd builds `doc put`, which writes the whole document from
@@ -68,6 +81,12 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 	return cmd
 }
 
+// DocGetter is what `doc get` calls: docapp.GetService.
+type DocGetter interface {
+	// Get returns the current version of the document docID of collection.
+	Get(ctx context.Context, collection, docID string) (docapp.GetResult, error)
+}
+
 // newDocGetCmd builds `doc get`, which prints the current version of a
 // document (writeGetResult).
 //
@@ -95,6 +114,13 @@ found). With --json it prints {"doc", "tx_hash", "tx_id", "op"}.`,
 			return writeGetResult(cmd, result, opts.JSONOutput)
 		},
 	}
+}
+
+// DocPatcher is what `doc patch` calls: docapp.PatchService.
+type DocPatcher interface {
+	// Patch applies the JSON Patch patch to the document docID of
+	// collection, as a new transaction of its stream.
+	Patch(ctx context.Context, collection, docID string, patch []byte) (chain.PutResult, error)
 }
 
 // newDocPatchCmd builds `doc patch`, which applies a JSON Patch from --ops
@@ -146,6 +172,12 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 	return cmd
 }
 
+// DocDeleter is what `doc delete` calls: docapp.DeleteService.
+type DocDeleter interface {
+	// Delete writes a tombstone for the document docID of collection.
+	Delete(ctx context.Context, collection, docID string) (chain.PutResult, error)
+}
+
 // newDocDeleteCmd builds `doc delete`, which writes a tombstone transaction
 // for a document, under auto-sync, and prints the commit (writePutResult).
 //
@@ -179,6 +211,13 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 			})
 		},
 	}
+}
+
+// DocReverter is what `doc revert` calls: docapp.RevertService.
+type DocReverter interface {
+	// Revert writes the document docID of collection again as it was at the
+	// transaction opts names.
+	Revert(ctx context.Context, collection, docID string, opts docapp.RevertOptions) (chain.PutResult, error)
 }
 
 // newDocRevertCmd builds `doc revert`, which writes the document as of the
@@ -223,6 +262,13 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 	cmd.Flags().StringVar(&f.TxID, "tx-id", "", "Target transaction ID from doc log")
 	cmd.Flags().StringVar(&f.TxHash, "tx-hash", "", "Target transaction hash from doc log")
 	return cmd
+}
+
+// DocLogger is what `doc log` calls: docapp.LogService.
+type DocLogger interface {
+	// LogPaginated returns one page of the history of the document docID of
+	// collection, newest first, and the cursor of the next page.
+	LogPaginated(ctx context.Context, collection, docID string, opts docapp.LogOptions) (docapp.LogPage, error)
 }
 
 // newDocLogCmd builds `doc log`, which prints one page of the transactions
