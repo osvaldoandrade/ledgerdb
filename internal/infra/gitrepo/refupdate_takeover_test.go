@@ -212,6 +212,43 @@ func TestRefUpdateLeavesALockThatIsNoLongerItsOwn(t *testing.T) {
 	}
 }
 
+// TestRefUpdateKnowsAClosedLockByItsContent checks the identity an update
+// falls back on where it cannot hold its lock file open (Windows, see
+// keepsRefLockOpen): the file at the lock's path is the update's own while
+// it holds exactly the value the update wrote, and no longer once another
+// writer's value, a lock not written yet, or nothing sits there.
+func TestRefUpdateKnowsAClosedLockByItsContent(t *testing.T) {
+	t.Parallel()
+	dir := newBareRepo(t)
+	name := plumbing.ReferenceName(mainRefName)
+	lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
+	txn, err := beginRefUpdate(dir, refUpdate{Name: name, Next: hashOf(1), NoSync: true}, platformDurabilityOps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txn.abort()
+	if !txn.ownsLock(nil) {
+		t.Fatal("the lock as the update wrote it does not pass for its own")
+	}
+	for what, content := range map[string]string{
+		"another writer's value": hashOf(2).String() + "\n",
+		"a lock not written yet": "",
+	} {
+		if err := os.WriteFile(lockPath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if txn.ownsLock(nil) {
+			t.Fatalf("a file that holds %s passes for the update's lock", what)
+		}
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if txn.ownsLock(nil) {
+		t.Fatal("a path that names nothing passes for the update's lock")
+	}
+}
+
 // TestRefUpdateWithAnOldLockOfItsOwnStillCommits checks the other side of
 // the identity check: an update that took long, but whose lock nobody
 // touched, still moves the ref. The check compares files; it does not time

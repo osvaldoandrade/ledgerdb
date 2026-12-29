@@ -155,9 +155,11 @@ type refTxn struct {
 	barriersAt int
 	// lock is the lock file as this update created it, kept open until the
 	// ref moves or the update is abandoned: it is the identity of the lock,
-	// which closeLock compares with what sits at lockPath by then. begun is
-	// when the update started, in Unix nanoseconds of the wall clock, the
-	// clock other writers judge the age of the lock file by.
+	// which closeLock compares with what sits at lockPath by then. It is nil
+	// where a lock cannot be held open (keepsRefLockOpen): there the update
+	// closed the file once it was written, and knows it by its content.
+	// begun is when the update started, in Unix nanoseconds of the wall
+	// clock, the clock other writers judge the age of the lock file by.
 	lock  *os.File
 	begun int64
 }
@@ -171,9 +173,10 @@ type refTxn struct {
 // Errors: "invalid ref name ..." for a name outside refs/; "create ref
 // directory: ..."; errRefLocked and the other errors of createRefLock; the
 // mismatch, wrapping errRefChanged; the errors of readRefValue; "write ref
-// lock: ..." or "sync ref lock: ..." wrapping the error of the file system.
-// Concurrency: see updateRefCAS; the lock is held, and its file open, when
-// it returns a refTxn.
+// lock: ..." or "sync ref lock: ..." wrapping the error of the file system,
+// and "close ref lock: ..." where the file is closed here (keepsRefLockOpen).
+// Concurrency: see updateRefCAS; the lock is held when it returns a refTxn,
+// and its file open where it can be (keepsRefLockOpen).
 //
 // Time: O(r) | Space: O(1), where r is the size of packed-refs, read only
 // when the loose ref is missing or empty.
@@ -218,6 +221,12 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 			return fail(fmt.Errorf("sync ref lock: %w", err))
 		}
 	}
+	if !keepsRefLockOpen {
+		if err := lock.Close(); err != nil {
+			return fail(fmt.Errorf("close ref lock: %w", err))
+		}
+		lock = nil
+	}
 	txn := &refTxn{
 		gitDir: gitDir, update: update, refPath: refPath, lockPath: lockPath,
 		current: current, ops: ops, batch: batch, lock: lock, begun: begun,
@@ -239,7 +248,8 @@ func beginRefUpdate(gitDir string, update refUpdate, ops durabilityOps, batch *o
 // git does; a rename that then fails leaves that line behind.
 // Errors: "ref update already committed" on a second call; errRefLockLost
 // when the lock was taken over as stale meanwhile, and "close ref lock:
-// ...", "flush ref lock: ..." when the barrier fails and "commit ref: ..."
+// ..." (where the lock is held open until here: keepsRefLockOpen),
+// "flush ref lock: ..." when the barrier fails and "commit ref: ..."
 // when the rename fails, all with the ref unmoved (and, but for a lost
 // lock, the lock still held for abort to remove). In full durability a
 // failure of the final device flush is errDurabilityUnknown wrapping the
@@ -315,30 +325,36 @@ func (t *refTxn) abort() {
 // others, and one of them may have taken the lock over, moved the ref and
 // left a lock of its own at the same path: renaming or removing that file
 // would publish, or destroy, another writer's update. So once the update is
-// half that age at now, the file at lockPath is compared with the open one
-// (os.SameFile). Younger, no writer may have touched it, and the common
-// write pays neither system call.
+// half that age at now, the file at lockPath is checked to be this update's
+// (ownsLock). Younger, no writer may have touched it, and the common write
+// pays no system call for the check.
 //
 // Guarantees: lock is closed and nil afterwards, whatever is returned; a
-// second call does nothing. On errRefLockLost done is set: nothing at
+// second call closes nothing. On errRefLockLost done is set: nothing at
 // lockPath belongs to this update.
 // Errors: errRefLockLost; "close ref lock: ..." wrapping the error of the
 // file system, with the lock still at lockPath.
-// Concurrency: see refTxn. The comparison and the rename that follows are
-// two steps: a takeover in the instant between them is not seen, a window
-// of microseconds once in staleRefLockAge.
+// Concurrency: see refTxn. The check and the rename that follows are two
+// steps: a takeover in the instant between them is not seen, a window of
+// microseconds once in staleRefLockAge.
 //
-// Time: O(1) | Space: O(1): one close; two stats more for an old lock.
+// Time: O(1) | Space: O(1): one close; for an old lock, two stats more, or
+// one read of the lock file where it is not held open.
 func (t *refTxn) closeLock(now time.Time) error {
 	lock := t.lock
-	if lock == nil {
-		return nil
+	if lock == nil && keepsRefLockOpen {
+		return nil // closed by an earlier call
 	}
 	t.lock = nil
-	if now.UnixNano()-t.begun >= int64(staleRefLockAge/2) && !sameOpenFile(lock, t.lockPath) {
-		_ = lock.Close()
+	if now.UnixNano()-t.begun >= int64(staleRefLockAge/2) && !t.ownsLock(lock) {
+		if lock != nil {
+			_ = lock.Close()
+		}
 		t.done = true
 		return errRefLockLost
+	}
+	if lock == nil {
+		return nil // closed when it was written: see beginRefUpdate
 	}
 	if err := lock.Close(); err != nil {
 		return fmt.Errorf("close ref lock: %w", err)
@@ -346,16 +362,27 @@ func (t *refTxn) closeLock(now time.Time) error {
 	return nil
 }
 
-// sameOpenFile reports whether path names the file f has open. A path that
-// names nothing, or cannot be read, is not the file.
+// ownsLock reports whether the file at lockPath is still the lock this
+// update created. Held open (lock is not nil), it is the file lock has open
+// (os.SameFile). Where the update had to close it (keepsRefLockOpen), it is
+// the file that holds exactly what the update wrote: a writer that took the
+// lock over wrote its own next value there, or nothing yet, and two updates
+// to one value cannot both be under way, since the value is the hash of a
+// commit each of them made.
 //
-// Time: O(1) | Space: O(1): two stats.
-func sameOpenFile(f *os.File, path string) bool {
-	opened, err := f.Stat()
+// A path that names nothing, or cannot be read, is not the lock.
+//
+// Time: O(1) | Space: O(1): two stats, or one read of at most a line.
+func (t *refTxn) ownsLock(lock *os.File) bool {
+	if lock == nil {
+		data, err := os.ReadFile(t.lockPath)
+		return err == nil && string(data) == t.update.Next.String()+"\n"
+	}
+	opened, err := lock.Stat()
 	if err != nil {
 		return false
 	}
-	named, err := os.Stat(path)
+	named, err := os.Stat(t.lockPath)
 	return err == nil && os.SameFile(opened, named)
 }
 
