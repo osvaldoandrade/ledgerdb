@@ -12,7 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -25,12 +25,7 @@ const originRemoteName = "origin"
 // the push still reaches origin and reports what origin says. It is never
 // forced: a push may only fast-forward the remote, so it cannot discard
 // remote work.
-var mainPushRefSpec = config.RefSpec(mainRefName + ":" + mainRefName)
-
-// errPushRejected marks a push refused because origin's main moved (or is not
-// an ancestor of local main). Fetching and integrating again resolves it:
-// Sync runs another pass, and Push returns domain.ErrSyncConflict instead.
-var errPushRejected = errors.New("push rejected: origin main moved")
+const mainPushRefSpec = config.RefSpec(mainRefName + ":" + mainRefName)
 
 // pushOutcome describes a push that did not fail.
 //
@@ -46,25 +41,23 @@ type pushOutcome struct {
 	sent plumbing.Hash
 }
 
-// Push sends local main of the repository of s to origin as a
-// fast-forward; a repository without origin is a no-op. When go-git fails
-// in a way the git binary may not (systemGitMayRecover), the push runs
-// again with git.
+// PushMain implements remoteapp.Repository: commit pushed to origin as its
+// main, as a fast-forward that, with expected, also requires origin's main
+// to still be that commit (pushMain). "" stands for local main as it is
+// when the push starts; a repository without origin is a no-op. When go-git
+// fails in a way the git binary may not (systemGitMayRecover), the push
+// runs again with git.
 //
-// Errors: domain.ErrSyncConflict, bare, when origin's main moved or is not
-// an ancestor of local main: run Sync to integrate it first; the other
-// errors of pushMain.
+// Errors: remoteapp.ErrPushRejected, wrapped, when origin's main moved or
+// is not an ancestor of commit; the other errors of pushMain.
 // Concurrency: safe from any goroutine and any process. It takes no lock:
 // origin moves its main under its own ref lock, and of two racing pushes it
-// refuses one, which then returns domain.ErrSyncConflict.
+// refuses one.
 //
 // Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
-func (s *Store) Push(ctx context.Context) error {
-	_, err := s.rt.pushMain(ctx, s.repoPath, plumbing.ZeroHash, plumbing.ZeroHash)
-	if errors.Is(err, errPushRejected) {
-		return domain.ErrSyncConflict
-	}
-	return err
+func (s *Store) PushMain(ctx context.Context, commit, expected string) (remoteapp.Pushed, error) {
+	outcome, err := s.rt.pushMain(ctx, s.repoPath, plumbing.NewHash(commit), plumbing.NewHash(expected))
+	return remoteapp.Pushed{Origin: outcome.hasOrigin, UpToDate: outcome.upToDate}, err
 }
 
 // pushMain pushes the commit local to origin as its refs/heads/main,
@@ -78,10 +71,12 @@ func (s *Store) Push(ctx context.Context) error {
 // commit the outcome names (sent): the push names the commit, not the
 // branch, so a write that moves local main while the push runs is not
 // published by it. A push that transferred something is recorded in the
-// tracking ref refs/remotes/origin/main (trackPush). A repository without
-// origin gives the zero outcome and no error.
-// Errors: the context's error; errPushRejected, with go-git's or git's
-// error as text, when origin refused because its main moved; "push git
+// tracking ref refs/remotes/origin/main (trackPush), and so is one that
+// found origin's main at the commit already while the tracking ref said
+// otherwise. A repository without origin gives the zero outcome and no
+// error.
+// Errors: the context's error; remoteapp.ErrPushRejected, with go-git's or
+// git's error as text, when origin refused because its main moved; "push git
 // repo: ..." wrapping go-git's error (matching domain.ErrRefChanged when
 // go-git lost a race on a ref), with git's error appended as text when the
 // fallback failed too; those of opening the repository, of originRemote and
@@ -135,29 +130,30 @@ func (rt *Runtime) pushMain(ctx context.Context, repoPath string, local, expecte
 	remote := git.NewRemote(repo.Storer, &config.RemoteConfig{Name: originRemoteName, URLs: origin.URLs})
 
 	err = retryTornRefRead(ctx, func() error { return remote.PushContext(ctx, options) })
+	outcome := pushOutcome{hasOrigin: true, sent: local}
 	switch {
 	case err == nil:
-		if trackErr == nil && !local.IsZero() && tracked != local {
-			rt.trackPush(gitDir, tracked, local)
-		}
-		return pushOutcome{hasOrigin: true, sent: local}, nil
 	case errors.Is(err, git.NoErrAlreadyUpToDate):
-		return pushOutcome{hasOrigin: true, upToDate: true, sent: local}, nil
+		outcome.upToDate = true
 	case isPushRejection(err):
-		return pushOutcome{hasOrigin: true}, fmt.Errorf("%w: %v", errPushRejected, err)
+		return pushOutcome{hasOrigin: true}, fmt.Errorf("%w: %v", remoteapp.ErrPushRejected, err)
 	case systemGitMayRecover(err):
-		// git records the push in the tracking ref itself.
+		// git records the push in the tracking ref itself when the remote is
+		// configured to track main; trackPush, below, finds it moved then.
 		fallbackErr := rt.pushWithSystemGit(ctx, repoPath, spec)
-		if fallbackErr == nil {
-			return pushOutcome{hasOrigin: true, sent: local}, nil
-		}
-		if errors.Is(fallbackErr, errPushRejected) {
+		if errors.Is(fallbackErr, remoteapp.ErrPushRejected) {
 			return pushOutcome{hasOrigin: true}, fallbackErr
 		}
-		return pushOutcome{}, fmt.Errorf("push git repo: %w (git push fallback: %v)", err, fallbackErr)
+		if fallbackErr != nil {
+			return pushOutcome{}, fmt.Errorf("push git repo: %w (git push fallback: %v)", err, fallbackErr)
+		}
 	default:
 		return pushOutcome{}, fmt.Errorf("push git repo: %w", refChanged(err))
 	}
+	if trackErr == nil && !local.IsZero() && tracked != local {
+		rt.trackPush(gitDir, tracked, local)
+	}
+	return outcome, nil
 }
 
 // trackPush records a push in refs/remotes/origin/main, which it moves from
@@ -396,9 +392,9 @@ var systemGitRecoverableMarkers = []string{
 // stdout for its protocol, and a prompt would hang a background writer
 // forever.
 //
-// Errors: errPushRejected, with git's error as text, when origin refused
-// main because it moved (porcelainRejected, isPushRejection); the other
-// errors of runRemoteGit.
+// Errors: remoteapp.ErrPushRejected, with git's error as text, when origin
+// refused main because it moved (porcelainRejected, isPushRejection); the
+// other errors of runRemoteGit.
 // Concurrency: as runRemoteGit.
 //
 // Time: O(t) | Space: O(o), where t is the size of the objects origin lacks
@@ -409,7 +405,7 @@ func (rt *Runtime) pushWithSystemGit(ctx context.Context, repoPath string, spec 
 		return nil
 	}
 	if porcelainRejected(out.stdout) || isPushRejection(err) {
-		return fmt.Errorf("%w: %v", errPushRejected, err)
+		return fmt.Errorf("%w: %v", remoteapp.ErrPushRejected, err)
 	}
 	return err
 }

@@ -8,26 +8,32 @@ import (
 // Fetch updates refs/remotes/origin/main of the repository of s and
 // fast-forwards local main to it only when that cannot discard anything:
 // local main is missing or is an ancestor of origin's main. Unpublished or
-// diverged local commits are left untouched (Sync integrates them). A
+// diverged local commits are left untouched (a sync integrates them). A
 // repository without origin, and an origin without main, are no-ops. It is
-// the indexapp.Fetcher of the index sync, and backs `ledgerdb fetch`.
+// the indexapp.Fetcher of the index sync and the fetch of
+// remoteapp.Repository, which runs before every write that publishes
+// itself.
 //
-// It used to fetch "+refs/heads/*:refs/heads/*", which force-overwrote local
-// main and silently dropped commits that had not been pushed yet.
+// A fetch never names a local branch in its refspec: one that fetched
+// "+refs/heads/*:refs/heads/*" would force-overwrite local main and
+// silently drop the commits not pushed yet.
 //
 // Guarantees: local main moves only from nothing, or from an ancestor of
 // origin's main, to origin's main; diverged and unpublished local commits
-// stay where they are.
+// stay where they are. A torn local main is refused, not replaced
+// (fastForwardMain).
 // Errors: those of fetchOriginMain and fastForwardMain; errStaleRepoView
 // only when a freshly opened handle cannot read the fetched commit either.
-// Concurrency: as Sync.
+// Concurrency: safe from any goroutine and any process: the fetches of one
+// repository are serialized within the runtime (lockFetch), and main moves
+// only by compare-and-swap, under the repository lock held shared.
 // Why a second try: the cached handle may have indexed a pack while another
 // fetch was writing it; a fresh handle reads the pack as it is now.
 //
 // Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
 // transfers and d the commits relateHistories walks.
 func (s *Store) Fetch(ctx context.Context) error {
-	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath)
+	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath, false)
 	if err != nil || !fetched.hasOrigin || fetched.tip.IsZero() {
 		return err
 	}

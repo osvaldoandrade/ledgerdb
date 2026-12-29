@@ -6,8 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // requireGitDir finds the git directory of repoPath (repoPath itself, or
@@ -48,18 +46,4 @@ func isHexString(value string) bool {
 		}
 	}
 	return value != ""
-}
-
-// syncDirFull makes the entries of dir durable, device cache included. It is
-// platform.SyncDir, the one directory flush of the module (and the fullDir
-// of the flush table), under the name the files of the sync call, which
-// flush what a fetch and a replay wrote; it goes when they name
-// platform.SyncDir themselves.
-//
-// Errors: the error of opening dir, of the flush (but EINVAL) or of closing
-// it, as they are.
-//
-// Time: O(1) | Space: O(1): three system calls, none on Windows.
-func syncDirFull(dir string) error {
-	return platform.SyncDir(dir)
 }

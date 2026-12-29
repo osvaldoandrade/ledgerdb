@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/transport"
+	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -228,7 +229,7 @@ func TestPushWithSystemGitNeverPromptsNorWritesProcessStdio(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "fatal: Authentication failed") {
 		t.Fatalf("error must carry git's stderr, got %v", err)
 	}
-	if errors.Is(err, errPushRejected) {
+	if errors.Is(err, remoteapp.ErrPushRejected) {
 		t.Fatalf("auth failure classified as a rejection: %v", err)
 	}
 	if leaked != "" {
@@ -274,14 +275,15 @@ func TestRunSystemGitKeepsCallersAskpassSetup(t *testing.T) {
 
 // TestPushWithSystemGitClassifiesRejection checks that a push git refuses
 // because origin's main moved ("[rejected] (fetch first)" in its porcelain
-// output) comes back as errPushRejected: Sync answers it with another pass
-// and Push with domain.ErrSyncConflict, instead of a plain failure.
+// output) comes back as remoteapp.ErrPushRejected: Sync answers it with
+// another pass and Push with domain.ErrSyncConflict, instead of a plain
+// failure.
 func TestPushWithSystemGitClassifiesRejection(t *testing.T) {
 	t.Parallel()
 	rt, _ := syncTestFakeGit(t, "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n", "error: failed to push some refs", 1)
 	err := rt.pushWithSystemGit(context.Background(), t.TempDir(), mainPushRefSpec)
-	if !errors.Is(err, errPushRejected) {
-		t.Fatalf("expected errPushRejected, got %v", err)
+	if !errors.Is(err, remoteapp.ErrPushRejected) {
+		t.Fatalf("expected remoteapp.ErrPushRejected, got %v", err)
 	}
 }
 

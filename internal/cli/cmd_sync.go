@@ -9,7 +9,7 @@ import (
 )
 
 // newSyncCmd builds `sync`, which fetches origin's main, integrates it and
-// pushes local commits (Remote.Sync) behind the spinner, resolving the
+// pushes local commits (RemoteService.Sync) behind the spinner, resolving the
 // documents changed on both sides as --on-conflict says, and prints the
 // outcome (writeSyncResult).
 //
@@ -20,8 +20,9 @@ import (
 // domain.ErrRemoteChanged when origin kept moving, exit 4 and retryable;
 // the transport's errors, exit 1.
 // Concurrency: see RootOptions.
-// Why it draws its own spinner: its label is dim, like those of the
-// automatic sync around writes, where spin draws accent labels.
+// Why the label of its spinner is dim: a sync is an exchange with origin,
+// like the automatic fetch and sync around writes, whose labels are dim;
+// the step of a command itself gets an accent label (spin).
 //
 // Time: O(c) | Space: O(c) for the command, where c is the number of
 // conflicting documents, plus the sync.
@@ -50,7 +51,7 @@ so local commits are never lost.`,
 			}
 			var result domain.SyncResult
 			err = spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() (err error) {
-				result, err = opts.deps.Remote.Sync(cmd.Context(), opts.Config, domain.SyncOptions{OnConflict: policy})
+				result, err = opts.deps.Remote.RemoteService(opts.Config).Sync(cmd.Context(), domain.SyncOptions{OnConflict: policy})
 				return err
 			})
 			if err != nil {

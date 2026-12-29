@@ -7,6 +7,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -273,54 +274,82 @@ func toLogEntries(entries []docapp.LogEntry) []LogEntry {
 // Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
 // transfers and d the commits the fast-forward check walks.
 func (c *Client) Fetch(ctx context.Context) error {
-	return c.repo.Store.Fetch(ctx)
+	return c.repo.RemoteService(c.historyMode).Fetch(ctx)
 }
 
 // Push pushes local main to origin as a fast-forward; a repository without
 // origin is left as it is.
 //
 // Errors: "remote ahead; sync required" when origin's main moved: run Sync
-// to integrate it first. Unlike Sync, Push passes it as the git adapter
-// returns it, so ErrSyncConflict does not match it. The git adapter's
-// others (see gitrepo.Store.Push).
+// to integrate it first. The error matches ErrSyncConflict, as the conflict
+// of a Sync does, and reads as it always did (pushConflict). The git
+// adapter's others (see gitrepo.Store.PushMain).
 //
 // Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
 func (c *Client) Push(ctx context.Context) error {
-	return c.repo.Store.Push(ctx)
+	err := c.repo.RemoteService(c.historyMode).Push(ctx)
+	if errors.Is(err, domain.ErrSyncConflict) {
+		return pushConflict{err}
+	}
+	return err
 }
 
-// withAutoSync runs write, one write of the client, as the CLI runs every
-// write: with AutoSync, a fetch before it, which only fast-forwards, so no
-// local commit is discarded, and a sync after it, which pushes the write
-// and replays it on top of anything origin received meanwhile.
+// pushConflict is the error of a push origin refused because it is ahead:
+// the error of the use case, which keeps its text ("remote ahead; sync
+// required", what a caller could only match by its text so far) and what it
+// matched, and matches the ErrSyncConflict of the SDK too, as the same
+// refusal does when Sync reports it.
 //
-// Guarantees: a write whose sync fails stays committed locally; on a sync
-// conflict it is kept under the ref the *SyncConflictError names.
+// Invariants: err is not nil and matches domain.ErrSyncConflict.
+// Concurrency: an immutable value; safe to share.
+type pushConflict struct{ err error }
+
+// Error returns the text of the refusal, unchanged.
+func (e pushConflict) Error() string { return e.err.Error() }
+
+// Unwrap exposes the sentinel of the SDK and the refusal itself to
+// errors.Is and errors.As.
+//
+// Time: O(1) | Space: O(1): a slice of two.
+func (e pushConflict) Unwrap() []error { return []error{ErrSyncConflict, e.err} }
+
+// withAutoSync runs write, one write of the client, as the CLI runs every
+// write: with AutoSync, by the one rule of the writes that publish
+// themselves (remoteapp.Service.WriteThenSync): a fetch before it, which
+// only fast-forwards, so no local commit is discarded, and a sync after it,
+// which pushes the write and replays it on top of anything origin received
+// meanwhile.
+//
+// Guarantees: a write whose sync fails stays committed locally, and its
+// result is returned with the error of the sync, so the caller knows what
+// was committed and must not write it again; on a sync conflict it is kept
+// under the ref the *SyncConflictError names. A write that failed, or did
+// not run because the fetch failed, returns the zero result.
 // Errors: the fetch's, before write runs; write's; the sync's, mapped by
 // mapSyncErr; each one mapped by mapDocErr, as every document call's.
 // Concurrency: as safe as write.
-// Why PushFirst: the write is based on a fresh fetch, so a plain push
-// usually suffices; the sync falls back to fetch and replay when origin
-// moved.
 //
 // Time: O(w) | Space: O(w), where w is the cost of write, plus a fetch and a
 // push with AutoSync.
 func (c *Client) withAutoSync(ctx context.Context, write func() (chain.PutResult, error)) (PutResult, error) {
-	if c.cfg.AutoSync {
-		if err := c.repo.Store.Fetch(ctx); err != nil {
+	if !c.cfg.AutoSync {
+		result, err := write()
+		if err != nil {
 			return PutResult{}, mapDocErr(err)
 		}
+		return PutResult(result), nil
 	}
-	result, err := write()
-	if err != nil {
-		return PutResult{}, mapDocErr(err)
+	result, err := c.repo.RemoteService(c.historyMode).WriteThenSync(ctx, write, nil)
+	if err == nil {
+		return PutResult(result), nil
 	}
-	if c.cfg.AutoSync {
-		if _, err := c.repo.Store.Sync(ctx, domain.SyncOptions{PushFirst: true, HistoryMode: c.historyMode}); err != nil {
-			return PutResult{}, mapDocErr(mapSyncErr(err))
-		}
+	// Only the error of the sync is a sync error to map: it is the one that
+	// comes with the result of a committed write.
+	var unpublished *remoteapp.UnpublishedError
+	if errors.As(err, &unpublished) {
+		err = mapSyncErr(err)
 	}
-	return PutResult(result), nil
+	return PutResult(result), mapDocErr(err)
 }
 
 // mapDocErr replaces the two errors of the document use cases the SDK has

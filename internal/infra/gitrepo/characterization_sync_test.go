@@ -51,8 +51,9 @@ func charRequireGitForSync(t *testing.T) *Runtime {
 // charSyncOptions are the options of the stores of the sync tests. Their
 // writes do not wait for the disk (relaxed durability), which changes
 // nothing they leave behind and keeps these tests, which write a lot, quick
-// on a busy machine; sync itself does not look at the durability of the
-// store.
+// on a busy machine; a sync takes from the durability of its store only how
+// it flushes what a replay wrote, which leaves the same files and refs at
+// every level (TestSyncFlushesThroughTheRuntimeAsItsDurabilitySays).
 func charSyncOptions() StoreOptions {
 	return StoreOptions{Durability: domain.DurabilityRelaxed}
 }

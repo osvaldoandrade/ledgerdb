@@ -79,19 +79,18 @@ type SyncResult struct {
 //
 // Guarantees: the result reports what ran also when Sync fails.
 // Errors: those of mapSyncErr: a *SyncConflictError; ErrSyncConflict,
-// ErrRemoteChanged or ErrInvalidConflictPolicy, wrapped; the git adapter's
-// others (see gitrepo.Store.Sync).
+// ErrRemoteChanged or ErrInvalidConflictPolicy, wrapped; the others of the
+// sync (see remoteapp.Service.Sync).
 // Concurrency: safe from any goroutine and any process (see
-// gitrepo.Store.Sync).
+// remoteapp.Service.Sync).
 //
 // Time: O(a·(t + r)) | Space: O(t + r), where a is the number of cycles, t
 // the size of what one fetch and one push transfer and r the size of the
 // local commits replayed.
 func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
-	result, err := c.repo.Store.Sync(ctx, domain.SyncOptions{
+	result, err := c.repo.RemoteService(c.historyMode).Sync(ctx, domain.SyncOptions{
 		OnConflict:  domain.ConflictPolicy(opts.OnConflict),
 		MaxAttempts: opts.MaxAttempts,
-		HistoryMode: c.historyMode,
 	})
 	return toSDKSyncResult(result), mapSyncErr(err)
 }

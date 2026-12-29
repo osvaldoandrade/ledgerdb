@@ -184,19 +184,13 @@ type Maintenance interface {
 }
 
 // Remote is what sync, push and the automatic sync around every write need
-// from origin: they have no use case. Each method works on the repository
-// of cfg through a store with the settings of cfg, so replayed commits are
-// signed and flushed like the writes of the invocation.
+// from origin.
 type Remote interface {
-	// Fetch fetches origin's main and fast-forwards local main to it when
-	// that discards nothing.
-	Fetch(ctx context.Context, cfg Config) error
-	// Sync integrates origin's main and pushes local commits without
-	// discarding any (see `ledgerdb sync --help`).
-	Sync(ctx context.Context, cfg Config, opts domain.SyncOptions) (domain.SyncResult, error)
-	// Push pushes local main to origin as a fast-forward; a rejected push
-	// returns domain.ErrSyncConflict.
-	Push(ctx context.Context, cfg Config) error
+	// RemoteService returns the exchanges of the repository of cfg with its
+	// origin, through a store with the settings of cfg, so replayed commits
+	// are signed and flushed like the writes of the invocation, and in its
+	// history mode.
+	RemoteService(cfg Config) RemoteService
 }
 
 // Recovery is what backup, backup verify, restore and truncate need.

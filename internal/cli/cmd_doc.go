@@ -39,7 +39,7 @@ type DocPutter interface {
 // and the payload (docapp.ErrInvalidJSON, docapp.ErrSchemaViolation), exit 2,
 // and domain.ErrHeadChanged (another writer moved the document first) or
 // domain.ErrRefChanged (main kept moving under the compare-and-swap), exit 4
-// and retryable; those of the automatic fetch and sync (runWithAutoSync).
+// and retryable; those of the automatic fetch and sync (runDocWrite).
 // Concurrency: see RootOptions.
 //
 // Time: O(d) | Space: O(d) for the command, where d is the size of the
@@ -67,12 +67,8 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 				return err
 			}
 			service := opts.deps.Docs.PutService(opts.Config)
-			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Put(cmd.Context(), args[0], args[1], data)
-				if err != nil {
-					return err
-				}
-				return writePutResult(cmd, result, opts.JSONOutput)
+			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
+				return service.Put(cmd.Context(), args[0], args[1], data)
 			})
 		},
 	}
@@ -158,12 +154,8 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 				return err
 			}
 			service := opts.deps.Docs.PatchService(opts.Config)
-			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Patch(cmd.Context(), args[0], args[1], data)
-				if err != nil {
-					return err
-				}
-				return writePutResult(cmd, result, opts.JSONOutput)
+			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
+				return service.Patch(cmd.Context(), args[0], args[1], data)
 			})
 		},
 	}
@@ -202,12 +194,8 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.DeleteService(opts.Config)
-			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Delete(cmd.Context(), args[0], args[1])
-				if err != nil {
-					return err
-				}
-				return writePutResult(cmd, result, opts.JSONOutput)
+			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
+				return service.Delete(cmd.Context(), args[0], args[1])
 			})
 		},
 	}
@@ -250,12 +238,8 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.RevertService(opts.Config)
-			return runWithAutoSync(cmd, opts, func() error {
-				result, err := service.Revert(cmd.Context(), args[0], args[1], f)
-				if err != nil {
-					return err
-				}
-				return writePutResult(cmd, result, opts.JSONOutput)
+			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
+				return service.Revert(cmd.Context(), args[0], args[1], f)
 			})
 		},
 	}
