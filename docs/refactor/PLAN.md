@@ -281,7 +281,9 @@ Round 1 reviewed `4d4ee12`; `REVIEWS.md` holds the three reviews, whose items
 are named here by reviewer and number (A1 is item 1 of reviewer A). Every item
 is implemented, or refused for a reason recorded in `REVIEWS.md` when the
 round closes. Contracts change first, in series (R2-1, then R2-5a, then
-R2-5b); the other packages run in parallel on disjoint files.
+R2-5b); the other packages run in parallel on disjoint files, in two
+batches: R2-6a, R2-8 and R2-10, then R2-6b, R2-7, R2-9 and R2-10b, because
+the CLI, sync and truncate packages build on what the first batch adds.
 
 | WP | Items | Files | After |
 | --- | --- | --- | --- |
@@ -293,12 +295,13 @@ R2-5b); the other packages run in parallel on disjoint files.
 | R2-T0 test time | the git adapter's independent tests run in parallel, so a busy machine no longer pushes the package past go test's 10-minute limit | `internal/infra/gitrepo/*_test.go` | R2-3 |
 | R2-5a use-case contracts | A23, B17 (shared vocabulary), B6 (next transaction), A10 (history mode in the write), A12, B9, C28 (declared ports), A11, C31 (schema bytes, policy service), A13, B10, C48 (ports structs, codecs built once), A16 (sentinels), C14 (one id generator) | ports, types and constructors of `internal/app`, `internal/domain`, the store side of `internal/infra/gitrepo`, `internal/infra/{filesystem,ident}`, `internal/wire`, and their callers | R2-1..4 |
 | R2-5b roots and CLI ports | A22, B26 (roots only connect, query-explain use case), A3, C24 (SDK reads through the sidecar, index specs for both roots), A2, B7, C24 (index API), A9, B12 (contexts on I/O), B5 (fold), A19, B26, C40 (process struct, value receivers, forwarders), C29 (CLI ports) | `internal/wire`, `internal/cli`, `pkg`, the parts of `internal/infra/{sqliteindex,sqlitemaint,gitrepo}` and `internal/app/{index,integrity,repo}` these need, `internal/archtest` | R2-5a, R2-2 |
-| R2-6a git core | A8, B4, C9, A7, B11, C10, C2, C7, C26 (signing, push), B16, A6 (writers, names, hashes) | `internal/infra/gitrepo` but `sync*.go`, `internal/infra/backupfile` | R2-5b |
-| R2-8 SDK | B15, C22, C25, A20, C23, A4/C43 (SDK), A2/B7/C24 (watch loop), C50 (example) | `pkg/ledgerdbsdk` but `doc.go`, `sync.go` | R2-5b |
-| R2-9 CLI | C6, B14, C29, A14, C27, A4/B25/C43 (logger, streams), C45 (serve), B24, B23/C42 (CLI), B22 (CLI), C44 (CLI), C39 (CLI), C48 (scaffold), C21 (CLI), C38 | `internal/cli`, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-5b |
-| R2-10 use cases | C4, C44 (index), C13 (index), C15, C45, C47, C16, B7 (doctor), A16 (remedies), C17, C18, C48 (truncate), A14 (due policy), B28, B8, C28 (doc), C39 (doc), C38 (doc), B29 | `internal/app` | R2-5b |
-| R2-6b git performance | B3, C1, C3, C11, C12, C14, C13 (state walk), B2, C41, C45 (compaction) | `internal/infra/gitrepo` but `sync*.go`, `push.go` | R2-6a |
-| R2-7 sync | A1, B1, C30, A2/B7 (auto-sync), C5, C8, B13, C26 (sync), C45 (sync), C10 (fetch), C12 (fetch), C47 (sync), B19 (sync) | `internal/infra/gitrepo/sync*.go`, `push.go`, a new use case in `internal/app`, `internal/wire/remote.go`, `internal/cli/autosync.go`, `pkg/ledgerdbsdk/{doc,sync}.go` | R2-6a |
+| R2-6a git core | A8, B4, C9 (one git runner, whose environment is a test boundary so the git adapter's tests can run in parallel), A7, B11, C10, A6 (one atomic writer, names, hashes), C2, C7, C26 (signing, push), B16 | `internal/infra/gitrepo` but `sync*.go`, `internal/infra/hash`, the shared file helpers in `internal/platform` | R2-5b |
+| R2-8 SDK | B15, C22, C25, A20, A4/C43 (lazy process), A2/B7/C24 (watch loop), C50 (example) | `pkg/ledgerdbsdk` but `doc.go`, `sync.go`; `tests/sdk_example` | R2-5b |
+| R2-10 use cases | C4, C13 (index), C15, C45, C47, C16, B7 and A16 (doctor verdict, remedies), A14 (due policy), C48 (the 10-method port), B28, B8, C28, C39, C38 (doc), B29, C44 (wrapping) | `internal/app` but `dr` and `truncate`, `internal/infra/sqliteindex`, the wiring of what it changes | R2-5b |
+| R2-6b git performance | B3, C1, C3, C11, C12, C14, C13 (state walk), B2, C41, C45 (compaction), C48 and B29 (truncate, both sides), C44 (`Since` classification) | `internal/infra/gitrepo` but `sync*.go`, `push.go`; `internal/app/truncate` | R2-6a, R2-10 |
+| R2-7 sync | A1, B1, C30, A2/B7 (auto-sync), C5, C8, B13, C26 (sync), C45 (sync), C10 (fetch), C12 (fetch), C47 (sync), B19 (sync), B25 (refspecs), B15 and C23 (the SDK's write-then-sync and Push) | `internal/infra/gitrepo/sync*.go`, `push.go`, a new use case in `internal/app`, `internal/wire/remote.go`, `internal/cli/{autosync,cmd_sync}.go`, `pkg/ledgerdbsdk/{doc,sync}.go` | R2-6a, R2-10 |
+| R2-9 CLI | C6, B14, C29, A14 (serve calls the use cases and the due policy), C27, A4/B25/C43 (logger, streams), C45 (serve), C47 (buffered stats, serve's write-through), B24, B23/C42, B22, C44, C39, C48 (scaffold), C21, C38, B7 (doctor verdict), A16 (short hashes), B29 (metrics output) | `internal/cli` but the sync files, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-10 |
+| R2-10b backup and restore | C17, C18, C10 (restore), A6 (directory flush), B28, C47 (staging), C48, B29, C42, C39, B22 (dr parts) | `internal/app/dr`, `internal/infra/backupfile` | R2-6a |
 | R2-11 git packages | A6 (split), B16, C41, C42 (gitrepo) | `internal/infra/gitrepo` | R2-6b, R2-7 |
 | R2-12 tests | A18, B30, B31, C33, C34, C35 (benchmarks), C50 (benchmarks), C51 | `*_test.go`, `bench`, `internal/testutil` | R2-11 |
 | R2-13 lint | B32, A17, B27, C44 (wrapping), A15 (rationales), B21/C39 (dead code no test pins), B18, B19, B20, C37, C38 (sweep) | `.golangci.yml` and what it reports | R2-12 |
@@ -310,4 +313,5 @@ per operation rely on them); the `[]error` table of A19 (it brings back an
 init function measured in the peak memory of every CLI process); every part
 of A13, A15, A18, B21, B30, C34 and C39 that deletes a test; the exit-code
 changes of C44; the stderr warnings and opt-in flags of C49; the configured
-GitHub Enterprise host of C7.
+GitHub Enterprise host of C7; the context C44 adds to error texts (error
+texts a caller sees are frozen).
