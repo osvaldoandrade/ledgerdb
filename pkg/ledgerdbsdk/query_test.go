@@ -20,7 +20,7 @@ func newQueryTestClient(t *testing.T) *Client {
 	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
-	store, err := sqliteindex.Open(dbPath)
+	store, err := sqliteindex.Open(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}

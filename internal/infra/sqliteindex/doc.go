@@ -28,24 +28,29 @@
 // The files: open.go opens a sidecar (Store, through OpenWithOptions, which
 // creates or migrates its schema) or an existing SQLite file without
 // touching its schema (OpenExisting, which every other connection to a
-// sidecar uses, sqlitemaint's included); schema.go holds the DDL and the
-// migration; store.go the Store's own calls, ReadDoc among them, which reads
-// a row the way the SDK does; tx.go its transactions, the indexapp.StoreTx
-// port, with the collection tables; indexes.go and violations.go the index
-// specs and their duplicate keys; snapshot.go copies a live sidecar into a
-// standalone file for backups; explain.go shows the plan SQLite chooses for
-// a query on a query-only connection.
+// sidecar uses); schema.go holds the DDL and the migration; store.go the
+// Store's own calls, ReadDoc among them, which the SDK reads a row through;
+// tx.go its transactions, the indexapp.StoreTx port, with the collection
+// tables; indexes.go and violations.go the index specs and their duplicate
+// keys; snapshot.go copies a live sidecar into a standalone file for
+// backups; sidecar.go holds Sidecar, which maintains and probes a sidecar
+// that exists for the maintenance run and doctor, and explain.go its
+// ExplainQueryPlan, which shows the plan SQLite chooses for a query on a
+// query-only connection.
 //
-// Errors: ErrSchemaTooNew when a newer release wrote the sidecar;
-// domain.ErrInvalidSQL, wrapped in front of SQLite's message, when
-// ExplainQueryPlan gets SQL that SQLite cannot run. The other errors say
-// what was being done and, when the driver failed, wrap its error, which
-// keeps sql.ErrTxDone and context errors matchable; the CLI prints their
-// texts, so they never change.
+// Errors: ErrPathRequired for a blank sidecar path; ErrSchemaTooNew when a
+// newer release wrote the sidecar; domain.ErrInvalidSQL, wrapped in front of
+// SQLite's message, when ExplainQueryPlan gets SQL that SQLite cannot run.
+// The other errors say what was being done and, when the driver failed, wrap
+// its error, which keeps sql.ErrTxDone and context errors matchable; the CLI
+// prints their texts, so they never change. A missing sidecar is not an
+// error for Sidecar: Maintain reports it skipped and IndexHead reports it
+// absent.
 //
 // Concurrency: a Store holds one connection, so its calls and its
 // transactions are serialized: while a transaction is open, every other call
-// of the same Store waits for it, or for its own context. Other processes
+// of the same Store waits for it, or for its own context. A Sidecar has no
+// state: each of its calls opens a connection of its own. Other processes
 // share the file through WAL: readers never block the writer, and every
 // connection waits up to five seconds for the locks of the others.
 package sqliteindex

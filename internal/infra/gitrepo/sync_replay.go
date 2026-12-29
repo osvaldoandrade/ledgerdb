@@ -289,18 +289,17 @@ func (rp *replayer) commitResolution(ctx context.Context, tree plumbing.Hash, tx
 }
 
 // signedCommit writes a signed commit of tree on top of the tip with `git
-// commit-tree -S` (writeSignedCommit), message "ledgerdb tx <txID>", and
-// records it in written.
+// commit-tree -S` (Store.commitTree, with no git setting of its own),
+// message "ledgerdb tx <txID>", and records it in written.
 //
-// Errors: those of writeSignedCommit: the git program missing, or failing
-// to sign.
+// Errors: those of commitTree: the git program missing, or failing to sign.
 // Concurrency: as replayer; the git process writes the commit object into
 // the repository.
 //
 // Time: O(1) | Space: O(1): one git process.
 func (rp *replayer) signedCommit(ctx context.Context, tree plumbing.Hash, txID string) (plumbing.Hash, error) {
 	parent := plumbing.NewHashReference(plumbing.ReferenceName(mainRefName), rp.tip)
-	hash, err := rp.store.writeSignedCommit(ctx, tree, parent, txID)
+	hash, err := rp.store.commitTree(ctx, tree, parent, txID, nil)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}

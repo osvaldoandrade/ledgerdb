@@ -487,6 +487,32 @@ func TestVerifyOptionValidation(t *testing.T) {
 	}
 }
 
+// TestVerifyOptionsValidate checks the rule the CLI asks the options for
+// instead of writing it again: Incremental together with a Since that is not
+// blank is ErrConflictingOptions itself, and every other combination passes,
+// a blank Since and a negative number of workers included (Verify reads
+// those as no commit and as GOMAXPROCS).
+func TestVerifyOptionsValidate(t *testing.T) {
+	for _, since := range []string{"c1", " c1 ", "refs/heads/main"} {
+		if err := (VerifyOptions{Incremental: true, Since: since}).Validate(); err != ErrConflictingOptions {
+			t.Errorf("Incremental with Since %q: Validate() = %v, want ErrConflictingOptions itself", since, err)
+		}
+	}
+	for _, opts := range []VerifyOptions{
+		{},
+		{Deep: true},
+		{Incremental: true},
+		{Incremental: true, Deep: true, Since: " \t"},
+		{Since: "c1"},
+		{Since: "c1", Deep: true, Workers: 4},
+		{Workers: -1},
+	} {
+		if err := opts.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v, want nil", opts, err)
+		}
+	}
+}
+
 // TestVerifyChecksOptionsBeforeTheRepositoryPath checks the order of the
 // errors of a verify that cannot start: Incremental with Since is
 // ErrConflictingOptions even from a service bound to a blank path, and

@@ -341,14 +341,14 @@ func TestCharOpenPathRules(t *testing.T) {
 	work := t.TempDir()
 	t.Chdir(work)
 	for _, path := range []string{"", " ", "\t\n"} {
-		if store, err := Open(path); err == nil || err.Error() != "sqlite path required" || store != nil {
+		if store, err := Open(context.Background(), path); err == nil || err.Error() != "sqlite path required" || store != nil {
 			t.Errorf("Open(%q) = %v, %v", path, store, err)
 		}
 	}
 
 	dir := t.TempDir()
 	questionable := filepath.Join(dir, "a?b", "index.db")
-	store, err := Open(questionable)
+	store, err := Open(context.Background(), questionable)
 	if err == nil || err.Error() != "sqlite path must not contain '?': "+questionable || store != nil {
 		t.Fatalf("Open of a path with '?' = %v, %v", store, err)
 	}
@@ -367,13 +367,13 @@ func TestCharOpenPathRules(t *testing.T) {
 
 	// A URI: no directory is created for it.
 	missingDir := filepath.Join(dir, "uri dir")
-	if store, err := Open(fileURI(filepath.Join(missingDir, "index.db"), url.Values{"mode": {"rwc"}})); err == nil || !strings.HasPrefix(err.Error(), "open sqlite index: ") || store != nil {
+	if store, err := Open(context.Background(), fileURI(filepath.Join(missingDir, "index.db"), url.Values{"mode": {"rwc"}})); err == nil || !strings.HasPrefix(err.Error(), "open sqlite index: ") || store != nil {
 		t.Fatalf("Open of a URI in a missing directory = %v, %v", store, err)
 	}
 	if _, err := os.Stat(missingDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Open created the directory of a URI: %v", err)
 	}
-	viaURI, err := Open(fileURI(filepath.Join(dir, "by uri.db"), url.Values{"mode": {"rwc"}}))
+	viaURI, err := Open(context.Background(), fileURI(filepath.Join(dir, "by uri.db"), url.Values{"mode": {"rwc"}}))
 	if err != nil {
 		t.Fatalf("Open of a URI: %v", err)
 	}
@@ -388,7 +388,7 @@ func TestCharOpenPathRules(t *testing.T) {
 	}
 
 	// In memory: nothing appears on disk.
-	memory, err := Open(":memory:")
+	memory, err := Open(context.Background(), ":memory:")
 	if err != nil {
 		t.Fatalf("Open(:memory:): %v", err)
 	}
@@ -991,7 +991,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 
-		store, err := OpenWithOptions(path, OpenOptions{Fast: true})
+		store, err := OpenWithOptions(context.Background(), path, OpenOptions{Fast: true})
 		if tc.wantErr != "" {
 			if err == nil || err.Error() != tc.wantErr || store != nil {
 				t.Errorf("version %q: Open = %v, %v; want %q", tc.stored, store, err, tc.wantErr)
@@ -1046,7 +1046,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		t.Fatalf("take the write lock: %v", err)
 	}
-	reader, err := Open(path)
+	reader, err := Open(context.Background(), path)
 	if err != nil {
 		t.Fatalf("Open while another connection writes: %v", err)
 	}

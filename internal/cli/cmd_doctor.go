@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"time"
@@ -17,6 +18,14 @@ const (
 	doctorExitWarn     = 1
 	doctorExitCritical = 2
 )
+
+// Diagnoser is what `doctor` calls on its use case, which is bound to the
+// repository of the invocation. doctorapp.Service implements it.
+type Diagnoser interface {
+	// Diagnose inspects the repository and the sidecar of opts without
+	// writing, and grades what it finds.
+	Diagnose(ctx context.Context, opts doctorapp.Options) (doctorapp.Report, error)
+}
 
 // newDoctorCmd builds `doctor`, which grades the health of the repository
 // (doctorapp.Service.Diagnose) without changing it, prints the report

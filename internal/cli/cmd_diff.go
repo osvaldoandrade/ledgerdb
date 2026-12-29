@@ -2,12 +2,20 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"io"
 
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/spf13/cobra"
 )
+
+// Differ is what `diff` calls on its use case, which is bound to the
+// repository of the invocation. statsapp.DiffService implements it.
+type Differ interface {
+	// Diff compares the documents of the refs refA and refB.
+	Diff(ctx context.Context, refA, refB string, opts statsapp.DiffOptions) (statsapp.DiffResult, error)
+}
 
 // newDiffCmd builds `diff`, which compares the documents of two refs
 // (statsapp.DiffService.Diff) and prints, per collection, what was added,

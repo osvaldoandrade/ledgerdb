@@ -3,6 +3,7 @@ package integrity
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 )
@@ -128,6 +129,23 @@ type VerifyOptions struct {
 	// Workers bounds the goroutines that decode, hash and rebuild streams.
 	// Zero or less uses GOMAXPROCS.
 	Workers int
+}
+
+// Validate checks that the options ask for one scope: a full verify, an
+// incremental one or one since a commit. Verify calls it first, and a
+// driver that words the mistake for its user (the CLI names its flags)
+// calls it before.
+//
+// Errors: ErrConflictingOptions, itself, for Incremental together with a
+// Since that is not blank.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(n) | Space: O(1), where n is the length of Since.
+func (o VerifyOptions) Validate() error {
+	if o.Incremental && strings.TrimSpace(o.Since) != "" {
+		return ErrConflictingOptions
+	}
+	return nil
 }
 
 // VerifyResult is the report of VerifyService.Verify. Every verified stream

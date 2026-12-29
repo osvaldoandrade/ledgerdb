@@ -57,7 +57,8 @@ type InitPorts struct {
 }
 
 // ManifestRepairStore is the port RepairManifestService uses to inspect the
-// repository it is bound to and persist its db.yaml.
+// repository it is bound to and persist its db.yaml; the git adapter
+// implements it (gitrepo.ManifestRepair), in the vocabulary of this package.
 type ManifestRepairStore interface {
 	// DetectFormat samples the documents on the main branch. Documents that
 	// disagree are reported through DetectedFormat.Ambiguous, not as an

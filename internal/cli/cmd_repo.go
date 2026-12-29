@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"time"
@@ -9,6 +10,14 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
+
+// Initializer is what `init` calls on its use case, which is bound to the
+// repository to create. repoapp.InitService implements it; a test of the
+// command passes a fake.
+type Initializer interface {
+	// Init creates the repository and writes its db.yaml as opts says.
+	Init(ctx context.Context, opts repoapp.InitOptions) error
+}
 
 // newInitCmd builds `init`, which creates a bare repository at --repo with
 // its db.yaml and, with --remote, its origin (repoapp.InitService.Init). It
@@ -73,6 +82,14 @@ origin is configured, and writes then fetch from it and push to it (see
 	return cmd
 }
 
+// Cloner is what `clone` calls on its use case. repoapp.CloneService
+// implements it.
+type Cloner interface {
+	// Clone copies the repository at url into the directory path, which it
+	// resolves, and writes the db.yaml the copy needs.
+	Clone(ctx context.Context, url, path string) error
+}
+
 // newCloneCmd builds `clone`, which clones a repository as a bare one into
 // path, by default the last part of the URL, and writes its db.yaml
 // (repoapp.CloneService.Clone). It prints nothing.
@@ -115,6 +132,13 @@ which never prompts.`,
 			return opts.deps.Repo.CloneService(opts.Config).Clone(cmd.Context(), args[0], path)
 		},
 	}
+}
+
+// StatusReader is what `status` calls on its use case, which is bound to
+// the repository it reads. repoapp.StatusService implements it.
+type StatusReader interface {
+	// Status returns where the repository is, its HEAD and its manifest.
+	Status(ctx context.Context) (domain.RepoStatus, error)
 }
 
 // newStatusCmd builds `status`, which prints where the repository is,

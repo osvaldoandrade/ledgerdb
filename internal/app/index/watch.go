@@ -65,6 +65,27 @@ type WatchLoop struct {
 	randInt64N func(n int64) int64
 }
 
+// Validate checks the schedule a driver took from its user, before Run, so
+// that every driver refuses the same values.
+//
+// Errors, in this order: ErrInvalidInterval, itself, for an Interval that is
+// not positive, unless Once is set (a single iteration waits for nothing);
+// ErrInvalidJitter, itself, for a negative Jitter.
+// Concurrency: reads w only; see WatchLoop.
+// Why Run does not call it: Run reads an Interval that is not positive as
+// one second of backoff and a Jitter that is not positive as none, which a
+// loop built in code relies on; a driver whose user typed the value refuses
+// it instead of correcting it.
+func (w *WatchLoop) Validate() error {
+	switch {
+	case !w.Once && w.Interval <= 0:
+		return ErrInvalidInterval
+	case w.Jitter < 0:
+		return ErrInvalidJitter
+	}
+	return nil
+}
+
 // Run executes the loop until one of the stop conditions documented on
 // WatchLoop is met. Each iteration's outcome is one row of a decision:
 // the context ended, a failure with Once, a failure, a success.

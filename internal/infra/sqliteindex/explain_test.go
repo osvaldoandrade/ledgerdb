@@ -44,7 +44,7 @@ func explainTestDB(t *testing.T) string {
 // parent.
 func TestExplainQueryPlanReturnsThePlan(t *testing.T) {
 	path := explainTestDB(t)
-	plan, err := ExplainQueryPlan(context.Background(), path, `SELECT doc_id FROM tasks WHERE status = 'open'`)
+	plan, err := Sidecar{}.ExplainQueryPlan(context.Background(), path, `SELECT doc_id FROM tasks WHERE status = 'open'`)
 	if err != nil {
 		t.Fatalf("ExplainQueryPlan: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestExplainQueryPlanReturnsThePlan(t *testing.T) {
 		}
 	}
 
-	nested, err := ExplainQueryPlan(context.Background(), path,
+	nested, err := Sidecar{}.ExplainQueryPlan(context.Background(), path,
 		`SELECT doc_id FROM tasks WHERE status IN (SELECT status FROM tasks WHERE doc_id = 'a')`)
 	if err != nil {
 		t.Fatalf("ExplainQueryPlan with a subquery: %v", err)
@@ -97,7 +97,7 @@ func TestExplainQueryPlanRejectsInvalidSQL(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := ExplainQueryPlan(context.Background(), path, tc.query)
+			plan, err := Sidecar{}.ExplainQueryPlan(context.Background(), path, tc.query)
 			if plan != nil || !errors.Is(err, domain.ErrInvalidSQL) {
 				t.Fatalf("got %+v, %v; want domain.ErrInvalidSQL", plan, err)
 			}
@@ -119,7 +119,7 @@ func TestExplainQueryPlanDatabaseProblemsAreNotInvalidSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{missing, notADatabase} {
-		_, err := ExplainQueryPlan(context.Background(), path, "SELECT 1")
+		_, err := Sidecar{}.ExplainQueryPlan(context.Background(), path, "SELECT 1")
 		if err == nil || errors.Is(err, domain.ErrInvalidSQL) || !strings.HasPrefix(err.Error(), "explain query plan: ") {
 			t.Errorf("%s: error %v, want an \"explain query plan: \" error that is not domain.ErrInvalidSQL", filepath.Base(path), err)
 		}
@@ -127,7 +127,7 @@ func TestExplainQueryPlanDatabaseProblemsAreNotInvalidSQL(t *testing.T) {
 	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the missing database was created (stat error %v)", err)
 	}
-	if _, err := ExplainQueryPlan(context.Background(), " ", "SELECT 1"); err == nil || err.Error() != "sqlite path required" {
+	if _, err := (Sidecar{}).ExplainQueryPlan(context.Background(), " ", "SELECT 1"); err == nil || err.Error() != "sqlite path required" {
 		t.Errorf("blank path: error %v, want \"sqlite path required\"", err)
 	}
 }
@@ -165,7 +165,7 @@ func TestExplainQueryPlanOpensTheFileItsPathNames(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		plan, err := ExplainQueryPlan(context.Background(), path, `SELECT doc_id FROM tasks WHERE status = 'open'`)
+		plan, err := Sidecar{}.ExplainQueryPlan(context.Background(), path, `SELECT doc_id FROM tasks WHERE status = 'open'`)
 		if err != nil || len(plan) == 0 || !strings.Contains(plan[0].Detail, "idx_tasks_status") {
 			t.Errorf("%q: plan %+v, error %v; want a step that searches tasks with idx_tasks_status", name, plan, err)
 		}
@@ -199,7 +199,7 @@ func TestExplainQueryPlanLeavesNoWALFilesBehind(t *testing.T) {
 		t.Fatalf("the closed WAL sidecar has companions %v (%v)", before, err)
 	}
 
-	if _, err := ExplainQueryPlan(context.Background(), path, "SELECT * FROM tasks"); err != nil {
+	if _, err := (Sidecar{}).ExplainQueryPlan(context.Background(), path, "SELECT * FROM tasks"); err != nil {
 		t.Fatalf("ExplainQueryPlan: %v", err)
 	}
 	if after, err := os.ReadDir(filepath.Dir(path)); err != nil || len(after) != 1 {
@@ -222,7 +222,7 @@ func TestExplainQueryPlanWritesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, query := range []string{"SELECT 1; DELETE FROM tasks", "SELECT 1; CREATE TABLE x (a)", "SELECT 1; DROP TABLE tasks"} {
-		if plan, err := ExplainQueryPlan(context.Background(), path, query); err == nil {
+		if plan, err := (Sidecar{}).ExplainQueryPlan(context.Background(), path, query); err == nil {
 			t.Errorf("%q: plan %+v, want an error", query, plan)
 		}
 	}

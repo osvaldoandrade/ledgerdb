@@ -1173,7 +1173,7 @@ func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 }
 
 // TestSyncReplaysSignedCommits checks that a store that signs commits
-// re-signs the commits it replays (writeSignedCommit) and keeps their
+// re-signs the commits it replays (Store.commitTree) and keeps their
 // "ledgerdb tx <id>" message. It skips where git cannot sign with SSH.
 func TestSyncReplaysSignedCommits(t *testing.T) {
 	syncTestSSHSigning(t)

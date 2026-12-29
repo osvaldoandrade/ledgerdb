@@ -29,7 +29,7 @@ type RepoInspector interface {
 }
 
 // SidecarProbe reads the SQLite index sidecar without modifying it; the
-// sqlitemaint adapter implements it.
+// sidecar adapter implements it (sqliteindex.Sidecar).
 type SidecarProbe interface {
 	// IndexHead returns what the sidecar at dbPath says it has indexed. A
 	// database that does not exist is reported, not created.

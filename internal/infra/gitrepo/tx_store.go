@@ -667,16 +667,6 @@ func writeUnsignedCommit(s storer.EncodedObjectStorer, treeHash plumbing.Hash, b
 	return s.SetEncodedObject(obj)
 }
 
-// writeSignedCommit creates a signed commit in the repository of s with
-// `git commit-tree -S`.
-//
-// Errors: those of commitTree.
-//
-// Time: O(1) | Space: O(1), besides the git process.
-func (s *Store) writeSignedCommit(ctx context.Context, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
-	return s.commitTree(ctx, treeHash, baseRef, txID, nil)
-}
-
 // commitTree runs `git commit-tree -S` in the repository of s (git -C
 // <path of s>), with optional `-c key=value` settings.
 //

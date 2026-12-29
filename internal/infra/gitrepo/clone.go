@@ -243,7 +243,7 @@ func adoptGoGitCloneLayout(path string) error {
 	return nil
 }
 
-// writeClonedManifest stores the manifest LoadManifest infers for the fresh
+// writeClonedManifest stores the manifest inferManifest infers for the fresh
 // clone at path (detected format, or defaults when there are no documents
 // yet), so the repository no longer depends on detection. A db.yaml already
 // there is kept: WriteManifestFile refuses to replace it (os.ErrExist,

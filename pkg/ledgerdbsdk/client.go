@@ -4,11 +4,13 @@
 // the repository in sync, once or with a watch, and queries it; and it
 // syncs, maintains and diagnoses the repository.
 //
-// The package is a composition root: it builds the use cases and adapters
-// of its clients with the constructors it shares with the CLI
-// (internal/wire/core), so a client writes exactly what the CLI writes; and
-// it never imports the CLI or the CLI's composition root (internal/wire), so
-// a program that embeds it links neither cobra nor Prometheus.
+// The package is a composition root: it builds the use cases of its clients
+// with the constructors it shares with the CLI (internal/wire/core), so a
+// client writes exactly what the CLI writes, and names itself the two
+// adapters it configures or reads directly, the git store and the SQLite
+// sidecar; and it never imports the CLI or the CLI's composition root
+// (internal/wire), so a program that embeds it links neither cobra nor
+// Prometheus.
 //
 // Invariants: every client of a process works on the git runtime of the
 // process (see process), so clients of one repository share its handle, its
@@ -37,6 +39,8 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
 )
 
@@ -89,8 +93,8 @@ type Client struct {
 	repo core.Repo
 
 	mu         sync.Mutex
-	indexStore *core.Sidecar // the open sidecar
-	db         *sql.DB       // the database handle of indexStore
+	indexStore *sqliteindex.Store // the open sidecar
+	db         *sql.DB            // the database handle of indexStore
 
 	watchMu sync.Mutex
 	watch   *watchState
@@ -160,7 +164,7 @@ func New(cfg Config) (*Client, error) {
 		repoPath:    repoPath,
 		layout:      layout,
 		historyMode: historyMode,
-		repo: process.Repo(repoPath, core.StoreOptions{
+		repo: process.Repo(repoPath, gitrepo.StoreOptions{
 			SignCommits: normalized.SignCommits,
 			SignKey:     normalized.SignKey,
 			Durability:  durability,
@@ -250,10 +254,11 @@ var (
 
 // manifestOrigins says where the format of a repository came from, in the
 // words of a mismatch error, for the sources that bind the format of a
-// client. The defaults bind nothing and are absent. Read-only.
-var manifestOrigins = map[core.ManifestSource]string{
-	core.ManifestFile:     "per db.yaml",
-	core.ManifestDetected: "detected from its documents; db.yaml is missing",
+// client: db.yaml, and the format detected from the documents because
+// db.yaml is missing. The defaults bind nothing and are absent. Read-only.
+var manifestOrigins = map[gitrepo.ManifestSource]string{
+	gitrepo.ManifestSourceFile:     "per db.yaml",
+	gitrepo.ManifestSourceDetected: "detected from its documents; db.yaml is missing",
 }
 
 // setting returns the value table maps v to, v being the value of the
@@ -302,7 +307,7 @@ func override[K, V ~string](table map[K]V, name string, configured K, repository
 // Concurrency: pure; safe from any goroutine.
 // Why a mismatch fails: a client that wrote in another format than the
 // repository's would put documents where its readers do not look.
-func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source core.ManifestSource) (domain.StreamLayout, domain.HistoryMode, error) {
+func resolveManifestOverrides(cfg Config, manifest domain.Manifest, source gitrepo.ManifestSource) (domain.StreamLayout, domain.HistoryMode, error) {
 	origin := manifestOrigins[source]
 	layout, err := override(streamLayouts, "stream layout", cfg.StreamLayout, manifest.StreamLayout, origin)
 	if err != nil {

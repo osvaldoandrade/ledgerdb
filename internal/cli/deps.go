@@ -5,18 +5,7 @@ import (
 	"io"
 	"time"
 
-	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
-	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
-	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
-	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
-	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
-	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
-	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
-	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -75,6 +64,11 @@ type Config struct {
 // Why one interface per family: each is the port of the commands that use
 // it, small and named by the consumer, and a test fakes only the family it
 // needs.
+// Why a family returns interfaces: each use case comes back as the small
+// interface its command declares next to itself (DocPutter in cmd_doc.go,
+// IndexSyncer in cmd_index.go), which names only what the command calls, so
+// that a command depends on that method alone and a test hands it a fake
+// use case.
 type Deps struct {
 	Repo        Repository  // the root command and init, clone, status, repair
 	Docs        Documents   // doc put, get, patch, delete, revert, log
@@ -99,17 +93,17 @@ type Repository interface {
 	// documents disagree.
 	LoadManifest(ctx context.Context, cfg Config, given string) (domain.Manifest, error)
 	// InitService returns `ledgerdb init` of the repository of cfg.
-	InitService(cfg Config) *repoapp.InitService
+	InitService(cfg Config) Initializer
 	// CloneService returns `ledgerdb clone`, which creates a repository at
 	// the path it is given, not at cfg.RepoPath, with the settings of cfg.
-	CloneService(cfg Config) *repoapp.CloneService
+	CloneService(cfg Config) Cloner
 	// StatusService returns `ledgerdb status` of the repository of cfg.
-	StatusService(cfg Config) *repoapp.StatusService
+	StatusService(cfg Config) StatusReader
 	// RepairManifestService returns `ledgerdb repair manifest` of the
 	// repository of cfg. It reads the documents through the git runtime of
 	// the process and writes db.yaml, never a commit, so only the
 	// repository of cfg matters.
-	RepairManifestService(cfg Config) *repoapp.RepairManifestService
+	RepairManifestService(cfg Config) ManifestRepairer
 }
 
 // Documents is what the doc commands need: each method returns the use case
@@ -117,31 +111,31 @@ type Repository interface {
 // writes, its history mode.
 type Documents interface {
 	// PutService returns `doc put`.
-	PutService(cfg Config) *docapp.PutService
+	PutService(cfg Config) DocPutter
 	// GetService returns `doc get`.
-	GetService(cfg Config) *docapp.GetService
+	GetService(cfg Config) DocGetter
 	// PatchService returns `doc patch`.
-	PatchService(cfg Config) *docapp.PatchService
+	PatchService(cfg Config) DocPatcher
 	// DeleteService returns `doc delete`.
-	DeleteService(cfg Config) *docapp.DeleteService
+	DeleteService(cfg Config) DocDeleter
 	// RevertService returns `doc revert`.
-	RevertService(cfg Config) *docapp.RevertService
+	RevertService(cfg Config) DocReverter
 	// LogService returns `doc log`.
-	LogService(cfg Config) *docapp.LogService
+	LogService(cfg Config) DocLogger
 }
 
 // Collections is what collection apply and the migrate commands need.
 type Collections interface {
 	// CollectionService returns `collection apply` of the repository of
 	// cfg, on its store.
-	CollectionService(cfg Config) *collectionapp.Service
+	CollectionService(cfg Config) CollectionApplier
 	// PolicyService returns the schema enforcement switch of `collection
 	// apply --enforce-schema` of the repository of cfg, on its store.
-	PolicyService(cfg Config) *collectionapp.PolicyService
+	PolicyService(cfg Config) SchemaEnforcer
 	// MigrateService returns the migrations of the repository of cfg, which
 	// apply collections on its store and record the applied ones in
 	// db.yaml.
-	MigrateService(cfg Config) *migrateapp.Service
+	MigrateService(cfg Config) Migrator
 }
 
 // Index is what the commands of the SQLite sidecar need: index sync and
@@ -152,9 +146,10 @@ type Index interface {
 	// that fills it from the repository of cfg and reports to the observer
 	// it is given (nil: nothing), and the sidecar, to close once the syncs
 	// are done. A command calls the constructor once its observers exist,
-	// after the sidecar opened. Opening the sidecar does not consult ctx:
-	// SQLite's busy timeout bounds its wait.
-	IndexSync(ctx context.Context, cfg Config, db string, fast bool) (func(indexapp.Observer) *indexapp.SyncService, io.Closer, error)
+	// after the sidecar opened. The opening checks, and when needed
+	// migrates, the schema of the sidecar under ctx: when ctx ends first,
+	// the error wraps ctx's and nothing stays open.
+	IndexSync(ctx context.Context, cfg Config, db string, fast bool) (func(indexapp.Observer) IndexSyncer, io.Closer, error)
 	// ServeMetrics registers the index metrics and serves them on /metrics
 	// at addr ("auto" is 127.0.0.1:9090; a host other than a loopback one
 	// only with allowPublic) until stop is called or ctx ends. It returns
@@ -166,27 +161,26 @@ type Index interface {
 	// observer that writes the records, and the log, to close once the
 	// watch is done.
 	OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration) (indexapp.Observer, io.Closer, error)
-	// ExplainQueryPlan runs query under EXPLAIN QUERY PLAN on a read-only
-	// connection to the sidecar at db. Errors: domain.ErrInvalidSQL,
-	// wrapped, when SQLite rejects the query or it holds more than one
-	// statement; any other error when the sidecar cannot be read.
-	ExplainQueryPlan(ctx context.Context, db, query string) ([]PlanRow, error)
+	// ExplainService returns `query explain`, which reads the plan of a
+	// query on the sidecar the command names, on a query-only connection.
+	// It takes no Config: it works on no repository.
+	ExplainService() QueryExplainer
 }
 
 // Maintenance is what the maintenance commands and doctor need.
 type Maintenance interface {
 	// GCService returns `maintenance gc` on the store of cfg.
-	GCService(cfg Config) *maintenanceapp.GCService
+	GCService(cfg Config) GarbageCollector
 	// SnapshotService returns `maintenance snapshot` on the store of cfg,
 	// whose snapshots follow its history mode.
-	SnapshotService(cfg Config) *maintenanceapp.SnapshotService
+	SnapshotService(cfg Config) Snapshotter
 	// RunService returns `maintenance run` of the repository of cfg. Like
 	// DoctorService, it works through the git runtime of the process, and
 	// only the repository of cfg matters: neither writes a commit.
-	RunService(cfg Config) *maintenanceapp.RunService
+	RunService(cfg Config) MaintenanceRunner
 	// DoctorService returns the health report of `ledgerdb doctor` of the
 	// repository of cfg.
-	DoctorService(cfg Config) *doctorapp.Service
+	DoctorService(cfg Config) Diagnoser
 }
 
 // Remote is what sync, push and the automatic sync around every write need
@@ -208,25 +202,25 @@ type Remote interface {
 // Recovery is what backup, backup verify, restore and truncate need.
 type Recovery interface {
 	// BackupService returns `ledgerdb backup` of the repository of cfg.
-	BackupService(cfg Config) *drapp.BackupService
+	BackupService(cfg Config) Backuper
 	// RestoreService returns `ledgerdb restore` and `backup verify`, which
 	// create a repository at a target of their own, not at cfg.RepoPath,
 	// and verify it through a store with the settings of cfg.
-	RestoreService(cfg Config) *drapp.RestoreService
+	RestoreService(cfg Config) Restorer
 	// TruncateService returns `ledgerdb truncate` on the store of cfg.
-	TruncateService(cfg Config) *truncateapp.Service
+	TruncateService(cfg Config) Truncater
 }
 
 // Inspection is what inspect blob, integrity verify, stats and diff need.
 type Inspection interface {
 	// InspectService returns `inspect blob` on the store of cfg.
-	InspectService(cfg Config) *inspectapp.Service
+	InspectService(cfg Config) BlobInspector
 	// VerifyService returns `integrity verify` on the store of cfg.
-	VerifyService(cfg Config) *integrityapp.VerifyService
+	VerifyService(cfg Config) IntegrityVerifier
 	// StatsService returns `ledgerdb stats` on the store of cfg.
-	StatsService(cfg Config) *statsapp.Service
+	StatsService(cfg Config) StatsReader
 	// DiffService returns `ledgerdb diff` on the store of cfg.
-	DiffService(cfg Config) *statsapp.DiffService
+	DiffService(cfg Config) Differ
 }
 
 // Resident is what serve, the resident process, needs beyond the commands
@@ -246,13 +240,4 @@ type Resident interface {
 	// WaitCompaction returns once the background compactions of the
 	// process have finished.
 	WaitCompaction()
-}
-
-// PlanRow is one step of a query plan as `query explain --json` prints it:
-// its id, the id of the step it belongs to (0 at the top level) and what it
-// does.
-type PlanRow struct {
-	ID     int    `json:"id"`
-	Parent int    `json:"parent"`
-	Detail string `json:"detail"`
 }

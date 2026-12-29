@@ -51,7 +51,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 		t.Fatalf("expected manifest name from the clone directory, got %q", file.Manifest.Name)
 	}
 
-	manifest, err := testRuntime.LoadManifest(dst)
+	manifest, err := NewStore(dst).LoadManifest(context.Background())
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
@@ -389,7 +389,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				manifest, err := testRuntime.LoadManifest(got)
+				manifest, err := NewStore(got).LoadManifest(context.Background())
 				if err != nil || manifest.StreamLayout != domain.StreamLayoutSharded {
 					t.Fatalf("manifest %+v, %v", manifest, err)
 				}

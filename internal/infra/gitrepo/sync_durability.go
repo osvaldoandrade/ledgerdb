@@ -17,7 +17,8 @@ import (
 //
 // Errors: "sync <path>: ..." when an object cannot be flushed; the error of
 // opening it, unless the file does not exist. The directory flushes are best
-// effort (syncDir).
+// effort (syncDirFull, its error dropped: the files themselves are flushed,
+// and a directory that cannot be flushed must not fail the sync).
 // Concurrency: no lock; the files are only read.
 // Why nothing on Windows: objects are read-only files and Windows cannot
 // flush a read-only handle; NTFS journals the metadata.
@@ -41,10 +42,10 @@ func syncLooseObjects(gitDir string, hashes []plumbing.Hash) error {
 		dirs[filepath.Dir(objectPath)] = struct{}{}
 	}
 	for dir := range dirs {
-		syncDir(dir)
+		_ = syncDirFull(dir)
 	}
 	if len(dirs) > 0 {
-		syncDir(filepath.Join(gitDir, "objects"))
+		_ = syncDirFull(filepath.Join(gitDir, "objects"))
 	}
 	return nil
 }
@@ -73,7 +74,7 @@ func listPackFiles(gitDir string) map[string]struct{} {
 //
 // Errors: "sync <path>: ..." when a file cannot be flushed; the error of
 // opening one, unless it vanished (a concurrent repack). The directory flush
-// is best effort (syncDir).
+// is best effort (syncDirFull, its error dropped, as in syncLooseObjects).
 // Concurrency: no lock; the files are only read.
 // Why nothing on Windows: as syncLooseObjects.
 //
@@ -99,7 +100,7 @@ func syncNewPackFiles(gitDir string, before map[string]struct{}) error {
 		synced = true
 	}
 	if synced {
-		syncDir(packDir)
+		_ = syncDirFull(packDir)
 	}
 	return nil
 }

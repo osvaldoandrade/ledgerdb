@@ -30,35 +30,6 @@ type fetchResult struct {
 	tip plumbing.Hash
 }
 
-// fetchAndFastForward backs Store.Fetch: it fetches origin's main into the
-// remote-tracking ref of the repository of s, then fast-forwards local main
-// to it when that cannot discard anything. moved reports that local main
-// moved.
-//
-// Guarantees: local main moves only from nothing, or from an ancestor of
-// origin's main, to origin's main; diverged and unpublished local commits
-// stay where they are.
-// Errors: those of fetchOriginMain and fastForwardMain; errStaleRepoView
-// only when a freshly opened handle cannot read the fetched commit either.
-// Concurrency: as Sync.
-// Why a second try: the cached handle may have indexed a pack while another
-// fetch was writing it; a fresh handle reads the pack as it is now.
-//
-// Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
-// transfers and d the commits relateHistories walks.
-func (s *Store) fetchAndFastForward(ctx context.Context) (fetchResult, bool, error) {
-	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath)
-	if err != nil || !fetched.hasOrigin || fetched.tip.IsZero() {
-		return fetched, false, err
-	}
-	moved, err := s.rt.fastForwardMain(ctx, s.repoPath, fetched.tip)
-	if errors.Is(err, errStaleRepoView) {
-		s.rt.invalidateRepo(s.repoPath)
-		moved, err = s.rt.fastForwardMain(ctx, s.repoPath, fetched.tip)
-	}
-	return fetched, moved, err
-}
-
 // lockFetch takes the fetch lock of rt for the repository at repoPath and
 // returns the function that releases it.
 //

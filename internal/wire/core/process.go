@@ -8,8 +8,8 @@
 // compiled schemas, and the codecs, the wall clock and the one id generator
 // every use case is built with. A Repo is a store of a process bound to one
 // repository, with the settings of one SDK client or one CLI invocation, and
-// builds the document use cases on it, bound to the same repository.
-// OpenSidecar opens the SQLite sidecar both index syncs fill.
+// builds the document use cases and the index sync on it, bound to the same
+// repository.
 //
 // Invariants: everything is built on the git runtime of its Process, so two
 // clients or invocations of one process share repository handles,
@@ -18,14 +18,17 @@
 // resolved once (the CLI in the pre-run of a command, the SDK in New) and
 // takes it as it is: the git adapter keys its handles and locks on it, so
 // the driver hands every builder of one repository the same string.
-// Errors: building cannot fail, except OpenSidecar; the use cases return
-// their own errors.
+// Errors: building cannot fail; the use cases return their own errors.
 // Concurrency: a Process and a Repo may be used from any goroutine; the
 // use cases they build are as safe as their own documentation says.
 // Why a package of its own: internal/wire implements the dependencies of the
 // CLI, so it imports the CLI and its command-line framework (cobra), and the
 // metrics server of the telemetry adapter. A program that embeds the SDK
-// imports only this package, so it links none of them.
+// imports this package and the adapters it names itself, so it links none
+// of them.
+// Why no alias of an adapter type: a composition root may import the
+// adapters, so each root names gitrepo.StoreOptions, gitrepo.ManifestSource
+// and sqliteindex.Store where it needs them.
 package core
 
 import (
@@ -38,7 +41,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
@@ -111,37 +114,24 @@ func (p *Process) Close() {
 // RunService returns the maintenance run (`ledgerdb maintenance run`,
 // Client.Maintain) of the repository at repoPath, which works on it through
 // a maintainer of the runtime of p bound to it, and on the sidecar through
-// sqlitemaint.
+// sqliteindex.Sidecar, which never creates one.
 //
 // Requires: repoPath is the path the driver resolved, or a blank one, which
 // the run rejects with domain.ErrRepoPathRequired.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
-	return maintenanceapp.NewRunService(repoPath, maintenanceapp.RunPorts{Repo: p.Git.NewMaintainer(repoPath), Sidecar: sqlitemaint.New(), Clock: p.Codecs.Clock})
+	return maintenanceapp.NewRunService(repoPath, maintenanceapp.RunPorts{Repo: p.Git.NewMaintainer(repoPath), Sidecar: sqliteindex.Sidecar{}, Clock: p.Codecs.Clock})
 }
 
 // DoctorService returns the health report (`ledgerdb doctor`,
 // Client.Doctor) of the repository at repoPath, which inspects it through an
 // inspector of the runtime of p bound to it, and the sidecar through
-// sqlitemaint.
+// sqliteindex.Sidecar, which never creates one.
 //
 // Requires: as RunService.
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) DoctorService(repoPath string) *doctorapp.Service {
-	return doctorapp.NewService(repoPath, doctorapp.Ports{Inspector: p.Git.NewInspector(repoPath), Sidecar: sqlitemaint.New(), Clock: p.Codecs.Clock})
+	return doctorapp.NewService(repoPath, doctorapp.Ports{Inspector: p.Git.NewInspector(repoPath), Sidecar: sqliteindex.Sidecar{}, Clock: p.Codecs.Clock})
 }
-
-// ManifestSource tells where the manifest of a repository came from (see
-// gitrepo.Runtime.ResolveManifest): an alias, so that a composition root that
-// may not import the git adapter can still name it.
-type ManifestSource = gitrepo.ManifestSource
-
-// The sources of a manifest that bind the format of an SDK client: db.yaml,
-// and the format detected from the documents because db.yaml is missing.
-// The third source, the defaults, binds nothing, so no root needs its name.
-const (
-	ManifestFile     = gitrepo.ManifestSourceFile
-	ManifestDetected = gitrepo.ManifestSourceDetected
-)

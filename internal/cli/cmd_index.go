@@ -14,7 +14,6 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
@@ -58,17 +57,27 @@ func (f *indexSyncFlags) register(cmd *cobra.Command) {
 }
 
 // syncOptions checks the flags and returns the options of a sync of the
-// repository of opts, which may rebuild the sidecar in amend mode or with
-// --auto-rebuild.
+// repository of opts, which may rebuild the sidecar in amend mode
+// (indexapp.ResetAllowed) or with --auto-rebuild.
 //
-// Errors, in this order: indexapp.ErrInvalidBatchCommits for --batch-commits
-// below 1, exit 1 as the characterization pins; a validation error for
-// --batch-docs below 1; a usage error wrapping indexapp.ParseMode's for a
-// --mode that does not exist; both exit 2.
+// Errors, in this order: indexapp.SyncOptions.Validate's,
+// indexapp.ErrInvalidBatchCommits for --batch-commits below 1, exit 1 as
+// the characterization pins; a validation error for --batch-docs below 1,
+// which the use case would read as its default; a usage error wrapping
+// indexapp.ParseMode's for a --mode that does not exist; both exit 2.
 // Concurrency: see RootOptions.
+// Why the mode is parsed last: the errors keep the order they always had.
 func (f *indexSyncFlags) syncOptions(opts *RootOptions) (indexapp.SyncOptions, error) {
-	if f.batchCommits <= 0 {
-		return indexapp.SyncOptions{}, indexapp.ErrInvalidBatchCommits
+	syncOpts := indexapp.SyncOptions{
+		Fetch: f.fetch,
+		// Amend mode rewrites history, so a vanished checkpoint is expected
+		// there; in append mode it signals a rewrite and needs --auto-rebuild.
+		AllowReset:     indexapp.ResetAllowed(opts.HistoryMode) || f.autoRebuild,
+		BatchCommits:   f.batchCommits,
+		StateBatchSize: f.batchDocs,
+	}
+	if err := syncOpts.Validate(); err != nil {
+		return indexapp.SyncOptions{}, err
 	}
 	if f.batchDocs <= 0 {
 		return indexapp.SyncOptions{}, validationError(errors.New("--batch-docs must be >= 1"))
@@ -77,15 +86,17 @@ func (f *indexSyncFlags) syncOptions(opts *RootOptions) (indexapp.SyncOptions, e
 	if err != nil {
 		return indexapp.SyncOptions{}, usageError{err: err}
 	}
-	return indexapp.SyncOptions{
-		Fetch: f.fetch,
-		// Amend mode rewrites history, so a vanished checkpoint is expected
-		// there; in append mode it signals a rewrite and needs --auto-rebuild.
-		AllowReset:     opts.HistoryMode == domain.HistoryModeAmend || f.autoRebuild,
-		BatchCommits:   f.batchCommits,
-		Mode:           mode,
-		StateBatchSize: f.batchDocs,
-	}, nil
+	syncOpts.Mode = mode
+	return syncOpts, nil
+}
+
+// IndexSyncer is what `index sync` and `index watch` call on their use
+// case, which is bound to the repository of the invocation and to the
+// sidecar the command opened. indexapp.SyncService implements it.
+type IndexSyncer interface {
+	// Sync brings the sidecar up to date with main once, as opts says, and
+	// returns what it applied, also when it fails part of the way.
+	Sync(ctx context.Context, opts indexapp.SyncOptions) (indexapp.SyncResult, error)
 }
 
 // newIndexSyncCmd builds `index sync`, which brings the sidecar of --db up
@@ -169,14 +180,16 @@ type indexWatchFlags struct {
 // with --quiet, and retried with backoff; the observers exist before the
 // first sync and are stopped, then the sidecar closed, when the command
 // ends.
-// Errors: indexapp.ErrInvalidInterval without --once and with an interval
-// that is not positive, indexapp.ErrInvalidJitter for a negative jitter, a
-// validation error for a negative --exit-after-errors, all exit 2, before
-// the repository is touched; those of syncOptions and of opening the
-// sidecar; those of starting the metrics server (a non-loopback address
-// without --metrics-allow-public exits 1, as the characterization pins) and
-// of opening the audit log; the loop's (the last sync error once
-// --exit-after-errors is reached). A signal ends the command with no error.
+// Errors: indexapp.WatchLoop.Validate's (indexapp.ErrInvalidInterval
+// without --once and with an interval that is not positive,
+// indexapp.ErrInvalidJitter for a negative jitter), then a validation error
+// for a negative --exit-after-errors, all exit 2, before the repository is
+// touched; those of syncOptions and of opening the sidecar; those of
+// starting the metrics server (a non-loopback address without
+// --metrics-allow-public exits 1, as the characterization pins) and of
+// opening the audit log; the loop's (the last sync error once
+// --exit-after-errors is reached). A signal ends the command with no error,
+// also when it arrives while the sidecar opens.
 // Concurrency: see RootOptions; the metrics server and the audit flusher run
 // on goroutines of the telemetry adapter, owned by the context of the
 // command and stopped by the deferred calls.
@@ -197,12 +210,16 @@ backoff starting at --interval and capped at one minute. Use
 SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			switch {
-			case !f.once && f.interval <= 0:
-				return indexapp.ErrInvalidInterval
-			case f.jitter < 0:
-				return indexapp.ErrInvalidJitter
-			case f.exitAfterErrors < 0:
+			loop := &indexapp.WatchLoop{
+				Interval:        f.interval,
+				Jitter:          f.jitter,
+				Once:            f.once,
+				ExitAfterErrors: f.exitAfterErrors,
+			}
+			if err := loop.Validate(); err != nil {
+				return err
+			}
+			if f.exitAfterErrors < 0 {
 				return validationError(errors.New("--exit-after-errors must be >= 0"))
 			}
 			syncOpts, err := f.syncOptions(opts)
@@ -218,6 +235,11 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 
 			build, sidecar, err := opts.deps.Index.IndexSync(ctx, opts.Config, f.dbPath, f.fast)
 			if err != nil {
+				if ctx.Err() != nil {
+					// The signal came while the sidecar opened: the watch
+					// ends as it does when one interrupts a sync.
+					return nil
+				}
 				return err
 			}
 			defer func() {
@@ -258,28 +280,22 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 
 			spinning := spinnerEnabled(stderr, opts.JSONOutput) && !f.quiet
 			label := newRenderer(stderr, opts.JSONOutput).accent("Syncing index")
-			loop := &indexapp.WatchLoop{
-				Interval:        f.interval,
-				Jitter:          f.jitter,
-				Once:            f.once,
-				ExitAfterErrors: f.exitAfterErrors,
-				Sync: func(ctx context.Context) (indexapp.SyncResult, error) {
-					var result indexapp.SyncResult
-					err := withSpinner(stderr, spinning, label, func() (err error) {
-						result, err = service.Sync(ctx, syncOpts)
-						return err
-					})
-					return result, err
-				},
-				OnResult: func(result indexapp.SyncResult) error {
-					if f.quiet || (f.onlyChanges && !hasIndexChanges(result)) {
-						return nil
-					}
-					return writeIndexSyncResult(cmd, result, opts.JSONOutput)
-				},
-				OnError: func(failure indexapp.WatchFailure) {
-					writeWatchFailure(stderr, failure, opts.JSONOutput)
-				},
+			loop.Sync = func(ctx context.Context) (indexapp.SyncResult, error) {
+				var result indexapp.SyncResult
+				err := withSpinner(stderr, spinning, label, func() (err error) {
+					result, err = service.Sync(ctx, syncOpts)
+					return err
+				})
+				return result, err
+			}
+			loop.OnResult = func(result indexapp.SyncResult) error {
+				if f.quiet || (f.onlyChanges && !result.Changed()) {
+					return nil
+				}
+				return writeIndexSyncResult(cmd, result, opts.JSONOutput)
+			}
+			loop.OnError = func(failure indexapp.WatchFailure) {
+				writeWatchFailure(stderr, failure, opts.JSONOutput)
 			}
 			return loop.Run(ctx)
 		},
@@ -398,11 +414,4 @@ func writeWatchFailure(w io.Writer, failure indexapp.WatchFailure, asJSON bool) 
 	ui := newRenderer(w, false)
 	_, _ = fmt.Fprintf(w, "%s: %v (consecutive errors: %d, retrying in %s)\n",
 		ui.warn("index sync failed"), failure.Err, failure.ConsecutiveErrors, failure.RetryIn.Round(time.Millisecond))
-}
-
-// hasIndexChanges reports whether a sync applied anything: a commit, a
-// transaction, a document written or deleted. --only-changes prints only
-// such syncs.
-func hasIndexChanges(result indexapp.SyncResult) bool {
-	return result.Commits > 0 || result.TxsApplied > 0 || result.DocsUpserted > 0 || result.DocsDeleted > 0
 }

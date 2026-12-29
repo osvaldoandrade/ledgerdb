@@ -30,8 +30,10 @@ var (
 	// wrapped or not; a state sync then falls back to history.
 	ErrStateUnavailable = errors.New("state tree not available")
 	// ErrInvalidInterval, ErrInvalidJitter and ErrInvalidBatchCommits: an
-	// option of `index sync` or `index watch` is out of range. The drivers
-	// return them when they check their options; this package never does.
+	// option of `index sync` or `index watch` is out of range.
+	// WatchLoop.Validate returns the first two and SyncOptions.Validate the
+	// third, themselves, to a driver that checks what its user gave; Run and
+	// Sync never return them: they read such a value as its default.
 	ErrInvalidInterval     = errors.New("invalid sync interval")
 	ErrInvalidJitter       = errors.New("invalid sync jitter")
 	ErrInvalidBatchCommits = errors.New("invalid commit batch size")

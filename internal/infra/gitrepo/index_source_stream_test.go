@@ -708,7 +708,7 @@ func TestIndexSyncStreamsLargeStateAndRecoversFromACrash(t *testing.T) {
 	state := usersState(docs, func(i int) string { return fmt.Sprintf(`{"n":%d,"rev":1}`, i) })
 	first := repo.commit(state)
 
-	sqlite, err := sqliteindex.OpenWithOptions(filepath.Join(t.TempDir(), "index.db"), sqliteindex.OpenOptions{Fast: true})
+	sqlite, err := sqliteindex.OpenWithOptions(context.Background(), filepath.Join(t.TempDir(), "index.db"), sqliteindex.OpenOptions{Fast: true})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -806,7 +806,7 @@ func TestIndexSyncRecordsUniqueViolationsInsteadOfFailing(t *testing.T) {
 	}}
 	repo.commit(state)
 
-	sqlite, err := sqliteindex.Open(filepath.Join(t.TempDir(), "index.db"))
+	sqlite, err := sqliteindex.Open(context.Background(), filepath.Join(t.TempDir(), "index.db"))
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}

@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 	"path/filepath"
 	"strings"
 
@@ -15,13 +17,24 @@ func newQueryCmd(*RootOptions) *cobra.Command {
 	return groupCmd("query", "Query the SQLite sidecar index")
 }
 
+// QueryExplainer is what `query explain` calls on its use case.
+// queryapp.ExplainService implements it.
+type QueryExplainer interface {
+	// Explain returns the plan SQLite chooses for query on the sidecar at
+	// dbPath, without running the query. Errors: queryapp.ErrQueryRequired
+	// for a blank query; domain.ErrInvalidSQL, wrapped, for SQL the sidecar
+	// cannot run; any other error when the sidecar cannot be read.
+	Explain(ctx context.Context, dbPath, query string) ([]queryapp.PlanRow, error)
+}
+
 // newQueryExplainCmd builds `query explain`, which shows how SQLite would
-// run a query on the sidecar (Index.ExplainQueryPlan, on a read-only
-// connection) as a tree (writeExplainResult).
+// run a query on the sidecar (queryapp.ExplainService.Explain, on a
+// query-only connection) as a tree (writeExplainResult).
 //
-// Errors: a usage error (exit 2) for a blank query, before the sidecar is
-// opened; domain.ErrInvalidSQL, wrapped, for SQL SQLite rejects or more than
-// one statement, exit 2; a sidecar that cannot be read, exit 1.
+// Errors: queryapp.ErrQueryRequired for a blank query, as a usage error
+// (exit 2), before the sidecar is opened; domain.ErrInvalidSQL, wrapped, for
+// SQL SQLite rejects or more than one statement, exit 2; a sidecar that
+// cannot be read, exit 1.
 // Concurrency: see RootOptions.
 //
 // Time: O(s) | Space: O(s) for the command, where s is the number of steps
@@ -37,10 +50,10 @@ Use it to check that a query uses the indexes declared with "ledgerdb
 collection apply".`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(args[0]) == "" {
-				return usageError{err: errors.New("sql query is required")}
+			plan, err := opts.deps.Index.ExplainService().Explain(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoFlag), args[0])
+			if errors.Is(err, queryapp.ErrQueryRequired) {
+				return usageError{err: err}
 			}
-			plan, err := opts.deps.Index.ExplainQueryPlan(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoFlag), args[0])
 			if err != nil {
 				return err
 			}
@@ -79,7 +92,7 @@ func resolveSidecarPath(dbFlag, repoFlag string) string {
 //
 // Time: O(s·d) | Space: O(s), where s is the number of steps and d the depth
 // of the plan.
-func writeExplainResult(cmd *cobra.Command, plan []PlanRow, asJSON bool) error {
+func writeExplainResult(cmd *cobra.Command, plan []queryapp.PlanRow, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
 		return writeJSON(out, orEmpty(plan))
@@ -111,7 +124,7 @@ func writeExplainResult(cmd *cobra.Command, plan []PlanRow, asJSON bool) error {
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(s) | Space: O(s), where s is the number of steps.
-func planDepths(plan []PlanRow) map[int]int {
+func planDepths(plan []queryapp.PlanRow) map[int]int {
 	depths := make(map[int]int, len(plan))
 	for _, row := range plan {
 		depth := 0

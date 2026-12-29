@@ -1,11 +1,20 @@
 package cli
 
 import (
+	"context"
 	"strconv"
 
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/spf13/cobra"
 )
+
+// Truncater is what `truncate` calls on its use case, which is bound to the
+// repository of the invocation. truncateapp.Service implements it.
+type Truncater interface {
+	// Truncate plans the truncation of the streams opts selects and, unless
+	// in a dry run, records the plan.
+	Truncate(ctx context.Context, opts truncateapp.TruncateOptions) (truncateapp.TruncateResult, error)
+}
 
 // newTruncateCmd builds `truncate`, which plans the truncation of the
 // history older than --before and, with --yes, records the plan on two new

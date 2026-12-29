@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strconv"
@@ -13,6 +14,18 @@ import (
 // migrations of a repository.
 func newMigrateCmd(*RootOptions) *cobra.Command {
 	return groupCmd("migrate", "Run ordered schema migrations")
+}
+
+// Migrator is what the migrate commands call on their use case, which is
+// bound to the repository of the invocation: `migrate apply` calls Apply and
+// `migrate status` calls Status. migrateapp.Service implements it.
+type Migrator interface {
+	// Apply applies the pending migrations in order, up to the target of
+	// opts, or only lists them in a dry run.
+	Apply(ctx context.Context, opts migrateapp.ApplyOptions) (migrateapp.ApplyResult, error)
+	// Status lists the migrations db.yaml records as applied and those on
+	// disk it does not name.
+	Status(ctx context.Context) (migrateapp.StatusResult, error)
 }
 
 // newMigrateApplyCmd builds `migrate apply`, which applies the pending

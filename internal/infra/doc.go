@@ -9,7 +9,7 @@
 //     whose Runtime holds what one process shares between its stores; and
 //     packread, the pack file reader gitrepo reads objects through.
 //   - the SQLite sidecar: sqliteindex, the query index the index use case
-//     fills, and sqlitemaint, its maintenance and health probe.
+//     fills, with its maintenance, its health probe and its query plans.
 //   - the formats and algorithms of a read or a write: txv3, the codec of a
 //     stored transaction; canonicaljson, the byte form a document is hashed
 //     in; jsonpatch, RFC 6902 patches; hash, the SHA-256 that names a

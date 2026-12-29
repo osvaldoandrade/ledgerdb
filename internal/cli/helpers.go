@@ -63,15 +63,6 @@ func configureLogger(cmd *cobra.Command, opts *RootOptions) error {
 	return nil
 }
 
-// runHelp is the RunE of a command that only groups subcommands, such as doc
-// or index: it prints the help of cmd on its stdout. groupArgs has already
-// rejected any argument.
-//
-// Errors: the writer's.
-func runHelp(cmd *cobra.Command, _ []string) error {
-	return cmd.Help()
-}
-
 // groupArgs is the Args of a command that only groups subcommands. An
 // argument there is a subcommand that does not exist, so it fails the way an
 // unknown command of the root does: the same text, the same "Did you mean

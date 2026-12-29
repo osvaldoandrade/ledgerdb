@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -9,6 +10,15 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
+
+// MaintenanceRunner is what `maintenance run` and the automatic maintenance
+// of serve call on their use case, which is bound to the repository of the
+// invocation. maintenanceapp.RunService implements it.
+type MaintenanceRunner interface {
+	// Run packs, expires and checks the repository and its sidecar as opts
+	// says, and returns the record of the run, also when a step failed.
+	Run(ctx context.Context, opts maintenanceapp.RunOptions) (maintenanceapp.RunResult, error)
+}
 
 // newMaintenanceRunCmd builds `maintenance run`, which packs, expires,
 // prunes and checks the repository under the exclusive lock, then compacts

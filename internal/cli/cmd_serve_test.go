@@ -19,7 +19,7 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 	"github.com/spf13/cobra"
 )
 
@@ -167,13 +167,13 @@ func (h *serveHarness) close() int {
 }
 
 // sidecarHeadForTest returns the last commit the sidecar at dbPath indexed,
-// read through the SQLite maintenance adapter, and fails the test when it
-// cannot be read.
+// read through the probe of the sidecar adapter (sqliteindex.Sidecar), and
+// fails the test when it cannot be read.
 //
 // Time: O(1) | Space: O(1): one query of SQLite.
 func sidecarHeadForTest(t *testing.T, dbPath string) string {
 	t.Helper()
-	head, err := sqlitemaint.New().IndexHead(context.Background(), dbPath)
+	head, err := sqliteindex.Sidecar{}.IndexHead(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("read sidecar head: %v", err)
 	}

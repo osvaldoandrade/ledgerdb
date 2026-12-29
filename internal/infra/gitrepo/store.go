@@ -156,19 +156,20 @@ func applyRepoDefaults(repo *git.Repository) error {
 	return nil
 }
 
-// LoadManifest is Runtime.LoadManifest of the repository of s, for the
-// runtime of s. With WriteManifest it lets a store read and write db.yaml
-// for the migrations.
+// LoadManifest returns the manifest of the repository of s, without where
+// it came from: db.yaml when it exists, else the format detected from the
+// documents, else the defaults (see Runtime.ResolveManifest, which it calls
+// with the path of s as both the resolved and the given path). With
+// WriteManifest it is the manifest port of the migrations.
 //
-// Errors and concurrency: those of Runtime.LoadManifest.
-// Why it forwards: the migrate use case takes one port that reads and
-// writes the manifest of its repository, and a store is what the
-// composition root has at hand.
+// Errors and concurrency: those of Runtime.ResolveManifest; ctx ends a
+// detection between two collections.
 //
 // Time: O(m) | Space: O(m), where m is the size of db.yaml; without one,
-// the cost of detecting the layout (see Runtime.ResolveManifest).
-func (s *Store) LoadManifest() (domain.Manifest, error) {
-	return s.rt.LoadManifest(s.repoPath)
+// the cost of detecting the format (see Runtime.ResolveManifest).
+func (s *Store) LoadManifest(ctx context.Context) (domain.Manifest, error) {
+	manifest, _, err := s.rt.ResolveManifest(ctx, s.repoPath, s.repoPath)
+	return manifest, err
 }
 
 // WriteManifest writes db.yaml, rendered from manifest, at the path of s

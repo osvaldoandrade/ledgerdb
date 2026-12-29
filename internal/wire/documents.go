@@ -2,7 +2,6 @@ package wire
 
 import (
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
-	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
@@ -13,65 +12,59 @@ import (
 // The document use cases are built as the SDK builds them (core.Repo),
 // bound to the repository of cfg, on a store with the settings of cfg and
 // with its stream layout and history mode; put, patch and revert validate
-// the documents of the collections that enforce their schema. Repo's methods
-// take a pointer, hence the local variable.
+// the documents of the collections that enforce their schema. Each comes
+// back as the interface its command declares (cli.DocPutter and the others).
 
 // PutService implements cli.Documents: `doc put` in the repository of cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) PutService(cfg cli.Config) *docapp.PutService {
-	repo := p.repo(cfg)
-	return repo.PutService(cfg.StreamLayout, cfg.HistoryMode)
+func (p *Process) PutService(cfg cli.Config) cli.DocPutter {
+	return p.repo(cfg).PutService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // GetService implements cli.Documents: `doc get` in the repository of cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) GetService(cfg cli.Config) *docapp.GetService {
-	repo := p.repo(cfg)
-	return repo.GetService(cfg.StreamLayout)
+func (p *Process) GetService(cfg cli.Config) cli.DocGetter {
+	return p.repo(cfg).GetService(cfg.StreamLayout)
 }
 
 // PatchService implements cli.Documents: `doc patch` in the repository of
 // cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) PatchService(cfg cli.Config) *docapp.PatchService {
-	repo := p.repo(cfg)
-	return repo.PatchService(cfg.StreamLayout, cfg.HistoryMode)
+func (p *Process) PatchService(cfg cli.Config) cli.DocPatcher {
+	return p.repo(cfg).PatchService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // DeleteService implements cli.Documents: `doc delete` in the repository of
 // cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) DeleteService(cfg cli.Config) *docapp.DeleteService {
-	repo := p.repo(cfg)
-	return repo.DeleteService(cfg.StreamLayout, cfg.HistoryMode)
+func (p *Process) DeleteService(cfg cli.Config) cli.DocDeleter {
+	return p.repo(cfg).DeleteService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // RevertService implements cli.Documents: `doc revert` in the repository of
 // cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) RevertService(cfg cli.Config) *docapp.RevertService {
-	repo := p.repo(cfg)
-	return repo.RevertService(cfg.StreamLayout, cfg.HistoryMode)
+func (p *Process) RevertService(cfg cli.Config) cli.DocReverter {
+	return p.repo(cfg).RevertService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // LogService implements cli.Documents: `doc log` in the repository of cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) LogService(cfg cli.Config) *docapp.LogService {
-	repo := p.repo(cfg)
-	return repo.LogService(cfg.StreamLayout)
+func (p *Process) LogService(cfg cli.Config) cli.DocLogger {
+	return p.repo(cfg).LogService(cfg.StreamLayout)
 }
 
 // CollectionService implements cli.Collections: `collection apply` of the
 // repository of cfg, on a store of cfg (see collectionService).
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) CollectionService(cfg cli.Config) *collectionapp.Service {
+func (p *Process) CollectionService(cfg cli.Config) cli.CollectionApplier {
 	return collectionService(cfg.RepoPath, p.repo(cfg).Store)
 }
 
@@ -80,7 +73,7 @@ func (p *Process) CollectionService(cfg cli.Config) *collectionapp.Service {
 // cfg, which keeps the policies of its collections.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) PolicyService(cfg cli.Config) *collectionapp.PolicyService {
+func (p *Process) PolicyService(cfg cli.Config) cli.SchemaEnforcer {
 	return collectionapp.NewPolicyService(cfg.RepoPath, p.repo(cfg).Store)
 }
 
@@ -90,7 +83,7 @@ func (p *Process) PolicyService(cfg cli.Config) *collectionapp.PolicyService {
 // db.yaml.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) MigrateService(cfg cli.Config) *migrateapp.Service {
+func (p *Process) MigrateService(cfg cli.Config) cli.Migrator {
 	store := p.repo(cfg).Store
 	return migrateapp.NewService(cfg.RepoPath, migrateapp.Ports{
 		Applier:  collectionService(cfg.RepoPath, store),

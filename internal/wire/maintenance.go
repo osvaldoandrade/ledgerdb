@@ -3,7 +3,6 @@ package wire
 import (
 	"context"
 
-	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -11,26 +10,28 @@ import (
 )
 
 // RunService implements cli.Maintenance: `maintenance run` of the
-// repository of cfg, as the SDK builds it (core.Process.RunService).
+// repository of cfg, as the SDK builds it (core.Process.RunService, which
+// this method hides: the CLI names a repository by its Config).
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) RunService(cfg cli.Config) *maintenanceapp.RunService {
-	return p.shared().RunService(cfg.RepoPath)
+func (p *Process) RunService(cfg cli.Config) cli.MaintenanceRunner {
+	return p.Process.RunService(cfg.RepoPath)
 }
 
 // DoctorService implements cli.Maintenance: `ledgerdb doctor` of the
-// repository of cfg, as the SDK builds it (core.Process.DoctorService).
+// repository of cfg, as the SDK builds it (core.Process.DoctorService, which
+// this method hides, as RunService does).
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) DoctorService(cfg cli.Config) *doctorapp.Service {
-	return p.shared().DoctorService(cfg.RepoPath)
+func (p *Process) DoctorService(cfg cli.Config) cli.Diagnoser {
+	return p.Process.DoctorService(cfg.RepoPath)
 }
 
 // GCService implements cli.Maintenance: `maintenance gc` of the repository
 // of cfg, on a store of cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) GCService(cfg cli.Config) *maintenanceapp.GCService {
+func (p *Process) GCService(cfg cli.Config) cli.GarbageCollector {
 	return maintenanceapp.NewGCService(cfg.RepoPath, p.repo(cfg).Store)
 }
 
@@ -41,7 +42,7 @@ func (p *Process) GCService(cfg cli.Config) *maintenanceapp.GCService {
 // process, and follows the history mode of cfg.
 //
 // Time: O(1) | Space: O(1).
-func (p *Process) SnapshotService(cfg cli.Config) *maintenanceapp.SnapshotService {
+func (p *Process) SnapshotService(cfg cli.Config) cli.Snapshotter {
 	store := p.repo(cfg).Store
 	ports := maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}
 	return maintenanceapp.NewSnapshotService(cfg.RepoPath, ports, p.Codecs, cfg.HistoryMode)

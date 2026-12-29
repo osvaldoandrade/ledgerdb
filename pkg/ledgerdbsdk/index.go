@@ -12,8 +12,7 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 )
 
 // IndexSyncResult reports what one index sync did, or what the syncs a
@@ -36,7 +35,9 @@ type IndexSyncResult struct {
 	LastCommit string
 	// UniqueViolations is the number of duplicate keys currently recorded for
 	// unique index specs (ledger_index_violations). Uniqueness is not enforced
-	// at write time; the sidecar reports violations instead of failing.
+	// at write time; the sidecar reports violations instead of failing. Every
+	// sync re-checks the unique specs its collections declare, so the count
+	// is the one of the sidecar as the sync left it.
 	UniqueViolations int
 }
 
@@ -65,9 +66,16 @@ type IndexedDoc struct {
 // the opening runs outside mu, and of two racing first calls the handle set
 // first is replaced and stays open. Open opens it before the client is
 // shared.
-// Errors: those of opening the sidecar (see sqliteindex.OpenWithOptions);
-// "ping sqlite: <cause>" when it does not answer, with the handle closed.
+// Guarantees: a ctx that has ended opens and creates nothing; one that ends
+// while the schema is checked or migrated stops the opening there, with
+// nothing left open.
+// Errors: "ping sqlite: <cause>" for a ctx that has ended, and when the
+// sidecar does not answer, with the handle closed; those of opening the
+// sidecar (see sqliteindex.OpenWithOptions), among them the error of a ctx
+// that ended meanwhile, wrapped.
 // Concurrency: takes mu, but not while it opens the sidecar.
+// Why an ended ctx reads as a failed ping: it always did (the opening
+// ignored ctx and the ping then failed on it), and callers match the text.
 //
 // Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
 // schema costs what sqliteindex documents.
@@ -79,7 +87,10 @@ func (c *Client) OpenIndex(ctx context.Context) error {
 		return nil
 	}
 
-	store, err := core.OpenSidecar(c.cfg.Index.DBPath, c.cfg.Index.Fast)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ping sqlite: %w", err)
+	}
+	store, err := sqliteindex.OpenWithOptions(ctx, c.cfg.Index.DBPath, sqliteindex.OpenOptions{Fast: c.cfg.Index.Fast})
 	if err != nil {
 		return err
 	}
@@ -276,42 +287,46 @@ func decodeQueryCursor(token string) (queryCursor, error) {
 	return c, nil
 }
 
-// GetIndexed reads a document from the SQLite sidecar (key-value path).
+// GetIndexed reads a document from the SQLite sidecar (key-value path),
+// through the sidecar adapter (sqliteindex.Store.ReadDoc), which knows the
+// table of every collection.
 //
 // Guarantees: a deleted document is returned with Deleted set, not as
-// ErrNotFound.
+// ErrNotFound. The row is the one of collection itself, also when another
+// collection has the same name in another letter case, whose table SQLite
+// would otherwise take for it.
 // Errors: ErrIndexNotOpen; ErrNotFound when the sidecar has no row for the
 // document; those of database/sql, as they are, among them SQLite's for a
 // collection the sidecar has no table for.
-// Concurrency: see DB.
+// Concurrency: see DB; takes mu to read the handle of the sidecar.
 //
-// Time: O(log r + p) | Space: O(p), where r is the number of rows of the
-// collection and p the size of the payload.
+// Time: O(log c + log r + p) | Space: O(p), where c is the number of
+// collections, r the number of rows of the collection and p the size of the
+// payload.
 func (c *Client) GetIndexed(ctx context.Context, collection, docID string) (IndexedDoc, error) {
-	db, err := c.DB()
+	c.mu.Lock()
+	store := c.indexStore
+	c.mu.Unlock()
+	if store == nil {
+		return IndexedDoc{}, ErrIndexNotOpen
+	}
+	record, found, err := store.ReadDoc(ctx, collection, docID)
 	if err != nil {
 		return IndexedDoc{}, err
 	}
-	stmt := fmt.Sprintf(
-		`SELECT doc_id, payload, tx_hash, tx_id, op, schema_version, updated_at, deleted FROM %s WHERE doc_id = ?`,
-		core.SidecarTable(collection),
-	)
-	var (
-		record        IndexedDoc
-		payload       []byte         // a []byte takes a TEXT value too
-		schemaVersion sql.NullString // NULL reads as ""
-		deleted       int
-	)
-	err = db.QueryRowContext(ctx, stmt, docID).Scan(&record.DocID, &payload, &record.TxHash, &record.TxID,
-		&record.Op, &schemaVersion, &record.UpdatedAtUnixNano, &deleted)
-	if errors.Is(err, sql.ErrNoRows) {
+	if !found {
 		return IndexedDoc{}, ErrNotFound
 	}
-	if err != nil {
-		return IndexedDoc{}, err
-	}
-	record.Payload, record.SchemaVersion, record.Deleted = payload, schemaVersion.String, deleted == 1
-	return record, nil
+	return IndexedDoc{
+		DocID:             record.DocID,
+		Payload:           record.Payload,
+		TxHash:            record.TxHash,
+		TxID:              record.TxID,
+		Op:                record.Op,
+		SchemaVersion:     record.SchemaVersion,
+		UpdatedAtUnixNano: record.UpdatedAt,
+		Deleted:           record.Deleted,
+	}, nil
 }
 
 // GetIndexedInto reads a document from the SQLite sidecar and unmarshals it.
@@ -360,12 +375,18 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 // repository, and the options its index settings give: SyncIndex runs them
 // once, the watch every round.
 //
+// Guarantees: the sync is the one the CLI runs (core.Repo.IndexSyncService):
+// it materializes the secondary indexes the collections declare and
+// re-checks the duplicate keys of the unique ones.
 // Errors, in this order: ErrIndexNotOpen; "invalid index mode: <mode>" for a
 // mode New let through (it does not check it).
 // Concurrency: takes mu.
-// Why AllowReset in amend mode: every commit is a root there, so the commit
-// the sidecar recorded leaves the history of main, and the sync must
-// rebuild the sidecar instead of failing.
+// Why AllowReset follows the history mode (indexapp.ResetAllowed): in amend
+// mode every commit is a root, so the commit the sidecar recorded leaves
+// the history of main, and the sync must rebuild the sidecar instead of
+// failing.
+// Why the options are not validated: New already made BatchCommits at
+// least one, the only rule indexapp.SyncOptions.Validate has.
 //
 // Time: O(1) | Space: O(1).
 func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions, error) {
@@ -379,9 +400,9 @@ func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions
 	if err != nil {
 		return nil, indexapp.SyncOptions{}, err
 	}
-	return c.repo.IndexSyncService(store, indexapp.Options{}), indexapp.SyncOptions{
+	return c.repo.IndexSyncService(store, nil), indexapp.SyncOptions{
 		Fetch:        c.cfg.Index.Fetch,
-		AllowReset:   c.historyMode == domain.HistoryModeAmend,
+		AllowReset:   indexapp.ResetAllowed(c.historyMode),
 		BatchCommits: c.cfg.Index.BatchCommits,
 		Mode:         mode,
 	}, nil
@@ -470,8 +491,9 @@ func (cfg watchLoopConfig) retryDelay(failures int) time.Duration {
 // (see WatchResults and WatchErrors), so reading the channels is optional.
 //
 // Errors, in this order: "index watch interval must be > 0" and "index
-// watch jitter must be >= 0"; ErrWatchRunning while a watch runs; those of
-// indexSyncService.
+// watch jitter must be >= 0" (the rules of indexapp.WatchLoop.Validate, in
+// the words this package always gave them); ErrWatchRunning while a watch
+// runs; those of indexSyncService.
 // Concurrency: safe from any goroutine: watchMu is held for the whole start,
 // so two calls never both start a loop. The loop runs on a goroutine of its
 // own (runWatchLoop), which the client owns through its watch: StopIndexWatch
@@ -480,10 +502,11 @@ func (cfg watchLoopConfig) retryDelay(failures int) time.Duration {
 //
 // Time: O(1) | Space: O(1).
 func (c *Client) StartIndexWatch(ctx context.Context) error {
-	if c.cfg.Index.Interval <= 0 {
+	schedule := indexapp.WatchLoop{Interval: c.cfg.Index.Interval, Jitter: c.cfg.Index.Jitter}
+	switch err := schedule.Validate(); {
+	case errors.Is(err, indexapp.ErrInvalidInterval):
 		return errors.New("index watch interval must be > 0")
-	}
-	if c.cfg.Index.Jitter < 0 {
+	case errors.Is(err, indexapp.ErrInvalidJitter):
 		return errors.New("index watch jitter must be >= 0")
 	}
 
@@ -553,7 +576,7 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig, syncOnce func(contex
 			offer(w.errs, err, func(_, newer error) error { return newer })
 		} else {
 			failures = 0
-			if cfg.emit && (!cfg.onlyChanges || hasIndexChanges(result)) {
+			if cfg.emit && (!cfg.onlyChanges || result.Changed()) {
 				offer(w.results, toIndexSyncResult(result), mergeIndexSyncResults)
 			}
 		}
@@ -570,12 +593,6 @@ func runWatchLoop(ctx context.Context, cfg watchLoopConfig, syncOnce func(contex
 		case <-timer.C:
 		}
 	}
-}
-
-// hasIndexChanges reports whether a sync applied anything to the sidecar,
-// which a watch with OnlyChanges reports.
-func hasIndexChanges(result indexapp.SyncResult) bool {
-	return result.Commits > 0 || result.TxsApplied > 0 || result.DocsUpserted > 0 || result.DocsDeleted > 0
 }
 
 // offer delivers v on ch without blocking. ch holds at most one value: when

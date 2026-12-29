@@ -52,8 +52,9 @@ func NewVerifyService(repoPath string, store Store, codecs chain.Codecs) *Verify
 // instead. It moves its ref to the verified commit only when it found no
 // issue and that commit is not the recorded one; RefUpdated is false when a
 // concurrent run moved the ref first. A full or since verify writes nothing.
-// Errors: ErrConflictingOptions and domain.ErrRepoPathRequired for a blank
-// bound path, tested in this order before any port is called; "read <ref>:
+// Errors: ErrConflictingOptions (VerifyOptions.Validate) and
+// domain.ErrRepoPathRequired for a blank bound path, tested in this order
+// before any port is called; "read <ref>:
 // <cause>" and "advance <ref>: <cause>" for the verified ref; the scan's
 // error as it is, among them an error wrapping ErrBaseCommitNotFound for an
 // unknown opts.Since; ctx.Err() when ctx ends.
@@ -68,14 +69,14 @@ func NewVerifyService(repoPath string, store Store, codecs chain.Codecs) *Verify
 // transactions, k their number and d the size of its document (0 unless
 // deep), and B is the largest b.
 func (s *VerifyService) Verify(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
-	since := strings.TrimSpace(opts.Since)
-	if opts.Incremental && since != "" {
-		return VerifyResult{}, ErrConflictingOptions
+	if err := opts.Validate(); err != nil {
+		return VerifyResult{}, err
 	}
 	err := domain.RequireRepoPath(s.repoPath)
 	if err != nil {
 		return VerifyResult{}, err
 	}
+	since := strings.TrimSpace(opts.Since)
 
 	result := VerifyResult{Mode: ModeFull}
 	scan := ScanOptions{IncludeState: opts.Deep}

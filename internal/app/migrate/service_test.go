@@ -48,7 +48,7 @@ type fakeManifest struct {
 }
 
 // LoadManifest returns the manifest held.
-func (f *fakeManifest) LoadManifest() (domain.Manifest, error) {
+func (f *fakeManifest) LoadManifest(context.Context) (domain.Manifest, error) {
 	return f.manifest, nil
 }
 

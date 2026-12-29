@@ -489,7 +489,8 @@ func (m *Maintainer) WriteRecord(_ context.Context, record domain.MaintenanceRec
 // Guarantees: path holds data, with mode 0600 (os.CreateTemp's, whatever the
 // old file had), or keeps its old content; the temp file
 // (".<name>.<random>.tmp") never stays behind on failure; the rename is
-// flushed to disk on a best-effort basis (syncDir).
+// flushed to disk on a best-effort basis (syncDirFull, its error dropped:
+// the rename already happened, and a failed flush cannot undo it).
 // Errors: "create temp file: <cause>"; "write <name>: ", "sync <name>: ",
 // "close <name>: " and "replace <name>: ", each with its cause, where name
 // is the base name of path.
@@ -522,7 +523,7 @@ func writeFileAtomic(path string, data []byte) error {
 		return fmt.Errorf("replace %s: %w", filepath.Base(path), err)
 	}
 	committed = true
-	syncDir(dir)
+	_ = syncDirFull(dir)
 	return nil
 }
 

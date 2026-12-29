@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // State is what ledger_index_state records: the commit of main the rows of
@@ -162,6 +164,36 @@ type SyncOptions struct {
 	StateBatchSize int
 }
 
+// Validate checks the options a driver took from its user, before a sync
+// runs with them, so that every driver refuses the same values.
+//
+// Errors: ErrInvalidBatchCommits, itself, for a BatchCommits below one.
+// Concurrency: pure; safe from any goroutine.
+// Why Sync does not call it: Sync reads a BatchCommits that is not positive
+// as one, which the zero SyncOptions relies on; a driver whose user typed
+// the number refuses it instead of correcting it. StateBatchSize and Mode
+// have no rule here: zero is the default batch, and a Mode that is not one
+// syncs history (NormalizeMode).
+func (o SyncOptions) Validate() error {
+	if o.BatchCommits < 1 {
+		return ErrInvalidBatchCommits
+	}
+	return nil
+}
+
+// ResetAllowed reports whether a sync of a repository in mode may rebuild
+// the sidecar on its own (SyncOptions.AllowReset): in amend mode only.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why amend: every commit is a root there, so the commit the sidecar
+// recorded leaves the history of main with the next write, and a sync that
+// could not rebuild would fail after every write. In append mode a recorded
+// commit that vanished means the history was rewritten, which a sync
+// reports (ErrCommitNotFound) unless its caller asked for the rebuild.
+func ResetAllowed(mode domain.HistoryMode) bool {
+	return mode == domain.HistoryModeAmend
+}
+
 // SyncResult reports what one sync did. TxsApplied, DocsUpserted,
 // DocsDeleted and Batches count only the SQLite transactions that
 // committed, so a failed sync reports the progress it kept.
@@ -188,4 +220,14 @@ type SyncResult struct {
 	// UniqueViolations is the number of duplicate keys recorded for unique
 	// index specs after the sync (see ledger_index_violations).
 	UniqueViolations int
+}
+
+// Changed reports whether the sync applied anything to the sidecar: a
+// commit, a transaction, a document written or deleted. A watch that
+// reports only changes reports the syncs it is true for.
+//
+// Why Reset and Fetched do not count: a rebuild that found nothing to apply
+// and a fetch that brought nothing left the rows as they were.
+func (r SyncResult) Changed() bool {
+	return r.Commits > 0 || r.TxsApplied > 0 || r.DocsUpserted > 0 || r.DocsDeleted > 0
 }

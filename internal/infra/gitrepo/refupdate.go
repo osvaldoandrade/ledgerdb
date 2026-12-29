@@ -407,13 +407,3 @@ func appendReflog(gitDir string, update refUpdate, previous plumbing.Hash) {
 	_, _ = f.WriteString(line)
 	_ = f.Close()
 }
-
-// syncDir flushes a directory entry (rename) to stable storage, device cache
-// included, exactly as syncDirFull does, but reports nothing. Its callers
-// (the manifest writer, maintenance, sync) flush after a rename that already
-// happened: the change is made, and a failed flush cannot undo it.
-//
-// Time: O(1) | Space: O(1): three system calls, none on Windows.
-func syncDir(dir string) {
-	_ = syncDirFull(dir)
-}

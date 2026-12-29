@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -12,6 +13,15 @@ import (
 // keep the repository compact.
 func newMaintenanceCmd(*RootOptions) *cobra.Command {
 	return groupCmd("maintenance", "Repository maintenance operations")
+}
+
+// GarbageCollector is what `maintenance gc` calls on its use case, which is
+// bound to the repository of the invocation. maintenanceapp.GCService
+// implements it.
+type GarbageCollector interface {
+	// GC runs git gc on the repository under its exclusive lock, with the
+	// prune expiry of opts.
+	GC(ctx context.Context, opts maintenanceapp.GCOptions) error
 }
 
 // newMaintenanceGCCmd builds `maintenance gc`, which runs git gc under the
@@ -51,6 +61,15 @@ func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
 			"(gc.pruneExpire, 2 weeks), which keeps objects of in-flight writes from other tools; "+
 			"\"now\" prunes everything unreachable (gc waits for LedgerDB writers either way)")
 	return cmd
+}
+
+// Snapshotter is what `maintenance snapshot` calls on its use case, which is
+// bound to the repository of the invocation and follows its history mode.
+// maintenanceapp.SnapshotService implements it.
+type Snapshotter interface {
+	// Snapshot writes a snapshot transaction for every stream that opts
+	// selects and reports what it wrote and skipped.
+	Snapshot(ctx context.Context, opts maintenanceapp.SnapshotOptions) (maintenanceapp.SnapshotResult, error)
 }
 
 // newMaintenanceSnapshotCmd builds `maintenance snapshot`, which writes a

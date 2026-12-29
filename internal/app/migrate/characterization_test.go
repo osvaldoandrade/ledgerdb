@@ -42,7 +42,7 @@ type charManifest struct {
 }
 
 // LoadManifest counts the call and returns the manifest held and loadErr.
-func (m *charManifest) LoadManifest() (domain.Manifest, error) {
+func (m *charManifest) LoadManifest(context.Context) (domain.Manifest, error) {
 	m.loads++
 	return m.manifest, m.loadErr
 }
