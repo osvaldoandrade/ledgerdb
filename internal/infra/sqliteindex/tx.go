@@ -11,22 +11,33 @@ import (
 	"strings"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // storeTx is a transaction of a Store, the indexapp.StoreTx port.
 //
 // Invariants: tables holds, for every collection this transaction found in
-// the registry or registered itself, its table and the row statements the
-// transaction made on it. The registry cannot change under it: the
-// transaction holds the write lock, only EnsureCollection adds rows, and
-// Reset, which removes them, needs the Store's connection, which the
-// transaction holds. A rollback discards the map with the transaction, and
-// a prepared upsert ends with it: Commit and Rollback forget it.
+// the registry or registered itself, its table, the row statements the
+// transaction made on it and what the transaction did to its recorded
+// duplicates. The registry cannot change under it: the transaction holds
+// the write lock, only EnsureCollection adds rows, and Reset, which removes
+// them, needs the Store's connection, which the transaction holds. A
+// rollback discards the map with the transaction, and a prepared upsert
+// ends with it: Commit and Rollback forget it. Once SetState succeeded,
+// checked is set, expected is the state the sidecar recorded when the
+// transaction began and next the one it records. found is where table scans
+// the name the registry gives a collection: a variable of its own would
+// cost each lookup an allocation.
 // Concurrency: one goroutine at a time (tables is a plain map); the index
 // sync drives a transaction from its loop.
 type storeTx struct {
-	tx     *sql.Tx
-	tables map[string]collectionTable
+	tx             *sql.Tx
+	store          *Store
+	tables         map[string]collectionTable
+	found          string
+	checked        bool
+	expected, next indexapp.State
+	nextArgs       [2]any // next as the arguments SetState passed, which the Store keeps for the next transaction
 }
 
 // The statements a transaction runs on the rows of a collection table once
@@ -57,24 +68,31 @@ const (
 // Why not at once: database/sql keeps a statement it prepares, and its Stmt,
 // the driver's statement and their bookkeeping cost allocations that the
 // text does not. Measured at the store with modernc.org/sqlite, a row costs
-// about 20 allocations as text formatted for it, 17 as text formatted
-// once, 21 for the call that prepares, then 12 prepared: preparing at the
-// fifth call keeps a transaction at or below the allocations of the text
-// alone whatever its number of rows, and a sync of one document, the
-// steady state, runs the text as before. Why only the upsert: running a
-// prepared query costs database/sql more allocations than its text (it
-// tracks each Rows of a statement), so GetDoc runs its text.
+// 15 allocations as text, 19 for the call that prepares, then 10 prepared:
+// prepared at the fifth call, a transaction of up to four rows, a sync of
+// one document among them (the steady state), runs the text as before; one
+// of five rows pays four allocations more than the text alone, and every
+// row after the fifth saves five. Why only the upsert: running a prepared
+// query costs database/sql more allocations than its text (it tracks each
+// Rows of a statement), so GetDoc runs its text.
 const prepareUpsertAt = 5
 
 // collectionTable is the table of a collection as one transaction uses it:
-// its name, the text of its row statements on it, each formatted at its
-// first use, and the upsert's calls, counted until it is prepared.
+// its name, the text of its row statements on it, taken from the Store at
+// the first use of either (Store.rowSQL), the upsert's calls, counted until
+// it is prepared, and what the transaction knows of the duplicates recorded
+// for the collection, which the Store remembers when the transaction
+// commits (Store.remember).
 type collectionTable struct {
 	name      string
-	upsertSQL string    // upsertDocSQL on the table, "" until the first UpsertDoc
-	getSQL    string    // getDocSQL on the table, "" until the first GetDoc
+	upsertSQL string    // upsertDocSQL on the table, "" until the first UpsertDoc or GetDoc
+	getSQL    string    // getDocSQL on the table, "" until the first UpsertDoc or GetDoc
 	upserts   int       // UpsertDoc calls on the table, counted up to prepareUpsertAt
 	upsert    *sql.Stmt // upsertSQL, prepared at call prepareUpsertAt
+	rebuilt   bool      // EnsureIndexes created or rebuilt an index of the table
+	dirty     bool      // rows were written since the last refresh of the duplicates
+	exact     bool      // a full refresh made the duplicates exact for the specs of unique, or found them so
+	unique    string    // the fingerprint of the unique specs of that refresh
 }
 
 // EnsureCollection returns the table of collection, creating the table and
@@ -167,15 +185,15 @@ func suffixed(name, key string, attempt int) string {
 // it cannot be scanned into a string.
 //
 // Time: O(log r + p) | Space: O(p), where r is the number of rows of the
-// table and p the size of the payload; the first read of the table in the
-// transaction formats the statement, in O(n) for its length n.
+// table and p the size of the payload; the first read of the table by the
+// Store formats the statements, in O(n) for their length n.
 func (s *storeTx) GetDoc(ctx context.Context, collection, docID string) (indexapp.DocRecord, bool, error) {
 	t, found, err := s.table(ctx, collection)
 	if err != nil || !found {
 		return indexapp.DocRecord{}, false, err
 	}
 	if t.getSQL == "" {
-		t.getSQL = fmt.Sprintf(getDocSQL, QuoteIdent(t.name))
+		t.upsertSQL, t.getSQL = s.store.rowSQL(t.name)
 		s.tables[collection] = t
 	}
 	var record indexapp.DocRecord
@@ -197,13 +215,15 @@ func (s *storeTx) GetDoc(ctx context.Context, collection, docID string) (indexap
 //
 // Guarantees: the statement runs as text up to call prepareUpsertAt on the
 // table in the transaction, which prepares it for the calls that follow.
+// The table is marked as written since the last refresh of its duplicates,
+// which only a refresh that follows clears (RefreshUniqueViolations).
 // Errors: "collection not initialized: <collection>" when EnsureCollection
 // did not register it; table's; "upsert doc: " and the cause.
 //
 // Time: O(log r + p) | Space: O(p), where r is the number of rows of the
 // table and p the size of the payload; each index of the table adds a
-// json_extract of the payload and an O(log r) update, and the calls that
-// format or prepare the statement add O(n) for its length n.
+// json_extract of the payload and an O(log r) update, and the call that
+// prepares the statement adds O(n) for its length n.
 func (s *storeTx) UpsertDoc(ctx context.Context, collection string, record indexapp.DocRecord) error {
 	t, found, err := s.table(ctx, collection)
 	if err != nil {
@@ -212,25 +232,29 @@ func (s *storeTx) UpsertDoc(ctx context.Context, collection string, record index
 	if !found {
 		return fmt.Errorf("collection not initialized: %s", collection)
 	}
-	if t.upsert == nil {
+	if t.upsert == nil || !t.dirty {
 		if t.upsertSQL == "" {
-			t.upsertSQL = fmt.Sprintf(upsertDocSQL, QuoteIdent(t.name))
+			t.upsertSQL, t.getSQL = s.store.rowSQL(t.name)
 		}
-		if t.upserts++; t.upserts == prepareUpsertAt {
-			if t.upsert, err = s.tx.PrepareContext(ctx, t.upsertSQL); err != nil {
-				return fmt.Errorf("upsert doc: %w", err)
+		if t.upsert == nil {
+			if t.upserts++; t.upserts == prepareUpsertAt {
+				if t.upsert, err = s.tx.PrepareContext(ctx, t.upsertSQL); err != nil {
+					return fmt.Errorf("upsert doc: %w", err)
+				}
 			}
 		}
+		t.dirty = true
 		s.tables[collection] = t
 	}
 	deleted := 0
 	if record.Deleted {
 		deleted = 1
 	}
+	op := opArg(record.Op)
 	if t.upsert != nil {
-		_, err = t.upsert.ExecContext(ctx, record.DocID, record.Payload, record.TxHash, record.TxID, record.Op, record.SchemaVersion, record.UpdatedAt, deleted)
+		_, err = t.upsert.ExecContext(ctx, record.DocID, record.Payload, record.TxHash, record.TxID, op, record.SchemaVersion, record.UpdatedAt, deleted)
 	} else {
-		_, err = s.tx.ExecContext(ctx, t.upsertSQL, record.DocID, record.Payload, record.TxHash, record.TxID, record.Op, record.SchemaVersion, record.UpdatedAt, deleted)
+		_, err = s.tx.ExecContext(ctx, t.upsertSQL, record.DocID, record.Payload, record.TxHash, record.TxID, op, record.SchemaVersion, record.UpdatedAt, deleted)
 	}
 	if err != nil {
 		return fmt.Errorf("upsert doc: %w", err)
@@ -238,23 +262,96 @@ func (s *storeTx) UpsertDoc(ctx context.Context, collection string, record index
 	return nil
 }
 
-// SetState records state as the last indexed commit and state tree, writing
-// both columns at once; it puts back the state row if someone removed it.
-// Other connections see it when the transaction commits.
+// opArgs are the names of the four operations as statement arguments, made
+// once: a string costs an allocation each time it becomes an argument, and
+// the upsert of every row would pay it for one of four constant names.
+// Read-only.
+var opArgs = [...]any{
+	domain.TxOpPut.String(), domain.TxOpPatch.String(), domain.TxOpMerge.String(), domain.TxOpDelete.String(),
+}
+
+// opArg returns op as a statement argument: the one of opArgs that holds
+// its text, or op itself for a name that is none of the four, which the
+// store writes as it is given.
 //
-// Errors: "update index state: " and the cause.
+// Why a scan of four: measured on a sync of 1,000 documents, it saves the
+// 1,000 allocations of the names, and four comparisons of short strings
+// cost less than one allocation.
+//
+// Time: O(1) | Space: O(1); a name outside opArgs allocates.
+func opArg(op string) any {
+	for _, arg := range opArgs {
+		if arg == op {
+			return arg
+		}
+	}
+	return op
+}
+
+// The statements of SetState: the first records a state where the sidecar
+// records the expected one; the second puts the state row back where
+// someone removed it, which only a transaction that expects nothing indexed
+// may do, since that is how GetState reads a missing row.
+const (
+	moveStateSQL = `
+		UPDATE ledger_index_state SET last_commit = ?, last_state_tree = ?
+		WHERE id = 1 AND last_commit = ? AND last_state_tree = ?
+	`
+	restoreStateSQL = `
+		INSERT OR IGNORE INTO ledger_index_state (id, last_commit, last_state_tree) VALUES (1, ?, ?)
+	`
+)
+
+// SetState records next as the last indexed commit and state tree, writing
+// both columns at once, provided the sidecar records expected: the
+// transaction is then conditional on the state its caller read, whatever
+// else it writes. Other connections see next when the transaction commits.
+//
+// Guarantees: with the write lock the transaction holds from its start, the
+// state cannot change between this check and the commit, so the check holds
+// for the whole transaction wherever it stands in it. A state row someone
+// removed counts as nothing indexed, and is put back.
+// Errors: "update index state: " and the cause; with
+// indexapp.ErrStateChanged as the cause when the sidecar records another
+// state than expected, which another transaction committed since the caller
+// read it: nothing is written then, and the caller rolls back.
+// Why one UPDATE and its count of rows, not a SELECT first: the sync that
+// finds the state it expects, which is every sync but one that overlaps
+// another, pays no statement for the check. Nor an allocation: the expected
+// state goes in as the arguments the Store kept from the transaction that
+// recorded it (Store.expectedArgs).
 //
 // Time: O(1) | Space: O(1).
-func (s *storeTx) SetState(ctx context.Context, state indexapp.State) error {
-	if _, err := s.tx.ExecContext(ctx, `
-		INSERT INTO ledger_index_state (id, last_commit, last_state_tree) VALUES (1, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			last_commit = excluded.last_commit,
-			last_state_tree = excluded.last_state_tree
-	`, state.LastCommit, state.LastStateTree); err != nil {
+func (s *storeTx) SetState(ctx context.Context, expected, next indexapp.State) error {
+	was, now := s.store.expectedArgs(expected), [2]any{next.LastCommit, next.LastStateTree}
+	moved, err := wrote(s.tx.ExecContext(ctx, moveStateSQL, now[0], now[1], was[0], was[1]))
+	if err == nil && !moved && expected == (indexapp.State{}) {
+		moved, err = wrote(s.tx.ExecContext(ctx, restoreStateSQL, now[0], now[1]))
+	}
+	if err == nil && !moved {
+		err = indexapp.ErrStateChanged
+	}
+	if err != nil {
 		return fmt.Errorf("update index state: %w", err)
 	}
+	if !s.checked {
+		s.checked, s.expected = true, expected
+	}
+	s.next, s.nextArgs = next, now
 	return nil
+}
+
+// wrote reports whether the statement that returned res and err changed a
+// row; SQLite counts a row an UPDATE matched, also when it wrote the values
+// the row had.
+//
+// Errors: err, or the driver's for the count, as they are.
+func wrote(res sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	return rows > 0, err
 }
 
 // Commit makes the transaction's writes visible to every connection and
@@ -262,17 +359,26 @@ func (s *storeTx) SetState(ctx context.Context, state indexapp.State) error {
 //
 // Guarantees: the prepared upserts are forgotten; database/sql closes them
 // with the transaction, so a later call runs the text and fails with
-// sql.ErrTxDone instead of "sql: statement is closed".
+// sql.ErrTxDone instead of "sql: statement is closed". The Store remembers
+// what the transaction left of the recorded duplicates (Store.remember).
 // Errors: the driver's, unwrapped: sql.ErrTxDone once the transaction ended,
 // or a failed commit, after which nothing was written; the index sync wraps
 // it.
+// Concurrency: holds the Store's syncMu from before the commit until the
+// Store has remembered it, so that what the Store remembers changes in the
+// order the transactions commit: the next transaction, which gets the
+// connection the moment this one commits, asks the Store only after. It
+// keeps no one waiting who is not waiting for the connection already.
 //
 // Time: O(w + c) | Space: O(1), where w is the number of pages the
 // transaction changed, which the commit writes to the write-ahead log, with
 // an fsync in the default, durable mode, and c the number of collections the
 // transaction used.
 func (s *storeTx) Commit() error {
+	s.store.syncMu.Lock()
 	err := s.tx.Commit()
+	s.store.remember(s, err == nil)
+	s.store.syncMu.Unlock()
 	s.forgetStatements()
 	return err
 }
@@ -280,7 +386,8 @@ func (s *storeTx) Commit() error {
 // Rollback discards the transaction's writes, its new collections included,
 // and releases the write lock and the Store's connection.
 //
-// Guarantees: the prepared upserts are forgotten, as by Commit.
+// Guarantees: the prepared upserts are forgotten, as by Commit; what the
+// Store remembers of the recorded duplicates stays, since nothing changed.
 // Errors: the driver's, unwrapped: sql.ErrTxDone once the transaction ended.
 //
 // Time: O(w + c) | Space: O(1), where w is the number of pages the
@@ -322,17 +429,16 @@ func (s *storeTx) table(ctx context.Context, collection string) (collectionTable
 	if t, ok := s.tables[collection]; ok {
 		return t, true, nil
 	}
-	var name string
 	err := s.tx.QueryRowContext(ctx, `
 		SELECT table_name FROM collection_registry WHERE collection = ?
-	`, collection).Scan(&name)
+	`, collection).Scan(&s.found)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return collectionTable{}, false, nil
 	case err != nil:
 		return collectionTable{}, false, fmt.Errorf("lookup collection: %w", err)
 	}
-	t := collectionTable{name: name}
+	t := collectionTable{name: s.found}
 	s.tables[collection] = t
 	return t, true, nil
 }

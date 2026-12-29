@@ -665,3 +665,107 @@ func TestCharChainErrorMapping(t *testing.T) {
 		}
 	}
 }
+
+// TestCharLogOverTwoFilesOfOneContent pins what a log returns for a stream
+// in which several files hold one transaction (here a copy of the head, of
+// two transactions in the middle and of the root, under names that sort
+// before, between and after the others). The walk links a content once,
+// whichever file delivers it first, so the log lists every transaction of
+// the head chain once and none twice, whole or in pages of any size: the
+// entries of the stream without the copies. The full read does not load
+// such a stream: chain.ErrDuplicateHash, as TestCharLogFullChainErrors pins
+// it. The two paths differ here and stay as they are: the full read's error
+// is pinned output, and a walk that looked for copies would read the whole
+// stream on every read.
+func TestCharLogOverTwoFilesOfOneContent(t *testing.T) {
+	ctx := context.Background()
+	store, want := charLogStream(t)
+	w := newStreamWriter(t, newMemStore(), "doc") // only for its stream path
+	files := store.streams[w.stream].files
+	const base = 1_700_000_000_000_000_000
+	contentOf := func(entry LogEntry) []byte { return files[fmt.Sprintf("%d_%s.txpb", entry.Timestamp, entry.Op)] }
+	files[fmt.Sprintf("%d_copy.txpb", base+9000)] = contentOf(want[4]) // the root, under the newest name
+	files[fmt.Sprintf("%d_copy.txpb", base+4500)] = contentOf(want[0]) // the head, under an older name
+	files[fmt.Sprintf("%d_copy.txpb", base+3500)] = contentOf(want[2]) // the snapshot, just before its own file: a cursor names the copy
+	files[fmt.Sprintf("%d_copy.txpb", base+500)] = contentOf(want[3])  // the patch, under the oldest name
+
+	got, err := newLog(store).Log(ctx, "users", "doc")
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Log over a walk = %+v, %v; want every transaction once: %+v", got, err, want)
+	}
+	for _, limit := range []int{1, 2, 3} {
+		var paged []LogEntry
+		for cursor, pages := "", 0; ; pages++ {
+			page, err := newLog(store).LogPaginated(ctx, "users", "doc", LogOptions{Limit: limit, Cursor: cursor})
+			if err != nil || pages > len(want) {
+				t.Fatalf("limit %d: page %d = %+v, %v", limit, pages, page, err)
+			}
+			paged = append(paged, page.Entries...)
+			if cursor = page.NextCursor; cursor == "" {
+				break
+			}
+		}
+		if !reflect.DeepEqual(paged, want) {
+			t.Errorf("limit %d: the pages list %+v, want every transaction once: %+v", limit, paged, want)
+		}
+	}
+
+	full := plainStore{store}
+	if got, err := newLog(full).Log(ctx, "users", "doc"); !errors.Is(err, chain.ErrDuplicateHash) || got != nil {
+		t.Errorf("Log over the full read = %+v, %v; want chain.ErrDuplicateHash", got, err)
+	}
+	if got, err := newLog(full).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 2}); !errors.Is(err, chain.ErrDuplicateHash) || !reflect.DeepEqual(got, LogPage{}) {
+		t.Errorf("page over the full read = %+v, %v; want chain.ErrDuplicateHash", got, err)
+	}
+}
+
+// TestCharLogPageResumedOffTheHeadChain pins, as found, the one case in
+// which a page resumed by the walk and the same page cut from the full read
+// differ: a version 2 cursor whose transaction is still in its file but no
+// longer on the head chain (here a second child of the root, beside the
+// chain, as a merge leaves one; `integrity verify` reports such a file as
+// orphan_tx). The full read answers the bare ErrInvalidCursor, as it does
+// for the same cursor without its file name. The walk checks the content of
+// the cursor's file, not its place, and lists the ancestors of that
+// transaction.
+//
+// It stays as found: proving the anchor against the head takes every
+// transaction between the two, which a page does not read
+// (TestLogPaginatedReadsOnePagePerCall pins a page at its entries and its
+// anchor), and the cursor, whose text is pinned (TestCharLogPages), does
+// not carry the head it was issued under. A change that makes the walk
+// answer ErrInvalidCursor here corrects this test.
+func TestCharLogPageResumedOffTheHeadChain(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	w := newStreamWriter(t, store, "doc")
+	_, root := w.put(`{"n":0}`)
+	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
+	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
+
+	// Beside the chain: another child of the root, in a file of its own.
+	beside := newStreamWriter(t, newMemStore(), "doc")
+	if _, same := beside.put(`{"n":0}`); same != root {
+		t.Fatal("unexpected fixture: the two roots differ")
+	}
+	beside.ts += 500 // a name between those of the two patches
+	name, hash := beside.patch(`[{"op":"replace","path":"/n","value":9}]`)
+	store.streams[w.stream].files[name] = beside.store.streams[beside.stream].files[name]
+	encode := func(raw string) string { return base64.RawURLEncoding.EncodeToString([]byte(raw)) }
+	named := encode(fmt.Sprintf(`{"v":2,"ts":%d,"h":%q,"n":%q}`, beside.ts, hash, name))
+	unnamed := encode(fmt.Sprintf(`{"v":2,"ts":%d,"h":%q}`, beside.ts, hash))
+
+	for readerName, reader := range map[string]ReadStore{"walk": store, "full": plainStore{store}} {
+		if got, err := newLog(reader).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 2, Cursor: unnamed}); err != ErrInvalidCursor || !reflect.DeepEqual(got, LogPage{}) {
+			t.Errorf("%s, without the file name: page = %+v, %v; want the bare ErrInvalidCursor", readerName, got, err)
+		}
+	}
+	if got, err := newLog(plainStore{store}).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 2, Cursor: named}); err != ErrInvalidCursor || !reflect.DeepEqual(got, LogPage{}) {
+		t.Errorf("full read: page = %+v, %v; want the bare ErrInvalidCursor", got, err)
+	}
+	got, err := newLog(store).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 2, Cursor: named})
+	want := LogPage{Entries: []LogEntry{{TxID: "01TX0000000000000000000001", TxHash: root, Timestamp: 1_700_000_000_000_001_000, Op: domain.TxOpPut}}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("walk: page = %+v, %v; pinned as found: the ancestors of the cursor's transaction, %+v", got, err, want)
+	}
+}

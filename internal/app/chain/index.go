@@ -40,6 +40,33 @@ func NewIndex(decoder Decoder, hasher Hasher, opts IndexOptions) *Index {
 	}
 }
 
+// IndexBlobs returns the index of blobs, the transaction files of one
+// stream as a store read them at once: every one decoded, checked as opts
+// says and keyed by its content hash, in the order given. It is the one
+// assembly of an Index from the files of a stream for the full read of the
+// document use cases, which hand the index on. The verification of a stream
+// (internal/app/integrity) assembles its own, which then stays on its
+// stack, and so, still, does the plan of a truncate (internal/app/truncate).
+//
+// Guarantees: the index holds len(blobs) transactions, in that order; no
+// blob gives an empty index.
+// Errors: Index.Add's, as it is, for the first blob it refuses (ErrDecode;
+// ErrInvalidTx with opts.Validate; ErrDuplicateHash for a second file with
+// the content of an earlier one); no index is returned then.
+// Concurrency: no state of its own; the Index it returns belongs to one
+// goroutine.
+//
+// Time: O(b) | Space: O(b), where b is the bytes of blobs.
+func IndexBlobs(blobs []TxBlob, decoder Decoder, hasher Hasher, opts IndexOptions) (*Index, error) {
+	index := NewIndex(decoder, hasher, opts)
+	for i := range blobs {
+		if _, err := index.Add(blobs[i].Path, blobs[i].Bytes); err != nil {
+			return nil, err
+		}
+	}
+	return index, nil
+}
+
 // Add decodes data and records it under its content hash.
 //
 // Guarantees: a failed Add records nothing, and of two files with the same

@@ -137,7 +137,9 @@ type memStore struct {
 	failCommitAt int
 	// committedUpserts records the upserts of every committed transaction.
 	committedUpserts []int
-	// stateCommits records the commit numbers that wrote ledger_index_state.
+	// stateCommits records the commit numbers that moved ledger_index_state
+	// (every transaction checks it; one that records what was there moves
+	// nothing).
 	stateCommits []int
 	refreshes    []refreshCall
 }
@@ -313,16 +315,21 @@ func uniqueKey(record DocRecord, spec domain.IndexSpec) (string, bool) {
 	return strings.Join(parts, "\x00"), true
 }
 
-// SetState buffers state as the state the commit records.
-func (m *memStoreTx) SetState(ctx context.Context, state State) error {
-	m.state = &state
+// SetState buffers next as the state the commit records, when the store
+// still holds expected as its committed state; else another transaction
+// committed since expected was read, and it fails with ErrStateChanged.
+func (m *memStoreTx) SetState(ctx context.Context, expected, next State) error {
+	if m.store.state != expected {
+		return ErrStateChanged
+	}
+	m.state = &next
 	return nil
 }
 
 // Commit counts the commit and fails it, writing nothing, when it is the
 // store's failCommitAt-th (counting from one); otherwise it copies every
 // buffer into the store and books the transaction: its number in
-// stateCommits when it wrote the state, its upserts in committedUpserts and
+// stateCommits when it moved the state, its upserts in committedUpserts and
 // its refresh calls in refreshes.
 //
 // Time: O(w) | Space: O(w), where w is the number of rows, index lists and
@@ -346,7 +353,7 @@ func (m *memStoreTx) Commit() error {
 	for collection, byIndex := range m.violations {
 		m.store.violations[collection] = byIndex
 	}
-	if m.state != nil {
+	if m.state != nil && *m.state != m.store.state {
 		m.store.state = *m.state
 		m.store.stateCommits = append(m.store.stateCommits, m.store.commitCount)
 	}
@@ -643,8 +650,10 @@ func TestSyncServiceStateModeHonoursBatchSizeOption(t *testing.T) {
 
 // TestSyncServiceStateModeConvergesAfterCrashBetweenBatches checks the
 // recovery state mode relies on: a sync whose third commit fails keeps the
-// previous state and the two batches it committed, and the next sync diffs
-// from that state again, re-applies every document and reaches the head.
+// two batches it committed and records the state tree it diffed from,
+// without a commit, since its rows are ahead of the commit recorded before;
+// the next sync diffs from that tree again, re-applies every document and
+// reaches the head.
 func TestSyncServiceStateModeConvergesAfterCrashBetweenBatches(t *testing.T) {
 	const docs = 10
 	payloads := make([]string, docs)
@@ -662,8 +671,8 @@ func TestSyncServiceStateModeConvergesAfterCrashBetweenBatches(t *testing.T) {
 	if _, err := service.Sync(context.Background(), opts); err == nil {
 		t.Fatal("expected the injected commit failure")
 	}
-	if store.state != (State{LastCommit: "c0", LastStateTree: "s0"}) {
-		t.Fatalf("a failed sync must keep the previous state, got %+v", store.state)
+	if store.state != (State{LastStateTree: "s0"}) {
+		t.Fatalf("a failed sync must keep the state tree it diffed from, and no commit, got %+v", store.state)
 	}
 	if got := len(store.collections["users"]); got != 6 {
 		t.Fatalf("expected the two committed batches (6 docs) to survive, got %d", got)

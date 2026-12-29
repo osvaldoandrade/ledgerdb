@@ -41,4 +41,12 @@ var (
 	// consecutive failures. Run returns it wrapped together with the last
 	// failure, so both match.
 	ErrWatchGaveUp = errors.New("index watch gave up")
+	// ErrStateChanged: the sidecar no longer records the state a transaction
+	// of the sync was conditional on, so another sync committed in between.
+	// StoreTx.SetState returns it, wrapped or not; the sync rolls the
+	// transaction back and starts again from the state the sidecar then
+	// records, and returns the error only when that happened syncAttempts
+	// times in a row. classifyErr reports it as "other": it adds no value to
+	// the reason label.
+	ErrStateChanged = errors.New("index state changed by another sync")
 )

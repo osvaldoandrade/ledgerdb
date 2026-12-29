@@ -1,9 +1,6 @@
 package chain
 
-import (
-	"context"
-	"errors"
-)
+import "context"
 
 // Source is the storage of one stream as seen by Load. Calling packages adapt
 // their store ports to it.
@@ -44,17 +41,19 @@ type LoadOptions struct {
 // which Until fires or up to the root.
 //
 // It first walks the stream lazily (reading only the needed suffix) and falls
-// back to reading every transaction when the source cannot walk or the walk
-// ends without linking the chain. Both paths return the same entries for any
-// stream the full path can load: every link is verified by content hash.
+// back to reading every transaction when the walk did not link the chain,
+// as Follow.Linked rules: the source cannot walk, or the walk ended first.
+// Both paths return the same entries for any stream the full path can load:
+// every link is verified by content hash. The full path cannot load a
+// stream the walk can: one with two files of the same content, or with a
+// file off the chain that does not decode (see loadAll).
 //
-// Errors: an error of the walk other than ErrWalkUnsupported (bare or
-// wrapped), and the error of a blob the walk linked, come back as they are
-// and are not retried by the full read, which would only hide corruption
-// behind a slower path. The full read returns the source's errors as they
-// are, ErrStreamNotFound for a stream without HEAD (an expected head spares
-// that read), ErrNoTxs for a HEAD without tx files, and the errors of
-// Index.Add and Index.Chain.
+// Errors: a walk that failed (Follow.Linked: any error but
+// ErrWalkUnsupported, the error of a blob the walk linked among them) comes
+// back as it is and is not retried by the full read. The full read returns
+// the source's errors as they are, ErrStreamNotFound for a stream without
+// HEAD (an expected head spares that read), ErrNoTxs for a HEAD without tx
+// files, and the errors of Index.Add and Index.Chain.
 // Concurrency: no state of its own; as safe as src and the codecs.
 //
 // Time: O(k·b) when the walk resolves the chain, O(n·b) otherwise | Space:
@@ -66,12 +65,12 @@ func Load(ctx context.Context, src Source, decoder Decoder, hasher Hasher, opts 
 		opts.Until = StopAtSelfContained
 	}
 	follow := NewFollow(decoder, hasher, FollowOptions(opts))
-	err := src.Walk(ctx, follow.Visit)
-	if err == nil && follow.Complete() {
-		return follow.Entries(), nil
-	}
-	if err != nil && !errors.Is(err, ErrWalkUnsupported) {
+	linked, err := follow.Linked(src.Walk(ctx, follow.Visit))
+	switch {
+	case err != nil:
 		return nil, err
+	case linked:
+		return follow.Entries(), nil
 	}
 	return loadAll(ctx, src, decoder, hasher, opts)
 }
@@ -84,6 +83,10 @@ func Load(ctx context.Context, src Source, decoder Decoder, hasher Hasher, opts 
 // Requires: opts.Until is not nil.
 // Errors: as the full read of Load.
 // Concurrency: as Load.
+// Why the blobs go to Index.Add one by one, and not to IndexBlobs: a Source
+// hands them to a visitor, so that it need not hold the stream; collecting
+// them only to index them would cost a slice per full read, and would
+// report a read that fails late before a blob that does not decode.
 //
 // Time: O(n·b) | Space: O(n·b), where n is the number of transactions of the
 // stream and b their size.

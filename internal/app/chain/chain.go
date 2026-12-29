@@ -107,11 +107,13 @@ var (
 	// ErrNoTxs reports a stream whose HEAD exists but holds no tx file, and
 	// an empty chain given to Rehydrate or Replay.
 	ErrNoTxs = errors.New("no tx blobs found")
-	// ErrWalkUnsupported is returned by a Source that cannot walk lazily; Load
-	// then reads every transaction instead. No production source returns
-	// it: every store walks (StreamStore), and NewStreamSource always walks.
-	// It stays because the tests' sources return it, and the fallback of
-	// Load that they pin is the one a walk that cannot link the chain takes.
+	// ErrWalkUnsupported is the answer of a walk, a Source's or a
+	// StreamWalker's, that cannot walk lazily: it delivered nothing, and
+	// every reader that walks then reads the whole stream instead, by the
+	// one rule of Follow.Linked. No production store returns it: every
+	// store walks (StreamStore), and NewStreamSource always walks. It stays
+	// because the tests' sources and stores return it, and the full read
+	// they pin is the one a walk that cannot link the chain takes.
 	ErrWalkUnsupported = errors.New("lazy stream walk not supported")
 )
 

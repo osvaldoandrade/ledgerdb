@@ -74,8 +74,10 @@ func (l BatchLimits) Normalize() BatchLimits {
 // ViolationScope selects which keys StoreTx.RefreshUniqueViolations
 // re-evaluates.
 type ViolationScope struct {
-	// Full re-scans every key of the collection and drops the violations of
-	// index names that are no longer unique specs.
+	// Full asks for the duplicates of every key of the collection: the
+	// violations of index names that are no longer unique specs are dropped
+	// and every key is scanned again, unless the store can vouch that what
+	// it recorded is already exact for these specs (see Recorded).
 	Full bool
 	// DocIDs lists the documents written since the previous refresh. Their
 	// current keys and the keys already recorded as violations are
@@ -83,6 +85,15 @@ type ViolationScope struct {
 	// key can only start or stop colliding when one of its documents changes.
 	// Ignored when Full is set.
 	DocIDs []string
+	// Recorded is the state the caller read the sidecar at, the one its
+	// transaction is conditional on (the expected state of its SetState). A
+	// store that made the duplicates of the collection exact for these very
+	// specs in a transaction that left the sidecar at Recorded, and rebuilt
+	// no index of the collection since, answers a Full refresh without
+	// scanning: nothing was written in between, or SetState fails and the
+	// transaction is rolled back. The zero State claims nothing, and the
+	// store scans. Ignored without Full.
+	Recorded State
 }
 
 // Mode selects where a sync reads from (see the package comment). Its values

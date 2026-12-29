@@ -393,7 +393,7 @@ func TestCharOpenPathRules(t *testing.T) {
 		t.Fatalf("Open(:memory:): %v", err)
 	}
 	charTx(t, memory, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1"}); err != nil {
 			t.Errorf("set state: %v", err)
 		}
 	})
@@ -675,7 +675,7 @@ func TestCharDocumentRows(t *testing.T) {
 	if err := tx.UpsertDoc(ctx, "docs", indexapp.DocRecord{DocID: "kept", TxHash: "x", TxID: "x", Op: "delete", Deleted: true}); err != nil {
 		t.Fatalf("UpsertDoc: %v", err)
 	}
-	if err := tx.SetState(ctx, indexapp.State{LastCommit: "never"}); err != nil {
+	if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "never"}); err != nil {
 		t.Fatalf("SetState: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
@@ -753,7 +753,7 @@ func TestCharStoreTxErrors(t *testing.T) {
 	if err := tx.UpsertDoc(ctx, "users", record); err == nil || !strings.HasPrefix(err.Error(), "upsert doc: ") || !errors.Is(err, sql.ErrTxDone) {
 		t.Errorf("UpsertDoc after Commit = %v", err)
 	}
-	if err := tx.SetState(ctx, indexapp.State{}); err == nil || !strings.HasPrefix(err.Error(), "update index state: ") || !errors.Is(err, sql.ErrTxDone) {
+	if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{}); err == nil || !strings.HasPrefix(err.Error(), "update index state: ") || !errors.Is(err, sql.ErrTxDone) {
 		t.Errorf("SetState after Commit = %v", err)
 	}
 
@@ -866,7 +866,7 @@ func TestCharDamagedSidecarErrors(t *testing.T) {
 	_, err = noState.GetState(ctx)
 	expect("GetState without state table", err, "read index state: ")
 	inTx(noState, func(tx indexapp.StoreTx) {
-		expect("SetState without state table", tx.SetState(ctx, indexapp.State{LastCommit: "c1"}), "update index state: ")
+		expect("SetState without state table", tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1"}), "update index state: ")
 	})
 	// A failed reset changes nothing: its transaction is rolled back.
 	charEqualText(t, "registry after a failed reset", charRows(t, noState.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
@@ -919,7 +919,7 @@ func TestCharIndexState(t *testing.T) {
 		t.Fatalf("state of a fresh sidecar = %+v, %v", state, err)
 	}
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "0123abcd", LastStateTree: "feed5678"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "0123abcd", LastStateTree: "feed5678"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -927,7 +927,7 @@ func TestCharIndexState(t *testing.T) {
 
 	// History mode writes an empty state tree over the previous one.
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "9999"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{LastCommit: "0123abcd", LastStateTree: "feed5678"}, indexapp.State{LastCommit: "9999"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -948,7 +948,7 @@ func TestCharIndexState(t *testing.T) {
 		t.Fatalf("state without its row = %+v, %v", state, err)
 	}
 	charTx(t, reopened, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "back"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "back"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -1159,7 +1159,7 @@ func TestCharResetReturnsToAFreshSchema(t *testing.T) {
 		writeDocs(t, store, collection, unique, map[string]string{"d1": `{"email":"a"}`, "d2": `{"email":"a"}`}, &indexapp.ViolationScope{Full: true})
 	}
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})
@@ -1370,7 +1370,7 @@ func TestCharSnapshotOfALiveSidecar(t *testing.T) {
 	specs := []domain.IndexSpec{emailUnique()}
 	writeDocs(t, store, "users", specs, map[string]string{"u1": `{"email":"a@x"}`, "u2": `{"email":"a@x"}`, "u3": ""}, &indexapp.ViolationScope{Full: true})
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1", LastStateTree: "s1"}); err != nil {
 			t.Errorf("SetState: %v", err)
 		}
 	})

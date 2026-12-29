@@ -34,9 +34,13 @@ type WriteStore interface {
 // included, and the transaction a HEAD names.
 //
 // Requires: WalkStreamTxs walks as chain.StreamWalker says. The services
-// try the walk first and read the whole stream only when the walk cannot
-// link the chain they need, so a store whose walk delivers nothing is still
-// correct, only slower.
+// try the walk first and read the whole stream only when the walk did not
+// link the chain they need (chain.Follow.Linked is the one rule: a walk
+// that delivers nothing, or answers chain.ErrWalkUnsupported, is read in
+// full, and a walk that fails is not), so a store that cannot walk is still
+// correct, only slower. Two answers depend on which of the two served them:
+// a log page resumed from a cursor (LogService.LogPaginated) and a revert
+// by a tx id that a second transaction carries (RevertService.Revert).
 type ReadStore interface {
 	chain.StreamStore
 	// LoadHeadTx returns the transaction the HEAD of streamPath names, a

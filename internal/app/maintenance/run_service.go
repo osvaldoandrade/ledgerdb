@@ -113,7 +113,7 @@ type RunResult struct {
 	// Status is domain.MaintenanceOK or domain.MaintenanceFailed; empty when
 	// the lock was not taken.
 	Status string
-	// Strategy is the repack strategy git used (see RepoMaintainer.Repack).
+	// Strategy is the repack strategy git used (see Repacker.Repack).
 	Strategy   string
 	StartedAt  time.Time
 	FinishedAt time.Time
@@ -145,25 +145,64 @@ func (r RunResult) Duration() time.Duration {
 // check connectivity, and compact the SQLite sidecar. Every run that took
 // the lock leaves a domain.MaintenanceRecord.
 //
-// Invariants: the repository port is bound to repoPath too; the composition
-// root builds both from the path the driver resolved.
+// Invariants: the repository ports are bound to repoPath too; the
+// composition root builds them from the path the driver resolved. They are
+// all nil or none is: one adapter (RunPorts.Repo) fills them.
 // Concurrency: the fields are set by NewRunService and never change. Runs on
 // one repository exclude each other and every LedgerDB writer through the
 // exclusive repository lock; runs on different repositories are independent.
+// Why a field per port of the repository: each step declares, next to its
+// code, the small port it calls, and its field has that type, so the
+// compiler keeps a step from calling the git plumbing of another.
 type RunService struct {
 	repoPath string
-	repo     RepoMaintainer
+	locker   RepoLocker
+	counter  ObjectCounter
+	refs     RefPacker
+	reflogs  ReflogExpirer
+	packs    Repacker
+	loose    LoosePruner
+	checker  ConnectivityChecker
+	records  RecordStore
 	sidecar  SidecarMaintainer
 	clock    chain.Clock
 }
 
 // NewRunService builds a RunService bound to the repository at repoPath,
-// over ports whose repository port is bound to the same repository. A blank
-// repoPath is kept as it is and refused by Run. ports.Sidecar may be nil when
-// RunOptions.DBPath is never set; Run fails without ports.Repo or
-// ports.Clock.
+// over ports whose repository port, which serves every step, is bound to the
+// same repository. A blank repoPath is kept as it is and refused by Run.
+// ports.Sidecar may be nil when RunOptions.DBPath is never set; Run fails
+// without ports.Repo or ports.Clock.
 func NewRunService(repoPath string, ports RunPorts) *RunService {
-	return &RunService{repoPath: repoPath, repo: ports.Repo, sidecar: ports.Sidecar, clock: ports.Clock}
+	repo := ports.Repo
+	return &RunService{
+		repoPath: repoPath,
+		locker:   repo,
+		counter:  repo,
+		refs:     repo,
+		reflogs:  repo,
+		packs:    repo,
+		loose:    repo,
+		checker:  repo,
+		records:  repo,
+		sidecar:  ports.Sidecar,
+		clock:    ports.Clock,
+	}
+}
+
+// RepoLocker keeps the writers of its repository out while the git steps of
+// a run rewrite the object database: what Run calls before the first step.
+type RepoLocker interface {
+	// LockExclusive blocks the LedgerDB writers of the repository (and its
+	// readers in this process) until Unlock is called. It fails with an
+	// error that wraps domain.ErrRepoBusy when the lock is not taken before
+	// timeout.
+	LockExclusive(ctx context.Context, timeout time.Duration) (Unlocker, error)
+}
+
+// Unlocker releases a lock returned by RepoLocker.LockExclusive.
+type Unlocker interface {
+	Unlock() error
 }
 
 // Run maintains the repository the service is bound to under the exclusive
@@ -174,23 +213,29 @@ func NewRunService(repoPath string, ports RunPorts) *RunService {
 // port and clock.
 // Guarantees: the result names the bound path and is returned also on
 // failure, with the steps run so far, so callers can report progress. Once
-// the lock is taken it is released, and a record is written even after a
-// failure or a cancellation (with a context that is not cancelled: the
-// record is how operators learn that maintenance was interrupted).
+// the lock is taken it is released (see runLocked), and a record is written
+// even after a failure or a cancellation (with a context that is not
+// cancelled: the record is how operators learn that maintenance was
+// interrupted).
 // Errors: domain.ErrRepoPathRequired for a blank bound path, then
 // "maintenance: missing dependencies" (no composition root builds a run
 // without its ports: the characterization tests pin this error), each with
 // a zero result; "lock
 // repository for maintenance: <cause>" (the cause wraps domain.ErrRepoBusy
 // on timeout) with only the path and start time, and no record; otherwise
-// the first failure among the git steps (see runLocked), the unlock
-// ("unlock repository: <cause>"), the sidecar (see maintainSidecar) and the
-// record ("write maintenance record: <cause>"), each wrapping its cause. A
-// record that cannot be written after a clean run leaves the result's status
-// "ok"; the characterization tests pin it.
+// the first failure among the git steps and the unlock, both when both
+// failed (see runLocked), the sidecar (see maintainSidecar) and the record
+// ("write maintenance record: <cause>"), each wrapping its cause. A record
+// that cannot be written after a clean run leaves the result's status "ok";
+// the characterization tests pin it.
 // Concurrency: see RunService.
 // Why the sidecar runs after the unlock: it is independent of git objects,
 // so writers are blocked only as long as git needs.
+// Why the record is written after the unlock, outside the lock: it says how
+// the whole run ended, the unlock and the sidecar step included, and names
+// the time they ended (the characterization tests pin its content and the
+// order of the port calls). Two runs that overlap that far each replace the
+// record whole, the later write last.
 //
 // Time: O(1) here, plus the git commands, which walk every object | Space:
 // O(1).
@@ -198,7 +243,7 @@ func (s *RunService) Run(ctx context.Context, opts RunOptions) (RunResult, error
 	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return RunResult{}, err
 	}
-	if s.repo == nil || s.clock == nil {
+	if s.locker == nil || s.clock == nil {
 		return RunResult{}, errors.New("maintenance: missing dependencies")
 	}
 	timeout := opts.LockTimeout
@@ -207,15 +252,12 @@ func (s *RunService) Run(ctx context.Context, opts RunOptions) (RunResult, error
 	}
 
 	result := RunResult{RepoPath: s.repoPath, StartedAt: s.clock.Now()}
-	lock, err := s.repo.LockExclusive(ctx, timeout)
+	lock, err := s.locker.LockExclusive(ctx, timeout)
 	if err != nil {
 		// Nothing ran: keep the previous record.
 		return result, fmt.Errorf("lock repository for maintenance: %w", err)
 	}
-	runErr := s.runLocked(ctx, opts, &result)
-	if unlockErr := lock.Unlock(); unlockErr != nil && runErr == nil {
-		runErr = fmt.Errorf("unlock repository: %w", unlockErr)
-	}
+	runErr := s.runLocked(ctx, lock, opts, &result)
 	if dbPath := strings.TrimSpace(opts.DBPath); runErr == nil && dbPath != "" {
 		runErr = s.maintainSidecar(ctx, dbPath, &result)
 	}
@@ -231,19 +273,45 @@ func (s *RunService) Run(ctx context.Context, opts RunOptions) (RunResult, error
 	return result, runErr
 }
 
-// runLocked runs the git steps in order, stopping at the first failure:
-// count the objects, pack refs, expire reflogs, repack, count again, prune,
-// fsck. It fills result as it goes.
+// RefPacker is what the pack-refs step calls.
+type RefPacker interface {
+	// PackRefs moves loose refs into packed-refs.
+	PackRefs(ctx context.Context) error
+}
+
+// ReflogExpirer is what the reflog-expire step calls.
+type ReflogExpirer interface {
+	// ExpireReflogs drops the reflog entries older than expire (a git date).
+	ExpireReflogs(ctx context.Context, expire string) error
+}
+
+// runLocked runs the git steps in order under lock, stopping at the first
+// failure, and releases lock: count the objects, pack refs, expire reflogs,
+// repack, count again, prune, fsck. It fills result as it goes.
 //
-// Requires: the exclusive repository lock is held.
-// Guarantees: result.Before and result.After hold the counts that
-// succeeded; result.Steps ends with the step that failed, if one did.
+// Requires: lock is the exclusive repository lock, held.
+// Guarantees: lock is released when runLocked returns, also when a step
+// panics (the panic goes on to the caller). result.Before and result.After
+// hold the counts that succeeded; result.Steps ends with the step that
+// failed, if one did.
 // Errors: "count objects: <cause>", "maintenance <step>: <cause>" or
-// ErrFsckFailed (see fsck), each wrapping its cause.
-// Concurrency: called by Run only, under the lock.
+// ErrFsckFailed (see fsck), each wrapping its cause; "unlock repository:
+// <cause>" when the lock cannot be released. When a step failed and the
+// unlock failed too, both errors are returned, joined (errors.Join: the
+// step's text, a line break, the unlock's), and errors.Is matches either
+// cause: a lock left behind keeps every writer out, so its error is not
+// dropped for the step's.
+// Concurrency: called by Run only; the steps run under the lock.
+// Why the unlock is deferred: no return path, and no panic, can leave the
+// repository locked.
 //
 // Time: O(1) here, plus the git commands | Space: O(1).
-func (s *RunService) runLocked(ctx context.Context, opts RunOptions, result *RunResult) error {
+func (s *RunService) runLocked(ctx context.Context, lock Unlocker, opts RunOptions, result *RunResult) (err error) {
+	defer func() {
+		if unlockErr := lock.Unlock(); unlockErr != nil {
+			err = errors.Join(err, fmt.Errorf("unlock repository: %w", unlockErr))
+		}
+	}()
 	if err := s.countObjects(ctx, result); err != nil {
 		return err
 	}
@@ -253,11 +321,11 @@ func (s *RunService) runLocked(ctx context.Context, opts RunOptions, result *Run
 		name string
 		run  func() (string, error)
 	}{
-		{StepPackRefs, func() (string, error) { return "", s.repo.PackRefs(ctx) }},
+		{StepPackRefs, func() (string, error) { return "", s.refs.PackRefs(ctx) }},
 		// Expire reflogs before repacking (like git gc), so objects only kept
 		// alive by expired entries count as unreachable in the same run.
 		{StepReflogExpire, func() (string, error) {
-			return "expire=" + ReflogExpire, s.repo.ExpireReflogs(ctx, ReflogExpire)
+			return "expire=" + ReflogExpire, s.reflogs.ExpireReflogs(ctx, ReflogExpire)
 		}},
 		{StepRepack, func() (string, error) { return s.repack(ctx, opts.Full, result) }},
 	}
@@ -275,6 +343,13 @@ func (s *RunService) runLocked(ctx context.Context, opts RunOptions, result *Run
 	return s.fsck(ctx, opts.Fsck, result)
 }
 
+// ObjectCounter is what a run counts the object database with, before the
+// first step and after the steps that change it.
+type ObjectCounter interface {
+	// ObjectStats counts the loose objects and pack files on disk.
+	ObjectStats(ctx context.Context) (domain.ObjectStats, error)
+}
+
 // countObjects stores the current object counts in result.After, which a
 // failure leaves as it was. Counting belongs to no step: its time is in no
 // step's duration.
@@ -285,12 +360,28 @@ func (s *RunService) runLocked(ctx context.Context, opts RunOptions, result *Run
 // Time: O(1) here, plus the port's walk of the object directory | Space:
 // O(1).
 func (s *RunService) countObjects(ctx context.Context, result *RunResult) error {
-	stats, err := s.repo.ObjectStats(ctx)
+	stats, err := s.counter.ObjectStats(ctx)
 	if err != nil {
 		return fmt.Errorf("count objects: %w", err)
 	}
 	result.After = stats
 	return nil
+}
+
+// Repacker is what the repack step calls.
+type Repacker interface {
+	// Repack packs loose objects and returns the strategy it chose, which it
+	// names also when git fails to repack. full asks for a single pack of
+	// everything reachable (expensive); otherwise the repack is incremental.
+	// Unreachable objects younger than unreachableExpire are kept.
+	Repack(ctx context.Context, full bool, unreachableExpire string) (string, error)
+	// RemoveOrphanPacks deletes the pack files that have no index and the
+	// indexes that have no pack file, last modified more than minAge ago,
+	// with the companion files of their pack, and returns how many pack files
+	// and indexes it deleted. No reader uses one without the other; a
+	// deletion that removed only one of them (another process had the other
+	// open) left them behind.
+	RemoveOrphanPacks(ctx context.Context, minAge time.Duration) (int, error)
 }
 
 // repack is the body of the repack step: it repacks, deletes the pack files
@@ -307,12 +398,12 @@ func (s *RunService) countObjects(ctx context.Context, result *RunResult) error 
 // Time: O(1) here, plus git's repack of every object (all of them when full,
 // the loose ones and the small packs otherwise) | Space: O(1).
 func (s *RunService) repack(ctx context.Context, full bool, result *RunResult) (string, error) {
-	strategy, err := s.repo.Repack(ctx, full, UnreachableExpire)
+	strategy, err := s.packs.Repack(ctx, full, UnreachableExpire)
 	result.Strategy = strategy
 	if err != nil {
 		return strategy, err
 	}
-	removed, err := s.repo.RemoveOrphanPacks(ctx, OrphanPackExpire)
+	removed, err := s.packs.RemoveOrphanPacks(ctx, OrphanPackExpire)
 	result.OrphanPacksRemoved = removed
 	switch removed {
 	case 0:
@@ -321,6 +412,12 @@ func (s *RunService) repack(ctx context.Context, full bool, result *RunResult) (
 		return strategy + "; removed 1 pack file or index left without its counterpart", err
 	}
 	return fmt.Sprintf("%s; removed %d pack files and indexes left without their counterpart", strategy, removed), err
+}
+
+// LoosePruner is what the prune step calls.
+type LoosePruner interface {
+	// PruneLoose deletes the unreachable loose objects older than expire.
+	PruneLoose(ctx context.Context, expire string) error
 }
 
 // prune is the prune step: it deletes the unreachable loose objects older
@@ -340,11 +437,18 @@ func (s *RunService) prune(ctx context.Context, result *RunResult) error {
 		return nil
 	}
 	if err := s.step(result, StepPrune, func() (string, error) {
-		return "expire=" + UnreachableExpire, s.repo.PruneLoose(ctx, UnreachableExpire)
+		return "expire=" + UnreachableExpire, s.loose.PruneLoose(ctx, UnreachableExpire)
 	}); err != nil {
 		return err
 	}
 	return s.countObjects(ctx, result)
+}
+
+// ConnectivityChecker is what the fsck step calls.
+type ConnectivityChecker interface {
+	// CheckConnectivity runs a connectivity-only fsck. Problems come in the
+	// report (OK false); an error means the check could not run.
+	CheckConnectivity(ctx context.Context) (FsckReport, error)
 }
 
 // fsck is the fsck step, run when requested: it checks connectivity, keeps
@@ -365,7 +469,7 @@ func (s *RunService) fsck(ctx context.Context, requested bool, result *RunResult
 	var report FsckReport
 	if err := s.step(result, StepFsck, func() (string, error) {
 		var err error
-		report, err = s.repo.CheckConnectivity(ctx)
+		report, err = s.checker.CheckConnectivity(ctx)
 		return "", err
 	}); err != nil {
 		return err
@@ -459,6 +563,16 @@ func (s *RunService) skip(result *RunResult, name, reason string) {
 	result.Steps = append(result.Steps, StepResult{Name: name, Status: StepSkipped, Detail: reason})
 }
 
+// RecordStore keeps the record of the last run, which Run writes when it
+// ends and `doctor` reads.
+type RecordStore interface {
+	// ReadRecord returns the last maintenance record; ok is false when
+	// maintenance never ran.
+	ReadRecord(ctx context.Context) (domain.MaintenanceRecord, bool, error)
+	// WriteRecord replaces the maintenance record atomically.
+	WriteRecord(ctx context.Context, record domain.MaintenanceRecord) error
+}
+
 // writeRecord persists the record of the run described by result and
 // runErr. After a failed run it reads the previous record to carry its last
 // success over; a previous record that cannot be read counts as none.
@@ -486,11 +600,11 @@ func (s *RunService) writeRecord(ctx context.Context, result RunResult, runErr e
 		record.LastSuccessAt = result.FinishedAt
 	} else {
 		record.Error = runErr.Error()
-		if previous, ok, err := s.repo.ReadRecord(ctx); err == nil && ok {
+		if previous, ok, err := s.records.ReadRecord(ctx); err == nil && ok {
 			record.LastSuccessAt = previous.LastSuccessAt
 		}
 	}
-	if err := s.repo.WriteRecord(ctx, record); err != nil {
+	if err := s.records.WriteRecord(ctx, record); err != nil {
 		return fmt.Errorf("write maintenance record: %w", err)
 	}
 	return nil

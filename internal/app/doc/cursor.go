@@ -22,8 +22,14 @@ const LogCursorVersion = 2
 
 // ErrInvalidCursor is returned when a supplied cursor cannot be decoded or is
 // for an unsupported version. The reason follows in the text, outside the
-// chain of wrapped errors; a cursor that decodes but names a transaction off
-// the head chain gets the bare sentinel.
+// chain of wrapped errors; a cursor that decodes but names a transaction the
+// full read does not find on the head chain gets the bare sentinel (see
+// LogService.LogPaginated for the cursor a walk resumes from without that
+// proof).
+// Why the reason is not wrapped (%v, not %w): the errors of the decoders
+// (base64.CorruptInputError, *json.SyntaxError) are no part of this
+// package's contract, and TestCharCursorDecodingErrors pins that the chain
+// of a refused cursor is the sentinel alone (errors.Unwrap gives it).
 var ErrInvalidCursor = errors.New("invalid cursor")
 
 // logCursor is the in-memory representation of a doc-log cursor. Entries are

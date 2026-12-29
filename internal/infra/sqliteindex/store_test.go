@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -572,7 +573,7 @@ func TestSyncCommitsWhileAReaderHoldsASnapshot(t *testing.T) {
 		if err := tx.UpsertDoc(ctx, "users", indexapp.DocRecord{DocID: "u2", Payload: []byte(`{"n":2}`), TxHash: "h", TxID: "t", Op: "put", UpdatedAt: 1}); err != nil {
 			t.Fatalf("upsert: %v", err)
 		}
-		if err := tx.SetState(ctx, indexapp.State{LastCommit: "c2"}); err != nil {
+		if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c2"}); err != nil {
 			t.Fatalf("set state: %v", err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -667,7 +668,7 @@ func TestWriterWaitsForAConcurrentWriter(t *testing.T) {
 	if waited := time.Since(start); waited < 200*time.Millisecond {
 		t.Fatalf("expected Begin to wait for the other writer, waited %v", waited)
 	}
-	if err := tx.SetState(ctx, indexapp.State{LastCommit: "c1"}); err != nil {
+	if err := tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1"}); err != nil {
 		t.Fatalf("set state: %v", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -928,8 +929,8 @@ func TestReadDocFollowsTheRegistryWhenTablesChangeHands(t *testing.T) {
 // change the statement; a name with a NUL byte, which no table can have and
 // which must fail as a collection without a table, not cut the statement;
 // and a collection the registry does not know, in another case than the one
-// it knows, which reads the table SQLite takes for its name, as it always
-// did.
+// it knows, which SQLite takes for the table of the one it knows and which
+// must fail as a collection without a table, not read that table.
 func TestReadDocOfOddNames(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
@@ -946,38 +947,97 @@ func TestReadDocOfOddNames(t *testing.T) {
 	}
 	readDocOwn(t, store, "after the name with a NUL byte", "plain")
 	got, found, err := store.ReadDoc(ctx, "PLAIN", "d")
-	if err != nil || !found || string(got.Payload) != `{"of":"plain"}` {
-		t.Fatalf("ReadDoc(PLAIN/d) = %s, %v, %v; want the row of the table SQLite takes for collection_PLAIN", got.Payload, found, err)
+	if err == nil || found || got.Payload != nil || err.Error() != "SQL logic error: no such table: collection_PLAIN (1)" {
+		t.Fatalf("ReadDoc(PLAIN/d) = %s, %v, %v; want the error of a collection without a table, not the row of collection_plain", got.Payload, found, err)
 	}
+	readDocOwn(t, store, "after the name in another case", "plain")
+}
+
+// TestReadDocNeverReadsAnotherCollectionsTable checks the reads of a
+// collection the registry does not know, whose derived table name SQLite
+// resolves to a table all the same. Another collection's table is never
+// read: not the one of a collection whose name differs only in letter case
+// (SQLite compares names ignoring case), and not the suffixed table of a
+// collection, whose name is the derived name of another. Such a read fails
+// as the read of any collection without a table does, and keeps no
+// statement. The table of a sidecar written before the registry, which the
+// registry gives to no one, still reads, under its exact name only.
+func TestReadDocNeverReadsAnotherCollectionsTable(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
+	noTable := func(collection string) {
+		t.Helper()
+		_, _, ghostErr := store.ReadDoc(ctx, "ghost", "d")
+		want := strings.Replace(fmt.Sprint(ghostErr), "collection_ghost", TableNameForCollection(collection), 1)
+		got, found, err := store.ReadDoc(ctx, collection, "d")
+		if err == nil || found || !reflect.DeepEqual(got, indexapp.DocRecord{}) || err.Error() != want {
+			t.Errorf("ReadDoc(%s/d) = %s, %v, %v; want the error of a collection without a table: %s", collection, got.Payload, found, err, want)
+		}
+	}
+
+	// A name in another letter case than a registered one.
+	readDocFill(t, store, "plain")
+	for _, spelling := range []string{"PLAIN", "Plain", "plaiN"} {
+		noTable(spelling)
+	}
+	readDocOwn(t, store, "after its other spellings", "plain")
+	store.readMu.Lock()
+	kept := len(store.readers)
+	store.readMu.Unlock()
+	if kept != 1 {
+		t.Errorf("ReadDoc keeps %d statements, want the one of the collection it read", kept)
+	}
+
+	// The suffixed table of "x", registered after "X" took the plain name:
+	// its name is what a collection called "x_<suffix>" derives.
+	readDocFill(t, store, "X", "x")
+	suffixed := queryString(t, store.DB(), "SELECT table_name FROM collection_registry WHERE collection = 'x'")
+	if suffixed == TableNameForCollection("x") {
+		t.Fatalf("the table of x has no suffix: %s", suffixed)
+	}
+	noTable(strings.TrimPrefix(suffixed, "collection_"))
+	readDocOwn(t, store, "after the read of its table's name", "x", "X")
+
+	// A table of a sidecar written before the registry.
+	if _, err := store.DB().Exec(fmt.Sprintf(collectionTableDDL, QuoteIdent("collection_legacy"))); err != nil {
+		t.Fatalf("create the legacy table: %v", err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO collection_legacy VALUES ('d', CAST('{"of":"legacy"}' AS BLOB), 'h', 't', 'put', NULL, 1, 0)`); err != nil {
+		t.Fatalf("fill the legacy table: %v", err)
+	}
+	for range 2 { // the second read runs the statement the first kept
+		readDocOwn(t, store, "a table the registry does not know", "legacy")
+	}
+	noTable("LEGACY")
+	noTable("Legacy")
+	readDocOwn(t, store, "after its other spellings", "legacy")
 }
 
 // TestReadDocKeepsABoundedNumberOfStatements checks the bound of the
-// statements ReadDoc keeps: a caller that spells one collection in more
-// letter cases than maxReaders (SQLite takes each for the same table, so
-// each compiles) does not grow the map past the bound, and every read still
-// answers.
+// statements ReadDoc keeps: a caller that reads more collections than
+// maxReaders does not grow the map past the bound, and every read still
+// answers, with the document of its own collection. (The collections were
+// one name in as many letter cases, which SQLite takes for one table, while
+// ReadDoc read that table for a collection the sidecar did not hold.)
 func TestReadDocKeepsABoundedNumberOfStatements(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
-	const name = "abcdefghij" // 1,024 spellings
-	readDocFill(t, store, name)
-	for i := range maxReaders + 40 {
-		spelling := []byte(name)
-		for bit := range len(spelling) {
-			if i&(1<<bit) != 0 {
-				spelling[bit] -= 'a' - 'A'
-			}
-		}
-		got, found, err := store.ReadDoc(ctx, string(spelling), "d")
+	names := make([]string, maxReaders+40)
+	for i := range names {
+		names[i] = "c" + strconv.Itoa(i)
+	}
+	readDocFill(t, store, names...)
+	for _, name := range names {
+		got, found, err := store.ReadDoc(ctx, name, "d")
 		if err != nil || !found || string(got.Payload) != `{"of":"`+name+`"}` {
-			t.Fatalf("ReadDoc(%s/d) = %s, %v, %v", spelling, got.Payload, found, err)
+			t.Fatalf("ReadDoc(%s/d) = %s, %v, %v", name, got.Payload, found, err)
 		}
 	}
 	store.readMu.Lock()
 	kept := len(store.readers)
 	store.readMu.Unlock()
 	if kept != maxReaders {
-		t.Fatalf("ReadDoc keeps %d statements after %d spellings, want the bound, %d", kept, maxReaders+40, maxReaders)
+		t.Fatalf("ReadDoc keeps %d statements after %d collections, want the bound, %d", kept, len(names), maxReaders)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

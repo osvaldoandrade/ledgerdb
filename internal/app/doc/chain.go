@@ -68,8 +68,9 @@ func rehydrateHead(ctx context.Context, entries []chain.Entry, patcher chain.Pat
 // that sees transactions off the head chain.
 //
 // Errors: the store's, as they are; domain.ErrDocNotFound for a stream
-// without HEAD; chain.ErrDecode for a transaction that does not decode;
-// chain.ErrDuplicateHash for two files with one content.
+// without HEAD; those of chain.IndexBlobs: chain.ErrDecode for a
+// transaction that does not decode, chain.ErrDuplicateHash for two files
+// with one content.
 // Concurrency: as the store; the index belongs to the caller.
 //
 // Time: O(b) | Space: O(b), where b is the bytes of the stream's
@@ -86,29 +87,31 @@ func loadStream(ctx context.Context, store chain.StreamReader, decoder chain.Dec
 	if err != nil {
 		return nil, "", err
 	}
-	index := chain.NewIndex(decoder, hasher, chain.IndexOptions{})
-	for _, blob := range blobs {
-		if _, err := index.Add(blob.Path, blob.Bytes); err != nil {
-			return nil, "", err
-		}
+	index, err := chain.IndexBlobs(blobs, decoder, hasher, chain.IndexOptions{})
+	if err != nil {
+		return nil, "", err
 	}
 	return index, head, nil
 }
 
 // walkChain walks the stream at streamPath newest first, from opts.From when
-// it is set, and hands every blob to f until f has linked its chain or the
-// blobs run out.
+// it is set, hands every blob to f until f has linked its chain or the
+// blobs run out, and reports whether f linked it (chain.Follow.Linked, the
+// rule chain.Load ends its walk with too): when it did not and err is nil,
+// the caller reads the whole stream instead.
 //
 // Errors: the walker's (domain.ErrDocNotFound for a stream without HEAD)
-// and f's (a transaction that does not decode, a cycle), as they are.
+// and f's (a transaction that does not decode, a cycle), as they are. A
+// walker that cannot walk (chain.ErrWalkUnsupported) is no error: it linked
+// nothing.
 // Concurrency: f belongs to the caller; the walker holds the repository
 // while it runs.
 //
 // Time: O(b) | Space: O(b), where b is the bytes of the blobs visited.
-func walkChain(ctx context.Context, walker chain.StreamWalker, streamPath string, opts chain.WalkOptions, f *chain.Follow) error {
-	return walker.WalkStreamTxs(ctx, streamPath, opts, func(blob chain.TxBlob) (bool, error) {
+func walkChain(ctx context.Context, walker chain.StreamWalker, streamPath string, opts chain.WalkOptions, f *chain.Follow) (bool, error) {
+	return f.Linked(walker.WalkStreamTxs(ctx, streamPath, opts, func(blob chain.TxBlob) (bool, error) {
 		return f.Visit(blob.Path, blob.Bytes)
-	})
+	}))
 }
 
 // chainErrors renames the errors of package chain that the doc use cases

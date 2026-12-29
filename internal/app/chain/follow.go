@@ -1,5 +1,7 @@
 package chain
 
+import "errors"
+
 // FollowOptions configures a Follow.
 //
 // Concurrency: a plain value; Until is called from the Follow's goroutine.
@@ -24,7 +26,8 @@ type FollowOptions struct {
 //
 // When the walk ends before the chain is resolved (a parent was never
 // visited), Complete reports false and the caller must fall back to a full
-// load: correctness never depends on the walk order.
+// load: correctness never depends on the walk order. Linked applies that
+// rule to what the walk returned.
 //
 // Invariants: entries is a chain at every step: the first entry has the
 // expected head (or is the first blob visited) and every later entry's hash
@@ -163,6 +166,40 @@ func (f *Follow) link(hash, path string, data []byte) error {
 // Concurrency: as Follow.
 func (f *Follow) Complete() bool {
 	return f.complete
+}
+
+// Linked is the one rule for what a lazy walk leaves its caller with, given
+// walkErr, the error of the walk that fed f:
+//
+//   - (true, nil): the walk linked the chain, and Entries is the answer.
+//   - (false, nil): the walk could not link it, and the caller reads the
+//     whole stream instead. Either the walk ended before the chain was
+//     resolved (it never delivered a parent), or its store cannot walk and
+//     said so with ErrWalkUnsupported, bare or wrapped: a walk that
+//     delivered nothing.
+//   - (false, walkErr): the walk failed with any other error, the store's
+//     or that of a blob the chain needed. The caller returns it and does not
+//     read the stream again in full, which would only hide corruption or an
+//     I/O error behind a slower path.
+//
+// Guarantees: every reader that walks ends its walk with this rule (Load,
+// and the log pages and the reverts of the document use cases), so a store
+// that cannot walk is read in full by all of them, and a walk that fails
+// fails all of them.
+// Concurrency: as Follow.
+// Why ErrWalkUnsupported is no failure: it says what the store is, not what
+// went wrong; no production store returns it (see ErrWalkUnsupported).
+//
+// Time: O(w) | Space: O(1), where w is the length of walkErr's chain of
+// wrapped errors.
+func (f *Follow) Linked(walkErr error) (bool, error) {
+	switch {
+	case walkErr == nil:
+		return f.complete, nil
+	case errors.Is(walkErr, ErrWalkUnsupported):
+		return false, nil
+	}
+	return false, walkErr
 }
 
 // Entries returns the linked entries, newest first; nil before the first

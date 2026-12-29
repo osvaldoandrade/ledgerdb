@@ -179,28 +179,31 @@ func TestCharConstants(t *testing.T) {
 // of stale locks, the default tracking ref filled in, and the ports called in
 // order with the arguments each received (the hash of main for the remote
 // comparison; the inspector is bound to the repository, so no call names
-// it).
+// it). The verdict on db.yaml against the documents is "consistent", and no
+// check of a healthy repository has a remedy.
 func TestCharHealthyReport(t *testing.T) {
 	inspector := charHealthy()
 	report, repoPath := charDiagnose(t, inspector, nil, Options{})
+	consistent := true
 
 	want := Report{
 		Status:    StatusOK,
 		RepoPath:  repoPath,
 		CheckedAt: testNow,
 		Checks: []Check{
-			{CheckMainRef, StatusOK, "refs/heads/main at 111111111111"},
-			{CheckManifest, StatusOK, "db.yaml sharded/append matches the documents"},
-			{CheckLooseObjects, StatusOK, "10 loose objects (0.0 MiB)"},
-			{CheckPacks, StatusOK, "2 packs (0.0 MiB)"},
-			{CheckStaleLocks, StatusOK, "no stale lock files"},
-			{CheckGCAuto, StatusOK, "gc.auto=0 (maintenance is explicit)"},
-			{CheckRemote, StatusOK, "in sync with refs/remotes/origin/main"},
-			{CheckMaintenance, StatusOK, "last maintenance run at 2026-12-20T11:00:00Z (geometric): 0 -> 0 loose objects"},
+			{CheckMainRef, StatusOK, "refs/heads/main at 111111111111", RemedyNone},
+			{CheckManifest, StatusOK, "db.yaml sharded/append matches the documents", RemedyNone},
+			{CheckLooseObjects, StatusOK, "10 loose objects (0.0 MiB)", RemedyNone},
+			{CheckPacks, StatusOK, "2 packs (0.0 MiB)", RemedyNone},
+			{CheckStaleLocks, StatusOK, "no stale lock files", RemedyNone},
+			{CheckGCAuto, StatusOK, "gc.auto=0 (maintenance is explicit)", RemedyNone},
+			{CheckRemote, StatusOK, "in sync with refs/remotes/origin/main", RemedyNone},
+			{CheckMaintenance, StatusOK, "last maintenance run at 2026-12-20T11:00:00Z (geometric): 0 -> 0 loose objects", RemedyNone},
 		},
 		Main:        MainFacts{Exists: true, Hash: mainHash},
 		Manifest:    ManifestFacts{Present: true, Layout: "sharded", HistoryMode: "append"},
 		Format:      FormatFacts{Found: true, Layout: "sharded", HistoryMode: "append"},
+		Consistent:  &consistent,
 		Objects:     domain.ObjectStats{LooseObjects: 10, Packs: 2, IdxBytes: 1 << 20},
 		StaleLocks:  []LockFile{},
 		GCAuto:      GCAutoFacts{Set: true, Value: "0"},
@@ -246,15 +249,15 @@ func TestCharBrokenReport(t *testing.T) {
 		RepoPath:  repoPath,
 		CheckedAt: testNow,
 		Checks: []Check{
-			{CheckMainRef, StatusCritical, "refs/heads/main is unusable: reference has an invalid value"},
-			{CheckManifest, StatusCritical, "db.yaml is invalid: parse manifest version: bad"},
-			{CheckLooseObjects, StatusCritical, "50000 loose objects (5.0 MiB): run `ledgerdb maintenance run`"},
-			{CheckPacks, StatusCritical, "256 packs (3072.0 MiB): every object lookup probes each pack; run `ledgerdb maintenance run`"},
-			{CheckStaleLocks, StatusWarn, "1 stale lock file(s) left by a crashed git process (refs/heads/main.lock); remove them if no git process is running"},
-			{CheckGCAuto, StatusWarn, "cannot read the repository config: open config: permission denied"},
-			{CheckRemote, StatusWarn, "cannot compare with refs/remotes/origin/main: resolve refs/remotes/origin/main: boom"},
-			{CheckSidecar, StatusCritical, "cannot read the index sidecar: database is locked"},
-			{CheckMaintenance, StatusWarn, "cannot read the maintenance record: unexpected end of JSON input"},
+			{CheckMainRef, StatusCritical, "refs/heads/main is unusable: reference has an invalid value", RemedyNone},
+			{CheckManifest, StatusCritical, "db.yaml is invalid: parse manifest version: bad", RemedyNone},
+			{CheckLooseObjects, StatusCritical, "50000 loose objects (5.0 MiB): run `ledgerdb maintenance run`", RemedyMaintenanceRun},
+			{CheckPacks, StatusCritical, "256 packs (3072.0 MiB): every object lookup probes each pack; run `ledgerdb maintenance run`", RemedyMaintenanceRun},
+			{CheckStaleLocks, StatusWarn, "1 stale lock file(s) left by a crashed git process (refs/heads/main.lock); remove them if no git process is running", RemedyRemoveStaleLocks},
+			{CheckGCAuto, StatusWarn, "cannot read the repository config: open config: permission denied", RemedyNone},
+			{CheckRemote, StatusWarn, "cannot compare with refs/remotes/origin/main: resolve refs/remotes/origin/main: boom", RemedyNone},
+			{CheckSidecar, StatusCritical, "cannot read the index sidecar: database is locked", RemedyNone},
+			{CheckMaintenance, StatusWarn, "cannot read the maintenance record: unexpected end of JSON input", RemedyNone},
 		},
 		Main:             MainFacts{Error: "reference has an invalid value"},
 		Manifest:         ManifestFacts{Error: "parse manifest version: bad"},
@@ -285,12 +288,12 @@ func TestCharMainRefCheck(t *testing.T) {
 		main MainFacts
 		want Check
 	}{
-		{"at a commit", MainFacts{Exists: true, Hash: "0123456789abcdef0123456789abcdef01234567"}, Check{CheckMainRef, StatusOK, "refs/heads/main at 0123456789ab"}},
-		{"short hash is kept whole", MainFacts{Exists: true, Hash: "0123456789ab"}, Check{CheckMainRef, StatusOK, "refs/heads/main at 0123456789ab"}},
-		{"no commits", MainFacts{}, Check{CheckMainRef, StatusOK, "no commits yet"}},
-		{"hash without the ref", MainFacts{Hash: mainHash}, Check{CheckMainRef, StatusOK, "no commits yet"}},
-		{"unusable", MainFacts{Error: "ref holds an invalid value"}, Check{CheckMainRef, StatusCritical, "refs/heads/main is unusable: ref holds an invalid value"}},
-		{"error wins over the hash", MainFacts{Exists: true, Hash: mainHash, Error: "points to a missing commit"}, Check{CheckMainRef, StatusCritical, "refs/heads/main is unusable: points to a missing commit"}},
+		{"at a commit", MainFacts{Exists: true, Hash: "0123456789abcdef0123456789abcdef01234567"}, Check{CheckMainRef, StatusOK, "refs/heads/main at 0123456789ab", RemedyNone}},
+		{"short hash is kept whole", MainFacts{Exists: true, Hash: "0123456789ab"}, Check{CheckMainRef, StatusOK, "refs/heads/main at 0123456789ab", RemedyNone}},
+		{"no commits", MainFacts{}, Check{CheckMainRef, StatusOK, "no commits yet", RemedyNone}},
+		{"hash without the ref", MainFacts{Hash: mainHash}, Check{CheckMainRef, StatusOK, "no commits yet", RemedyNone}},
+		{"unusable", MainFacts{Error: "ref holds an invalid value"}, Check{CheckMainRef, StatusCritical, "refs/heads/main is unusable: ref holds an invalid value", RemedyNone}},
+		{"error wins over the hash", MainFacts{Exists: true, Hash: mainHash, Error: "points to a missing commit"}, Check{CheckMainRef, StatusCritical, "refs/heads/main is unusable: points to a missing commit", RemedyNone}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -305,12 +308,18 @@ func TestCharMainRefCheck(t *testing.T) {
 	}
 }
 
-// TestCharManifestCheck pins the seven messages of the manifest check and the
+// TestCharManifestCheck pins the messages of the manifest check and the
 // order in which its conditions are tested: an invalid db.yaml first, then a
 // format that cannot be inferred (a failing DetectFormat port counts as
 // that), then a mismatch, a match, a manifest without detectable documents, a
 // missing manifest with documents, and nothing at all. The mismatch message
 // says "wrong layout" also when only the history mode differs.
+//
+// A format port that fails for another reason than documents that disagree
+// (here "walk tree: boom", an I/O error) keeps the critical status and the
+// cause, without the advice to run `ledgerdb repair manifest`, which it got
+// until the check told the two apart: the repair reads the same tree.
+// TestDiagnoseAdvisesRepairOnlyForAmbiguousFormat has the other side.
 func TestCharManifestCheck(t *testing.T) {
 	present := ManifestFacts{Present: true, Layout: "sharded", HistoryMode: "append"}
 	found := FormatFacts{Found: true, Layout: "sharded", HistoryMode: "append"}
@@ -322,25 +331,25 @@ func TestCharManifestCheck(t *testing.T) {
 		want      Check
 	}{
 		{"match", present, found, nil,
-			Check{CheckManifest, StatusOK, "db.yaml sharded/append matches the documents"}},
+			Check{CheckManifest, StatusOK, "db.yaml sharded/append matches the documents", RemedyNone}},
 		{"layout mismatch", present, FormatFacts{Found: true, Layout: "flat", HistoryMode: "append"}, nil,
-			Check{CheckManifest, StatusCritical, "db.yaml declares sharded/append but documents use flat/append: writes would use the wrong layout"}},
+			Check{CheckManifest, StatusCritical, "db.yaml declares sharded/append but documents use flat/append: writes would use the wrong layout", RemedyNone}},
 		{"history mode mismatch", present, FormatFacts{Found: true, Layout: "sharded", HistoryMode: "amend"}, nil,
-			Check{CheckManifest, StatusCritical, "db.yaml declares sharded/append but documents use sharded/amend: writes would use the wrong layout"}},
+			Check{CheckManifest, StatusCritical, "db.yaml declares sharded/append but documents use sharded/amend: writes would use the wrong layout", RemedyNone}},
 		{"manifest without documents", present, FormatFacts{}, nil,
-			Check{CheckManifest, StatusOK, "db.yaml sharded/append (format not detected from documents)"}},
+			Check{CheckManifest, StatusOK, "db.yaml sharded/append (format not detected from documents)", RemedyNone}},
 		{"documents without manifest", ManifestFacts{}, found, nil,
-			Check{CheckManifest, StatusWarn, "db.yaml missing; documents use sharded/append (run `ledgerdb repair manifest`)"}},
+			Check{CheckManifest, StatusWarn, "db.yaml missing; documents use sharded/append (run `ledgerdb repair manifest`)", RemedyRepairManifest}},
 		{"neither", ManifestFacts{}, FormatFacts{}, nil,
-			Check{CheckManifest, StatusWarn, "db.yaml missing and the format could not be inferred from documents"}},
+			Check{CheckManifest, StatusWarn, "db.yaml missing and the format could not be inferred from documents", RemedyNone}},
 		{"invalid manifest", ManifestFacts{Present: true, Layout: "sharded", HistoryMode: "append", Error: "bad version"}, found, nil,
-			Check{CheckManifest, StatusCritical, "db.yaml is invalid: bad version"}},
+			Check{CheckManifest, StatusCritical, "db.yaml is invalid: bad version", RemedyNone}},
 		{"ambiguous format in the facts", present, FormatFacts{Error: "collections disagree"}, nil,
-			Check{CheckManifest, StatusCritical, "cannot infer the stream format from documents: collections disagree (run `ledgerdb repair manifest`)"}},
+			Check{CheckManifest, StatusCritical, "cannot infer the stream format from documents: collections disagree (run `ledgerdb repair manifest`)", RemedyRepairManifest}},
 		{"format port fails", present, found, errors.New("walk tree: boom"),
-			Check{CheckManifest, StatusCritical, "cannot infer the stream format from documents: walk tree: boom (run `ledgerdb repair manifest`)"}},
+			Check{CheckManifest, StatusCritical, "cannot infer the stream format from documents: walk tree: boom", RemedyNone}},
 		{"invalid manifest wins over an ambiguous format", ManifestFacts{Error: "bad version"}, FormatFacts{}, errors.New("collections disagree"),
-			Check{CheckManifest, StatusCritical, "db.yaml is invalid: bad version"}},
+			Check{CheckManifest, StatusCritical, "db.yaml is invalid: bad version", RemedyNone}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -372,21 +381,21 @@ func TestCharObjectThresholds(t *testing.T) {
 		stats domain.ObjectStats
 		want  Check
 	}{
-		{"no loose objects", domain.ObjectStats{}, Check{CheckLooseObjects, StatusOK, "0 loose objects (0.0 MiB)"}},
-		{"loose below warn", domain.ObjectStats{LooseObjects: 4999, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusOK, "4999 loose objects (1.5 MiB)"}},
-		{"loose at warn", domain.ObjectStats{LooseObjects: 5000, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusWarn, "5000 loose objects (1.5 MiB)" + looseHint}},
-		{"loose above warn", domain.ObjectStats{LooseObjects: 5001}, Check{CheckLooseObjects, StatusWarn, "5001 loose objects (0.0 MiB)" + looseHint}},
-		{"loose below critical", domain.ObjectStats{LooseObjects: 49999, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusWarn, "49999 loose objects (1024.0 MiB)" + looseHint}},
-		{"loose at critical", domain.ObjectStats{LooseObjects: 50000, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusCritical, "50000 loose objects (1024.0 MiB)" + looseHint}},
-		{"loose above critical", domain.ObjectStats{LooseObjects: 50001}, Check{CheckLooseObjects, StatusCritical, "50001 loose objects (0.0 MiB)" + looseHint}},
+		{"no loose objects", domain.ObjectStats{}, Check{CheckLooseObjects, StatusOK, "0 loose objects (0.0 MiB)", RemedyNone}},
+		{"loose below warn", domain.ObjectStats{LooseObjects: 4999, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusOK, "4999 loose objects (1.5 MiB)", RemedyNone}},
+		{"loose at warn", domain.ObjectStats{LooseObjects: 5000, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusWarn, "5000 loose objects (1.5 MiB)" + looseHint, RemedyMaintenanceRun}},
+		{"loose above warn", domain.ObjectStats{LooseObjects: 5001}, Check{CheckLooseObjects, StatusWarn, "5001 loose objects (0.0 MiB)" + looseHint, RemedyMaintenanceRun}},
+		{"loose below critical", domain.ObjectStats{LooseObjects: 49999, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusWarn, "49999 loose objects (1024.0 MiB)" + looseHint, RemedyMaintenanceRun}},
+		{"loose at critical", domain.ObjectStats{LooseObjects: 50000, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusCritical, "50000 loose objects (1024.0 MiB)" + looseHint, RemedyMaintenanceRun}},
+		{"loose above critical", domain.ObjectStats{LooseObjects: 50001}, Check{CheckLooseObjects, StatusCritical, "50001 loose objects (0.0 MiB)" + looseHint, RemedyMaintenanceRun}},
 
-		{"no packs", domain.ObjectStats{}, Check{CheckPacks, StatusOK, "0 packs (0.0 MiB)"}},
-		{"packs below warn", domain.ObjectStats{Packs: 63, PackBytes: 104858}, Check{CheckPacks, StatusOK, "63 packs (0.1 MiB)"}},
-		{"packs at warn", domain.ObjectStats{Packs: 64, PackBytes: 104858}, Check{CheckPacks, StatusWarn, "64 packs (0.1 MiB)" + packHint}},
-		{"packs above warn", domain.ObjectStats{Packs: 65}, Check{CheckPacks, StatusWarn, "65 packs (0.0 MiB)" + packHint}},
-		{"packs below critical", domain.ObjectStats{Packs: 255, PackBytes: 5 << 30}, Check{CheckPacks, StatusWarn, "255 packs (5120.0 MiB)" + packHint}},
-		{"packs at critical", domain.ObjectStats{Packs: 256, PackBytes: 5 << 30}, Check{CheckPacks, StatusCritical, "256 packs (5120.0 MiB)" + packHint}},
-		{"packs above critical", domain.ObjectStats{Packs: 257}, Check{CheckPacks, StatusCritical, "257 packs (0.0 MiB)" + packHint}},
+		{"no packs", domain.ObjectStats{}, Check{CheckPacks, StatusOK, "0 packs (0.0 MiB)", RemedyNone}},
+		{"packs below warn", domain.ObjectStats{Packs: 63, PackBytes: 104858}, Check{CheckPacks, StatusOK, "63 packs (0.1 MiB)", RemedyNone}},
+		{"packs at warn", domain.ObjectStats{Packs: 64, PackBytes: 104858}, Check{CheckPacks, StatusWarn, "64 packs (0.1 MiB)" + packHint, RemedyMaintenanceRun}},
+		{"packs above warn", domain.ObjectStats{Packs: 65}, Check{CheckPacks, StatusWarn, "65 packs (0.0 MiB)" + packHint, RemedyMaintenanceRun}},
+		{"packs below critical", domain.ObjectStats{Packs: 255, PackBytes: 5 << 30}, Check{CheckPacks, StatusWarn, "255 packs (5120.0 MiB)" + packHint, RemedyMaintenanceRun}},
+		{"packs at critical", domain.ObjectStats{Packs: 256, PackBytes: 5 << 30}, Check{CheckPacks, StatusCritical, "256 packs (5120.0 MiB)" + packHint, RemedyMaintenanceRun}},
+		{"packs above critical", domain.ObjectStats{Packs: 257}, Check{CheckPacks, StatusCritical, "257 packs (0.0 MiB)" + packHint, RemedyMaintenanceRun}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -417,12 +426,12 @@ func TestCharStaleLocks(t *testing.T) {
 		want  Check
 	}{
 		{"no lock files", nil, []LockFile{},
-			Check{CheckStaleLocks, StatusOK, "no stale lock files"}},
+			Check{CheckStaleLocks, StatusOK, "no stale lock files", RemedyNone}},
 		{"fresh locks only", []LockFile{{Path: "refs/heads/main.lock", ModTime: belowLimit}, {Path: "index.lock", ModTime: future}}, []LockFile{},
-			Check{CheckStaleLocks, StatusOK, "no stale lock files"}},
+			Check{CheckStaleLocks, StatusOK, "no stale lock files", RemedyNone}},
 		{"exactly at the limit", []LockFile{{Path: "refs/heads/main.lock", ModTime: atLimit}},
 			[]LockFile{{Path: "refs/heads/main.lock", ModTime: atLimit, Age: 30 * time.Second}},
-			Check{CheckStaleLocks, StatusWarn, "1 stale lock file(s) left by a crashed git process (refs/heads/main.lock); remove them if no git process is running"}},
+			Check{CheckStaleLocks, StatusWarn, "1 stale lock file(s) left by a crashed git process (refs/heads/main.lock); remove them if no git process is running", RemedyRemoveStaleLocks}},
 		{"several, sorted by path, fresh ones left out",
 			[]LockFile{
 				{Path: "refs/heads/main.lock", ModTime: atLimit},
@@ -434,7 +443,7 @@ func TestCharStaleLocks(t *testing.T) {
 				{Path: "HEAD.lock", ModTime: hourOld, Age: time.Hour},
 				{Path: "refs/heads/main.lock", ModTime: atLimit, Age: 30 * time.Second},
 			},
-			Check{CheckStaleLocks, StatusWarn, "2 stale lock file(s) left by a crashed git process (HEAD.lock, refs/heads/main.lock); remove them if no git process is running"}},
+			Check{CheckStaleLocks, StatusWarn, "2 stale lock file(s) left by a crashed git process (HEAD.lock, refs/heads/main.lock); remove them if no git process is running", RemedyRemoveStaleLocks}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -459,14 +468,14 @@ func TestCharGCAutoCheck(t *testing.T) {
 		gc   GCAutoFacts
 		want Check
 	}{
-		{"zero", GCAutoFacts{Set: true, Value: "0"}, Check{CheckGCAuto, StatusOK, "gc.auto=0 (maintenance is explicit)"}},
-		{"zero with spaces", GCAutoFacts{Set: true, Value: " 0\t"}, Check{CheckGCAuto, StatusOK, "gc.auto=0 (maintenance is explicit)"}},
-		{"unset", GCAutoFacts{}, Check{CheckGCAuto, StatusWarn, "gc.auto is not set" + hint}},
-		{"unset with a stray value", GCAutoFacts{Value: "0"}, Check{CheckGCAuto, StatusWarn, "gc.auto is not set" + hint}},
-		{"git default", GCAutoFacts{Set: true, Value: "6700"}, Check{CheckGCAuto, StatusWarn, "gc.auto=6700" + hint}},
-		{"another spelling of zero", GCAutoFacts{Set: true, Value: "00"}, Check{CheckGCAuto, StatusWarn, "gc.auto=00" + hint}},
-		{"set to nothing", GCAutoFacts{Set: true}, Check{CheckGCAuto, StatusWarn, "gc.auto=" + hint}},
-		{"unreadable config", GCAutoFacts{Set: true, Value: "0", Error: "permission denied"}, Check{CheckGCAuto, StatusWarn, "cannot read the repository config: permission denied"}},
+		{"zero", GCAutoFacts{Set: true, Value: "0"}, Check{CheckGCAuto, StatusOK, "gc.auto=0 (maintenance is explicit)", RemedyNone}},
+		{"zero with spaces", GCAutoFacts{Set: true, Value: " 0\t"}, Check{CheckGCAuto, StatusOK, "gc.auto=0 (maintenance is explicit)", RemedyNone}},
+		{"unset", GCAutoFacts{}, Check{CheckGCAuto, StatusWarn, "gc.auto is not set" + hint, RemedyDisableGCAuto}},
+		{"unset with a stray value", GCAutoFacts{Value: "0"}, Check{CheckGCAuto, StatusWarn, "gc.auto is not set" + hint, RemedyDisableGCAuto}},
+		{"git default", GCAutoFacts{Set: true, Value: "6700"}, Check{CheckGCAuto, StatusWarn, "gc.auto=6700" + hint, RemedyDisableGCAuto}},
+		{"another spelling of zero", GCAutoFacts{Set: true, Value: "00"}, Check{CheckGCAuto, StatusWarn, "gc.auto=00" + hint, RemedyDisableGCAuto}},
+		{"set to nothing", GCAutoFacts{Set: true}, Check{CheckGCAuto, StatusWarn, "gc.auto=" + hint, RemedyDisableGCAuto}},
+		{"unreadable config", GCAutoFacts{Set: true, Value: "0", Error: "permission denied"}, Check{CheckGCAuto, StatusWarn, "cannot read the repository config: permission denied", RemedyNone}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -500,50 +509,50 @@ func TestCharRemoteCheck(t *testing.T) {
 		want      Check
 	}{
 		{"in sync", appendMode, RemoteFacts{Present: true, Hash: mainHash}, nil,
-			Check{CheckRemote, StatusOK, "in sync with " + ref}},
+			Check{CheckRemote, StatusOK, "in sync with " + ref, RemedyNone}},
 		{"no tracking ref", appendMode, RemoteFacts{}, nil,
-			Check{CheckRemote, StatusOK, "no remote tracking ref (" + ref + ")"}},
+			Check{CheckRemote, StatusOK, "no remote tracking ref (" + ref + ")", RemedyNone}},
 		{"ahead", appendMode, RemoteFacts{Present: true, Ahead: 2}, nil,
-			Check{CheckRemote, StatusWarn, "2 commit(s) ahead and 0 behind " + ref + ": local commits are not published"}},
+			Check{CheckRemote, StatusWarn, "2 commit(s) ahead and 0 behind " + ref + ": local commits are not published", RemedyNone}},
 		{"behind", appendMode, RemoteFacts{Present: true, Behind: 3}, nil,
-			Check{CheckRemote, StatusWarn, "0 commit(s) ahead and 3 behind " + ref + ": run `ledgerdb sync`"}},
+			Check{CheckRemote, StatusWarn, "0 commit(s) ahead and 3 behind " + ref + ": run `ledgerdb sync`", RemedySync}},
 		{"diverged", appendMode, RemoteFacts{Present: true, Ahead: 2, Behind: 3}, nil,
-			Check{CheckRemote, StatusWarn, "2 commit(s) ahead and 3 behind " + ref + ": local commits are not published; run `ledgerdb sync`"}},
+			Check{CheckRemote, StatusWarn, "2 commit(s) ahead and 3 behind " + ref + ": local commits are not published; run `ledgerdb sync`", RemedySync}},
 		{"local main missing", appendMode, RemoteFacts{Present: true, LocalMissing: true, Behind: 3}, nil,
-			Check{CheckRemote, StatusWarn, "refs/heads/main is missing but " + ref + " exists: run `ledgerdb sync`"}},
+			Check{CheckRemote, StatusWarn, "refs/heads/main is missing but " + ref + " exists: run `ledgerdb sync`", RemedySync}},
 		{"error in the facts", appendMode, RemoteFacts{Present: true, Ahead: 2, Error: "ancestry walk: boom"}, nil,
-			Check{CheckRemote, StatusWarn, "cannot compare with " + ref + ": ancestry walk: boom"}},
+			Check{CheckRemote, StatusWarn, "cannot compare with " + ref + ": ancestry walk: boom", RemedyNone}},
 		{"port fails", appendMode, RemoteFacts{Present: true, Ahead: 2}, errors.New("open repository: boom"),
-			Check{CheckRemote, StatusWarn, "cannot compare with " + ref + ": open repository: boom"}},
+			Check{CheckRemote, StatusWarn, "cannot compare with " + ref + ": open repository: boom", RemedyNone}},
 		{"another tracking ref", appendMode, RemoteFacts{TrackingRef: "refs/remotes/upstream/main", Present: true, Behind: 1}, nil,
-			Check{CheckRemote, StatusWarn, "0 commit(s) ahead and 1 behind refs/remotes/upstream/main: run `ledgerdb sync`"}},
+			Check{CheckRemote, StatusWarn, "0 commit(s) ahead and 1 behind refs/remotes/upstream/main: run `ledgerdb sync`", RemedySync}},
 
 		{"amend in step", amendMode, RemoteFacts{Present: true}, nil,
-			Check{CheckRemote, StatusWarn, amend}},
+			Check{CheckRemote, StatusWarn, amend, RemedyAppendMode}},
 		{"amend diverged", amendMode, RemoteFacts{Present: true, Ahead: 1, Behind: 3}, nil,
-			Check{CheckRemote, StatusWarn, amend + " (1 commit(s) ahead and 3 behind: resolve with `ledgerdb sync --on-conflict theirs|ours`)"}},
+			Check{CheckRemote, StatusWarn, amend + " (1 commit(s) ahead and 3 behind: resolve with `ledgerdb sync --on-conflict theirs|ours`)", RemedySyncResolve}},
 		{"amend ahead only", amendMode, RemoteFacts{Present: true, Ahead: 2}, nil,
-			Check{CheckRemote, StatusWarn, amend + " (2 commit(s) ahead and 0 behind: resolve with `ledgerdb sync --on-conflict theirs|ours`)"}},
+			Check{CheckRemote, StatusWarn, amend + " (2 commit(s) ahead and 0 behind: resolve with `ledgerdb sync --on-conflict theirs|ours`)", RemedySyncResolve}},
 		{"amend without a remote", amendMode, RemoteFacts{}, nil,
-			Check{CheckRemote, StatusOK, "no remote tracking ref (" + ref + ")"}},
+			Check{CheckRemote, StatusOK, "no remote tracking ref (" + ref + ")", RemedyNone}},
 		{"amend with local main missing", amendMode, RemoteFacts{Present: true, LocalMissing: true}, nil,
-			Check{CheckRemote, StatusWarn, "refs/heads/main is missing but " + ref + " exists: run `ledgerdb sync`"}},
+			Check{CheckRemote, StatusWarn, "refs/heads/main is missing but " + ref + " exists: run `ledgerdb sync`", RemedySync}},
 
 		{"mode from the documents when db.yaml is missing", func(f *charInspector) {
 			f.facts.Manifest = ManifestFacts{}
 			f.format.HistoryMode = "amend"
-		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusWarn, amend}},
+		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusWarn, amend, RemedyAppendMode}},
 		{"mode from the documents when db.yaml has none", func(f *charInspector) {
 			f.facts.Manifest.HistoryMode = ""
 			f.format.HistoryMode = "amend"
-		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusWarn, amend}},
+		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusWarn, amend, RemedyAppendMode}},
 		{"db.yaml wins over the documents", func(f *charInspector) {
 			f.format.HistoryMode = "amend"
-		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusOK, "in sync with " + ref}},
+		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusOK, "in sync with " + ref, RemedyNone}},
 		{"no mode known", func(f *charInspector) {
 			f.facts.Manifest = ManifestFacts{}
 			f.format = FormatFacts{HistoryMode: "amend"} // not Found: ignored
-		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusOK, "in sync with " + ref}},
+		}, RemoteFacts{Present: true}, nil, Check{CheckRemote, StatusOK, "in sync with " + ref, RemedyNone}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -592,49 +601,49 @@ func TestCharSidecarCheck(t *testing.T) {
 		walked   bool
 	}{
 		{name: "unreadable", head: stale, probeErr: errors.New("no such table: ledger_index_state"),
-			want:  Check{CheckSidecar, StatusCritical, "cannot read the index sidecar: no such table: ledger_index_state"},
+			want:  Check{CheckSidecar, StatusCritical, "cannot read the index sidecar: no such table: ledger_index_state", RemedyNone},
 			facts: SidecarFacts{Path: charDBPath, BehindCommits: -1, Error: "no such table: ledger_index_state"}},
 		{name: "missing", head: SidecarHead{LastCommit: charStaleCommit},
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar /x/index.db not found: run `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar /x/index.db not found: run `ledgerdb index sync`", RemedyIndexSync},
 			facts: SidecarFacts{Path: charDBPath, LastCommit: charStaleCommit, BehindCommits: -1}},
 		{name: "missing wins over an unusable main", mutate: badMain, head: SidecarHead{},
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar /x/index.db not found: run `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar /x/index.db not found: run `ledgerdb index sync`", RemedyIndexSync},
 			facts: SidecarFacts{Path: charDBPath, BehindCommits: -1}},
 		{name: "unusable main", mutate: badMain, head: stale,
-			want:  Check{CheckSidecar, StatusWarn, "cannot compare the sidecar with an unusable refs/heads/main"},
+			want:  Check{CheckSidecar, StatusWarn, "cannot compare the sidecar with an unusable refs/heads/main", RemedyNone},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: -1}},
 		{name: "empty index, empty repository", mutate: noMain, head: SidecarHead{Exists: true},
-			want:  Check{CheckSidecar, StatusOK, "empty index for an empty repository"},
+			want:  Check{CheckSidecar, StatusOK, "empty index for an empty repository", RemedyNone},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, BehindCommits: 0}},
 		{name: "never synced", head: SidecarHead{Exists: true},
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar was never synced: run `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar was never synced: run `ledgerdb index sync`", RemedyIndexSync},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, BehindCommits: -1}},
 		{name: "at main", head: SidecarHead{Exists: true, LastCommit: mainHash},
-			want:  Check{CheckSidecar, StatusOK, "index sidecar is at main (111111111111)"},
+			want:  Check{CheckSidecar, StatusOK, "index sidecar is at main (111111111111)", RemedyNone},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: mainHash, BehindCommits: 0}},
 		{name: "index of a repository without commits", mutate: noMain, head: stale,
-			want:  Check{CheckSidecar, StatusCritical, "index sidecar points to 222222222222 but the repository has no commits: rebuild it"},
+			want:  Check{CheckSidecar, StatusCritical, "index sidecar points to 222222222222 but the repository has no commits: rebuild it", RemedyIndexRebuild},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: -1}},
 		{name: "lag unknown", head: stale, lagErr: errors.New("walk history: boom"), walked: true,
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar is behind main; lag unknown: walk history: boom"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar is behind main; lag unknown: walk history: boom", RemedyNone},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: -1, Error: "walk history: boom"}},
 		{name: "behind", head: stale, lag: LagFacts{Commits: 7, Found: true, AncestorKnown: true}, walked: true,
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar is 7 commit(s) behind main: run `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar is 7 commit(s) behind main: run `ledgerdb index sync`", RemedyIndexSync},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: 7}},
 		{name: "behind wins over a truncated walk and amend mode", mutate: amendMode, head: stale, lag: LagFacts{Commits: 1, Found: true, Truncated: true}, walked: true,
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar is 1 commit(s) behind main: run `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar is 1 commit(s) behind main: run `ledgerdb index sync`", RemedyIndexSync},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: 1}},
 		{name: "far behind", head: stale, lag: LagFacts{Commits: SidecarLagWalkLimit, Truncated: true, AncestorKnown: true}, walked: true,
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar is more than 100000 commits behind main: run `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar is more than 100000 commits behind main: run `ledgerdb index sync`", RemedyIndexSync},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: -1}},
 		{name: "amend mode", mutate: amendMode, head: stale, lag: LagFacts{}, walked: true,
-			want:  Check{CheckSidecar, StatusWarn, "index sidecar is behind main (amend mode): run `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusWarn, "index sidecar is behind main (amend mode): run `ledgerdb index sync`", RemedyIndexSync},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: -1}},
 		{name: "unknown commit", head: stale, lag: LagFacts{}, walked: true,
-			want:  Check{CheckSidecar, StatusCritical, "index sidecar points to unknown commit 222222222222: rebuild it with `ledgerdb index sync`"},
+			want:  Check{CheckSidecar, StatusCritical, "index sidecar points to unknown commit 222222222222: rebuild it with `ledgerdb index sync`", RemedyIndexSyncRebuild},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: -1}},
 		{name: "not an ancestor", head: stale, lag: LagFacts{AncestorKnown: true}, walked: true,
-			want:  Check{CheckSidecar, StatusCritical, "index sidecar commit 222222222222 is not an ancestor of main (rewritten history or another repository): rebuild it"},
+			want:  Check{CheckSidecar, StatusCritical, "index sidecar commit 222222222222 is not an ancestor of main (rewritten history or another repository): rebuild it", RemedyIndexRebuild},
 			facts: SidecarFacts{Path: charDBPath, Exists: true, LastCommit: charStaleCommit, BehindCommits: -1}},
 	}
 	for _, tc := range cases {
@@ -690,7 +699,7 @@ func TestCharSidecarCheckIsOptional(t *testing.T) {
 	}
 
 	report, _ := charDiagnose(t, charHealthy(), nil, Options{DBPath: charDBPath})
-	charWant(t, report, Check{CheckSidecar, StatusWarn, "sidecar probe not configured"})
+	charWant(t, report, Check{CheckSidecar, StatusWarn, "sidecar probe not configured", RemedyNone})
 	want := SidecarFacts{Path: charDBPath, BehindCommits: -1, Error: "sidecar probe not configured"}
 	if report.Sidecar == nil || *report.Sidecar != want || report.Status != StatusWarn {
 		t.Fatalf("sidecar facts %+v (overall %s), want %+v and warn", report.Sidecar, report.Status, want)
@@ -715,13 +724,13 @@ func TestCharMaintenanceCheck(t *testing.T) {
 		readErr string
 		want    Check
 	}{
-		{"never ran", nil, "", Check{CheckMaintenance, StatusOK, "maintenance never ran"}},
-		{"ok", ok, "", Check{CheckMaintenance, StatusOK, "last maintenance run at 2026-12-20T08:30:15Z (full-cruft): 6000 -> 12 loose objects"}},
-		{"failed", failed, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 2026-12-20T08:30:15Z: maintenance repack: disk full"}},
-		{"status missing counts as failed", &domain.MaintenanceRecord{FinishedAt: finished}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 2026-12-20T08:30:15Z: "}},
-		{"zero record", &domain.MaintenanceRecord{}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 0001-01-01T00:00:00Z: "}},
-		{"unreadable", nil, "unexpected end of JSON input", Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: unexpected end of JSON input"}},
-		{"unreadable wins over a record", ok, "permission denied", Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: permission denied"}},
+		{"never ran", nil, "", Check{CheckMaintenance, StatusOK, "maintenance never ran", RemedyNone}},
+		{"ok", ok, "", Check{CheckMaintenance, StatusOK, "last maintenance run at 2026-12-20T08:30:15Z (full-cruft): 6000 -> 12 loose objects", RemedyNone}},
+		{"failed", failed, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 2026-12-20T08:30:15Z: maintenance repack: disk full", RemedyNone}},
+		{"status missing counts as failed", &domain.MaintenanceRecord{FinishedAt: finished}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 2026-12-20T08:30:15Z: ", RemedyNone}},
+		{"zero record", &domain.MaintenanceRecord{}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 0001-01-01T00:00:00Z: ", RemedyNone}},
+		{"unreadable", nil, "unexpected end of JSON input", Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: unexpected end of JSON input", RemedyNone}},
+		{"unreadable wins over a record", ok, "permission denied", Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: permission denied", RemedyNone}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

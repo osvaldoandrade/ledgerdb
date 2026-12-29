@@ -10,8 +10,12 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// testStreamPath is the one stream the tests of this file verify.
-const testStreamPath = "documents/users/DOC_deadbeef"
+// testStreamPath is the one stream the tests of this file verify: the
+// stream of document "doc" of "users", which every transaction of this file
+// names, in the flat layout (domain.StreamPath gives it, and
+// TestHoldsOnlyTheStreamOfTheDocument checks the literal). A verify reports
+// a stream filed under any other name as a stream_mismatch.
+const testStreamPath = "documents/users/DOC_e5abfc0c05036361ef9c4c077d58c52d961c8ffdc4d4224b81b0a97299044459"
 
 // The fakes below are plain ports, a lister and a store that can neither
 // select the streams changed since a commit nor keep refs; eachStream adapts

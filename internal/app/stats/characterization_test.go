@@ -502,13 +502,15 @@ func TestCharDiffResult(t *testing.T) {
 	if !reflect.DeepEqual(result, want) {
 		t.Fatalf("result:\n got %+v\nwant %+v", result, want)
 	}
+	// "commit-old" is reachable from both refs, as every commit of the first
+	// ref is: its records are read once, for the first side, whose fold the
+	// second side starts from.
 	wantLog := []string{
 		"ResolveRefHash v1",
 		"ResolveRefHash main",
 		`CommitsInRange "" commit-old`,
 		"CollectCommitTxs commit-old",
 		`CommitsInRange "" commit-new`,
-		"CollectCommitTxs commit-old",
 		"CollectCommitTxs commit-new",
 	}
 	if !reflect.DeepEqual(store.log, wantLog) {
@@ -661,7 +663,7 @@ func TestCharDiffErrors(t *testing.T) {
 		{"CommitsInRange commit-old", 3},
 		{"CollectCommitTxs commit-old", 4},
 		{"CommitsInRange commit-new", 5},
-		{"CollectCommitTxs commit-new", 7},
+		{"CollectCommitTxs commit-new", 6}, // "commit-old" is not read again for the second side
 	} {
 		store := charDiffHistory()
 		store.failures = map[string]error{tc.failing: boom}

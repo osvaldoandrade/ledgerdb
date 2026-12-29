@@ -50,9 +50,13 @@ func NewLogService(repoPath string, ports Ports, codecs chain.Codecs, layout dom
 // Log returns the full transaction history for a document of the repository
 // the service is bound to, head-first.
 //
-// Guarantees: one entry per transaction of the head chain, down to the root:
+// Guarantees: one entry per transaction of the head chain, down to the root,
+// and no transaction twice, whatever the files of the stream hold:
 // snapshots and tombstones end a replay, not a history. The walk and the
-// full read give the same entries.
+// full read give the same entries for every stream the full read can load
+// (see chain.Load for the streams it cannot: two files of one content read
+// through the walk, each transaction once, and are chain.ErrDuplicateHash
+// through the full read).
 // Errors: those of locate; domain.ErrDocNotFound for a document without a
 // stream; the structural errors of package chain and the store's, as they
 // are.
@@ -85,14 +89,30 @@ func (s *LogService) Log(ctx context.Context, collection, docID string) ([]LogEn
 // chain, the page is cut from the full chain, as before.
 //
 // Guarantees: at most the limit's entries, and a next cursor only when the
-// page is full and its last entry has a parent. The walk and the full read
-// return the same pages and cursors.
+// page is full and its last entry has a parent. A page cut from the walk
+// and one cut from the full read are the same page, with the same cursor,
+// whenever the cursor's transaction is on the head chain.
+// Not guaranteed: that a resumed walk refuses a cursor whose transaction
+// left the head chain while its file stayed (a file a merge left beside the
+// chain, which `integrity verify` reports as orphan_tx). The walk checks the
+// content of the cursor's file, not its place: it lists the ancestors of
+// that transaction, where the full read answers ErrInvalidCursor.
 // Errors: those of locate; for a cursor that does not decode, the store's
 // error reading the head, then domain.ErrDocNotFound for a document without
 // a stream, then ErrInvalidCursor wrapped with the reason; ErrInvalidCursor
-// itself for a cursor whose transaction is not on the head chain; otherwise
-// those of Log. A walk that fails is not retried through the full read.
+// itself for a cursor the full read is asked about and whose transaction is
+// not on the head chain (a cursor without a file name, or whose file is
+// gone or holds another transaction); otherwise those of Log. A walk that
+// fails is not retried through the full read; one whose store cannot walk
+// (chain.ErrWalkUnsupported) is, as chain.Follow.Linked rules.
 // Concurrency: see the package comment.
+// Why the resumed walk does not prove its anchor against the head: the
+// links from the head down to the anchor are in the transactions between
+// them, so the proof reads all of them, O(offset) reads a page where a page
+// costs O(limit) (TestLogPaginatedReadsOnePagePerCall pins a page at its
+// entries and its anchor); and the cursor, whose text callers hold across
+// releases, does not carry the head it was issued under, which would have
+// made an unchanged head the proof.
 //
 // Time: O(b) | Space: O(b), where b is the bytes read: the page's
 // transactions and its anchor when the walk links them, the whole stream
@@ -131,7 +151,8 @@ func (s *LogService) LogPaginated(ctx context.Context, collection, docID string,
 
 // pageLazy cuts the page from a walk of the stream: from the head without a
 // cursor, otherwise from the anchor's file, re-linking the anchor itself
-// first to prove that the cursor still matches the stream's content. done
+// first to prove that the cursor still matches the stream's content (not
+// that the anchor is still on the head chain: see LogPaginated). done
 // reports that the page was served; when it is false and err is nil the
 // caller must cut the page from the full chain (a cursor without a file
 // name, a walk that could not link the chain).
@@ -155,11 +176,9 @@ func (s *LogService) pageLazy(ctx context.Context, streamPath string, anchor log
 	}
 	n := limit + skip
 	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Head: head, Until: func(entries []chain.Entry) bool { return len(entries) >= n }})
-	if err := walkChain(ctx, s.store, streamPath, chain.WalkOptions{From: from}, f); err != nil {
+	linked, err := walkChain(ctx, s.store, streamPath, chain.WalkOptions{From: from}, f)
+	if err != nil || !linked {
 		return LogPage{}, false, mapChainErr(err)
-	}
-	if !f.Complete() {
-		return LogPage{}, false, nil
 	}
 	return buildLogPage(f.Entries()[skip:], limit), true, nil
 }

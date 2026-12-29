@@ -52,5 +52,17 @@
 // of the same Store waits for it, or for its own context. A Sidecar has no
 // state: each of its calls opens a connection of its own. Other processes
 // share the file through WAL: readers never block the writer, and every
-// connection waits up to five seconds for the locks of the others.
+// connection waits up to five seconds for the locks of the others. Two syncs
+// of one file, through one Store or two, take turns transaction by
+// transaction, and each transaction is conditional on the state its sync
+// read (storeTx.SetState): the one that finds another state recorded writes
+// nothing and fails with indexapp.ErrStateChanged, and its sync starts
+// again.
+//
+// What a Store keeps between transactions, besides its connection: the
+// statements ReadDoc prepared, the text of the row statements of each table,
+// and which duplicates of unique specs it left exact at which recorded
+// state, so that the next sync of an unchanged collection does not scan
+// every key again (Store.remember, storeTx.vouchedFor). None of it is in the
+// file: a Store opened later scans once and then remembers in its turn.
 package sqliteindex

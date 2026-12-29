@@ -62,6 +62,13 @@ func NewGetService(repoPath string, ports Ports, codecs chain.Codecs, layout dom
 // Concurrency: see the package comment.
 // Why the stream path is computed only for the fallback: the state entry
 // answers nearly every read, and the path costs a hash.
+// Why the reading of the state entry is written out here and again in
+// PatchService.currentDoc, and is no helper of the two: measured over a
+// store in memory, a get through the shared rules (one that turns the
+// store's answer into the bytes to decode, one that tells what a decoded
+// entry answers), both put in their callers by the compiler, took 6 to 9 ns
+// more in 880, with the same allocations. Every read of a document passes
+// here.
 //
 // Time: O(s) | Space: O(s) when the state entry answers, where s is its size
 // and the length of the arguments; plus rebuild's otherwise.

@@ -201,14 +201,14 @@ func (t *charStoreTx) RefreshUniqueViolations(ctx context.Context, collection st
 	return t.StoreTx.RefreshUniqueViolations(ctx, collection, specs, scope)
 }
 
-// SetState logs the state written and fails it when SetState is scripted
-// to.
-func (t *charStoreTx) SetState(ctx context.Context, state State) error {
-	t.store.log.add("tx.SetState %q %q", state.LastCommit, state.LastStateTree)
+// SetState logs the state written (next; expected is the state the run read
+// or wrote last) and fails it when SetState is scripted to.
+func (t *charStoreTx) SetState(ctx context.Context, expected, next State) error {
+	t.store.log.add("tx.SetState %q %q", next.LastCommit, next.LastStateTree)
 	if err := t.store.failures.check("SetState"); err != nil {
 		return err
 	}
-	return t.StoreTx.SetState(ctx, state)
+	return t.StoreTx.SetState(ctx, expected, next)
 }
 
 // Commit logs the call and fails it, committing nothing, when Commit is
@@ -573,8 +573,10 @@ func TestCharSyncHistoryCallSequence(t *testing.T) {
 // source streams three batches of one pinned snapshot: each batch with txs
 // is one transaction, an empty batch that is not the last is skipped
 // without touching the store, and only the transaction of the last batch
-// moves the state, to the head and the state tree of the snapshot. However
-// many commits the head moved, the result counts one.
+// records the head and the state tree of the snapshot; the one before it
+// records the state tree the sync diffs from and no commit, since its rows
+// are ahead of the commit recorded before. However many commits the head
+// moved, the result counts one.
 func TestCharSyncStateCallSequence(t *testing.T) {
 	f := newCharFixture(t)
 	f.build(Options{Observer: f.observer, IndexSpecs: f.specs})
@@ -620,6 +622,7 @@ func TestCharSyncStateCallSequence(t *testing.T) {
 		"tx.UpsertDoc users/u1 put",
 		"tx.EnsureCollection users",
 		"tx.UpsertDoc users/u2 put",
+		`tx.SetState "" "s0"`,
 		"tx.RefreshUniqueViolations users [by_email(unique)] docs=[u1 u2]",
 		"tx.Commit",
 		"observer.OnTxApplied tx1 users/u1 put",
@@ -1176,10 +1179,11 @@ func TestCharSyncHistoryBatches(t *testing.T) {
 // It needs ErrCommitNotFound from the source, AllowReset, and no batch
 // committed yet; then the store is reset, the diff is asked again from an
 // empty state and the result says Reset. A reset whose second attempt fails
-// returns that failure with Reset still set. One case is surprising and is
-// pinned as it is: when the second attempt says the state tree is
-// unavailable, the sync falls back to history on the freshly reset index and
-// the result no longer says that a reset happened.
+// returns that failure with Reset still set. When the second attempt says
+// the state tree is unavailable, the sync falls back to history on the
+// freshly reset index, and the result still says that a reset happened. A
+// batch that committed before the source failed leaves the state tree the
+// sync diffed from, and no commit, as the recorded state.
 func TestCharSyncStateResetRules(t *testing.T) {
 	boom := errors.New("boom")
 	tx := charPut("tx1", 1, "users", "u1", `{}`)
@@ -1246,8 +1250,11 @@ func TestCharSyncStateResetRules(t *testing.T) {
 			},
 			wantErr:    ErrCommitNotFound,
 			wantResult: SyncResult{TxsApplied: 1, DocsUpserted: 1, Collections: 1, Batches: 1},
-			wantCalls:  []string{"store.GetState", stateCall(old), "store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", "tx.Commit"},
-			wantState:  old,
+			wantCalls: []string{"store.GetState", stateCall(old), "store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put",
+				`tx.SetState "" "s-old"`, "tx.Commit"},
+			// The rows of the batch are ahead of c-old: no commit is recorded
+			// with them, only the state tree the sync diffed from.
+			wantState: State{LastStateTree: "s-old"},
 		},
 		{
 			name:       "reset fails",
@@ -1286,8 +1293,9 @@ func TestCharSyncStateResetRules(t *testing.T) {
 					return StateTxsResult{}, ErrStateUnavailable
 				}
 			},
-			// Possible bug: the index was reset, and Reset is false.
-			wantResult: SyncResult{},
+			// The index was reset, and the result of the history sync that
+			// rebuilds it says so.
+			wantResult: SyncResult{Reset: true},
 			wantCalls: []string{"store.GetState", stateCall(old), "store.Reset", stateCall(State{}),
 				"store.GetState", `source.ListCommitHashes since=""`, "store.UniqueViolationCount"},
 		},
@@ -1318,9 +1326,12 @@ func TestCharSyncStateResetRules(t *testing.T) {
 // TestCharSyncStateBatchRules pins what the service does with one batch of a
 // state diff, by the three things that decide it: whether the batch is the
 // last, whether it carries txs, and whether the snapshot differs from the
-// indexed state in its head or in its state tree. Only a last batch of a
-// different snapshot writes the state; a batch with nothing to write opens
-// no transaction, so an up-to-date index is not locked for writing.
+// indexed state in its head or in its state tree. Only a last batch records
+// the snapshot; a batch with txs that is not the last records the state
+// tree the sync diffs from and no commit; every transaction checks the state
+// it was read at, also the one that has nothing new to record; a batch with
+// nothing to write opens no transaction, so an up-to-date index is not
+// locked for writing.
 func TestCharSyncStateBatchRules(t *testing.T) {
 	indexed := State{LastCommit: "c1", LastStateTree: "s1"}
 	for _, tc := range []struct {
@@ -1342,13 +1353,13 @@ func TestCharSyncStateBatchRules(t *testing.T) {
 			wantCalls: []string{"store.Begin", `tx.SetState "c1" "s2"`, "tx.Commit"},
 			wantState: State{LastCommit: "c1", LastStateTree: "s2"}, want: SyncResult{LastCommit: "c1", Batches: 1}},
 		{name: "last, with a tx, same snapshot", head: "c1", stateTree: "s1", withTx: true, last: true,
-			wantCalls: []string{"store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", "tx.Commit"},
+			wantCalls: []string{"store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", `tx.SetState "c1" "s1"`, "tx.Commit"},
 			wantState: indexed, want: SyncResult{TxsApplied: 1, DocsUpserted: 1, Collections: 1, LastCommit: "c1", Batches: 1}},
 		{name: "not last, empty, new snapshot", head: "c2", stateTree: "s2",
 			wantState: indexed, want: SyncResult{Commits: 1, LastCommit: "c2"}},
 		{name: "not last, with a tx, new snapshot", head: "c2", stateTree: "s2", withTx: true,
-			wantCalls: []string{"store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", "tx.Commit"},
-			wantState: indexed, want: SyncResult{Commits: 1, TxsApplied: 1, DocsUpserted: 1, Collections: 1, LastCommit: "c2", Batches: 1}},
+			wantCalls: []string{"store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", `tx.SetState "" "s1"`, "tx.Commit"},
+			wantState: State{LastStateTree: "s1"}, want: SyncResult{Commits: 1, TxsApplied: 1, DocsUpserted: 1, Collections: 1, LastCommit: "c2", Batches: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCharFixture(t)
@@ -1442,7 +1453,7 @@ func TestCharSyncStateModeEdges(t *testing.T) {
 			}
 			charEqualLog(t, f.log.entries, []string{
 				"store.GetState", stateCall,
-				"store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", "tx.Commit",
+				"store.Begin", "tx.EnsureCollection users", "tx.UpsertDoc users/u1 put", `tx.SetState "" "s1"`, "tx.Commit",
 			})
 		})
 	}

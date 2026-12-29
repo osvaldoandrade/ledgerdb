@@ -368,6 +368,66 @@ func TestRunServiceFailureReleasesLockAndKeepsLastSuccess(t *testing.T) {
 	}
 }
 
+// TestRunServiceReportsUnlockFailureAfterFailedStep checks the run in which
+// a git step fails and the lock then cannot be released: the error names
+// both, the step first, each cause stays matchable, and the record of the
+// failed run says both, so that an operator who reads it learns that the
+// repository may still be locked. The steps end at the one that failed, and
+// the sidecar is left alone.
+func TestRunServiceReportsUnlockFailureAfterFailedStep(t *testing.T) {
+	diskFull := errors.New("disk full")
+	stuck := errors.New("remove lock file: permission denied")
+	repo := newCharMaintainer(domain.ObjectStats{LooseObjects: 10})
+	repo.fail["repack"], repo.fail["unlock"] = diskFull, stuck
+	sidecar := &charSidecar{m: repo}
+
+	result, err := NewRunService(t.TempDir(), RunPorts{Repo: repo, Sidecar: sidecar, Clock: repo.clock}).Run(context.Background(), RunOptions{DBPath: "/data/index.db"})
+	const want = "maintenance repack: disk full\nunlock repository: remove lock file: permission denied"
+	if err == nil || err.Error() != want {
+		t.Fatalf("error %q, want %q", err, want)
+	}
+	if !errors.Is(err, diskFull) || !errors.Is(err, stuck) {
+		t.Fatalf("error %q must match the cause of the step and of the unlock", err)
+	}
+	if got := runStepNames(result.Steps); !reflect.DeepEqual(got, []string{"pack-refs=ok", "reflog-expire=ok", "repack=failed"}) || result.Status != domain.MaintenanceFailed || result.Sidecar != nil {
+		t.Fatalf("status %q sidecar %+v steps %v", result.Status, result.Sidecar, got)
+	}
+	if last := repo.calls[len(repo.calls)-3:]; !reflect.DeepEqual(last, []string{"unlock", "read-record", "write-record"}) {
+		t.Fatalf("calls after the failed step: %q", last)
+	}
+	if len(repo.written) != 1 || repo.written[0].Status != domain.MaintenanceFailed || repo.written[0].Error != want {
+		t.Fatalf("record %+v, want a failed run whose error is %q", repo.written, want)
+	}
+}
+
+// TestRunServiceReleasesLockWhenStepPanics checks that a git step that
+// panics does not leave the repository locked: the unlock is deferred, so
+// it runs while the panic unwinds, and the panic still reaches the caller.
+// Nothing runs after the step: no later step, no record.
+func TestRunServiceReleasesLockWhenStepPanics(t *testing.T) {
+	repo := newCharMaintainer(domain.ObjectStats{LooseObjects: 10})
+	repo.onRepack = func() { panic("repack blew up") }
+	service := NewRunService(t.TempDir(), RunPorts{Repo: repo, Clock: repo.clock})
+
+	func() {
+		defer func() {
+			if got := recover(); got != "repack blew up" {
+				t.Fatalf("recovered %v, want the panic of the step", got)
+			}
+		}()
+		_, _ = service.Run(context.Background(), RunOptions{})
+		t.Fatal("Run returned; the panic of the step must reach the caller")
+	}()
+
+	if repo.locked {
+		t.Fatal("the repository is still locked after a step panicked")
+	}
+	wantCalls := []string{"lock 2m0s", "stats", "pack-refs", "reflog-expire 90.days.ago", "repack full=false expire=2.weeks.ago", "unlock"}
+	if !reflect.DeepEqual(repo.calls, wantCalls) || len(repo.written) != 0 {
+		t.Fatalf("calls %q, records %+v; want %q and no record", repo.calls, repo.written, wantCalls)
+	}
+}
+
 // TestRunServiceFsckFailureIsReported checks that an fsck that finds
 // problems fails the run with ErrFsckFailed, keeps its report in the
 // result, marks its step failed, and is recorded as run and failed.

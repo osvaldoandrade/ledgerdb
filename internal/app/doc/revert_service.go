@@ -46,8 +46,18 @@ func NewRevertService(repoPath string, ports Ports, codecs chain.Codecs, layout 
 // transaction on top of the current head, written by PutService.Put (the
 // document as of the target; a patch target is replayed up to it) or by
 // DeleteService.Delete (a tombstone target), with their guarantees. The
-// target may be the head itself. Whether the walk or the full read finds
-// the target, the same document is restored.
+// target may be the head itself. A content hash names one transaction, and
+// whether the walk or the full read finds it, the same document is
+// restored.
+// Not guaranteed: that a tx id names its target only when no other
+// transaction of the stream carries it. The walk goes from the head down to
+// the transaction a replay of its first match starts from, and takes that
+// match; a second transaction with the id that is older than the walk goes
+// (below that snapshot) or off the head chain (a file a merge left beside
+// it, which `integrity verify` reports as orphan_tx) is not seen, where the
+// full read of the stream answers ErrTxReferenceAmbiguous. Two transactions
+// with the id among those the walk links are ErrTxReferenceAmbiguous on
+// both paths.
 // Errors, in this order: those of locate, with ErrTxReferenceRequired or
 // ErrTxReferenceAmbiguous as its check; those of resolve
 // (domain.ErrDocNotFound for a document without a stream,
@@ -59,6 +69,13 @@ func NewRevertService(repoPath string, ports Ports, codecs chain.Codecs, layout 
 // Concurrency: see the package comment. The write reads the head again, so a
 // write that lands after the target was resolved is not lost: the restore
 // goes on top of it.
+// Why the walk does not look for a second transaction with the id: that
+// reads every transaction of the stream, where a revert reads those since
+// the snapshot below its target; measured on a stream of 800 transactions
+// with a snapshot five transactions below the head, the whole revert of
+// `ledgerdb doc revert --tx-id` took 56% more instructions (148 M against
+// 93 M), and the cost grows with the stream.
+// TestCharRevertByTxIDTakesTheFirstMatchOfTheWalk pins the divergence.
 //
 // Time: O(b + k·d) | Space: O(b + d), plus the write's, where b is the bytes
 // read to find the target (see resolve), k the number of transactions
@@ -105,10 +122,13 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 // replayed for it.
 //
 // The lazy walk answers for a target on the head chain, reading from the
-// head down to that self-contained transaction. Anything else goes through
-// the full read of the stream, which keeps the historical semantics: a walk
-// that cannot link the chain, a target off the head chain (an orphan
-// transaction left by a merge), an unknown reference.
+// head down to that self-contained transaction; for a tx id it answers with
+// the first transaction of the head chain that carries it, and reads no
+// further (see Revert for what that leaves unseen). Anything else goes
+// through the full read of the stream, which keeps the historical
+// semantics: a walk that cannot link the chain (chain.Follow.Linked: a
+// store that cannot walk among them), a target off the head chain (an
+// orphan transaction left by a merge), an unknown reference.
 //
 // Errors: those of resolveLazy, then those of resolveFull.
 // Concurrency: as the read store.
@@ -150,11 +170,9 @@ func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want
 		return false
 	}
 	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Until: until})
-	if err := walkChain(ctx, s.readStore, streamPath, chain.WalkOptions{}, f); err != nil {
+	linked, err := walkChain(ctx, s.readStore, streamPath, chain.WalkOptions{}, f)
+	if err != nil || !linked {
 		return chain.Entry{}, nil, false, mapChainErr(err)
-	}
-	if !f.Complete() {
-		return chain.Entry{}, nil, false, nil
 	}
 	entries := f.Entries()
 	at, err := want.find(entries)
@@ -199,7 +217,11 @@ func (s *RevertService) resolveFull(ctx context.Context, streamPath string, want
 //
 // Why one key and a flag rather than an id and a hash: the stop condition of
 // the lazy walk captures it, and the smaller closure fits a smaller size
-// class of the allocator.
+// class of the allocator. Measured over a stream of 27 transactions, a
+// resolve allocates 10016 B with the key and the flag and 10032 B with an
+// id and a hash, in 85 allocations each and within the noise of one another
+// in time: the packing saves 16 bytes a revert and costs nothing, so it
+// stays.
 type txRef struct {
 	key    string
 	byHash bool

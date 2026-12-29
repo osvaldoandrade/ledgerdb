@@ -112,6 +112,12 @@ var (
 	ErrIncrementalUnsupported = errors.New("store does not support incremental verification")
 	// ErrConflictingOptions reports Incremental combined with Since.
 	ErrConflictingOptions = errors.New("incremental and since cannot be combined")
+	// ErrWorkerPanic reports that verifying a stream panicked: a defect of
+	// this program or of a codec, never the state of the repository. Verify
+	// returns it wrapped, followed by the stream, the value of the panic
+	// (which errors.Is and errors.As reach when it is an error) and the
+	// stack of the worker, instead of letting the panic end the process.
+	ErrWorkerPanic = errors.New("verify worker panicked")
 )
 
 // VerifyOptions controls VerifyService.Verify.
@@ -159,8 +165,10 @@ type VerifyResult struct {
 	// Issues lists the issues found, ordered by stream path; the issues of
 	// one stream keep the order of the checks. A stream gets at most one of
 	// the codes chain.IssueHeadRead to chain.IssueChain, the first that
-	// applies in that order, and then nothing else; chain.IssueOrphanTx,
-	// chain.IssueRehydrate and chain.IssueStateMismatch add up.
+	// applies in that order, and then nothing else;
+	// chain.IssueStreamMismatch, chain.IssueOrphanTx, chain.IssueRehydrate
+	// and chain.IssueStateMismatch add up, each at most once, in that
+	// order.
 	Issues []chain.Issue
 	// Mode is ModeFull, ModeIncremental or ModeSince.
 	Mode string
