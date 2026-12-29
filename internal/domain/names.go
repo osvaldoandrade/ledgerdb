@@ -3,7 +3,8 @@ package domain
 import "unicode"
 
 // MaxCollectionNameBytes bounds collection names, which become a git tree
-// entry and part of the SQLite sidecar table name (collection_<name>).
+// entry and part of the SQLite sidecar table name (collection_<name>). It
+// counts bytes, not characters, and the bound is inclusive.
 const MaxCollectionNameBytes = 128
 
 // IsValidCollectionName reports whether name can be used as a collection.
@@ -17,6 +18,15 @@ const MaxCollectionNameBytes = 128
 // spaces stay valid because earlier releases accepted them and existing
 // repositories may hold such collections. Everything else stays valid,
 // including names such as "app_documents", "Users" or "orders-2024".
+//
+// Deliberate compatibility: "everything else" includes names Windows cannot
+// create as a directory (CON, a colon, a star, a trailing dot), ".git",
+// bytes that are not UTF-8 and invisible format characters (a zero width
+// space, a right-to-left override). Repositories may already hold such
+// collections, so tightening the rule would lock them out.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(n) | Space: O(1), where n is len(name).
 func IsValidCollectionName(name string) bool {
 	if name == "" || name == "." || name == ".." || len(name) > MaxCollectionNameBytes {
 		return false

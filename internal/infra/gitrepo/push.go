@@ -25,6 +25,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
+// originRemoteName is the only remote LedgerDB fetches from and pushes to.
 const originRemoteName = "origin"
 
 // mainPushRefSpec publishes local main as origin's main. It is never forced:
@@ -32,19 +33,36 @@ const originRemoteName = "origin"
 var mainPushRefSpec = config.RefSpec(mainRefName + ":" + mainRefName)
 
 // errPushRejected marks a push refused because origin's main moved (or is not
-// an ancestor of local main). Fetching and integrating again resolves it.
+// an ancestor of local main). Fetching and integrating again resolves it:
+// Sync runs another pass, and Push returns domain.ErrSyncConflict instead.
 var errPushRejected = errors.New("push rejected: origin main moved")
 
 // pushOutcome describes a push that did not fail.
+//
+// Invariants: upToDate implies hasOrigin.
 type pushOutcome struct {
+	// hasOrigin is false when the repository has no origin: nothing ran.
 	hasOrigin bool
-	upToDate  bool
+	// upToDate reports that origin's main already was local main: nothing
+	// was transferred.
+	upToDate bool
 }
 
-// Push sends local main to origin as a fast-forward. A rejected push returns
-// domain.ErrSyncConflict: run Sync to integrate the remote first.
-func (s *Store) Push(ctx context.Context, repoPath string) error {
-	_, err := pushMain(ctx, repoPath, plumbing.ZeroHash)
+// Push sends local main of the repository of s to origin as a
+// fast-forward; a repository without origin is a no-op. When go-git fails
+// in a way the git binary may not (systemGitMayRecover), the push runs
+// again with git.
+//
+// Errors: domain.ErrSyncConflict, bare, when origin's main moved or is not
+// an ancestor of local main: run Sync to integrate it first; the other
+// errors of pushMain.
+// Concurrency: safe from any goroutine and any process. It takes no lock:
+// origin moves its main under its own ref lock, and of two racing pushes it
+// refuses one, which then returns domain.ErrSyncConflict.
+//
+// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
+func (s *Store) Push(ctx context.Context) error {
+	_, err := pushMain(ctx, s.repoPath, plumbing.ZeroHash)
 	if errors.Is(err, errPushRejected) {
 		return domain.ErrSyncConflict
 	}
@@ -55,13 +73,22 @@ func (s *Store) Push(ctx context.Context, repoPath string) error {
 // not zero the push also requires origin's main to still be at that commit,
 // so a remote that moved since the last fetch is rejected up front instead of
 // after go-git walks the local history looking for the new remote tip.
+//
+// Guarantees: origin's main moves only by fast-forward; a repository without
+// origin gives the zero outcome and no error.
+// Errors: the context's error; errPushRejected, with go-git's or git's
+// error as text, when origin refused because its main moved; "push git
+// repo: ..." wrapping go-git's error (matching domain.ErrRefChanged when
+// go-git lost a race on a ref), with git's error appended as text when the
+// fallback failed too; those of opening the repository and of originAuth.
+// Concurrency: it uses a handle of its own, not acquireRepo, so the cached
+// handle is never locked during network I/O.
+//
+// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
 func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pushOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return pushOutcome{}, err
 	}
-
-	// Network operations use their own handle (not acquireRepo) so the cached
-	// repository is never locked during network I/O.
 	repo, err := openStableRepo(repoPath)
 	if err != nil {
 		return pushOutcome{}, err
@@ -98,15 +125,22 @@ func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pus
 		}
 		return pushOutcome{}, fmt.Errorf("push git repo: %w (git push fallback: %v)", err, fallbackErr)
 	default:
-		return pushOutcome{}, fmt.Errorf("push git repo: %w", err)
+		return pushOutcome{}, fmt.Errorf("push git repo: %w", refChanged(err))
 	}
 }
 
-// retryTornRefRead reruns a network operation that failed because go-git read
-// a loose ref while another writer was replacing it: go-git reads every loose
-// ref, and one being rewritten in place is empty for an instant, while on
-// Windows one being renamed (another writer's main.lock) cannot be opened at
-// all. Fetch and push are idempotent, so a rerun is safe.
+// retryTornRefRead runs op, and again while it fails because go-git read a
+// loose ref another writer was replacing: go-git reads every loose ref, and
+// one being rewritten in place is empty for an instant
+// (dotgit.ErrEmptyRefFile), while on Windows one being renamed (another
+// writer's main.lock) cannot be opened at all (a sharing violation). It
+// waits 5, 10, 20, 40 and 80 ms before the five reruns.
+//
+// Errors: op's last error; the context's error when it ends during a wait.
+// Concurrency: blocks the calling goroutine.
+// Why a rerun is safe: fetch and push are idempotent.
+//
+// Time: up to six runs of op and 155 ms of waits | Space: O(1) besides op.
 func retryTornRefRead(ctx context.Context, op func() error) error {
 	err := op()
 	for delay := 5 * time.Millisecond; delay <= 80*time.Millisecond; delay *= 2 {
@@ -123,8 +157,16 @@ func retryTornRefRead(ctx context.Context, op func() error) error {
 	return err
 }
 
-// originAuth resolves the origin remote and the credentials for its URL.
-// found is false when the repository has no origin (a local-only database).
+// originAuth resolves the origin remote and the credentials for its first
+// URL (authForURL). found is false when the repository has no origin (a
+// local-only database).
+//
+// Errors: "read git remote: ..." wrapping go-git's error; those of
+// authForURL.
+// Concurrency: reads the configuration through repo, which the caller owns.
+//
+// Time: O(g) | Space: O(g), where g is the size of the git configuration,
+// which go-git reads.
 func originAuth(repo *git.Repository) (transport.AuthMethod, bool, error) {
 	remote, err := repo.Remote(originRemoteName)
 	if err != nil {
@@ -144,10 +186,6 @@ func originAuth(repo *git.Repository) (transport.AuthMethod, bool, error) {
 	return auth, true, nil
 }
 
-func isNonFastForward(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "non-fast-forward update")
-}
-
 // pushRaceMarkers are the reasons go-git and git-receive-pack give when the
 // remote ref is not where the pusher expected: another writer pushed first.
 var pushRaceMarkers = []string{
@@ -161,20 +199,37 @@ var pushRaceMarkers = []string{
 	"incorrect old value",
 }
 
+// isPushRejection reports whether err is origin refusing a push because its
+// main is not where the pusher expected, which another pass resolves: a
+// non-fast-forward update, or a remote-side refusal or RequireRemoteRefs
+// mismatch whose text holds one of pushRaceMarkers, in any case. Other
+// refusals (a protected branch, a hook) are not.
+//
+// Time: O(m·k) | Space: O(m), where m is the length of err's text and k the
+// total length of the markers.
 func isPushRejection(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isNonFastForward(err) {
+	msg := err.Error()
+	if strings.Contains(msg, "non-fast-forward update") {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
+	msg = strings.ToLower(msg)
 	// go-git reports remote-side refusals as "command error on <ref>: <reason>"
 	// and RequireRemoteRefs mismatches as "remote ref <ref> required to be ...".
 	if !strings.Contains(msg, "command error on") && !strings.Contains(msg, "required to be") {
 		return false
 	}
-	for _, marker := range pushRaceMarkers {
+	return hasAnyMarker(msg, pushRaceMarkers)
+}
+
+// hasAnyMarker reports whether msg contains one of markers.
+//
+// Time: O(m·k) | Space: O(1), where m is len(msg) and k the total length of
+// the markers.
+func hasAnyMarker(msg string, markers []string) bool {
+	for _, marker := range markers {
 		if strings.Contains(msg, marker) {
 			return true
 		}
@@ -194,6 +249,9 @@ func isPushRejection(err error) bool {
 // algorithms. Network failures (connection refused, unknown host, timeouts),
 // rejected pushes and cancellations are left out: git would fail the same
 // way, or the caller handles them.
+//
+// Time: O(m·k) | Space: O(m), where m is the length of err's text and k the
+// total length of the markers.
 func systemGitMayRecover(err error) bool {
 	if err == nil || isPushRejection(err) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -227,12 +285,7 @@ func systemGitMayRecover(err error) bool {
 	if strings.Contains(msg, "permission to ") && strings.Contains(msg, " denied to ") {
 		return true
 	}
-	for _, marker := range systemGitRecoverableMarkers {
-		if strings.Contains(msg, marker) {
-			return true
-		}
-	}
-	return false
+	return hasAnyMarker(msg, systemGitRecoverableMarkers)
 }
 
 // systemGitRecoverableMarkers are the lowercased texts of the failures
@@ -265,6 +318,14 @@ var systemGitRecoverableMarkers = []string{
 // SSH configuration and agent apply. It never prompts and never touches the
 // process's stdio: a resident `serve --stdio` process owns stdout for its
 // protocol, and a prompt would hang a background writer forever.
+//
+// Errors: errPushRejected, with git's error as text, when origin refused
+// main because it moved (porcelainRejected, isPushRejection); the other
+// errors of runSystemGit.
+// Concurrency: as runSystemGit.
+//
+// Time: O(t) | Space: O(o), where t is the size of the objects origin lacks
+// and o the size of git's output.
 func pushWithSystemGit(ctx context.Context, repoPath string) error {
 	out, err := runSystemGit(ctx, repoPath, "push", "--porcelain", originRemoteName, string(mainPushRefSpec))
 	if err == nil {
@@ -276,28 +337,41 @@ func pushWithSystemGit(ctx context.Context, repoPath string) error {
 	return err
 }
 
-// fetchWithSystemGit mirrors pushWithSystemGit for fetches. --refmap= stops git
-// from also applying a configured fetch refspec (a mirror-style
+// fetchWithSystemGit mirrors pushWithSystemGit for fetches: origin's main
+// into its tracking ref only (remoteMainRefSpec), no tags. --refmap= stops
+// git from also applying a configured fetch refspec (a mirror-style
 // "+refs/heads/*:refs/heads/*" would force-update local main).
+//
+// Errors: those of runSystemGit.
+// Concurrency: as runSystemGit; the caller holds the fetch lock.
+//
+// Time: O(t) | Space: O(o), where t is the size of what origin sends and o
+// the size of git's output.
 func fetchWithSystemGit(ctx context.Context, repoPath string) error {
 	_, err := runSystemGit(ctx, repoPath, "fetch", "--no-tags", "--refmap=", originRemoteName, string(remoteMainRefSpec))
 	return err
 }
 
-// porcelainRejected reports whether `git push --porcelain` refused main
-// because the remote moved ("!" status with fetch first / non-fast-forward).
+// porcelainRaceReasons are the reasons `git push --porcelain` gives on the
+// "!" line of a ref origin refused because it moved.
+var porcelainRaceReasons = []string{"non-fast-forward", "fetch first", "stale info"}
+
+// porcelainRejected reports whether the output of `git push --porcelain`
+// holds a refused ref ("!" line) for one of porcelainRaceReasons.
+//
+// Time: O(o·k) | Space: O(1), where o is len(stdout) and k the total length
+// of the reasons.
 func porcelainRejected(stdout string) bool {
-	for _, line := range strings.Split(stdout, "\n") {
-		if !strings.HasPrefix(line, "!") {
-			continue
-		}
-		if strings.Contains(line, "non-fast-forward") || strings.Contains(line, "fetch first") || strings.Contains(line, "stale info") {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if strings.HasPrefix(line, "!") && hasAnyMarker(line, porcelainRaceReasons) {
 			return true
 		}
 	}
 	return false
 }
 
+// systemGitOutput is what a git process wrote to its standard output and
+// error.
 type systemGitOutput struct {
 	stdout string
 	stderr string
@@ -307,6 +381,17 @@ type systemGitOutput struct {
 // repoPath is empty, for a clone) with stdin closed, terminal and GUI
 // credential prompts disabled, background gc off, and output captured; the
 // captured stderr is part of the returned error.
+//
+// Errors: the context's error, before git starts; "git <command>: ...:
+// <stderr>" wrapping the error of exec (exec.ErrNotFound when there is no
+// git, an *exec.ExitError when git failed or was killed because ctx ended),
+// without the stderr part when git wrote none.
+// Concurrency: safe from any goroutine; the process never reads the
+// caller's stdin nor writes its stdout or stderr. It is killed when ctx
+// ends.
+//
+// Time: the time of the git command | Space: O(o), where o is the size of
+// git's output.
 func runSystemGit(ctx context.Context, repoPath string, args ...string) (systemGitOutput, error) {
 	if err := ctx.Err(); err != nil {
 		return systemGitOutput{}, err
@@ -363,27 +448,42 @@ func runSystemGit(ctx context.Context, repoPath string, args ...string) (systemG
 // all and reports every packed object as not found for the rest of its life.
 // go-git itself creates and renames loose-object temp files (tmp_obj_*)
 // inside objects/pack, so any concurrent writer can trigger it.
+//
+// It opens a bare repository and a checkout with a .git directory that way.
+// A checkout whose .git is a file (linked worktree, submodule) keeps
+// go-git's own resolution, without the tolerant listing.
+//
+// Requires: repoPath is the path the caller was bound to (the driver
+// resolved it); nothing here resolves it.
+// Guarantees: repoPath is cleaned as text only (filepath.Clean, no system
+// call), so a relative path is opened relative to the working directory and
+// the empty path, which Fetch, Push and Sync pass on as the user gave it,
+// names the working directory itself ("."), the directory it always named.
+// Errors: "open git repo: ..." wrapping git.ErrRepositoryNotExists when
+// repoPath does not exist, or else the error of os or go-git.
+// Concurrency: the handle belongs to the caller: go-git's storage is not
+// safe for concurrent use.
+//
+// Time: O(g + l) | Space: O(g + l), where g is the size of the git
+// configuration, which go-git reads when it opens, and l is len(repoPath).
 func openStableRepo(repoPath string) (*git.Repository, error) {
-	abs, err := filepath.Abs(repoPath)
-	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
-	}
-	dotGit := filepath.Join(abs, git.GitDirName)
+	dir := filepath.Clean(repoPath)
+	dotGit := filepath.Join(dir, git.GitDirName)
 	var dot, worktree billy.Filesystem
 	switch info, err := os.Stat(dotGit); {
 	case err == nil && info.IsDir():
-		dot, worktree = osfs.New(dotGit), osfs.New(abs)
+		dot, worktree = osfs.New(dotGit), osfs.New(dir)
 	case err == nil:
 		// A .git file (linked worktree, submodule): keep go-git's resolution.
-		repo, err := git.PlainOpen(abs)
+		repo, err := git.PlainOpen(dir)
 		if err != nil {
 			return nil, fmt.Errorf("open git repo: %w", err)
 		}
 		return repo, nil
 	default:
-		dot = osfs.New(abs)
+		dot = osfs.New(dir)
 	}
-	if _, err := os.Stat(abs); err != nil {
+	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
 		}
@@ -399,15 +499,33 @@ func openStableRepo(repoPath string) (*git.Repository, error) {
 
 // stableDirFS is a billy filesystem whose ReadDir skips entries removed
 // between listing the directory and reading their metadata, and pack files
-// without their index (see stableFileInfos).
+// without their index (see stableFileInfos). Every other method is the
+// wrapped filesystem's.
+//
+// Requires: the wrapped filesystem is an osfs rooted at Root(): ReadDir
+// lists the operating system's directory itself.
+// Concurrency: as the wrapped filesystem.
 type stableDirFS struct {
 	billy.Filesystem
 }
 
+// Capabilities reports the capabilities of the wrapped filesystem: the
+// embedded billy.Filesystem interface does not carry the method, and
+// without it billy.Capabilities would return its defaults, whatever the
+// wrapped filesystem supports.
 func (fs stableDirFS) Capabilities() billy.Capability {
 	return billy.Capabilities(fs.Filesystem)
 }
 
+// ReadDir lists the directory dir, relative to the root, with os.ReadDir,
+// and returns the metadata stableFileInfos keeps.
+//
+// Errors: the error of listing the directory (matching os.ErrNotExist when
+// it does not exist); that of reading an entry's metadata, unless the entry
+// vanished.
+//
+// Time: O(f) for a sorted listing | Space: O(f), where f is the number of
+// entries (see stableFileInfos).
 func (fs stableDirFS) ReadDir(dir string) ([]os.FileInfo, error) {
 	entries, err := os.ReadDir(filepath.Join(fs.Root(), filepath.FromSlash(dir)))
 	if err != nil {
@@ -431,6 +549,11 @@ func (fs stableDirFS) ReadDir(dir string) ([]os.FileInfo, error) {
 // os.ReadDir sorts entries by name, so a pack's .idx comes before its .pack,
 // with only files of the same pack in between: the check costs a string
 // comparison. Entries in another order are searched.
+//
+// Errors: that of reading an entry's metadata, unless the entry vanished.
+//
+// Time: O(f) for sorted entries, O(f²) at worst | Space: O(f), where f is
+// len(entries).
 func stableFileInfos(entries []os.DirEntry) ([]os.FileInfo, error) {
 	infos := make([]os.FileInfo, 0, len(entries))
 	idxBase := "" // pack-<hash> of the last index listed
@@ -454,7 +577,10 @@ func stableFileInfos(entries []os.DirEntry) ([]os.FileInfo, error) {
 	return infos, nil
 }
 
-// hasEntry reports whether entries holds a file called name.
+// hasEntry reports whether entries holds a file called name: the search
+// stableFileInfos falls back to when entries are not sorted.
+//
+// Time: O(f) | Space: O(1), where f is len(entries).
 func hasEntry(entries []os.DirEntry, name string) bool {
 	for _, entry := range entries {
 		if entry.Name() == name {

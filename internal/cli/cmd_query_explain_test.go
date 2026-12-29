@@ -9,7 +9,9 @@ import (
 )
 
 // explainSidecarForTest creates a SQLite file with one table, standing in for
-// a sidecar.
+// a sidecar, in a new temporary directory of t, and returns its path.
+//
+// Time: O(1) | Space: O(1): one database with one empty table.
 func explainSidecarForTest(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "index.db")
@@ -26,6 +28,9 @@ func explainSidecarForTest(t *testing.T) string {
 	return path
 }
 
+// TestQueryExplainPrintsThePlan checks that query explain --json prints the
+// plan SQLite chose as a JSON array of PlanRow that names the table the
+// query reads.
 func TestQueryExplainPrintsThePlan(t *testing.T) {
 	repo := cliInitRepoForTest(t)
 	db := explainSidecarForTest(t)
@@ -34,7 +39,7 @@ func TestQueryExplainPrintsThePlan(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	var plan []explainPlanRow
+	var plan []PlanRow
 	if err := json.Unmarshal([]byte(stdout), &plan); err != nil {
 		t.Fatalf("plan is not JSON: %v: %q", err, stdout)
 	}

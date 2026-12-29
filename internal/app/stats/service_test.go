@@ -9,62 +9,62 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// fakeStatsStore is a StatsStore with scripted answers; it records nothing.
+// Only LoadStatus can fail (statusErr): the other failures of the store are
+// pinned by charStatsStore of the characterization tests, which can fail any
+// call. These tests check the figures of a result, so unlike charStatsStore
+// it keeps no log of the calls behind them. No call changes it, so calls may
+// run at once. Like the git adapter's, it stands for a store bound to the
+// repository of the service, so no call names one; the services of this
+// file are bound to ".", which they never read.
 type fakeStatsStore struct {
-	status       domain.RepoStatus
-	statusErr    error
-	streams      []string
-	streamsErr   error
-	heads        map[string]string
-	headsErr     error
-	streamTxs    map[string][]doc.TxBlob
-	streamTxsErr error
-	objects      CountObjects
-	objectsErr   error
-	diskBytes    int64
-	diskErr      error
-	ahead        int
-	behind       int
-	abErr        error
+	status    domain.RepoStatus
+	statusErr error
+	streams   []string
+	streamTxs map[string][]doc.TxBlob
+	objects   CountObjects
+	diskBytes int64
+	ahead     int
+	behind    int
 }
 
-func (f *fakeStatsStore) LoadStatus(ctx context.Context, repoPath string) (domain.RepoStatus, error) {
+// LoadStatus returns the scripted status and its error.
+func (f *fakeStatsStore) LoadStatus(ctx context.Context) (domain.RepoStatus, error) {
 	return f.status, f.statusErr
 }
 
-func (f *fakeStatsStore) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
-	return f.streams, f.streamsErr
+// ListDocStreams returns the scripted streams.
+func (f *fakeStatsStore) ListDocStreams(ctx context.Context) ([]string, error) {
+	return f.streams, nil
 }
 
-func (f *fakeStatsStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
-	if f.headsErr != nil {
-		return "", f.headsErr
-	}
-	return f.heads[streamPath], nil
-}
-
-func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
-	if f.streamTxsErr != nil {
-		return nil, f.streamTxsErr
-	}
+// LoadStreamTxs returns the scripted tx files of streamPath.
+func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
 	return f.streamTxs[streamPath], nil
 }
 
-func (f *fakeStatsStore) CountObjects(ctx context.Context, repoPath string) (CountObjects, error) {
-	return f.objects, f.objectsErr
+// CountObjects returns the scripted object counts.
+func (f *fakeStatsStore) CountObjects(ctx context.Context) (CountObjects, error) {
+	return f.objects, nil
 }
 
-func (f *fakeStatsStore) RepoDiskBytes(ctx context.Context, repoPath string) (int64, error) {
-	return f.diskBytes, f.diskErr
+// RepoDiskBytes returns the scripted disk size.
+func (f *fakeStatsStore) RepoDiskBytes(ctx context.Context) (int64, error) {
+	return f.diskBytes, nil
 }
 
-func (f *fakeStatsStore) AheadBehind(ctx context.Context, repoPath, localRef, remoteRef string) (int, int, error) {
-	return f.ahead, f.behind, f.abErr
+// AheadBehind returns the scripted distance between the branches.
+func (f *fakeStatsStore) AheadBehind(ctx context.Context, localRef, remoteRef string) (int, int, error) {
+	return f.ahead, f.behind, nil
 }
 
+// fakeDecoder decodes a tx file by looking its bytes up in a table and
+// fails on anything else.
 type fakeDecoder struct {
 	txByBytes map[string]domain.Transaction
 }
 
+// Decode returns the transaction the table holds for data.
 func (f fakeDecoder) Decode(data []byte) (domain.Transaction, error) {
 	if tx, ok := f.txByBytes[string(data)]; ok {
 		return tx, nil
@@ -72,6 +72,8 @@ func (f fakeDecoder) Decode(data []byte) (domain.Transaction, error) {
 	return domain.Transaction{}, errors.New("unknown blob")
 }
 
+// TestStatsAggregatesCollections checks the figures of two collections, their
+// order by name, and that the manifest and the branch distance pass through.
 func TestStatsAggregatesCollections(t *testing.T) {
 	store := &fakeStatsStore{
 		status: domain.RepoStatus{
@@ -117,8 +119,8 @@ func TestStatsAggregatesCollections(t *testing.T) {
 		},
 	}
 
-	svc := NewService(store, decoder)
-	result, err := svc.Stats(context.Background(), ".", Options{})
+	svc := NewService(".", store, decoder)
+	result, err := svc.Stats(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -150,6 +152,8 @@ func TestStatsAggregatesCollections(t *testing.T) {
 	}
 }
 
+// TestStatsCollectionFilter checks that the collection option keeps one
+// collection.
 func TestStatsCollectionFilter(t *testing.T) {
 	store := &fakeStatsStore{
 		streams: []string{
@@ -167,8 +171,8 @@ func TestStatsCollectionFilter(t *testing.T) {
 			"i": {Timestamp: 2, Collection: "items", DocID: "y", Op: domain.TxOpPut},
 		},
 	}
-	svc := NewService(store, decoder)
-	result, err := svc.Stats(context.Background(), ".", Options{Collection: "users"})
+	svc := NewService(".", store, decoder)
+	result, err := svc.Stats(context.Background(), Options{Collection: "users"})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -177,11 +181,13 @@ func TestStatsCollectionFilter(t *testing.T) {
 	}
 }
 
+// TestStatsPropagatesStatusError checks that a status the store cannot load
+// ends Stats with that error.
 func TestStatsPropagatesStatusError(t *testing.T) {
 	wantErr := errors.New("boom")
 	store := &fakeStatsStore{statusErr: wantErr}
-	svc := NewService(store, fakeDecoder{})
-	_, err := svc.Stats(context.Background(), ".", Options{})
+	svc := NewService(".", store, fakeDecoder{})
+	_, err := svc.Stats(context.Background(), Options{})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected wantErr, got %v", err)
 	}

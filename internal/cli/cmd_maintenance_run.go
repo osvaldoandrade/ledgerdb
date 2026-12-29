@@ -1,31 +1,34 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
-func init() {
-	registerCommand("maintenance", newMaintenanceRunCmd)
-}
-
-func newMaintenanceRunService() *maintenanceapp.RunService {
-	return maintenanceapp.NewRunService(gitrepo.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
-}
-
+// newMaintenanceRunCmd builds `maintenance run`, which packs, expires,
+// prunes and checks the repository under the exclusive lock, then compacts
+// the sidecar of --db (maintenanceapp.RunService.Run), behind the spinner,
+// and prints the outcome of every step (writeMaintenanceRunResult).
+//
+// Errors: maintenanceapp.ErrFsckFailed becomes a conflict (exit 4) after the
+// result is printed; domain.ErrRepoBusy in the chain when writers held the
+// lock past --lock-timeout, exit 4 and retryable; domain.ErrRepoPathRequired
+// for a blank --repo, exit 2; the first failure of a step, wrapped, exit 1.
+// Concurrency: see RootOptions; the lock makes writers of every process wait
+// for the git steps.
+// Why its own pre-run (bind): maintenance must run on a repository whose
+// db.yaml is damaged or missing, so it resolves --repo but does not load the
+// manifest.
+//
+// Time: O(s) | Space: O(s) for the command, where s is the number of steps,
+// plus the git commands.
 func newMaintenanceRunCmd(opts *RootOptions) *cobra.Command {
-	var dbPath string
-	var fsck bool
-	var full bool
-	var lockTimeout time.Duration
+	var f maintenanceapp.RunOptions
 	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "Pack refs and objects, expire reflogs, prune safely and compact the index",
@@ -45,46 +48,44 @@ lock (writers wait; the command fails with "repository is busy" after
   6. SQLite PRAGMA wal_checkpoint(TRUNCATE) and PRAGMA optimize, with --db
 
 Unreachable objects younger than ` + maintenanceapp.UnreachableExpire + ` are always kept. The outcome
-is recorded in <git dir>/` + gitrepo.MaintenanceRecordFile + ` (read by "ledgerdb doctor").
+is recorded in <git dir>/` + domain.MaintenanceRecordFile + ` (read by "ledgerdb doctor").
 A failing fsck exits with code 4 after printing the result.`,
 		Args:              noArgs,
-		PersistentPreRunE: preRunWithoutManifest(opts),
+		PersistentPreRunE: opts.bind,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := newMaintenanceRunService()
+			service := opts.deps.Maintenance.RunService(opts.Config)
 			var result maintenanceapp.RunResult
-			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
-			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).accent("Running maintenance")
-			err := withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
-				var err error
-				result, err = service.Run(cmd.Context(), opts.RepoPath, maintenanceapp.RunOptions{
-					Full:        full,
-					Fsck:        fsck,
-					DBPath:      dbPath,
-					LockTimeout: lockTimeout,
-				})
+			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running maintenance", func() (err error) {
+				result, err = service.Run(cmd.Context(), f)
 				return err
 			})
-			if errors.Is(err, maintenanceapp.ErrFsckFailed) {
-				// The result explains what fsck found; the exit code flags it
-				// like other integrity failures.
-				if writeErr := writeMaintenanceRunResult(cmd, result, opts.JSONOutput); writeErr != nil {
-					return writeErr
-				}
-				return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err}
-			}
-			if err != nil {
+			// The result explains what fsck found; the exit code flags it like
+			// other integrity failures.
+			if err != nil && !errors.Is(err, maintenanceapp.ErrFsckFailed) {
 				return err
 			}
-			return writeMaintenanceRunResult(cmd, result, opts.JSONOutput)
+			if writeErr := writeMaintenanceRunResult(cmd, result, opts.JSONOutput); writeErr != nil {
+				return writeErr
+			}
+			if err != nil {
+				return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err}
+			}
+			return nil
 		},
 	}
-	cmd.Flags().StringVar(&dbPath, "db", "", "Path to the SQLite index sidecar to checkpoint and optimize")
-	cmd.Flags().BoolVar(&fsck, "fsck", false, "Check object connectivity after repacking (git fsck --connectivity-only)")
-	cmd.Flags().BoolVar(&full, "full", false, "Repack everything into one pack (slower; incremental geometric repack by default)")
-	cmd.Flags().DurationVar(&lockTimeout, "lock-timeout", maintenanceapp.DefaultLockTimeout, "How long to wait for in-flight writers")
+	flags := cmd.Flags()
+	flags.StringVar(&f.DBPath, "db", "", "Path to the SQLite index sidecar to checkpoint and optimize")
+	flags.BoolVar(&f.Fsck, "fsck", false, "Check object connectivity after repacking (git fsck --connectivity-only)")
+	flags.BoolVar(&f.Full, "full", false, "Repack everything into one pack (slower; incremental geometric repack by default)")
+	flags.DurationVar(&f.LockTimeout, "lock-timeout", maintenanceapp.DefaultLockTimeout, "How long to wait for in-flight writers")
 	return cmd
 }
 
+// objectStatsOutput is the object counts of a repository in the JSON of
+// maintenance run (before and after) and of doctor.
+//
+// Invariants: converted from maintenanceapp.ObjectStats, whose fields it has
+// in their order.
 type objectStatsOutput struct {
 	LooseObjects int64 `json:"loose_objects"`
 	LooseBytes   int64 `json:"loose_bytes"`
@@ -95,6 +96,8 @@ type objectStatsOutput struct {
 	PendingObjects int64 `json:"pending_objects"`
 }
 
+// maintenanceStepOutput is one step of a maintenance run, its duration in
+// whole milliseconds.
 type maintenanceStepOutput struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"`
@@ -102,11 +105,19 @@ type maintenanceStepOutput struct {
 	DurationMS int64  `json:"duration_ms"`
 }
 
+// maintenanceFsckOutput is the connectivity check of a maintenance run.
+//
+// Invariants: converted from maintenanceapp.FsckReport, whose fields it has
+// in their order.
 type maintenanceFsckOutput struct {
 	OK     bool   `json:"ok"`
 	Output string `json:"output,omitempty"`
 }
 
+// maintenanceSQLiteOutput is the sidecar step of a maintenance run.
+//
+// Invariants: converted from maintenanceapp.SidecarReport, whose fields it
+// has in their order.
 type maintenanceSQLiteOutput struct {
 	Path               string `json:"path"`
 	Skipped            bool   `json:"skipped"`
@@ -117,6 +128,11 @@ type maintenanceSQLiteOutput struct {
 	Optimized          bool   `json:"optimized"`
 }
 
+// maintenanceRunOutput is the JSON of `maintenance run`: the outcome, the
+// times in UTC, the object counts before and after, and every step.
+//
+// Invariants: Steps is never nil; Fsck is absent without --fsck and SQLite
+// without --db (or when the run failed before them).
 type maintenanceRunOutput struct {
 	Status     string                   `json:"status"`
 	Repo       string                   `json:"repo"`
@@ -135,17 +151,11 @@ type maintenanceRunOutput struct {
 	OrphanPacksRemoved int `json:"orphan_packs_removed"`
 }
 
-func toObjectStatsOutput(stats maintenanceapp.ObjectStats) objectStatsOutput {
-	return objectStatsOutput{
-		LooseObjects:   stats.LooseObjects,
-		LooseBytes:     stats.LooseBytes,
-		Packs:          stats.Packs,
-		PackBytes:      stats.PackBytes,
-		IdxBytes:       stats.IdxBytes,
-		PendingObjects: stats.PendingObjects,
-	}
-}
-
+// toMaintenanceRunOutput returns the JSON form of result.
+//
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(s) | Space: O(s), where s is the number of steps.
 func toMaintenanceRunOutput(result maintenanceapp.RunResult) maintenanceRunOutput {
 	payload := maintenanceRunOutput{
 		Status:     result.Status,
@@ -154,46 +164,43 @@ func toMaintenanceRunOutput(result maintenanceapp.RunResult) maintenanceRunOutpu
 		StartedAt:  result.StartedAt.UTC(),
 		FinishedAt: result.FinishedAt.UTC(),
 		DurationMS: result.Duration().Milliseconds(),
-		Before:     toObjectStatsOutput(result.Before),
-		After:      toObjectStatsOutput(result.After),
-		Steps:      make([]maintenanceStepOutput, 0, len(result.Steps)),
+		Before:     objectStatsOutput(result.Before),
+		After:      objectStatsOutput(result.After),
+		Steps:      make([]maintenanceStepOutput, len(result.Steps)),
 
 		OrphanPacksRemoved: result.OrphanPacksRemoved,
 	}
-	for _, step := range result.Steps {
-		payload.Steps = append(payload.Steps, maintenanceStepOutput{
-			Name:       step.Name,
-			Status:     step.Status,
-			Detail:     step.Detail,
-			DurationMS: step.Duration.Milliseconds(),
-		})
+	for i, step := range result.Steps {
+		payload.Steps[i] = maintenanceStepOutput{Name: step.Name, Status: step.Status, Detail: step.Detail, DurationMS: step.Duration.Milliseconds()}
 	}
 	if result.Fsck != nil {
-		payload.Fsck = &maintenanceFsckOutput{OK: result.Fsck.OK, Output: result.Fsck.Output}
+		fsck := maintenanceFsckOutput(*result.Fsck)
+		payload.Fsck = &fsck
 	}
 	if result.Sidecar != nil {
-		payload.SQLite = &maintenanceSQLiteOutput{
-			Path:               result.Sidecar.Path,
-			Skipped:            result.Sidecar.Skipped,
-			Reason:             result.Sidecar.Reason,
-			Busy:               result.Sidecar.Busy,
-			LogFrames:          result.Sidecar.LogFrames,
-			CheckpointedFrames: result.Sidecar.CheckpointedFrames,
-			Optimized:          result.Sidecar.Optimized,
-		}
+		sqlite := maintenanceSQLiteOutput(*result.Sidecar)
+		payload.SQLite = &sqlite
 	}
 	return payload
 }
 
+// writeMaintenanceRunResult prints the outcome of a maintenance run on the
+// stdout of cmd: maintenanceRunOutput with asJSON, else a status line, the
+// loose objects and packs before and after, and one line per step, its
+// status styled (ok, skipped dim, failed as an error) and its detail.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(s) | Space: O(s) with asJSON, O(1) without, where s is the number
+// of steps.
 func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(toMaintenanceRunOutput(result))
+		return writeJSON(out, toMaintenanceRunOutput(result))
 	}
 
-	ui := newRenderer(out, asJSON)
+	ui := newRenderer(out, false)
 	status := ui.ok(result.Status)
 	if result.Status != maintenanceapp.RunOK {
 		status = ui.err(result.Status)
@@ -211,12 +218,14 @@ func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResu
 		return err
 	}
 	for _, step := range result.Steps {
-		stepStatus := ui.ok(step.Status)
+		var stepStatus string
 		switch step.Status {
 		case maintenanceapp.StepSkipped:
 			stepStatus = ui.dim(step.Status)
 		case maintenanceapp.StepFailed:
 			stepStatus = ui.err(step.Status)
+		default:
+			stepStatus = ui.ok(step.Status)
 		}
 		line := fmt.Sprintf("  %-14s %-8s %s", step.Name, stepStatus, step.Duration.Round(time.Millisecond))
 		if step.Detail != "" {

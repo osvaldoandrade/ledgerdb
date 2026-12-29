@@ -23,13 +23,18 @@ const snapshotDocID = "doc-snapshot"
 
 // BenchmarkSnapshotCompaction measures end-to-end snapshot compaction across
 // varying patch-chain depths. Each subtest pre-populates a fresh repo with a
-// single doc patched N times and then times the maintenance snapshot service.
-// Seeding and the snapshot write use relaxed durability, so the benchmark
-// times the chain walk and the snapshot, not device flushes.
+// single doc patched depth times and then times the maintenance snapshot
+// service. Seeding and the snapshot write use relaxed durability, so the
+// benchmark times the chain walk and the snapshot, not device flushes. It
+// reports the median latency of the snapshots (p50-ms); the performance
+// gate compares depth=5 and depth=50 (bench/gate.conf), and depth=500 is
+// for local runs.
 //
-// Note: ledgerdbsdk does not currently expose a Snapshot method
-// (TODO(#27): promote maintenanceapp.SnapshotService to the SDK). The bench
-// wires the same in-module service the CLI uses so it can still run today.
+// Note: ledgerdbsdk does not currently expose a Snapshot method (TODO:
+// promote maintenanceapp.SnapshotService to the SDK). The bench wires the
+// same in-module service the CLI uses (newSnapshotService) so it can still
+// run today. The benchmark answers issue #27, which asked for the varying
+// chain depths.
 func BenchmarkSnapshotCompaction(b *testing.B) {
 	for _, depth := range []int{5, 50, 500} {
 		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {
@@ -50,11 +55,18 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 					}
 				}
 
-				svc := newSnapshotService(domain.HistoryModeAppend)
+				svc := newSnapshotService(repoPath, domain.HistoryModeAppend)
+				// The store of svc reads through gitRuntime, not through the
+				// SDK's handles the client's patches warmed: a dry run opens
+				// its handle and reads the chain first, so the timed snapshot
+				// starts from a warm handle as it did when both shared one.
+				if _, err := svc.Snapshot(ctx, maintenanceapp.SnapshotOptions{Threshold: 1, DryRun: true}); err != nil {
+					b.Fatalf("warm the snapshot store: %v", err)
+				}
 				b.StartTimer()
 
 				lat.time(func() {
-					if _, err := svc.Snapshot(ctx, repoPath, maintenanceapp.SnapshotOptions{Threshold: 1}); err != nil {
+					if _, err := svc.Snapshot(ctx, maintenanceapp.SnapshotOptions{Threshold: 1}); err != nil {
 						b.Fatalf("snapshot: %v", err)
 					}
 				})
@@ -65,9 +77,17 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 	}
 }
 
-func newSnapshotService(history domain.HistoryMode) *maintenanceapp.SnapshotService {
-	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: history, Durability: gitrepo.DurabilityRelaxed})
+// newSnapshotService builds `maintenance snapshot` as the CLI's composition
+// root does (wire.Process.SnapshotService), for the repository at repoPath
+// of the given history mode, bound to it, on a store of gitRuntime bound to
+// it with relaxed durability, so the benchmark times the chain walk and the
+// snapshot write, not a device flush.
+//
+// Time: O(1) | Space: O(1).
+func newSnapshotService(repoPath string, history domain.HistoryMode) *maintenanceapp.SnapshotService {
+	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{HistoryMode: history, Durability: domain.DurabilityRelaxed})
 	return maintenanceapp.NewSnapshotService(
+		repoPath,
 		store,
 		store,
 		store,

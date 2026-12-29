@@ -7,27 +7,36 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 )
 
-// RepoInspector gathers facts about a repository. Implementations must be
-// read-only: doctor may run against a repository another process is writing.
+// RepoInspector gathers facts about the repository it is bound to, the one
+// the Service is bound to; the git adapter implements it.
+//
+// Requires: implementations are read-only (no lock file, no ref update, no
+// object), because doctor may run against a repository another process is
+// writing.
 type RepoInspector interface {
-	// Inspect collects cheap local facts (no history walk). It fails when
-	// repoPath is not a git repository.
-	Inspect(ctx context.Context, repoPath string) (RepoFacts, error)
+	// Inspect collects the cheap local facts, without walking history. It
+	// fails when the repository is not a git repository or its git
+	// directory cannot be read; every other problem is a fact.
+	Inspect(ctx context.Context) (RepoFacts, error)
 	// DetectFormat infers layout and history mode from the documents tree.
-	DetectFormat(ctx context.Context, repoPath string) (FormatFacts, error)
-	// Remote compares refs/heads/main with refs/remotes/origin/main.
-	Remote(ctx context.Context, repoPath, mainHash string) (RemoteFacts, error)
+	DetectFormat(ctx context.Context) (FormatFacts, error)
+	// Remote compares refs/heads/main, at mainHash ("" when it does not
+	// exist), with its remote tracking ref.
+	Remote(ctx context.Context, mainHash string) (RemoteFacts, error)
 	// CommitsBehind walks first parents from head looking for ancestor, up to
 	// limit commits.
-	CommitsBehind(ctx context.Context, repoPath, ancestor, head string, limit int) (LagFacts, error)
+	CommitsBehind(ctx context.Context, ancestor, head string, limit int) (LagFacts, error)
 }
 
-// SidecarProbe reads the SQLite index sidecar without modifying it.
+// SidecarProbe reads the SQLite index sidecar without modifying it; the
+// sqlitemaint adapter implements it.
 type SidecarProbe interface {
+	// IndexHead returns what the sidecar at dbPath says it has indexed. A
+	// database that does not exist is reported, not created.
 	IndexHead(ctx context.Context, dbPath string) (SidecarHead, error)
 }
 
-// Clock reports the current time.
+// Clock reports the current time; tests inject a fixed one.
 type Clock interface {
 	Now() time.Time
 }
@@ -38,28 +47,32 @@ type RepoFacts struct {
 	Main     MainFacts
 	Manifest ManifestFacts
 	Objects  maintenance.ObjectStats
-	// LockFiles lists git lock files (fresh and stale); the service decides
-	// which ones are stale.
+	// LockFiles lists git lock files, fresh and stale; the service decides
+	// which ones are stale, by its own clock.
 	LockFiles []LockFile
 	GCAuto    GCAutoFacts
 	// Maintenance is the last maintenance record, nil when it never ran.
-	Maintenance      *maintenance.Record
+	Maintenance *maintenance.Record
+	// MaintenanceError is set when the record exists but cannot be read.
 	MaintenanceError string
 }
 
 // SidecarHead is what the sidecar says it has indexed.
 type SidecarHead struct {
-	Exists     bool
+	Exists bool
+	// LastCommit is the last commit indexed; empty when never synced.
 	LastCommit string
 }
 
 // LagFacts describe the distance between two commits.
 type LagFacts struct {
+	// Commits is the number of commits walked.
 	Commits int
 	// Found is true when ancestor was reached from head.
 	Found bool
 	// Truncated is true when the walk stopped at the limit.
 	Truncated bool
-	// AncestorKnown is false when the ancestor commit is not in the repository.
+	// AncestorKnown is false when the ancestor commit is not in the
+	// repository.
 	AncestorKnown bool
 }

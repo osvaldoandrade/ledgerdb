@@ -19,10 +19,16 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-func scanAll(t *testing.T, store *Store, repo string, opts integrityapp.ScanOptions) (integrityapp.ScanResult, map[string]integrityapp.StreamData) {
+// scanAll runs ScanStreams over the repository store is bound to, with opts,
+// and returns its result and every stream it reported, by stream path; an
+// error fails the test.
+//
+// Time: O(S) | Space: O(S), where S is the size of the streams scanned:
+// their trees, their transactions and, with IncludeState, their state.
+func scanAll(t *testing.T, store *Store, opts integrityapp.ScanOptions) (integrityapp.ScanResult, map[string]integrityapp.StreamData) {
 	t.Helper()
 	got := map[string]integrityapp.StreamData{}
-	result, err := store.ScanStreams(context.Background(), repo, opts, func(data integrityapp.StreamData) error {
+	result, err := store.ScanStreams(context.Background(), opts, func(data integrityapp.StreamData) error {
 		got[data.Path] = data
 		return nil
 	})
@@ -32,19 +38,20 @@ func scanAll(t *testing.T, store *Store, repo string, opts integrityapp.ScanOpti
 	return result, got
 }
 
+// mainCommit returns the commit refs/heads/main of repo points to, in hex
+// (plumbing.ZeroHash's when there is none), as syncTestMain reads it from
+// disk: the scan tests compare it with the commit ScanStreams reports and
+// use it as a base.
+//
+// Time: O(r) | Space: O(1), as for syncTestRef.
 func mainCommit(t *testing.T, repo string) string {
 	t.Helper()
-	gitDir, err := gitDirForPath(repo)
-	if err != nil {
-		t.Fatalf("git dir: %v", err)
-	}
-	value, err := readRefValue(gitDir, plumbing.ReferenceName(mainRefName))
-	if err != nil {
-		t.Fatalf("read main: %v", err)
-	}
-	return value.String()
+	return syncTestMain(t, repo).String()
 }
 
+// sortedKeys returns the stream paths of a scanAll result, sorted.
+//
+// Time: O(n·log n) | Space: O(n), where n is len(m).
 func sortedKeys(m map[string]integrityapp.StreamData) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -54,7 +61,13 @@ func sortedKeys(m map[string]integrityapp.StreamData) []string {
 	return keys
 }
 
+// TestScanStreamsReadsEveryStreamInOnePass checks that one ScanStreams pass
+// reports what the per-stream reads return: every stream ListDocStreams
+// lists, each with its head, all its transactions and, with IncludeState,
+// its state entry, under the commit of main; and that without IncludeState
+// nothing under state/ is read.
 func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
+	t.Parallel()
 	a := newWalkFixture(t, "a")
 	a.state = true
 	a.put(`{"v":1}`)
@@ -62,11 +75,11 @@ func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
 	b := &walkFixture{t: t, ctx: a.ctx, store: a.store, repo: a.repo, docID: "b", stream: domain.StreamPath(domain.StreamLayoutSharded, "users", "b"), state: true, ts: a.ts}
 	b.put(`{"v":3}`)
 
-	result, got := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{IncludeState: true})
+	result, got := scanAll(t, a.store, integrityapp.ScanOptions{IncludeState: true})
 	if result.Commit != mainCommit(t, a.repo) || result.Since != "" {
 		t.Fatalf("unexpected scan result %+v", result)
 	}
-	listed, err := a.store.ListDocStreams(a.ctx, a.repo)
+	listed, err := a.store.ListDocStreams(a.ctx)
 	if err != nil {
 		t.Fatalf("ListDocStreams: %v", err)
 	}
@@ -82,24 +95,29 @@ func TestScanStreamsReadsEveryStreamInOnePass(t *testing.T) {
 		if data.HeadHash != f.head {
 			t.Fatalf("%s: head %s, want %s", f.stream, data.HeadHash, f.head)
 		}
-		txs, err := f.store.LoadStreamTxs(f.ctx, f.repo, f.stream)
+		txs, err := f.store.LoadStreamTxs(f.ctx, f.stream)
 		if err != nil || len(txs) != len(data.Txs) {
 			t.Fatalf("%s: scan read %d txs, LoadStreamTxs %d (%v)", f.stream, len(data.Txs), len(txs), err)
 		}
-		stateBlob, err := f.store.LoadHeadTx(f.ctx, f.repo, domain.StatePath(domain.StreamLayoutSharded, "users", f.docID))
+		stateBlob, err := f.store.LoadHeadTx(f.ctx, domain.StatePath(domain.StreamLayoutSharded, "users", f.docID))
 		if err != nil || data.State == nil || string(data.State.Bytes) != string(stateBlob.Bytes) || data.State.Path != stateBlob.Path {
 			t.Fatalf("%s: state %+v vs %+v (%v)", f.stream, data.State, stateBlob, err)
 		}
 	}
 
 	// Without IncludeState nothing under state/ is read.
-	_, shallow := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{})
+	_, shallow := scanAll(t, a.store, integrityapp.ScanOptions{})
 	if shallow[a.stream].State != nil {
 		t.Fatal("state must not be read without IncludeState")
 	}
 }
 
+// TestScanStreamsSinceVisitsOnlyChangedStreams checks the incremental scan:
+// since a base commit only the streams whose tree changed are visited, none
+// when nothing changed, and a change confined to state/ counts only when
+// IncludeState asks for the state.
 func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
+	t.Parallel()
 	a := newWalkFixture(t, "a")
 	a.state = true
 	a.put(`{"v":1}`)
@@ -107,12 +125,12 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	b.put(`{"v":1}`)
 	base := mainCommit(t, a.repo)
 
-	if result, got := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base}); len(got) != 0 || result.Since != base {
+	if result, got := scanAll(t, a.store, integrityapp.ScanOptions{Since: base}); len(got) != 0 || result.Since != base {
 		t.Fatalf("nothing changed since the base, got %v (%+v)", sortedKeys(got), result)
 	}
 
 	a.patch(`[{"op":"replace","path":"/v","value":2}]`)
-	_, got := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base})
+	_, got := scanAll(t, a.store, integrityapp.ScanOptions{Since: base})
 	if strings.Join(sortedKeys(got), ",") != a.stream {
 		t.Fatalf("expected only %s, got %v", a.stream, sortedKeys(got))
 	}
@@ -132,16 +150,16 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	}
 	base = mainCommit(t, a.repo)
 	if _, err := a.store.PutTx(a.ctx, doc.TxWrite{
-		RepoPath: a.repo, StreamPath: dummy, TxBytes: dummyBytes, TxHash: hashBytes(dummyBytes), Tx: dummyTx,
+		StreamPath: dummy, TxBytes: dummyBytes, TxHash: hashBytes(dummyBytes), Tx: dummyTx,
 		StatePath: domain.StatePath(domain.StreamLayoutSharded, "users", "b"), StateTxBytes: staleBytes, StateTxHash: hashBytes(staleBytes), StateTx: stale,
 	}); err != nil {
 		t.Fatalf("PutTx: %v", err)
 	}
-	_, docsOnly := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base})
+	_, docsOnly := scanAll(t, a.store, integrityapp.ScanOptions{Since: base})
 	if strings.Join(sortedKeys(docsOnly), ",") != dummy {
 		t.Fatalf("documents-only scan: %v", sortedKeys(docsOnly))
 	}
-	_, withState := scanAll(t, a.store, a.repo, integrityapp.ScanOptions{Since: base, IncludeState: true})
+	_, withState := scanAll(t, a.store, integrityapp.ScanOptions{Since: base, IncludeState: true})
 	want := []string{b.stream, dummy}
 	sort.Strings(want)
 	if strings.Join(sortedKeys(withState), ",") != strings.Join(want, ",") {
@@ -152,25 +170,36 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	}
 }
 
+// TestScanStreamsUnknownBaseAndEmptyRepo checks the edges of ScanStreams: a
+// repository without commits reports no stream and no commit, a base that
+// names no commit fails with integrity.ErrBaseCommitNotFound, and a ref
+// name is accepted as a base.
 func TestScanStreamsUnknownBaseAndEmptyRepo(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "a")
-	if result, got := scanAll(t, f.store, f.repo, integrityapp.ScanOptions{}); len(got) != 0 || result.Commit != "" {
+	if result, got := scanAll(t, f.store, integrityapp.ScanOptions{}); len(got) != 0 || result.Commit != "" {
 		t.Fatalf("empty repository: %+v %v", result, got)
 	}
 	f.put(`{"v":1}`)
 	for _, since := range []string{strings.Repeat("ab", 20), "no-such-ref"} {
-		_, err := f.store.ScanStreams(f.ctx, f.repo, integrityapp.ScanOptions{Since: since}, func(integrityapp.StreamData) error { return nil })
+		_, err := f.store.ScanStreams(f.ctx, integrityapp.ScanOptions{Since: since}, func(integrityapp.StreamData) error { return nil })
 		if !errors.Is(err, integrityapp.ErrBaseCommitNotFound) {
 			t.Fatalf("since %q: expected ErrBaseCommitNotFound, got %v", since, err)
 		}
 	}
 	// A ref name resolves like a commit.
-	if _, got := scanAll(t, f.store, f.repo, integrityapp.ScanOptions{Since: "main"}); len(got) != 0 {
+	if _, got := scanAll(t, f.store, integrityapp.ScanOptions{Since: "main"}); len(got) != 0 {
 		t.Fatalf("since main: %v", sortedKeys(got))
 	}
 }
 
+// TestScanStreamsReportsDanglingHead checks that a scan reports damaged
+// streams in their StreamData instead of failing: a HEAD that names a
+// missing tx file sets HeadErr (the tx files are still read), a stream
+// without tx/ sets TxsErr to doc.ErrDocNotFound, and a collection named
+// DOC_* is not taken for a stream, while the streams inside it are found.
 func TestScanStreamsReportsDanglingHead(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "a")
 	stream := "documents/users/DOC_" + strings.Repeat("0", 64)
 	tx := domain.Transaction{TxID: "01X", Timestamp: 1, Collection: "users", DocID: "a", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
@@ -185,7 +214,7 @@ func TestScanStreamsReportsDanglingHead(t *testing.T) {
 		"documents/DOC_col/x/DOC_c": nil, // collection named DOC_col: still a collection
 	})
 
-	_, got := scanAll(t, f.store, f.repo, integrityapp.ScanOptions{})
+	_, got := scanAll(t, f.store, integrityapp.ScanOptions{})
 	broken := got[stream]
 	if broken.HeadErr == nil || !strings.Contains(broken.HeadErr.Error(), "stream tx missing") || len(broken.Txs) != 1 {
 		t.Fatalf("expected a dangling HEAD error, got %+v", broken)
@@ -203,10 +232,18 @@ func TestScanStreamsReportsDanglingHead(t *testing.T) {
 
 // commitFiles points main at a new root commit holding exactly files (a nil
 // content creates an empty directory). It builds trees with go-git
-// primitives so tests can describe states PutTx never writes.
+// primitives so tests can describe states PutTx never writes. The objects go
+// through the runtime's cached handle, the commit is by test@local at
+// 1970-01-01T00:00:01Z with the message "test", and main moves through
+// go-git without a reflog line, so the history it had is no longer reachable
+// from main. Any error fails the test. commitFormatTestFiles is the same for
+// any ref, with string contents and another commit.
+//
+// Time: O(n·d + F) | Space: O(n·d + F), where n is len(files), d the depth
+// of the deepest path and F the total size of the contents.
 func commitFiles(t testing.TB, repoPath string, files map[string][]byte) {
 	t.Helper()
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := testRuntime.acquireRepo(repoPath)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -228,6 +265,17 @@ func commitFiles(t testing.TB, repoPath string, files map[string][]byte) {
 	}
 }
 
+// buildTestTree stores in s the tree of the files whose path starts with
+// prefix ("" for the root, otherwise a directory path ending in "/"), with
+// every blob and subtree it needs, and returns its id. files maps full slash
+// paths to contents; a nil content makes an empty directory instead of a
+// file. Entries are files (0100644) and directories (040000), sorted as git
+// sorts them, so equal files give equal ids. Requires: a path with nil
+// content is no directory of another path. Any error fails the test.
+//
+// Time: O(n·d + F) | Space: O(n·d + F), where n is the number of files below
+// prefix, d the depth of the deepest path and F the total size of their
+// contents.
 func buildTestTree(t testing.TB, s storer.EncodedObjectStorer, files map[string][]byte, prefix string) plumbing.Hash {
 	t.Helper()
 	children := map[string]map[string][]byte{}
@@ -280,7 +328,13 @@ func buildTestTree(t testing.TB, s storer.EncodedObjectStorer, files map[string]
 	return hash
 }
 
+// TestLedgerRefCompareAndSwap checks the refs integrity verification keeps
+// under refs/ledgerdb/: an absent ref reads "", UpdateLedgerRef creates a ref
+// only when it is expected absent and moves it only from the expected commit
+// (a stale expectation returns false, not an error), and a name outside
+// refs/ledgerdb/ or a commit that is not an id is refused.
 func TestLedgerRefCompareAndSwap(t *testing.T) {
+	t.Parallel()
 	f := newWalkFixture(t, "a")
 	f.put(`{"v":1}`)
 	c1 := mainCommit(t, f.repo)
@@ -288,35 +342,35 @@ func TestLedgerRefCompareAndSwap(t *testing.T) {
 	c2 := mainCommit(t, f.repo)
 	const ref = "refs/ledgerdb/verified"
 
-	if got, err := f.store.ReadLedgerRef(f.ctx, f.repo, ref); err != nil || got != "" {
+	if got, err := f.store.ReadLedgerRef(f.ctx, ref); err != nil || got != "" {
 		t.Fatalf("absent ref: %q %v", got, err)
 	}
-	if ok, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, "", c1); err != nil || !ok {
+	if ok, err := f.store.UpdateLedgerRef(f.ctx, ref, "", c1); err != nil || !ok {
 		t.Fatalf("create: %v %v", ok, err)
 	}
-	if got, err := f.store.ReadLedgerRef(f.ctx, f.repo, ref); err != nil || got != c1 {
+	if got, err := f.store.ReadLedgerRef(f.ctx, ref); err != nil || got != c1 {
 		t.Fatalf("after create: %q %v", got, err)
 	}
 	// A stale expectation loses the race without failing.
-	if ok, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, "", c2); err != nil || ok {
+	if ok, err := f.store.UpdateLedgerRef(f.ctx, ref, "", c2); err != nil || ok {
 		t.Fatalf("create-only on an existing ref must not move it: %v %v", ok, err)
 	}
-	if ok, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, c1, c2); err != nil || !ok {
+	if ok, err := f.store.UpdateLedgerRef(f.ctx, ref, c1, c2); err != nil || !ok {
 		t.Fatalf("advance: %v %v", ok, err)
 	}
-	if got, _ := f.store.ReadLedgerRef(f.ctx, f.repo, ref); got != c2 {
+	if got, _ := f.store.ReadLedgerRef(f.ctx, ref); got != c2 {
 		t.Fatalf("after advance: %q", got)
 	}
 
 	for _, bad := range []string{"refs/heads/main", "refs/ledgerdb/", "refs/ledgerdb/../heads/main", "refs/ledgerdb/x.lock"} {
-		if _, err := f.store.ReadLedgerRef(f.ctx, f.repo, bad); err == nil {
+		if _, err := f.store.ReadLedgerRef(f.ctx, bad); err == nil {
 			t.Fatalf("ref %q must be rejected", bad)
 		}
-		if _, err := f.store.UpdateLedgerRef(f.ctx, f.repo, bad, "", c1); err == nil {
+		if _, err := f.store.UpdateLedgerRef(f.ctx, bad, "", c1); err == nil {
 			t.Fatalf("ref %q must be rejected", bad)
 		}
 	}
-	if _, err := f.store.UpdateLedgerRef(f.ctx, f.repo, ref, c2, "not-a-hash"); err == nil {
+	if _, err := f.store.UpdateLedgerRef(f.ctx, ref, c2, "not-a-hash"); err == nil {
 		t.Fatal("an invalid commit must be rejected")
 	}
 }

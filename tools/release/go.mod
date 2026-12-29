@@ -1,10 +1,17 @@
 // Programs that the release workflow builds, pinned so that go.sum verifies
-// them and Dependabot updates them. tools.go lists them.
+// them; .github/dependabot.yml lists this module. Each has a tool directive
+// at the end of this file, and scripts/release-build.sh builds them all with
+// `go build tool`. Adding one takes `go get -tool <package>@<version>`; CI
+// checks that the file stays tidy. go mod tidy marks the module of a tool
+// "// indirect", as no Go file imports it.
+//
+// Why a module of its own: the release tools and their dependencies stay out
+// of the requirements of the main module, which are LedgerDB's.
 module github.com/osvaldoandrade/ledgerdb/tools/release
 
 go 1.26.0
 
-require github.com/CycloneDX/cyclonedx-gomod v1.12.0
+require github.com/CycloneDX/cyclonedx-gomod v1.12.0 // indirect
 
 require (
 	dario.cat/mergo v1.0.0 // indirect
@@ -48,3 +55,5 @@ require (
 	gopkg.in/neurosnap/sentences.v1 v1.0.7 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect
 )
+
+tool github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod

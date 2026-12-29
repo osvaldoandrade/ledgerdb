@@ -1,17 +1,30 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
+	"strconv"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
-func init() {
-	registerCommand("", newSyncCmd)
-}
-
+// newSyncCmd builds `sync`, which fetches origin's main, integrates it and
+// pushes local commits (Remote.Sync) behind the spinner, resolving the
+// documents changed on both sides as --on-conflict says, and prints the
+// outcome (writeSyncResult).
+//
+// Errors: an error wrapping domain.ErrInvalidConflictPolicy for an
+// --on-conflict that does not exist, exit 2, before the repository is
+// touched; domain.ErrSyncConflict (a *domain.SyncConflictError with the
+// documents, in the error JSON's details) under the policy fail, exit 4;
+// domain.ErrRemoteChanged when origin kept moving, exit 4 and retryable;
+// the transport's errors, exit 1.
+// Concurrency: see RootOptions.
+// Why it draws its own spinner: its label is dim, like those of the
+// automatic sync around writes, where spin draws accent labels.
+//
+// Time: O(c) | Space: O(c) for the command, where c is the number of
+// conflicting documents, plus the sync.
 func newSyncCmd(opts *RootOptions) *cobra.Command {
 	var onConflict string
 	cmd := &cobra.Command{
@@ -31,17 +44,13 @@ Before any resolution the local tip is saved under refs/ledgerdb/conflicts/,
 so local commits are never lost.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			policy, err := gitrepo.ParseConflictPolicy(onConflict)
+			policy, err := domain.ParseConflictPolicy(onConflict)
 			if err != nil {
 				return err
 			}
-			store := newGitStore(opts)
-			var result gitrepo.SyncResult
-			spin := spinnerEnabled(cmd.ErrOrStderr(), opts.JSONOutput)
-			label := newRenderer(cmd.ErrOrStderr(), opts.JSONOutput).dim("Syncing origin")
-			err = withSpinner(cmd.Context(), cmd.ErrOrStderr(), spin, label, func() error {
-				var err error
-				result, err = store.Sync(cmd.Context(), opts.RepoPath, gitrepo.SyncOptions{OnConflict: policy})
+			var result domain.SyncResult
+			err = spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() (err error) {
+				result, err = opts.deps.Remote.Sync(cmd.Context(), opts.Config, domain.SyncOptions{OnConflict: policy})
 				return err
 			})
 			if err != nil {
@@ -50,10 +59,15 @@ so local commits are never lost.`,
 			return writeSyncResult(cmd, result, policy, opts.JSONOutput)
 		},
 	}
-	cmd.Flags().StringVar(&onConflict, "on-conflict", string(gitrepo.ConflictFail), "Documents changed locally and remotely: fail, theirs or ours")
+	cmd.Flags().StringVar(&onConflict, "on-conflict", string(domain.ConflictFail), "Documents changed locally and remotely: fail, theirs or ours")
 	return cmd
 }
 
+// syncOutput is the JSON of `sync`: what the synchronisation did, the policy
+// it ran with, and the documents it resolved.
+//
+// Invariants: Conflicts is never nil, so it prints [] when empty; the heads
+// are absent when the branch did not exist.
 type syncOutput struct {
 	Remote          bool                 `json:"remote"`
 	Fetched         bool                 `json:"fetched"`
@@ -70,12 +84,21 @@ type syncOutput struct {
 	ConflictsRef    string               `json:"conflicts_ref,omitempty"`
 }
 
-func writeSyncResult(cmd *cobra.Command, result gitrepo.SyncResult, policy gitrepo.ConflictPolicy, asJSON bool) error {
+// writeSyncResult prints the outcome of a sync run with policy on the stdout
+// of cmd: syncOutput with asJSON; else "(no origin configured)" alone
+// without an origin, otherwise one "key: value" line per step and, after
+// conflicts were resolved, a summary with the ref that keeps the local
+// commits and one line per document.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(c) | Space: O(c) with asJSON, O(1) without, where c is the number
+// of conflicting documents.
+func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain.ConflictPolicy, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(syncOutput{
+		return writeJSON(out, syncOutput{
 			Remote:          result.Remote,
 			Fetched:         result.Fetched,
 			LocalHeadBefore: result.LocalHeadBefore,
@@ -96,26 +119,21 @@ func writeSyncResult(cmd *cobra.Command, result gitrepo.SyncResult, policy gitre
 	if !result.Remote {
 		return writeKV(out, ui, "Remote", ui.dim("(no origin configured)"))
 	}
-	lines := [][2]string{
-		{"Remote", "origin"},
-		{"Fetched", fmt.Sprintf("%t", result.Fetched)},
-		{"Fast-forwarded", fmt.Sprintf("%t", result.FastForwarded)},
-		{"Replayed", fmt.Sprintf("%d commit(s)", result.Replayed)},
-		{"Pushed", fmt.Sprintf("%t", result.Pushed)},
-	}
+	rows := make([][2]string, 0, 7)
+	rows = append(rows,
+		[2]string{"Remote", "origin"},
+		[2]string{"Fetched", strconv.FormatBool(result.Fetched)},
+		[2]string{"Fast-forwarded", strconv.FormatBool(result.FastForwarded)},
+		[2]string{"Replayed", fmt.Sprintf("%d commit(s)", result.Replayed)},
+		[2]string{"Pushed", strconv.FormatBool(result.Pushed)})
 	if result.LocalHead != "" {
-		lines = append(lines, [2]string{"Head", result.LocalHead})
+		rows = append(rows, [2]string{"Head", result.LocalHead})
 	}
-	for _, line := range lines {
-		if err := writeKV(out, ui, line[0], line[1]); err != nil {
-			return err
-		}
+	if len(result.Conflicts) > 0 {
+		summary := fmt.Sprintf("%d resolved with %s (local commits kept at %s)", len(result.Conflicts), result.Resolution, result.ConflictsRef)
+		rows = append(rows, [2]string{"Conflicts", ui.warn(summary)})
 	}
-	if len(result.Conflicts) == 0 {
-		return nil
-	}
-	summary := fmt.Sprintf("%d resolved with %s (local commits kept at %s)", len(result.Conflicts), result.Resolution, result.ConflictsRef)
-	if err := writeKV(out, ui, "Conflicts", ui.warn(summary)); err != nil {
+	if err := writeRows(out, ui, rows); err != nil {
 		return err
 	}
 	for _, conflict := range result.Conflicts {

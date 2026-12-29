@@ -10,57 +10,44 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-type revertStore struct {
-	headHash  string
-	headBlob  TxBlob
-	txBlobs   []TxBlob
-	putResult PutResult
-	received  TxWrite
-}
-
-func (r *revertStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
-	return r.headHash, nil
-}
-
-func (r *revertStore) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (TxBlob, error) {
-	return r.headBlob, nil
-}
-
-func (r *revertStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]TxBlob, error) {
-	return r.txBlobs, nil
-}
-
-func (r *revertStore) PutTx(ctx context.Context, write TxWrite) (PutResult, error) {
-	r.received = write
-	return r.putResult, nil
-}
-
+// passCanonicalizer returns its input unchanged, so the document a revert
+// restores reaches the store as the replay produced it.
 type passCanonicalizer struct{}
 
+// Canonicalize returns input as it is.
 func (passCanonicalizer) Canonicalize(ctx context.Context, input []byte) ([]byte, error) {
 	return input, nil
 }
 
+// dataHasher hashes bytes to "hash:" followed by the bytes themselves, so a
+// test writes the parent links of its fake blobs by hand.
 type dataHasher struct{}
 
+// SumHex returns "hash:" and data.
 func (dataHasher) SumHex(data []byte) string {
 	return "hash:" + string(data)
 }
 
+// TestRevertRequiresReference checks that a revert that names neither a tx
+// id nor a tx hash fails with ErrTxReferenceRequired.
 func TestRevertRequiresReference(t *testing.T) {
-	store := &revertStore{}
-	service := NewRevertService(store, store, passCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, nil, dataHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	store := &fakeStore{}
+	service := NewRevertService("repo", store, store, passCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, nil, dataHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	_, err := service.Revert(context.Background(), "repo", "users", "u1", RevertOptions{})
+	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{})
 	if !errors.Is(err, ErrTxReferenceRequired) {
 		t.Fatalf("expected ErrTxReferenceRequired, got %v", err)
 	}
 }
 
+// TestRevertUsesTargetSnapshot checks that a revert to the first of two
+// transactions writes a put of that transaction's document, not of the
+// current one. The service has no patcher: the target is a snapshot, so
+// nothing is replayed on top of it.
 func TestRevertUsesTargetSnapshot(t *testing.T) {
-	store := &revertStore{
-		headHash: "hash:tx2",
-		txBlobs: []TxBlob{
+	store := &fakeStore{
+		head: "hash:tx2",
+		txs: []TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
 		},
@@ -90,9 +77,9 @@ func TestRevertUsesTargetSnapshot(t *testing.T) {
 	clock := fakeClock{now: time.Unix(1, 0).UTC()}
 	idGen := fakeIDGen{id: "01HREV"}
 
-	service := NewRevertService(store, store, passCanonicalizer{}, encoder, decoder, nil, dataHasher{}, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewRevertService("repo", store, store, passCanonicalizer{}, encoder, decoder, nil, dataHasher{}, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	_, err := service.Revert(context.Background(), "repo", "users", "u1", RevertOptions{TxID: "tx1"})
+	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{TxID: "tx1"})
 	if err != nil {
 		t.Fatalf("expected revert to succeed: %v", err)
 	}

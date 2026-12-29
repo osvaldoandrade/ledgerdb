@@ -17,75 +17,83 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Scenario (d): a writer racing fetch/sync in the same repository never loses
-// an acknowledged write. The first two tests land a write from an independent
-// handle (another process) exactly between the fetch/sync decision and its
-// compare-and-swap of main; the stress tests let the operations race freely.
+// The tests of this file check that a writer racing fetch/sync in the same
+// repository never loses an acknowledged write. The first two tests land a
+// write from an independent handle (another process) exactly between the
+// fetch/sync decision and its compare-and-swap of main; the stress tests let
+// the operations race freely.
 
+// TestFetchFastForwardRacingLocalWrite lands a local write, through an
+// independent handle, at the moment Fetch is about to fast-forward main (the
+// runtime's beforeMainMove hook): the fast-forward must not drop the write,
+// which still reads afterwards, and a later sync carries it to the other
+// clone.
 func TestFetchFastForwardRacingLocalWrite(t *testing.T) {
 	syncTestRequireGit(t)
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
-	store := NewStore()
-	_, a, b := syncTestSeededPair(t, store)
-	syncTestPut(t, store, b, "users", "from-b", `{"v":1}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	_, a, b := syncTestSeededPair(t, StoreOptions{})
+	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 
 	var raced string
-	beforeMainMoveHook = func() {
+	testRuntime.hooks.beforeMainMove = func() {
 		if raced == "" {
-			raced = syncTestPut(t, store, a, "users", "raced", `{"v":1}`)
+			raced = syncTestPut(t, a, "users", "raced", `{"v":1}`)
 		}
 	}
-	t.Cleanup(func() { beforeMainMoveHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforeMainMove = nil })
 
-	if err := store.Fetch(ctx, a); err != nil {
+	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
 	if raced == "" {
 		t.Fatal("fetch did not try to fast-forward")
 	}
-	if got := syncTestDocHead(t, store, a, "users", "raced"); got != raced {
+	if got := charHead(t, a, "raced"); got != raced {
 		t.Fatalf("write that raced the fast-forward was lost (head %q)", got)
 	}
 
-	beforeMainMoveHook = nil
-	if _, err := store.Sync(ctx, a, SyncOptions{}); err != nil {
+	testRuntime.hooks.beforeMainMove = nil
+	if _, err := a.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
-	if !syncTestVerifyChains(t, b).txs[raced] {
-		if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if !syncTestVerifyChains(t, b.repoPath).txs[raced] {
+		if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 			t.Fatalf("sync b: %v", err)
 		}
 	}
-	if !syncTestVerifyChains(t, b).txs[raced] {
+	if !syncTestVerifyChains(t, b.repoPath).txs[raced] {
 		t.Fatal("raced write did not reach the other clone")
 	}
 }
 
+// TestSyncReplayRacingLocalWrite lands a local write, through an independent
+// handle, just before a sync moves main to its replayed history: the sync
+// must notice that main moved, take another pass (Attempts ≥ 2) and publish
+// both the replayed and the raced transaction.
 func TestSyncReplayRacingLocalWrite(t *testing.T) {
 	syncTestRequireGit(t)
 	simulateIndependentProcesses(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, b := syncTestSeededPair(t, store)
-	syncTestPut(t, store, b, "users", "from-b", `{"v":1}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
-	first := syncTestPut(t, store, a, "users", "first", `{"v":1}`)
+	first := syncTestPut(t, a, "users", "first", `{"v":1}`)
 
 	var raced string
-	beforeMainMoveHook = func() {
+	testRuntime.hooks.beforeMainMove = func() {
 		if raced == "" {
-			raced = syncTestPut(t, store, a, "users", "raced", `{"v":1}`)
+			raced = syncTestPut(t, a, "users", "raced", `{"v":1}`)
 		}
 	}
-	t.Cleanup(func() { beforeMainMoveHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforeMainMove = nil })
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := a.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -105,7 +113,7 @@ func TestSyncReplayRacingLocalWrite(t *testing.T) {
 // with fetch and sync.
 func TestSyncConcurrentWritersKeepEveryAcknowledgedWrite(t *testing.T) {
 	syncTestRequireGit(t)
-	runConcurrentSyncScenario(t, NewStore())
+	runConcurrentSyncScenario(t, StoreOptions{})
 }
 
 // TestSyncConcurrentIndependentProcessesKeepEveryAcknowledgedWrite runs the
@@ -115,42 +123,57 @@ func TestSyncConcurrentIndependentProcessesKeepEveryAcknowledgedWrite(t *testing
 	syncTestRequireGit(t)
 	requireLockfileRefProtocol(t)
 	simulateIndependentProcesses(t)
-	runConcurrentSyncScenario(t, NewStore())
+	runConcurrentSyncScenario(t, StoreOptions{})
 }
 
-// requireLockfileRefProtocol skips the free-running cross-process stress while
-// PutTx still moves main with go-git's in-place CheckAndSetReference (finding
-// B4): that protocol does not exclude git's lockfile protocol used by
-// updateRefCAS, so a write by another process can land inside the instant in
-// which updateRefCAS replaces the ref file. Once PutTx uses updateRefCAS every
-// writer of main takes the same lock; updateRefCAS also writes a reflog,
-// which is how the switch is detected here.
+// requireLockfileRefProtocol skips the free-running cross-process stress
+// unless PutTx moves main with git's lockfile protocol, the one fetch and
+// sync use (updateRefCAS; PutTx goes through its first steps,
+// beginRefUpdate). Independent processes exclude each other on main only
+// when all of them take that lock; otherwise a write can land inside the
+// instant in which another process replaces the ref file. The protocol also
+// writes a reflog, which is how it is detected here, on a probe repository.
+// PutTx has used it since it stopped moving main with go-git's in-place
+// compare-and-swap, so the skip does not fire at this commit; the reflog of
+// main a write leaves is pinned by
+// TestCharacterizationWriteLeavesExactRepository.
+//
+// Time: O(1) | Space: O(1): one repository and one write.
 func requireLockfileRefProtocol(t *testing.T) {
 	t.Helper()
-	store := NewStore()
-	dir := syncTestRepo(t, store, "")
-	syncTestPut(t, store, dir, "probe", "p1", `{"v":1}`)
-	if _, err := os.Stat(filepath.Join(dir, "logs", "refs", "heads", "main")); err != nil {
-		t.Skip("PutTx does not move refs/heads/main with updateRefCAS yet (finding B4); free-running cross-process stress needs a shared ref lock")
+	store := syncTestRepo(t, StoreOptions{}, "")
+	syncTestPut(t, store, "probe", "p1", `{"v":1}`)
+	if _, err := os.Stat(filepath.Join(store.repoPath, "logs", "refs", "heads", "main")); err != nil {
+		t.Skip("PutTx does not move refs/heads/main with updateRefCAS; free-running cross-process stress needs a shared ref lock")
 	}
 }
 
+// syncAckedWrites records every write a scenario had acknowledged: label by
+// tx hash, the label naming the repository and the document for the failure
+// message. Safe for concurrent use: add takes mu.
 type syncAckedWrites struct {
 	mu  sync.Mutex
 	txs map[string]string
 }
 
+// add records the acknowledged write tx under label, holding a.mu.
 func (a *syncAckedWrites) add(tx, label string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.txs[tx] = label
 }
 
-// syncTestWriteAcked retries writes that lost a race on the stream head:
-// those were never acknowledged, so retrying them is what a client does.
-func syncTestWriteAcked(store *Store, repo string, tx domain.Transaction) (string, error) {
+// syncTestWriteAcked writes tx through store, into the repository it is
+// bound to, and retries writes that lost a race on the stream head:
+// those were never acknowledged, so retrying them is what a client does. It
+// gives up after 21 attempts, or at once on any other error, and returns
+// the last result. Safe to call from any goroutine, like syncTestWriteTx.
+//
+// Time: O(a·w) | Space: O(w), where a ≤ 21 is the number of attempts and w
+// the cost of one syncTestWriteTx.
+func syncTestWriteAcked(store *Store, tx domain.Transaction) (string, error) {
 	for attempt := 0; ; attempt++ {
-		hash, err := syncTestWriteTx(store, repo, tx)
+		hash, err := syncTestWriteTx(store, tx)
 		if err == nil || attempt == 20 || !errors.Is(err, domain.ErrHeadChanged) {
 			return hash, err
 		}
@@ -162,22 +185,31 @@ func syncTestWriteAcked(store *Store, repo string, tx domain.Transaction) (strin
 func syncTestRetryable(err error) bool {
 	return errors.Is(err, domain.ErrRemoteChanged) ||
 		errors.Is(err, storage.ErrReferenceHasChanged) ||
-		errors.Is(err, ErrRepoBusy)
+		errors.Is(err, domain.ErrRepoBusy)
 }
 
-// runConcurrentSyncScenario runs rounds in which b publishes first, so a is
+// runConcurrentSyncScenario runs rounds, with stores of opts, in which b
+// publishes first, so a is
 // behind, and then a write on a, a Fetch of a (which wants to fast-forward
 // it) and a Sync of a start together. Whatever order they land in, no
-// acknowledged write may be lost.
-func runConcurrentSyncScenario(t *testing.T, store *Store) {
+// acknowledged write may be lost: after final syncs the three repositories
+// converge, the remote holds every acknowledged transaction in valid chains,
+// and git fsck finds every object. It owns the three goroutines of a round
+// and waits for them before it checks their errors; a sync that gives up
+// with a retryable error is allowed.
+//
+// Time: O(n·s) | Space: O(H), where n is the number of rounds (6), s the
+// cost of a round's writes, fetch and syncs, and H the size of the history
+// the final checks read.
+func runConcurrentSyncScenario(t *testing.T, opts StoreOptions) {
 	ctx := context.Background()
-	remote, a, b := syncTestSeededPair(t, store)
+	remote, a, b := syncTestSeededPair(t, opts)
 
 	const rounds = 6
 	acked := &syncAckedWrites{txs: map[string]string{}}
 	for round := 0; round < rounds; round++ {
 		bDoc := fmt.Sprintf("b-%d", round)
-		bTx, err := syncTestWriteAcked(store, b, domain.Transaction{
+		bTx, err := syncTestWriteAcked(b, domain.Transaction{
 			Collection: "users", DocID: bDoc, Op: domain.TxOpPut,
 			Snapshot: []byte(fmt.Sprintf(`{"round":%d}`, round)),
 		})
@@ -185,7 +217,7 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 			t.Fatalf("round %d: write on b: %v", round, err)
 		}
 		acked.add(bTx, "b:"+bDoc)
-		if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+		if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 			t.Fatalf("round %d: sync b: %v", round, err)
 		}
 
@@ -200,7 +232,7 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 			// after the fast-forward.
 			time.Sleep(time.Duration(rand.IntN(80)) * time.Millisecond)
 			for _, docID := range []string{fmt.Sprintf("a-%d", round), "a-hot"} {
-				tx, err := syncTestWriteAcked(store, a, domain.Transaction{
+				tx, err := syncTestWriteAcked(a, domain.Transaction{
 					Collection: "users", DocID: docID, Op: domain.TxOpPut,
 					Snapshot: []byte(fmt.Sprintf(`{"round":%d}`, round)),
 				})
@@ -214,14 +246,14 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if err := store.Fetch(ctx, a); err != nil {
+			if err := a.Fetch(ctx); err != nil {
 				errs <- fmt.Errorf("fetch a: %w", err)
 			}
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
-			if _, err := store.Sync(ctx, a, SyncOptions{}); err != nil && !syncTestRetryable(err) {
+			if _, err := a.Sync(ctx, domain.SyncOptions{}); err != nil && !syncTestRetryable(err) {
 				errs <- fmt.Errorf("sync a: %w", err)
 			}
 		}()
@@ -233,14 +265,14 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 		}
 	}
 
-	for _, repo := range []string{a, b, a} {
-		if _, err := store.Sync(ctx, repo, SyncOptions{}); err != nil {
-			t.Fatalf("final sync of %s: %v", repo, err)
+	for _, repo := range []*Store{a, b, a} {
+		if _, err := repo.Sync(ctx, domain.SyncOptions{}); err != nil {
+			t.Fatalf("final sync of %s: %v", repo.repoPath, err)
 		}
 	}
 	tip := syncTestMain(t, remote)
-	if syncTestMain(t, a) != tip || syncTestMain(t, b) != tip {
-		t.Fatalf("repositories did not converge: a=%s b=%s remote=%s", syncTestMain(t, a), syncTestMain(t, b), tip)
+	if syncTestMain(t, a.repoPath) != tip || syncTestMain(t, b.repoPath) != tip {
+		t.Fatalf("repositories did not converge: a=%s b=%s remote=%s", syncTestMain(t, a.repoPath), syncTestMain(t, b.repoPath), tip)
 	}
 
 	onRemote := syncTestVerifyChains(t, remote)
@@ -252,7 +284,7 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 	if got := len(onRemote.chains["users/a-hot"]); got != rounds {
 		t.Errorf("a-hot chain has %d txs, want %d", got, rounds)
 	}
-	for _, repo := range []string{remote, a, b} {
+	for _, repo := range []string{remote, a.repoPath, b.repoPath} {
 		if out, err := exec.Command("git", "-C", repo, "fsck", "--connectivity-only").CombinedOutput(); err != nil {
 			t.Errorf("git fsck %s: %v\n%s", repo, err, out)
 		}
@@ -260,7 +292,7 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 
 	// Ref moves made by sync/fetch are in a's reflog; log how often each path
 	// ran so a run where nothing raced is visible.
-	if reflog, err := os.ReadFile(filepath.Join(a, "logs", "refs", "heads", "main")); err == nil {
+	if reflog, err := os.ReadFile(filepath.Join(a.repoPath, "logs", "refs", "heads", "main")); err == nil {
 		t.Logf("a: %d fetch fast-forwards, %d sync fast-forwards, %d replays",
 			strings.Count(string(reflog), "ledgerdb fetch: fast-forward"),
 			strings.Count(string(reflog), "ledgerdb sync: fast-forward"),
@@ -269,7 +301,9 @@ func runConcurrentSyncScenario(t *testing.T, store *Store) {
 }
 
 // syncPackTestRepo builds packs holding commits a ledger repository does not have
-// yet and publishes them file by file, the way fetches write them.
+// yet and publishes them file by file, the way fetches write them; store is
+// bound to repo. It belongs to one test and is used from the test's
+// goroutine.
 type syncPackTestRepo struct {
 	t       *testing.T
 	store   *Store
@@ -278,12 +312,17 @@ type syncPackTestRepo struct {
 	staging string
 }
 
+// newSyncPackTestRepo creates a repository holding one document (users/u1)
+// and a staging directory for packs; it skips the test when git is missing
+// (syncTestRequireGit, which also sets the environment of git).
+//
+// Time: O(1) | Space: O(1): one repository and one write.
 func newSyncPackTestRepo(t *testing.T) *syncPackTestRepo {
 	t.Helper()
 	syncTestRequireGit(t)
-	store := NewStore()
-	repo := syncTestRepo(t, store, "")
-	syncTestPut(t, store, repo, "users", "u1", `{"v":1}`)
+	store := syncTestRepo(t, StoreOptions{}, "")
+	repo := store.repoPath
+	syncTestPut(t, store, "users", "u1", `{"v":1}`)
 	packDir := filepath.Join(repo, "objects", "pack")
 	if err := os.MkdirAll(packDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -291,13 +330,18 @@ func newSyncPackTestRepo(t *testing.T) *syncPackTestRepo {
 	return &syncPackTestRepo{t: t, store: store, repo: repo, packDir: packDir, staging: t.TempDir()}
 }
 
-// newPack returns the name of a staged pack and the commit it holds.
+// newPack returns the name of a staged pack and the commit it holds: the
+// history of a new repository with one put of users/docID, packed by git
+// pack-objects into the staging directory. A failure fails the test.
+//
+// Time: O(1) | Space: O(1): one repository, one write and one git process
+// over a history of one commit.
 func (p *syncPackTestRepo) newPack(docID string) (string, string) {
 	p.t.Helper()
-	donor := syncTestRepo(p.t, p.store, "")
-	syncTestPut(p.t, p.store, donor, "users", docID, `{"v":2}`)
-	tip := syncTestMain(p.t, donor).String()
-	cmd := exec.Command("git", "-C", donor, "pack-objects", "--revs", filepath.Join(p.staging, "pack"))
+	donor := syncTestRepo(p.t, p.store.options, "")
+	syncTestPut(p.t, donor, "users", docID, `{"v":2}`)
+	tip := syncTestMain(p.t, donor.repoPath).String()
+	cmd := exec.Command("git", "-C", donor.repoPath, "pack-objects", "--revs", filepath.Join(p.staging, "pack"))
 	cmd.Stdin = strings.NewReader(tip + "\n")
 	out, err := cmd.Output()
 	if err != nil {
@@ -306,6 +350,11 @@ func (p *syncPackTestRepo) newPack(docID string) (string, string) {
 	return "pack-" + strings.TrimSpace(string(out)), tip
 }
 
+// publish copies the staged file name+ext (".idx" or ".pack") into
+// objects/pack of the repository, one step of what a fetch does; a failure
+// fails the test.
+//
+// Time: O(s) | Space: O(s), where s is the size of the file.
 func (p *syncPackTestRepo) publish(name, ext string) {
 	p.t.Helper()
 	data, err := os.ReadFile(filepath.Join(p.staging, name+ext))
@@ -317,8 +366,12 @@ func (p *syncPackTestRepo) publish(name, ext string) {
 	}
 }
 
+// readCommit looks commit hash up through the cached handle of the store
+// (CommitsInRange up to it) and returns the error, nil when it was found.
+//
+// Time: O(h) | Space: O(h), where h is the number of commits up to hash.
 func (p *syncPackTestRepo) readCommit(hash string) error {
-	_, err := p.store.CommitsInRange(context.Background(), p.repo, "", hash)
+	_, err := p.store.CommitsInRange(context.Background(), "", hash)
 	return err
 }
 

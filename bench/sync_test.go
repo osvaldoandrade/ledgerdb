@@ -14,7 +14,12 @@ import (
 const indexCorpusSize = 1_000
 
 // openIndexedClient opens an SDK client on repoPath with its SQLite sidecar
-// at dbPath (state mode). The caller closes it.
+// at dbPath (state mode, fast pragmas, no fetch). The caller closes it. It
+// fails the benchmark with tb.Fatalf when New fails, or when OpenIndex does,
+// after closing the client.
+//
+// Time: O(1) | Space: O(1): New reads db.yaml, and OpenIndex opens or
+// creates the database.
 func openIndexedClient(tb testing.TB, repoPath, dbPath string) *ledgerdbsdk.Client {
 	tb.Helper()
 	client, err := ledgerdbsdk.New(ledgerdbsdk.Config{
@@ -43,7 +48,9 @@ func openIndexedClient(tb testing.TB, repoPath, dbPath string) *ledgerdbsdk.Clie
 // BenchmarkIndexSync measures the SQLite sidecar. "full" builds it from
 // scratch for a 1,000-document repository, as after a clone or a reset.
 // "incremental" brings it up to date after one write, the steady state of a
-// sidecar that follows its repository.
+// sidecar that follows its repository. Only the syncs are timed. The
+// performance gate compares both (bench/gate.conf: full at 10 iterations,
+// incremental at 200), on the hot path of index sync.
 func BenchmarkIndexSync(b *testing.B) {
 	b.Run("full", func(b *testing.B) {
 		repo := sharedRepo(b, ledgerdbsdk.StreamLayoutSharded, indexCorpusSize)

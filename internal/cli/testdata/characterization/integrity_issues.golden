@@ -1,0 +1,173 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== integrity verify --fail-on-issues on a healthy repository
+$ ledgerdb --repo <repo> integrity verify --fail-on-issues
+exit: 0
+stdout:
+  Integrity [========================] 1/1$
+  OK: 1 stream(s) verified$
+
+== integrity verify reports issues and exits 0
+$ ledgerdb --repo <repo> integrity verify
+exit: 0
+stdout:
+  Integrity [============------------] 1/2$
+  Issues 2 stream(s): 1 ok, 1 issue(s)$
+  - documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab [head_read] stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb$
+
+== integrity verify --json
+$ ledgerdb --repo <repo> --json integrity verify
+exit: 0
+stdout:
+  {$
+    "streams": 2,$
+    "valid": 1,$
+    "issues": [$
+      {$
+        "stream_path": "documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab",$
+        "code": "head_read",$
+        "message": "stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb"$
+      }$
+    ]$
+  }$
+
+== integrity verify --fail-on-issues
+$ ledgerdb --repo <repo> integrity verify --fail-on-issues
+exit: 4
+stdout:
+  Integrity [============------------] 1/2$
+  Issues 2 stream(s): 1 ok, 1 issue(s)$
+  - documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab [head_read] stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb$
+stderr:
+  Error (conflict): integrity verify found 1 issue(s) in 1 stream(s)$
+
+== integrity verify --fail-on-issues --json
+$ ledgerdb --repo <repo> --json integrity verify --fail-on-issues
+exit: 4
+stdout:
+  {$
+    "streams": 2,$
+    "valid": 1,$
+    "issues": [$
+      {$
+        "stream_path": "documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab",$
+        "code": "head_read",$
+        "message": "stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb"$
+      }$
+    ]$
+  }$
+stderr:
+  {$
+    "code": 4,$
+    "kind": "conflict",$
+    "message": "integrity verify found 1 issue(s) in 1 stream(s)",$
+    "retryable": false$
+  }$
+
+== integrity verify --incremental does not advance past an issue
+$ ledgerdb --repo <repo> integrity verify --incremental
+exit: 0
+stdout:
+  Mode: incremental, all streams (no previous verification)$
+  Verified: refs/ledgerdb/verified unchanged$
+  Integrity [============------------] 1/2$
+  Issues 2 stream(s): 1 ok, 1 issue(s)$
+  - documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab [head_read] stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb$
+
+== maintenance snapshot lists the stream it cannot read
+$ ledgerdb --repo <repo> maintenance snapshot --dry-run
+exit: 0
+stdout:
+  Progress [========================] 2/2$
+  Streams: 2, Processed: 2, Snapshotted: 0, Planned: 0, Skipped: 1, Issues: 1$
+  Dry Run: true$
+  - documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab [tx_read] stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb$
+
+== backup verify of a repository with issues
+$ ledgerdb backup verify <archive>
+exit: 4
+stdout:
+  Backup: FAILED <archive>$
+  Format: v2 (2 files hashed)$
+  Bundle Hash: <sha256:2>$
+  Created At: <rfc3339nano>$
+  Written By: ledgerdb v0.0.0-characterization$
+  Integrity: 1/2 streams valid$
+  - documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab [head_read] stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb$
+stderr:
+  Error (conflict): restored repository failed integrity verification: 1 issue(s) in 2 stream(s)$
+
+== backup verify of a repository with issues, --json
+$ ledgerdb --json backup verify <archive>
+exit: 4
+stdout:
+  {$
+    "input_path": "<archive>",$
+    "valid": false,$
+    "format_version": 2,$
+    "created_at": "<rfc3339nano>",$
+    "ledgerdb_version": "v0.0.0-characterization",$
+    "bundle_hash": "<sha256:2>",$
+    "verified_files": 2,$
+    "restored_files": 1,$
+    "includes_sidecar": false,$
+    "streams": 2,$
+    "integrity_valid": 1,$
+    "issues": [$
+      {$
+        "stream_path": "documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab",$
+        "code": "head_read",$
+        "message": "stream tx missing at documents/tasks/ab/ab/DOC_abababababababababababababababababababababababababababababababab/tx/missing.txpb"$
+      }$
+    ]$
+  }$
+stderr:
+  {$
+    "code": 4,$
+    "kind": "conflict",$
+    "message": "restored repository failed integrity verification: 1 issue(s) in 2 stream(s)",$
+    "retryable": false$
+  }$
+
+== restore of a repository with issues
+$ ledgerdb restore --input <archive> --target <restored>
+exit: 4
+stderr:
+  Error (conflict): restored repository failed integrity verification: 1 issue(s) in 2 stream(s)$
+
+== restore --skip-verify of a repository with issues
+$ ledgerdb restore --input <archive> --target <restored> --skip-verify
+exit: 0
+stdout:
+  Target: <restored>$
+  Bundle Hash: <sha256:2>$
+  Format: v2 (2 files hashed)$
+  Restored Files: 1$
+  Integrity: skipped$
+  Sidecar: not restored$
+  note: SQLite sidecar not restored (it is rebuildable): run ledgerdb index sync --repo <restored> --db <path>$
+stderr:
+  warning: --skip-verify disables post-restore integrity verification$

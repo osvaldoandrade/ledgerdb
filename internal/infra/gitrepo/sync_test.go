@@ -26,7 +26,14 @@ import (
 )
 
 // syncTestRequireGit skips tests that push to a local bare remote: go-git's file
-// transport runs git-upload-pack/git-receive-pack from the system git.
+// transport runs git-upload-pack/git-receive-pack from the system git. It also
+// gives git a fixed author and committer and turns its terminal prompt off.
+// Unlike requireGit it leaves the machine's git configuration in place
+// (syncTestSSHSigning relies on a global configuration of its own). It sets
+// the variables with tb.Setenv, so the test must not be parallel.
+//
+// Time: O(d) | Space: O(1), where d is the number of directories in PATH
+// (exec.LookPath).
 func syncTestRequireGit(tb testing.TB) {
 	tb.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -40,7 +47,10 @@ func syncTestRequireGit(tb testing.TB) {
 }
 
 // syncTestRemote creates an empty bare repository whose HEAD points at main,
-// standing in for the team remote (GitHub in production).
+// standing in for the team remote (GitHub in production), in a temporary
+// directory of tb; it fails the test when git init fails.
+//
+// Time: O(1) | Space: O(1): one repository initialized.
 func syncTestRemote(tb testing.TB) string {
 	tb.Helper()
 	dir := filepath.Join(tb.TempDir(), "remote.git")
@@ -54,50 +64,71 @@ func syncTestRemote(tb testing.TB) string {
 	return dir
 }
 
-// syncTestRepo initializes a LedgerDB repository with origin set to remote.
-func syncTestRepo(tb testing.TB, store *Store, remote string) string {
+// syncTestRepo initializes a LedgerDB repository with origin set to remote,
+// in a temporary directory of tb, and returns a store of testRuntime with
+// opts bound to it; an empty remote leaves it without origin. It fails the
+// test when Init or SetRemote fails.
+//
+// Time: O(1) | Space: O(1): Init and the config write touch a fixed set of
+// files.
+func syncTestRepo(tb testing.TB, opts StoreOptions, remote string) *Store {
 	tb.Helper()
 	ctx := context.Background()
-	dir := filepath.Join(tb.TempDir(), "ledger")
-	if err := store.Init(ctx, dir); err != nil {
+	store := testRuntime.NewStore(filepath.Join(tb.TempDir(), "ledger"), opts)
+	if err := store.Init(ctx); err != nil {
 		tb.Fatalf("Init: %v", err)
 	}
 	if remote != "" {
-		if err := store.SetRemote(ctx, dir, "origin", remote); err != nil {
+		if err := store.SetRemote(ctx, "origin", remote); err != nil {
 			tb.Fatalf("SetRemote: %v", err)
 		}
 	}
-	return dir
+	return store
 }
 
-func syncTestClone(tb testing.TB, store *Store, remote string) string {
+// syncTestClone clones remote with testRuntime into a temporary directory of
+// tb (Clone also writes the db.yaml of the format it finds) and returns a
+// store with opts bound to the clone; it fails the test when the clone
+// fails.
+//
+// Time: O(R) | Space: O(R), where R is the size of what the remote holds.
+func syncTestClone(tb testing.TB, opts StoreOptions, remote string) *Store {
 	tb.Helper()
 	dir := filepath.Join(tb.TempDir(), "clone")
-	if err := store.Clone(context.Background(), remote, dir); err != nil {
+	if err := testRuntime.Clone(context.Background(), remote, dir); err != nil {
 		tb.Fatalf("Clone: %v", err)
 	}
-	return dir
+	return testRuntime.NewStore(dir, opts)
 }
 
-// syncTestSeededPair returns a remote holding one document plus two repositories
-// (a: initialized with origin, b: cloned) that both start at the remote tip.
-func syncTestSeededPair(tb testing.TB, store *Store) (remote, a, b string) {
+// syncTestSeededPair returns a remote holding one document plus the stores,
+// with opts, of two repositories (a: initialized with origin, b: cloned)
+// that both start at the remote tip. The document is users/seed, {"v":0},
+// written and pushed by a.
+//
+// Time: O(1) | Space: O(1): three repositories, one write, one push and the
+// clone of a one-document history.
+func syncTestSeededPair(tb testing.TB, opts StoreOptions) (remote string, a, b *Store) {
 	tb.Helper()
 	remote = syncTestRemote(tb)
-	a = syncTestRepo(tb, store, remote)
-	syncTestPut(tb, store, a, "users", "seed", `{"v":0}`)
-	if err := store.Push(context.Background(), a); err != nil {
+	a = syncTestRepo(tb, opts, remote)
+	syncTestPut(tb, a, "users", "seed", `{"v":0}`)
+	if err := a.Push(context.Background()); err != nil {
 		tb.Fatalf("seed push: %v", err)
 	}
-	b = syncTestClone(tb, store, remote)
+	b = syncTestClone(tb, opts, remote)
 	return remote, a, b
 }
 
-// syncTestPut writes a PUT transaction the way doc.PutService does (stream tx plus
-// state entry) and returns the stream tx hash.
-func syncTestPut(tb testing.TB, store *Store, repoPath, collection, docID, payload string) string {
+// syncTestPut writes a PUT transaction the way doc.PutService does (stream
+// tx plus state entry) into the repository store is bound to and returns
+// the stream tx hash. It is syncTestWriteTx with a payload, failing the test on error,
+// so it runs on the test's goroutine.
+//
+// Time: O(w) | Space: O(w), where w is the cost of one syncTestWriteTx.
+func syncTestPut(tb testing.TB, store *Store, collection, docID, payload string) string {
 	tb.Helper()
-	txHash, err := syncTestWriteTx(store, repoPath, domain.Transaction{
+	txHash, err := syncTestWriteTx(store, domain.Transaction{
 		Collection: collection,
 		DocID:      docID,
 		Op:         domain.TxOpPut,
@@ -109,9 +140,15 @@ func syncTestPut(tb testing.TB, store *Store, repoPath, collection, docID, paylo
 	return txHash
 }
 
-func syncTestDelete(tb testing.TB, store *Store, repoPath, collection, docID string) string {
+// syncTestDelete writes a DELETE transaction of collection/docID the same
+// way and returns the stream tx hash. It stays apart from syncTestPut because
+// the two differ in the operation and in the payload a put carries and a
+// delete has not.
+//
+// Time: O(w) | Space: O(w), where w is the cost of one syncTestWriteTx.
+func syncTestDelete(tb testing.TB, store *Store, collection, docID string) string {
 	tb.Helper()
-	txHash, err := syncTestWriteTx(store, repoPath, domain.Transaction{
+	txHash, err := syncTestWriteTx(store, domain.Transaction{
 		Collection: collection,
 		DocID:      docID,
 		Op:         domain.TxOpDelete,
@@ -122,10 +159,30 @@ func syncTestDelete(tb testing.TB, store *Store, repoPath, collection, docID str
 	return txHash
 }
 
+// syncTestTxSeq numbers what the sync tests make up: the ids of the
+// transactions of syncTestWriteTx and the offset that keeps their
+// timestamps, and so their tx file names, apart; and the commits of
+// TestRelateHistories. It is shared by the whole test binary on purpose:
+// ids and file names must not collide between the repositories of one test,
+// whose histories meet on the remote, nor between goroutines writing at
+// once. It is only ever changed with Add, so concurrent writers use it
+// safely.
 var syncTestTxSeq atomic.Int64
 
-// syncTestWriteTx is safe to call from any goroutine.
-func syncTestWriteTx(store *Store, repoPath string, tx domain.Transaction) (string, error) {
+// syncTestWriteTx writes tx to its stream (sharded layout) and its state
+// entry, in the repository store is bound to, the way doc.PutService and
+// doc.DeleteService do, and returns the stream tx hash. It fills a missing
+// TxID and Timestamp from syncTestTxSeq, chains tx to the stream head in
+// append mode (in amend mode the stream holds only its current tx), and
+// gives the state entry the same transaction without its parent, so the two
+// differ once the stream has a history.
+//
+// Errors: those of LoadStreamHead, Encode and PutTx, as they are; it returns
+// them instead of failing the test, so it is safe to call from any goroutine.
+//
+// Time: O(w) | Space: O(w), where w is the cost of one write through the
+// store (PutTx) and of the stream head it reads first.
+func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	ctx := context.Background()
 	seq := syncTestTxSeq.Add(1)
 	if tx.TxID == "" {
@@ -136,7 +193,7 @@ func syncTestWriteTx(store *Store, repoPath string, tx domain.Transaction) (stri
 	}
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 	if store.historyMode() != domain.HistoryModeAmend {
-		parent, err := store.LoadStreamHead(ctx, repoPath, streamPath)
+		parent, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil {
 			return "", err
 		}
@@ -154,7 +211,6 @@ func syncTestWriteTx(store *Store, repoPath string, tx domain.Transaction) (stri
 	}
 	txHash := hash.SHA256{}.SumHex(txBytes)
 	_, err = store.PutTx(ctx, doc.TxWrite{
-		RepoPath:     repoPath,
 		StreamPath:   streamPath,
 		TxBytes:      txBytes,
 		TxHash:       txHash,
@@ -170,38 +226,41 @@ func syncTestWriteTx(store *Store, repoPath string, tx domain.Transaction) (stri
 	return txHash, nil
 }
 
+// syncTestRef reads the ref name of repoPath from disk the way updateRefCAS
+// compares it (the loose ref, else packed-refs), and returns
+// plumbing.ZeroHash when the ref does not exist. It resolves the git
+// directory from the path alone, without a handle of the runtime's cache, so
+// reading a ref does not change which handles are open. A read error fails
+// the test.
+//
+// Time: O(r) | Space: O(1), where r is the size of packed-refs, read only
+// when the loose ref is missing or empty (see readRefValue).
 func syncTestRef(tb testing.TB, repoPath, name string) plumbing.Hash {
 	tb.Helper()
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		tb.Fatalf("resolve git dir: %v", err)
-	}
-	value, err := readRefValue(gitDir, plumbing.ReferenceName(name))
+	value, err := readRefValue(resolveGitDir(repoPath), plumbing.ReferenceName(name))
 	if err != nil {
 		tb.Fatalf("read %s: %v", name, err)
 	}
 	return value
 }
 
+// syncTestMain is syncTestRef of refs/heads/main.
+//
+// Time: O(r) | Space: O(1), as for syncTestRef.
 func syncTestMain(tb testing.TB, repoPath string) plumbing.Hash {
 	tb.Helper()
 	return syncTestRef(tb, repoPath, mainRefName)
 }
 
-func syncTestDocHead(tb testing.TB, store *Store, repoPath, collection, docID string) string {
+// syncTestSnapshot returns the state/ snapshot of a document on main of the
+// repository store is bound to (nil when deleted), and fails the test when
+// the state entry cannot be read or decoded.
+//
+// Time: O(r + x) | Space: O(x), where r is the cost of locating the state
+// entry through the store (LoadHeadTx) and x the size of its transaction.
+func syncTestSnapshot(tb testing.TB, store *Store, collection, docID string) []byte {
 	tb.Helper()
-	head, err := store.LoadStreamHead(context.Background(), repoPath, domain.StreamPath(domain.StreamLayoutSharded, collection, docID))
-	if err != nil {
-		tb.Fatalf("LoadStreamHead %s/%s: %v", collection, docID, err)
-	}
-	return head
-}
-
-// syncTestSnapshot returns the state/ snapshot of a document on main (nil when
-// deleted).
-func syncTestSnapshot(tb testing.TB, store *Store, repoPath, collection, docID string) []byte {
-	tb.Helper()
-	blob, err := store.LoadHeadTx(context.Background(), repoPath, domain.StatePath(domain.StreamLayoutSharded, collection, docID))
+	blob, err := store.LoadHeadTx(context.Background(), domain.StatePath(domain.StreamLayoutSharded, collection, docID))
 	if err != nil {
 		tb.Fatalf("LoadHeadTx state %s/%s: %v", collection, docID, err)
 	}
@@ -215,6 +274,7 @@ func syncTestSnapshot(tb testing.TB, store *Store, repoPath, collection, docID s
 	return tx.Snapshot
 }
 
+// syncChainReport is what syncTestVerifyChains found on main.
 type syncChainReport struct {
 	// chains maps "collection/doc_id" to the stream's tx hashes, head first.
 	chains map[string][]string
@@ -225,7 +285,12 @@ type syncChainReport struct {
 // syncTestVerifyChains walks every document stream on main of repoPath (a ledger or
 // the bare remote): every tx decodes, the chain from HEAD follows ParentHash
 // to a root without gaps, and no tx file is orphaned. In amend mode a stream
-// holds only its current tx.
+// holds only its current tx. It reads through a go-git handle opened for the
+// occasion, returns an empty report when main has no documents/ tree, and
+// fails the test on anything else that is wrong.
+//
+// Time: O(T + X) | Space: O(T + X), where T is the size of the trees below
+// documents/ and X the total size of the transactions, each read and decoded.
 func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 	tb.Helper()
 	repo, err := git.PlainOpen(repoPath)
@@ -274,6 +339,14 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 	return report
 }
 
+// syncTestVerifyStream checks one stream, the tree of a DOC_ directory at
+// dir: HEAD names a tx file, every tx file decodes, and the chain from HEAD
+// follows ParentHash to a root through every tx file and no other. It
+// returns the stream's "collection/doc_id" and its tx hashes, head first; a
+// missing file, a broken link, a cycle or an orphaned tx fails the test.
+//
+// Time: O(X) | Space: O(X), where X is the total size of the stream's tx
+// files.
 func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (string, []string) {
 	tb.Helper()
 	headFile, err := stream.File(domain.StreamHeadFile)
@@ -328,6 +401,9 @@ func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (strin
 	return key, chain
 }
 
+// syncTestRequireConflict returns the *domain.SyncConflictError behind err,
+// and fails the test unless there is one and err also matches
+// domain.ErrSyncConflict.
 func syncTestRequireConflict(tb testing.TB, err error) *domain.SyncConflictError {
 	tb.Helper()
 	var conflict *domain.SyncConflictError
@@ -340,6 +416,10 @@ func syncTestRequireConflict(tb testing.TB, err error) *domain.SyncConflictError
 	return conflict
 }
 
+// syncTestConflictLabels returns the labels of conflicts ("collection/doc_id",
+// or the path of a conflict outside documents/), sorted.
+//
+// Time: O(n·log n) | Space: O(n), where n is len(conflicts).
 func syncTestConflictLabels(conflicts []domain.SyncConflict) []string {
 	labels := make([]string, 0, len(conflicts))
 	for _, c := range conflicts {
@@ -349,121 +429,132 @@ func syncTestConflictLabels(conflicts []domain.SyncConflict) []string {
 	return labels
 }
 
-// TestFetchKeepsUnpublishedLocalCommits reproduces finding B1: Fetch used
-// "+refs/heads/*:refs/heads/*", so fetching while a local commit was not yet
-// pushed force-overwrote refs/heads/main and silently dropped the commit.
+// TestFetchKeepsUnpublishedLocalCommits reproduces a data loss Fetch once
+// caused: it used "+refs/heads/*:refs/heads/*", so fetching while a local
+// commit was not yet pushed force-overwrote refs/heads/main and silently
+// dropped the commit. Now a fetch moves only refs/remotes/origin/main when
+// the histories diverged, and the local commit and its document stay.
 func TestFetchKeepsUnpublishedLocalCommits(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	_, a, b := syncTestSeededPair(t, store)
+	_, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	syncTestPut(t, store, b, "users", "from-b", `{"v":1}`)
-	if err := store.Push(ctx, b); err != nil {
+	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
+	if err := b.Push(ctx); err != nil {
 		t.Fatalf("push from b: %v", err)
 	}
-	remoteTip := syncTestMain(t, b)
+	remoteTip := syncTestMain(t, b.repoPath)
 
-	localTx := syncTestPut(t, store, a, "users", "from-a", `{"v":2}`)
-	localTip := syncTestMain(t, a)
+	localTx := syncTestPut(t, a, "users", "from-a", `{"v":2}`)
+	localTip := syncTestMain(t, a.repoPath)
 
-	if err := store.Fetch(ctx, a); err != nil {
+	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
 
-	if got := syncTestMain(t, a); got != localTip {
+	if got := syncTestMain(t, a.repoPath); got != localTip {
 		t.Fatalf("Fetch moved local main from %s to %s: the unpublished local commit was discarded", localTip, got)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "from-a"); got != localTx {
+	if got := charHead(t, a, "from-a"); got != localTx {
 		t.Fatalf("local document head = %q, want %q", got, localTx)
 	}
-	if got := syncTestRef(t, a, remoteMainRefName); got != remoteTip {
+	if got := syncTestRef(t, a.repoPath, remoteMainRefName); got != remoteTip {
 		t.Fatalf("refs/remotes/origin/main = %s, want remote tip %s", got, remoteTip)
 	}
 }
 
+// TestFetchFastForwardsWhenLocalIsBehind checks that Fetch moves main to the
+// remote tip when the local repository has nothing of its own, so a document
+// another clone published reads locally.
 func TestFetchFastForwardsWhenLocalIsBehind(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	_, a, b := syncTestSeededPair(t, store)
+	_, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	bTx := syncTestPut(t, store, b, "users", "from-b", `{"v":1}`)
-	if err := store.Push(ctx, b); err != nil {
+	bTx := syncTestPut(t, b, "users", "from-b", `{"v":1}`)
+	if err := b.Push(ctx); err != nil {
 		t.Fatalf("push from b: %v", err)
 	}
 
-	if err := store.Fetch(ctx, a); err != nil {
+	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if got, want := syncTestMain(t, a), syncTestMain(t, b); got != want {
+	if got, want := syncTestMain(t, a.repoPath), syncTestMain(t, b.repoPath); got != want {
 		t.Fatalf("local main = %s, want fast-forward to %s", got, want)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "from-b"); got != bTx {
+	if got := charHead(t, a, "from-b"); got != bTx {
 		t.Fatalf("fetched document head = %q, want %q", got, bTx)
 	}
 }
 
+// TestFetchCreatesMissingMain checks that Fetch into a repository that has
+// origin but no main yet (never written) creates main at the remote tip.
 func TestFetchCreatesMissingMain(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, _ := syncTestSeededPair(t, store)
+	remote, a, _ := syncTestSeededPair(t, StoreOptions{})
 
-	fresh := syncTestRepo(t, store, remote)
-	if err := store.Fetch(ctx, fresh); err != nil {
+	fresh := syncTestRepo(t, StoreOptions{}, remote)
+	if err := fresh.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if got, want := syncTestMain(t, fresh), syncTestMain(t, a); got != want {
+	if got, want := syncTestMain(t, fresh.repoPath), syncTestMain(t, a.repoPath); got != want {
 		t.Fatalf("main = %s, want %s", got, want)
 	}
 }
 
+// TestFetchLeavesLocalAheadUntouched checks that Fetch leaves main alone when
+// the local repository is ahead of the remote: only a sync or a push
+// publishes local commits.
 func TestFetchLeavesLocalAheadUntouched(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	_, a, _ := syncTestSeededPair(t, store)
+	_, a, _ := syncTestSeededPair(t, StoreOptions{})
 
-	syncTestPut(t, store, a, "users", "local", `{"v":1}`)
-	localTip := syncTestMain(t, a)
-	if err := store.Fetch(ctx, a); err != nil {
+	syncTestPut(t, a, "users", "local", `{"v":1}`)
+	localTip := syncTestMain(t, a.repoPath)
+	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if got := syncTestMain(t, a); got != localTip {
+	if got := syncTestMain(t, a.repoPath); got != localTip {
 		t.Fatalf("main moved from %s to %s", localTip, got)
 	}
 }
 
+// TestFetchWithoutOriginOrRemoteMain checks that Fetch does nothing, without
+// error, for a repository without origin and for one whose origin has no
+// main yet (an empty remote): main stays where it was in both.
 func TestFetchWithoutOriginOrRemoteMain(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
 
-	local := syncTestRepo(t, store, "")
-	syncTestPut(t, store, local, "users", "u1", `{"v":1}`)
-	tip := syncTestMain(t, local)
-	if err := store.Fetch(ctx, local); err != nil {
+	local := syncTestRepo(t, StoreOptions{}, "")
+	syncTestPut(t, local, "users", "u1", `{"v":1}`)
+	tip := syncTestMain(t, local.repoPath)
+	if err := local.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch without origin: %v", err)
 	}
 
 	empty := syncTestRemote(t)
-	withEmptyRemote := syncTestRepo(t, store, empty)
-	syncTestPut(t, store, withEmptyRemote, "users", "u1", `{"v":1}`)
-	emptyTip := syncTestMain(t, withEmptyRemote)
-	if err := store.Fetch(ctx, withEmptyRemote); err != nil {
+	withEmptyRemote := syncTestRepo(t, StoreOptions{}, empty)
+	syncTestPut(t, withEmptyRemote, "users", "u1", `{"v":1}`)
+	emptyTip := syncTestMain(t, withEmptyRemote.repoPath)
+	if err := withEmptyRemote.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch from empty remote: %v", err)
 	}
-	if syncTestMain(t, local) != tip || syncTestMain(t, withEmptyRemote) != emptyTip {
+	if syncTestMain(t, local.repoPath) != tip || syncTestMain(t, withEmptyRemote.repoPath) != emptyTip {
 		t.Fatal("Fetch moved main without a remote main")
 	}
 }
 
+// TestSyncWithoutOrigin checks that Sync of a repository without origin
+// succeeds and reports that it found no remote, fetched nothing and pushed
+// nothing. It needs no git program.
 func TestSyncWithoutOrigin(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	store := NewStore()
-	local := syncTestRepo(t, store, "")
-	result, err := store.Sync(ctx, local, SyncOptions{})
+	local := syncTestRepo(t, StoreOptions{}, "")
+	result, err := local.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -472,55 +563,62 @@ func TestSyncWithoutOrigin(t *testing.T) {
 	}
 }
 
+// TestSyncRejectsUnknownConflictPolicy checks that an unknown conflict
+// policy fails with domain.ErrInvalidConflictPolicy before the path is
+// looked at: the directory here is not even a repository.
 func TestSyncRejectsUnknownConflictPolicy(t *testing.T) {
-	_, err := NewStore().Sync(context.Background(), t.TempDir(), SyncOptions{OnConflict: "mine"})
+	t.Parallel()
+	_, err := NewStore(t.TempDir()).Sync(context.Background(), domain.SyncOptions{OnConflict: "mine"})
 	if !errors.Is(err, domain.ErrInvalidConflictPolicy) {
 		t.Fatalf("expected ErrInvalidConflictPolicy, got %v", err)
 	}
 }
 
+// TestSyncPublishesToEmptyRemote checks the first sync of a repository whose
+// remote is empty: it pushes main, the remote then holds the transaction in
+// an intact chain, and refs/remotes/origin/main records the push.
 func TestSyncPublishesToEmptyRemote(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
 	remote := syncTestRemote(t)
-	a := syncTestRepo(t, store, remote)
-	txHash := syncTestPut(t, store, a, "users", "u1", `{"v":1}`)
+	a := syncTestRepo(t, StoreOptions{}, remote)
+	txHash := syncTestPut(t, a, "users", "u1", `{"v":1}`)
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := a.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	if !result.Remote || !result.Pushed {
 		t.Fatalf("expected a push, got %+v", result)
 	}
-	if got, want := syncTestMain(t, remote), syncTestMain(t, a); got != want {
+	if got, want := syncTestMain(t, remote), syncTestMain(t, a.repoPath); got != want {
 		t.Fatalf("remote main = %s, want %s", got, want)
 	}
 	if !syncTestVerifyChains(t, remote).txs[txHash] {
 		t.Fatal("pushed tx missing on remote")
 	}
-	if got := syncTestRef(t, a, remoteMainRefName); got != syncTestMain(t, a) {
-		t.Fatalf("tracking ref = %s after push, want %s", got, syncTestMain(t, a))
+	if got := syncTestRef(t, a.repoPath, remoteMainRefName); got != syncTestMain(t, a.repoPath) {
+		t.Fatalf("tracking ref = %s after push, want %s", got, syncTestMain(t, a.repoPath))
 	}
 }
 
-// TestSyncTwoWritersOnDifferentDocs is scenario (b): two clones write
-// different documents; both syncs succeed, every tx reaches the remote, the
-// replayed txs keep their bytes (same hashes) and all chains stay valid.
+// TestSyncTwoWritersOnDifferentDocs has two clones write different documents
+// (one of them also deletes the seed): both syncs succeed, every tx reaches
+// the remote, the replayed txs keep their bytes (same hashes), the clones
+// converge on the remote tip, and the chains and the remote's objects (git
+// fsck) stay valid.
 func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, b := syncTestSeededPair(t, store)
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	aFirst := syncTestPut(t, store, a, "users", "alice", `{"name":"alice"}`)
-	aSecond := syncTestPut(t, store, a, "users", "alice", `{"name":"alice","v":2}`)
-	aOrder := syncTestPut(t, store, a, "orders", "o-1", `{"total":10}`)
-	bTx := syncTestPut(t, store, b, "users", "bob", `{"name":"bob"}`)
-	bDelete := syncTestDelete(t, store, b, "users", "seed")
+	aFirst := syncTestPut(t, a, "users", "alice", `{"name":"alice"}`)
+	aSecond := syncTestPut(t, a, "users", "alice", `{"name":"alice","v":2}`)
+	aOrder := syncTestPut(t, a, "orders", "o-1", `{"total":10}`)
+	bTx := syncTestPut(t, b, "users", "bob", `{"name":"bob"}`)
+	bDelete := syncTestDelete(t, b, "users", "seed")
 
-	resultB, err := store.Sync(ctx, b, SyncOptions{})
+	resultB, err := b.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
@@ -528,7 +626,7 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 		t.Fatalf("b should push without replay: %+v", resultB)
 	}
 
-	resultA, err := store.Sync(ctx, a, SyncOptions{})
+	resultA, err := a.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
@@ -536,12 +634,12 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 		t.Fatalf("a should replay its 3 commits and push: %+v", resultA)
 	}
 
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("second sync b: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote)
-	if syncTestMain(t, a) != remoteTip || syncTestMain(t, b) != remoteTip {
-		t.Fatalf("clones did not converge: a=%s b=%s remote=%s", syncTestMain(t, a), syncTestMain(t, b), remoteTip)
+	if syncTestMain(t, a.repoPath) != remoteTip || syncTestMain(t, b.repoPath) != remoteTip {
+		t.Fatalf("clones did not converge: a=%s b=%s remote=%s", syncTestMain(t, a.repoPath), syncTestMain(t, b.repoPath), remoteTip)
 	}
 
 	report := syncTestVerifyChains(t, remote)
@@ -553,10 +651,10 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	if got := report.chains["users/alice"]; len(got) != 2 || got[0] != aSecond || got[1] != aFirst {
 		t.Fatalf("alice chain = %v, want [%s %s]", got, aSecond, aFirst)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "alice"); got != aSecond {
+	if got := charHead(t, a, "alice"); got != aSecond {
 		t.Fatalf("replayed head changed bytes: %s != %s", got, aSecond)
 	}
-	if syncTestSnapshot(t, store, a, "users", "seed") != nil {
+	if syncTestSnapshot(t, a, "users", "seed") != nil {
 		t.Fatal("b's delete of seed was lost")
 	}
 	if fsckOut, err := exec.Command("git", "-C", remote, "fsck", "--connectivity-only").CombinedOutput(); err != nil {
@@ -564,36 +662,36 @@ func TestSyncTwoWritersOnDifferentDocs(t *testing.T) {
 	}
 }
 
-// TestSyncConflictFailPreservesLocal is scenario (c): the same document was
-// written on both sides. The default policy fails, keeps local main and
-// saves its tip under refs/ledgerdb/conflicts/.
+// TestSyncConflictFailPreservesLocal writes the same document on both sides.
+// The default policy fails with a conflict that names it, moves neither
+// local main nor the remote, and saves the local tip under
+// refs/ledgerdb/conflicts/; a retried sync reuses that ref.
 func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, b := syncTestSeededPair(t, store)
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
-	syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
-	syncTestPut(t, store, a, "users", "only-local", `{"v":1}`)
-	localTip := syncTestMain(t, a)
+	syncTestPut(t, a, "users", "seed", `{"v":"local"}`)
+	syncTestPut(t, a, "users", "only-local", `{"v":1}`)
+	localTip := syncTestMain(t, a.repoPath)
 	remoteTip := syncTestMain(t, remote)
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := a.Sync(ctx, domain.SyncOptions{})
 	conflict := syncTestRequireConflict(t, err)
 	if got := syncTestConflictLabels(conflict.Conflicts); len(got) != 1 || got[0] != "users/seed" {
 		t.Fatalf("conflicts = %v, want [users/seed]", got)
 	}
-	if !strings.HasPrefix(conflict.Ref, conflictRefPrefix) || syncTestRef(t, a, conflict.Ref) != localTip {
+	if !strings.HasPrefix(conflict.Ref, conflictRefPrefix) || syncTestRef(t, a.repoPath, conflict.Ref) != localTip {
 		t.Fatalf("conflicts ref %q does not preserve local tip %s", conflict.Ref, localTip)
 	}
 	if result.ConflictsRef != conflict.Ref || result.Pushed {
 		t.Fatalf("unexpected result: %+v", result)
 	}
-	if syncTestMain(t, a) != localTip {
+	if syncTestMain(t, a.repoPath) != localTip {
 		t.Fatal("local main moved on conflict")
 	}
 	if syncTestMain(t, remote) != remoteTip {
@@ -601,98 +699,106 @@ func TestSyncConflictFailPreservesLocal(t *testing.T) {
 	}
 
 	// A retried sync reports the same conflict and reuses the same ref.
-	_, err = store.Sync(ctx, a, SyncOptions{})
+	_, err = a.Sync(ctx, domain.SyncOptions{})
 	if again := syncTestRequireConflict(t, err); again.Ref != conflict.Ref {
 		t.Fatalf("retry created a new conflicts ref %q (first %q)", again.Ref, conflict.Ref)
 	}
 }
 
+// TestSyncConflictTheirs checks the "theirs" resolution: the conflicting
+// document takes the remote version, a local document nobody else touched
+// survives, the local tip is kept under the conflicts ref, and local and
+// remote end on one commit with valid chains.
 func TestSyncConflictTheirs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, b := syncTestSeededPair(t, store)
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	remoteSeed := syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	remoteSeed := syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
-	syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
-	onlyLocal := syncTestPut(t, store, a, "users", "only-local", `{"v":1}`)
-	localTip := syncTestMain(t, a)
+	syncTestPut(t, a, "users", "seed", `{"v":"local"}`)
+	onlyLocal := syncTestPut(t, a, "users", "only-local", `{"v":1}`)
+	localTip := syncTestMain(t, a.repoPath)
 
-	result, err := store.Sync(ctx, a, SyncOptions{OnConflict: ConflictTheirs})
+	result, err := a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictTheirs})
 	if err != nil {
 		t.Fatalf("sync theirs: %v", err)
 	}
-	if result.Resolution != ConflictTheirs || len(result.Conflicts) != 1 || !result.Pushed {
+	if result.Resolution != domain.ConflictTheirs || len(result.Conflicts) != 1 || !result.Pushed {
 		t.Fatalf("unexpected result: %+v", result)
 	}
-	if syncTestMain(t, remote) != syncTestMain(t, a) {
+	if syncTestMain(t, remote) != syncTestMain(t, a.repoPath) {
 		t.Fatal("local and remote main differ after sync")
 	}
-	if got := syncTestDocHead(t, store, a, "users", "seed"); got != remoteSeed {
+	if got := charHead(t, a, "seed"); got != remoteSeed {
 		t.Fatalf("seed head = %s, want remote version %s", got, remoteSeed)
 	}
-	if got := syncTestDocHead(t, store, a, "users", "only-local"); got != onlyLocal {
+	if got := charHead(t, a, "only-local"); got != onlyLocal {
 		t.Fatalf("non-conflicting local doc lost: head %q", got)
 	}
-	if syncTestRef(t, a, result.ConflictsRef) != localTip {
+	if syncTestRef(t, a.repoPath, result.ConflictsRef) != localTip {
 		t.Fatal("local version of the conflicting doc is not preserved")
 	}
 	syncTestVerifyChains(t, remote)
 }
 
+// TestSyncConflictOurs checks the "ours" resolution with two conflicts, a
+// document updated on both sides and one the local side deleted while the
+// remote updated it: the local final versions win (the delete included), a
+// local document nobody else touched survives, the local history is kept
+// under the conflicts ref, and the remote chain of the document is extended
+// by one local transaction, not rewritten.
 func TestSyncConflictOurs(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, b := syncTestSeededPair(t, store)
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	remoteSeed := syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	syncTestPut(t, store, b, "users", "gone", `{"v":"remote"}`)
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	remoteSeed := syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
+	syncTestPut(t, b, "users", "gone", `{"v":"remote"}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
-	if err := store.Fetch(ctx, a); err != nil {
+	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("fetch a: %v", err)
 	}
-	syncTestPut(t, store, b, "users", "gone", `{"v":"remote-2"}`)
-	syncTestPut(t, store, b, "users", "seed", `{"v":"remote-2"}`)
-	remoteSeed2 := syncTestDocHead(t, store, b, "users", "seed")
-	if _, err := store.Sync(ctx, b, SyncOptions{}); err != nil {
+	syncTestPut(t, b, "users", "gone", `{"v":"remote-2"}`)
+	syncTestPut(t, b, "users", "seed", `{"v":"remote-2"}`)
+	remoteSeed2 := charHead(t, b, "seed")
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
 
-	syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
-	syncTestPut(t, store, a, "users", "seed", `{"v":"local-final"}`)
-	syncTestDelete(t, store, a, "users", "gone")
-	onlyLocal := syncTestPut(t, store, a, "users", "only-local", `{"v":1}`)
-	localTip := syncTestMain(t, a)
+	syncTestPut(t, a, "users", "seed", `{"v":"local"}`)
+	syncTestPut(t, a, "users", "seed", `{"v":"local-final"}`)
+	syncTestDelete(t, a, "users", "gone")
+	onlyLocal := syncTestPut(t, a, "users", "only-local", `{"v":1}`)
+	localTip := syncTestMain(t, a.repoPath)
 
-	result, err := store.Sync(ctx, a, SyncOptions{OnConflict: ConflictOurs})
+	result, err := a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs})
 	if err != nil {
 		t.Fatalf("sync ours: %v", err)
 	}
 	if got := syncTestConflictLabels(result.Conflicts); len(got) != 2 || got[0] != "users/gone" || got[1] != "users/seed" {
 		t.Fatalf("conflicts = %v", got)
 	}
-	if result.Resolution != ConflictOurs || !result.Pushed {
+	if result.Resolution != domain.ConflictOurs || !result.Pushed {
 		t.Fatalf("unexpected result: %+v", result)
 	}
-	if syncTestMain(t, remote) != syncTestMain(t, a) {
+	if syncTestMain(t, remote) != syncTestMain(t, a.repoPath) {
 		t.Fatal("local and remote main differ after sync")
 	}
-	if got := string(syncTestSnapshot(t, store, a, "users", "seed")); got != `{"v":"local-final"}` {
+	if got := string(syncTestSnapshot(t, a, "users", "seed")); got != `{"v":"local-final"}` {
 		t.Fatalf("seed = %s, want local final snapshot", got)
 	}
-	if syncTestSnapshot(t, store, a, "users", "gone") != nil {
+	if syncTestSnapshot(t, a, "users", "gone") != nil {
 		t.Fatal("local delete of gone was not kept")
 	}
-	if got := syncTestDocHead(t, store, a, "users", "only-local"); got != onlyLocal {
+	if got := charHead(t, a, "only-local"); got != onlyLocal {
 		t.Fatalf("non-conflicting local doc lost: head %q", got)
 	}
-	if syncTestRef(t, a, result.ConflictsRef) != localTip {
+	if syncTestRef(t, a.repoPath, result.ConflictsRef) != localTip {
 		t.Fatal("local history of the conflicting docs is not preserved")
 	}
 
@@ -703,34 +809,35 @@ func TestSyncConflictOurs(t *testing.T) {
 	}
 }
 
-// TestSyncAmendModeDivergenceConflicts is scenario (e): amend-mode commits
-// have no parent, so diverged clones share no merge base. Sync reports the
-// conflict and discards nothing.
+// TestSyncAmendModeDivergenceConflicts covers amend history mode, whose
+// commits have no parent, so diverged clones share no merge base: sync
+// reports the conflict and discards nothing, and "ours" publishes the local
+// version on top of the remote tip.
 func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStoreWithOptions(StoreOptions{HistoryMode: domain.HistoryModeAmend})
-	remote, a, b := syncTestSeededPair(t, store)
+	amend := StoreOptions{HistoryMode: domain.HistoryModeAmend}
+	remote, a, b := syncTestSeededPair(t, amend)
 
 	// b's amend commit has no parent, so it is unrelated to the remote tip
 	// as well: the default policy refuses to guess, ours publishes it.
-	syncTestPut(t, store, b, "users", "seed", `{"v":"remote"}`)
-	_, err := store.Sync(ctx, b, SyncOptions{})
+	syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
+	_, err := b.Sync(ctx, domain.SyncOptions{})
 	_ = syncTestRequireConflict(t, err)
-	if _, err := store.Sync(ctx, b, SyncOptions{OnConflict: ConflictOurs}); err != nil {
+	if _, err := b.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs}); err != nil {
 		t.Fatalf("sync b ours: %v", err)
 	}
 	remoteTip := syncTestMain(t, remote)
 
-	syncTestPut(t, store, a, "users", "seed", `{"v":"local"}`)
-	localTip := syncTestMain(t, a)
+	syncTestPut(t, a, "users", "seed", `{"v":"local"}`)
+	localTip := syncTestMain(t, a.repoPath)
 
-	_, err = store.Sync(ctx, a, SyncOptions{})
+	_, err = a.Sync(ctx, domain.SyncOptions{})
 	conflict := syncTestRequireConflict(t, err)
 	if got := syncTestConflictLabels(conflict.Conflicts); len(got) != 1 || got[0] != "users/seed" {
 		t.Fatalf("conflicts = %v", got)
 	}
-	if syncTestMain(t, a) != localTip || syncTestRef(t, a, conflict.Ref) != localTip {
+	if syncTestMain(t, a.repoPath) != localTip || syncTestRef(t, a.repoPath, conflict.Ref) != localTip {
 		t.Fatal("local amend commit was not preserved")
 	}
 	if syncTestMain(t, remote) != remoteTip {
@@ -738,41 +845,41 @@ func TestSyncAmendModeDivergenceConflicts(t *testing.T) {
 	}
 
 	// Taking ours publishes the local version on top of the remote tip.
-	if _, err := store.Sync(ctx, a, SyncOptions{OnConflict: ConflictOurs}); err != nil {
+	if _, err := a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs}); err != nil {
 		t.Fatalf("sync a ours: %v", err)
 	}
-	if got := string(syncTestSnapshot(t, store, a, "users", "seed")); got != `{"v":"local"}` {
+	if got := string(syncTestSnapshot(t, a, "users", "seed")); got != `{"v":"local"}` {
 		t.Fatalf("seed = %s, want local version", got)
 	}
-	if syncTestMain(t, remote) != syncTestMain(t, a) {
+	if syncTestMain(t, remote) != syncTestMain(t, a.repoPath) {
 		t.Fatal("remote did not receive the resolution")
 	}
 	syncTestVerifyChains(t, remote)
 }
 
 // TestSyncRetriesWhenRemoteMovesBeforePush moves the remote between a's
-// integrate and push: the first push is rejected and the next cycle replays
-// on top of the new remote tip.
+// integrate and push (the runtime's beforePush hook, reset by t.Cleanup): the
+// first push is rejected and the next cycle replays on top of the new remote
+// tip.
 func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, b := syncTestSeededPair(t, store)
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	aTx := syncTestPut(t, store, a, "users", "alice", `{"v":1}`)
+	aTx := syncTestPut(t, a, "users", "alice", `{"v":1}`)
 	var bTx string
-	syncBeforePushHook = func(attempt int) {
+	testRuntime.hooks.beforePush = func(attempt int) {
 		if attempt != 1 {
 			return
 		}
-		bTx = syncTestPut(t, store, b, "users", "bob", `{"v":1}`)
-		if err := store.Push(ctx, b); err != nil {
+		bTx = syncTestPut(t, b, "users", "bob", `{"v":1}`)
+		if err := b.Push(ctx); err != nil {
 			t.Errorf("push from b: %v", err)
 		}
 	}
-	t.Cleanup(func() { syncBeforePushHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforePush = nil })
 
-	result, err := store.Sync(ctx, a, SyncOptions{})
+	result, err := a.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -785,23 +892,26 @@ func TestSyncRetriesWhenRemoteMovesBeforePush(t *testing.T) {
 	}
 }
 
+// TestSyncGivesUpWhenRemoteKeepsMoving checks that a sync whose push loses,
+// on every attempt, to a remote that moved in between gives up after
+// MaxAttempts with domain.ErrRemoteChanged, and that the local commit stays
+// on local main, replayed.
 func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	_, a, b := syncTestSeededPair(t, store)
+	_, a, b := syncTestSeededPair(t, StoreOptions{})
 
-	syncTestPut(t, store, a, "users", "alice", `{"v":1}`)
-	localTip := syncTestMain(t, a)
-	syncBeforePushHook = func(attempt int) {
-		syncTestPut(t, store, b, "users", fmt.Sprintf("bob-%d", attempt), `{"v":1}`)
-		if err := store.Push(ctx, b); err != nil {
+	syncTestPut(t, a, "users", "alice", `{"v":1}`)
+	localTip := syncTestMain(t, a.repoPath)
+	testRuntime.hooks.beforePush = func(attempt int) {
+		syncTestPut(t, b, "users", fmt.Sprintf("bob-%d", attempt), `{"v":1}`)
+		if err := b.Push(ctx); err != nil {
 			t.Errorf("push from b: %v", err)
 		}
 	}
-	t.Cleanup(func() { syncBeforePushHook = nil })
+	t.Cleanup(func() { testRuntime.hooks.beforePush = nil })
 
-	result, err := store.Sync(ctx, a, SyncOptions{MaxAttempts: 2})
+	result, err := a.Sync(ctx, domain.SyncOptions{MaxAttempts: 2})
 	if !errors.Is(err, domain.ErrRemoteChanged) {
 		t.Fatalf("expected ErrRemoteChanged, got %v", err)
 	}
@@ -809,48 +919,52 @@ func TestSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
 		t.Fatalf("attempts = %d, want 2", result.Attempts)
 	}
 	// The local commit is still on local main (replayed, same tx bytes).
-	if got := syncTestDocHead(t, store, a, "users", "alice"); got == "" {
+	if got := charHead(t, a, "alice"); got == "" {
 		t.Fatal("local commit lost after giving up")
 	}
-	if syncTestMain(t, a) == localTip {
+	if syncTestMain(t, a.repoPath) == localTip {
 		t.Fatal("expected local main to hold the replayed commits")
 	}
 }
 
+// TestSyncPushFirst checks the PushFirst option, which auto-sync uses after
+// a write: when the remote has not moved, sync pushes without fetching; when
+// it has, the rejected push falls back to the full cycle of fetch, replay and
+// push. On the way it checks that a plain Push of a repository that is
+// behind fails with domain.ErrSyncConflict.
 func TestSyncPushFirst(t *testing.T) {
 	syncTestRequireGit(t)
 	ctx := context.Background()
-	store := NewStore()
-	remote, a, b := syncTestSeededPair(t, store)
-	if err := store.Fetch(ctx, a); err != nil {
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	if err := a.Fetch(ctx); err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
 
-	syncTestPut(t, store, a, "users", "alice", `{"v":1}`)
-	result, err := store.Sync(ctx, a, SyncOptions{PushFirst: true})
+	syncTestPut(t, a, "users", "alice", `{"v":1}`)
+	result, err := a.Sync(ctx, domain.SyncOptions{PushFirst: true})
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	if !result.Pushed || result.Fetched {
 		t.Fatalf("expected a direct push without fetch, got %+v", result)
 	}
-	if syncTestMain(t, remote) != syncTestMain(t, a) || syncTestRef(t, a, remoteMainRefName) != syncTestMain(t, a) {
+	if syncTestMain(t, remote) != syncTestMain(t, a.repoPath) || syncTestRef(t, a.repoPath, remoteMainRefName) != syncTestMain(t, a.repoPath) {
 		t.Fatal("remote or tracking ref not updated")
 	}
 
 	// When the remote moved, the push-first attempt is rejected and the full
 	// cycle replays on top of it.
-	syncTestPut(t, store, b, "users", "bob", `{"v":1}`)
-	if err := store.Push(ctx, b); err == nil {
+	syncTestPut(t, b, "users", "bob", `{"v":1}`)
+	if err := b.Push(ctx); err == nil {
 		t.Fatal("b is behind: plain push must be rejected")
 	} else if !errors.Is(err, domain.ErrSyncConflict) {
 		t.Fatalf("expected ErrSyncConflict from a rejected push, got %v", err)
 	}
-	if _, err := store.Sync(ctx, b, SyncOptions{PushFirst: true}); err != nil {
+	if _, err := b.Sync(ctx, domain.SyncOptions{PushFirst: true}); err != nil {
 		t.Fatalf("Sync b: %v", err)
 	}
-	syncTestPut(t, store, a, "users", "alice", `{"v":2}`)
-	result, err = store.Sync(ctx, a, SyncOptions{PushFirst: true})
+	syncTestPut(t, a, "users", "alice", `{"v":2}`)
+	result, err = a.Sync(ctx, domain.SyncOptions{PushFirst: true})
 	if err != nil {
 		t.Fatalf("Sync a: %v", err)
 	}
@@ -860,10 +974,20 @@ func TestSyncPushFirst(t *testing.T) {
 	syncTestVerifyChains(t, remote)
 }
 
+// TestRelateHistories checks how relateHistories relates a local and a
+// remote commit (same, behind, ahead, diverged, unrelated, also across a
+// merge commit) and the merge base it finds, how many commits
+// localOnlyCommits gives a replay, and that a local history with a merge
+// commit is refused with errNonLinearHistory, which matches
+// domain.ErrSyncConflict. The commits are built by hand on the empty tree.
+//
+// The test runs beside others, its sub-tests one after the other: they share
+// repo, a go-git handle that is not safe for concurrent use, and the test
+// goes on writing commits through it after them.
 func TestRelateHistories(t *testing.T) {
-	store := NewStore()
-	dir := syncTestRepo(t, store, "")
-	repo, err := git.PlainOpen(dir)
+	t.Parallel()
+	store := syncTestRepo(t, StoreOptions{}, "")
+	repo, err := git.PlainOpen(store.repoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -938,6 +1062,10 @@ func TestRelateHistories(t *testing.T) {
 	}
 }
 
+// syncTestEmptyTree stores the empty tree in repo and returns its id; an
+// error fails the test.
+//
+// Time: O(1) | Space: O(1): one object written.
 func syncTestEmptyTree(tb testing.TB, repo *git.Repository) plumbing.Hash {
 	tb.Helper()
 	obj := repo.Storer.NewEncodedObject()
@@ -951,16 +1079,22 @@ func syncTestEmptyTree(tb testing.TB, repo *git.Repository) plumbing.Hash {
 	return h
 }
 
+// TestApplyPathEditsRewritesTouchedTrees checks treeWriter.apply, with which
+// a sync rewrites trees: path edits add a nested file and remove a stream,
+// an untouched stream keeps its tree id, changedUnits reports exactly the
+// changed units (the top-level directory of a path outside documents/, the
+// stream of a document), and every object written is recorded for the flush
+// before main moves.
 func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
-	store := NewStore()
-	dir := syncTestRepo(t, store, "")
-	syncTestPut(t, store, dir, "users", "u1", `{"v":1}`)
-	syncTestPut(t, store, dir, "users", "u2", `{"v":1}`)
-	repo, err := git.PlainOpen(dir)
+	t.Parallel()
+	store := syncTestRepo(t, StoreOptions{}, "")
+	syncTestPut(t, store, "users", "u1", `{"v":1}`)
+	syncTestPut(t, store, "users", "u2", `{"v":1}`)
+	repo, err := git.PlainOpen(store.repoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	commit, err := repo.CommitObject(syncTestMain(t, dir))
+	commit, err := repo.CommitObject(syncTestMain(t, store.repoPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1009,25 +1143,25 @@ func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 	}
 }
 
-// TestSyncReplaysSignedCommits: a store that signs commits re-signs replayed
-// commits with writeSignedCommit and keeps their "ledgerdb tx <id>" message.
+// TestSyncReplaysSignedCommits checks that a store that signs commits
+// re-signs the commits it replays (writeSignedCommit) and keeps their
+// "ledgerdb tx <id>" message. It skips where git cannot sign with SSH.
 func TestSyncReplaysSignedCommits(t *testing.T) {
 	syncTestSSHSigning(t)
 
 	ctx := context.Background()
-	plain := NewStore()
-	signed := NewStoreWithOptions(StoreOptions{SignCommits: true})
-	remote, a, b := syncTestSeededPair(t, plain)
-	syncTestPut(t, plain, b, "users", "bob", `{"v":1}`)
-	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	signed := testRuntime.NewStore(a.repoPath, StoreOptions{SignCommits: true})
+	syncTestPut(t, b, "users", "bob", `{"v":1}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
-	aliceTx := syncTestPut(t, signed, a, "users", "alice", `{"v":1}`)
-	repo, err := git.PlainOpen(a)
+	aliceTx := syncTestPut(t, signed, "users", "alice", `{"v":1}`)
+	repo, err := git.PlainOpen(a.repoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	original, err := repo.CommitObject(syncTestMain(t, a))
+	original, err := repo.CommitObject(syncTestMain(t, a.repoPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1035,14 +1169,14 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 		t.Skip("git did not sign the commit (ssh signing unsupported)")
 	}
 
-	result, err := signed.Sync(ctx, a, SyncOptions{})
+	result, err := signed.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
 	if result.Replayed != 1 || !result.Pushed {
 		t.Fatalf("unexpected result: %+v", result)
 	}
-	replayed, err := repo.CommitObject(syncTestMain(t, a))
+	replayed, err := repo.CommitObject(syncTestMain(t, a.repoPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1059,7 +1193,11 @@ func TestSyncReplaysSignedCommits(t *testing.T) {
 
 // syncTestSSHSigning makes git sign commits with a throwaway SSH key, through
 // a global git config of the test's own. It skips when git or ssh-keygen is
-// missing.
+// missing. It sets environment variables with t.Setenv (syncTestRequireGit's
+// and GIT_CONFIG_GLOBAL), so the test must not be parallel.
+//
+// Time: O(d) | Space: O(1), where d is the number of directories in PATH:
+// one ssh-keygen process and one small file written.
 func syncTestSSHSigning(t *testing.T) {
 	t.Helper()
 	syncTestRequireGit(t)
@@ -1080,43 +1218,42 @@ func syncTestSSHSigning(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", gitConfig)
 }
 
-// TestSyncKeepsSignaturesWithoutSign: commits written with --sign and then
-// replayed by a sync that was not given --sign stay signed, and unsigned
-// commits stay unsigned. The replay used to sign only when the sync itself
-// signed, so publishing stripped the signatures of local work.
+// TestSyncKeepsSignaturesWithoutSign checks that commits written with --sign
+// and then replayed by a sync that was not given --sign stay signed, and that
+// unsigned commits stay unsigned. The replay used to sign only when the sync
+// itself signed, so publishing stripped the signatures of local work.
 func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 	syncTestSSHSigning(t)
 
 	ctx := context.Background()
-	plain := NewStore()
-	signed := NewStoreWithOptions(StoreOptions{SignCommits: true})
-	remote, a, b := syncTestSeededPair(t, plain)
-	repo, err := git.PlainOpen(a)
+	remote, a, b := syncTestSeededPair(t, StoreOptions{})
+	signed := testRuntime.NewStore(a.repoPath, StoreOptions{SignCommits: true})
+	repo, err := git.PlainOpen(a.repoPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Remote moves, then a writes signed: the sync must replay a's commit.
-	syncTestPut(t, plain, b, "users", "bob", `{"v":1}`)
-	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+	syncTestPut(t, b, "users", "bob", `{"v":1}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b: %v", err)
 	}
-	aliceTx := syncTestPut(t, signed, a, "users", "alice", `{"v":1}`)
-	original, err := repo.CommitObject(syncTestMain(t, a))
+	aliceTx := syncTestPut(t, signed, "users", "alice", `{"v":1}`)
+	original, err := repo.CommitObject(syncTestMain(t, a.repoPath))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if original.PGPSignature == "" {
 		t.Skip("git did not sign the commit (ssh signing unsupported)")
 	}
-	result, err := plain.Sync(ctx, a, SyncOptions{})
+	result, err := a.Sync(ctx, domain.SyncOptions{})
 	if err != nil {
 		t.Fatalf("sync a: %v", err)
 	}
 	if result.Replayed != 1 || !result.Pushed {
 		t.Fatalf("unexpected result: %+v", result)
 	}
-	replayed, err := repo.CommitObject(syncTestMain(t, a))
+	replayed, err := repo.CommitObject(syncTestMain(t, a.repoPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1128,15 +1265,15 @@ func TestSyncKeepsSignaturesWithoutSign(t *testing.T) {
 	}
 
 	// The same with an unsigned commit: the replay does not sign it.
-	syncTestPut(t, plain, b, "users", "bob", `{"v":2}`)
-	if _, err := plain.Sync(ctx, b, SyncOptions{}); err != nil {
+	syncTestPut(t, b, "users", "bob", `{"v":2}`)
+	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
 		t.Fatalf("sync b again: %v", err)
 	}
-	carolTx := syncTestPut(t, plain, a, "users", "carol", `{"v":1}`)
-	if result, err := plain.Sync(ctx, a, SyncOptions{}); err != nil || result.Replayed != 1 {
+	carolTx := syncTestPut(t, a, "users", "carol", `{"v":1}`)
+	if result, err := a.Sync(ctx, domain.SyncOptions{}); err != nil || result.Replayed != 1 {
 		t.Fatalf("sync a again: %+v %v", result, err)
 	}
-	unsigned, err := repo.CommitObject(syncTestMain(t, a))
+	unsigned, err := repo.CommitObject(syncTestMain(t, a.repoPath))
 	if err != nil {
 		t.Fatal(err)
 	}

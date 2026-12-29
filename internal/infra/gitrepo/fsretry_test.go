@@ -8,7 +8,15 @@ import (
 	"time"
 )
 
+// TestRetryWhileRetriesOnlyRetryableErrors checks the loop behind the
+// shared-file helpers: an error the predicate accepts is retried until the
+// operation succeeds; any other error comes back after the first attempt;
+// and an accepted error that persists comes back after one attempt per delay
+// plus the first. The retries absorb Windows sharing violations: retrying
+// other errors would only delay a real failure, and retrying forever would
+// hang a write.
 func TestRetryWhileRetriesOnlyRetryableErrors(t *testing.T) {
+	t.Parallel()
 	busy := errors.New("busy")
 	other := errors.New("other")
 	isBusy := func(err error) bool { return errors.Is(err, busy) }
@@ -39,7 +47,14 @@ func TestRetryWhileRetriesOnlyRetryableErrors(t *testing.T) {
 	}
 }
 
+// TestSharedFileHelpersKeepPlainErrors checks that the retrying wrappers of
+// os calls keep their errors plain on a missing file: readFileShared and
+// renameShared return an error matching os.ErrNotExist, and removeShared
+// returns nil, since a file already gone needs no removal. Their callers test
+// for os.ErrNotExist (a ref or a lock that does not exist yet); a wrapper
+// that hid it would turn an expected case into a failure.
 func TestSharedFileHelpersKeepPlainErrors(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if _, err := readFileShared(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("readFileShared(missing) = %v, want ErrNotExist", err)

@@ -8,42 +8,26 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-type fakeLogStore struct {
-	head string
-	tx   []TxBlob
-	err  error
-}
-
-func (f fakeLogStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
-	if f.err != nil {
-		return "", f.err
-	}
-	return f.head, nil
-}
-
-func (f fakeLogStore) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (TxBlob, error) {
-	return TxBlob{}, nil
-}
-
-func (f fakeLogStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]TxBlob, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return f.tx, nil
-}
-
+// mapHasher hashes bytes by looking them up in values ("" for bytes it does
+// not know), so a test chooses the hash of every fake blob, and with it the
+// parent links of its chain.
 type mapHasher struct {
 	values map[string]string
 }
 
+// SumHex returns the hash scripted for data.
 func (m mapHasher) SumHex(data []byte) string {
 	return m.values[string(data)]
 }
 
+// mapDecoder decodes bytes by looking them up in values and fails with
+// "missing tx" for bytes it does not know. Together with mapHasher it lets a
+// test build a chain of short fake blobs instead of encoded transactions.
 type mapDecoder struct {
 	values map[string]domain.Transaction
 }
 
+// Decode returns the transaction scripted for data.
 func (m mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 	tx, ok := m.values[string(data)]
 	if !ok {
@@ -52,22 +36,30 @@ func (m mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 	return tx, nil
 }
 
+// TestLogRequiresCollection checks that a log with a blank collection fails
+// with ErrCollectionRequired.
 func TestLogRequiresCollection(t *testing.T) {
-	service := NewLogService(fakeLogStore{}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
-	_, err := service.Log(context.Background(), "repo", " ", "doc")
+	service := NewLogService("repo", &fakeStore{}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
+	_, err := service.Log(context.Background(), " ", "doc")
 	if !errors.Is(err, ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
 }
 
+// TestLogNotFound checks that the log of a document whose stream has no head
+// is ErrDocNotFound.
 func TestLogNotFound(t *testing.T) {
-	service := NewLogService(fakeLogStore{head: ""}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
-	_, err := service.Log(context.Background(), "repo", "users", "doc")
+	service := NewLogService("repo", &fakeStore{head: ""}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
+	_, err := service.Log(context.Background(), "users", "doc")
 	if !errors.Is(err, ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
 }
 
+// TestLogPaginatedRoundTrip checks that paging a chain of five transactions
+// two at a time returns every entry once, newest first, with a next cursor
+// on each full page and none on the last. The store cannot walk, so each
+// page is cut from the full chain.
 func TestLogPaginatedRoundTrip(t *testing.T) {
 	// Build a chain of 5 txs: hash1 -> hash2 -> hash3 -> hash4 -> hash5 (head).
 	txs := []domain.Transaction{
@@ -86,11 +78,11 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 		hasherValues[key] = "hash" + string(rune('1'+i))
 		blobs[i] = TxBlob{Bytes: []byte(key)}
 	}
-	store := fakeLogStore{head: "hash5", tx: blobs}
-	service := NewLogService(store, mapDecoder{values: decoderValues}, mapHasher{values: hasherValues}, domain.StreamLayoutFlat)
+	store := &fakeStore{head: "hash5", txs: blobs}
+	service := NewLogService("repo", store, mapDecoder{values: decoderValues}, mapHasher{values: hasherValues}, domain.StreamLayoutFlat)
 
 	// Page 1 of 2 (limit 2, expect 2 entries + next cursor).
-	page, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2})
+	page, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2})
 	if err != nil {
 		t.Fatalf("page1: %v", err)
 	}
@@ -105,7 +97,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	}
 
 	// Page 2.
-	page2, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2, Cursor: page.NextCursor})
+	page2, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2, Cursor: page.NextCursor})
 	if err != nil {
 		t.Fatalf("page2: %v", err)
 	}
@@ -120,7 +112,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	}
 
 	// Page 3 (last).
-	page3, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Limit: 2, Cursor: page2.NextCursor})
+	page3, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2, Cursor: page2.NextCursor})
 	if err != nil {
 		t.Fatalf("page3: %v", err)
 	}
@@ -135,24 +127,29 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	}
 }
 
+// TestLogPaginatedRejectsInvalidCursor checks that a cursor that does not
+// decode fails with ErrInvalidCursor for a document that exists.
 func TestLogPaginatedRejectsInvalidCursor(t *testing.T) {
 	tx1 := domain.Transaction{TxID: "a", ParentHash: "", Timestamp: 1, Op: domain.TxOpPut}
-	store := fakeLogStore{
+	store := &fakeStore{
 		head: "hash1",
-		tx:   []TxBlob{{Bytes: []byte("tx1")}},
+		txs:  []TxBlob{{Bytes: []byte("tx1")}},
 	}
-	service := NewLogService(store,
+	service := NewLogService("repo", store,
 		mapDecoder{values: map[string]domain.Transaction{"tx1": tx1}},
 		mapHasher{values: map[string]string{"tx1": "hash1"}},
 		domain.StreamLayoutFlat,
 	)
 
-	_, err := service.LogPaginated(context.Background(), "repo", "users", "doc", LogOptions{Cursor: "not-a-cursor!"})
+	_, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Cursor: "not-a-cursor!"})
 	if !errors.Is(err, ErrInvalidCursor) {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
 	}
 }
 
+// TestLogOrdersByParentChain checks that the log follows the parent links,
+// not the order of the store: the store lists the transactions oldest first
+// and the log lists them from the head down.
 func TestLogOrdersByParentChain(t *testing.T) {
 	tx1 := domain.Transaction{TxID: "a", ParentHash: "", Timestamp: 1, Op: domain.TxOpPut}
 	tx2 := domain.Transaction{TxID: "b", ParentHash: "hash1", Timestamp: 2, Op: domain.TxOpPatch}
@@ -172,17 +169,17 @@ func TestLogOrdersByParentChain(t *testing.T) {
 			"tx3": "hash3",
 		},
 	}
-	store := fakeLogStore{
+	store := &fakeStore{
 		head: "hash3",
-		tx: []TxBlob{
+		txs: []TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
 			{Bytes: []byte("tx3")},
 		},
 	}
-	service := NewLogService(store, decoder, hasher, domain.StreamLayoutFlat)
+	service := NewLogService("repo", store, decoder, hasher, domain.StreamLayoutFlat)
 
-	entries, err := service.Log(context.Background(), "repo", "users", "doc")
+	entries, err := service.Log(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Log returned error: %v", err)
 	}

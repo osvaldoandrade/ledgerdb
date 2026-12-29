@@ -14,8 +14,21 @@ import (
 	"github.com/spf13/pflag"
 )
 
+// testVersion is the release version the tests render the page for: a
+// fixed one, so the golden copy does not change with each release.
 const testVersion = "v0.0.0-test"
 
+// renderPage renders the page of the CLI's command tree for testVersion and
+// returns it with the tree it documents. It fails the test with t.Fatalf
+// when rendering fails.
+//
+// Like commandTree, which builds the tree, it unsets every LEDGERDB_*
+// variable of the test process for good: a test that needs one set builds
+// the tree with cli.CommandTree instead (TestGlobalFlagEnvironment).
+//
+// Time: O(e + p) | Space: O(p), where e is the number of environment
+// variables and p the size of the page, which grows with the commands and
+// flags it documents.
 func renderPage(t *testing.T) (string, *cobra.Command) {
 	t.Helper()
 	root := commandTree()
@@ -26,11 +39,16 @@ func renderPage(t *testing.T) (string, *cobra.Command) {
 	return page.String(), root
 }
 
-// commandHeading matches the heading of a command section.
+// commandHeading matches the heading of a command section. Compiled once
+// for sections, which several tests call; read-only.
 var commandHeading = regexp.MustCompile("(?m)^#{3,6} `(ledgerdb[^`]*)`$")
 
 // sections splits the page into command sections keyed by command path. A
 // section ends at the next command heading or at the next "## " heading.
+// The bodies are slices of page, not copies.
+//
+// Time: O(p) | Space: O(s), where p is the size of the page and s the
+// number of sections.
 func sections(page string) map[string]string {
 	out := map[string]string{}
 	locs := commandHeading.FindAllStringSubmatchIndex(page, -1)
@@ -48,6 +66,11 @@ func sections(page string) map[string]string {
 	return out
 }
 
+// visibleFlags returns the flags of fs that `--help` shows, and so the page
+// must list: neither hidden nor deprecated, in the order pflag visits them.
+//
+// Time: O(f log f) | Space: O(f), where f is the number of flags of fs,
+// which pflag sorts to visit them.
 func visibleFlags(fs *pflag.FlagSet) []*pflag.Flag {
 	var out []*pflag.Flag
 	fs.VisitAll(func(f *pflag.Flag) {
@@ -58,6 +81,11 @@ func visibleFlags(fs *pflag.FlagSet) []*pflag.Flag {
 	return out
 }
 
+// TestPageHasASectionForEveryCommandWithItsFlags checks that the page has
+// one section for each command `--help` shows, linked from the index and
+// listing every visible flag of the command, and that the table of global
+// flags lists every visible persistent flag. It also fails when fewer than
+// 40 commands are found, which would mean the tree is not walked.
 func TestPageHasASectionForEveryCommandWithItsFlags(t *testing.T) {
 	page, root := renderPage(t)
 	byPath := sections(page)
@@ -91,8 +119,9 @@ func TestPageHasASectionForEveryCommandWithItsFlags(t *testing.T) {
 	}
 }
 
-// Every command and flag must say what it does: the page, `--help` and shell
-// completion all show these texts.
+// TestEveryCommandAndFlagIsDescribed checks that every command and flag says
+// what it does: the page, `--help` and shell completion all show these
+// texts.
 func TestEveryCommandAndFlagIsDescribed(t *testing.T) {
 	root := commandTree()
 	for _, f := range visibleFlags(root.PersistentFlags()) {
@@ -112,6 +141,9 @@ func TestEveryCommandAndFlagIsDescribed(t *testing.T) {
 	}
 }
 
+// TestRequiredFlagsAreMarked checks that the row of every flag a command
+// requires says "(required" in the command's section, and that the tree has
+// required flags at all, so the check cannot pass on nothing.
 func TestRequiredFlagsAreMarked(t *testing.T) {
 	page, root := renderPage(t)
 	byPath := sections(page)
@@ -133,8 +165,11 @@ func TestRequiredFlagsAreMarked(t *testing.T) {
 	}
 }
 
-// The page shows the defaults of a clean environment, whatever the
-// environment of the machine that renders it.
+// TestPageDoesNotDependOnTheEnvironment checks that the page shows the
+// defaults of a clean environment, whatever the environment of the machine
+// that renders it: the page rendered with LEDGERDB_* variables set is the
+// clean one, whose --durability row shows its variable and the default
+// full.
 func TestPageDoesNotDependOnTheEnvironment(t *testing.T) {
 	clean, _ := renderPage(t)
 	for _, env := range flagEnvironment {
@@ -151,8 +186,10 @@ func TestPageDoesNotDependOnTheEnvironment(t *testing.T) {
 	}
 }
 
-// Each entry of flagEnvironment must name the variable that really sets the
-// flag's default.
+// TestGlobalFlagEnvironment checks that each entry of flagEnvironment names
+// a global flag and the variable that really sets that flag's default. It
+// builds the tree with cli.CommandTree, not commandTree, which would unset
+// the variable the test sets.
 func TestGlobalFlagEnvironment(t *testing.T) {
 	for name, env := range flagEnvironment {
 		t.Run(name, func(t *testing.T) {
@@ -176,7 +213,10 @@ func TestGlobalFlagEnvironment(t *testing.T) {
 	}
 }
 
-// Every LEDGERDB_* variable the code reads must be on the page.
+// TestEveryEnvironmentVariableIsDocumented checks that every LEDGERDB_*
+// variable the code reads is on the page: it scans the non-test Go files of
+// cmd, internal and pkg for quoted LEDGERDB_* names, so a variable added
+// anywhere fails here until the page documents it.
 func TestEveryEnvironmentVariableIsDocumented(t *testing.T) {
 	page, _ := renderPage(t)
 	moduleRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
@@ -219,7 +259,9 @@ func TestEveryEnvironmentVariableIsDocumented(t *testing.T) {
 	}
 }
 
-// GFM splits table cells on every unescaped pipe, inside code spans too: a
+// TestTablesKeepTheirColumns checks that every row of every table of the
+// page has as many cell separators as the first row of its table. GFM
+// splits table cells on every unescaped pipe, inside code spans too: a
 // stray pipe in a help text would shift the columns of its row.
 func TestTablesKeepTheirColumns(t *testing.T) {
 	page, _ := renderPage(t)
@@ -241,6 +283,12 @@ func TestTablesKeepTheirColumns(t *testing.T) {
 	}
 }
 
+// TestHelpTextIsEscaped pins how the renderer turns a line of help text
+// into Markdown: flags and quoted commands become code spans, other quoted
+// text stays as it is, angle brackets, asterisks, pipes and underscores are
+// escaped, and a pipe inside a code span is escaped too when the text goes
+// into a table cell. Help texts are written for a terminal; unescaped, they
+// would turn into markup on the page.
 func TestHelpTextIsEscaped(t *testing.T) {
 	r := newRenderer(commandTree())
 	cases := map[string]string{
@@ -262,6 +310,10 @@ func TestHelpTextIsEscaped(t *testing.T) {
 	}
 }
 
+// TestTextBlocks pins how the renderer turns a long help text into Markdown
+// blocks: wrapped lines join into one paragraph, an indented block becomes
+// a text code block without its indentation, the continuation lines of a
+// list item join the item, and a "####" heading becomes bold text.
 func TestTextBlocks(t *testing.T) {
 	r := newRenderer(commandTree())
 	in := "First line\nwraps here.\n\n  aligned   column\n  table     rows\n\n- item one\n  continues\n- item two\n\n#### Linux:"
@@ -271,6 +323,10 @@ func TestTextBlocks(t *testing.T) {
 	}
 }
 
+// TestRun checks the command as the release workflow runs it: -o writes the
+// page, which names the version it documents, to a file, and a -version
+// that is not a release version (empty, a branch name, without its v,
+// incomplete, or followed by anything else) is refused.
 func TestRun(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "SDK-CLI-Reference.md")
 	if err := run([]string{"-version", "v1.2.3", "-o", out}, nil); err != nil {

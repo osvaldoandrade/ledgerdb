@@ -20,16 +20,32 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
+// syncVanishedEntry is a directory entry whose file is gone by the time it
+// is examined: an os.DirEntry of a file renamed away after the listing.
 type syncVanishedEntry struct{ name string }
 
-func (e syncVanishedEntry) Name() string      { return e.name }
-func (e syncVanishedEntry) IsDir() bool       { return false }
+// Name returns the name the listing saw.
+func (e syncVanishedEntry) Name() string { return e.name }
+
+// IsDir reports a file, not a directory.
+func (e syncVanishedEntry) IsDir() bool { return false }
+
+// Type reports a regular file.
 func (e syncVanishedEntry) Type() fs.FileMode { return 0 }
+
+// Info fails with fs.ErrNotExist, as the lstat of a vanished file does.
 func (e syncVanishedEntry) Info() (fs.FileInfo, error) {
 	return nil, &fs.PathError{Op: "lstat", Path: e.name, Err: fs.ErrNotExist}
 }
 
+// TestStableFileInfosSkipsVanishedEntries checks the listing of objects/pack
+// that handles read: an entry that vanished between the listing and its
+// lstat is left out instead of failing the whole listing, a pack file
+// without its index is left out, and a pack with its index stays, in either
+// order of the entries. go-git took a failed listing for "no packs" and then
+// missed every packed object for the rest of the handle's life.
 func TestStableFileInfosSkipsVanishedEntries(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	// pack-2.pack has no index (being published, or half deleted).
 	for _, name := range []string{"pack-1.idx", "pack-1.pack", "pack-2.pack"} {
@@ -74,7 +90,14 @@ func TestStableFileInfosSkipsVanishedEntries(t *testing.T) {
 	}
 }
 
+// TestOpenStableRepoBareAndWorktree checks openStableRepo on both kinds of
+// repository: a bare one opens without a worktree, a checkout with a .git
+// directory opens with one, each with the right git directory, and a
+// missing path fails with git.ErrRepositoryNotExists. Every handle is opened
+// through it; LedgerDB makes bare repositories, but a plain checkout must
+// open too.
 func TestOpenStableRepoBareAndWorktree(t *testing.T) {
+	t.Parallel()
 	bare := t.TempDir()
 	if _, err := git.PlainInit(bare, true); err != nil {
 		t.Fatal(err)
@@ -110,8 +133,17 @@ func TestOpenStableRepoBareAndWorktree(t *testing.T) {
 	}
 }
 
-// syncTestFakeGit installs a git executable that records its environment and stdin,
-// writes to stdout and stderr, and exits with the given script tail.
+// syncTestFakeGit installs a git executable that records its environment and
+// stdin, writes stdout and stderr, and exits with exitCode (0 to 9).
+//
+// The fake is a shell script put first on PATH for the rest of the test; it
+// writes GIT_TERMINAL_PROMPT, GCM_INTERACTIVE, SSH_ASKPASS_REQUIRE,
+// SSH_ASKPASS and its arguments to the returned record file, and what it
+// reads on stdin to record+".stdin". It also sets GIT_TERMINAL_PROMPT=1, so
+// a test sees whether the code under test turns prompts off. Skips the test
+// on Windows; requires a test that does not call t.Parallel (t.Setenv).
+//
+// Time: O(1) | Space: O(1): one script written.
 func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -135,6 +167,16 @@ func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) string {
 
 // syncTestCaptureStdio swaps os.Stdin (with pending data) and os.Stdout for
 // pipes and returns what was written to stdout.
+//
+// While fn runs, stdin holds "secret-from-parent-stdin\n", so that a child
+// that reads it is caught, and stdout is a pipe read after fn returns (fn
+// must write less than a pipe buffer). Both are restored before it returns.
+// Concurrency: os.Stdin and os.Stdout are process-wide, so no other test
+// may run meanwhile: the test that calls it does not call t.Parallel, and
+// no parallel test runs beside a serial one.
+//
+// Time: O(s) | Space: O(s), where s is the size of what fn writes to
+// stdout.
 func syncTestCaptureStdio(t *testing.T, fn func()) string {
 	t.Helper()
 	stdinR, stdinW, err := os.Pipe()
@@ -162,6 +204,14 @@ func syncTestCaptureStdio(t *testing.T, fn func()) string {
 	return string(data)
 }
 
+// TestPushWithSystemGitNeverPromptsNorWritesProcessStdio checks how
+// pushWithSystemGit runs git: prompts off (GIT_TERMINAL_PROMPT=0,
+// GCM_INTERACTIVE=never, and for ssh an askpass that answers nothing even
+// when a desktop askpass is set), nothing read from this process's stdin or
+// written to its stdout, git's stderr in the error, an authentication
+// failure not taken for a rejection, and the push arguments. serve speaks
+// its protocol on stdout, and a CLI run by a script has nobody to answer a
+// prompt: either would hang or corrupt the session.
 func TestPushWithSystemGitNeverPromptsNorWritesProcessStdio(t *testing.T) {
 	record := syncTestFakeGit(t, "To remote\n", "fatal: Authentication failed", 1)
 	// The askpass dialog of a Linux desktop session.
@@ -219,6 +269,10 @@ func TestRunSystemGitKeepsCallersAskpassSetup(t *testing.T) {
 	}
 }
 
+// TestPushWithSystemGitClassifiesRejection checks that a push git refuses
+// because origin's main moved ("[rejected] (fetch first)" in its porcelain
+// output) comes back as errPushRejected: Sync answers it with another pass
+// and Push with domain.ErrSyncConflict, instead of a plain failure.
 func TestPushWithSystemGitClassifiesRejection(t *testing.T) {
 	syncTestFakeGit(t, "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n", "error: failed to push some refs", 1)
 	err := pushWithSystemGit(context.Background(), t.TempDir())
@@ -227,6 +281,8 @@ func TestPushWithSystemGitClassifiesRejection(t *testing.T) {
 	}
 }
 
+// TestPushWithSystemGitSuccess checks that a push git reports as done (exit
+// 0, the ref up to date in its porcelain output) returns no error.
 func TestPushWithSystemGitSuccess(t *testing.T) {
 	syncTestFakeGit(t, "To remote\n=\trefs/heads/main:refs/heads/main\t[up to date]\nDone\n", "", 0)
 	if err := pushWithSystemGit(context.Background(), t.TempDir()); err != nil {
@@ -234,7 +290,15 @@ func TestPushWithSystemGitSuccess(t *testing.T) {
 	}
 }
 
+// TestIsPushRejection pins which go-git push errors mean that origin's main
+// moved, a race another pass resolves: a non-fast-forward update, a remote
+// ref that is not at the expected value, and a remote-side failure to lock
+// or update the ref; a hook that declined the push or a missing
+// authentication do not. Taking a refusal for a race would make sync retry
+// what can never succeed; the reverse would fail a sync that one more pass
+// would finish.
 func TestIsPushRejection(t *testing.T) {
+	t.Parallel()
 	cases := map[string]bool{
 		"non-fast-forward update: refs/heads/main":                                     true,
 		"remote ref refs/heads/main required to be abc but is def":                     true,
@@ -255,6 +319,7 @@ func TestIsPushRejection(t *testing.T) {
 // push and clone to the git binary; network failures, rejected pushes and
 // cancellations do not.
 func TestSystemGitMayRecover(t *testing.T) {
+	t.Parallel()
 	handshake := func(err error) error { return fmt.Errorf("ssh: handshake failed: %w", err) }
 	agent := func(msg string) error { return fmt.Errorf("error creating SSH agent: %q", errors.New(msg)) }
 	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
@@ -305,7 +370,11 @@ func TestSystemGitMayRecover(t *testing.T) {
 }
 
 // samePath compares paths after resolving symlinks (macOS /var is a link to
-// /private/var, and go-billy may report either form).
+// /private/var, and go-billy may report either form). When either path does
+// not resolve, it compares the cleaned paths as written.
+//
+// Time: O(l) | Space: O(l), where l is the length of the paths: one lstat
+// per component of each.
 func samePath(a, b string) bool {
 	ra, errA := filepath.EvalSymlinks(a)
 	rb, errB := filepath.EvalSymlinks(b)

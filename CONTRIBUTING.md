@@ -138,7 +138,9 @@ on a machine without network access, pass `--local-toolchain`.
 **Dependabot** (`.github/dependabot.yml`) proposes updates on this schedule:
 
 - the Go modules, weekly: the main module, `tools/benchgate`, and
-  `tools/release`, which pins the SBOM generator the release build runs;
+  `tools/release`, which pins the SBOM generator the release build runs as a
+  tool directive (go marks it `// indirect`, so its entry allows indirect
+  requirements too);
 - the actions the workflows use, monthly;
 - the TypeScript SDK's dev dependencies, monthly.
 

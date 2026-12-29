@@ -13,6 +13,10 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// sampleTruncatePlan returns a small truncate plan (one stream, one
+// transaction kept and one dropped below the threshold timestamp 2), made
+// fresh for each call. Truncate records a plan without carrying it out, so
+// these tests check what it writes, not what the plan says.
 func sampleTruncatePlan() dr.TruncatePlan {
 	return dr.TruncatePlan{
 		ThresholdTimestamp: 2,
@@ -20,19 +24,26 @@ func sampleTruncatePlan() dr.TruncatePlan {
 	}
 }
 
+// TestTruncateRecordsPlanWithoutRemovingData checks what truncate does
+// today: it records the plan and removes nothing. main does not move; a
+// safety branch points at main; a plan branch points at a plan commit that
+// keeps main's tree, has main as its only parent and says "no data removed";
+// every transaction is still there; and the maintenance lock is released.
+// A truncate that dropped data or moved main would lose history that only
+// the safety branch could give back.
 func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
-	requireGitForBundle(t)
+	t.Parallel()
+	requireGitOnPath(t)
 	ctx := context.Background()
-	store := NewStore()
-	repoDir := newBundleTestRepo(t, store)
-	stream, firstHash, _ := writeTx(t, ctx, store, repoDir, domain.Transaction{
+	store, repoDir := newBundleTestRepo(t)
+	stream, firstHash, _ := writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HTRUNC1", Timestamp: 1, Collection: "users", DocID: "alice", Op: domain.TxOpPut, Snapshot: []byte(`{"v":1}`),
 	})
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HTRUNC2", Timestamp: 3, Collection: "users", DocID: "alice", Op: domain.TxOpPut,
 		Snapshot: []byte(`{"v":2}`), ParentHash: firstHash,
 	})
-	txsBefore, err := store.LoadStreamTxs(ctx, repoDir, stream)
+	txsBefore, err := store.LoadStreamTxs(ctx, stream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +52,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	execution, err := store.Truncate(ctx, repoDir, sampleTruncatePlan(), dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, sampleTruncatePlan(), dr.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
@@ -81,7 +92,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatalf("plan commit message is not explicit: %q", planCommit.Message)
 	}
 
-	txsAfter, err := store.LoadStreamTxs(ctx, repoDir, stream)
+	txsAfter, err := store.LoadStreamTxs(ctx, stream)
 	if err != nil || len(txsAfter) != len(txsBefore) || len(txsAfter) != 2 {
 		t.Fatalf("transactions changed: before %d after %d (%v)", len(txsBefore), len(txsAfter), err)
 	}
@@ -96,9 +107,9 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 // The plan commit stays unreferenced until its branch exists, so truncate
 // takes the exclusive maintenance lock and waits for writers holding it shared.
 func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
-	requireGitForBundle(t)
-	store := NewStore()
-	repoDir := newBundleTestRepo(t, store, "alice")
+	t.Parallel()
+	requireGitOnPath(t)
+	store, repoDir := newBundleTestRepo(t, "alice")
 	writer, err := LockRepoShared(context.Background(), repoDir, time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +118,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if _, err := store.Truncate(ctx, repoDir, sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := store.Truncate(ctx, sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected truncate to wait for the lock, got %v", err)
 	}
 	refs, err := truncateTestRefNames(repoDir)
@@ -121,20 +132,28 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 	}
 }
 
+// TestTruncateNeverOverwritesExistingBranches checks that truncate refuses
+// to run when the name of its safety branch is taken (here every name it
+// could pick in the next five seconds) and leaves those branches as they
+// were: overwriting one would destroy the safety copy of an earlier
+// truncate.
+//
+// It does not run in parallel: the names it takes cover five seconds from
+// its start, and beside the writes of other tests the truncate could come
+// later than that and pick a free name.
 func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
-	requireGitForBundle(t)
-	store := NewStore()
-	repoDir := newBundleTestRepo(t, store, "alice")
+	requireGitOnPath(t)
+	store, repoDir := newBundleTestRepo(t, "alice")
 	sentinel := plumbing.NewHash(strings.Repeat("ab", 20))
 	// Occupy the names truncate will pick for the next few seconds.
 	start := time.Now().UTC()
 	for i := 0; i < 5; i++ {
 		name := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + start.Add(time.Duration(i)*time.Second).Format("20060102T150405Z"))
-		if err := updateRefCAS(repoDir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}); err != nil {
+		if err := testRuntime.updateRefCAS(repoDir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.Truncate(context.Background(), repoDir, sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); err == nil {
+	if _, err := store.Truncate(context.Background(), sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); err == nil {
 		t.Fatal("expected truncate to refuse an existing branch name")
 	}
 	for i := 0; i < 5; i++ {
@@ -145,6 +164,14 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	}
 }
 
+// truncateTestRefNames returns the name of every ref of the repository at
+// repoDir, read with a go-git handle opened for the occasion, so it sees what
+// is on disk whatever testRuntime caches.
+//
+// Errors: those of opening the repository or listing its refs, as they are.
+//
+// Time: O(r) | Space: O(r), where r is the number of refs (loose and
+// packed).
 func truncateTestRefNames(repoDir string) ([]string, error) {
 	repo, err := git.PlainOpen(repoDir)
 	if err != nil {

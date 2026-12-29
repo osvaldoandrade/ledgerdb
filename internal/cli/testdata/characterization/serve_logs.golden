@@ -1,0 +1,50 @@
+# Characterization transcript of "ledgerdb serve --stdio", written by the
+# tests in internal/cli/characterization_serve_repl_test.go. Do not edit it by
+# hand.
+#
+# "> " is a line written to the stdin of serve, "< " the line serve answered
+# with on stdout, byte for byte but for the placeholders (<sha1:N>, <ulid:N>
+# and the like: see the other transcripts). After the last line of a session
+# comes the exit code of serve once its stdin is closed, and what it wrote to
+# stderr ("$" ends each line).
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== defaults: a text record
+> {"id":1,"args":["doc","put","notes","n1","--payload","{}"]}
+< {"id":1,"exit_code":0,"stdout":"Commit: <sha1:1>\nTx Hash: <sha256:1>\nTx ID: <ulid:1>\n","stderr":"","index_sync":{"ok":false,"error":"open sqlite index: file is not a database (26)"}}
+exit: 0
+stderr:
+  time=<time> level=WARN msg="serve: index write-through failed" db=<db> error="open sqlite index: file is not a database (26)"$
+
+== --log-format json
+> {"id":1,"args":["doc","put","notes","n1","--payload","{}"]}
+< {"id":1,"exit_code":0,"stdout":"Commit: <sha1:1>\nTx Hash: <sha256:1>\nTx ID: <ulid:1>\n","stderr":"","index_sync":{"ok":false,"error":"open sqlite index: file is not a database (26)"}}
+exit: 0
+stderr:
+  {"time":"<time>","level":"WARN","msg":"serve: index write-through failed","db":"<db>","error":"open sqlite index: file is not a database (26)"}$
+
+== LEDGERDB_LOG_FORMAT=json
+> {"id":1,"args":["doc","put","notes","n1","--payload","{}"]}
+< {"id":1,"exit_code":0,"stdout":"Commit: <sha1:1>\nTx Hash: <sha256:1>\nTx ID: <ulid:1>\n","stderr":"","index_sync":{"ok":false,"error":"open sqlite index: file is not a database (26)"}}
+exit: 0
+stderr:
+  {"time":"<time>","level":"WARN","msg":"serve: index write-through failed","db":"<db>","error":"open sqlite index: file is not a database (26)"}$
+
+== --log-level error: nothing below it
+> {"id":1,"args":["doc","put","notes","n1","--payload","{}"]}
+< {"id":1,"exit_code":0,"stdout":"Commit: <sha1:1>\nTx Hash: <sha256:1>\nTx ID: <ulid:1>\n","stderr":"","index_sync":{"ok":false,"error":"open sqlite index: file is not a database (26)"}}
+exit: 0
+
+== LEDGERDB_LOG_LEVEL=error: nothing below it
+> {"id":1,"args":["doc","put","notes","n1","--payload","{}"]}
+< {"id":1,"exit_code":0,"stdout":"Commit: <sha1:1>\nTx Hash: <sha256:1>\nTx ID: <ulid:1>\n","stderr":"","index_sync":{"ok":false,"error":"open sqlite index: file is not a database (26)"}}
+exit: 0
+
+== a flag wins over its variable
+> {"id":1,"args":["doc","put","notes","n1","--payload","{}"]}
+< {"id":1,"exit_code":0,"stdout":"Commit: <sha1:1>\nTx Hash: <sha256:1>\nTx ID: <ulid:1>\n","stderr":"","index_sync":{"ok":false,"error":"open sqlite index: file is not a database (26)"}}
+exit: 0
+stderr:
+  time=<time> level=WARN msg="serve: index write-through failed" db=<db> error="open sqlite index: file is not a database (26)"$

@@ -16,14 +16,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// ManifestFileName is the repository manifest. It lives next to the bare
-// repository's refs and objects, outside git history, so `git clone` never
-// carries it: readers must cope with its absence.
-const ManifestFileName = "db.yaml"
-
 // ManifestSource tells where the manifest returned by ResolveManifest came from.
 type ManifestSource string
 
+// The sources of a manifest. The SDK tells them apart (a detected or file
+// manifest binds the client's options, a default one does not).
 const (
 	// ManifestSourceFile: db.yaml exists and is authoritative.
 	ManifestSourceFile ManifestSource = "file"
@@ -46,106 +43,96 @@ type ManifestFile struct {
 	Problems []error
 }
 
+// renderManifest writes manifest, its defaults filled in, as db.yaml: one
+// "key: value" line per field, in a fixed order.
+//
+// Guarantees: the name is put on one line, runs of white space becoming one
+// space; created_at, when set, is written in UTC with the nanoseconds it
+// has; applied_migrations, when there are any, are joined by commas,
+// unescaped. Values are written as given, valid or not: the bytes are
+// pinned by TestCharacterizationManifestBytes.
+//
+// Time: O(n) | Space: O(n), where n is the size of the result.
 func renderManifest(manifest domain.Manifest) string {
 	manifest = manifest.WithDefaults()
-	createdAt := ""
-	if !manifest.CreatedAt.IsZero() {
-		createdAt = manifest.CreatedAt.UTC().Format(time.RFC3339Nano)
-	}
-
-	var builder strings.Builder
-	fmt.Fprintf(&builder, "version: %d\n", manifest.Version)
-	builder.WriteString("name: ")
+	var b strings.Builder
 	// One line per key: a line break in the name would inject keys.
-	builder.WriteString(strings.Join(strings.Fields(manifest.Name), " "))
-	builder.WriteString("\n")
-	builder.WriteString("stream_layout: ")
-	builder.WriteString(string(manifest.StreamLayout))
-	builder.WriteString("\n")
-	builder.WriteString("history_mode: ")
-	builder.WriteString(string(manifest.HistoryMode))
-	builder.WriteString("\n")
-	if createdAt != "" {
-		builder.WriteString("created_at: ")
-		builder.WriteString(createdAt)
-		builder.WriteString("\n")
+	fmt.Fprintf(&b, "version: %d\nname: %s\nstream_layout: %s\nhistory_mode: %s\n", manifest.Version,
+		strings.Join(strings.Fields(manifest.Name), " "), manifest.StreamLayout, manifest.HistoryMode)
+	if !manifest.CreatedAt.IsZero() {
+		b.WriteString("created_at: " + manifest.CreatedAt.UTC().Format(time.RFC3339Nano) + "\n")
 	}
 	if len(manifest.AppliedMigrations) > 0 {
-		builder.WriteString("applied_migrations: ")
-		builder.WriteString(strings.Join(manifest.AppliedMigrations, ","))
-		builder.WriteString("\n")
+		b.WriteString("applied_migrations: " + strings.Join(manifest.AppliedMigrations, ",") + "\n")
 	}
-	return builder.String()
+	return b.String()
 }
 
 // parseManifestFields parses every line it can. Invalid values are reported
 // in problems and left empty (not defaulted), so callers can tell "absent"
 // (which has a meaning, e.g. a v1 manifest without stream_layout is flat)
 // from "unreadable".
+//
+// The file is read line by line as "key: value", the first colon splitting
+// the two and both trimmed. Keys match exactly (lower case) and the last
+// value of a key wins; lines without a colon and unknown keys, comments
+// among them, are skipped; a comment after a value is part of the value.
+// Absent fields get the defaults of domain.Manifest. For the same reason as
+// above, the layout is unknown (empty) when the version cannot be read and
+// no layout is given. TestCharacterizationManifestLenientReading pins all of
+// this.
+//
+// Guarantees: one problem per value that cannot be read, "parse manifest
+// <key>: <cause>", in file order.
+// Concurrency: pure.
+// Why lenient: `ledgerdb repair manifest` rebuilds a damaged file from the
+// fields that still read.
+//
+// Time: O(n) | Space: O(n), where n is len(data): every CLI start-up pays it
+// (LoadManifest), so it copies data once and allocates otherwise only the
+// problems and the migration list.
 func parseManifestFields(data []byte) (domain.Manifest, []error) {
-	lines := strings.Split(string(data), "\n")
-	manifest := domain.Manifest{}
+	var manifest domain.Manifest
 	var problems []error
-	invalidVersion := false
-	invalidLayout := false
-	invalidMode := false
-	layoutSeen := false
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	// badVersion, badLayout and badMode record that the last value of their
+	// key could not be read; layoutSeen that stream_layout was given at all.
+	var badVersion, badLayout, badMode, layoutSeen bool
+	for line := range strings.SplitSeq(string(data), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
 			continue
 		}
-
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		key := strings.TrimSpace(parts[0])
-		value := strings.TrimSpace(parts[1])
-
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		var err error
 		switch key {
 		case "version":
-			version, err := strconv.Atoi(value)
-			if err != nil {
-				problems = append(problems, fmt.Errorf("parse manifest version: %w", err))
-				invalidVersion = true
-				continue
+			var version int
+			if version, err = strconv.Atoi(value); err == nil {
+				manifest.Version = version
 			}
-			manifest.Version = version
-			invalidVersion = false
+			badVersion = err != nil
 		case "name":
 			manifest.Name = value
 		case "stream_layout":
-			layoutSeen = true
-			layout, err := domain.ParseStreamLayout(value)
-			if err != nil {
-				problems = append(problems, fmt.Errorf("parse manifest stream_layout: %w", err))
-				invalidLayout = true
-				continue
+			var layout domain.StreamLayout
+			if layout, err = domain.ParseStreamLayout(value); err == nil {
+				manifest.StreamLayout = layout
 			}
-			manifest.StreamLayout = layout
-			invalidLayout = false
+			layoutSeen, badLayout = true, err != nil
 		case "history_mode":
-			mode, err := domain.ParseHistoryMode(value)
-			if err != nil {
-				problems = append(problems, fmt.Errorf("parse manifest history_mode: %w", err))
-				invalidMode = true
-				continue
+			var mode domain.HistoryMode
+			if mode, err = domain.ParseHistoryMode(value); err == nil {
+				manifest.HistoryMode = mode
 			}
-			manifest.HistoryMode = mode
-			invalidMode = false
+			badMode = err != nil
 		case "created_at":
 			if value == "" {
 				continue
 			}
-			parsed, err := time.Parse(time.RFC3339Nano, value)
-			if err != nil {
-				problems = append(problems, fmt.Errorf("parse manifest created_at: %w", err))
-				continue
+			var at time.Time
+			if at, err = time.Parse(time.RFC3339Nano, value); err == nil {
+				manifest.CreatedAt = at.UTC()
 			}
-			manifest.CreatedAt = parsed.UTC()
 		case "applied_migrations":
 			if value == "" {
 				continue
@@ -153,27 +140,35 @@ func parseManifestFields(data []byte) (domain.Manifest, []error) {
 			parts := strings.Split(value, ",")
 			migrations := make([]string, 0, len(parts))
 			for _, part := range parts {
-				name := strings.TrimSpace(part)
-				if name != "" {
+				if name := strings.TrimSpace(part); name != "" {
 					migrations = append(migrations, name)
 				}
 			}
 			manifest.AppliedMigrations = migrations
+		}
+		if err != nil {
+			problems = append(problems, fmt.Errorf("parse manifest %s: %w", key, err))
 		}
 	}
 
 	manifest = manifest.WithDefaults()
 	// An absent stream_layout means flat for v1 and sharded for v2, so it is
 	// unknown when the version itself is unreadable.
-	if invalidLayout || (invalidVersion && !layoutSeen) {
+	if badLayout || (badVersion && !layoutSeen) {
 		manifest.StreamLayout = ""
 	}
-	if invalidMode {
+	if badMode {
 		manifest.HistoryMode = ""
 	}
 	return manifest, problems
 }
 
+// parseManifest is parseManifestFields for the callers that take a valid
+// file only: the manifest, or the first problem.
+//
+// Errors: the first problem of parseManifestFields, with a zero manifest.
+//
+// Time: O(n) | Space: O(n), where n is len(data).
 func parseManifest(data []byte) (domain.Manifest, error) {
 	manifest, problems := parseManifestFields(data)
 	if len(problems) > 0 {
@@ -182,57 +177,93 @@ func parseManifest(data []byte) (domain.Manifest, error) {
 	return manifest, nil
 }
 
-// LoadManifest returns the repository manifest. db.yaml is authoritative
-// when present. When it is missing (db.yaml is not versioned, so every git
-// clone lacks it) the layout and history mode are detected from the
-// documents instead of assuming the legacy flat layout, which used to hide
-// every document of a sharded repository. See ResolveManifest.
-func LoadManifest(path string) (domain.Manifest, error) {
-	manifest, _, err := ResolveManifest(context.Background(), path)
+// LoadManifest returns the manifest of the repository at repoPath. db.yaml
+// is authoritative when present. When it is missing (db.yaml is not
+// versioned, so every git clone lacks it) the layout and history mode are
+// detected from the documents instead of assuming the legacy flat layout,
+// which used to hide every document of a sharded repository. It is
+// ResolveManifest with repoPath as both the resolved and the given path.
+//
+// Errors: ResolveManifest's.
+// Why no context: its callers, the migrate port and the tests, have none to
+// give; detection runs under context.Background().
+//
+// Time: O(m + c·w) | Space: O(m + w), with m, c and w as in ResolveManifest.
+func (rt *Runtime) LoadManifest(repoPath string) (domain.Manifest, error) {
+	manifest, _, err := rt.ResolveManifest(context.Background(), repoPath, repoPath)
 	return manifest, err
 }
 
 // ResolveManifest is LoadManifest that also reports where the manifest came
-// from. Without db.yaml it detects the format with DetectStreamFormat:
-// detected → that format; nothing to detect (no documents, or path is not a
-// repository yet) → current defaults (sharded/append); collections that
-// disagree → an error wrapping ErrFormatAmbiguous that explains how to write
-// db.yaml with `ledgerdb repair manifest`.
-func ResolveManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
-	file, err := ReadManifestFile(path)
+// from, and that keeps apart the two spellings of the repository: repoPath,
+// the path the driver resolved, which format detection opens (through the
+// handle of rt) and whose base name names an inferred manifest; and given,
+// the path as the user wrote it, through which db.yaml is read and which
+// the advice of the errors quotes, so that the user reads back what they
+// typed. Without db.yaml it detects the format with DetectStreamFormat:
+// detected → that format; nothing to detect (no documents, or repoPath is
+// not a repository yet) → current defaults (sharded/append); collections
+// that disagree → an error wrapping ErrFormatAmbiguous that explains how to
+// write db.yaml with `ledgerdb repair manifest`.
+//
+// Requires: given names the directory repoPath names (repoPath is given
+// resolved), or is repoPath itself.
+// Errors: ReadManifestFile's; the first problem of a db.yaml that does not
+// read, followed by " (fix db.yaml or rewrite it with `ledgerdb --repo
+// <given> repair manifest`)"; inferManifest's. Each comes with a zero
+// manifest and no source.
+// Concurrency: db.yaml is read without a lock; detection holds the handle of
+// repoPath.
+//
+// Time: O(m + c·w) | Space: O(m + w), where m is the size of db.yaml and c
+// and w are as in DetectStreamFormat, which runs only without db.yaml.
+func (rt *Runtime) ResolveManifest(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, error) {
+	file, err := ReadManifestFile(given)
 	if err != nil {
 		return domain.Manifest{}, "", err
 	}
 	if file.Exists {
 		if len(file.Problems) > 0 {
 			return domain.Manifest{}, "", fmt.Errorf("%w (fix %s or rewrite it with `ledgerdb --repo %s repair manifest`)",
-				file.Problems[0], ManifestFileName, path)
+				file.Problems[0], domain.ManifestFileName, given)
 		}
 		return file.Manifest, ManifestSourceFile, nil
 	}
-	return inferManifest(ctx, path)
+	return rt.inferManifest(ctx, repoPath, given)
 }
 
-// inferManifest builds the manifest of a repository without db.yaml.
-func inferManifest(ctx context.Context, path string) (domain.Manifest, ManifestSource, error) {
+// inferManifest builds the manifest of a repository without db.yaml: the
+// current version, the base name of repoPath as name, and the format
+// DetectStreamFormat finds in repoPath, or the current defaults (sharded,
+// append) when there is nothing to detect.
+//
+// Requires: repoPath and given as in ResolveManifest.
+// Errors: one that wraps domain.ErrFormatAmbiguous, names given and says how
+// to write db.yaml with `ledgerdb --repo <given> repair manifest`, when
+// collections disagree; "detect stream format: <cause>" for any other
+// failure (the blank path among them: "open git repo: empty path"). A path
+// that is not a repository is not an error.
+//
+// Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
+func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, error) {
 	manifest := domain.Manifest{
 		Version:      domain.ManifestVersion,
-		Name:         manifestNameFor(path),
+		Name:         filepath.Base(repoPath),
 		StreamLayout: domain.DefaultStreamLayout,
 		HistoryMode:  domain.DefaultHistoryMode,
 	}
 
-	format, err := DetectStreamFormat(ctx, path)
+	format, err := rt.DetectStreamFormat(ctx, repoPath)
 	switch {
 	case errors.Is(err, git.ErrRepositoryNotExists):
 		// Not a repository (yet): the command itself reports that, and
 		// commands that need no repository keep working.
 		return manifest, ManifestSourceDefault, nil
-	case errors.Is(err, ErrFormatAmbiguous):
+	case errors.Is(err, domain.ErrFormatAmbiguous):
 		return domain.Manifest{}, "", fmt.Errorf(
 			"%s is missing in %s and %w; choose the format and write it with "+
 				"`ledgerdb --repo %s repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`",
-			ManifestFileName, path, err, path)
+			domain.ManifestFileName, given, err, given)
 	case err != nil:
 		return domain.Manifest{}, "", fmt.Errorf("detect stream format: %w", err)
 	case !format.Found:
@@ -244,17 +275,15 @@ func inferManifest(ctx context.Context, path string) (domain.Manifest, ManifestS
 	return manifest, ManifestSourceDetected, nil
 }
 
-func manifestNameFor(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
-	}
-	return filepath.Base(path)
-}
-
 // ReadManifestFile reads db.yaml leniently. A missing file is not an error
 // (Exists is false); only I/O failures are.
+//
+// Errors: "read manifest: <cause>", among them a db.yaml that is a
+// directory.
+//
+// Time: O(m) | Space: O(m), where m is the size of db.yaml.
 func ReadManifestFile(path string) (ManifestFile, error) {
-	data, err := os.ReadFile(filepath.Join(path, ManifestFileName))
+	data, err := os.ReadFile(filepath.Join(path, domain.ManifestFileName))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ManifestFile{}, nil
@@ -268,8 +297,23 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 // WriteManifestFile writes db.yaml atomically (temp file, fsync, rename), so
 // concurrent readers never observe a torn manifest. With replace false it
 // refuses to touch an existing db.yaml (the error wraps os.ErrExist).
+//
+// Guarantees: db.yaml holds renderManifest's bytes, with mode 0644, or keeps
+// its old content; the temp file (db.yaml.tmp-<12 hex digits>) never stays
+// behind; the directory is not created, and its absence is an error
+// wrapping os.ErrNotExist; the rename is flushed on a best-effort basis
+// (syncDir). The check of replace false is not atomic with the rename: a
+// db.yaml created in between is replaced.
+// Errors: "write manifest: <path of db.yaml>: file already exists", wrapping
+// os.ErrExist, when replace is false; "write manifest: <cause>" for every
+// other failure.
+// Concurrency: no lock: writers race and the last rename wins, whole.
+// Why not writeFileAtomic: db.yaml keeps mode 0644, which a file made by
+// os.CreateTemp (0600) would not have.
+//
+// Time: O(n) | Space: O(n), where n is the size of the manifest.
 func WriteManifestFile(path string, manifest domain.Manifest, replace bool) error {
-	target := filepath.Join(path, ManifestFileName)
+	target := filepath.Join(path, domain.ManifestFileName)
 	if !replace {
 		if _, err := os.Lstat(target); err == nil {
 			return fmt.Errorf("write manifest: %s: %w", target, os.ErrExist)
@@ -295,6 +339,14 @@ func WriteManifestFile(path string, manifest domain.Manifest, replace bool) erro
 	return nil
 }
 
+// writeManifestTemp creates the file path, which must not exist yet, with
+// mode 0644, writes data to it and flushes it to disk.
+//
+// Errors: the operating system's, unwrapped (one wrapping os.ErrExist when
+// path exists). The file is closed in every case, but a partial one stays
+// on disk for the caller to remove.
+//
+// Time: O(n) | Space: O(1), where n is len(data).
 func writeManifestTemp(path string, data []byte) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {

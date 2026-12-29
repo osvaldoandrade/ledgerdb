@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -14,17 +16,25 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// IssueStateMismatch reports a state/ entry that does not hold the document
-// rebuilt from its stream (deep verify only).
-const IssueStateMismatch = "state_mismatch"
-
 // compareState returns "" when the state/ entry agrees with the head state
-// rebuilt from the stream, or a description of the difference.
+// rebuilt from the stream, or a description of the difference, which a deep
+// verify reports as an IssueStateMismatch.
 //
 // The comparison is semantic: state snapshots are canonicalized while a
 // rebuilt document is the raw output of JSON patches, so key order,
 // whitespace and number spelling (1.50 vs 1.5) are ignored. Restores run a
 // deep verify, so a false positive here would make valid backups unusable.
+//
+// Requires: head is the state at the head of the stream's chain.
+// Guarantees: the first difference found is described, the checks running
+// in this order: the state decodes, belongs to the stream's document,
+// agrees on deletion, carries a snapshot, and its snapshot is the rebuilt
+// document.
+// Errors: none; a state that cannot be decoded or compared is described.
+// Concurrency: no shared state; the workers call it at once.
+//
+// Time: O(t + d) | Space: O(t + d), where t is the size of the state
+// transaction and d the size of the documents compared.
 func compareState(decoder Decoder, stateBlob doc.TxBlob, head chain.State) string {
 	stateTx, err := decoder.Decode(stateBlob.Bytes)
 	if err != nil {
@@ -60,7 +70,12 @@ func compareState(decoder Decoder, stateBlob doc.TxBlob, head chain.State) strin
 }
 
 // jsonEqual reports whether a and b encode the same JSON value: object key
-// order and whitespace are ignored and numbers compare by exact decimal value.
+// order and whitespace are ignored and numbers compare by exact decimal
+// value. Identical bytes are equal without being parsed.
+//
+// Errors: decodeJSON's, for an input that is not exactly one JSON value.
+//
+// Time: O(n) | Space: O(n), where n is len(a) + len(b).
 func jsonEqual(a, b []byte) (bool, error) {
 	if bytes.Equal(a, b) {
 		return true, nil
@@ -76,9 +91,16 @@ func jsonEqual(a, b []byte) (bool, error) {
 	return jsonValuesEqual(va, vb), nil
 }
 
+// decodeJSON parses data as exactly one JSON value, with every number kept
+// as its text (json.Number): float64 would merge distinct big numbers.
+//
+// Errors: the decoder's error; "trailing data after JSON value" when
+// anything but white space follows the value.
+//
+// Time: O(n) | Space: O(n), where n is len(data).
 func decodeJSON(data []byte) (any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber() // keep the exact digits; float64 would merge distinct big numbers
+	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
 		return nil, err
@@ -89,47 +111,34 @@ func decodeJSON(data []byte) (any, error) {
 	return value, nil
 }
 
+// jsonValuesEqual reports whether two values decoded by decodeJSON are
+// equal: numbers by decimal value, arrays element by element, objects key by
+// key in any order, and nil, booleans and strings by ==, which is false for
+// values of two different types.
+//
+// Time: O(n) | Space: O(h), where n is the number of values in a and b and h
+// the depth of their nesting (the recursion).
 func jsonValuesEqual(a, b any) bool {
 	switch x := a.(type) {
-	case nil:
-		return b == nil
-	case bool:
-		y, ok := b.(bool)
-		return ok && x == y
-	case string:
-		y, ok := b.(string)
-		return ok && x == y
 	case json.Number:
 		y, ok := b.(json.Number)
 		return ok && jsonNumbersEqual(string(x), string(y))
 	case []any:
 		y, ok := b.([]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if !jsonValuesEqual(x[i], y[i]) {
-				return false
-			}
-		}
-		return true
+		return ok && slices.EqualFunc(x, y, jsonValuesEqual)
 	case map[string]any:
 		y, ok := b.(map[string]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for key, xv := range x {
-			yv, ok := y[key]
-			if !ok || !jsonValuesEqual(xv, yv) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
+		return ok && maps.EqualFunc(x, y, jsonValuesEqual)
 	}
+	return a == b
 }
 
+// jsonNumbersEqual reports whether the JSON numbers a and b have the same
+// decimal value: 1.50, 1.5 and 15e-1 are equal, 9007199254740993 and
+// 9007199254740992 are not. A number parseDecimal refuses equals only its
+// own spelling.
+//
+// Time: O(n) | Space: O(n), where n is len(a) + len(b).
 func jsonNumbersEqual(a, b string) bool {
 	if a == b {
 		return true
@@ -149,50 +158,35 @@ type decimal struct {
 	exp      int64
 }
 
+// parseDecimal normalizes the JSON number s into a decimal, so that two
+// numbers have the same value exactly when their decimals are equal.
+//
+// Errors: ok is false for text that is not a JSON number (leading zeros
+// aside, which it accepts) and for an exponent outside the range of an
+// int32.
+//
+// Time: O(n) | Space: O(n), where n is len(s).
 func parseDecimal(s string) (decimal, bool) {
-	i := 0
-	negative := false
-	if i < len(s) && s[i] == '-' {
-		negative = true
-		i++
-	}
-	intStart := i
-	for i < len(s) && isDigit(s[i]) {
-		i++
-	}
-	intPart := s[intStart:i]
+	rest, negative := strings.CutPrefix(s, "-")
+	intPart, rest := cutDigits(rest)
 	if intPart == "" {
 		return decimal{}, false
 	}
 	frac := ""
-	if i < len(s) && s[i] == '.' {
-		i++
-		fracStart := i
-		for i < len(s) && isDigit(s[i]) {
-			i++
-		}
-		frac = s[fracStart:i]
-		if frac == "" {
+	if after, ok := strings.CutPrefix(rest, "."); ok {
+		if frac, rest = cutDigits(after); frac == "" {
 			return decimal{}, false
 		}
 	}
 	var exp int64
-	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
-		i++
-		expStart := i
-		if i < len(s) && (s[i] == '+' || s[i] == '-') {
-			i++
-		}
-		for i < len(s) && isDigit(s[i]) {
-			i++
-		}
-		parsed, err := strconv.ParseInt(s[expStart:i], 10, 32)
+	if rest != "" && (rest[0] == 'e' || rest[0] == 'E') {
+		parsed, err := strconv.ParseInt(rest[1:], 10, 32) // an optional sign, then digits
 		if err != nil {
 			return decimal{}, false
 		}
-		exp = parsed
+		exp, rest = parsed, ""
 	}
-	if i != len(s) {
+	if rest != "" {
 		return decimal{}, false
 	}
 
@@ -206,6 +200,13 @@ func parseDecimal(s string) (decimal, bool) {
 	return decimal{negative: negative, digits: trimmed, exp: exp}, true
 }
 
-func isDigit(c byte) bool {
-	return c >= '0' && c <= '9'
+// cutDigits splits s after its leading run of ASCII digits.
+//
+// Time: O(n) | Space: O(1), where n is the length of the run.
+func cutDigits(s string) (digits, rest string) {
+	i := 0
+	for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+		i++
+	}
+	return s[:i], s[i:]
 }

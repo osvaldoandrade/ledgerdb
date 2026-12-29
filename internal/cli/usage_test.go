@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -111,7 +110,7 @@ func TestInvalidDocumentInputIsAValidationError(t *testing.T) {
 // came out as text.
 func TestMigrateStatusErrorsHonourJSON(t *testing.T) {
 	repo := cliInitRepoForTest(t)
-	writeMigrationFileForTest(t, repo, "bad-name.json", `[]`)
+	charWriteFile(t, filepath.Join(repo, "migrations", "bad-name.json"), `[]`)
 	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "migrate", "status", "--json")
 	if code != ExitInvalid || stdout != "" {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
@@ -124,9 +123,7 @@ func TestMigrateStatusErrorsHonourJSON(t *testing.T) {
 // TestGCRejectsAPruneGitCannotRead: only git gc read --prune, after gc had
 // waited for the repository lock, so a mistyped value was an internal error.
 func TestGCRejectsAPruneGitCannotRead(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	requireGitForCLITest(t)
 	repo := cliInitRepoForTest(t)
 	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "maintenance", "gc", "--prune", "bogus")
 	if code != ExitInvalid || stdout != "" {
@@ -171,7 +168,7 @@ func TestEveryCommandChecksItsArguments(t *testing.T) {
 			t.Errorf("%s with an empty argument: %v", cmd.CommandPath(), err)
 		}
 	}
-	walk(newRootCmd())
+	walk(newTestRootCmd())
 }
 
 // TestStrayArgumentRunsNothing: the command fails before it runs, so init
@@ -213,7 +210,7 @@ func TestEmptyArgumentIsAccepted(t *testing.T) {
 func TestCommandGroupsPrintTheirHelp(t *testing.T) {
 	repo := cliInitRepoForTest(t)
 	groups := 0
-	for _, cmd := range newRootCmd().Commands() {
+	for _, cmd := range newTestRootCmd().Commands() {
 		if cmd.Args == nil || reflect.ValueOf(cmd.Args).Pointer() != reflect.ValueOf(groupArgs).Pointer() {
 			continue
 		}
@@ -228,6 +225,10 @@ func TestCommandGroupsPrintTheirHelp(t *testing.T) {
 	}
 }
 
+// TestArgsRequestJSON checks how argsRequestJSON reads --json from the raw
+// arguments, for an error cobra raised before it parsed the flags: the flag
+// alone or =true asks for JSON, the last occurrence wins, nothing after
+// "--" counts, and a value that is not a boolean does not ask.
 func TestArgsRequestJSON(t *testing.T) {
 	cases := map[string]struct {
 		args []string
@@ -244,16 +245,5 @@ func TestArgsRequestJSON(t *testing.T) {
 		if got := argsRequestJSON(tc.args); got != tc.want {
 			t.Errorf("%s: argsRequestJSON(%q) = %v, want %v", name, tc.args, got, tc.want)
 		}
-	}
-}
-
-func writeMigrationFileForTest(t *testing.T, repo, name, content string) {
-	t.Helper()
-	dir := filepath.Join(repo, "migrations")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir migrations: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-		t.Fatalf("write migration: %v", err)
 	}
 }

@@ -10,14 +10,7 @@ import (
 
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
-
-// ErrFsckFailed is returned by Maintain when the connectivity check reports
-// problems; the result still carries the fsck output.
-var ErrFsckFailed = errors.New("ledgerdb-sdk: git fsck reported problems")
 
 // MaintainOptions configures Client.Maintain.
 type MaintainOptions struct {
@@ -48,21 +41,31 @@ type ObjectStats struct {
 
 // MaintenanceStep reports one step of Client.Maintain.
 type MaintenanceStep struct {
-	Name     string
-	Status   string
+	Name string
+	// Status is "ok", "skipped" or "failed".
+	Status string
+	// Detail says what the step did, why it was skipped, or its error.
 	Detail   string
 	Duration time.Duration
 }
 
 // MaintainResult is the outcome of Client.Maintain.
 type MaintainResult struct {
-	Status     string
+	// Status is "ok" or "failed"; empty when the lock was not taken.
+	Status string
+	// Strategy is the repack strategy git used.
 	Strategy   string
 	StartedAt  time.Time
 	FinishedAt time.Time
-	Before     ObjectStats
-	After      ObjectStats
-	Steps      []MaintenanceStep
+	// Before and After are the object counts before the first step and
+	// after the last count that succeeded.
+	Before ObjectStats
+	After  ObjectStats
+	// Steps are the steps that ran or were skipped, in order; after a
+	// failure, the failed step is the last one.
+	Steps []MaintenanceStep
+	// FsckRan reports that the connectivity check ran, FsckOK its verdict
+	// and FsckOutput what git printed.
 	FsckRan    bool
 	FsckOK     bool
 	FsckOutput string
@@ -75,13 +78,22 @@ type MaintainResult struct {
 // objects older than two weeks and compacts the SQLite sidecar, holding the
 // exclusive repository lock (writers of this and other processes wait).
 // Reads from this client wait while it runs.
+//
+// Guarantees: the result reports what ran also when Maintain fails.
+// Errors: ErrFsckFailed, wrapping the run's error, when the connectivity
+// check finds problems; the maintenance run's others (see
+// maintenanceapp.RunService.Run).
+// Concurrency: safe from any goroutine; runs serialize on the repository
+// lock.
+//
+// Time: O(1) | Space: O(1) here, plus the git commands, which walk every
+// object of the repository.
 func (c *Client) Maintain(ctx context.Context, opts MaintainOptions) (MaintainResult, error) {
 	runOpts := maintenanceapp.RunOptions{Full: opts.Full, Fsck: opts.Fsck, LockTimeout: opts.LockTimeout}
 	if !opts.SkipIndex {
 		runOpts.DBPath = c.cfg.Index.DBPath
 	}
-	service := maintenanceapp.NewRunService(gitrepo.NewMaintainer(), sqlitemaint.New(), platform.RealClock{})
-	result, err := service.Run(ctx, c.cfg.RepoPath, runOpts)
+	result, err := process.RunService(c.repoPath).Run(ctx, runOpts)
 	out := toMaintainResult(result)
 	if errors.Is(err, maintenanceapp.ErrFsckFailed) {
 		return out, fmt.Errorf("%w: %w", ErrFsckFailed, err)
@@ -89,37 +101,27 @@ func (c *Client) Maintain(ctx context.Context, opts MaintainOptions) (MaintainRe
 	return out, err
 }
 
-func toObjectStats(stats maintenanceapp.ObjectStats) ObjectStats {
-	return ObjectStats{
-		LooseObjects:   stats.LooseObjects,
-		LooseBytes:     stats.LooseBytes,
-		Packs:          stats.Packs,
-		PackBytes:      stats.PackBytes,
-		IdxBytes:       stats.IdxBytes,
-		PendingObjects: stats.PendingObjects,
-	}
-}
-
+// toMaintainResult returns result in the form of the SDK.
+//
+// Time: O(s) | Space: O(s), where s is the number of steps.
 func toMaintainResult(result maintenanceapp.RunResult) MaintainResult {
 	out := MaintainResult{
 		Status:     result.Status,
 		Strategy:   result.Strategy,
 		StartedAt:  result.StartedAt,
 		FinishedAt: result.FinishedAt,
-		Before:     toObjectStats(result.Before),
-		After:      toObjectStats(result.After),
-		Steps:      make([]MaintenanceStep, 0, len(result.Steps)),
+		Before:     ObjectStats(result.Before),
+		After:      ObjectStats(result.After),
+		Steps:      make([]MaintenanceStep, len(result.Steps)),
 	}
-	for _, step := range result.Steps {
-		out.Steps = append(out.Steps, MaintenanceStep{Name: step.Name, Status: step.Status, Detail: step.Detail, Duration: step.Duration})
+	for i, step := range result.Steps {
+		out.Steps[i] = MaintenanceStep(step)
 	}
-	if result.Fsck != nil {
-		out.FsckRan = true
-		out.FsckOK = result.Fsck.OK
-		out.FsckOutput = result.Fsck.Output
+	if fsck := result.Fsck; fsck != nil {
+		out.FsckRan, out.FsckOK, out.FsckOutput = true, fsck.OK, fsck.Output
 	}
-	if result.Sidecar != nil {
-		out.IndexMaintained = !result.Sidecar.Skipped && result.Sidecar.Optimized
+	if sidecar := result.Sidecar; sidecar != nil {
+		out.IndexMaintained = !sidecar.Skipped && sidecar.Optimized
 	}
 	return out
 }
@@ -127,6 +129,7 @@ func toMaintainResult(result maintenanceapp.RunResult) MaintainResult {
 // DoctorStatus is the severity of a doctor check or report.
 type DoctorStatus string
 
+// The severities, from best to worst.
 const (
 	DoctorOK       DoctorStatus = "ok"
 	DoctorWarn     DoctorStatus = "warn"
@@ -142,15 +145,19 @@ type DoctorCheck struct {
 
 // DoctorRemote compares refs/heads/main with refs/remotes/origin/main.
 type DoctorRemote struct {
+	// Present reports that origin's main is known locally.
 	Present bool
-	Ahead   int
-	Behind  int
+	// Ahead and Behind count the commits main has that origin's main lacks,
+	// and the other way round.
+	Ahead  int
+	Behind int
 }
 
 // DoctorIndex describes the SQLite sidecar relative to main.
 type DoctorIndex struct {
-	Path       string
-	Exists     bool
+	Path   string
+	Exists bool
+	// LastCommit is the commit the sidecar's rows correspond to.
 	LastCommit string
 	// BehindCommits is -1 when the lag could not be measured.
 	BehindCommits int
@@ -158,8 +165,9 @@ type DoctorIndex struct {
 
 // MaintenanceRecord is the last recorded maintenance run.
 type MaintenanceRecord struct {
-	Status        string
-	Strategy      string
+	Status   string
+	Strategy string
+	// Error is the text of the run's error; empty after a clean run.
 	Error         string
 	FinishedAt    time.Time
 	LastSuccessAt time.Time
@@ -167,12 +175,16 @@ type MaintenanceRecord struct {
 
 // DoctorReport is the outcome of Client.Doctor. Status is the worst check.
 type DoctorReport struct {
-	Status     DoctorStatus
-	RepoPath   string
-	CheckedAt  time.Time
-	Checks     []DoctorCheck
-	MainHash   string
-	Objects    ObjectStats
+	Status    DoctorStatus
+	RepoPath  string
+	CheckedAt time.Time
+	// Checks are in a fixed order; see `ledgerdb doctor --help`.
+	Checks []DoctorCheck
+	// MainHash is the commit of refs/heads/main; empty without one.
+	MainHash string
+	Objects  ObjectStats
+	// StaleLocks are the paths of the lock files old enough to be left over
+	// by a write that crashed, sorted.
 	StaleLocks []string
 	Remote     DoctorRemote
 	// Index is nil when the configured index database does not exist.
@@ -183,6 +195,8 @@ type DoctorReport struct {
 
 // Check returns the check with the given name ("loose_objects", "sidecar",
 // ...; see `ledgerdb doctor --help`).
+//
+// Time: O(c) | Space: O(1), where c is the number of checks.
 func (r DoctorReport) Check(name string) (DoctorCheck, bool) {
 	for _, check := range r.Checks {
 		if check.Name == name {
@@ -194,6 +208,16 @@ func (r DoctorReport) Check(name string) (DoctorCheck, bool) {
 
 // Doctor inspects the repository (read-only) and reports its health. The
 // index sidecar is checked when the configured index database exists.
+//
+// Errors: "stat index database: <cause>" when the sidecar file cannot be
+// examined; those of the diagnosis (see doctorapp.Service.Diagnose); a
+// failed check is in the report, not an error.
+// Concurrency: safe from any goroutine; takes no lock, so a write in flight
+// shows as it stands on disk.
+//
+// Time: O(L·log L + c) | Space: O(L), plus the reads of the repository,
+// where L is the number of lock files and c the commits walked to measure
+// the lag of the sidecar (bounded; see doctorapp.Service.Diagnose).
 func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	opts := doctorapp.Options{}
 	if exists, err := indexDatabaseExists(c.cfg.Index.DBPath); err != nil {
@@ -201,37 +225,40 @@ func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	} else if exists {
 		opts.DBPath = c.cfg.Index.DBPath
 	}
-	service := doctorapp.NewService(gitrepo.NewInspector(), sqlitemaint.New(), platform.RealClock{})
-	report, err := service.Diagnose(ctx, c.cfg.RepoPath, opts)
+	report, err := process.DoctorService(c.repoPath).Diagnose(ctx, opts)
 	if err != nil {
 		return DoctorReport{}, err
 	}
 	return toDoctorReport(report), nil
 }
 
+// toDoctorReport returns report in the form of the SDK.
+//
+// Time: O(c + l) | Space: O(c + l), where c is the number of checks and l
+// the number of stale locks.
 func toDoctorReport(report doctorapp.Report) DoctorReport {
 	out := DoctorReport{
 		Status:     DoctorStatus(report.Status),
 		RepoPath:   report.RepoPath,
 		CheckedAt:  report.CheckedAt,
-		Checks:     make([]DoctorCheck, 0, len(report.Checks)),
+		Checks:     make([]DoctorCheck, len(report.Checks)),
 		MainHash:   report.Main.Hash,
-		Objects:    toObjectStats(report.Objects),
-		StaleLocks: make([]string, 0, len(report.StaleLocks)),
+		Objects:    ObjectStats(report.Objects),
+		StaleLocks: make([]string, len(report.StaleLocks)),
 		Remote:     DoctorRemote{Present: report.Remote.Present, Ahead: report.Remote.Ahead, Behind: report.Remote.Behind},
 	}
-	for _, check := range report.Checks {
-		out.Checks = append(out.Checks, DoctorCheck{Name: check.Name, Status: DoctorStatus(check.Status), Message: check.Message})
+	for i, check := range report.Checks {
+		out.Checks[i] = DoctorCheck{Name: check.Name, Status: DoctorStatus(check.Status), Message: check.Message}
 	}
-	for _, lock := range report.StaleLocks {
-		out.StaleLocks = append(out.StaleLocks, lock.Path)
+	for i, lock := range report.StaleLocks {
+		out.StaleLocks[i] = lock.Path
 	}
-	if report.Sidecar != nil {
+	if sidecar := report.Sidecar; sidecar != nil {
 		out.Index = &DoctorIndex{
-			Path:          report.Sidecar.Path,
-			Exists:        report.Sidecar.Exists,
-			LastCommit:    report.Sidecar.LastCommit,
-			BehindCommits: report.Sidecar.BehindCommits,
+			Path:          sidecar.Path,
+			Exists:        sidecar.Exists,
+			LastCommit:    sidecar.LastCommit,
+			BehindCommits: sidecar.BehindCommits,
 		}
 	}
 	if record := report.Maintenance; record != nil {
@@ -247,16 +274,22 @@ func toDoctorReport(report doctorapp.Report) DoctorReport {
 }
 
 // indexDatabaseExists reports whether the configured sidecar file exists, so
-// Doctor does not flag a sidecar the application never asked for.
+// Doctor does not flag a sidecar the application never asked for. A blank
+// path and a directory count as missing.
+//
+// Errors: "stat index database: <cause>" for a failure other than a
+// missing file.
+//
+// Time: O(1) | Space: O(1), one stat.
 func indexDatabaseExists(path string) (bool, error) {
 	if strings.TrimSpace(path) == "" {
 		return false, nil
 	}
 	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
 		return false, fmt.Errorf("stat index database: %w", err)
 	}
 	return !info.IsDir(), nil

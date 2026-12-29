@@ -1,54 +1,37 @@
 package cli
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
+	"io"
+	"strconv"
 
-	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 	"github.com/spf13/cobra"
 )
 
-// manifestStoreAdapter bridges gitrepo's package-level LoadManifest and
-// *Store.WriteManifest into the migrate.ManifestStore port.
-type manifestStoreAdapter struct {
-	store *gitrepo.Store
+// newMigrateCmd builds `migrate`, the group of the commands on the ordered
+// migrations of a repository.
+func newMigrateCmd(*RootOptions) *cobra.Command {
+	return groupCmd("migrate", "Run ordered schema migrations")
 }
 
-func (a manifestStoreAdapter) LoadManifest(repoPath string) (domain.Manifest, error) {
-	return gitrepo.LoadManifest(repoPath)
-}
-
-func (a manifestStoreAdapter) WriteManifest(ctx context.Context, repoPath string, manifest domain.Manifest) error {
-	return a.store.WriteManifest(ctx, repoPath, manifest)
-}
-
-func newMigrateCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "migrate",
-		Short: "Run ordered schema migrations",
-		Args:  groupArgs,
-		RunE:  runHelp,
-	}
-	cmd.AddCommand(newMigrateApplyCmd(opts), newMigrateStatusCmd(opts))
-	return cmd
-}
-
-func buildMigrateService(opts *RootOptions) (*migrateapp.Service, *gitrepo.Store) {
-	store := newGitStore(opts)
-	collectionSvc := collectionapp.NewService(store, filesystem.SchemaSource{}, schema.JSONSchemaValidator{})
-	migrateSvc := migrateapp.NewService(collectionSvc, manifestStoreAdapter{store: store})
-	return migrateSvc, store
-}
-
+// newMigrateApplyCmd builds `migrate apply`, which applies the pending
+// migrations in order (migrateapp.Service.Apply) under auto-sync and prints
+// what it applied, or with --dry-run what it would apply
+// (writeMigrateApplyResult).
+//
+// Errors: migrateapp.ErrAppliedMissing (db.yaml names a migration without
+// its file), ErrTargetNotFound and ErrInvalidMigrationName, exit 2, before
+// anything is applied; "apply <name>: <cause>" with the cause of the
+// collection apply in its chain, its exit code the cause's; the errors of
+// the automatic fetch and sync.
+// Concurrency: see RootOptions.
+// Why the flags write into migrateapp.ApplyOptions: they are its fields.
+//
+// Time: O(m) | Space: O(m) for the command, where m is the number of
+// migrations listed, plus the migrations and the sync.
 func newMigrateApplyCmd(opts *RootOptions) *cobra.Command {
-	var target int
-	var dryRun bool
+	var f migrateapp.ApplyOptions
 	cmd := &cobra.Command{
 		Use:   "apply",
 		Short: "Apply pending migrations in order",
@@ -61,12 +44,9 @@ after the migration with that number, and --dry-run only lists what would
 run.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service, store := buildMigrateService(opts)
-			return runWithAutoSync(cmd, opts, store, func() error {
-				result, err := service.Apply(cmd.Context(), opts.RepoPath, migrateapp.ApplyOptions{
-					Target: target,
-					DryRun: dryRun,
-				})
+			service := opts.deps.Collections.MigrateService(opts.Config)
+			return runWithAutoSync(cmd, opts, func() error {
+				result, err := service.Apply(cmd.Context(), f)
 				if err != nil {
 					return err
 				}
@@ -74,73 +54,79 @@ run.`,
 			})
 		},
 	}
-	cmd.Flags().IntVar(&target, "target", 0, "Apply up to this migration number (0 = apply all)")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview migrations that would be applied")
+	cmd.Flags().IntVar(&f.Target, "target", 0, "Apply up to this migration number (0 = apply all)")
+	cmd.Flags().BoolVar(&f.DryRun, "dry-run", false, "Preview migrations that would be applied")
 	return cmd
 }
 
+// newMigrateStatusCmd builds `migrate status`, which lists the migrations
+// db.yaml records as applied and those still pending
+// (migrateapp.Service.Status, writeMigrateStatusResult). It writes nothing.
+//
+// Errors: those of reading the manifest and the migrations directory, exit
+// 1; migrateapp.ErrInvalidMigrationName, exit 2.
+// Concurrency: see RootOptions.
+//
+// Time: O(m) | Space: O(m), where m is the number of migrations, plus the
+// reads.
 func newMigrateStatusCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "status",
 		Short: "Report applied and pending migrations",
 		Long: `List the migrations already applied, as recorded in db.yaml, and the ones
 in the migrations/ directory that are still pending.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service, _ := buildMigrateService(opts)
-			result, err := service.Status(cmd.Context(), opts.RepoPath)
+			result, err := opts.deps.Collections.MigrateService(opts.Config).Status(cmd.Context())
 			if err != nil {
 				return err
 			}
 			return writeMigrateStatusResult(cmd, result, opts.JSONOutput)
 		},
 	}
-	return cmd
 }
 
+// migrateApplyOutput is the JSON of `migrate apply`: the migrations applied
+// and, for a dry run, those it would apply.
+//
+// Invariants: Applied and Pending are never nil, so they print [] when
+// empty.
 type migrateApplyOutput struct {
 	Applied []string `json:"applied"`
 	Pending []string `json:"pending"`
 	DryRun  bool     `json:"dry_run"`
 }
 
+// migrateStatusOutput is the JSON of `migrate status`.
+//
+// Invariants: Applied and Pending are never nil, so they print [] when
+// empty.
 type migrateStatusOutput struct {
 	Applied []string `json:"applied"`
 	Pending []string `json:"pending"`
 }
 
+// writeMigrateApplyResult prints the outcome of an apply on the stdout of
+// cmd: migrateApplyOutput with asJSON; else, for a dry run, the count and
+// names of the pending migrations; otherwise "nothing to apply" or the count
+// and names of the migrations applied.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(m) | Space: O(1), where m is the number of migrations listed.
 func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		payload := migrateApplyOutput{
-			Applied: result.Applied,
-			Pending: result.Pending,
-			DryRun:  result.DryRun,
-		}
-		if payload.Applied == nil {
-			payload.Applied = []string{}
-		}
-		if payload.Pending == nil {
-			payload.Pending = []string{}
-		}
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		return writeJSON(out, migrateApplyOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending), DryRun: result.DryRun})
 	}
-
-	ui := newRenderer(out, asJSON)
+	ui := newRenderer(out, false)
 	if result.DryRun {
 		if _, err := fmt.Fprintf(out, "%s: %d pending migration(s)\n", ui.warn("Dry run"), len(result.Pending)); err != nil {
 			return err
 		}
-		for _, name := range result.Pending {
-			if _, err := fmt.Fprintf(out, "- %s\n", name); err != nil {
-				return err
-			}
-		}
-		return nil
+		return writeNames(out, "- ", result.Pending)
 	}
-
 	if len(result.Applied) == 0 {
 		_, err := fmt.Fprintf(out, "%s: nothing to apply\n", ui.ok("OK"))
 		return err
@@ -148,46 +134,44 @@ func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, 
 	if _, err := fmt.Fprintf(out, "%s: applied %d migration(s)\n", ui.ok("OK"), len(result.Applied)); err != nil {
 		return err
 	}
-	for _, name := range result.Applied {
-		if _, err := fmt.Fprintf(out, "- %s\n", name); err != nil {
-			return err
-		}
-	}
-	return nil
+	return writeNames(out, "- ", result.Applied)
 }
 
+// writeMigrateStatusResult prints the status of the migrations on the stdout
+// of cmd: migrateStatusOutput with asJSON, else the count of applied
+// migrations and their names, then the count of pending ones and theirs.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(m) | Space: O(1), where m is the number of migrations.
 func writeMigrateStatusResult(cmd *cobra.Command, result migrateapp.StatusResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		payload := migrateStatusOutput{
-			Applied: result.Applied,
-			Pending: result.Pending,
-		}
-		if payload.Applied == nil {
-			payload.Applied = []string{}
-		}
-		if payload.Pending == nil {
-			payload.Pending = []string{}
-		}
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		return writeJSON(out, migrateStatusOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending)})
 	}
+	ui := newRenderer(out, false)
+	if err := writeKV(out, ui, "Applied", strconv.Itoa(len(result.Applied))); err != nil {
+		return err
+	}
+	if err := writeNames(out, "  + ", result.Applied); err != nil {
+		return err
+	}
+	if err := writeKV(out, ui, "Pending", strconv.Itoa(len(result.Pending))); err != nil {
+		return err
+	}
+	return writeNames(out, "  - ", result.Pending)
+}
 
-	ui := newRenderer(out, asJSON)
-	if err := writeKV(out, ui, "Applied", fmt.Sprintf("%d", len(result.Applied))); err != nil {
-		return err
-	}
-	for _, name := range result.Applied {
-		if _, err := fmt.Fprintf(out, "  + %s\n", name); err != nil {
-			return err
-		}
-	}
-	if err := writeKV(out, ui, "Pending", fmt.Sprintf("%d", len(result.Pending))); err != nil {
-		return err
-	}
-	for _, name := range result.Pending {
-		if _, err := fmt.Fprintf(out, "  - %s\n", name); err != nil {
+// writeNames writes one line per migration name, after prefix.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: as safe as out.
+//
+// Time: O(n) | Space: O(1), where n is the total length of the names.
+func writeNames(out io.Writer, prefix string, names []string) error {
+	for _, name := range names {
+		if _, err := fmt.Fprintf(out, "%s%s\n", prefix, name); err != nil {
 			return err
 		}
 	}

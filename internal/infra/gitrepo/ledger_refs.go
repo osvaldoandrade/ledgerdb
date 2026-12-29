@@ -15,16 +15,27 @@ import (
 // as branches, and they keep the commits they name reachable across gc.
 const ledgerRefPrefix = "refs/ledgerdb/"
 
-// ReadLedgerRef returns the commit a refs/ledgerdb/* ref points to, or "" when
-// it does not exist. It only reads files: no lock is taken.
-func (s *Store) ReadLedgerRef(ctx context.Context, repoPath, name string) (string, error) {
+// ReadLedgerRef returns the commit a refs/ledgerdb/* ref of the repository
+// of s points to, or "" when it does not exist. It only reads files: no lock
+// is taken.
+//
+// Errors: ctx.Err() before anything is read; "invalid ledgerdb ref ..." for
+// a name checkLedgerRefName refuses; the errors of acquireRepo when the path
+// of s holds no repository; those of readRefValue for a ref that cannot be read.
+// Concurrency: holds the handle of the path only to find the git directory;
+// a ref that moves meanwhile is read before or after the move, whole.
+//
+// Time: O(p·log p + r) | Space: O(p), where p is the number of files in
+// objects/pack (see acquireRepo) and r the size of packed-refs, read only
+// when the loose ref is missing.
+func (s *Store) ReadLedgerRef(ctx context.Context, name string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if err := checkLedgerRefName(name); err != nil {
 		return "", err
 	}
-	gitDir, err := gitDirForPath(repoPath)
+	gitDir, err := s.rt.gitDirForPath(s.repoPath)
 	if err != nil {
 		return "", err
 	}
@@ -38,10 +49,23 @@ func (s *Store) ReadLedgerRef(ctx context.Context, repoPath, name string) (strin
 	return value.String(), nil
 }
 
-// UpdateLedgerRef moves a refs/ledgerdb/* ref from expected ("" = the ref must
-// not exist) to next with git's lockfile protocol (updateRefCAS). It returns
+// UpdateLedgerRef moves a refs/ledgerdb/* ref of the repository of s from
+// expected ("" = the ref must not exist) to next with git's lockfile
+// protocol (updateRefCAS). It returns
 // false without error when another writer moved or locked the ref first.
-func (s *Store) UpdateLedgerRef(ctx context.Context, repoPath, name, expected, next string) (bool, error) {
+//
+// Guarantees: the move is logged in the reflog as "ledgerdb: integrity
+// verified" and flushed with the full protocol of updateRefCAS, whatever the
+// durability of the store.
+// Errors: ctx.Err() before anything is done; "invalid ledgerdb ref ...";
+// "invalid commit <next> for <name>" or "invalid expected commit <expected>
+// for <name>" when a value is not a full hash; the errors of acquireRepo;
+// those of updateRefCAS but a lost compare-and-swap, which is (false, nil).
+// Concurrency: the compare-and-swap orders it with every other writer of the
+// ref, in any process; it takes no repository lock.
+//
+// Time: O(p·log p + r) | Space: O(p), as for ReadLedgerRef.
+func (s *Store) UpdateLedgerRef(ctx context.Context, name, expected, next string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -59,11 +83,11 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, repoPath, name, expected, n
 		expectedHash = plumbing.NewHash(expected)
 	}
 
-	gitDir, err := gitDirForPath(repoPath)
+	gitDir, err := s.rt.gitDirForPath(s.repoPath)
 	if err != nil {
 		return false, err
 	}
-	err = updateRefCAS(gitDir, refUpdate{
+	err = s.rt.updateRefCAS(gitDir, refUpdate{
 		Name:     plumbing.ReferenceName(name),
 		Expected: expectedHash,
 		Next:     plumbing.NewHash(next),
@@ -78,9 +102,18 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, repoPath, name, expected, n
 	return true, nil
 }
 
+// checkLedgerRefName accepts the full names of refs under ledgerRefPrefix
+// that stay a file below refs/ledgerdb/ and that git can lock.
+//
+// Guarantees: nil only for refs/ledgerdb/<rest>, where rest is not empty,
+// holds no "..", none of \ NUL space ~ ^ : ? * [, does not begin or end
+// with "/" and does not end with ".lock" (the suffix of git's lock files).
+// Errors: "invalid ledgerdb ref <name>" (no sentinel).
+//
+// Time: O(l) | Space: O(1), where l is len(name).
 func checkLedgerRefName(name string) error {
-	rest := strings.TrimPrefix(name, ledgerRefPrefix)
-	if rest == name || rest == "" || strings.Contains(rest, "..") || strings.ContainsAny(rest, "\\\x00 ~^:?*[") ||
+	rest, ok := strings.CutPrefix(name, ledgerRefPrefix)
+	if !ok || rest == "" || strings.Contains(rest, "..") || strings.ContainsAny(rest, "\\\x00 ~^:?*[") ||
 		strings.HasPrefix(rest, "/") || strings.HasSuffix(rest, "/") || strings.HasSuffix(rest, ".lock") {
 		return fmt.Errorf("invalid ledgerdb ref %q", name)
 	}
@@ -88,9 +121,15 @@ func checkLedgerRefName(name string) error {
 }
 
 // gitDirForPath returns the directory holding refs/ for the repository at
-// repoPath (the repository itself when bare).
-func gitDirForPath(repoPath string) (string, error) {
-	repo, release, err := acquireRepo(repoPath)
+// repoPath (the repository itself when bare), through the handle of rt.
+//
+// Errors: those of acquireRepo and of gitDirOf.
+// Concurrency: holds the handle of the path while it reads the directory,
+// and releases it before returning.
+//
+// Time: O(p·log p) | Space: O(p), as for acquireRepo.
+func (rt *Runtime) gitDirForPath(repoPath string) (string, error) {
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return "", err
 	}

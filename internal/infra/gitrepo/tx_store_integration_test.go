@@ -14,11 +14,16 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
+// TestPutTxAndReadBack checks the smallest round trip of the store: a
+// transaction written with PutTx reads back through each read of the
+// doc.ReadStore port, LoadStreamHead returning its content hash, LoadHeadTx
+// and LoadStreamTxs its exact bytes. Every use case relies on it.
 func TestPutTxAndReadBack(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
@@ -30,9 +35,9 @@ func TestPutTxAndReadBack(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":1}`),
 	}
-	streamPath, txHash, txBytes := writeTx(t, ctx, store, repoDir, tx)
+	streamPath, txHash, txBytes := writeTx(t, ctx, store, tx)
 
-	headHash, err := store.LoadStreamHead(ctx, repoDir, streamPath)
+	headHash, err := store.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		t.Fatalf("LoadStreamHead returned error: %v", err)
 	}
@@ -40,7 +45,7 @@ func TestPutTxAndReadBack(t *testing.T) {
 		t.Fatalf("expected head hash %s, got %s", txHash, headHash)
 	}
 
-	headTx, err := store.LoadHeadTx(ctx, repoDir, streamPath)
+	headTx, err := store.LoadHeadTx(ctx, streamPath)
 	if err != nil {
 		t.Fatalf("LoadHeadTx returned error: %v", err)
 	}
@@ -48,7 +53,7 @@ func TestPutTxAndReadBack(t *testing.T) {
 		t.Fatalf("unexpected head tx bytes")
 	}
 
-	txs, err := store.LoadStreamTxs(ctx, repoDir, streamPath)
+	txs, err := store.LoadStreamTxs(ctx, streamPath)
 	if err != nil {
 		t.Fatalf("LoadStreamTxs returned error: %v", err)
 	}
@@ -60,15 +65,20 @@ func TestPutTxAndReadBack(t *testing.T) {
 	}
 }
 
+// TestListDocStreams checks that ListDocStreams returns the stream path of
+// every document written, across collections, once each and sorted.
+// Integrity checks, stats, snapshot compaction and truncate plans enumerate
+// documents through it: a stream it missed would hide a document from them.
 func TestListDocStreams(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID:       "01HINT1",
 		Timestamp:  1,
 		Collection: "users",
@@ -76,7 +86,7 @@ func TestListDocStreams(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":1}`),
 	})
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID:       "01HINT2",
 		Timestamp:  2,
 		Collection: "users",
@@ -84,7 +94,7 @@ func TestListDocStreams(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":2}`),
 	})
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID:       "01HINT3",
 		Timestamp:  3,
 		Collection: "orders",
@@ -93,7 +103,7 @@ func TestListDocStreams(t *testing.T) {
 		Snapshot:   []byte(`{"b":1}`),
 	})
 
-	streams, err := store.ListDocStreams(ctx, repoDir)
+	streams, err := store.ListDocStreams(ctx)
 	if err != nil {
 		t.Fatalf("ListDocStreams returned error: %v", err)
 	}
@@ -110,11 +120,15 @@ func TestListDocStreams(t *testing.T) {
 	}
 }
 
+// TestReadBlob checks that ReadBlob returns a blob by its hex object id: the
+// transaction blob found in main's tree reads back byte for byte. `ledgerdb
+// inspect` reads transactions through it.
 func TestReadBlob(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 
@@ -126,9 +140,9 @@ func TestReadBlob(t *testing.T) {
 		Op:         domain.TxOpPut,
 		Snapshot:   []byte(`{"a":1}`),
 	}
-	streamPath, _, txBytes := writeTx(t, ctx, store, repoDir, tx)
+	streamPath, _, txBytes := writeTx(t, ctx, store, tx)
 
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatalf("acquireRepo returned error: %v", err)
 	}
@@ -146,7 +160,7 @@ func TestReadBlob(t *testing.T) {
 		t.Fatalf("FindEntry returned error: %v", err)
 	}
 
-	data, err := store.ReadBlob(ctx, repoDir, entry.Hash.String())
+	data, err := store.ReadBlob(ctx, entry.Hash.String())
 	if err != nil {
 		t.Fatalf("ReadBlob returned error: %v", err)
 	}
@@ -155,7 +169,18 @@ func TestReadBlob(t *testing.T) {
 	}
 }
 
-func writeTx(t testing.TB, ctx context.Context, store *Store, repoPath string, tx domain.Transaction) (string, string, []byte) {
+// writeTx encodes tx as TxV3 and writes it with PutTx at its stream path in
+// the sharded layout, without a state entry or an expected head: the plain
+// write most tests of this package put documents with. It returns the stream
+// path, the SHA-256 of the transaction (the next transaction's ParentHash)
+// and its bytes.
+//
+// Requires: store is bound to a repository made by Init. Fails the test with
+// t.Fatalf when encoding or the write fails.
+//
+// Time: O(x + w) | Space: O(x), where x is the size of the transaction and
+// w the cost of one write through the store (PutTx).
+func writeTx(t testing.TB, ctx context.Context, store *Store, tx domain.Transaction) (string, string, []byte) {
 	t.Helper()
 
 	encoder := txv3.Encoder{}
@@ -168,7 +193,6 @@ func writeTx(t testing.TB, ctx context.Context, store *Store, repoPath string, t
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 
 	_, err = store.PutTx(ctx, doc.TxWrite{
-		RepoPath:   repoPath,
 		StreamPath: streamPath,
 		TxBytes:    txBytes,
 		TxHash:     txHash,

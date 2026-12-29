@@ -1,6 +1,18 @@
 // Package doctor diagnoses the health of a LedgerDB repository: refs,
 // manifest, object database growth, stale locks, git configuration, remote
 // divergence, index sidecar lag and maintenance history.
+//
+// A diagnosis gathers facts through read-only ports (RepoInspector,
+// SidecarProbe), then grades each fact into a Check with a status and a
+// message. Grading is pure: the messages operators read and the statuses
+// scripts act on follow from the facts alone, and the characterization tests
+// pin every one of them.
+//
+// A Service is bound to one repository, the path NewService takes first,
+// which the driver resolved; its inspector is bound to the same repository.
+//
+// Concurrency: a Service holds only its repository path and its ports and
+// never changes them, so it is safe for concurrent use whenever they are.
 package doctor
 
 import (
@@ -12,28 +24,26 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Status is the outcome of a check or of the whole report.
+// Status is the outcome of a check or of the whole report. `doctor` derives
+// its exit code from the status of the report.
 type Status string
 
+// The statuses, from best to worst. They are values of the JSON output.
 const (
 	StatusOK       Status = "ok"
 	StatusWarn     Status = "warn"
 	StatusCritical Status = "critical"
 )
 
-func (s Status) rank() int {
-	switch s {
-	case StatusCritical:
-		return 2
-	case StatusWarn:
-		return 1
-	default:
-		return 0
-	}
-}
+// statusRank orders the statuses from best to worst; a status missing from
+// it ranks as ok. Read-only.
+var statusRank = map[Status]int{StatusOK: 0, StatusWarn: 1, StatusCritical: 2}
+
+// rank is the position of s from best to worst (see statusRank).
+func (s Status) rank() int { return statusRank[s] }
 
 // Check names. They are part of the stable JSON output.
 const (
@@ -48,11 +58,13 @@ const (
 	CheckMaintenance  = "maintenance"
 )
 
-// Thresholds. Loose objects: the default auto-maintenance threshold of
-// `ledgerdb serve` is the warning level. Packs: an object lookup searches the
-// index of each pack in turn (LedgerDB's pack reader reads the indexes from
-// disk on demand, go-git's fallback path the same way), so the count is a
-// latency factor; compaction and geometric repacking keep it low.
+// Thresholds. `doctor --help` prints the object levels, and the exit code
+// follows from all of them. Loose objects: the default auto-maintenance
+// threshold of `ledgerdb serve` is the warning level. Packs: an object
+// lookup searches the index of each pack in turn (LedgerDB's pack reader
+// reads the indexes from disk on demand, go-git's fallback path the same
+// way), so the count is a latency factor; compaction and geometric
+// repacking keep it low.
 const (
 	LooseObjectsWarn     = 5000
 	LooseObjectsCritical = 50000
@@ -68,23 +80,57 @@ const (
 	SidecarLagWalkLimit = 100000
 )
 
-// RemoteTrackingRef is compared with refs/heads/main.
+// RemoteTrackingRef is the ref refs/heads/main is compared with, and the one
+// a report names when the inspector names none.
 const RemoteTrackingRef = "refs/remotes/origin/main"
+
+// objectLimit grades one count of the object database against inclusive
+// warn and critical levels; hint ends the message of a count that reached
+// one of them.
+type objectLimit struct {
+	name, noun, hint string
+	warn, critical   int64
+}
+
+// The limits of the two object database checks. Read-only.
+var (
+	looseObjectsLimit = objectLimit{CheckLooseObjects, "loose objects", ": run `ledgerdb maintenance run`", LooseObjectsWarn, LooseObjectsCritical}
+	packsLimit        = objectLimit{CheckPacks, "packs", ": every object lookup probes each pack; run `ledgerdb maintenance run`", PacksWarn, PacksCritical}
+)
+
+// grade turns count, the objects (or packs) that take bytes on disk, into
+// the check of l. The size is printed in MiB with one decimal, whatever its
+// magnitude. Concurrency: pure; safe from any goroutine.
+func (l objectLimit) grade(count, bytes int64) Check {
+	check := Check{l.name, StatusOK, fmt.Sprintf("%d %s (%.1f MiB)", count, l.noun, float64(bytes)/(1<<20))}
+	switch {
+	case count >= l.critical:
+		check.Status = StatusCritical
+	case count >= l.warn:
+		check.Status = StatusWarn
+	default:
+		return check
+	}
+	check.Message += l.hint
+	return check
+}
 
 // Options configures a diagnosis.
 type Options struct {
-	// DBPath enables the sidecar lag check.
+	// DBPath, when not blank, enables the sidecar lag check.
 	DBPath string
 }
 
 // Check is one diagnosis line.
 type Check struct {
+	// Name is one of the Check* names.
 	Name    string
 	Status  Status
 	Message string
 }
 
-// MainFacts describe refs/heads/main.
+// MainFacts describe refs/heads/main. The CLI converts the struct to its
+// JSON form, so the fields keep their names, types and order.
 type MainFacts struct {
 	Exists bool
 	Hash   string
@@ -98,15 +144,20 @@ type ManifestFacts struct {
 	Present     bool
 	Layout      string
 	HistoryMode string
-	Error       string
+	// Error is set when db.yaml exists but is invalid.
+	Error string
 }
 
-// FormatFacts describe the format inferred from the documents tree.
+// FormatFacts describe the format inferred from the documents tree. The CLI
+// converts the struct to its JSON form, so the fields keep their names,
+// types and order.
 type FormatFacts struct {
+	// Found is false when there is no document to infer from.
 	Found       bool
 	Layout      string
 	HistoryMode string
-	Error       string
+	// Error is set when the documents disagree or cannot be read.
+	Error string
 }
 
 // LockFile is a git lock file found in the git directory.
@@ -114,24 +165,31 @@ type LockFile struct {
 	// Path is relative to the git directory, with forward slashes.
 	Path    string
 	ModTime time.Time
-	// Age is filled by the service.
+	// Age is filled by the service, from its clock.
 	Age time.Duration
 }
 
-// GCAutoFacts describe the gc.auto setting of the repository config.
+// GCAutoFacts describe the gc.auto setting of the repository config. The CLI
+// converts the struct to its JSON form, so the fields keep their names,
+// types and order.
 type GCAutoFacts struct {
 	Set   bool
 	Value string
+	// Error is set when the config cannot be read.
 	Error string
 }
 
 // RemoteFacts compare main with its remote tracking ref.
 type RemoteFacts struct {
-	TrackingRef  string
-	Present      bool
-	Hash         string
-	Ahead        int
-	Behind       int
+	TrackingRef string
+	// Present reports that the tracking ref exists; Hash is its commit.
+	Present bool
+	Hash    string
+	// Ahead and Behind count the commits main has that the tracking ref
+	// lacks, and the other way round.
+	Ahead  int
+	Behind int
+	// LocalMissing reports a tracking ref without refs/heads/main.
 	LocalMissing bool
 	Error        string
 }
@@ -148,85 +206,94 @@ type SidecarFacts struct {
 
 // Report is the full diagnosis.
 type Report struct {
-	Status      Status
-	RepoPath    string
-	CheckedAt   time.Time
-	Checks      []Check
-	Main        MainFacts
-	Manifest    ManifestFacts
-	Format      FormatFacts
-	Objects     maintenance.ObjectStats
-	StaleLocks  []LockFile
-	GCAuto      GCAutoFacts
-	Remote      RemoteFacts
-	Sidecar     *SidecarFacts
+	// Status is the worst status of the checks.
+	Status Status
+	// RepoPath is the repository the service is bound to.
+	RepoPath  string
+	CheckedAt time.Time
+	// Checks are in a fixed order: main_ref, manifest, loose_objects, packs,
+	// stale_locks, gc_auto, remote, sidecar (only with a database path),
+	// maintenance.
+	Checks   []Check
+	Main     MainFacts
+	Manifest ManifestFacts
+	Format   FormatFacts
+	Objects  maintenance.ObjectStats
+	// StaleLocks are the lock files at least StaleLockAge old, sorted by
+	// path; never nil.
+	StaleLocks []LockFile
+	GCAuto     GCAutoFacts
+	Remote     RemoteFacts
+	// Sidecar is nil when the diagnosis had no database path.
+	Sidecar *SidecarFacts
+	// Maintenance is the inspector's record itself, nil when maintenance
+	// never ran.
 	Maintenance *maintenance.Record
 	// MaintenanceError is set when the maintenance record is unreadable.
 	MaintenanceError string
 }
 
 // Service builds diagnosis reports.
+//
+// Concurrency: the fields are set by NewService and never change, so
+// Diagnose may run from several goroutines at once when the ports allow it.
 type Service struct {
+	repoPath  string
 	inspector RepoInspector
 	sidecar   SidecarProbe
 	clock     Clock
 }
 
-// NewService builds a Service. sidecar may be nil when DBPath is never used.
-func NewService(inspector RepoInspector, sidecar SidecarProbe, clock Clock) *Service {
-	return &Service{inspector: inspector, sidecar: sidecar, clock: clock}
+// NewService builds a Service bound to the repository at repoPath, over an
+// inspector bound to the same repository. A blank repoPath is kept as it is
+// and refused by Diagnose. sidecar may be nil when Options.DBPath is never
+// set (the sidecar check then warns that no probe is configured); Diagnose
+// fails without inspector or clock.
+func NewService(repoPath string, inspector RepoInspector, sidecar SidecarProbe, clock Clock) *Service {
+	return &Service{repoPath: repoPath, inspector: inspector, sidecar: sidecar, clock: clock}
 }
 
-// Diagnose inspects repoPath. It only fails when the repository cannot be
-// inspected at all; every other problem becomes a check.
-func (s *Service) Diagnose(ctx context.Context, repoPath string, opts Options) (Report, error) {
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
+// Diagnose inspects the repository the service is bound to and grades what
+// it finds.
+//
+// Requires: the bound path is not blank; the service has its inspector and
+// clock.
+// Guarantees: every problem of the repository becomes a check, including a
+// DetectFormat or Remote port that fails (its message is kept in the facts);
+// the report's status is the worst status of its checks.
+// Errors: domain.ErrRepoPathRequired for a blank bound path, then "doctor:
+// missing dependencies", then "inspect repository: <cause>" wrapping the
+// inspector's error when the repository cannot be inspected at all; each
+// with a zero report and no later port called.
+// Concurrency: see Service. The ports only read, so a diagnosis may run
+// while another process writes the repository.
+//
+// Time: O(L·log L + c), plus the ports' reads | Space: O(L), where L is the
+// number of lock files and c the commits walked to measure the sidecar lag
+// (at most SidecarLagWalkLimit).
+func (s *Service) Diagnose(ctx context.Context, opts Options) (Report, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return Report{}, err
 	}
 	if s.inspector == nil || s.clock == nil {
 		return Report{}, errors.New("doctor: missing dependencies")
 	}
-	facts, err := s.inspector.Inspect(ctx, absRepoPath)
+	report, err := s.gather(ctx)
 	if err != nil {
-		return Report{}, fmt.Errorf("inspect repository: %w", err)
-	}
-	now := s.clock.Now()
-	report := Report{
-		RepoPath:         absRepoPath,
-		CheckedAt:        now,
-		Main:             facts.Main,
-		Manifest:         facts.Manifest,
-		Objects:          facts.Objects,
-		GCAuto:           facts.GCAuto,
-		Maintenance:      facts.Maintenance,
-		MaintenanceError: facts.MaintenanceError,
-		StaleLocks:       staleLocks(facts.LockFiles, now),
-	}
-
-	report.Format, err = s.inspector.DetectFormat(ctx, absRepoPath)
-	if err != nil {
-		report.Format = FormatFacts{Error: err.Error()}
-	}
-	report.Remote, err = s.inspector.Remote(ctx, absRepoPath, facts.Main.Hash)
-	if err != nil {
-		report.Remote = RemoteFacts{TrackingRef: RemoteTrackingRef, Error: err.Error()}
-	}
-	if report.Remote.TrackingRef == "" {
-		report.Remote.TrackingRef = RemoteTrackingRef
+		return Report{}, err
 	}
 
 	report.Checks = []Check{
 		checkMainRef(report.Main),
 		checkManifest(report.Manifest, report.Format),
-		checkLooseObjects(report.Objects),
-		checkPacks(report.Objects),
+		looseObjectsLimit.grade(report.Objects.LooseObjects, report.Objects.LooseBytes),
+		packsLimit.grade(report.Objects.Packs, report.Objects.PackBytes),
 		checkStaleLocks(report.StaleLocks),
 		checkGCAuto(report.GCAuto),
-		checkRemote(report.Remote, effectiveHistoryMode(report)),
+		checkRemote(report.Remote, amendMode(report)),
 	}
 	if dbPath := strings.TrimSpace(opts.DBPath); dbPath != "" {
-		sidecar, check := s.diagnoseSidecar(ctx, absRepoPath, dbPath, report)
+		sidecar, check := s.diagnoseSidecar(ctx, dbPath, report)
 		report.Sidecar = &sidecar
 		report.Checks = append(report.Checks, check)
 	}
@@ -241,6 +308,51 @@ func (s *Service) Diagnose(ctx context.Context, repoPath string, opts Options) (
 	return report, nil
 }
 
+// gather collects the facts of a report: the inspector's local facts, the
+// stale locks among its lock files, the format of the documents and the
+// comparison with the remote, in that order.
+//
+// Guarantees: the report names the bound path; a failing DetectFormat or
+// Remote port leaves only its message in the facts; the remote facts always
+// name a tracking ref.
+// Errors: "inspect repository: <cause>", wrapping the inspector's error.
+//
+// Time: O(L·log L), plus the ports' reads | Space: O(L), with L as in
+// Diagnose.
+func (s *Service) gather(ctx context.Context) (Report, error) {
+	facts, err := s.inspector.Inspect(ctx)
+	if err != nil {
+		return Report{}, fmt.Errorf("inspect repository: %w", err)
+	}
+	now := s.clock.Now()
+	report := Report{
+		RepoPath:         s.repoPath,
+		CheckedAt:        now,
+		Main:             facts.Main,
+		Manifest:         facts.Manifest,
+		Objects:          facts.Objects,
+		GCAuto:           facts.GCAuto,
+		Maintenance:      facts.Maintenance,
+		MaintenanceError: facts.MaintenanceError,
+		StaleLocks:       staleLocks(facts.LockFiles, now),
+	}
+	if report.Format, err = s.inspector.DetectFormat(ctx); err != nil {
+		report.Format = FormatFacts{Error: err.Error()}
+	}
+	if report.Remote, err = s.inspector.Remote(ctx, facts.Main.Hash); err != nil {
+		report.Remote = RemoteFacts{Error: err.Error()}
+	}
+	if report.Remote.TrackingRef == "" {
+		report.Remote.TrackingRef = RemoteTrackingRef
+	}
+	return report, nil
+}
+
+// staleLocks returns the locks at least StaleLockAge old at now, with their
+// age filled in (a lock from the future is fresh), sorted by path. The
+// result is never nil, which the characterization tests pin.
+//
+// Time: O(L·log L) | Space: O(L), with L as in Diagnose.
 func staleLocks(locks []LockFile, now time.Time) []LockFile {
 	stale := make([]LockFile, 0)
 	for _, lock := range locks {
@@ -253,256 +365,216 @@ func staleLocks(locks []LockFile, now time.Time) []LockFile {
 	return stale
 }
 
+// shortHash cuts a commit hash to the 12 characters messages print.
 func shortHash(hash string) string {
-	if len(hash) > 12 {
-		return hash[:12]
-	}
-	return hash
+	return hash[:min(len(hash), 12)]
 }
 
-func mib(bytes int64) string {
-	return fmt.Sprintf("%.1f MiB", float64(bytes)/(1<<20))
-}
+// The checks below grade one group of facts each. Every switch is a decision
+// table read top to bottom: the first row whose condition holds gives the
+// status and the message, so the order of the rows is the precedence the
+// characterization tests pin. The rows build their message only when chosen
+// (a table of values would build every message, and read a nil record). The
+// checks are pure and safe from any goroutine; each costs O(m) time and
+// space for a message of length m.
 
+// checkMainRef grades refs/heads/main: unusable is critical, absent is an
+// empty repository.
 func checkMainRef(main MainFacts) Check {
-	check := Check{Name: CheckMainRef, Status: StatusOK}
 	switch {
 	case main.Error != "":
-		check.Status = StatusCritical
-		check.Message = "refs/heads/main is unusable: " + main.Error
+		return Check{CheckMainRef, StatusCritical, "refs/heads/main is unusable: " + main.Error}
 	case !main.Exists:
-		check.Message = "no commits yet"
-	default:
-		check.Message = "refs/heads/main at " + shortHash(main.Hash)
+		return Check{CheckMainRef, StatusOK, "no commits yet"}
 	}
-	return check
+	return Check{CheckMainRef, StatusOK, "refs/heads/main at " + shortHash(main.Hash)}
 }
 
+// checkManifest grades db.yaml against the format of the documents: a
+// manifest that contradicts the documents is critical, since writes would
+// use the wrong layout. The mismatch message says "wrong layout" also when
+// only the history mode differs.
 func checkManifest(manifest ManifestFacts, format FormatFacts) Check {
-	check := Check{Name: CheckManifest, Status: StatusOK}
 	detected := format.Layout + "/" + format.HistoryMode
 	declared := manifest.Layout + "/" + manifest.HistoryMode
 	switch {
 	case manifest.Error != "":
-		check.Status = StatusCritical
-		check.Message = "db.yaml is invalid: " + manifest.Error
+		return Check{CheckManifest, StatusCritical, "db.yaml is invalid: " + manifest.Error}
 	case format.Error != "":
-		check.Status = StatusCritical
-		check.Message = "cannot infer the stream format from documents: " + format.Error + " (run `ledgerdb repair manifest`)"
+		return Check{CheckManifest, StatusCritical, "cannot infer the stream format from documents: " + format.Error + " (run `ledgerdb repair manifest`)"}
 	case manifest.Present && format.Found && (manifest.Layout != format.Layout || manifest.HistoryMode != format.HistoryMode):
-		check.Status = StatusCritical
-		check.Message = fmt.Sprintf("db.yaml declares %s but documents use %s: writes would use the wrong layout", declared, detected)
+		return Check{CheckManifest, StatusCritical, fmt.Sprintf("db.yaml declares %s but documents use %s: writes would use the wrong layout", declared, detected)}
 	case manifest.Present && format.Found:
-		check.Message = "db.yaml " + declared + " matches the documents"
+		return Check{CheckManifest, StatusOK, "db.yaml " + declared + " matches the documents"}
 	case manifest.Present:
-		check.Message = "db.yaml " + declared + " (format not detected from documents)"
+		return Check{CheckManifest, StatusOK, "db.yaml " + declared + " (format not detected from documents)"}
 	case format.Found:
-		check.Status = StatusWarn
-		check.Message = "db.yaml missing; documents use " + detected + " (run `ledgerdb repair manifest`)"
-	default:
-		check.Status = StatusWarn
-		check.Message = "db.yaml missing and the format could not be inferred from documents"
+		return Check{CheckManifest, StatusWarn, "db.yaml missing; documents use " + detected + " (run `ledgerdb repair manifest`)"}
 	}
-	return check
+	return Check{CheckManifest, StatusWarn, "db.yaml missing and the format could not be inferred from documents"}
 }
 
-func checkLooseObjects(stats maintenance.ObjectStats) Check {
-	check := Check{Name: CheckLooseObjects, Status: StatusOK}
-	summary := fmt.Sprintf("%d loose objects (%s)", stats.LooseObjects, mib(stats.LooseBytes))
-	switch {
-	case stats.LooseObjects >= LooseObjectsCritical:
-		check.Status = StatusCritical
-		check.Message = summary + ": run `ledgerdb maintenance run`"
-	case stats.LooseObjects >= LooseObjectsWarn:
-		check.Status = StatusWarn
-		check.Message = summary + ": run `ledgerdb maintenance run`"
-	default:
-		check.Message = summary
-	}
-	return check
-}
-
-func checkPacks(stats maintenance.ObjectStats) Check {
-	check := Check{Name: CheckPacks, Status: StatusOK}
-	summary := fmt.Sprintf("%d packs (%s)", stats.Packs, mib(stats.PackBytes))
-	switch {
-	case stats.Packs >= PacksCritical:
-		check.Status = StatusCritical
-		check.Message = summary + ": every object lookup probes each pack; run `ledgerdb maintenance run`"
-	case stats.Packs >= PacksWarn:
-		check.Status = StatusWarn
-		check.Message = summary + ": every object lookup probes each pack; run `ledgerdb maintenance run`"
-	default:
-		check.Message = summary
-	}
-	return check
-}
-
+// checkStaleLocks names the stale lock files; a warning, never critical,
+// since only the operator knows whether a git process still runs.
+//
+// Time: O(L) | Space: O(L), with L as in Diagnose.
 func checkStaleLocks(stale []LockFile) Check {
-	check := Check{Name: CheckStaleLocks, Status: StatusOK, Message: "no stale lock files"}
 	if len(stale) == 0 {
-		return check
+		return Check{CheckStaleLocks, StatusOK, "no stale lock files"}
 	}
-	names := make([]string, 0, len(stale))
-	for _, lock := range stale {
-		names = append(names, lock.Path)
+	names := make([]string, len(stale))
+	for i, lock := range stale {
+		names[i] = lock.Path
 	}
-	check.Status = StatusWarn
-	check.Message = fmt.Sprintf("%d stale lock file(s) left by a crashed git process (%s); remove them if no git process is running",
-		len(stale), strings.Join(names, ", "))
-	return check
+	return Check{CheckStaleLocks, StatusWarn, fmt.Sprintf("%d stale lock file(s) left by a crashed git process (%s); remove them if no git process is running",
+		len(stale), strings.Join(names, ", "))}
 }
 
+// checkGCAuto grades gc.auto: only a value that trims to "0" is healthy,
+// because an automatic gc may start concurrently with writers.
 func checkGCAuto(gcAuto GCAutoFacts) Check {
-	check := Check{Name: CheckGCAuto, Status: StatusOK}
+	const hint = ": git may start an automatic gc concurrently with writers; run `git config gc.auto 0`"
 	switch {
 	case gcAuto.Error != "":
-		check.Status = StatusWarn
-		check.Message = "cannot read the repository config: " + gcAuto.Error
+		return Check{CheckGCAuto, StatusWarn, "cannot read the repository config: " + gcAuto.Error}
 	case gcAuto.Set && strings.TrimSpace(gcAuto.Value) == "0":
-		check.Message = "gc.auto=0 (maintenance is explicit)"
+		return Check{CheckGCAuto, StatusOK, "gc.auto=0 (maintenance is explicit)"}
 	case !gcAuto.Set:
-		check.Status = StatusWarn
-		check.Message = "gc.auto is not set: git may start an automatic gc concurrently with writers; run `git config gc.auto 0`"
-	default:
-		check.Status = StatusWarn
-		check.Message = "gc.auto=" + gcAuto.Value + ": git may start an automatic gc concurrently with writers; run `git config gc.auto 0`"
+		return Check{CheckGCAuto, StatusWarn, "gc.auto is not set" + hint}
 	}
-	return check
+	return Check{CheckGCAuto, StatusWarn, "gc.auto=" + gcAuto.Value + hint}
 }
 
-func checkRemote(remote RemoteFacts, historyMode string) Check {
-	check := Check{Name: CheckRemote, Status: StatusOK}
+// checkRemote grades the comparison of main with its tracking ref. amend
+// reports a repository in amend history mode, which warns even when main is
+// in step: amend commits have no parent, so sync stops on every update of a
+// document the remote already has.
+func checkRemote(remote RemoteFacts, amend bool) Check {
+	ref := remote.TrackingRef
 	switch {
 	case remote.Error != "":
-		check.Status = StatusWarn
-		check.Message = "cannot compare with " + remote.TrackingRef + ": " + remote.Error
+		return Check{CheckRemote, StatusWarn, "cannot compare with " + ref + ": " + remote.Error}
 	case !remote.Present:
-		check.Message = "no remote tracking ref (" + remote.TrackingRef + ")"
+		return Check{CheckRemote, StatusOK, "no remote tracking ref (" + ref + ")"}
 	case remote.LocalMissing:
-		check.Status = StatusWarn
-		check.Message = "refs/heads/main is missing but " + remote.TrackingRef + " exists: run `ledgerdb sync`"
-	case historyMode == "amend":
-		// Amend commits have no parent: sync stops on every update of a
-		// document the remote already has, even when main is in step now.
-		check.Status = StatusWarn
-		check.Message = "history mode amend with " + remote.TrackingRef + ": amend commits have no parent, so sync stops on every update of a document the remote already has; use append mode for a repository that syncs"
+		return Check{CheckRemote, StatusWarn, "refs/heads/main is missing but " + ref + " exists: run `ledgerdb sync`"}
+	case amend:
+		message := "history mode amend with " + ref + ": amend commits have no parent, so sync stops on every update of a document the remote already has; use append mode for a repository that syncs"
 		if remote.Ahead > 0 || remote.Behind > 0 {
-			check.Message += fmt.Sprintf(" (%d commit(s) ahead and %d behind: resolve with `ledgerdb sync --on-conflict theirs|ours`)", remote.Ahead, remote.Behind)
+			message += fmt.Sprintf(" (%d commit(s) ahead and %d behind: resolve with `ledgerdb sync --on-conflict theirs|ours`)", remote.Ahead, remote.Behind)
 		}
+		return Check{CheckRemote, StatusWarn, message}
 	case remote.Ahead == 0 && remote.Behind == 0:
-		check.Message = "in sync with " + remote.TrackingRef
-	default:
-		check.Status = StatusWarn
-		hints := make([]string, 0, 2)
-		if remote.Ahead > 0 {
-			hints = append(hints, "local commits are not published")
-		}
-		if remote.Behind > 0 {
-			hints = append(hints, "run `ledgerdb sync`")
-		}
-		check.Message = fmt.Sprintf("%d commit(s) ahead and %d behind %s: %s", remote.Ahead, remote.Behind,
-			remote.TrackingRef, strings.Join(hints, "; "))
+		return Check{CheckRemote, StatusOK, "in sync with " + ref}
 	}
-	return check
+	hints := make([]string, 0, 2)
+	if remote.Ahead > 0 {
+		hints = append(hints, "local commits are not published")
+	}
+	if remote.Behind > 0 {
+		hints = append(hints, "run `ledgerdb sync`")
+	}
+	return Check{CheckRemote, StatusWarn, fmt.Sprintf("%d commit(s) ahead and %d behind %s: %s", remote.Ahead, remote.Behind, ref, strings.Join(hints, "; "))}
 }
 
-func (s *Service) diagnoseSidecar(ctx context.Context, repoPath, dbPath string, report Report) (SidecarFacts, Check) {
+// diagnoseSidecar compares the sidecar at dbPath with main and grades the
+// lag. A sidecar that cannot be read is critical, and so is one that indexes
+// history main does not have, since its queries would answer from another
+// history; a sidecar that is merely behind warns.
+//
+// Guarantees: facts.BehindCommits is -1 unless the lag was measured; the
+// history is walked only when main and the sidecar's commit both exist and
+// differ.
+// Errors: none; a failing probe or walk becomes the check and facts.Error.
+//
+// Time: O(c), plus the probe | Space: O(1), with c as in Diagnose.
+func (s *Service) diagnoseSidecar(ctx context.Context, dbPath string, report Report) (SidecarFacts, Check) {
 	facts := SidecarFacts{Path: dbPath, BehindCommits: -1}
-	check := Check{Name: CheckSidecar, Status: StatusOK}
 	if s.sidecar == nil {
 		facts.Error = "sidecar probe not configured"
-		check.Status = StatusWarn
-		check.Message = facts.Error
-		return facts, check
+		return facts, Check{CheckSidecar, StatusWarn, facts.Error}
 	}
 	head, err := s.sidecar.IndexHead(ctx, dbPath)
 	if err != nil {
 		facts.Error = err.Error()
-		check.Status = StatusCritical
-		check.Message = "cannot read the index sidecar: " + facts.Error
-		return facts, check
+		return facts, Check{CheckSidecar, StatusCritical, "cannot read the index sidecar: " + facts.Error}
 	}
-	facts.Exists = head.Exists
-	facts.LastCommit = head.LastCommit
+	facts.Exists, facts.LastCommit = head.Exists, head.LastCommit
 	main := report.Main
 	switch {
 	case !head.Exists:
-		check.Status = StatusWarn
-		check.Message = "index sidecar " + dbPath + " not found: run `ledgerdb index sync`"
+		return facts, Check{CheckSidecar, StatusWarn, "index sidecar " + dbPath + " not found: run `ledgerdb index sync`"}
 	case main.Error != "":
-		check.Status = StatusWarn
-		check.Message = "cannot compare the sidecar with an unusable refs/heads/main"
+		return facts, Check{CheckSidecar, StatusWarn, "cannot compare the sidecar with an unusable refs/heads/main"}
 	case head.LastCommit == "" && !main.Exists:
 		facts.BehindCommits = 0
-		check.Message = "empty index for an empty repository"
+		return facts, Check{CheckSidecar, StatusOK, "empty index for an empty repository"}
 	case head.LastCommit == "":
-		check.Status = StatusWarn
-		check.Message = "index sidecar was never synced: run `ledgerdb index sync`"
+		return facts, Check{CheckSidecar, StatusWarn, "index sidecar was never synced: run `ledgerdb index sync`"}
 	case head.LastCommit == main.Hash:
 		facts.BehindCommits = 0
-		check.Message = "index sidecar is at main (" + shortHash(main.Hash) + ")"
+		return facts, Check{CheckSidecar, StatusOK, "index sidecar is at main (" + shortHash(main.Hash) + ")"}
 	case !main.Exists:
-		check.Status = StatusCritical
-		check.Message = "index sidecar points to " + shortHash(head.LastCommit) + " but the repository has no commits: rebuild it"
-	default:
-		s.measureSidecarLag(ctx, repoPath, main.Hash, report, &facts, &check)
+		return facts, Check{CheckSidecar, StatusCritical, "index sidecar points to " + shortHash(head.LastCommit) + " but the repository has no commits: rebuild it"}
 	}
-	return facts, check
+	return s.measureSidecarLag(ctx, main.Hash, amendMode(report), facts)
 }
 
-func (s *Service) measureSidecarLag(ctx context.Context, repoPath, mainHash string, report Report, facts *SidecarFacts, check *Check) {
-	lag, err := s.inspector.CommitsBehind(ctx, repoPath, facts.LastCommit, mainHash, SidecarLagWalkLimit)
+// measureSidecarLag walks first parents from mainHash looking for the
+// sidecar's commit, at most SidecarLagWalkLimit of them, and grades what the
+// walk finds. A measured lag wins over a truncated walk and over amend mode;
+// in amend mode a commit that is not found is expected (amend commits have
+// no parent, and the next sync rebuilds), so it is a warning rather than a
+// sign of rewritten history.
+//
+// Requires: facts.LastCommit is set and differs from mainHash.
+// Errors: none; a failing walk becomes the check and facts.Error.
+//
+// Time: O(c) | Space: O(1), with c as in Diagnose.
+func (s *Service) measureSidecarLag(ctx context.Context, mainHash string, amend bool, facts SidecarFacts) (SidecarFacts, Check) {
+	lag, err := s.inspector.CommitsBehind(ctx, facts.LastCommit, mainHash, SidecarLagWalkLimit)
 	switch {
 	case err != nil:
 		facts.Error = err.Error()
-		check.Status = StatusWarn
-		check.Message = "index sidecar is behind main; lag unknown: " + facts.Error
+		return facts, Check{CheckSidecar, StatusWarn, "index sidecar is behind main; lag unknown: " + facts.Error}
 	case lag.Found:
 		facts.BehindCommits = lag.Commits
-		check.Status = StatusWarn
-		check.Message = fmt.Sprintf("index sidecar is %d commit(s) behind main: run `ledgerdb index sync`", lag.Commits)
+		return facts, Check{CheckSidecar, StatusWarn, fmt.Sprintf("index sidecar is %d commit(s) behind main: run `ledgerdb index sync`", lag.Commits)}
 	case lag.Truncated:
-		check.Status = StatusWarn
-		check.Message = fmt.Sprintf("index sidecar is more than %d commits behind main: run `ledgerdb index sync`", lag.Commits)
-	case effectiveHistoryMode(report) == "amend":
-		// Amend-mode commits have no parents; the next sync rebuilds.
-		check.Status = StatusWarn
-		check.Message = "index sidecar is behind main (amend mode): run `ledgerdb index sync`"
+		return facts, Check{CheckSidecar, StatusWarn, fmt.Sprintf("index sidecar is more than %d commits behind main: run `ledgerdb index sync`", lag.Commits)}
+	case amend:
+		return facts, Check{CheckSidecar, StatusWarn, "index sidecar is behind main (amend mode): run `ledgerdb index sync`"}
 	case !lag.AncestorKnown:
-		check.Status = StatusCritical
-		check.Message = "index sidecar points to unknown commit " + shortHash(facts.LastCommit) + ": rebuild it with `ledgerdb index sync`"
-	default:
-		check.Status = StatusCritical
-		check.Message = "index sidecar commit " + shortHash(facts.LastCommit) +
-			" is not an ancestor of main (rewritten history or another repository): rebuild it"
+		return facts, Check{CheckSidecar, StatusCritical, "index sidecar points to unknown commit " + shortHash(facts.LastCommit) + ": rebuild it with `ledgerdb index sync`"}
 	}
+	return facts, Check{CheckSidecar, StatusCritical, "index sidecar commit " + shortHash(facts.LastCommit) +
+		" is not an ancestor of main (rewritten history or another repository): rebuild it"}
 }
 
-func effectiveHistoryMode(report Report) string {
+// amendMode reports whether the repository writes in amend history mode:
+// db.yaml says so when it names a mode, otherwise the documents do.
+func amendMode(report Report) bool {
+	const amend = string(domain.HistoryModeAmend)
 	if report.Manifest.Present && report.Manifest.HistoryMode != "" {
-		return report.Manifest.HistoryMode
+		return report.Manifest.HistoryMode == amend
 	}
-	if report.Format.Found {
-		return report.Format.HistoryMode
-	}
-	return ""
+	return report.Format.Found && report.Format.HistoryMode == amend
 }
 
+// checkMaintenance grades the last maintenance record: an unreadable record
+// or a failed run (any status but "ok") warns. Times are printed in UTC with
+// second precision, whatever the zone of the record.
 func checkMaintenance(record *maintenance.Record, readErr string) Check {
-	check := Check{Name: CheckMaintenance, Status: StatusOK}
 	switch {
 	case readErr != "":
-		check.Status = StatusWarn
-		check.Message = "cannot read the maintenance record: " + readErr
+		return Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: " + readErr}
 	case record == nil:
-		check.Message = "maintenance never ran"
-	case record.Status != maintenance.RunOK:
-		check.Status = StatusWarn
-		check.Message = "last maintenance run failed at " + record.FinishedAt.UTC().Format(time.RFC3339) + ": " + record.Error
-	default:
-		check.Message = fmt.Sprintf("last maintenance run at %s (%s): %d -> %d loose objects",
-			record.FinishedAt.UTC().Format(time.RFC3339), record.Strategy, record.Before.LooseObjects, record.After.LooseObjects)
+		return Check{CheckMaintenance, StatusOK, "maintenance never ran"}
 	}
-	return check
+	finished := record.FinishedAt.UTC().Format(time.RFC3339)
+	if record.Status != maintenance.RunOK {
+		return Check{CheckMaintenance, StatusWarn, "last maintenance run failed at " + finished + ": " + record.Error}
+	}
+	return Check{CheckMaintenance, StatusOK, fmt.Sprintf("last maintenance run at %s (%s): %d -> %d loose objects",
+		finished, record.Strategy, record.Before.LooseObjects, record.After.LooseObjects)}
 }

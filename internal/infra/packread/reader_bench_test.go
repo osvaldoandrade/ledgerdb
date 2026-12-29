@@ -14,7 +14,16 @@ import (
 
 // benchRepos caches the repositories of BenchmarkReaderObject for the whole
 // process: Go calls a benchmark function several times, and importing the
-// history again on each call would dominate the run.
+// history again on each call would dominate the run. Sharing is the point,
+// as for the one cache per process it stands for: dir holds one repository
+// per number of packs, and repos and hashes map that number to the
+// repository and to the ids of its objects.
+//
+// Concurrency: the embedded mutex guards every field; benchRepo holds it
+// for the whole build, so a repository is built once even if benchmarks run
+// at once, and a hash slice is never written after it is stored, so callers
+// read it without the lock. TestMain removes dir once every test and
+// benchmark has run.
 var benchRepos struct {
 	sync.Mutex
 	dir    string
@@ -22,6 +31,9 @@ var benchRepos struct {
 	hashes map[int][]plumbing.Hash
 }
 
+// TestMain runs the tests and benchmarks of the package, then removes the
+// repositories benchRepo built, which outlive any one benchmark, and exits
+// with the code of the run.
 func TestMain(m *testing.M) {
 	code := m.Run()
 	benchRepos.Lock()
@@ -34,7 +46,13 @@ func TestMain(m *testing.M) {
 
 // benchRepo returns a bare repository holding 320 commits of 24 rewritten
 // JSON documents, stored in the given number of packs, and the ids of every
-// object it holds.
+// object it holds. It builds each repository once per process (see
+// benchRepos), skips the benchmark when git is not installed, and fails it
+// when git does not write the expected number of packs.
+//
+// Time: O(c·d + n) | Space: O(n), plus git's work, on the first call for a
+// number of packs, O(1) on the next ones, where c is the 320 commits, d the
+// 24 documents and n the number of objects.
 func benchRepo(b *testing.B, packs int) (string, []plumbing.Hash) {
 	b.Helper()
 	requireGit(b)
@@ -92,6 +110,10 @@ func benchRepo(b *testing.B, packs int) (string, []plumbing.Hash) {
 // document read does. It covers two shapes: one pack after a full repack, and
 // 32 packs, the shape a repository has between two maintenance runs. Most
 // objects are deltas, so delta resolution and the base cache are timed too.
+// bench/gate.conf lists it: the performance gate compares its sub-benchmarks
+// with main's by name, so the names, the shapes and the seed of the random
+// order stay as they are. The first read, which lists the packs, is not
+// timed.
 func BenchmarkReaderObject(b *testing.B) {
 	for _, packs := range []int{1, 32} {
 		b.Run(fmt.Sprintf("packs=%d", packs), func(b *testing.B) {

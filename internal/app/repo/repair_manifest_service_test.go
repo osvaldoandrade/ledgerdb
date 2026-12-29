@@ -11,24 +11,38 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// fakeManifestRepairStore is a ManifestRepairStore with scripted answers. It
+// logs every call ("detect", "read", "replace"; like the store it stands
+// for, it is bound to one repository, so no call names one), which the
+// characterization tests compare, and keeps the manifest it is asked to
+// write unless writeErr fails the write. Not safe for concurrent use.
 type fakeManifestRepairStore struct {
 	detected  DetectedFormat
 	detectErr error
 	file      ManifestFile
 	readErr   error
 	writeErr  error
+	calls     []string
 	written   *domain.Manifest
 }
 
-func (f *fakeManifestRepairStore) DetectFormat(context.Context, string) (DetectedFormat, error) {
+// DetectFormat logs the call and returns the scripted detection and
+// detectErr.
+func (f *fakeManifestRepairStore) DetectFormat(_ context.Context) (DetectedFormat, error) {
+	f.calls = append(f.calls, "detect")
 	return f.detected, f.detectErr
 }
 
-func (f *fakeManifestRepairStore) ReadManifestFile(context.Context, string) (ManifestFile, error) {
+// ReadManifestFile logs the call and returns the scripted file and readErr.
+func (f *fakeManifestRepairStore) ReadManifestFile(_ context.Context) (ManifestFile, error) {
+	f.calls = append(f.calls, "read")
 	return f.file, f.readErr
 }
 
-func (f *fakeManifestRepairStore) ReplaceManifest(_ context.Context, _ string, manifest domain.Manifest) error {
+// ReplaceManifest logs the call and keeps manifest, unless writeErr fails
+// the write.
+func (f *fakeManifestRepairStore) ReplaceManifest(_ context.Context, manifest domain.Manifest) error {
+	f.calls = append(f.calls, "replace")
 	if f.writeErr != nil {
 		return f.writeErr
 	}
@@ -36,12 +50,25 @@ func (f *fakeManifestRepairStore) ReplaceManifest(_ context.Context, _ string, m
 	return nil
 }
 
+// detectedAs is a detection that found documents in layout and mode on
+// refs/heads/main, in one collection. These tests do not look at the
+// detection a result carries; the characterization tests, which do, use
+// charDetected and its three collections.
 func detectedAs(layout domain.StreamLayout, mode domain.HistoryMode) DetectedFormat {
 	return DetectedFormat{Found: true, Layout: layout, HistoryMode: mode, Ref: "refs/heads/main", Collections: 1}
 }
 
-var ambiguous = DetectedFormat{Ambiguous: true, Detail: "collections disagree: flat/append (a); sharded/append (b)"}
+// ambiguous returns the detection of documents that mix stream formats: two
+// collections that disagree. A function, so that every test gets a value of
+// its own.
+func ambiguous() DetectedFormat {
+	return DetectedFormat{Ambiguous: true, Detail: "collections disagree: flat/append (a); sharded/append (b)"}
+}
 
+// existingFile is a readable db.yaml declaring layout and mode, with the
+// name, creation time and single applied migration a rewrite must keep. It
+// is not charDeclared (a bare manifest of any version with two migrations):
+// TestRepairOverwritesWrongManifestOnlyWhenForced counts one migration.
 func existingFile(layout domain.StreamLayout, mode domain.HistoryMode) ManifestFile {
 	return ManifestFile{Exists: true, Manifest: domain.Manifest{
 		Version:           2,
@@ -53,11 +80,16 @@ func existingFile(layout domain.StreamLayout, mode domain.HistoryMode) ManifestF
 	}}
 }
 
+// repair runs a repair, bound to the repository /tmp/ledger-repo, through
+// store with opts. Nothing touches that path: the store is a fake.
 func repair(t *testing.T, store *fakeManifestRepairStore, opts RepairManifestOptions) (RepairManifestResult, error) {
 	t.Helper()
-	return NewRepairManifestService(store).Repair(context.Background(), "/tmp/ledger-repo", opts)
+	return NewRepairManifestService("/tmp/ledger-repo", store).Repair(context.Background(), opts)
 }
 
+// TestRepairCreatesManifestFromDetection checks that a repository without
+// db.yaml gets one in the detected format, with the current version and
+// the directory name, and without warnings.
 func TestRepairCreatesManifestFromDetection(t *testing.T) {
 	store := &fakeManifestRepairStore{detected: detectedAs(domain.StreamLayoutSharded, domain.HistoryModeAppend)}
 	result, err := repair(t, store, RepairManifestOptions{})
@@ -77,6 +109,9 @@ func TestRepairCreatesManifestFromDetection(t *testing.T) {
 	}
 }
 
+// TestRepairWithoutDocumentsUsesFlagsOrDefaults checks that a repository
+// with nothing to detect gets the default format, or the one the options
+// choose.
 func TestRepairWithoutDocumentsUsesFlagsOrDefaults(t *testing.T) {
 	store := &fakeManifestRepairStore{}
 	if _, err := repair(t, store, RepairManifestOptions{}); err != nil {
@@ -95,6 +130,10 @@ func TestRepairWithoutDocumentsUsesFlagsOrDefaults(t *testing.T) {
 	}
 }
 
+// TestRepairRefusesToContradictDetectedDocuments checks that an option
+// against the detected documents is refused with ErrRepairNeedsForce,
+// naming the documents and writing nothing, and is written with a warning
+// when forced.
 func TestRepairRefusesToContradictDetectedDocuments(t *testing.T) {
 	store := &fakeManifestRepairStore{detected: detectedAs(domain.StreamLayoutSharded, domain.HistoryModeAppend)}
 	_, err := repair(t, store, RepairManifestOptions{StreamLayout: domain.StreamLayoutFlat})
@@ -114,8 +153,12 @@ func TestRepairRefusesToContradictDetectedDocuments(t *testing.T) {
 	}
 }
 
+// TestRepairAmbiguousDocumentsRequireExplicitFormatAndForce checks that
+// documents mixing formats need both values chosen (ErrRepairNeedsFormat
+// names the missing ones, even when forced) and then Force
+// (ErrRepairNeedsForce) before db.yaml is written.
 func TestRepairAmbiguousDocumentsRequireExplicitFormatAndForce(t *testing.T) {
-	store := &fakeManifestRepairStore{detected: ambiguous}
+	store := &fakeManifestRepairStore{detected: ambiguous()}
 	_, err := repair(t, store, RepairManifestOptions{Force: true})
 	if !errors.Is(err, ErrRepairNeedsFormat) || !strings.Contains(err.Error(), "stream layout and history mode") {
 		t.Fatalf("expected ErrRepairNeedsFormat for both fields, got %v", err)
@@ -142,6 +185,8 @@ func TestRepairAmbiguousDocumentsRequireExplicitFormatAndForce(t *testing.T) {
 	}
 }
 
+// TestRepairLeavesMatchingManifestUnchanged checks that a db.yaml that
+// already declares the detected format is left alone.
 func TestRepairLeavesMatchingManifestUnchanged(t *testing.T) {
 	store := &fakeManifestRepairStore{
 		detected: detectedAs(domain.StreamLayoutFlat, domain.HistoryModeAmend),
@@ -156,6 +201,10 @@ func TestRepairLeavesMatchingManifestUnchanged(t *testing.T) {
 	}
 }
 
+// TestRepairOverwritesWrongManifestOnlyWhenForced checks that a db.yaml
+// against the documents is refused, naming db.yaml, and rewritten only when
+// forced, keeping its name, creation time and applied migrations and
+// reporting the previous manifest.
 func TestRepairOverwritesWrongManifestOnlyWhenForced(t *testing.T) {
 	store := &fakeManifestRepairStore{
 		detected: detectedAs(domain.StreamLayoutSharded, domain.HistoryModeAppend),
@@ -182,6 +231,9 @@ func TestRepairOverwritesWrongManifestOnlyWhenForced(t *testing.T) {
 	}
 }
 
+// TestRepairRewritesDamagedManifestKeepingValidFields checks that a db.yaml
+// with an unreadable layout is rewritten from the documents without Force,
+// keeping its readable fields, with a warning about the dropped one.
 func TestRepairRewritesDamagedManifestKeepingValidFields(t *testing.T) {
 	damaged := existingFile("", domain.HistoryModeAppend)
 	damaged.Problems = []string{"parse manifest stream_layout: invalid stream layout: shardd"}
@@ -200,8 +252,10 @@ func TestRepairRewritesDamagedManifestKeepingValidFields(t *testing.T) {
 	}
 }
 
+// TestRepairKeepsManifestWhenDocumentsAreAmbiguous checks that a complete
+// db.yaml over documents that mix formats is left alone, with a warning.
 func TestRepairKeepsManifestWhenDocumentsAreAmbiguous(t *testing.T) {
-	store := &fakeManifestRepairStore{detected: ambiguous, file: existingFile(domain.StreamLayoutSharded, domain.HistoryModeAppend)}
+	store := &fakeManifestRepairStore{detected: ambiguous(), file: existingFile(domain.StreamLayoutSharded, domain.HistoryModeAppend)}
 	result, err := repair(t, store, RepairManifestOptions{})
 	if err != nil {
 		t.Fatalf("Repair: %v", err)
@@ -211,6 +265,9 @@ func TestRepairKeepsManifestWhenDocumentsAreAmbiguous(t *testing.T) {
 	}
 }
 
+// TestRepairLegacyVersionOneManifest checks that a version 1 db.yaml, flat
+// by default, matches flat documents as it is, and that a forced rewrite
+// raises it to the current version and keeps its name.
 func TestRepairLegacyVersionOneManifest(t *testing.T) {
 	legacy := ManifestFile{Exists: true, Manifest: domain.Manifest{Version: 1, Name: "old"}.WithDefaults()}
 	store := &fakeManifestRepairStore{detected: detectedAs(domain.StreamLayoutFlat, domain.HistoryModeAppend), file: legacy}
@@ -228,6 +285,8 @@ func TestRepairLegacyVersionOneManifest(t *testing.T) {
 	}
 }
 
+// TestRepairPropagatesStoreErrors checks that a failure of each port
+// reaches the caller and matches its cause.
 func TestRepairPropagatesStoreErrors(t *testing.T) {
 	boom := errors.New("boom")
 	cases := map[string]*fakeManifestRepairStore{
@@ -242,9 +301,11 @@ func TestRepairPropagatesStoreErrors(t *testing.T) {
 	}
 }
 
+// TestRepairValidatesInput checks that a blank path, an unknown layout and
+// an unknown history mode are refused and nothing is written.
 func TestRepairValidatesInput(t *testing.T) {
 	store := &fakeManifestRepairStore{}
-	if _, err := NewRepairManifestService(store).Repair(context.Background(), " ", RepairManifestOptions{}); err == nil {
+	if _, err := NewRepairManifestService(" ", store).Repair(context.Background(), RepairManifestOptions{}); err == nil {
 		t.Fatal("expected an error for an empty path")
 	}
 	if _, err := repair(t, store, RepairManifestOptions{StreamLayout: "diagonal"}); err == nil {

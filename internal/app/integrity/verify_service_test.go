@@ -9,50 +9,52 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// testStreamPath is the one stream the tests of this file verify.
 const testStreamPath = "documents/users/DOC_deadbeef"
 
+// The fakes below are the plain ports of VerifyService, without the
+// optional scanner and ref capabilities, so a verify over them reads stream
+// by stream. They record nothing and no call changes them: VerifyService's
+// workers may call the codecs at once. Like the git adapter's, the stores
+// stand for ports bound to the repository of the service, so no call names
+// one; the services of this file are bound to "repo", which they never read.
+
+// fakeLister is a StreamLister with scripted streams; it never fails.
 type fakeLister struct {
 	streams []string
-	err     error
 }
 
-func (f fakeLister) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
+// ListDocStreams returns the scripted streams.
+func (f fakeLister) ListDocStreams(ctx context.Context) ([]string, error) {
 	return f.streams, nil
 }
 
+// fakeStore is a ReadStore that answers the same head and tx files for
+// every stream and never fails: the tests of this file pin what a verify
+// reports about the chains it reads, not how it passes on a store's errors.
 type fakeStore struct {
-	head    string
-	headErr error
-	txs     []doc.TxBlob
-	txErr   error
+	head string
+	txs  []doc.TxBlob
 }
 
-func (f fakeStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
-	if f.headErr != nil {
-		return "", f.headErr
-	}
+// LoadStreamHead returns the scripted head.
+func (f fakeStore) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
 	return f.head, nil
 }
 
-func (f fakeStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error) {
-	if f.txErr != nil {
-		return nil, f.txErr
-	}
+// LoadStreamTxs returns the scripted tx files.
+func (f fakeStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
 	return f.txs, nil
 }
 
+// mapDecoder is a Decoder that looks the bytes of a tx file up in a table.
 type mapDecoder struct {
 	txs map[string]domain.Transaction
-	err error
 }
 
+// Decode returns the transaction the table holds for data, and an error
+// for bytes it does not know.
 func (d mapDecoder) Decode(data []byte) (domain.Transaction, error) {
-	if d.err != nil {
-		return domain.Transaction{}, d.err
-	}
 	tx, ok := d.txs[string(data)]
 	if !ok {
 		return domain.Transaction{}, errors.New("missing tx")
@@ -60,18 +62,25 @@ func (d mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 	return tx, nil
 }
 
+// mapHasher is a Hasher that looks the hash of a tx file up in a table, so
+// a test chooses the hashes the parent links name.
 type mapHasher struct {
 	hashes map[string]string
 }
 
+// SumHex returns the hash the table holds for data, "" for bytes it does
+// not know.
 func (h mapHasher) SumHex(data []byte) string {
 	return h.hashes[string(data)]
 }
 
+// fakePatcher is a Patcher that fails with err when it is set and otherwise
+// turns any document into {"ok":true}.
 type fakePatcher struct {
 	err error
 }
 
+// Apply returns the scripted error, or {"ok":true} whatever its input.
 func (f fakePatcher) Apply(ctx context.Context, docBytes, patch []byte) ([]byte, error) {
 	if f.err != nil {
 		return nil, f.err
@@ -79,8 +88,11 @@ func (f fakePatcher) Apply(ctx context.Context, docBytes, patch []byte) ([]byte,
 	return []byte(`{"ok":true}`), nil
 }
 
+// TestVerifyReportsMissingHead checks that a stream without a HEAD is
+// reported as head_missing, an issue and not an error of the call.
 func TestVerifyReportsMissingHead(t *testing.T) {
 	service := NewVerifyService(
+		"repo",
 		fakeLister{streams: []string{testStreamPath}},
 		fakeStore{head: ""},
 		mapDecoder{},
@@ -88,7 +100,7 @@ func TestVerifyReportsMissingHead(t *testing.T) {
 		nil,
 	)
 
-	result, err := service.Verify(context.Background(), "repo", VerifyOptions{})
+	result, err := service.Verify(context.Background(), VerifyOptions{})
 	if err != nil {
 		t.Fatalf("Verify returned error: %v", err)
 	}
@@ -100,6 +112,9 @@ func TestVerifyReportsMissingHead(t *testing.T) {
 	}
 }
 
+// TestVerifyAcceptsValidChain checks that a put followed by a patch that
+// names it as parent, with HEAD on the patch, is one valid stream without
+// issue.
 func TestVerifyAcceptsValidChain(t *testing.T) {
 	tx1 := domain.Transaction{
 		TxID:       "t1",
@@ -120,6 +135,7 @@ func TestVerifyAcceptsValidChain(t *testing.T) {
 	}
 
 	service := NewVerifyService(
+		"repo",
 		fakeLister{streams: []string{testStreamPath}},
 		fakeStore{
 			head: "h2",
@@ -139,7 +155,7 @@ func TestVerifyAcceptsValidChain(t *testing.T) {
 		nil,
 	)
 
-	result, err := service.Verify(context.Background(), "repo", VerifyOptions{})
+	result, err := service.Verify(context.Background(), VerifyOptions{})
 	if err != nil {
 		t.Fatalf("Verify returned error: %v", err)
 	}
@@ -148,6 +164,9 @@ func TestVerifyAcceptsValidChain(t *testing.T) {
 	}
 }
 
+// TestVerifyDetectsOrphanTxs checks that a tx file the chain from HEAD does
+// not reach makes the stream invalid with an orphan_tx issue: data that no
+// read can see must not go unnoticed.
 func TestVerifyDetectsOrphanTxs(t *testing.T) {
 	tx1 := domain.Transaction{
 		TxID:       "t1",
@@ -176,6 +195,7 @@ func TestVerifyDetectsOrphanTxs(t *testing.T) {
 	}
 
 	service := NewVerifyService(
+		"repo",
 		fakeLister{streams: []string{testStreamPath}},
 		fakeStore{
 			head: "h2",
@@ -198,7 +218,7 @@ func TestVerifyDetectsOrphanTxs(t *testing.T) {
 		nil,
 	)
 
-	result, err := service.Verify(context.Background(), "repo", VerifyOptions{})
+	result, err := service.Verify(context.Background(), VerifyOptions{})
 	if err != nil {
 		t.Fatalf("Verify returned error: %v", err)
 	}
@@ -210,6 +230,8 @@ func TestVerifyDetectsOrphanTxs(t *testing.T) {
 	}
 }
 
+// TestVerifyDeepReportsPatchFailure checks that a deep verify reports a
+// patch the patcher cannot apply as rehydrate_failed.
 func TestVerifyDeepReportsPatchFailure(t *testing.T) {
 	tx1 := domain.Transaction{
 		TxID:       "t1",
@@ -231,6 +253,7 @@ func TestVerifyDeepReportsPatchFailure(t *testing.T) {
 
 	patchErr := errors.New("patch failed")
 	service := NewVerifyService(
+		"repo",
 		fakeLister{streams: []string{testStreamPath}},
 		fakeStore{
 			head: "h2",
@@ -250,7 +273,7 @@ func TestVerifyDeepReportsPatchFailure(t *testing.T) {
 		fakePatcher{err: patchErr},
 	)
 
-	result, err := service.Verify(context.Background(), "repo", VerifyOptions{Deep: true})
+	result, err := service.Verify(context.Background(), VerifyOptions{Deep: true})
 	if err != nil {
 		t.Fatalf("Verify returned error: %v", err)
 	}

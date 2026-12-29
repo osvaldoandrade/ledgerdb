@@ -14,16 +14,26 @@ import (
 
 // packedTestRepo writes many revisions of a few documents (deep delta chains
 // once packed, like hot documents in production) and packs everything.
+//
+// It writes 20 rounds of puts of the eight documents run-0 to run-7 of the
+// runs collection, each body a little longer than the last, then runs `git
+// repack -adf --depth=50 --window=10` and checks that no object stays
+// loose; testRuntime's handle is dropped, so the next read opens the packs
+// afresh. It returns the repository and the document ids. It calls
+// requireGit; fails the test with t.Fatalf when a write or git fails.
+//
+// Time: O(k·w + R) | Space: O(1), where k is the 160 writes, w the cost of
+// one and R the cost of git's repack.
 func packedTestRepo(t *testing.T) (string, []string) {
 	t.Helper()
 	requireGit(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := newDurabilityStore(DurabilityRelaxed)
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := newDurabilityStore(repoDir, domain.DurabilityRelaxed)
+	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	put := newTestPutService(store, domain.HistoryModeAppend)
+	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 	var ids []string
 	for d := 0; d < 8; d++ {
 		ids = append(ids, fmt.Sprintf("run-%d", d))
@@ -39,7 +49,7 @@ func packedTestRepo(t *testing.T) (string, []string) {
 				fmt.Fprintf(&body, `{"step":%d,"status":"done","output":"line %d of run %d"}`, i, i, d)
 			}
 			body.WriteString("]}")
-			if _, err := put.Put(ctx, repoDir, "runs", id, []byte(body.String())); err != nil {
+			if _, err := put.Put(ctx, "runs", id, []byte(body.String())); err != nil {
 				t.Fatalf("Put: %v", err)
 			}
 		}
@@ -52,27 +62,37 @@ func packedTestRepo(t *testing.T) (string, []string) {
 	if err != nil || !strings.Contains(string(count), "count: 0\n") {
 		t.Fatalf("objects left loose after repack: %v\n%s", err, count)
 	}
-	invalidateRepo(repoDir)
+	testRuntime.invalidateRepo(repoDir)
 	return repoDir, ids
 }
 
+// streamSnapshot is what readAllStreams reads of one stream: its head, and
+// for every transaction file "<path>:<SHA-256 of its bytes>", so that two
+// read paths compare with reflect.DeepEqual.
 type streamSnapshot struct {
 	Head string
 	Txs  []string
 }
 
+// readAllStreams reads the head and every transaction of the stream of each
+// runs/<id> through a store of testRuntime bound to repoDir, and returns a
+// snapshot per id.
+// Fails the test with t.Fatalf on a read error.
+//
+// Time: O(n·k·x) | Space: O(n·k), where n is len(ids), k the number of
+// transactions of a stream and x the size of one.
 func readAllStreams(t *testing.T, repoDir string, ids []string) map[string]streamSnapshot {
 	t.Helper()
 	ctx := context.Background()
-	store := newDurabilityStore(DurabilityFull)
+	store := newDurabilityStore(repoDir, domain.DurabilityFull)
 	out := make(map[string]streamSnapshot)
 	for _, id := range ids {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "runs", id)
-		head, err := store.LoadStreamHead(ctx, repoDir, stream)
+		head, err := store.LoadStreamHead(ctx, stream)
 		if err != nil {
 			t.Fatalf("LoadStreamHead(%s): %v", id, err)
 		}
-		txs, err := store.LoadStreamTxs(ctx, repoDir, stream)
+		txs, err := store.LoadStreamTxs(ctx, stream)
 		if err != nil {
 			t.Fatalf("LoadStreamTxs(%s): %v", id, err)
 		}
@@ -85,9 +105,16 @@ func readAllStreams(t *testing.T, repoDir string, ids []string) map[string]strea
 	return out
 }
 
+// handleCounters returns how many objects the handle testRuntime caches for
+// repoDir read through the direct pack reader, and how many lookups it
+// handed to go-git, since the handle was opened. Fails the test when the
+// handle has no direct reader.
+//
+// Time: O(p·log p) | Space: O(p), where p is the number of files in
+// objects/pack (acquireRepo lists them).
 func handleCounters(t *testing.T, repoDir string) (packReads, fallbacks int64) {
 	t.Helper()
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +126,11 @@ func handleCounters(t *testing.T, repoDir string) (packReads, fallbacks int64) {
 	return wrapped.packReads.Load(), wrapped.fallbacks.Load()
 }
 
+// TestDirectPackReadsMatchGoGit checks the direct pack reader against go-git
+// on objects in deep delta chains (git repack --depth=50): every head and
+// transaction reads the same both ways, the direct reader serves the reads,
+// and no lookup falls back to go-git. The direct reader is the read path of
+// every packed repository: a divergence would return wrong document bytes.
 func TestDirectPackReadsMatchGoGit(t *testing.T) {
 	repoDir, ids := packedTestRepo(t)
 
@@ -111,11 +143,11 @@ func TestDirectPackReadsMatchGoGit(t *testing.T) {
 		t.Fatalf("%d lookups fell back to go-git on a plain packed repository", fallbacks)
 	}
 
-	directPacksDisabled = true
-	invalidateRepo(repoDir)
+	goGitOnly(t)
+	testRuntime.invalidateRepo(repoDir)
 	reference := readAllStreams(t, repoDir, ids)
-	directPacksDisabled = false
-	invalidateRepo(repoDir)
+	testRuntime.hooks.goGitOnly = false
+	testRuntime.invalidateRepo(repoDir)
 
 	if !reflect.DeepEqual(direct, reference) {
 		t.Fatalf("direct pack reads differ from go-git:\n%v\n%v", direct, reference)
@@ -127,13 +159,18 @@ func TestDirectPackReadsMatchGoGit(t *testing.T) {
 	}
 }
 
+// TestWritesOnPackedRepositoryUseDirectReads checks that writes on a packed
+// repository read what they need through the direct pack reader, with no
+// lookup handed to go-git, and leave a consistent repository: fsck passes
+// and every stream has one more transaction. A fallback on every write
+// would bring back go-git's cost of loading every pack index.
 func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 	repoDir, ids := packedTestRepo(t)
 	ctx := context.Background()
-	store := newDurabilityStore(DurabilityFull)
-	put := newTestPutService(store, domain.HistoryModeAppend)
+	store := newDurabilityStore(repoDir, domain.DurabilityFull)
+	put := newTestPutService(repoDir, store, domain.HistoryModeAppend)
 	for i, id := range ids {
-		if _, err := put.Put(ctx, repoDir, "runs", id, []byte(fmt.Sprintf(`{"after_repack":%d}`, i))); err != nil {
+		if _, err := put.Put(ctx, "runs", id, []byte(fmt.Sprintf(`{"after_repack":%d}`, i))); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -148,17 +185,22 @@ func TestWritesOnPackedRepositoryUseDirectReads(t *testing.T) {
 	}
 }
 
+// TestIsOSFilesystemRecognizesRepositoryStorage checks that a repository
+// opened from disk gets the direct pack reader: installReindexingStorage
+// recognises the operating system's filesystem under go-git's storage. If
+// it did not, every read would quietly fall back to go-git, correct but
+// slower, and only this test would notice.
 func TestIsOSFilesystemRecognizesRepositoryStorage(t *testing.T) {
 	requireGit(t)
 	repoDir := t.TempDir()
-	if err := newDurabilityStore(DurabilityRelaxed).Init(context.Background(), repoDir); err != nil {
+	if err := newDurabilityStore(repoDir, domain.DurabilityRelaxed).Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	repo, err := openStableRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrapped := installReindexingStorage(repo)
+	wrapped := testRuntime.installReindexingStorage(repo)
 	if wrapped == nil || wrapped.packs == nil {
 		t.Fatalf("direct pack reads disabled for an on-disk repository (%T)", repo.Storer)
 	}

@@ -2,39 +2,65 @@ package gitrepo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// RepoLockFile is the advisory lock file kept in the repository directory.
-// Writers hold it shared; maintenance (gc, repack, prune, restore, truncate)
-// holds it exclusively, so pruning never races an in-flight write.
-const RepoLockFile = "ledgerdb.lock"
-
-// ErrRepoBusy is returned when the repository lock cannot be acquired before
-// the deadline.
-var ErrRepoBusy = errors.New("repository is busy (maintenance or another writer holds the lock)")
-
-// RepoLock is a held repository lock.
+// RepoLock is a held repository lock: an advisory lock (flock on Unix,
+// LockFileEx on Windows) on ledgerdb.lock in the git directory. Writers hold
+// it shared and maintenance exclusively, so that maintenance never deletes
+// the objects of a write that has not published its ref.
+//
+// Invariants: file is the open lock file while the lock is held, and nil
+// once Unlock ran. The file is never removed: it is the target of the lock,
+// not a marker, so its presence says nothing about a lock being held, and
+// processes of other releases lock the same file.
+// Concurrency: one goroutine owns a RepoLock. The lock belongs to the open
+// file, not to the process, so two locks one process takes exclude each
+// other exactly as the locks of two processes do.
 type RepoLock struct {
 	file *os.File
 }
 
-// LockRepoShared acquires the repository lock in shared mode (writers).
+// LockRepoShared acquires the repository lock in shared mode (writers),
+// waiting up to timeout while maintenance holds it exclusively.
+//
+// Errors: those of lockRepo; domain.ErrRepoBusy, bare, when the lock is
+// still taken at the deadline.
+// Concurrency: shared holders, in this process and in others, coexist; none
+// coexists with an exclusive holder.
+//
+// Time: O(a) | Space: O(1), as for lockRepo.
 func LockRepoShared(ctx context.Context, repoPath string, timeout time.Duration) (*RepoLock, error) {
 	return lockRepo(ctx, repoPath, false, timeout)
 }
 
 // LockRepoExclusive acquires the repository lock in exclusive mode
-// (maintenance).
+// (maintenance), waiting up to timeout for every other holder to release it.
+//
+// Errors: those of lockRepo; domain.ErrRepoBusy, bare, when the lock is
+// still taken at the deadline.
+// Concurrency: an exclusive holder excludes every other holder, shared or
+// exclusive, in this process and in others.
+//
+// Time: O(a) | Space: O(1), as for lockRepo.
 func LockRepoExclusive(ctx context.Context, repoPath string, timeout time.Duration) (*RepoLock, error) {
 	return lockRepo(ctx, repoPath, true, timeout)
 }
 
 // Unlock releases the lock. It is safe to call on a nil lock.
+//
+// Guarantees: the file is closed, which releases the lock even when the
+// unlock call failed; a second call does nothing and returns nil.
+// Errors: the error of the unlock call, as it is, or else the error of
+// closing the file.
+// Concurrency: must not run at the same time as another call on l.
+//
+// Time: O(1) | Space: O(1): two system calls.
 func (l *RepoLock) Unlock() error {
 	if l == nil || l.file == nil {
 		return nil
@@ -48,12 +74,29 @@ func (l *RepoLock) Unlock() error {
 	return closeErr
 }
 
+// lockRepo opens ledgerdb.lock in the git directory of repoPath and takes
+// its lock, exclusive or shared, trying again after a wait that doubles from
+// 5 ms to 320 ms until timeout has passed.
+//
+// Guarantees: the lock file, in the git directory resolveGitDir names, is
+// created empty when missing and never truncated; on error it is closed and
+// no lock is held. The lock belongs to the file, not to the spelling of its
+// path: two spellings of one repository exclude each other.
+// Errors: "open repository lock: ..." wrapping the error of the open
+// (os.ErrNotExist for a path that does not exist); "lock repository: ..."
+// wrapping a failure of the lock call itself; domain.ErrRepoBusy, bare, when
+// the lock is still taken once timeout has passed, at the first attempt when
+// timeout <= 0; ctx.Err() when ctx ends during a wait.
+// Concurrency: blocks the calling goroutine while it waits; safe from any
+// goroutine.
+// Why it polls: flock and LockFileEx cannot wait with a deadline or a
+// context, and an attempt that does not wait can be repeated until either
+// ends.
+//
+// Time: O(a) | Space: O(1), where a ≤ 8 + timeout/320ms is the number of
+// attempts, each one system call.
 func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time.Duration) (*RepoLock, error) {
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(filepath.Join(gitDir, RepoLockFile), os.O_RDWR|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(filepath.Join(resolveGitDir(repoPath), domain.RepoLockFile), os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open repository lock: %w", err)
 	}
@@ -71,7 +114,7 @@ func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time
 		}
 		if timeout <= 0 || time.Now().After(deadline) {
 			_ = f.Close()
-			return nil, ErrRepoBusy
+			return nil, domain.ErrRepoBusy
 		}
 		select {
 		case <-ctx.Done():
@@ -87,14 +130,19 @@ func lockRepo(ctx context.Context, repoPath string, exclusive bool, timeout time
 
 // resolveGitDir returns the git directory for a bare repository path or a
 // checkout containing .git.
-func resolveGitDir(repoPath string) (string, error) {
-	abs, err := filepath.Abs(repoPath)
-	if err != nil {
-		return "", fmt.Errorf("resolve repository path: %w", err)
-	}
-	dotGit := filepath.Join(abs, ".git")
+//
+// Guarantees: <repoPath>/.git when that is a directory, otherwise repoPath
+// as given, whether or not it holds a repository; a .git file (linked
+// worktree, submodule) is not followed. Nothing is resolved: a relative
+// repoPath gives a git directory relative to the working directory, and the
+// empty path the working directory itself, which is how every file
+// operation then reads them.
+//
+// Time: O(l) | Space: O(l), where l is len(repoPath); one stat call.
+func resolveGitDir(repoPath string) string {
+	dotGit := filepath.Join(repoPath, ".git")
 	if info, err := os.Stat(dotGit); err == nil && info.IsDir() {
-		return dotGit, nil
+		return dotGit
 	}
-	return abs, nil
+	return repoPath
 }

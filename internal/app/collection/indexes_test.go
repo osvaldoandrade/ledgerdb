@@ -7,6 +7,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestParseIndexSpecsEmpty checks that blank `--indexes` text declares no
+// index (nil), without an error.
 func TestParseIndexSpecsEmpty(t *testing.T) {
 	specs, err := ParseIndexSpecs("  ")
 	if err != nil {
@@ -17,6 +19,9 @@ func TestParseIndexSpecsEmpty(t *testing.T) {
 	}
 }
 
+// TestParseIndexSpecsCSV checks the legacy comma-separated form: one
+// single-field spec per field, named after it, the fields trimmed and the
+// blank ones dropped.
 func TestParseIndexSpecsCSV(t *testing.T) {
 	specs, err := ParseIndexSpecs("email, role ,")
 	if err != nil {
@@ -31,6 +36,8 @@ func TestParseIndexSpecsCSV(t *testing.T) {
 	}
 }
 
+// TestParseIndexSpecsJSONStrings checks that a JSON array of field names
+// gives one single-field spec per name, as the legacy form does.
 func TestParseIndexSpecsJSONStrings(t *testing.T) {
 	specs, err := ParseIndexSpecs(`["email","role"]`)
 	if err != nil {
@@ -45,6 +52,9 @@ func TestParseIndexSpecsJSONStrings(t *testing.T) {
 	}
 }
 
+// TestParseIndexSpecsJSONObjects checks that a JSON array of {name, fields,
+// unique} objects, the only way to declare a composite or a unique index,
+// is decoded as written.
 func TestParseIndexSpecsJSONObjects(t *testing.T) {
 	specs, err := ParseIndexSpecs(`[
 		{"name":"by_email","fields":["email"],"unique":true},
@@ -62,12 +72,18 @@ func TestParseIndexSpecsJSONObjects(t *testing.T) {
 	}
 }
 
+// TestParseIndexSpecsInvalidJSON checks that text starting with "[" that is
+// not valid JSON is refused instead of being read as field names.
 func TestParseIndexSpecsInvalidJSON(t *testing.T) {
 	if _, err := ParseIndexSpecs(`[`); err == nil {
 		t.Fatalf("expected error for malformed JSON")
 	}
 }
 
+// TestNormalizeIndexSpecsDerivesNameAndDedups checks the form in which specs
+// are stored: a missing name is the fields joined by "_", fields are
+// trimmed, of two specs with one name the first wins, and the list is
+// sorted by name.
 func TestNormalizeIndexSpecsDerivesNameAndDedups(t *testing.T) {
 	specs, err := NormalizeIndexSpecs([]domain.IndexSpec{
 		{Fields: []string{"org_id", "status"}},
@@ -86,6 +102,8 @@ func TestNormalizeIndexSpecsDerivesNameAndDedups(t *testing.T) {
 	}
 }
 
+// TestNormalizeIndexSpecsRejectsEmptyFields checks that a spec whose only
+// field is blank is refused: it would index nothing.
 func TestNormalizeIndexSpecsRejectsEmptyFields(t *testing.T) {
 	if _, err := NormalizeIndexSpecs([]domain.IndexSpec{{Name: "bad", Fields: []string{" "}}}); err == nil {
 		t.Fatalf("expected error")

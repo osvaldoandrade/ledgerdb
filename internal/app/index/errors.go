@@ -2,12 +2,41 @@ package index
 
 import "errors"
 
-var ErrCommitNotFound = errors.New("last indexed commit not found in repo")
-var ErrMergeCommitUnsupported = errors.New("merge commits are not supported")
-var ErrFetchUnavailable = errors.New("fetch is not configured")
-var ErrMissingDocument = errors.New("document missing for patch")
-var ErrPatchUnsupported = errors.New("patch operations not supported")
-var ErrStateUnavailable = errors.New("state tree not available")
-var ErrInvalidInterval = errors.New("invalid sync interval")
-var ErrInvalidJitter = errors.New("invalid sync jitter")
-var ErrInvalidBatchCommits = errors.New("invalid commit batch size")
+// Errors a caller can match with errors.Is. The CLI prints their texts and
+// maps them to exit codes, and classifyErr turns the first six into the
+// reason label of ledgerdb_sync_errors_total, so the texts never change. A
+// sync returns each one itself or wrapped by the port that produced it, as
+// its comment says; the service never wraps them further.
+var (
+	// ErrCommitNotFound: the commit the sidecar recorded is no longer in the
+	// history of main (the history was rewritten, or the sidecar belongs to
+	// another repository). The commit source returns it, wrapped or not; a
+	// sync with SyncOptions.AllowReset rebuilds the sidecar instead.
+	ErrCommitNotFound = errors.New("last indexed commit not found in repo")
+	// ErrMergeCommitUnsupported: a history sync met a commit with more than
+	// one parent, which it cannot replay. The commit source returns it.
+	ErrMergeCommitUnsupported = errors.New("merge commits are not supported")
+	// ErrFetchUnavailable: SyncOptions.Fetch was set on a service built
+	// without a Fetcher.
+	ErrFetchUnavailable = errors.New("fetch is not configured")
+	// ErrMissingDocument: a patch, or a merge without a snapshot, for a
+	// document the sidecar does not hold or holds as deleted.
+	ErrMissingDocument = errors.New("document missing for patch")
+	// ErrPatchUnsupported: a patch, or a merge without a snapshot, on a
+	// service built without a Patcher.
+	ErrPatchUnsupported = errors.New("patch operations not supported")
+	// ErrStateUnavailable: the head of main has no state tree (a repository
+	// written before state entries existed). The commit source returns it,
+	// wrapped or not; a state sync then falls back to history.
+	ErrStateUnavailable = errors.New("state tree not available")
+	// ErrInvalidInterval, ErrInvalidJitter and ErrInvalidBatchCommits: an
+	// option of `index sync` or `index watch` is out of range. The drivers
+	// return them when they check their options; this package never does.
+	ErrInvalidInterval     = errors.New("invalid sync interval")
+	ErrInvalidJitter       = errors.New("invalid sync jitter")
+	ErrInvalidBatchCommits = errors.New("invalid commit batch size")
+	// ErrWatchGaveUp: a WatchLoop reached WatchLoop.ExitAfterErrors
+	// consecutive failures. Run returns it wrapped together with the last
+	// failure, so both match.
+	ErrWatchGaveUp = errors.New("index watch gave up")
+)

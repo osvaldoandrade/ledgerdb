@@ -17,20 +17,27 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
+// TestAcquireRepoReusesHandleAndSerializes checks the handle cache: two
+// spellings of one path (with and without a trailing separator), each
+// resolved as a driver resolves it (charAbs: the cache keys on the path it
+// is given), get the same handle, and 16 writers that write through one
+// store at once all succeed, because the handle puts them in line instead of
+// letting them race on main until they run out of compare-and-swap attempts.
 func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 
-	first, release, err := acquireRepo(repoDir)
+	first, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
 	release()
-	second, release2, err := acquireRepo(repoDir + "/")
+	second, release2, err := testRuntime.acquireRepo(charAbs(t, repoDir+"/"))
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -61,7 +68,6 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 				return
 			}
 			_, err = store.PutTx(ctx, doc.TxWrite{
-				RepoPath:   repoDir,
 				StreamPath: domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 				TxBytes:    txBytes,
 				TxHash:     hash.SHA256{}.SumHex(txBytes),
@@ -78,7 +84,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 		}
 	}
 
-	streams, err := store.ListDocStreams(ctx, repoDir)
+	streams, err := store.ListDocStreams(ctx)
 	if err != nil {
 		t.Fatalf("ListDocStreams: %v", err)
 	}
@@ -87,23 +93,28 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 	}
 }
 
+// TestAcquireRepoSeesExternalRepack checks that a warm cached handle sees a
+// repack another process made: once `git repack -a -d` and `git
+// prune-packed` moved the loose objects into a pack the handle has not
+// indexed, the next read still returns the transaction, because acquireRepo
+// reloads the pack indexes when the pack files changed. Long-lived processes
+// keep their handles across a user's git gc.
 func TestAcquireRepoSeesExternalRepack(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	t.Parallel()
+	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	_, _, txBytes := writeTx(t, ctx, store, repoDir, domain.Transaction{
+	_, _, txBytes := writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HREPACK1", Timestamp: 1, Collection: "c", DocID: "d1",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
 	// Warm the cache, then repack from another process: loose objects move
 	// into a new pack the cached handle has not indexed yet.
-	if _, err := store.LoadHeadTx(ctx, repoDir, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1")); err != nil {
+	if _, err := store.LoadHeadTx(ctx, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1")); err != nil {
 		t.Fatalf("LoadHeadTx: %v", err)
 	}
 	if out, err := exec.Command("git", "-C", repoDir, "repack", "-a", "-d", "-q").CombinedOutput(); err != nil {
@@ -112,7 +123,7 @@ func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 	if out, err := exec.Command("git", "-C", repoDir, "prune-packed").CombinedOutput(); err != nil {
 		t.Fatalf("git prune-packed: %v: %s", err, out)
 	}
-	blob, err := store.LoadHeadTx(ctx, repoDir, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1"))
+	blob, err := store.LoadHeadTx(ctx, domain.StreamPath(domain.StreamLayoutSharded, "c", "d1"))
 	if err != nil {
 		t.Fatalf("LoadHeadTx after repack: %v", err)
 	}
@@ -125,17 +136,16 @@ func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 // cannot see: the handle is already acquired (pack indexes loaded) when
 // another process repacks and deletes the loose copies.
 func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	t.Parallel()
+	requireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	// One packed object so go-git loads (and caches) the pack indexes.
-	writeTx(t, ctx, store, repoDir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HMIDOP01", Timestamp: 1, Collection: "c", DocID: "d1",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
@@ -143,12 +153,12 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 		t.Fatalf("git repack: %v: %s", err, out)
 	}
 	// A second write leaves new loose objects that the warm handle reads.
-	_, _, txBytes := writeTx(t, ctx, store, repoDir, domain.Transaction{
+	_, _, txBytes := writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HMIDOP02", Timestamp: 2, Collection: "c", DocID: "d2",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"b":2}`),
 	})
 
-	repo, release, err := acquireRepo(repoDir)
+	repo, release, err := testRuntime.acquireRepo(repoDir)
 	if err != nil {
 		t.Fatalf("acquireRepo: %v", err)
 	}
@@ -188,10 +198,10 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 func TestAcquireRepoNamesAMissingRepositoryOnce(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 	for _, disabled := range []bool{false, true} {
-		previous := repoCacheDisabled
-		repoCacheDisabled = disabled
-		_, _, err := acquireRepo(missing)
-		repoCacheDisabled = previous
+		previous := testRuntime.hooks.uncached
+		testRuntime.hooks.uncached = disabled
+		_, _, err := testRuntime.acquireRepo(missing)
+		testRuntime.hooks.uncached = previous
 		if !errors.Is(err, git.ErrRepositoryNotExists) {
 			t.Fatalf("cache disabled=%v: got %v, want git.ErrRepositoryNotExists", disabled, err)
 		}

@@ -1,20 +1,30 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
+	"strconv"
+	"time"
 
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
+// newInitCmd builds `init`, which creates a bare repository at --repo with
+// its db.yaml and, with --remote, its origin (repoapp.InitService.Init). It
+// prints nothing.
+//
+// Errors: a usage error (exit 2) for a --layout or --history-mode that does
+// not exist, before anything is created; domain.ErrRepoPathRequired for an
+// empty --repo, exit 2; the store's errors, exit 1 ("repository already
+// exists" among them, as the characterization pins).
+// Concurrency: see RootOptions.
+// Why it has a pre-run of its own (bind, without the manifest load): it is
+// the command that writes the manifest.
+//
+// Time: O(1) | Space: O(1) for the command, plus the writes.
 func newInitCmd(opts *RootOptions) *cobra.Command {
-	var name string
-	var layout string
-	var historyMode string
-	var remote string
+	var f struct{ name, layout, historyMode, remote string }
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize a LedgerDB repository",
@@ -36,34 +46,49 @@ git does not version db.yaml: a clone recreates it from the documents (see
 LedgerDB writes; "ledgerdb maintenance run" does that work. With --remote,
 origin is configured, and writes then fetch from it and push to it (see
 --sync).`,
-		Args: noArgs,
+		Args:              noArgs,
+		PersistentPreRunE: opts.bind,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			parsedLayout, err := domain.ParseStreamLayout(layout)
+			layout, err := domain.ParseStreamLayout(f.layout)
 			if err != nil {
 				return usageError{err: err}
 			}
-			parsedHistory, err := domain.ParseHistoryMode(historyMode)
+			history, err := domain.ParseHistoryMode(f.historyMode)
 			if err != nil {
 				return usageError{err: err}
 			}
-			service := repoapp.NewInitService(newGitStore(opts), platform.RealClock{})
-			return service.Init(cmd.Context(), opts.RepoPath, repoapp.InitOptions{
-				Name:         name,
-				StreamLayout: parsedLayout,
-				HistoryMode:  parsedHistory,
-				RemoteURL:    remote,
+			return opts.deps.Repo.InitService(opts.Config).Init(cmd.Context(), repoapp.InitOptions{
+				Name:         f.name,
+				StreamLayout: layout,
+				HistoryMode:  history,
+				RemoteURL:    f.remote,
 			})
 		},
 	}
-	cmd.Flags().StringVar(&name, "name", "", "Database name")
-	cmd.Flags().StringVar(&layout, "layout", string(domain.DefaultStreamLayout), "Stream layout (flat, sharded)")
-	cmd.Flags().StringVar(&historyMode, "history-mode", string(domain.DefaultHistoryMode), "History mode (append, amend)")
-	cmd.Flags().StringVar(&remote, "remote", "", "Remote URL to configure as origin")
+	flags := cmd.Flags()
+	flags.StringVar(&f.name, "name", "", "Database name")
+	flags.StringVar(&f.layout, "layout", string(domain.DefaultStreamLayout), "Stream layout (flat, sharded)")
+	flags.StringVar(&f.historyMode, "history-mode", string(domain.DefaultHistoryMode), "History mode (append, amend)")
+	flags.StringVar(&f.remote, "remote", "", "Remote URL to configure as origin")
 	return cmd
 }
 
+// newCloneCmd builds `clone`, which clones a repository as a bare one into
+// path, by default the last part of the URL, and writes its db.yaml
+// (repoapp.CloneService.Clone). It prints nothing.
+//
+// Errors: repoapp.ErrRepoURLRequired for a blank URL and
+// ErrClonePathRequired when no directory follows from it, exit 2; the
+// cloner's errors, exit 1, among them the one asking for `repair manifest`
+// when the documents do not settle the format (the clone is kept).
+// Concurrency: see RootOptions.
+// Why it has a pre-run of its own (configure, which neither resolves --repo
+// nor loads a manifest): the repository it creates is at path, not at
+// --repo, and does not exist yet.
+//
+// Time: O(1) | Space: O(1) for the command, plus the clone.
 func newCloneCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "clone <url> [path]",
 		Short: "Clone a LedgerDB repository",
 		Long: `Clone a LedgerDB repository as a bare repository into path, by default a
@@ -80,19 +105,28 @@ LEDGERDB_GIT_TOKEN, GITHUB_TOKEN or GH_TOKEN. When the in-process client cannot
 authenticate (an SSH remote that needs your SSH configuration, or credentials
 only a git credential helper has), clone runs once more with the git command,
 which never prompts.`,
-		Args: cobra.RangeArgs(1, 2),
+		Args:              cobra.RangeArgs(1, 2),
+		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := ""
 			if len(args) == 2 {
 				path = args[1]
 			}
-			service := repoapp.NewCloneService(newGitStore(opts))
-			return service.Clone(cmd.Context(), args[0], path)
+			return opts.deps.Repo.CloneService(opts.Config).Clone(cmd.Context(), args[0], path)
 		},
 	}
-	return cmd
 }
 
+// newStatusCmd builds `status`, which prints where the repository is,
+// whether it is bare, the commit of main and its manifest
+// (repoapp.StatusService.Status, writeStatus).
+//
+// Errors: those of loading the manifest in the root's pre-run (an empty
+// --repo fails there, exit 1, as the characterization pins); the store's,
+// exit 1.
+// Concurrency: see RootOptions.
+//
+// Time: O(1) | Space: O(1) for the command, plus the read.
 func newStatusCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
@@ -103,8 +137,7 @@ There is no head before the first write, and the manifest is reported
 missing when db.yaml does not exist.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := repoapp.NewStatusService(newGitStore(opts))
-			status, err := service.Status(cmd.Context(), opts.RepoPath)
+			status, err := opts.deps.Repo.StatusService(opts.Config).Status(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -113,6 +146,16 @@ missing when db.yaml does not exist.`,
 	}
 }
 
+// newPushCmd builds `push`, which pushes local main to origin as a
+// fast-forward behind the spinner (autoPush). It prints nothing.
+//
+// Errors: domain.ErrSyncConflict when origin's main has moved, exit 4 and
+// not retryable as is (`ledgerdb sync` integrates both sides); the
+// transport's errors, exit 1. Without an origin there is nothing to do and
+// no error.
+// Concurrency: see RootOptions.
+//
+// Time: O(1) | Space: O(1) for the command, plus the push.
 func newPushCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "push",
@@ -124,12 +167,13 @@ conflict (exit 4), and "ledgerdb sync" integrates both sides. Without an
 origin there is nothing to do.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			store := newGitStore(opts)
-			return autoPush(cmd, opts, store)
+			return autoPush(cmd, opts)
 		},
 	}
 }
 
+// statusOutput is the JSON of `status`: Head is absent before the first
+// write, Manifest when db.yaml does not exist.
 type statusOutput struct {
 	Path     string          `json:"path"`
 	Bare     bool            `json:"bare"`
@@ -137,6 +181,9 @@ type statusOutput struct {
 	Manifest *manifestOutput `json:"manifest,omitempty"`
 }
 
+// manifestOutput is db.yaml in the JSON of `status`, its creation time
+// RFC 3339 with nanoseconds, in the zone it was written in, absent when
+// unknown.
 type manifestOutput struct {
 	Version      int    `json:"version"`
 	Name         string `json:"name"`
@@ -145,74 +192,59 @@ type manifestOutput struct {
 	CreatedAt    string `json:"created_at,omitempty"`
 }
 
+// writeStatus prints status on the stdout of cmd: statusOutput with asJSON,
+// else one "key: value" line per fact, "(none)" for a head before the first
+// write, "(missing)" for an absent db.yaml, and each manifest field only
+// when it is set.
+//
+// Errors: the writer's.
+// Concurrency: see RootOptions.
+//
+// Time: O(1) | Space: O(1).
 func writeStatus(cmd *cobra.Command, status domain.RepoStatus, asJSON bool) error {
 	out := cmd.OutOrStdout()
+	manifest := status.Manifest
+	created := ""
+	if !manifest.CreatedAt.IsZero() {
+		created = manifest.CreatedAt.Format(time.RFC3339Nano)
+	}
 	if asJSON {
-		output := statusOutput{
-			Path: status.Path,
-			Bare: status.IsBare,
-		}
+		output := statusOutput{Path: status.Path, Bare: status.IsBare}
 		if status.HasHead {
 			output.Head = status.HeadHash
 		}
 		if status.HasManifest {
-			manifest := manifestOutput{
-				Version:      status.Manifest.Version,
-				Name:         status.Manifest.Name,
-				StreamLayout: string(status.Manifest.StreamLayout),
-				HistoryMode:  string(status.Manifest.HistoryMode),
+			output.Manifest = &manifestOutput{
+				Version:      manifest.Version,
+				Name:         manifest.Name,
+				StreamLayout: string(manifest.StreamLayout),
+				HistoryMode:  string(manifest.HistoryMode),
+				CreatedAt:    created,
 			}
-			if !status.Manifest.CreatedAt.IsZero() {
-				manifest.CreatedAt = status.Manifest.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00")
-			}
-			output.Manifest = &manifest
 		}
-
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(output)
+		return writeJSON(out, output)
 	}
 
-	ui := newRenderer(out, asJSON)
-	if err := writeKV(out, ui, "Path", status.Path); err != nil {
-		return err
+	ui := newRenderer(out, false)
+	head := status.HeadHash
+	if !status.HasHead {
+		head = ui.dim("(none)")
 	}
-	if err := writeKV(out, ui, "Bare", fmt.Sprintf("%t", status.IsBare)); err != nil {
-		return err
+	rows := make([][2]string, 0, 7)
+	rows = append(rows, [2]string{"Path", status.Path}, [2]string{"Bare", strconv.FormatBool(status.IsBare)}, [2]string{"Head", head})
+	if !status.HasManifest {
+		return writeRows(out, ui, append(rows, [2]string{"Manifest", ui.dim("(missing)")}))
 	}
-	if status.HasHead {
-		if err := writeKV(out, ui, "Head", status.HeadHash); err != nil {
-			return err
-		}
-	} else {
-		if err := writeKV(out, ui, "Head", ui.dim("(none)")); err != nil {
-			return err
-		}
+	rows = append(rows, [2]string{"Manifest", fmt.Sprintf("%s (v%d)", manifest.Name, manifest.Version)})
+	optional := [...][2]string{
+		{"Manifest Created", created},
+		{"Stream Layout", string(manifest.StreamLayout)},
+		{"History Mode", string(manifest.HistoryMode)},
 	}
-	if status.HasManifest {
-		manifest := fmt.Sprintf("%s (v%d)", status.Manifest.Name, status.Manifest.Version)
-		if err := writeKV(out, ui, "Manifest", manifest); err != nil {
-			return err
-		}
-		if !status.Manifest.CreatedAt.IsZero() {
-			if err := writeKV(out, ui, "Manifest Created", status.Manifest.CreatedAt.Format("2006-01-02T15:04:05.999999999Z07:00")); err != nil {
-				return err
-			}
-		}
-		if status.Manifest.StreamLayout != "" {
-			if err := writeKV(out, ui, "Stream Layout", string(status.Manifest.StreamLayout)); err != nil {
-				return err
-			}
-		}
-		if status.Manifest.HistoryMode != "" {
-			if err := writeKV(out, ui, "History Mode", string(status.Manifest.HistoryMode)); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := writeKV(out, ui, "Manifest", ui.dim("(missing)")); err != nil {
-			return err
+	for _, row := range optional {
+		if row[1] != "" {
+			rows = append(rows, row)
 		}
 	}
-	return nil
+	return writeRows(out, ui, rows)
 }

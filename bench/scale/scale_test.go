@@ -46,10 +46,14 @@ type Report struct {
 }
 
 // TestScale generates (or reuses) a repository for LEDGERDB_SCALE_PROFILE and
-// measures cold CLI latency/RSS, warm in-process latency, resident serve mode
-// (when available) and a full sidecar rebuild. Budgets come from
-// LEDGERDB_SCALE_BUDGET_<METRIC>_MS (p95) or LEDGERDB_SCALE_BUDGET_<METRIC>_P50_MS
-// and fail the test when exceeded.
+// measures its size, cold CLI latency/RSS, warm in-process latency (writes
+// with the SDK default durability and with full), resident serve mode
+// (when available), a full sidecar rebuild and a no-op sync. Budgets come
+// from LEDGERDB_SCALE_BUDGET_<METRIC>_MS (p95), from
+// LEDGERDB_SCALE_BUDGET_<METRIC>_P50_MS (median) or from
+// LEDGERDB_SCALE_BUDGET_<METRIC>_RSS_MIB (peak resident memory), and fail
+// the test when exceeded (checkBudgets); LEDGERDB_SCALE_OUT receives the
+// report as JSON. It is skipped without git on PATH.
 func TestScale(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary required")
@@ -74,8 +78,10 @@ func TestScale(t *testing.T) {
 	// Generating the repository leaves hundreds of megabytes of dirty pages.
 	// Flush them before measuring, or durable writes queue behind the
 	// generator's write-back: a cold put once measured a 92 ms median
-	// instead of 14 ms.
-	syscall.Sync()
+	// instead of 14 ms. Sync returns an error on darwin and the BSDs and
+	// nothing on Linux, so it cannot be assigned portably; a failed flush
+	// only makes the measurements noisier.
+	syscall.Sync() //nolint:errcheck // see the comment above
 	report := Report{Profile: profile, Gen: gen, When: time.Now().UTC(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
 
 	objects, packBytes, idxBytes := repoSize(t, repoDir)
@@ -175,11 +181,23 @@ func TestScale(t *testing.T) {
 	checkBudgets(t, report)
 }
 
+// sample is one measured operation: its duration and, for a CLI process, its
+// peak resident memory in MiB (0 otherwise).
 type sample struct {
 	d     time.Duration
 	rssMB float64
 }
 
+// prepareRepo returns the repository TestScale measures and the statistics
+// of its generation. With LEDGERDB_SCALE_CACHE it reuses the repository
+// generated there before for the same profile, payload scale and seed, reset
+// to its generated state (resetToGenerated), or generates it there and
+// records its sample ids and tip in scale-gen.json; without it, it
+// generates one in a temporary directory of the test. It fails the test with
+// t.Fatalf when generation fails.
+//
+// Time: O(g) | Space: O(g), where g is the cost of Generate, when nothing is
+// cached; the cost of resetToGenerated otherwise.
 func prepareRepo(t *testing.T, ctx context.Context, p Profile) (string, GenStats) {
 	t.Helper()
 	cache := os.Getenv("LEDGERDB_SCALE_CACHE")
@@ -223,6 +241,11 @@ func prepareRepo(t *testing.T, ctx context.Context, p Profile) (string, GenStats
 	return dir, gen
 }
 
+// buildCLI builds ./cmd/ledgerdb of the module into a temporary directory of
+// the test and returns the path of the binary. It needs the go command on
+// PATH, and fails the test with t.Fatalf when the build fails.
+//
+// Time: O(1) | Space: O(1), besides one go build.
 func buildCLI(t *testing.T) string {
 	t.Helper()
 	root, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}").Output()
@@ -241,6 +264,12 @@ func buildCLI(t *testing.T) string {
 	return bin
 }
 
+// runCLI runs one ledgerdb command to completion and returns its duration
+// and peak resident memory. It fails the test with t.Fatalf, quoting the
+// command's stderr, when the command fails; its stdout is discarded.
+//
+// Time: O(1) | Space: O(e), besides the process, where e is the size of
+// its stderr.
 func runCLI(t *testing.T, bin string, args ...string) sample {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
@@ -253,6 +282,9 @@ func runCLI(t *testing.T, bin string, args ...string) sample {
 	return sample{d: time.Since(start), rssMB: maxRSSMB(cmd.ProcessState)}
 }
 
+// maxRSSMB returns the peak resident memory of a finished process in MiB,
+// from its resource usage (ru_maxrss, which macOS reports in bytes and
+// Linux in kilobytes), or 0 when the usage is not available.
 func maxRSSMB(state *os.ProcessState) float64 {
 	usage, ok := state.SysUsage().(*syscall.Rusage)
 	if !ok || usage == nil {
@@ -264,6 +296,14 @@ func maxRSSMB(state *os.ProcessState) float64 {
 	return float64(usage.Maxrss) / 1024 // kilobytes on Linux
 }
 
+// measureServe times 200 `doc get` round trips, of ids drawn from rng,
+// through one resident `ledgerdb serve --stdio` process on repoDir. It
+// returns false, having measured nothing, for a binary without serve, and
+// fails the test with t.Fatal when serve does not start, a round trip fails
+// or a response is not a success.
+//
+// Time: O(r) | Space: O(r), besides the serve process, where r is the
+// number of round trips.
 func measureServe(t *testing.T, bin, repoDir, coll string, ids []string, rng *rand.Rand) ([]sample, bool) {
 	t.Helper()
 	if err := exec.Command(bin, "serve", "--help").Run(); err != nil {
@@ -311,6 +351,11 @@ func measureServe(t *testing.T, bin, repoDir, coll string, ids []string, rng *ra
 	return out, true
 }
 
+// repoSize returns the number of objects of repoDir, loose and packed, as
+// git count-objects counts them, and the bytes of its pack files and of its
+// pack indexes. It fails the test with t.Fatalf when count-objects fails.
+//
+// Time: O(p) | Space: O(p), where p is the number of files in objects/pack.
 func repoSize(t *testing.T, repoDir string) (objects int64, packBytes int64, idxBytes int64) {
 	t.Helper()
 	out, err := exec.Command("git", "-C", repoDir, "count-objects", "-v").Output()
@@ -341,6 +386,11 @@ func repoSize(t *testing.T, repoDir string) (objects int64, packBytes int64, idx
 	return objects, packBytes, idxBytes
 }
 
+// summarize returns the result of metric over samples: the median, p95 and
+// maximum durations in milliseconds (nearest rank) and the largest peak
+// resident memory.
+//
+// Time: O(n log n) | Space: O(n), where n is len(samples).
 func summarize(metric string, samples []sample) Result {
 	ds := make([]float64, 0, len(samples))
 	var rss float64
@@ -367,6 +417,10 @@ func summarize(metric string, samples []sample) Result {
 	return Result{Metric: metric, P50ms: pick(0.5), P95ms: pick(0.95), MaxMs: pick(1), RSSMB: rss, N: len(ds)}
 }
 
+// logReport logs r as a Markdown table of its results, under a line on the
+// generated repository.
+//
+// Time: O(m) | Space: O(m), where m is the number of results.
 func logReport(t *testing.T, r Report) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\nprofile=%s commits=%d docs=%d hot=%d max_revs=%d raw=%.1fMiB gen=%s\n",
@@ -382,6 +436,12 @@ func logReport(t *testing.T, r Report) {
 	t.Log(b.String())
 }
 
+// checkBudgets fails the test with t.Errorf for every result over a budget
+// set by LEDGERDB_SCALE_BUDGET_<METRIC>_MS (p95), _P50_MS (median) or
+// _RSS_MIB (peak resident memory), so one run reports every budget it
+// exceeds.
+//
+// Time: O(m) | Space: O(1), where m is the number of results.
 func checkBudgets(t *testing.T, r Report) {
 	for _, res := range r.Results {
 		prefix := "LEDGERDB_SCALE_BUDGET_" + strings.ToUpper(res.Metric)
@@ -401,6 +461,11 @@ func checkBudgets(t *testing.T, r Report) {
 	}
 }
 
+// budgetFromEnv returns the budget the environment variable key sets, and
+// whether it sets one; a value that is not a number fails the test with
+// t.Errorf and counts as unset.
+//
+// Time: O(n) | Space: O(1), where n is the length of the value.
 func budgetFromEnv(t *testing.T, key string) (float64, bool) {
 	raw := os.Getenv(key)
 	if raw == "" {
@@ -414,6 +479,10 @@ func budgetFromEnv(t *testing.T, key string) (float64, bool) {
 	return budget, true
 }
 
+// envOr returns the environment variable key without surrounding spaces, or
+// fallback when it is unset or blank.
+//
+// Time: O(n) | Space: O(1), where n is the length of the value.
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -424,7 +493,12 @@ func envOr(key, fallback string) string {
 // resetToGenerated puts a cached repository back in the state the generator
 // left it (one pack, no loose objects), so every run measures the same thing:
 // writes from earlier runs would otherwise leave loose objects on the hot paths
-// and hide the pack index cost.
+// and hide the pack index cost. It also deletes the refs under
+// refs/ledgerdb/ and the sidecar index.db that earlier runs left, and fails
+// the test with t.Fatalf when a git command fails.
+//
+// Time: O(r + l) | Space: O(r), where r is the number of refs and reflog
+// entries git walks and l the number of loose objects git prune examines.
 func resetToGenerated(t *testing.T, dir, tip string) {
 	t.Helper()
 	steps := [][]string{

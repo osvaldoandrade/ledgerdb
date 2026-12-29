@@ -12,16 +12,22 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestInitConfiguresMaintenanceDefaults checks the git configuration Init
+// writes: gc.auto 0 and receive.autogc false (git must not gc on its own,
+// outside the repository lock), core.logAllRefUpdates true (a reflog to
+// recover from) and core.bare true, all kept when a later write of the
+// configuration through go-git adds a remote; and, when git is installed,
+// that git reads the same values.
 func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, repoDir); err != nil {
+	store := NewStore(repoDir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init returned error: %v", err)
 	}
 	// Later config writes through go-git (e.g. adding the remote) must keep
 	// the settings.
-	if err := store.SetRemote(ctx, repoDir, "origin", "https://example.com/repo.git"); err != nil {
+	if err := store.SetRemote(ctx, "origin", "https://example.com/repo.git"); err != nil {
 		t.Fatalf("SetRemote returned error: %v", err)
 	}
 
@@ -60,11 +66,15 @@ func TestInitConfiguresMaintenanceDefaults(t *testing.T) {
 	}
 }
 
+// TestInitPointsHEADAtMain checks that the HEAD of a new repository names
+// refs/heads/main, the only branch LedgerDB writes, so that plain git tools
+// (log, clone) show the ledger rather than an empty master.
 func TestInitPointsHEADAtMain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, dir); err != nil {
+	store := NewStore(dir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "HEAD"))
@@ -76,22 +86,24 @@ func TestInitPointsHEADAtMain(t *testing.T) {
 	}
 }
 
+// TestCloneAppliesRepoDefaults checks that a clone gets the maintenance
+// settings of a new repository (gc.auto 0, as git reads it), so that git
+// does not gc a cloned replica on its own either.
 func TestCloneAppliesRepoDefaults(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	t.Parallel()
+	requireGitOnPath(t)
 	ctx := context.Background()
 	src := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, src); err != nil {
+	store := NewStore(src)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	writeTx(t, ctx, store, src, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HCLONEDEF", Timestamp: 1, Collection: "c", DocID: "d",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
 	dst := filepath.Join(t.TempDir(), "clone")
-	if err := store.Clone(ctx, src, dst); err != nil {
+	if err := testRuntime.Clone(ctx, src, dst); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	out, err := exec.Command("git", "-C", dst, "config", "--get", "gc.auto").Output()
@@ -100,22 +112,27 @@ func TestCloneAppliesRepoDefaults(t *testing.T) {
 	}
 }
 
+// TestStatusReportsMainWhenLegacyHEADPointsAtMaster checks that LoadStatus
+// reports main as the head even when HEAD names refs/heads/master, as in
+// repositories made by older releases: status must show the ledger's branch
+// rather than a repository without commits.
 func TestStatusReportsMainWhenLegacyHEADPointsAtMaster(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
-	store := NewStore()
-	if err := store.Init(ctx, dir); err != nil {
+	store := NewStore(dir)
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	// Simulate a repository created by an older release.
 	if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/master\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	writeTx(t, ctx, store, dir, domain.Transaction{
+	writeTx(t, ctx, store, domain.Transaction{
 		TxID: "01HSTATUS01", Timestamp: 1, Collection: "c", DocID: "d",
 		Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`),
 	})
-	status, err := store.LoadStatus(ctx, dir)
+	status, err := store.LoadStatus(ctx)
 	if err != nil {
 		t.Fatalf("LoadStatus: %v", err)
 	}

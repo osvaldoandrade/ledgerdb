@@ -2,6 +2,7 @@ package dr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -11,93 +12,111 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// TruncateStreamLister enumerates document streams to consider.
-type TruncateStreamLister interface {
-	ListDocStreams(ctx context.Context, repoPath string) ([]string, error)
+// thresholdLayouts are the time layouts a threshold may take, tried in this
+// order once it is not an integer Unix time: RFC 3339 with or without
+// fractional seconds, and a bare date, which is midnight UTC. Read-only.
+var thresholdLayouts = [...]string{time.RFC3339Nano, time.RFC3339, time.DateOnly}
+
+// unixUnits reads an integer Unix timestamp by magnitude, so seconds,
+// milliseconds, microseconds and nanoseconds all work: the first row whose
+// bound the value is below gives its unit, and a value above every bound is
+// nanoseconds. Seconds therefore run until year 5138, and every unit covers
+// the dates from 1973 on. Read-only.
+var unixUnits = [...]struct {
+	below int64 // exclusive upper bound of the values read in this unit
+	scale int64 // nanoseconds per unit
+}{
+	{1e11, 1e9}, // seconds
+	{1e14, 1e6}, // milliseconds
+	{1e17, 1e3}, // microseconds
 }
 
-// TruncateReadStore reads transactions to build per-stream truncation plans.
-type TruncateReadStore interface {
-	LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error)
-	LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]doc.TxBlob, error)
-}
-
-// TruncateDecoder decodes raw tx bytes into domain transactions.
-type TruncateDecoder interface {
-	Decode(data []byte) (domain.Transaction, error)
-}
-
-// TruncateHasher hashes raw tx bytes (the canonical tx hash).
-type TruncateHasher interface {
-	SumHex(data []byte) string
-}
-
-// TruncateService plans and (optionally) executes history truncation.
-// Truncation drops transactions older than the threshold, but keeps the latest
-// snapshot per document so document state is preserved. The destructive
-// rewrite is delegated to a TruncateExecutor; in the absence of one the
-// service can still produce a dry-run plan.
+// TruncateService plans the truncation of the history older than a
+// threshold and has the plan recorded. Per stream, the plan keeps the
+// transactions from the oldest one at or after the threshold to the head,
+// and at least the head; it counts the older ones as dropped, and names the
+// first kept one as the new base when it carries the whole document.
+// Nothing is removed: the TruncateExecutor records the plan beside main, for
+// an operator or a future history compaction to act on, and without an
+// executor the service can still produce a dry-run plan.
+//
+// Invariants: the lister, the store and the executor are bound to repoPath
+// too; the composition root builds them from the path the driver resolved.
+// Concurrency: the fields are set by NewTruncateService and never change, so
+// Truncate may run from several goroutines at once when the ports allow it.
 type TruncateService struct {
+	repoPath string
 	lister   TruncateStreamLister
 	store    TruncateReadStore
 	decoder  TruncateDecoder
 	hasher   TruncateHasher
-	executor TruncateExecutor
-	layout   domain.StreamLayout
+	executor TruncateExecutor // nil: only dry runs succeed
 }
 
-// NewTruncateService constructs a TruncateService.
+// NewTruncateService builds a TruncateService bound to the repository at
+// repoPath, over ports bound to the same repository. A blank repoPath is
+// kept as it is and refused by Truncate. executor may be nil when only dry
+// runs are needed.
+//
+// Why no stream layout: a truncate names streams by path and filters a
+// collection by the prefix documents/<collection>/, which both layouts
+// share.
 func NewTruncateService(
+	repoPath string,
 	lister TruncateStreamLister,
 	store TruncateReadStore,
 	decoder TruncateDecoder,
 	hasher TruncateHasher,
 	executor TruncateExecutor,
-	layout domain.StreamLayout,
 ) *TruncateService {
-	return &TruncateService{
-		lister:   lister,
-		store:    store,
-		decoder:  decoder,
-		hasher:   hasher,
-		executor: executor,
-		layout:   domain.NormalizeStreamLayout(layout),
-	}
+	return &TruncateService{repoPath: repoPath, lister: lister, store: store, decoder: decoder, hasher: hasher, executor: executor}
 }
 
-// Truncate evaluates the request and (when --yes is set and not --dry-run)
-// invokes the executor to rewrite git history.
-func (s *TruncateService) Truncate(ctx context.Context, repoPath string, opts TruncateOptions) (TruncateResult, error) {
+// Truncate plans the truncation of the history of the repository the
+// service is bound to older than opts.Before, limited to opts.Collection
+// when it is set, and unless opts.DryRun has the executor record the plan.
+//
+// Requires: opts.Before, and opts.Yes outside a dry run.
+// Guarantees: no transaction is removed and main never moves; a dry run
+// calls no executor. The plan lists only the streams that would drop a
+// transaction, sorted by path.
+// Errors: ErrTruncateThresholdRequired, ErrTruncateConfirmation and
+// domain.ErrRepoPathRequired for a blank bound path, tested in this order
+// before any port is called; the errors of buildPlan; "truncate executor not
+// configured" when the plan must be recorded without an executor, and the
+// executor's error as it is, both with the result holding the plan. Every
+// other error comes with a zero result.
+// Concurrency: see TruncateService; the streams are planned one at a time.
+//
+// Time: O(S + Σb + P·log P) | Space: O(S + B + P), where S is the number of
+// streams listed, b the size of the transactions of one planned stream, B
+// the largest b and P the number of streams in the plan.
+func (s *TruncateService) Truncate(ctx context.Context, opts TruncateOptions) (TruncateResult, error) {
 	if strings.TrimSpace(opts.Before) == "" {
 		return TruncateResult{}, ErrTruncateThresholdRequired
 	}
 	if !opts.DryRun && !opts.Yes {
 		return TruncateResult{}, ErrTruncateConfirmation
 	}
-
-	absRepoPath, err := paths.NormalizeRepoPath(repoPath)
-	if err != nil {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return TruncateResult{}, err
 	}
-
-	plan, err := s.buildPlan(ctx, absRepoPath, opts)
+	plan, err := s.buildPlan(ctx, opts)
 	if err != nil {
 		return TruncateResult{}, err
 	}
 
 	result := TruncateResult{Plan: plan, DryRun: opts.DryRun}
-	if opts.DryRun {
+	switch {
+	case opts.DryRun:
 		return result, nil
+	case s.executor == nil:
+		return result, errors.New("truncate executor not configured")
 	}
-	if s.executor == nil {
-		return result, fmt.Errorf("truncate executor not configured")
-	}
-	exec, err := s.executor.Truncate(ctx, absRepoPath, plan, opts)
+	exec, err := s.executor.Truncate(ctx, plan, opts)
 	if err != nil {
 		return result, err
 	}
@@ -105,169 +124,164 @@ func (s *TruncateService) Truncate(ctx context.Context, repoPath string, opts Tr
 	return result, nil
 }
 
-func (s *TruncateService) buildPlan(ctx context.Context, repoPath string, opts TruncateOptions) (TruncatePlan, error) {
+// buildPlan plans every stream the lister names, in its order, and keeps the
+// plans that drop at least one transaction, sorted by stream path.
+//
+// Errors: those of parseThreshold for opts.Before; the lister's error as it
+// is; ErrInvalidThreshold, "invalid collection name", for an invalid
+// opts.Collection, checked only after the listing, as it always has been;
+// ctx.Err() when ctx ends, noticed between two streams; the errors of
+// planStream.
+//
+// Time: O(S + Σb + P·log P) | Space: O(S + B + P), with S, b, B and P as in
+// Truncate.
+func (s *TruncateService) buildPlan(ctx context.Context, opts TruncateOptions) (TruncatePlan, error) {
 	thresholdTs, thresholdTxID, err := parseThreshold(opts.Before)
 	if err != nil {
 		return TruncatePlan{}, err
 	}
-
-	streams, err := s.lister.ListDocStreams(ctx, repoPath)
+	streams, err := s.lister.ListDocStreams(ctx)
 	if err != nil {
 		return TruncatePlan{}, err
 	}
-
 	collection := strings.TrimSpace(opts.Collection)
-	collectionPrefix := ""
+	prefix := ""
 	if collection != "" {
 		if !domain.IsValidCollectionName(collection) {
 			return TruncatePlan{}, fmt.Errorf("%w: invalid collection name", ErrInvalidThreshold)
 		}
-		collectionPrefix = path.Join(domain.DocumentsRoot, collection) + "/"
+		prefix = path.Join(domain.DocumentsRoot, collection) + "/"
 	}
 
-	plan := TruncatePlan{
-		ThresholdTimestamp: thresholdTs,
-		ThresholdTxID:      thresholdTxID,
-		Collection:         collection,
-	}
-
+	plan := TruncatePlan{ThresholdTimestamp: thresholdTs, ThresholdTxID: thresholdTxID, Collection: collection}
 	for _, streamPath := range streams {
 		if err := ctx.Err(); err != nil {
 			return TruncatePlan{}, err
 		}
-		if collectionPrefix != "" && !strings.HasPrefix(streamPath+"/", collectionPrefix) {
+		if prefix != "" && !strings.HasPrefix(streamPath+"/", prefix) {
 			continue
 		}
-		streamPlan, err := s.planStream(ctx, repoPath, streamPath, thresholdTs, thresholdTxID)
+		streamPlan, err := s.planStream(ctx, streamPath, thresholdTs, thresholdTxID)
 		if err != nil {
 			return TruncatePlan{}, err
 		}
-		if streamPlan.DroppedTx == 0 {
-			continue
+		if streamPlan.DroppedTx > 0 {
+			plan.Streams = append(plan.Streams, streamPlan)
 		}
-		plan.Streams = append(plan.Streams, streamPlan)
 	}
-
-	sort.Slice(plan.Streams, func(i, j int) bool {
-		return plan.Streams[i].StreamPath < plan.Streams[j].StreamPath
-	})
+	sort.Slice(plan.Streams, func(i, j int) bool { return plan.Streams[i].StreamPath < plan.Streams[j].StreamPath })
 	return plan, nil
 }
 
-func (s *TruncateService) planStream(ctx context.Context, repoPath, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
-	head, err := s.store.LoadStreamHead(ctx, repoPath, streamPath)
+// planStream plans the stream at streamPath: its transactions from the
+// oldest one at or after the threshold to the head are kept (the head alone
+// when no older one is at or after it), and those before them dropped.
+//
+// Requires: the threshold is thresholdTxID when it is set, thresholdTs
+// otherwise.
+// Guarantees: a stream without HEAD, or whose root is at or after the
+// threshold, drops nothing. NewBaseHash names the first kept transaction
+// only when something is dropped and that transaction carries the whole
+// document.
+// Errors: the store's errors as they are; a stream that does not decode or
+// link from HEAD (chain.ErrDecode, chain.ErrDuplicateHash, chain.ErrCycle,
+// chain.ErrMissingTx) as "<streamPath>: <cause>".
+// Why it reads every transaction: a truncate reasons about the whole
+// history, and chain.Index applies the same link checks (duplicate content,
+// cycles, dangling parents) as reads, maintenance and integrity.
+//
+// Time: O(b + t) | Space: O(b), where b is the size of the stream's
+// transactions and t their number.
+func (s *TruncateService) planStream(ctx context.Context, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
+	head, err := s.store.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
 	if head == "" {
 		return TruncateStreamPlan{StreamPath: streamPath}, nil
 	}
-
-	txBlobs, err := s.store.LoadStreamTxs(ctx, repoPath, streamPath)
+	blobs, err := s.store.LoadStreamTxs(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
-
-	// Truncation reasons about the whole history, so it always reads every
-	// tx; the chain package applies the same link checks (duplicate content,
-	// cycles, dangling parents) as reads, maintenance and integrity.
 	index := chain.NewIndex(s.decoder, s.hasher, chain.IndexOptions{})
-	for _, blob := range txBlobs {
+	for _, blob := range blobs {
 		if _, err := index.Add(blob.Path, blob.Bytes); err != nil {
 			return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
 		}
 	}
-	newestFirst, err := index.Chain(head)
+	entries, err := index.Chain(head) // newest first
 	if err != nil {
 		return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
 	}
 
-	// Oldest first makes the threshold logic easier to read.
-	oldestFirst := make([]chain.Entry, len(newestFirst))
-	for i := range newestFirst {
-		oldestFirst[len(newestFirst)-1-i] = newestFirst[i]
-	}
-
-	keepStart := -1
-	for i, e := range oldestFirst {
-		if isAtOrAfterThreshold(e.Tx, thresholdTs, thresholdTxID) {
-			keepStart = i
+	// keep is the index in entries of the oldest kept transaction: the
+	// oldest one at or after the threshold, searched from the root, or the
+	// head, which is kept whatever its time.
+	keep := 0
+	for i := len(entries) - 1; i > 0; i-- {
+		if isAtOrAfterThreshold(entries[i].Tx, thresholdTs, thresholdTxID) {
+			keep = i
 			break
 		}
 	}
-	if keepStart < 0 {
-		// every tx is older than threshold — keep only the latest snapshot.
-		keepStart = len(oldestFirst) - 1
-	}
-	if keepStart <= 0 {
-		// nothing to drop.
-		return TruncateStreamPlan{StreamPath: streamPath, KeptTx: len(oldestFirst)}, nil
-	}
-
-	dropped := keepStart
-	kept := len(oldestFirst) - dropped
-	plan := TruncateStreamPlan{
-		StreamPath: streamPath,
-		KeptTx:     kept,
-		DroppedTx:  dropped,
-	}
-	// The synthesised base must be a self-contained snapshot. Use the hash of
-	// the kept first tx if it is already a snapshot (PUT or MERGE with
-	// snapshot), otherwise leave it empty for the executor to materialise.
-	if chain.IsSnapshot(oldestFirst[keepStart].Tx) {
-		plan.NewBaseHash = oldestFirst[keepStart].Hash
+	plan := TruncateStreamPlan{StreamPath: streamPath, KeptTx: keep + 1, DroppedTx: len(entries) - 1 - keep}
+	if plan.DroppedTx > 0 && chain.IsSnapshot(entries[keep].Tx) {
+		plan.NewBaseHash = entries[keep].Hash
 	}
 	return plan, nil
 }
 
+// parseThreshold reads a threshold (--before): an integer Unix time whose
+// unit its magnitude tells (unixUnits), a time in one of thresholdLayouts, or
+// a transaction id. It returns the threshold in Unix nanoseconds, or the
+// transaction id, never both.
+//
+// Errors: ErrTruncateThresholdRequired for a blank value; ErrInvalidThreshold
+// as "<sentinel>: <quoted value> is out of range (after year 2262)" for a
+// Unix time whose nanoseconds overflow int64, and as "<sentinel>: <quoted
+// value>" for anything that is none of the three forms. An integer that is
+// zero or negative is not a Unix time and is read as the other forms.
+// Pinned as is: a time before 1678 or after 2262 is not refused, and its
+// nanoseconds wrap around (time.Time.UnixNano): 3000-01-01 reads as a time
+// in 1830.
+//
+// Time: O(n) | Space: O(1), where n is the length of before.
 func parseThreshold(before string) (int64, string, error) {
 	before = strings.TrimSpace(before)
 	if before == "" {
 		return 0, "", ErrTruncateThresholdRequired
 	}
-
-	if ts, err := strconv.ParseInt(before, 10, 64); err == nil && ts > 0 {
-		nanos, ok := unixToNanos(ts)
+	if v, err := strconv.ParseInt(before, 10, 64); err == nil && v > 0 {
+		nanos, ok := unixToNanos(v)
 		if !ok {
 			return 0, "", fmt.Errorf("%w: %q is out of range (after year 2262)", ErrInvalidThreshold, before)
 		}
 		return nanos, "", nil
 	}
-
-	if t, err := time.Parse(time.RFC3339Nano, before); err == nil {
-		return t.UTC().UnixNano(), "", nil
+	for _, layout := range thresholdLayouts {
+		if t, err := time.Parse(layout, before); err == nil {
+			return t.UnixNano(), "", nil
+		}
 	}
-	if t, err := time.Parse(time.RFC3339, before); err == nil {
-		return t.UTC().UnixNano(), "", nil
-	}
-	if t, err := time.Parse("2006-01-02", before); err == nil {
-		return t.UTC().UnixNano(), "", nil
-	}
-
-	// Fall through: treat as a tx id.
 	if looksLikeULID(before) {
 		return 0, before, nil
 	}
 	return 0, "", fmt.Errorf("%w: %q", ErrInvalidThreshold, before)
 }
 
-// unixToNanos reads an integer Unix timestamp by magnitude, so seconds,
-// milliseconds, microseconds and nanoseconds all work: below 1e11 it is
-// seconds (until year 5138), below 1e14 milliseconds, below 1e17
-// microseconds, and nanoseconds above that. Every unit therefore covers dates
-// from 1973 on. Values whose nanosecond form does not fit int64 (after year
-// 2262) are rejected.
-func unixToNanos(v int64) (int64, bool) {
-	var scale int64
-	switch {
-	case v < 1e11:
-		scale = 1e9
-	case v < 1e14:
-		scale = 1e6
-	case v < 1e17:
-		scale = 1e3
-	default:
-		return v, true
+// unixToNanos converts the positive Unix timestamp v, in the unit unixUnits
+// gives its magnitude, to nanoseconds; ok is false when they do not fit an
+// int64 (after year 2262).
+//
+// Time: O(1) | Space: O(1).
+func unixToNanos(v int64) (nanos int64, ok bool) {
+	scale := int64(1) // above every bound: nanoseconds already
+	for _, unit := range unixUnits {
+		if v < unit.below {
+			scale = unit.scale
+			break
+		}
 	}
 	if v > math.MaxInt64/scale {
 		return 0, false
@@ -275,6 +289,13 @@ func unixToNanos(v int64) (int64, bool) {
 	return v * scale, true
 }
 
+// looksLikeULID reports whether value has the shape of a transaction id: 26
+// characters, each an ASCII digit or upper-case letter. It checks the shape
+// only, not the Crockford alphabet of a ULID: I, L, O and U pass, as they
+// always have.
+//
+// Time: O(n) | Space: O(1), where n is len(value), at most 26 past the
+// length check.
 func looksLikeULID(value string) bool {
 	if len(value) != 26 {
 		return false
@@ -287,6 +308,9 @@ func looksLikeULID(value string) bool {
 	return true
 }
 
+// isAtOrAfterThreshold reports whether tx is recent enough to be kept: by
+// transaction id when thresholdTxID is set (ULIDs sort by their time), by
+// timestamp otherwise.
 func isAtOrAfterThreshold(tx domain.Transaction, thresholdTs int64, thresholdTxID string) bool {
 	if thresholdTxID != "" {
 		return tx.TxID >= thresholdTxID

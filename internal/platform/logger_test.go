@@ -6,6 +6,10 @@ import (
 	"log/slog"
 )
 
+// TestParseLogLevel checks that every name --log-level accepts maps to its
+// slog level, the empty value meaning info and "warning" meaning warn, and
+// that an unknown name is refused. The exact error texts are pinned by
+// TestParseLogLevelExactErrors.
 func TestParseLogLevel(t *testing.T) {
 	tests := []struct {
 		input   string
@@ -38,6 +42,9 @@ func TestParseLogLevel(t *testing.T) {
 	}
 }
 
+// TestParseLogFormat checks that "text", "json" and the empty value (text)
+// are the formats --log-format accepts, and that an unknown name is
+// refused. The exact error texts are pinned by TestParseLogFormatExactErrors.
 func TestParseLogFormat(t *testing.T) {
 	tests := []struct {
 		input   string

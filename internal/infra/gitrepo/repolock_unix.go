@@ -9,6 +9,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// tryLockFile takes the advisory lock of f, shared or exclusive, without
+// waiting: flock(2) with LOCK_NB.
+//
+// Guarantees: false and nil when another open file description holds a
+// conflicting lock; nothing is taken then.
+// Errors: any other error of flock(2), as it is.
+// Concurrency: the lock belongs to f's open file description, so two opens
+// of one file conflict even within one process.
+//
+// Time: O(1) | Space: O(1): one system call.
 func tryLockFile(f *os.File, exclusive bool) (bool, error) {
 	how := unix.LOCK_SH
 	if exclusive {
@@ -24,6 +34,11 @@ func tryLockFile(f *os.File, exclusive bool) (bool, error) {
 	return false, err
 }
 
+// unlockFile releases the lock tryLockFile took on f.
+//
+// Errors: the error of flock(2), as it is.
+//
+// Time: O(1) | Space: O(1): one system call.
 func unlockFile(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
 }

@@ -6,76 +6,110 @@ import (
 	"errors"
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// The document calls of a Client read and write the repository itself, not
+// the sidecar. Each builds its use case on the client's store, so a call
+// takes no lock of the client; the git adapter serializes the writes.
+
+// PutResult is what a write returns.
 type PutResult struct {
+	// CommitHash is the commit of the write, which main points to after it.
 	CommitHash string
-	TxHash     string
-	TxID       string
+	// TxHash is the hex SHA-256 of the encoded transaction of the write.
+	TxHash string
+	// TxID is the id of that transaction, a ULID.
+	TxID string
 }
 
+// Doc is the current version of a document.
 type Doc struct {
+	// Payload is the document as canonical JSON: members sorted, no
+	// insignificant space.
 	Payload json.RawMessage
-	TxHash  string
-	TxID    string
-	Op      string
+	// TxHash, TxID and Op name the transaction that holds this version, Op
+	// by its name: "put" after a put or a revert and "merge" after a patch,
+	// whose hash is that of the materialized state, not of the patch (a
+	// document rebuilt from its stream shows the stream's head instead).
+	TxHash string
+	TxID   string
+	Op     string
 }
 
+// DocMeta is Doc without its payload, which GetInto decodes instead.
 type DocMeta struct {
 	TxHash string
 	TxID   string
 	Op     string
 }
 
+// LogEntry is one transaction of a document's history.
 type LogEntry struct {
-	TxID       string
-	TxHash     string
+	TxID   string
+	TxHash string
+	// ParentHash is the TxHash of the transaction before; empty for the
+	// first one and for every transaction written in amend mode.
 	ParentHash string
-	Timestamp  int64
-	Op         string
+	// Timestamp is the time of the write, in nanoseconds since the Unix
+	// epoch.
+	Timestamp int64
+	// Op is "put", "patch" or "delete", or "merge" for a snapshot that
+	// `ledgerdb maintenance snapshot` wrote.
+	Op string
 }
 
 // LogPage is a cursor-paginated slice of a document's log.
 type LogPage struct {
-	Entries    []LogEntry
+	// Entries are newest first.
+	Entries []LogEntry
+	// NextCursor resumes after the last entry; empty when the history ends
+	// with this page.
 	NextCursor string
 }
 
 // LogOptions configures cursor-based pagination of the document log.
 type LogOptions struct {
-	Limit  int
+	// Limit caps the entries of a page; 100 when not positive.
+	Limit int
+	// Cursor is the NextCursor of the previous page; empty for the newest
+	// entries.
 	Cursor string
 }
 
+// RevertOptions names the transaction Revert rewinds to: by id or by hash,
+// exactly one of them.
 type RevertOptions struct {
 	TxID   string
 	TxHash string
 }
 
-// Get reads a document directly from the ledger (key-value path).
+// Get reads the current version of a document from the repository (the
+// key-value path), not from the sidecar.
+//
+// Errors: "collection is required", "invalid collection name" or "doc id is
+// required" for a bad argument, before the repository is read (the argument
+// errors of every document call); ErrNotFound, itself, when the document or
+// its collection never existed; "document deleted" for a deleted document,
+// which no sentinel matches; the git adapter's.
+//
+// Time: O(s) | Space: O(s) when the document's state entry answers, where s
+// is its size; otherwise the document is rebuilt from its stream (see
+// docapp.GetService.Get).
 func (c *Client) Get(ctx context.Context, collection, docID string) (Doc, error) {
-	service := docapp.NewGetService(c.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, c.layout)
-	result, err := service.Get(ctx, c.cfg.RepoPath, collection, docID)
+	result, err := c.repo.GetService(c.layout).Get(ctx, collection, docID)
 	if err != nil {
 		return Doc{}, mapDocErr(err)
 	}
-	return Doc{
-		Payload: result.Payload,
-		TxHash:  result.TxHash,
-		TxID:    result.TxID,
-		Op:      result.Op.String(),
-	}, nil
+	return Doc{Payload: result.Payload, TxHash: result.TxHash, TxID: result.TxID, Op: result.Op.String()}, nil
 }
 
-// GetInto reads a document and unmarshals into the provided target.
+// GetInto reads a document as Get does and decodes its payload into target
+// with encoding/json; an empty payload leaves target untouched.
+//
+// Errors: Get's, with target untouched; the decoding error as it is.
+//
+// Time: O(s) | Space: O(s), as Get, plus the decoding.
 func (c *Client) GetInto(ctx context.Context, collection, docID string, target any) (DocMeta, error) {
 	doc, err := c.Get(ctx, collection, docID)
 	if err != nil {
@@ -89,29 +123,30 @@ func (c *Client) GetInto(ctx context.Context, collection, docID string, target a
 	return DocMeta{TxHash: doc.TxHash, TxID: doc.TxID, Op: doc.Op}, nil
 }
 
-// Put writes a full snapshot payload (JSON bytes).
+// Put writes payload, JSON bytes, as the whole new version of a document,
+// stored as canonical JSON; a deleted document is written again.
+//
+// Errors: Get's argument errors; "payload is required" for an empty
+// payload; ErrInvalidJSON, wrapped, for one that is not JSON;
+// ErrSchemaViolation, wrapped, when the collection enforces its schema and
+// the document breaks it; ErrHeadChanged when other writers kept winning;
+// those of withAutoSync. A call that fails with one of the errors before
+// ErrHeadChanged writes nothing.
+//
+// Time: O(p) | Space: O(p), where p is the size of the payload, plus the
+// commit (see docapp.PutService.Put) and, with AutoSync, the sync.
 func (c *Client) Put(ctx context.Context, collection, docID string, payload []byte) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewPutService(
-		c.store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
-	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
-		return service.Put(ctx, c.cfg.RepoPath, collection, docID, payload)
+	service := c.repo.PutService(c.layout, c.historyMode)
+	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+		return service.Put(ctx, collection, docID, payload)
 	})
-	if err != nil {
-		return PutResult{}, mapDocErr(err)
-	}
-	return PutResult{CommitHash: result.CommitHash, TxHash: result.TxHash, TxID: result.TxID}, nil
 }
 
-// PutJSON marshals a Go value and writes it as a document snapshot.
+// PutJSON encodes value with encoding/json and writes it as Put does.
+//
+// Errors: the encoding error as it is; Put's.
+//
+// Time: O(p) | Space: O(p), as Put.
 func (c *Client) PutJSON(ctx context.Context, collection, docID string, value any) (PutResult, error) {
 	payload, err := json.Marshal(value)
 	if err != nil {
@@ -120,32 +155,29 @@ func (c *Client) PutJSON(ctx context.Context, collection, docID string, value an
 	return c.Put(ctx, collection, docID, payload)
 }
 
-// Patch applies JSON Patch operations (RFC 6902).
+// Patch applies ops, a JSON Patch (RFC 6902), to the current version of a
+// document and writes the result.
+//
+// Errors: Get's argument errors; "payload is required" for empty ops; then
+// ErrNotFound for a document that never existed and "document deleted" for
+// a deleted one, before ops are parsed; ErrInvalidJSON or ErrInvalidPatch,
+// wrapped, for ops that are not JSON, not a patch, or do not apply; Put's
+// other errors.
+//
+// Time: O(s + p) | Space: O(s + p), where s is the size of the document and
+// p that of ops, plus the commit and, with AutoSync, the sync.
 func (c *Client) Patch(ctx context.Context, collection, docID string, ops []byte) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewPatchService(
-		c.store,
-		c.store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{},
-		txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
-	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
-		return service.Patch(ctx, c.cfg.RepoPath, collection, docID, ops)
+	service := c.repo.PatchService(c.layout, c.historyMode)
+	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+		return service.Patch(ctx, collection, docID, ops)
 	})
-	if err != nil {
-		return PutResult{}, mapDocErr(err)
-	}
-	return PutResult{CommitHash: result.CommitHash, TxHash: result.TxHash, TxID: result.TxID}, nil
 }
 
-// PatchJSON marshals patch operations and applies them.
+// PatchJSON encodes ops with encoding/json and applies them as Patch does.
+//
+// Errors: the encoding error as it is; Patch's.
+//
+// Time: O(s + p) | Space: O(s + p), as Patch.
 func (c *Client) PatchJSON(ctx context.Context, collection, docID string, ops any) (PutResult, error) {
 	payload, err := json.Marshal(ops)
 	if err != nil {
@@ -154,139 +186,154 @@ func (c *Client) PatchJSON(ctx context.Context, collection, docID string, ops an
 	return c.Patch(ctx, collection, docID, payload)
 }
 
-// Delete marks a document as deleted (tombstone).
+// Delete writes a tombstone: the document reads as deleted, and its history
+// stays.
+//
+// Errors: Get's argument errors; ErrNotFound for a document that never
+// existed; "document deleted" for one already deleted; Put's other errors.
+//
+// Time: O(1) | Space: O(1), plus the commit and, with AutoSync, the sync.
 func (c *Client) Delete(ctx context.Context, collection, docID string) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewDeleteService(
-		c.store,
-		c.store,
-		txv3.Encoder{},
-		txv3.Decoder{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	)
-	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
-		return service.Delete(ctx, c.cfg.RepoPath, collection, docID)
+	service := c.repo.DeleteService(c.layout, c.historyMode)
+	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+		return service.Delete(ctx, collection, docID)
 	})
-	if err != nil {
-		return PutResult{}, mapDocErr(err)
-	}
-	return PutResult{CommitHash: result.CommitHash, TxHash: result.TxHash, TxID: result.TxID}, nil
 }
 
-// Revert rewinds a document to a previous transaction.
+// Revert writes a new transaction that puts the document back as it was at
+// the transaction opts names, or deletes it when that transaction is a
+// delete; a deleted document can be reverted.
+//
+// Errors: Get's argument errors; "tx id or tx hash is required" and "tx id
+// and tx hash cannot be used together", checked before the document is
+// read; ErrNotFound for a document that never existed; "transaction not
+// found" for a transaction that is not in its history; Put's other errors.
+//
+// Time: O(h) | Space: O(h), where h is the size of the history read to find
+// the transaction, plus the commit and, with AutoSync, the sync.
 func (c *Client) Revert(ctx context.Context, collection, docID string, opts RevertOptions) (PutResult, error) {
-	idGen := ident.NewULIDGenerator()
-	service := docapp.NewRevertService(
-		c.store,
-		c.store,
-		canonicaljson.Canonicalizer{},
-		txv3.Encoder{},
-		txv3.Decoder{},
-		jsonpatch.Patcher{},
-		hash.SHA256{},
-		platform.RealClock{},
-		idGen,
-		c.layout,
-		c.historyMode,
-	).WithSchemaValidator(schema.NewDocumentValidator(c.store))
-	result, err := c.withAutoSync(ctx, func() (docapp.PutResult, error) {
-		return service.Revert(ctx, c.cfg.RepoPath, collection, docID, docapp.RevertOptions{
-			TxID:   opts.TxID,
-			TxHash: opts.TxHash,
-		})
+	service := c.repo.RevertService(c.layout, c.historyMode)
+	return c.withAutoSync(ctx, func() (docapp.PutResult, error) {
+		return service.Revert(ctx, collection, docID, docapp.RevertOptions(opts))
 	})
-	if err != nil {
-		return PutResult{}, mapDocErr(err)
-	}
-	return PutResult{CommitHash: result.CommitHash, TxHash: result.TxHash, TxID: result.TxID}, nil
 }
 
-// Log returns the transaction history for a document.
+// Log returns the whole history of a document, newest first; a deleted
+// document keeps its history.
+//
+// Errors: Get's argument errors; ErrNotFound when the document never
+// existed; the git adapter's.
+//
+// Time: O(b) | Space: O(b), where b is the size of the transactions read.
 func (c *Client) Log(ctx context.Context, collection, docID string) ([]LogEntry, error) {
-	service := docapp.NewLogService(c.store, txv3.Decoder{}, hash.SHA256{}, c.layout)
-	entries, err := service.Log(ctx, c.cfg.RepoPath, collection, docID)
+	entries, err := c.repo.LogService(c.layout).Log(ctx, collection, docID)
 	if err != nil {
 		return nil, mapDocErr(err)
 	}
-	out := make([]LogEntry, 0, len(entries))
-	for _, entry := range entries {
-		out = append(out, toSDKLogEntry(entry))
-	}
-	return out, nil
+	return toLogEntries(entries), nil
 }
 
 // LogPaginated returns a cursor-paginated slice of a document's log.
 //
 // The cursor is opaque (base64(JSON)). Pass an empty cursor to start at the
 // head; on each page, feed the returned NextCursor back in until it is empty.
+//
+// Errors: Log's; ErrInvalidCursor, itself, for a cursor that does not
+// decode or names a transaction off the history.
+//
+// Time: O(b) | Space: O(b), where b is the size of the transactions the page
+// reads (see docapp.LogService.LogPaginated).
 func (c *Client) LogPaginated(ctx context.Context, collection, docID string, opts LogOptions) (LogPage, error) {
-	service := docapp.NewLogService(c.store, txv3.Decoder{}, hash.SHA256{}, c.layout)
-	page, err := service.LogPaginated(ctx, c.cfg.RepoPath, collection, docID, docapp.LogOptions{
-		Limit:  opts.Limit,
-		Cursor: opts.Cursor,
-	})
+	page, err := c.repo.LogService(c.layout).LogPaginated(ctx, collection, docID, docapp.LogOptions(opts))
 	if err != nil {
 		return LogPage{}, mapDocErr(err)
 	}
-	out := LogPage{
-		Entries:    make([]LogEntry, 0, len(page.Entries)),
-		NextCursor: page.NextCursor,
-	}
-	for _, entry := range page.Entries {
-		out.Entries = append(out.Entries, toSDKLogEntry(entry))
-	}
-	return out, nil
+	return LogPage{Entries: toLogEntries(page.Entries), NextCursor: page.NextCursor}, nil
 }
 
-func toSDKLogEntry(entry docapp.LogEntry) LogEntry {
-	return LogEntry{
-		TxID:       entry.TxID,
-		TxHash:     entry.TxHash,
-		ParentHash: entry.ParentHash,
-		Timestamp:  entry.Timestamp,
-		Op:         entry.Op.String(),
+// toLogEntries returns entries in the form of the SDK, each operation by
+// name, for Log and LogPaginated.
+//
+// Time: O(n) | Space: O(n), where n is len(entries).
+func toLogEntries(entries []docapp.LogEntry) []LogEntry {
+	out := make([]LogEntry, len(entries))
+	for i, e := range entries {
+		out[i] = LogEntry{TxID: e.TxID, TxHash: e.TxHash, ParentHash: e.ParentHash, Timestamp: e.Timestamp, Op: e.Op.String()}
 	}
+	return out
 }
 
-// Fetch pulls remote updates into the local repo.
+// Fetch fetches origin's main and fast-forwards local main to it when that
+// discards nothing; local commits that origin lacks stay for Sync to
+// integrate. A repository without origin is left as it is.
+//
+// Errors: the git adapter's (see gitrepo.Store.Fetch).
+//
+// Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
+// transfers and d the commits the fast-forward check walks.
 func (c *Client) Fetch(ctx context.Context) error {
-	return c.store.Fetch(ctx, c.cfg.RepoPath)
+	return c.repo.Store.Fetch(ctx)
 }
 
-// Push sends local commits to the remote.
+// Push pushes local main to origin as a fast-forward; a repository without
+// origin is left as it is.
+//
+// Errors: "remote ahead; sync required" when origin's main moved: run Sync
+// to integrate it first. Unlike Sync, Push passes it as the git adapter
+// returns it, so ErrSyncConflict does not match it. The git adapter's
+// others (see gitrepo.Store.Push).
+//
+// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
 func (c *Client) Push(ctx context.Context) error {
-	return c.store.Push(ctx, c.cfg.RepoPath)
+	return c.repo.Store.Push(ctx)
 }
 
-// withAutoSync mirrors the CLI: a fetch before the write (it only
-// fast-forwards, local commits are never discarded), then a sync that
-// replays the write on top of anything pushed meanwhile and publishes it.
-// On a sync conflict the write stays committed locally and is preserved
-// under the ref named by *SyncConflictError.
-func (c *Client) withAutoSync(ctx context.Context, fn func() (docapp.PutResult, error)) (docapp.PutResult, error) {
+// withAutoSync runs write, one write of the client, as the CLI runs every
+// write: with AutoSync, a fetch before it, which only fast-forwards, so no
+// local commit is discarded, and a sync after it, which pushes the write
+// and replays it on top of anything origin received meanwhile.
+//
+// Guarantees: a write whose sync fails stays committed locally; on a sync
+// conflict it is kept under the ref the *SyncConflictError names.
+// Errors: the fetch's, before write runs; write's; the sync's, mapped by
+// mapSyncErr; each one mapped by mapDocErr, as every document call's.
+// Concurrency: as safe as write.
+// Why PushFirst: the write is based on a fresh fetch, so a plain push
+// usually suffices; the sync falls back to fetch and replay when origin
+// moved.
+//
+// Time: O(w) | Space: O(w), where w is the cost of write, plus a fetch and a
+// push with AutoSync.
+func (c *Client) withAutoSync(ctx context.Context, write func() (docapp.PutResult, error)) (PutResult, error) {
 	if c.cfg.AutoSync {
-		if err := c.store.Fetch(ctx, c.cfg.RepoPath); err != nil {
-			return docapp.PutResult{}, err
+		if err := c.repo.Store.Fetch(ctx); err != nil {
+			return PutResult{}, mapDocErr(err)
 		}
 	}
-	result, err := fn()
+	result, err := write()
 	if err != nil {
-		return docapp.PutResult{}, err
+		return PutResult{}, mapDocErr(err)
 	}
 	if c.cfg.AutoSync {
-		// The write was based on a fresh fetch, so a plain push usually
-		// suffices; Sync falls back to fetch+replay when origin moved.
-		if _, err := c.store.Sync(ctx, c.cfg.RepoPath, gitrepo.SyncOptions{PushFirst: true}); err != nil {
-			return docapp.PutResult{}, mapSyncErr(err)
+		if _, err := c.repo.Store.Sync(ctx, domain.SyncOptions{PushFirst: true}); err != nil {
+			return PutResult{}, mapDocErr(mapSyncErr(err))
 		}
 	}
-	return result, nil
+	return PutResult(result), nil
 }
 
+// mapDocErr replaces the two errors of the document use cases the SDK has
+// sentinels for: ErrNotFound and ErrInvalidCursor, themselves, not wrapped.
+// Any other error, "document deleted" among them, passes as it is, and nil
+// stays nil.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why two tests rather than a table: a loop over a table is cheap enough
+// for the compiler to inline into every caller, Get included, whose frame
+// it grows; this form stays a call, made only on an error.
+//
+// Time: O(k) | Space: O(1), where k is the depth of the chain of wrapped
+// errors.
 func mapDocErr(err error) error {
 	if err == nil {
 		return nil

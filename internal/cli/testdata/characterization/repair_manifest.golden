@@ -1,0 +1,273 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== init
+$ ledgerdb --repo <repo> init --name demo
+exit: 0
+
+== db.yaml written by init
+db.yaml:
+  version: 2$
+  name: demo$
+  stream_layout: sharded$
+  history_mode: append$
+  created_at: <rfc3339nano>$
+
+== repair manifest on a repository without documents
+$ ledgerdb --repo <repo> repair manifest
+exit: 0
+stdout:
+  Manifest: unchanged <repo>/db.yaml$
+  Stream Layout: sharded$
+  History Mode: append$
+  Detected: no documents to sample$
+
+== repair manifest on a healthy repository
+$ ledgerdb --repo <repo> repair manifest
+exit: 0
+stdout:
+  Manifest: unchanged <repo>/db.yaml$
+  Stream Layout: sharded$
+  History Mode: append$
+  Detected: sharded/append on refs/heads/main (1 collections)$
+
+== repair manifest on a healthy repository, --json
+$ ledgerdb --repo <repo> --json repair manifest
+exit: 0
+stdout:
+  {$
+    "path": "<repo>",$
+    "manifest_path": "<repo>/db.yaml",$
+    "action": "unchanged",$
+    "manifest": {$
+      "version": 2,$
+      "name": "demo",$
+      "stream_layout": "sharded",$
+      "history_mode": "append",$
+      "created_at": "<rfc3339nano>"$
+    },$
+    "previous": {$
+      "version": 2,$
+      "name": "demo",$
+      "stream_layout": "sharded",$
+      "history_mode": "append",$
+      "created_at": "<rfc3339nano>"$
+    },$
+    "detected": {$
+      "found": true,$
+      "stream_layout": "sharded",$
+      "history_mode": "append",$
+      "ref": "refs/heads/main",$
+      "collections": 1,$
+      "ambiguous": false$
+    },$
+    "warnings": []$
+  }$
+
+== repair manifest with a layout that does not exist
+$ ledgerdb --repo <repo> repair manifest --layout diagonal
+exit: 2
+stderr:
+  Error (validation): invalid stream layout: diagonal$
+
+== status without db.yaml
+$ ledgerdb --repo <repo> status
+exit: 0
+stdout:
+  Path: <repo>$
+  Bare: true$
+  Head: <sha1:1>$
+  Manifest: (missing)$
+
+== doctor without db.yaml exits 1
+$ ledgerdb --repo <repo> doctor
+exit: 1
+stdout:
+  Status: warn     (<repo>)$
+    ok       main_ref           refs/heads/main at <sha1:1|12>$
+    warn     manifest           db.yaml missing; documents use sharded/append (run `ledgerdb repair manifest`)$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              1 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    ok       maintenance        maintenance never ran$
+
+== doc get without db.yaml
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 0
+stdout:
+  {"title":"one"}$
+
+== repair manifest writes a missing db.yaml
+$ ledgerdb --repo <repo> repair manifest
+exit: 0
+stdout:
+  Manifest: created <repo>/db.yaml$
+  Stream Layout: sharded$
+  History Mode: append$
+  Detected: sharded/append on refs/heads/main (1 collections)$
+
+== repair manifest refuses to contradict the documents
+$ ledgerdb --repo <repo> repair manifest --layout flat
+exit: 4
+stderr:
+  Error (conflict): manifest repair contradicts the repository: flat/append contradicts the documents on refs/heads/main (sharded/append); flat/append contradicts db.yaml (sharded/append); rerun with --force to write it anyway$
+
+== repair manifest --force
+$ ledgerdb --repo <repo> repair manifest --layout flat --force
+exit: 0
+stdout:
+  Manifest: updated <repo>/db.yaml$
+  Stream Layout: flat$
+  History Mode: append$
+  Detected: sharded/append on refs/heads/main (1 collections)$
+  Warning: flat/append contradicts the documents on refs/heads/main (sharded/append)$
+  Warning: flat/append contradicts db.yaml (sharded/append)$
+
+== doctor with a db.yaml that contradicts the documents exits 2
+$ ledgerdb --repo <repo> doctor
+exit: 2
+stdout:
+  Status: critical (<repo>)$
+    ok       main_ref           refs/heads/main at <sha1:1|12>$
+    critical manifest           db.yaml declares flat/append but documents use sharded/append: writes would use the wrong layout$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              1 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    ok       maintenance        maintenance never ran$
+
+== repair manifest refuses to contradict db.yaml
+$ ledgerdb --repo <repo> repair manifest
+exit: 4
+stderr:
+  Error (conflict): manifest repair contradicts the repository: sharded/append contradicts db.yaml (flat/append); rerun with --force to write it anyway$
+
+== repair manifest --force restores the detected format, --json
+$ ledgerdb --repo <repo> --json repair manifest --force
+exit: 0
+stdout:
+  {$
+    "path": "<repo>",$
+    "manifest_path": "<repo>/db.yaml",$
+    "action": "updated",$
+    "manifest": {$
+      "version": 2,$
+      "name": "ledger",$
+      "stream_layout": "sharded",$
+      "history_mode": "append"$
+    },$
+    "previous": {$
+      "version": 2,$
+      "name": "ledger",$
+      "stream_layout": "flat",$
+      "history_mode": "append"$
+    },$
+    "detected": {$
+      "found": true,$
+      "stream_layout": "sharded",$
+      "history_mode": "append",$
+      "ref": "refs/heads/main",$
+      "collections": 1,$
+      "ambiguous": false$
+    },$
+    "warnings": [$
+      "sharded/append contradicts db.yaml (flat/append)"$
+    ]$
+  }$
+
+== doc get when the documents mix layouts
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 2
+stderr:
+  Error (validation): db.yaml is missing in <repo> and stream format is ambiguous: collections disagree: flat/append (flatdocs); sharded/append (tasks); choose the format and write it with `ledgerdb --repo <repo> repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`$
+
+== status when the documents mix layouts
+$ ledgerdb --repo <repo> status
+exit: 2
+stderr:
+  Error (validation): db.yaml is missing in <repo> and stream format is ambiguous: collections disagree: flat/append (flatdocs); sharded/append (tasks); choose the format and write it with `ledgerdb --repo <repo> repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`$
+
+== doctor when the documents mix layouts exits 2
+$ ledgerdb --repo <repo> doctor
+exit: 2
+stdout:
+  Status: critical (<repo>)$
+    ok       main_ref           refs/heads/main at <sha1:2|12>$
+    critical manifest           cannot infer the stream format from documents: stream format is ambiguous: collections disagree: flat/append (flatdocs); sharded/append (tasks) (run `ledgerdb repair manifest`)$
+    ok       loose_objects      0 loose objects (<size>)$
+    ok       packs              2 packs (<size>)$
+    ok       stale_locks        no stale lock files$
+    ok       gc_auto            gc.auto=0 (maintenance is explicit)$
+    ok       remote             no remote tracking ref (refs/remotes/origin/main)$
+    ok       maintenance        maintenance never ran$
+
+== repair manifest needs to be told the format
+$ ledgerdb --repo <repo> repair manifest
+exit: 2
+stderr:
+  Error (validation): stream format cannot be inferred: stream format is ambiguous: collections disagree: flat/append (flatdocs); sharded/append (tasks); choose the stream layout and history mode explicitly with --layout and --history-mode (plus --force)$
+
+== repair manifest needs --force for an ambiguous repository
+$ ledgerdb --repo <repo> repair manifest --layout sharded --history-mode append
+exit: 4
+stderr:
+  Error (conflict): manifest repair contradicts the repository: the documents mix stream formats (stream format is ambiguous: collections disagree: flat/append (flatdocs); sharded/append (tasks)); rerun with --force to write it anyway$
+
+== repair manifest --force on an ambiguous repository
+$ ledgerdb --repo <repo> repair manifest --layout sharded --history-mode append --force
+exit: 0
+stdout:
+  Manifest: created <repo>/db.yaml$
+  Stream Layout: sharded$
+  History Mode: append$
+  Detected: ambiguous (stream format is ambiguous: collections disagree: flat/append (flatdocs); sharded/append (tasks))$
+  Warning: the documents mix stream formats (stream format is ambiguous: collections disagree: flat/append (flatdocs); sharded/append (tasks))$
+
+== doc get once db.yaml is back
+$ ledgerdb --repo <repo> doc get tasks t1
+exit: 0
+stdout:
+  {"title":"one"}$
+
+== db.yaml written by repair manifest
+db.yaml:
+  version: 2$
+  name: ledger$
+  stream_layout: sharded$
+  history_mode: append$
+
+== files of refs/heads/main
+tree:
+  documents/flatdocs/DOC_5ac3712f89c56eb1bfe985769479c045ab74d20288b2ec96b83a50d63864cfd5/HEAD$
+  documents/flatdocs/DOC_5ac3712f89c56eb1bfe985769479c045ab74d20288b2ec96b83a50d63864cfd5/tx/<nanos:1>_put.txpb$
+  documents/tasks/e2/c1/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/HEAD$
+  documents/tasks/e2/c1/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/tx/<nanos:2>_put.txpb$
+  state/flatdocs/DOC_5ac3712f89c56eb1bfe985769479c045ab74d20288b2ec96b83a50d63864cfd5/HEAD$
+  state/flatdocs/DOC_5ac3712f89c56eb1bfe985769479c045ab74d20288b2ec96b83a50d63864cfd5/tx/current.txpb$
+  state/tasks/e2/c1/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/HEAD$
+  state/tasks/e2/c1/DOC_e2c14412f8813bfa46ae8acb96f4bd50df2a3a5a6fedf382c23413c562224b4b/tx/current.txpb$

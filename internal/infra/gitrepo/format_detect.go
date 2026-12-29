@@ -15,16 +15,12 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// ErrFormatAmbiguous reports that the sampled documents do not share one
-// stream format (collections disagree, or one collection mixes flat and
-// sharded streams), so no layout can be inferred without hiding documents.
-var ErrFormatAmbiguous = errors.New("stream format is ambiguous")
-
 // formatFallbackRef is sampled when refs/heads/main does not exist yet: a
 // fetch into a fresh repository creates the remote-tracking branch first.
 const formatFallbackRef = plumbing.ReferenceName("refs/remotes/origin/main")
 
-// StreamFormat is the on-disk format inferred from the repository tree.
+// StreamFormat is the on-disk format inferred from the repository tree. The
+// zero value means there was nothing to sample: no ref to read.
 type StreamFormat struct {
 	Layout      domain.StreamLayout
 	HistoryMode domain.HistoryMode
@@ -46,6 +42,9 @@ type collectionFormat struct {
 	mixed bool
 }
 
+// label names the format of the collection as the ambiguity error shows it:
+// "<layout>/<mode>", or "flat+sharded/<mode>" for a collection that mixes
+// the two layouts.
 func (c collectionFormat) label() string {
 	if c.mixed {
 		return "flat+sharded/" + string(c.mode)
@@ -64,26 +63,37 @@ func (c collectionFormat) label() string {
 // Unlike a one-collection sample, it checks every collection and returns an error wrapping
 // ErrFormatAmbiguous when they disagree instead of trusting the first one.
 // When refs/heads/main does not exist, refs/remotes/origin/main is sampled.
-func DetectStreamFormat(ctx context.Context, repoPath string) (StreamFormat, error) {
+// The tree is read through the handle of rt.
+//
+// Guarantees: Found is false, without error, when the sampled tree has no
+// documents/ or no collection holds a recognizable stream; Collections
+// counts the collections that agreed. Entries that are not directories, and
+// collections without a recognizable stream, have no say.
+// Errors: ctx.Err() itself, checked before each collection; the handle
+// cache's ("open git repo: repository does not exist" wraps
+// git.ErrRepositoryNotExists, which inferManifest tells from the others);
+// formatSampleTree's; "read documents tree: <cause>";
+// sampleCollectionFormat's; checkFormatsAgree's, which wraps
+// domain.ErrFormatAmbiguous. Each comes with the zero StreamFormat.
+// Concurrency: holds the handle of repoPath for the whole call.
+//
+// Time: O(c·w) | Space: O(w), where c is the number of collections and w the
+// size of the largest tree read: a collection costs its tree, the shard and
+// group trees up to its first stream, and the stream's tx/ tree.
+func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (StreamFormat, error) {
 	if err := ctx.Err(); err != nil {
 		return StreamFormat{}, err
 	}
-
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
 		return StreamFormat{}, err
 	}
 	defer release()
 
-	return detectStreamFormat(ctx, repo)
-}
-
-func detectStreamFormat(ctx context.Context, repo *git.Repository) (StreamFormat, error) {
 	ref, root, err := formatSampleTree(repo)
 	if err != nil || root == nil {
 		return StreamFormat{}, err
 	}
-
 	result := StreamFormat{Ref: ref.String()}
 	docsEntry, ok := formatTreeDir(root, domain.DocumentsRoot)
 	if !ok {
@@ -113,7 +123,6 @@ func detectStreamFormat(ctx context.Context, repo *git.Repository) (StreamFormat
 	if len(samples) == 0 {
 		return result, nil
 	}
-
 	if err := checkFormatsAgree(samples); err != nil {
 		return StreamFormat{}, err
 	}
@@ -126,6 +135,13 @@ func detectStreamFormat(ctx context.Context, repo *git.Repository) (StreamFormat
 
 // formatSampleTree returns the root tree of the first existing sampled ref,
 // or a nil tree when neither exists.
+//
+// The refs are refs/heads/main, then formatFallbackRef.
+// Errors: "read <ref>: <cause>"; "read <ref> commit: <cause>"; "read <ref>
+// tree: <cause>".
+// Concurrency: the caller holds the handle of repo.
+//
+// Time: O(t) | Space: O(t), where t is the size of the root tree.
 func formatSampleTree(repo *git.Repository) (plumbing.ReferenceName, *object.Tree, error) {
 	for _, name := range []plumbing.ReferenceName{mainRefName, formatFallbackRef} {
 		ref, err := referenceShared(repo, name)
@@ -150,6 +166,14 @@ func formatSampleTree(repo *git.Repository) (plumbing.ReferenceName, *object.Tre
 
 // sampleCollectionFormat inspects one collection. ok is false when it holds
 // no recognizable stream (it then has no say in the repository format).
+//
+// Guarantees: the layout is that of the streams found, or mixed when both
+// kinds are there; the mode is that of the flat stream found or, in a
+// collection that only has sharded ones, of the sharded stream.
+// Errors: "read collection tree <name>: <cause>"; "read stream
+// <collection>/<stream>: <cause>".
+//
+// Time: O(w) | Space: O(w), with w as in DetectStreamFormat.
 func sampleCollectionFormat(s storer.EncodedObjectStorer, collection object.TreeEntry) (collectionFormat, bool, error) {
 	tree, err := object.GetTree(s, collection.Hash)
 	if err != nil {
@@ -190,6 +214,13 @@ func sampleCollectionFormat(s storer.EncodedObjectStorer, collection object.Tree
 // formatShardedStream looks for <aa>/<bb>/DOC_<hash> below a collection. Git
 // stores no empty directories, so in a well-formed repository the first
 // shard and group already hold a stream; the loops only skip foreign entries.
+//
+// Errors: the storer's, unwrapped, for a shard or group tree that cannot be
+// read; the caller names the collection.
+//
+// Time: O(g·w) | Space: O(w), where g is the number of shard and group trees
+// read before the first stream (two in a well-formed repository) and w the
+// size of the largest of them.
 func formatShardedStream(s storer.EncodedObjectStorer, collection *object.Tree) (object.TreeEntry, bool, error) {
 	for _, shard := range collection.Entries {
 		if shard.Mode != filemode.Dir || !isFormatShardDir(shard.Name) {
@@ -217,6 +248,10 @@ func formatShardedStream(s storer.EncodedObjectStorer, collection *object.Tree) 
 
 // formatStreamCompacted reports whether a stream keeps its history in the
 // single amend-mode file tx/current.txpb.
+//
+// Errors: the storer's, unwrapped, for a tree that cannot be read.
+//
+// Time: O(w) | Space: O(w), where w is the size of the stream's tx/ tree.
 func formatStreamCompacted(s storer.EncodedObjectStorer, stream object.TreeEntry) (bool, error) {
 	streamTree, err := object.GetTree(s, stream.Hash)
 	if err != nil {
@@ -240,6 +275,14 @@ func formatStreamCompacted(s storer.EncodedObjectStorer, stream object.TreeEntry
 
 // checkFormatsAgree returns an ErrFormatAmbiguous error describing every
 // distinct format when the samples disagree or a collection mixes layouts.
+//
+// Guarantees: the text, pinned by
+// TestCharacterizationFormatDetectionResultsAndTexts, is "stream format is
+// ambiguous: collections disagree: " and one "<label> (<collections>)" per
+// format, sorted by label and joined by "; ", where the collections are
+// summarizeFormatCollections'.
+//
+// Time: O(s·log s) | Space: O(s), where s is len(samples).
 func checkFormatsAgree(samples []collectionFormat) error {
 	byFormat := map[string][]string{}
 	ambiguous := false
@@ -263,11 +306,15 @@ func checkFormatsAgree(samples []collectionFormat) error {
 	for _, label := range labels {
 		parts = append(parts, fmt.Sprintf("%s (%s)", label, summarizeFormatCollections(byFormat[label])))
 	}
-	return fmt.Errorf("%w: collections disagree: %s", ErrFormatAmbiguous, strings.Join(parts, "; "))
+	return fmt.Errorf("%w: collections disagree: %s", domain.ErrFormatAmbiguous, strings.Join(parts, "; "))
 }
 
 // summarizeFormatCollections keeps error messages bounded for repositories
-// with many collections.
+// with many collections: the names sorted (in place) and joined by ", ", the
+// first five only, followed by " and <n> more".
+//
+// Time: O(n·log n) | Space: O(1), where n is len(names); the result is
+// bounded by five names.
 func summarizeFormatCollections(names []string) string {
 	const maxNames = 5
 	sort.Strings(names)
@@ -279,6 +326,8 @@ func summarizeFormatCollections(names []string) string {
 
 // formatTreeDir returns the entry called name; ok is false when it is missing
 // or not a directory.
+//
+// Time: O(e) | Space: O(1), where e is the number of entries of tree.
 func formatTreeDir(tree *object.Tree, name string) (object.TreeEntry, bool) {
 	for _, entry := range tree.Entries {
 		if entry.Name == name {
@@ -289,6 +338,8 @@ func formatTreeDir(tree *object.Tree, name string) (object.TreeEntry, bool) {
 }
 
 // formatFirstDir returns the first directory entry whose name matches.
+//
+// Time: O(e) | Space: O(1), where e is the number of entries of tree.
 func formatFirstDir(tree *object.Tree, match func(string) bool) (object.TreeEntry, bool) {
 	for _, entry := range tree.Entries {
 		if entry.Mode == filemode.Dir && match(entry.Name) {
@@ -301,22 +352,12 @@ func formatFirstDir(tree *object.Tree, match func(string) bool) (object.TreeEntr
 // isFormatStreamDir matches DOC_<sha256 hex>, the directory of one document
 // stream (domain.StreamPath).
 func isFormatStreamDir(name string) bool {
-	const prefix = "DOC_"
-	return len(name) == len(prefix)+64 && strings.HasPrefix(name, prefix) && isFormatHex(name[len(prefix):])
+	const prefix = domain.StreamDirPrefix
+	return len(name) == len(prefix)+64 && strings.HasPrefix(name, prefix) && isHexString(name[len(prefix):])
 }
 
 // isFormatShardDir matches the two-hex-digit fan-out directories of the
 // sharded layout.
 func isFormatShardDir(name string) bool {
-	return len(name) == 2 && isFormatHex(name)
-}
-
-func isFormatHex(value string) bool {
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	return len(name) == 2 && isHexString(name)
 }

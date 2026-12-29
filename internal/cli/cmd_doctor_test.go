@@ -12,7 +12,11 @@ import (
 )
 
 // healthyRepoForDoctor returns a repository with a manifest, one document,
-// gc.auto=0 and a synced sidecar.
+// gc.auto=0 and a synced sidecar, and the path of that sidecar: a
+// repository on which every check of doctor is ok, for a test to break one.
+//
+// Time: O(1) | Space: O(c), where c is the size of the git config file: one
+// init, one write and one index sync of a repository with one document.
 func healthyRepoForDoctor(t *testing.T) (string, string) {
 	t.Helper()
 	repo := cliInitRepoForTest(t)
@@ -30,6 +34,13 @@ func healthyRepoForDoctor(t *testing.T) (string, string) {
 	return repo, db
 }
 
+// runDoctorForTest runs doctor --json on repo with the extra arguments,
+// through cliInvokeForTest, and returns its exit code, its decoded report
+// (the zero report when stdout is empty, as when doctor fails) and stderr.
+// It fails the test when stdout is not a report.
+//
+// Time: O(d) | Space: O(o), where d is the cost of the checks of doctor and o
+// the size of its report.
 func runDoctorForTest(t *testing.T, repo string, extra ...string) (int, doctorOutput, string) {
 	t.Helper()
 	code, stdout, stderr := cliInvokeForTest(t, append([]string{"--repo", repo, "--json", "doctor"}, extra...)...)
@@ -42,6 +53,10 @@ func runDoctorForTest(t *testing.T, repo string, extra ...string) (int, doctorOu
 	return code, out, stderr
 }
 
+// doctorCheckForTest returns the check called name of a doctor report, and
+// fails the test when the report has none.
+//
+// Time: O(k) | Space: O(1), where k is the number of checks of the report.
 func doctorCheckForTest(t *testing.T, out doctorOutput, name string) doctorCheckOutput {
 	t.Helper()
 	for _, check := range out.Checks {
@@ -53,6 +68,10 @@ func doctorCheckForTest(t *testing.T, out doctorOutput, name string) doctorCheck
 	return doctorCheckOutput{}
 }
 
+// TestDoctorHealthyRepositoryExitsZero checks doctor on a healthy
+// repository: exit 0, status ok, a sidecar at main, and a JSON report whose
+// keys are all present and whose arrays are never null (stale_locks is []),
+// so a client reads it without probing; the text report says the same.
 func TestDoctorHealthyRepositoryExitsZero(t *testing.T) {
 	repo, db := healthyRepoForDoctor(t)
 	code, out, stderr := runDoctorForTest(t, repo, "--db", db)
@@ -87,6 +106,10 @@ func TestDoctorHealthyRepositoryExitsZero(t *testing.T) {
 	}
 }
 
+// TestDoctorWarnings checks the problems doctor reports as a warning (exit
+// 1, status warn, nothing on stderr), each crafted on a healthy repository:
+// a stale lock file, a missing db.yaml, and a sidecar behind main, each
+// reported by the check that names it.
 func TestDoctorWarnings(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -129,6 +152,10 @@ func TestDoctorWarnings(t *testing.T) {
 	}
 }
 
+// TestDoctorCriticalAndErrors checks the problems doctor reports as
+// critical (exit 2): an empty refs/heads/main, and a db.yaml that does not
+// parse, which doctor reports instead of failing on it; and that a
+// directory that is not a repository is an error (exit 1) with no report.
 func TestDoctorCriticalAndErrors(t *testing.T) {
 	repo, db := healthyRepoForDoctor(t)
 	if err := os.WriteFile(filepath.Join(repo, "refs", "heads", "main"), nil, 0o644); err != nil {

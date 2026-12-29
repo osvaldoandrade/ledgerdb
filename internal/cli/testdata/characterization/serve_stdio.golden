@@ -1,0 +1,51 @@
+# Characterization transcript of "ledgerdb serve --stdio", written by the
+# tests in internal/cli/characterization_serve_repl_test.go. Do not edit it by
+# hand.
+#
+# "> " is a line written to the stdin of serve, "< " the line serve answered
+# with on stdout, byte for byte but for the placeholders (<sha1:N>, <ulid:N>
+# and the like: see the other transcripts). After the last line of a session
+# comes the exit code of serve once its stdin is closed, and what it wrote to
+# stderr ("$" ends each line).
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+> {"id":1,"args":["doc","put","notes","n1","--payload","{\"text\": \"hello\"}"]}
+< {"id":1,"exit_code":0,"stdout":"Commit: <sha1:1>\nTx Hash: <sha256:1>\nTx ID: <ulid:1>\n","stderr":"","index_sync":{"ok":true,"last_commit":"<sha1:1>"}}
+> {"id":"two","args":["--json","doc","get","notes","n1"]}
+< {"id":"two","exit_code":0,"stdout":"{\n  \"doc\": {\n    \"text\": \"hello\"\n  },\n  \"tx_hash\": \"<sha256:1>\",\n  \"tx_id\": \"<ulid:1>\",\n  \"op\": \"put\"\n}\n","stderr":""}
+> {"id":{"k":[3]},"args":["doc","get","notes","n1"]}
+< {"id":{"k":[3]},"exit_code":0,"stdout":"{\"text\":\"hello\"}\n","stderr":""}
+> {"args":["version"]}
+< {"id":null,"exit_code":0,"stdout":"Version: v0.0.0-characterization\nCommit: c0ffee0123456789c0ffee0123456789c0ffee01\nDate: 2026-01-02T03:04:05Z\n","stderr":""}
+> {"id":5,"args":["--json","doc","delete","notes","n1"],"stdin":"ignored by commands that do not read it"}
+< {"id":5,"exit_code":0,"stdout":"{\n  \"commit\": \"<sha1:2>\",\n  \"tx_hash\": \"<sha256:2>\",\n  \"tx_id\": \"<ulid:2>\"\n}\n","stderr":"","index_sync":{"ok":true,"last_commit":"<sha1:2>"}}
+> {"id":6,"args":["doc","get","notes","n1"]}
+< {"id":6,"exit_code":3,"stdout":"","stderr":"Error (not_found): document deleted\n"}
+> {"id":7,"args":["--json","doc","get","notes","missing"]}
+< {"id":7,"exit_code":3,"stdout":"","stderr":"{\n  \"code\": 3,\n  \"kind\": \"not_found\",\n  \"message\": \"document not found\",\n  \"retryable\": false\n}\n"}
+> {"id":8,"args":["nosuchcmd"]}
+< {"id":8,"exit_code":2,"stdout":"","stderr":"Error (validation): unknown command \"nosuchcmd\" for \"ledgerdb\"\n"}
+> {"id":9,"args":["--json","doc","get"]}
+< {"id":9,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"accepts 2 arg(s), received 0\",\n  \"retryable\": false\n}\n"}
+> {"id":10,"args":["repl"]}
+< {"id":10,"exit_code":2,"stdout":"","stderr":"Error (validation): \"repl\" is not supported inside serve\n"}
+> {"id":11,"args":["--json","index","watch","--db","x.db"]}
+< {"id":11,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"\\\"index watch\\\" is not supported inside serve\",\n  \"retryable\": false\n}\n"}
+> {"id":12,"args":["--json","serve","--stdio"]}
+< {"id":12,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"\\\"serve\\\" is not supported inside serve\",\n  \"retryable\": false\n}\n"}
+> {"id":13,"args":["--json","doc","put","notes","n2","--file","/dev/stdin"]}
+< {"id":13,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"invalid request: /dev/stdin would read the serve protocol stream; send the content in \\\"stdin\\\" or a file\",\n  \"retryable\": false\n}\n"}
+> {"id": 14, "args": [
+< {"id":null,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"invalid request: unexpected end of JSON input\",\n  \"retryable\": false\n}\n"}
+> {"id":15}
+< {"id":15,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"invalid request: \\\"args\\\" must be an array of strings\",\n  \"retryable\": false\n}\n"}
+> {"id":16,"args":"status"}
+< {"id":16,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"invalid request: json: cannot unmarshal string into Go struct field serveRequest.args of type []string\",\n  \"retryable\": false\n}\n"}
+> null
+< {"id":null,"exit_code":2,"stdout":"","stderr":"{\n  \"code\": 2,\n  \"kind\": \"validation\",\n  \"message\": \"invalid request: \\\"args\\\" must be an array of strings\",\n  \"retryable\": false\n}\n"}
+# a line of three spaces: no answer
+> {"id":17,"args":["--json","doc","get","notes","n1"]}
+< {"id":17,"exit_code":3,"stdout":"","stderr":"{\n  \"code\": 3,\n  \"kind\": \"not_found\",\n  \"message\": \"document deleted\",\n  \"retryable\": false\n}\n"}
+exit: 0

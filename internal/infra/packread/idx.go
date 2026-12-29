@@ -10,61 +10,102 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 )
 
-// Pack index (.idx) version 2 layout, see gitformat-pack(5):
+// The pack index, version 2 (gitformat-pack(5)), as this file reads it. The
+// integers are big-endian; n is the number of objects.
 //
-//	magic "\377tOc" | version (2) | fan-out[256] uint32
-//	names[count] 20 bytes | crc32[count] | offset32[count] | offset64[large]
-//	pack checksum (20) | idx checksum (20)
+//	offset    length  content
+//	0         4       magic "\377tOc"
+//	4         4       version, 2
+//	8         256·4   fan-out: entry b counts the ids whose first byte is at
+//	                  most b, so entry 255 is n, and the ids that start with
+//	                  byte b sit at positions [fan-out[b-1], fan-out[b]),
+//	                  from 0 for b = 0
+//	1032      n·20    ids (SHA-1), sorted
+//	1032+20n  n·4     CRC-32 of each entry's bytes in the pack
+//	1032+24n  n·4     offset of each entry in the pack; with the high bit
+//	                  set, the other 31 bits are the position of the offset
+//	                  in the 64-bit table instead
+//	1032+28n  m·8     64-bit offsets, for the m entries whose offset does not
+//	                  fit in 31 bits (or exceeds a lower limit the writer
+//	                  chose)
+//	end-40    20      checksum of the pack (the pack's trailer)
+//	end-20    20      checksum of the index
+//
+// Position i of every table describes the same object. m is not stored: it
+// follows from the file size, which openPackIndex checks leaves a whole
+// number of 64-bit entries.
 const (
 	idxMagic       = "\xfftOc"
-	idxHeaderLen   = 8
+	idxHeaderLen   = 8 // magic and version
 	idxFanoutLen   = 256 * 4
 	idxNamesStart  = idxHeaderLen + idxFanoutLen
-	idxTrailerLen  = 40
-	idxEntryFixed  = 20 + 4 + 4 // name, crc32, offset32
-	idxLargeOffset = 0x80000000
-
-	// After sampleAfter lookups an index keeps every sampleStride-th name in
-	// memory (20 bytes per 256 objects: 0.5 MiB for 6.5M objects), so each
-	// further lookup reads one block of names instead of probing the table
-	// O(log n) times. Short-lived processes never pay for it.
-	sampleStride = 256
-	sampleAfter  = 256
-	// sampleChunk is the read size used to build the samples.
-	sampleChunk = 1 << 20
+	idxTrailerLen  = 2 * hashLen     // checksums of the pack and of the index
+	idxEntryFixed  = hashLen + 4 + 4 // id, CRC-32, 31-bit offset
+	idxLargeOffset = 0x80000000      // the high bit of a 31-bit offset entry
+	hashLen        = 20              // an object id: SHA-1, the only hash of version 2
+	// maxLargeOffset bounds a 64-bit offset: a pack of 4 EiB is a damaged
+	// index, and the bound keeps an offset, and the arithmetic on it, within
+	// int64.
+	maxLargeOffset = 1 << 62
 )
 
-// packIndex answers hash → pack offset lookups with positioned reads of the
-// .idx file: the fan-out table (1 KiB) is read on open, names and offsets are
-// read only where the binary search probes. Nothing proportional to the number
-// of objects is loaded, except the optional samples.
+// Once an index has served sampleAfter lookups it keeps every
+// sampleStride-th id in memory (20 bytes per 256 objects: 0.5 MiB for 6.5M
+// objects), so each further lookup reads one block of ids instead of probing
+// the table O(log n) times. Short-lived processes never pay for it, and an
+// index of at most minSampled objects never samples.
+const (
+	sampleStride   = 256
+	sampleAfter    = 256
+	minSampled     = 4 * sampleStride
+	sampleBlockLen = sampleStride * hashLen // bytes of one block of ids
+	sampleChunk    = 1 << 20                // bytes loadSamples reads at a time
+)
+
+// packIndex answers id → pack offset lookups with positioned reads of an
+// open .idx file: the fan-out table (1 KiB) is read on open, ids and offsets
+// only where a search probes. Nothing proportional to the number of objects
+// is loaded, but the samples of a busy index.
+//
+// Invariants (checked by openPackIndex): the file has version 2, its fan-out
+// never decreases and ends with count, and its size fits count objects and a
+// whole number of 64-bit offsets. Loaded samples are strictly increasing.
+// Concurrency: not safe for concurrent use (lookups, block and scratch
+// change on every find); the Reader's mutex serializes it.
 type packIndex struct {
 	f       *os.File
-	size    int64
-	modTime int64
-	count   uint32
+	size    int64  // file size when opened
+	modTime int64  // file modification time when opened, Unix nanoseconds
+	count   uint32 // objects, fanout[255]
 	fanout  [256]uint32
-	lookups int
+	lookups int // finds served, which decides when to sample
 
-	samples []byte // names at positions 0, sampleStride, 2*sampleStride, ...
-	block   []byte // scratch: one block of names
-	scratch [20]byte
+	samples []byte        // ids at positions 0, sampleStride, 2·sampleStride, ...; nil until loaded
+	block   []byte        // scratch: one block of ids, for findSampled
+	scratch [hashLen]byte // scratch: the id nameAt read
 }
 
-func openPackIndex(path string) (*packIndex, error) {
+// openPackIndex opens the index at path and checks its header, its fan-out
+// and its size.
+//
+// Guarantees: the file is closed unless an index is returned.
+// Errors: os.Open's and Stat's, as they are (os.ErrNotExist when the index
+// was deleted); ErrUnsupported, bare, for a version 1 index (it has no
+// magic; git has not written one since 2007) or a version other than 2;
+// corruption for a short header, a decreasing fan-out, or a size that does
+// not fit the object count.
+//
+// Time: O(1) | Space: O(1): one open, one stat and one 1 KiB read.
+func openPackIndex(path string) (_ *packIndex, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	idx, err := newPackIndex(f)
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return idx, nil
-}
-
-func newPackIndex(f *os.File) (*packIndex, error) {
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+		}
+	}()
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -73,16 +114,11 @@ func newPackIndex(f *os.File) (*packIndex, error) {
 	if _, err := f.ReadAt(head, 0); err != nil {
 		return nil, fmt.Errorf("%w: read index header: %v", errCorrupt, err)
 	}
-	if string(head[:4]) != idxMagic {
-		// Version 1 indexes have no magic; git has not written them since
-		// 2007. Leave them to the caller's reader.
-		return nil, errUnsupported
-	}
-	if v := binary.BigEndian.Uint32(head[4:8]); v != 2 {
-		return nil, errUnsupported
+	if string(head[:4]) != idxMagic || binary.BigEndian.Uint32(head[4:8]) != 2 {
+		return nil, ErrUnsupported
 	}
 	idx := &packIndex{f: f, size: st.Size(), modTime: st.ModTime().UnixNano()}
-	for i := 0; i < 256; i++ {
+	for i := range idx.fanout {
 		idx.fanout[i] = binary.BigEndian.Uint32(head[idxHeaderLen+4*i:])
 		if i > 0 && idx.fanout[i] < idx.fanout[i-1] {
 			return nil, fmt.Errorf("%w: index fan-out is not monotonic", errCorrupt)
@@ -97,12 +133,19 @@ func newPackIndex(f *os.File) (*packIndex, error) {
 }
 
 // matches reports whether the file at path is still the one this index was
-// opened from (same size and modification time).
+// opened from: same size and same modification time.
+//
+// Time: O(1) | Space: O(1): one stat.
 func (x *packIndex) matches(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && st.Size() == x.size && st.ModTime().UnixNano() == x.modTime
 }
 
+// close closes the file; closing twice is a no-op.
+//
+// Errors: the file's Close error.
+//
+// Time: O(1) | Space: O(1): one system call.
 func (x *packIndex) close() error {
 	if x.f == nil {
 		return nil
@@ -112,18 +155,29 @@ func (x *packIndex) close() error {
 	return err
 }
 
+// off32Start is the file offset of the table of 31-bit offsets.
 func (x *packIndex) off32Start() int64 {
-	return int64(idxNamesStart) + int64(x.count)*24 // names + crc32
+	return int64(idxNamesStart) + int64(x.count)*(hashLen+4)
 }
 
+// off64Start is the file offset of the table of 64-bit offsets.
 func (x *packIndex) off64Start() int64 {
 	return x.off32Start() + int64(x.count)*4
 }
 
+// largeCount is the number of 64-bit offsets, m in the layout.
 func (x *packIndex) largeCount() int64 {
 	return (x.size - idxTrailerLen - x.off64Start()) / 8
 }
 
+// readAt fills p from offset off of the index; what names the part read in
+// the error.
+//
+// Errors: corruption for a short read (the file was truncated) or an I/O
+// error. The cause stays in the text, out of the chain, so errors.Is sees
+// the corruption alone, never an I/O sentinel such as io.EOF.
+//
+// Time: O(len(p)) | Space: O(1): one positioned read.
 func (x *packIndex) readAt(p []byte, off int64, what string) error {
 	if _, err := x.f.ReadAt(p, off); err != nil {
 		return fmt.Errorf("%w: read index %s: %v", errCorrupt, what, err)
@@ -131,19 +185,52 @@ func (x *packIndex) readAt(p []byte, off int64, what string) error {
 	return nil
 }
 
+// nameAt returns the id at position pos. The result is x.scratch: it is
+// valid until the next call.
+//
+// Errors: readAt's.
+//
+// Time: O(1) | Space: O(1): one 20-byte read.
 func (x *packIndex) nameAt(pos uint32) ([]byte, error) {
-	if err := x.readAt(x.scratch[:], idxNamesStart+int64(pos)*20, "name"); err != nil {
+	if err := x.readAt(x.scratch[:], idxNamesStart+int64(pos)*hashLen, "name"); err != nil {
 		return nil, err
 	}
 	return x.scratch[:], nil
 }
 
+// offsetAt returns the pack offset of the entry at position pos: it reads
+// the entry's 31-bit table entry and decodes it (decodeOffset), reading the
+// 64-bit entry it points to from the file.
+//
+// Errors: readAt's; decodeOffset's.
+//
+// Time: O(1) | Space: O(1): one read, two for a 64-bit offset.
 func (x *packIndex) offsetAt(pos uint32) (int64, error) {
-	var buf [8]byte
-	if err := x.readAt(buf[:4], x.off32Start()+int64(pos)*4, "offset"); err != nil {
+	var buf [4]byte
+	if err := x.readAt(buf[:], x.off32Start()+int64(pos)*4, "offset"); err != nil {
 		return 0, err
 	}
-	raw := binary.BigEndian.Uint32(buf[:4])
+	return x.decodeOffset(binary.BigEndian.Uint32(buf[:]), nil)
+}
+
+// decodeOffset returns the pack offset that raw, an entry of the 31-bit
+// table, stands for: raw itself when its high bit is clear; otherwise the
+// entry of the 64-bit table at the position its other 31 bits give. large
+// is that whole table when the caller has read it (ReadIndexEntries), or nil
+// to read the one entry from the file (a lookup).
+//
+// Requires: large is nil or holds the largeCount() entries of the table.
+// Errors: corruption "large offset entry <i> out of range" for a position
+// beyond the table, "large offset <v> out of range" for an offset of
+// maxLargeOffset or more; readAt's when the entry is read from the file.
+// Concurrency: it reads only fields fixed at open, into a buffer of its
+// own, so it adds nothing to the index's rule (see packIndex).
+// Why one decoder for both readers: a lookup and pack compaction must agree
+// on every entry, a damaged one included.
+//
+// Time: O(1) | Space: O(1): one 8-byte read when large is nil and the high
+// bit is set, none otherwise.
+func (x *packIndex) decodeOffset(raw uint32, large []byte) (int64, error) {
 	if raw&idxLargeOffset == 0 {
 		return int64(raw), nil
 	}
@@ -151,21 +238,40 @@ func (x *packIndex) offsetAt(pos uint32) (int64, error) {
 	if i >= x.largeCount() {
 		return 0, fmt.Errorf("%w: large offset entry %d out of range", errCorrupt, i)
 	}
-	if err := x.readAt(buf[:], x.off64Start()+i*8, "large offset"); err != nil {
+	var buf [8]byte
+	entry := buf[:]
+	if large != nil {
+		entry = large[i*8 : i*8+8]
+	} else if err := x.readAt(entry, x.off64Start()+i*8, "large offset"); err != nil {
 		return 0, err
 	}
-	off := binary.BigEndian.Uint64(buf[:])
-	if off >= 1<<62 {
+	off := binary.BigEndian.Uint64(entry)
+	if off >= maxLargeOffset {
 		return 0, fmt.Errorf("%w: large offset %d out of range", errCorrupt, off)
 	}
 	return int64(off), nil
 }
 
 // find returns the pack offset of h, or ok=false when the pack does not
-// contain it.
+// hold it.
+//
+// A fresh index binary searches the ids between the fan-out bounds of h's
+// first byte, one read per probe. Once it has served sampleAfter lookups, an
+// index of more than minSampled objects loads its samples and searches them
+// in memory instead, then reads the one block of ids that can hold h.
+//
+// Errors: readAt's and offsetAt's; loadSamples' when the samples are out of
+// order.
+// Why sample late: a short-lived process (one CLI command) makes a few
+// lookups, which a handful of reads answer; a resident one makes many, and
+// pays for the samples once.
+//
+// Time: O(log n) reads, or O(log n) in memory and two reads once sampled |
+// Space: O(1), where n is the number of objects; loading the samples costs
+// O(n) time and O(n/sampleStride) space once.
 func (x *packIndex) find(h plumbing.Hash) (int64, bool, error) {
 	x.lookups++
-	if x.samples == nil && x.lookups > sampleAfter && x.count > 4*sampleStride {
+	if x.samples == nil && x.lookups > sampleAfter && x.count > minSampled {
 		if err := x.loadSamples(); err != nil {
 			return 0, false, err
 		}
@@ -198,27 +304,33 @@ func (x *packIndex) find(h plumbing.Hash) (int64, bool, error) {
 	return 0, false, nil
 }
 
-// loadSamples reads the name table sequentially once and keeps every
-// sampleStride-th name.
+// loadSamples reads the table of ids once, in sampleChunk reads, and keeps
+// every sampleStride-th id, starting with the first.
+//
+// Guarantees: x.samples is set only when the samples are strictly
+// increasing.
+// Errors: readAt's; corruption when the sampled ids are not sorted.
+// Why chunks of whole blocks: a chunk starts on a block boundary, so the
+// first id of each block of the chunk is a sample.
+//
+// Time: O(n) | Space: O(n/sampleStride), plus one chunk, where n is the
+// number of objects.
 func (x *packIndex) loadSamples() error {
 	n := (int64(x.count) + sampleStride - 1) / sampleStride
-	samples := make([]byte, 0, n*20)
-	chunk := make([]byte, sampleChunk-sampleChunk%(sampleStride*20))
-	total := int64(x.count) * 20
+	samples := make([]byte, 0, n*hashLen)
+	chunk := make([]byte, sampleChunk-sampleChunk%sampleBlockLen)
+	total := int64(x.count) * hashLen
 	for start := int64(0); start < total; start += int64(len(chunk)) {
-		part := chunk
-		if rest := total - start; rest < int64(len(part)) {
-			part = part[:rest]
-		}
+		part := chunk[:min(int64(len(chunk)), total-start)]
 		if err := x.readAt(part, idxNamesStart+start, "names"); err != nil {
 			return err
 		}
-		for at := 0; at < len(part); at += sampleStride * 20 {
-			samples = append(samples, part[at:at+20]...)
+		for at := 0; at < len(part); at += sampleBlockLen {
+			samples = append(samples, part[at:at+hashLen]...)
 		}
 	}
-	for i := 20; i < len(samples); i += 20 {
-		if bytes.Compare(samples[i-20:i], samples[i:i+20]) >= 0 {
+	for i := hashLen; i < len(samples); i += hashLen {
+		if bytes.Compare(samples[i-hashLen:i], samples[i:i+hashLen]) >= 0 {
 			return fmt.Errorf("%w: index names are not sorted", errCorrupt)
 		}
 	}
@@ -226,41 +338,43 @@ func (x *packIndex) loadSamples() error {
 	return nil
 }
 
-// findSampled binary searches the in-memory samples for the block that may
-// hold h, then reads that block (at most sampleStride names) in one call.
+// findSampled finds the block of sampleStride ids that can hold h with a
+// binary search of the samples, the largest sample at most h, then reads
+// that block in one call and binary searches it.
+//
+// Errors: readAt's and offsetAt's.
+//
+// Time: O(log n) | Space: O(1) (the block buffer is reused), where n is the
+// number of objects: two reads, three for a 64-bit offset.
 func (x *packIndex) findSampled(h plumbing.Hash) (int64, bool, error) {
-	numSamples := len(x.samples) / 20
-	// Largest s with samples[s] <= h.
+	numSamples := len(x.samples) / hashLen
 	s := sort.Search(numSamples, func(i int) bool {
-		return bytes.Compare(x.samples[i*20:i*20+20], h[:]) > 0
+		return bytes.Compare(x.samples[i*hashLen:i*hashLen+hashLen], h[:]) > 0
 	}) - 1
 	if s < 0 {
-		return 0, false, nil
+		return 0, false, nil // h sorts before the first id
 	}
 	start := uint32(s) * sampleStride
-	end := start + sampleStride
-	if end > x.count {
-		end = x.count
+	end := min(start+sampleStride, x.count)
+	if x.block == nil {
+		x.block = make([]byte, sampleBlockLen)
 	}
-	need := int(end-start) * 20
-	if cap(x.block) < need {
-		x.block = make([]byte, sampleStride*20)
-	}
-	block := x.block[:need]
-	if err := x.readAt(block, idxNamesStart+int64(start)*20, "names"); err != nil {
+	block := x.block[:int(end-start)*hashLen]
+	if err := x.readAt(block, idxNamesStart+int64(start)*hashLen, "names"); err != nil {
 		return 0, false, err
 	}
 	i := sort.Search(int(end-start), func(i int) bool {
-		return bytes.Compare(block[i*20:i*20+20], h[:]) >= 0
+		return bytes.Compare(block[i*hashLen:i*hashLen+hashLen], h[:]) >= 0
 	})
-	if i == int(end-start) || !bytes.Equal(block[i*20:i*20+20], h[:]) {
+	if i == int(end-start) || !bytes.Equal(block[i*hashLen:i*hashLen+hashLen], h[:]) {
 		return 0, false, nil
 	}
 	off, err := x.offsetAt(start + uint32(i))
 	return off, err == nil, err
 }
 
-// IndexEntry is one object of a pack index.
+// IndexEntry is one object of a pack index: its id, the offset of its entry
+// in the pack, and the CRC-32 of the entry's bytes (header and zlib stream).
 type IndexEntry struct {
 	Hash   plumbing.Hash
 	Offset int64
@@ -268,8 +382,18 @@ type IndexEntry struct {
 }
 
 // ReadIndexEntries returns every entry of the version 2 pack index at path,
-// sorted by hash, and the pack checksum the index records. It loads the whole
-// index: use it for maintenance, not for lookups.
+// sorted by id, and the pack checksum the index records. It reads the whole
+// index into memory: pack compaction uses it; lookups use a Reader.
+//
+// Errors: openPackIndex's (ErrUnsupported, bare, for a version 1 index);
+// corruption for a truncated table, ids out of order, or a 64-bit offset
+// whose position or value is out of range (decodeOffset's). The entries are
+// checked in index order, the id before the offset, so the first damaged
+// entry names the error.
+// Concurrency: opens its own file; safe to call from any goroutine.
+//
+// Time: O(n) | Space: O(n), where n is the number of objects: a few large
+// reads.
 func ReadIndexEntries(path string) ([]IndexEntry, plumbing.Hash, error) {
 	idx, err := openPackIndex(path)
 	if err != nil {
@@ -277,12 +401,12 @@ func ReadIndexEntries(path string) ([]IndexEntry, plumbing.Hash, error) {
 	}
 	defer func() { _ = idx.close() }()
 	count := int64(idx.count)
-	names := make([]byte, count*20)
+	names := make([]byte, count*hashLen)
 	if err := idx.readAt(names, idxNamesStart, "names"); err != nil {
 		return nil, plumbing.ZeroHash, err
 	}
 	crcs := make([]byte, count*4)
-	if err := idx.readAt(crcs, idxNamesStart+count*20, "crc32"); err != nil {
+	if err := idx.readAt(crcs, idxNamesStart+count*hashLen, "crc32"); err != nil {
 		return nil, plumbing.ZeroHash, err
 	}
 	off32 := make([]byte, count*4)
@@ -302,25 +426,15 @@ func ReadIndexEntries(path string) ([]IndexEntry, plumbing.Hash, error) {
 	entries := make([]IndexEntry, count)
 	for i := int64(0); i < count; i++ {
 		e := &entries[i]
-		copy(e.Hash[:], names[i*20:])
-		if i > 0 && bytes.Compare(names[(i-1)*20:i*20], names[i*20:i*20+20]) >= 0 {
+		name := names[i*hashLen : i*hashLen+hashLen]
+		copy(e.Hash[:], name)
+		if i > 0 && bytes.Compare(names[(i-1)*hashLen:i*hashLen], name) >= 0 {
 			return nil, plumbing.ZeroHash, fmt.Errorf("%w: index names are not sorted", errCorrupt)
 		}
 		e.CRC = binary.BigEndian.Uint32(crcs[i*4:])
-		raw := binary.BigEndian.Uint32(off32[i*4:])
-		if raw&idxLargeOffset == 0 {
-			e.Offset = int64(raw)
-			continue
+		if e.Offset, err = idx.decodeOffset(binary.BigEndian.Uint32(off32[i*4:]), off64); err != nil {
+			return nil, plumbing.ZeroHash, err
 		}
-		j := int64(raw &^ idxLargeOffset)
-		if j >= int64(len(off64)/8) {
-			return nil, plumbing.ZeroHash, fmt.Errorf("%w: large offset entry %d out of range", errCorrupt, j)
-		}
-		off := binary.BigEndian.Uint64(off64[j*8:])
-		if off >= 1<<62 {
-			return nil, plumbing.ZeroHash, fmt.Errorf("%w: large offset %d out of range", errCorrupt, off)
-		}
-		e.Offset = int64(off)
 	}
 	return entries, checksum, nil
 }

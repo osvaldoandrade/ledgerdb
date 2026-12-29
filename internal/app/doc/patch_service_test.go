@@ -9,93 +9,45 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-type fakePatchStore struct {
-	headHash  string
-	tx        []TxBlob
-	headErr   error
-	putErr    error
-	putResult PutResult
-	received  TxWrite
-}
-
-func (f *fakePatchStore) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
-	if f.headErr != nil {
-		return "", f.headErr
-	}
-	return f.headHash, nil
-}
-
-func (f *fakePatchStore) LoadHeadTx(ctx context.Context, repoPath, streamPath string) (TxBlob, error) {
-	return TxBlob{}, nil
-}
-
-func (f *fakePatchStore) LoadStreamTxs(ctx context.Context, repoPath, streamPath string) ([]TxBlob, error) {
-	if f.headErr != nil {
-		return nil, f.headErr
-	}
-	return f.tx, nil
-}
-
-func (f *fakePatchStore) PutTx(ctx context.Context, write TxWrite) (PutResult, error) {
-	f.received = write
-	if f.putErr != nil {
-		return PutResult{}, f.putErr
-	}
-	return f.putResult, nil
-}
-
+// recordingPatcher patches any document into out and keeps the document it
+// was asked to patch in lastDoc, so a test can see that the service found a
+// base document and handed it over.
+//
+// Concurrency: Apply writes lastDoc without a lock; one goroutine per
+// patcher.
 type recordingPatcher struct {
-	lastDoc   []byte
-	lastPatch []byte
-	out       []byte
-	err       error
+	lastDoc []byte
+	out     []byte
 }
 
+// Apply keeps doc and returns the scripted output.
 func (r *recordingPatcher) Apply(ctx context.Context, doc, patch []byte) ([]byte, error) {
 	r.lastDoc = doc
-	r.lastPatch = patch
-	if r.err != nil {
-		return nil, r.err
-	}
 	return r.out, nil
 }
 
-type patchDecoder struct {
-	values map[string]domain.Transaction
-}
-
-func (m patchDecoder) Decode(data []byte) (domain.Transaction, error) {
-	tx, ok := m.values[string(data)]
-	if !ok {
-		return domain.Transaction{}, errors.New("missing tx")
-	}
-	return tx, nil
-}
-
-type patchHasher struct {
-	values map[string]string
-}
-
-func (m patchHasher) SumHex(data []byte) string {
-	return m.values[string(data)]
-}
-
+// TestPatchRequiresPayload checks that a patch without operations fails with
+// ErrPayloadRequired.
 func TestPatchRequiresPayload(t *testing.T) {
-	store := &fakePatchStore{}
-	service := NewPatchService(store, store, fakeCanonicalizer{}, &fakeEncoder{}, patchDecoder{}, &recordingPatcher{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	store := &fakeStore{}
+	service := NewPatchService("repo", store, store, fakeCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, &recordingPatcher{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 
-	_, err := service.Patch(context.Background(), "repo", "users", "doc", nil)
+	_, err := service.Patch(context.Background(), "users", "doc", nil)
 	if !errors.Is(err, ErrPayloadRequired) {
 		t.Fatalf("expected ErrPayloadRequired, got %v", err)
 	}
 }
 
+// TestPatchWritesTx checks a patch in append mode: with no state entry the
+// service rebuilds the base document from the stream and hands it to the
+// patcher, writes a PATCH transaction carrying the patch, and reports the
+// hash of the encoded write and the generated id.
 func TestPatchWritesTx(t *testing.T) {
-	store := &fakePatchStore{
-		headHash: "hash1",
-		tx:       []TxBlob{{Bytes: []byte("tx1")}},
+	store := &fakeStore{
+		head: "hash1",
+		txs:  []TxBlob{{Bytes: []byte("tx1")}},
 	}
-	decoder := patchDecoder{
+	decoder := mapDecoder{
 		values: map[string]domain.Transaction{
 			"tx1": {
 				TxID:       "01HBASE",
@@ -107,7 +59,7 @@ func TestPatchWritesTx(t *testing.T) {
 			},
 		},
 	}
-	hasher := patchHasher{values: map[string]string{
+	hasher := mapHasher{values: map[string]string{
 		"tx1":     "hash1",
 		"encoded": "hash2",
 	}}
@@ -117,8 +69,8 @@ func TestPatchWritesTx(t *testing.T) {
 	idGen := fakeIDGen{id: "01HPATCH"}
 	canonicalizer := fakeCanonicalizer{out: []byte(`[{"op":"replace","path":"/a","value":2}]`)}
 
-	service := NewPatchService(store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
-	result, err := service.Patch(context.Background(), "repo", "users", "doc", []byte(`[]`))
+	service := NewPatchService("repo", store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)
 	}
@@ -137,12 +89,15 @@ func TestPatchWritesTx(t *testing.T) {
 	}
 }
 
+// TestPatchAmendWritesSnapshot checks a patch in amend mode: the stream gets
+// a MERGE carrying the patched document and no parent, since amend keeps
+// only the newest transaction.
 func TestPatchAmendWritesSnapshot(t *testing.T) {
-	store := &fakePatchStore{
-		headHash: "hash1",
-		tx:       []TxBlob{{Bytes: []byte("tx1")}},
+	store := &fakeStore{
+		head: "hash1",
+		txs:  []TxBlob{{Bytes: []byte("tx1")}},
 	}
-	decoder := patchDecoder{
+	decoder := mapDecoder{
 		values: map[string]domain.Transaction{
 			"tx1": {
 				TxID:       "01HBASE",
@@ -154,7 +109,7 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 			},
 		},
 	}
-	hasher := patchHasher{values: map[string]string{
+	hasher := mapHasher{values: map[string]string{
 		"tx1":     "hash1",
 		"encoded": "hash2",
 	}}
@@ -164,8 +119,8 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 	idGen := fakeIDGen{id: "01HPATCH"}
 	canonicalizer := fakeCanonicalizer{out: []byte(`{"a":2}`)}
 
-	service := NewPatchService(store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
-	result, err := service.Patch(context.Background(), "repo", "users", "doc", []byte(`[]`))
+	service := NewPatchService("repo", store, store, canonicalizer, encoder, decoder, patcher, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
+	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)
 	}

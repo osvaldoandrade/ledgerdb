@@ -1,0 +1,313 @@
+# Refactor plan: clean architecture
+
+This is the plan of the refactor on the branch `refactor/clean-arch`. It
+records where the code stood when the work began, the architecture it moves
+to, the rules the code must follow, and the work packages with their files and
+dependencies. `docs/refactor/REVIEWS.md` records the review rounds.
+
+## 1. What must not change
+
+The refactor changes how the code is organised and written. It does not change
+what LedgerDB does.
+
+- **External behaviour.** The public Go packages (`pkg/ledgerdb`,
+  `pkg/ledgerdbsdk`), the CLI (commands, flags, defaults, output, exit codes),
+  the configuration (environment variables, `db.yaml`, collection files) and
+  every error a caller can see keep their form.
+- **Data.** The format on disk (git tree layout, TxV3 bytes, canonical JSON,
+  refs, pack files, the SQLite sidecar schema, backup archives), durability,
+  atomicity, ordering and hashes stay as they are. A repository or sidecar
+  written by an earlier release opens and reads the same way.
+- **Tests.** No test is deleted, skipped or weakened, not even a duplicate. A
+  test moves with the code it tests, and its assertions stay. Dead code that
+  only a test pins stays, and says so, unless the test can move to the code
+  that replaces it.
+- **Defects.** A defect found during the refactor is fixed when the current
+  behaviour crashes, corrupts or loses data, leaks a secret, or contradicts
+  the code's own documented contract; every pinned output, CLI text and JSON,
+  exit code, error text, public API and the format on disk stay as they are.
+  Each such fix is a behaviour change in a defect case and is recorded in
+  `REVIEWS.md` with the round that asked for it. Anything else a review
+  reports as a bug is recorded for `main`, not changed here.
+- **Dependencies.** A new module needs a written reason. None is planned.
+- **Speed.** No operation gets slower. `scripts/bench-gate.sh main` compares
+  the branch with `main` on the benchmarks of `bench/gate.conf`.
+- **Minimum Go.** The module still builds with Go 1.26, the `go` line of
+  `go.mod`.
+
+## 2. The gate
+
+Every work package ends with the gate green, and every merge into the branch
+is followed by a full run. All five commands must exit 0:
+
+```sh
+gofmt -l .                 # prints nothing
+go vet ./...
+go build ./...
+go test -race ./...
+golangci-lint run ./...    # the repository's linter; it runs staticcheck
+```
+
+They run with the toolchain of `go.mod` (`GOTOOLCHAIN=go1.27.5`).
+`.golangci.yml` enables errcheck, govet, ineffassign, staticcheck and unused,
+and leaves `internal/thirdparty/` out.
+
+## 3. Where the code stood (commit 1f2d940)
+
+The gate was green: no file listed by gofmt, vet, build and race tests passed,
+0 lint issues.
+
+### 3.1 Packages
+
+Lines exclude tests. Coverage is each package's own tests, by statement.
+
+| Package | Role | Files | Lines | Test lines | Coverage |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `cmd/ledgerdb` | process entry | 1 | 11 | 0 | 0% |
+| `pkg/ledgerdb` | public entry of the CLI | 2 | 10 | 0 | 0% |
+| `pkg/ledgerdbsdk` | public Go SDK | 7 | 1687 | 1110 | 76.5% |
+| `internal/domain` | entities, value objects, errors | 11 | 415 | 180 | 37.0% |
+| `internal/app/chain` | hash chain of a document | 5 | 566 | 725 | 88.1% |
+| `internal/app/collection` | collection schemas and policies | 5 | 252 | 216 | 79.0% |
+| `internal/app/doc` | put, patch, delete, revert, get, log | 13 | 1484 | 1923 | 82.7% |
+| `internal/app/doctor` | health report | 2 | 573 | 239 | 87.8% |
+| `internal/app/dr` | backup, restore, truncate | 7 | 1608 | 1427 | 83.7% |
+| `internal/app/index` | sidecar sync and watch | 7 | 1445 | 1613 | 78.9% |
+| `internal/app/inspect` | decode a transaction blob | 4 | 98 | 76 | 85.0% |
+| `internal/app/integrity` | verify chains | 3 | 692 | 936 | 89.1% |
+| `internal/app/maintenance` | gc, snapshot, maintenance run | 7 | 775 | 1083 | 84.4% |
+| `internal/app/migrate` | ordered migrations | 1 | 325 | 202 | 82.5% |
+| `internal/app/paths` | repository path | 2 | 26 | 0 | 0% |
+| `internal/app/repo` | init, clone, status, repair manifest | 7 | 440 | 501 | 90.8% |
+| `internal/app/stats` | stats and diff | 5 | 538 | 342 | 80.2% |
+| `internal/infra/gitrepo` | git repository adapter | 37 | 9794 | 9386 | 73.0% |
+| `internal/infra/packread` | pack file reader | 4 | 1235 | 782 | 76.2% |
+| `internal/infra/sqliteindex` | SQLite sidecar | 2 | 1061 | 837 | 74.4% |
+| `internal/infra/sqlitemaint` | sidecar maintenance and probe | 1 | 136 | 140 | 90.2% |
+| `internal/infra/txv3` | TxV3 protobuf codec | 2 | 421 | 153 | 47.2% |
+| `internal/infra/schema` | JSON Schema validation | 2 | 145 | 75 | 73.7% |
+| `internal/infra/canonicaljson` | canonical JSON | 1 | 38 | 401 | 100% |
+| `internal/infra/jsonpatch` | RFC 6902 patches | 1 | 27 | 19 | 66.7% |
+| `internal/infra/ident` | ULID generator | 1 | 25 | 0 | 0% |
+| `internal/infra/filesystem` | schema files on disk | 1 | 21 | 0 | 0% |
+| `internal/infra/hash` | SHA-256 | 1 | 13 | 0 | 0% |
+| `internal/cli` | cobra commands | 32 | 5870 | 3828 | 63.1% |
+| `internal/platform` | clock and logger | 3 | 81 | 68 | 42.9% |
+| `internal/buildinfo` | version stamped at link time | 1 | 64 | 0 | 0% |
+| `internal/tools/clidoc` | CLI reference generator | 2 | 503 | 291 | 88.2% |
+| `internal/thirdparty/jsonschema` | vendored library | 11 | 4510 | 111 | 45.4% |
+
+About 31,000 lines of first-party code in 1,075 functions, and 28,000 lines of
+tests.
+
+### 3.2 Dependencies between layers
+
+The layering was already close to the target:
+
+- `internal/domain` imported nothing but the standard library.
+- Every `internal/app/*` package imported only `domain` and other `app`
+  packages, and declared its ports as small interfaces of its own.
+- `internal/infra/*` imported `domain` and the `app` packages whose ports it
+  implements.
+
+What broke the rule:
+
+| # | Finding | Where |
+| --- | --- | --- |
+| F1 | A use case package holds a framework and I/O: Prometheus collectors, an HTTP server and the audit log file. | `internal/app/index/metrics.go`, `audit.go` |
+| F2 | Use cases do file I/O themselves: tar, gzip, temporary files, renames, directory walks. | `internal/app/dr/backup.go`, `restore.go`, `archive.go`; `internal/app/migrate/service.go` |
+| F3 | A use case reads link-time build information. | `internal/app/dr` imports `internal/buildinfo` |
+| F4 | The driving adapter wires the driven adapters: every command builds its use case from `gitrepo`, `sqliteindex`, `txv3`, `hash` and the rest (about 100 references). | `internal/cli/*.go` |
+| F5 | The CLI and the SDK name adapter types for synchronisation, manifests and maintenance instead of ports. | `gitrepo.SyncOptions`, `SyncResult`, `ConflictPolicy`, `LoadManifest`, `DetectStreamFormat`, `ReadMainHead`, `ObjectStats` |
+| F6 | The CLI classifies errors of adapters and of go-git by naming them. | `internal/cli/errors.go` |
+| F7 | Mutable package-level state: the cache of repository handles, the background compaction registry, fetch locks, the cached git version, switches and hooks that tests set. | `internal/infra/gitrepo` (`repoCache`, `compactions`, `fetchLocks`, `gitVersionCache`, `backgroundCompaction`, `repoCacheDisabled`, `directPacksDisabled`, `closePackFilesWhenIdle`, `gcLockTimeout`, `writeLockTimeout`, seven `*Hook` variables); `internal/infra/packread` (`testHookOpenIndex`); `internal/infra/schema` (`compiledSchemas`) |
+| F8 | Commands register themselves from `init` functions into a package-level slice. | `internal/cli/registry.go` |
+| F9 | The SDK and the CLI wire the same use cases twice. | `pkg/ledgerdbsdk`, `internal/cli` |
+| F10 | Most functions and types have no comment; none states its cost. Several functions are long; `gitrepo/sync.go` has 1,773 lines. | everywhere |
+
+### 3.3 Hot paths
+
+The paths `bench/gate.conf` measures, and the code they run:
+
+| Path | Code |
+| --- | --- |
+| read a document | `app/doc` get, `app/chain`, `gitrepo/tx_read.go`, `repocache.go`, `infra/packread` |
+| write a document (put, patch) | `app/doc` services, `infra/canonicaljson`, `infra/txv3`, `gitrepo/tx_store.go`, `packwrite.go`, `refupdate.go`, `durability*.go`, `packcompact.go` |
+| one CLI process per call | `internal/cli` start-up (`root.go`, `execute.go`), manifest load |
+| resident process | `internal/cli/cmd_serve.go` |
+| index sync, full and incremental | `app/index/service.go`, `gitrepo/index_source.go`, `state_walk.go`, `infra/sqliteindex` |
+| snapshot compaction | `app/maintenance` snapshot, `app/chain` |
+
+## 4. Target architecture
+
+```
+cmd/ledgerdb ──► pkg/ledgerdb ──► internal/wire ──► internal/infra/*  ──► internal/app/* ──► internal/domain
+                      │                 │  │                                   ▲
+                      └──► internal/cli ┴──┼───────────────────────────────────┘
+                                           ▼
+pkg/ledgerdbsdk ─────────────────► internal/wire/core ──► internal/infra/*, internal/app/*, internal/domain
+```
+
+Dependencies point inwards only. The directory names stay (`app` holds the use
+cases, `infra` the driven adapters): the performance gate pairs benchmarks by
+package path, so renaming the packages would leave the refactor without a
+measurement against `main`.
+
+| Ring | Packages | May import | Must not |
+| --- | --- | --- | --- |
+| Domain | `internal/domain` | standard library without I/O | any I/O package, any other module, any other package of this one |
+| Use cases | `internal/app/*` | `domain`, other `app` packages, standard library without I/O | `os`, `os/exec`, `net`, `net/http`, `database/sql`, `archive/*`, `compress/*`, any other module, `infra`, `cli`, `wire`, `platform`, `buildinfo` |
+| Driven adapters | `internal/infra/*`, `internal/platform` | `domain`, `app` (the ports and their types), the standard library, other modules | `cli`, `wire`, `pkg` |
+| Driving adapter | `internal/cli` | `domain`, `app`, `platform` (logger), `buildinfo`, cobra and pflag | `infra`, go-git, SQLite, `wire`, `pkg` |
+| Composition roots | `internal/wire`, `internal/wire/core`, `pkg/ledgerdb`, `pkg/ledgerdbsdk`, `cmd/ledgerdb` | everything inside | each other, except `pkg/ledgerdb` → `wire`, `wire` → `wire/core`, `pkg/ledgerdbsdk` → `wire/core` and `cmd` → `pkg/ledgerdb` |
+
+`internal/archtest` holds a test that reads the imports of every non-test
+file of the module and fails on any import outside this table, so the rule
+cannot erode.
+
+Decisions:
+
+- **Ports belong to their consumer.** Each use case package keeps declaring
+  the interfaces it calls, small and named for what it needs. The CLI declares
+  the interfaces it needs from the composition root, one per command family.
+- **One composition root for the CLI.** `internal/wire` is the only package
+  that names both the CLI and the driven adapters. `pkg/ledgerdb.Execute`, the
+  public entry that `cmd/ledgerdb` calls, hands it to `cli`. The wiring is
+  manual: constructors and struct literals.
+- **The SDK is a composition root too.** `pkg/ledgerdbsdk` is the entry for
+  programs that embed LedgerDB, so it builds its own graph, from the
+  constructors it shares with the CLI's root, in `internal/wire/core`. They
+  live apart from `internal/wire` because that package imports the CLI and
+  its command-line framework (cobra), which a program that embeds the SDK
+  must not link.
+- **State has an owner.** The process-wide state of the git adapter moves into
+  one value, `gitrepo.Runtime`, which a composition root creates and every
+  store receives. Tests give their hooks to the runtime they create.
+- **Vocabulary of synchronisation lives in the domain.** `ConflictPolicy`, the
+  sync options and the sync result are domain types; adapters and drivers
+  share them without importing each other.
+- **Errors are classified by the layer that owns them.** Adapters return
+  domain errors, or wrap theirs so that `errors.Is` matches a domain error,
+  with the text a caller sees unchanged. The CLI maps domain and use case
+  errors to exit codes from a table.
+
+Out of scope: `internal/thirdparty/jsonschema` (a copy of an upstream library,
+kept close to upstream; see its README) and generated code
+(`internal/infra/txv3/tx.pb.go`).
+
+## 5. Code standard
+
+- **Layers.** As in section 4. The domain has no I/O and no framework.
+- **Interfaces.** Small, declared by the consumer. Functions accept
+  interfaces and return structs. A strategy where algorithms are
+  interchangeable, an adapter for every external I/O, an explicit registry
+  where there is a real extension point. An abstraction needs a real
+  variation or a test boundary behind it: no layer that only forwards calls.
+- **Style.** Compact and algorithmic: short functions, linear flow, early
+  returns, plain structs and slices, tables of data instead of chains of
+  `if` and `switch`, short names in short scopes. No boilerplate, trivial
+  getters, single-use helpers or dead code. Compact is not cryptic.
+- **Comments.** Every package, type and function says its purpose, its
+  invariants, what it requires and guarantees, its errors, its concurrency,
+  and why it is built the way it is. A function with a loop, recursion, a
+  relevant allocation or I/O states `Time: O(...) | Space: O(...)` and defines
+  its variables. A comment never repeats the code.
+- **Errors and concurrency.** Errors are wrapped with `%w`. I/O takes a
+  `context.Context`. Every goroutine has an owner, a way to cancel it and an
+  end. No mutable global state.
+
+## 6. Work packages
+
+A package is one commit. Packages of one batch touch disjoint files and run in
+parallel, each in its own git worktree; the main agent merges them one at a
+time and runs the gate after each. A package that depends on another waits for
+it.
+
+### Phase 0: characterization tests (tests only, before any change)
+
+| WP | Scope | Files |
+| --- | --- | --- |
+| C1 | Pure packages: hashes and paths of documents, names, manifest defaults, error texts; SHA-256, ULIDs, schema source, JSON Patch, TxV3 decoding and validation, logger, build information | new `*_test.go` in `internal/domain`, `internal/app/paths`, `internal/infra/{hash,ident,filesystem,jsonpatch,txv3}`, `internal/platform`, `internal/buildinfo` |
+| C2 | CLI surface: text output and exit code of every command, error rendering, and a golden copy of the generated CLI reference | new `*_test.go` and `testdata/` in `internal/cli`, `internal/tools/clidoc` |
+| C3 | Repository on disk: tree layout and file names of every write in both layouts and history modes, commit messages, refs, `db.yaml` and collection files, the maintenance record; functions without tests | new `*_test.go` in `internal/infra/gitrepo` |
+| C4 | Use cases under 85% and the sidecar: SQL schema, rows, state table | new `*_test.go` in `internal/app/{collection,index,stats,doc,migrate,dr}`, `internal/infra/{sqliteindex,schema}` |
+| C5 | Public API and formats: exported API of `pkg/ledgerdbsdk` and `pkg/ledgerdb`, SDK errors, backup archive layout, pack reader | new `*_test.go` in `pkg/ledgerdbsdk`, `pkg/ledgerdb`, `internal/app/dr` (archive), `internal/infra/packread` |
+
+### Phase 1: structure (contracts first, in series; then in parallel)
+
+| WP | Fixes | Scope | Depends on |
+| --- | --- | --- | --- |
+| S0 | contracts | Domain vocabulary shared across layers: synchronisation (`ConflictPolicy`, `SyncOptions`, `SyncResult`), `Durability`, the errors drivers classify (repository busy, invalid durability, ambiguous format, invalid prune) and the names of LedgerDB's files in the git directory. Every use is rewritten; no alias is left behind | C1–C5 |
+| S1 | F1 | Metrics and audit log move to `internal/infra/telemetry`; `app/index` keeps `Observer` | S0 |
+| S2 | F2, F3 | Archive and file mechanics of backup, restore and migrations move behind intent-level ports with adapters in `internal/infra`; the version is injected | S0 |
+| S3 | F7 | `gitrepo.Runtime` owns the handle cache, compaction, fetch locks, git version, timeouts and hooks; the schema cache belongs to its validator; `packread` hook becomes an option | S0 |
+| S4 | F4, F5, F6, F8, F9 | `internal/wire`; `cli.Deps` and its per-family interfaces; error table; explicit command table; SDK built from `wire/core` | S1, S2, S3 |
+| S5 | section 4 | `internal/archtest` enforces the import rules | S4 |
+
+S1, S2 and S3 touch disjoint files and run in parallel.
+
+### Phase 2: standard (in parallel, after the structure)
+
+Each package brings its files to section 5: comments with invariants and
+costs, short functions, tables, `%w`, contexts, owned goroutines, no dead
+code. Exported names other packages use are frozen.
+
+| WP | Files |
+| --- | --- |
+| P1 | `internal/domain`, `internal/app/{paths,chain,inspect}`, `internal/platform`, `internal/buildinfo`, `cmd`, `pkg/ledgerdb` |
+| P2 | `internal/app/doc` |
+| P3 | `internal/app/{index,collection,migrate}` |
+| P4 | `internal/app/{dr,integrity}` |
+| P5 | `internal/app/{maintenance,doctor,stats,repo}` |
+| P6 | `internal/infra/gitrepo`: store, repository cache and runtime, locks, refs, durability, pack writing and compaction, transaction read and write, tree edits (`store.go`, `runtime*.go`, `repocache.go`, `repolock*.go`, `refupdate.go`, `ledger_refs.go`, `durability*.go`, `fsretry*.go`, `packwrite.go`, `packcompact.go`, `tx_store.go`, `tx_read.go`, `tree_edit.go`, `blob_read.go`) |
+| P7 | `internal/infra/gitrepo`: synchronisation and remotes (`sync*.go`, `push.go`, `clone.go`, `remote.go`, `auth.go`, `index_source.go`) |
+| P8 | `internal/infra/gitrepo`: the rest (`maintenance.go`, `gc.go`, `doctor.go`, `stats.go`, `truncate.go`, `bundle.go`, `manifest.go`, `format_detect.go`, `collection.go`, `status.go`, `state_walk.go`, `stream_list.go`) |
+| P9 | `internal/infra/{packread,sqliteindex,sqlitemaint}` |
+| P10 | `internal/infra/{txv3,schema,canonicaljson,jsonpatch,ident,filesystem,hash,telemetry}` and the adapters S2 adds |
+| P11 | `internal/cli`: root, execution, errors, usage, output helpers, `serve`, `repl` |
+| P12 | `internal/cli`: the commands (`cmd_*.go` but `serve` and `repl`) |
+| P13 | `pkg/ledgerdbsdk`, `internal/wire`, `internal/wire/core`, `internal/archtest`, `internal/tools/clidoc`, `tests/sdk_example` |
+| P14 | Tests and benchmarks: helpers, names and comments of `*_test.go` and `bench/`, without changing what they assert |
+
+### Phase 3: review rounds
+
+After each round of work the gate runs, the branch is measured against `main`,
+and three independent reviewers read the same commit. Their findings are
+recorded in `REVIEWS.md` and become the next packages.
+
+### Phase 3, round 2: the recommendations of round 1
+
+Round 1 reviewed `4d4ee12`; `REVIEWS.md` holds the three reviews, whose items
+are named here by reviewer and number (A1 is item 1 of reviewer A). Every item
+is implemented, or refused for a reason recorded in `REVIEWS.md` when the
+round closes. Contracts change first, in series (R2-1, then R2-5a, then
+R2-5b); the other packages run in parallel on disjoint files.
+
+| WP | Items | Files | After |
+| --- | --- | --- | --- |
+| R2-1 path | A5, A21 (path name, clock), B31, C32 (selector rules), B19/C37 (plan references in godoc) | every package that takes a repository path: `internal/app`, `internal/infra/gitrepo` (signatures), `internal/wire`, `internal/cli`, `pkg`, `bench`, `internal/archtest` | round 1 |
+| R2-2 sidecar | B5, C19, C20, C13 (statements), B22, C42 (store.go), A3 (read of one row), C37 (sidecar) | `internal/infra/sqliteindex`, `internal/infra/sqlitemaint` | round 1 |
+| R2-3 packs | C46, C33 (packread), B23 (packread), C42 (packread), B20 (packread) | `internal/infra/packread` | round 1 |
+| R2-4 adapters and tools | C21 (audit adapter), C43 (telemetry), C36, C35 (benchgate), C50 (release), C49 (encoder), B22 (txv3) | `internal/infra/{telemetry,txv3}`, `internal/buildinfo`, `tools` | round 1 |
+| R2-4b metrics | C36 (client_golang initialised in every process: the binary no longer links it; the scrape stays byte for byte) | `internal/infra/telemetry` | R2-4 |
+| R2-T0 test time | the git adapter's independent tests run in parallel, so a busy machine no longer pushes the package past go test's 10-minute limit | `internal/infra/gitrepo/*_test.go` | R2-3 |
+| R2-5a use-case contracts | A23, B17 (shared vocabulary), B6 (next transaction), A10 (history mode in the write), A12, B9, C28 (declared ports), A11, C31 (schema bytes, policy service), A13, B10, C48 (ports structs, codecs built once), A16 (sentinels), C14 (one id generator) | ports, types and constructors of `internal/app`, `internal/domain`, the store side of `internal/infra/gitrepo`, `internal/infra/{filesystem,ident}`, `internal/wire`, and their callers | R2-1..4 |
+| R2-5b roots and CLI ports | A22, B26 (roots only connect, query-explain use case), A3, C24 (SDK reads through the sidecar, index specs for both roots), A2, B7, C24 (index API), A9, B12 (contexts on I/O), B5 (fold), A19, B26, C40 (process struct, value receivers, forwarders), C29 (CLI ports) | `internal/wire`, `internal/cli`, `pkg`, the parts of `internal/infra/{sqliteindex,sqlitemaint,gitrepo}` and `internal/app/{index,integrity,repo}` these need, `internal/archtest` | R2-5a, R2-2 |
+| R2-6a git core | A8, B4, C9, A7, B11, C10, C2, C7, C26 (signing, push), B16, A6 (writers, names, hashes) | `internal/infra/gitrepo` but `sync*.go`, `internal/infra/backupfile` | R2-5b |
+| R2-8 SDK | B15, C22, C25, A20, C23, A4/C43 (SDK), A2/B7/C24 (watch loop), C50 (example) | `pkg/ledgerdbsdk` but `doc.go`, `sync.go` | R2-5b |
+| R2-9 CLI | C6, B14, C29, A14, C27, A4/B25/C43 (logger, streams), C45 (serve), B24, B23/C42 (CLI), B22 (CLI), C44 (CLI), C39 (CLI), C48 (scaffold), C21 (CLI), C38 | `internal/cli`, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-5b |
+| R2-10 use cases | C4, C44 (index), C13 (index), C15, C45, C47, C16, B7 (doctor), A16 (remedies), C17, C18, C48 (truncate), A14 (due policy), B28, B8, C28 (doc), C39 (doc), C38 (doc), B29 | `internal/app` | R2-5b |
+| R2-6b git performance | B3, C1, C3, C11, C12, C14, C13 (state walk), B2, C41, C45 (compaction) | `internal/infra/gitrepo` but `sync*.go`, `push.go` | R2-6a |
+| R2-7 sync | A1, B1, C30, A2/B7 (auto-sync), C5, C8, B13, C26 (sync), C45 (sync), C10 (fetch), C12 (fetch), C47 (sync), B19 (sync) | `internal/infra/gitrepo/sync*.go`, `push.go`, a new use case in `internal/app`, `internal/wire/remote.go`, `internal/cli/autosync.go`, `pkg/ledgerdbsdk/{doc,sync}.go` | R2-6a |
+| R2-11 git packages | A6 (split), B16, C41, C42 (gitrepo) | `internal/infra/gitrepo` | R2-6b, R2-7 |
+| R2-12 tests | A18, B30, B31, C33, C34, C35 (benchmarks), C50 (benchmarks), C51 | `*_test.go`, `bench`, `internal/testutil` | R2-11 |
+| R2-13 lint | B32, A17, B27, C44 (wrapping), A15 (rationales), B21/C39 (dead code no test pins), B18, B19, B20, C37, C38 (sweep) | `.golangci.yml` and what it reports | R2-12 |
+
+Refused, for the reasons recorded in `REVIEWS.md`: the parts of A4 and C23
+that add exported names to the SDK (its API is frozen); the part of C43 that
+drops a repository's handles when its last SDK client closes (clients made
+per operation rely on them); the `[]error` table of A19 (it brings back an
+init function measured in the peak memory of every CLI process); every part
+of A13, A15, A18, B21, B30, C34 and C39 that deletes a test; the exit-code
+changes of C44; the stderr warnings and opt-in flags of C49; the configured
+GitHub Enterprise host of C7.

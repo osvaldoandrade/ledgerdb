@@ -11,7 +11,14 @@ import (
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
-// scriptedWatchSync scripts the outcome of each sync call.
+// scriptedWatchSync scripts the outcome of each sync call, for runWatchLoop
+// to run without a repository or a sidecar: results[i] is the error of call
+// i (nil, or past the end, for a success), and changed makes every success
+// report changes.
+//
+// Concurrency: the loop calls sync on its goroutine while the test reads
+// count on its own; mu guards calls. results and changed are set before the
+// loop starts and only read afterwards.
 type scriptedWatchSync struct {
 	mu      sync.Mutex
 	calls   int
@@ -19,6 +26,9 @@ type scriptedWatchSync struct {
 	changed bool
 }
 
+// sync is the sync function of the loop under test: the context's error
+// once ctx has ended, else the error scripted for this call, else a result
+// with changes when changed is set and an empty one otherwise. Takes mu.
 func (f *scriptedWatchSync) sync(ctx context.Context) (indexapp.SyncResult, error) {
 	if err := ctx.Err(); err != nil {
 		return indexapp.SyncResult{}, err
@@ -36,12 +46,19 @@ func (f *scriptedWatchSync) sync(ctx context.Context) (indexapp.SyncResult, erro
 	return indexapp.SyncResult{Commits: 1, TxsApplied: 2, DocsUpserted: 1, Collections: 1, LastCommit: "c"}, nil
 }
 
+// count returns the number of sync calls made before the context ended.
+// Takes mu.
 func (f *scriptedWatchSync) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
 }
 
+// startScriptedWatchLoop runs runWatchLoop with cfg and sync on a goroutine
+// of its own, as StartIndexWatch does, and returns the watch's state and the
+// cancel of its context. When the test ends the loop is canceled and its end
+// awaited, so it never outlives the test; a test may cancel it earlier and
+// wait on done itself.
 func startScriptedWatchLoop(t *testing.T, cfg watchLoopConfig, sync func(context.Context) (indexapp.SyncResult, error)) (*watchState, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -54,8 +71,10 @@ func startScriptedWatchLoop(t *testing.T, cfg watchLoopConfig, sync func(context
 	return w, cancel
 }
 
-// Transient failures must not end the watch: they are reported without
-// blocking and the loop recovers once the sync succeeds again.
+// TestWatchLoopSurvivesTransientErrors checks that transient failures do not
+// end the watch: they are reported without blocking and the loop recovers
+// once the sync succeeds again, reporting a result. A watch that stopped at
+// the first unreachable remote would leave the sidecar behind for good.
 func TestWatchLoopSurvivesTransientErrors(t *testing.T) {
 	boom := errors.New("remote unreachable")
 	fake := &scriptedWatchSync{results: []error{boom, boom, boom}, changed: true}
@@ -82,7 +101,10 @@ func TestWatchLoopSurvivesTransientErrors(t *testing.T) {
 	}
 }
 
-// Errors nobody reads must not block the loop either.
+// TestWatchLoopNeverBlocksOnUnreadErrors checks that errors nobody reads do
+// not block the loop either: it keeps syncing while every sync fails, stops
+// promptly when canceled, keeps at most one unread error and closes the
+// channel.
 func TestWatchLoopNeverBlocksOnUnreadErrors(t *testing.T) {
 	boom := errors.New("always failing")
 	failures := make([]error, 1000)
@@ -111,6 +133,10 @@ func TestWatchLoopNeverBlocksOnUnreadErrors(t *testing.T) {
 	}
 }
 
+// TestWatchLoopCoalescesUnreadResults checks that results nobody reads are
+// merged into the one pending result instead of blocking the loop: counters
+// add up across syncs, LastCommit is the newest and Collections the largest
+// per-sync count, as WatchResults documents.
 func TestWatchLoopCoalescesUnreadResults(t *testing.T) {
 	fake := &scriptedWatchSync{changed: true}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, emit: true}, fake.sync)
@@ -136,6 +162,8 @@ func TestWatchLoopCoalescesUnreadResults(t *testing.T) {
 	}
 }
 
+// TestWatchLoopOnlyChangesSkipsEmptySyncs checks that with OnlyChanges a
+// watch whose syncs change nothing reports no result at all.
 func TestWatchLoopOnlyChangesSkipsEmptySyncs(t *testing.T) {
 	fake := &scriptedWatchSync{}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, emit: true, onlyChanges: true}, fake.sync)
@@ -153,7 +181,9 @@ func TestWatchLoopOnlyChangesSkipsEmptySyncs(t *testing.T) {
 	}
 }
 
-// A sync interrupted by cancellation is not a failure worth reporting.
+// TestWatchLoopDoesNotReportCancellation checks that a sync interrupted by
+// the cancellation of the watch is not reported on WatchErrors: stopping a
+// watch is not a failure worth reporting.
 func TestWatchLoopDoesNotReportCancellation(t *testing.T) {
 	var started atomic.Bool
 	release := make(chan struct{})
@@ -178,6 +208,10 @@ func TestWatchLoopDoesNotReportCancellation(t *testing.T) {
 	close(release)
 }
 
+// TestWatchRetryDelay pins the backoff of the watch after failures: the poll
+// interval after none or one, doubled per further failure up to the cap
+// (maxBackoff, here a minute), the cap for any larger count, and the
+// interval itself when it is longer than the cap.
 func TestWatchRetryDelay(t *testing.T) {
 	cfg := watchLoopConfig{interval: time.Second, maxBackoff: time.Minute}
 	want := []time.Duration{time.Second, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute}

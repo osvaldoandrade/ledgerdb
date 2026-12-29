@@ -1,31 +1,43 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
 
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
-// Doctor exit codes. They overlap the generic error codes on purpose (the
-// contract is "0 healthy, 1 warn, 2 critical"); a doctor that cannot inspect
-// the repository at all prints an error JSON on stderr instead of a report.
+// The exit codes of a doctor report. They overlap the generic error codes on
+// purpose (the contract is "0 healthy, 1 warn, 2 critical"); a doctor that
+// cannot inspect the repository at all prints an error JSON on stderr
+// instead of a report.
 const (
 	doctorExitWarn     = 1
 	doctorExitCritical = 2
 )
 
-func init() {
-	registerCommand("", newDoctorCmd)
-}
-
+// newDoctorCmd builds `doctor`, which grades the health of the repository
+// (doctorapp.Service.Diagnose) without changing it, prints the report
+// (writeDoctorReport) and exits with the code of its worst check.
+//
+// Errors: an exitStatusError of code doctorExitWarn or doctorExitCritical
+// once the report is printed, which the executor turns into the exit code
+// without printing anything else; those of Diagnose when the repository
+// cannot be inspected at all (domain.ErrRepoPathRequired for a blank
+// --repo, exit 2; the inspector's, exit 1), with no report.
+// Concurrency: see RootOptions.
+// Why its own pre-run (bind): doctor diagnoses a db.yaml that is damaged or
+// missing, so it resolves --repo but must not load the manifest as the
+// root's pre-run does.
+// Why the help text is built at run time: it prints the thresholds of the
+// doctor package, so they cannot drift apart.
+//
+// Time: O(k) | Space: O(k) for the command, where k is the number of checks
+// and lock files reported, plus the diagnosis.
 func newDoctorCmd(opts *RootOptions) *cobra.Command {
-	var dbPath string
+	var f doctorapp.Options
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Report repository health (exit 0 ok, 1 warn, 2 critical)",
@@ -33,8 +45,8 @@ func newDoctorCmd(opts *RootOptions) *cobra.Command {
 
   main_ref           refs/heads/main readable and pointing to a commit
   manifest           db.yaml present and consistent with the documents tree
-  loose_objects      warn >= ` + fmt.Sprint(doctorapp.LooseObjectsWarn) + `, critical >= ` + fmt.Sprint(doctorapp.LooseObjectsCritical) + ` (run "ledgerdb maintenance run")
-  packs              warn >= ` + fmt.Sprint(doctorapp.PacksWarn) + `, critical >= ` + fmt.Sprint(doctorapp.PacksCritical) + ` pack files
+  loose_objects      warn >= ` + strconv.Itoa(doctorapp.LooseObjectsWarn) + `, critical >= ` + strconv.Itoa(doctorapp.LooseObjectsCritical) + ` (run "ledgerdb maintenance run")
+  packs              warn >= ` + strconv.Itoa(doctorapp.PacksWarn) + `, critical >= ` + strconv.Itoa(doctorapp.PacksCritical) + ` pack files
   stale_locks        git *.lock files older than 30s (crashed git processes)
   gc_auto            gc.auto must be 0 so git never gcs concurrently with writers
   remote             ahead/behind refs/remotes/origin/main
@@ -45,10 +57,9 @@ The report status is the worst check status. Exit code: 0 ok, 1 warn,
 2 critical. When the repository cannot be inspected at all, an error is
 printed on stderr (JSON with --json) and the usual error exit code is used.`,
 		Args:              noArgs,
-		PersistentPreRunE: preRunWithoutManifest(opts),
+		PersistentPreRunE: opts.bind,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := doctorapp.NewService(gitrepo.NewInspector(), sqlitemaint.New(), platform.RealClock{})
-			report, err := service.Diagnose(cmd.Context(), opts.RepoPath, doctorapp.Options{DBPath: dbPath})
+			report, err := opts.deps.Maintenance.DoctorService(opts.Config).Diagnose(cmd.Context(), f)
 			if err != nil {
 				return err
 			}
@@ -64,22 +75,31 @@ printed on stderr (JSON with --json) and the usual error exit code is used.`,
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&dbPath, "db", "", "Path to the SQLite index sidecar (enables the sidecar lag check)")
+	cmd.Flags().StringVar(&f.DBPath, "db", "", "Path to the SQLite index sidecar (enables the sidecar lag check)")
 	return cmd
 }
 
+// doctorCheckOutput is one graded check in the JSON of doctor.
 type doctorCheckOutput struct {
 	Name    string `json:"name"`
 	Status  string `json:"status"`
 	Message string `json:"message"`
 }
 
+// doctorMainOutput is what doctor found of refs/heads/main.
+//
+// Invariants: converted from doctorapp.MainFacts, whose fields it has in
+// their order.
 type doctorMainOutput struct {
 	Exists bool   `json:"exists"`
 	Hash   string `json:"hash,omitempty"`
 	Error  string `json:"error,omitempty"`
 }
 
+// doctorFormatOutput is the format doctor detected from the documents.
+//
+// Invariants: converted from doctorapp.FormatFacts, whose fields it has in
+// their order.
 type doctorFormatOutput struct {
 	Found       bool   `json:"found"`
 	Layout      string `json:"layout,omitempty"`
@@ -87,6 +107,8 @@ type doctorFormatOutput struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// doctorManifestOutput is what doctor found of db.yaml, and the format of
+// the documents it is compared with.
 type doctorManifestOutput struct {
 	Present     bool               `json:"present"`
 	Layout      string             `json:"layout,omitempty"`
@@ -97,17 +119,26 @@ type doctorManifestOutput struct {
 	Consistent *bool `json:"consistent,omitempty"`
 }
 
+// doctorLockOutput is one stale git lock file, its age in whole seconds.
 type doctorLockOutput struct {
 	Path       string `json:"path"`
 	AgeSeconds int64  `json:"age_seconds"`
 }
 
+// doctorGCAutoOutput is the gc.auto setting doctor read.
+//
+// Invariants: converted from doctorapp.GCAutoFacts, whose fields it has in
+// their order.
 type doctorGCAutoOutput struct {
 	Set   bool   `json:"set"`
 	Value string `json:"value,omitempty"`
 	Error string `json:"error,omitempty"`
 }
 
+// doctorRemoteOutput compares main with its remote tracking ref.
+//
+// Invariants: converted from doctorapp.RemoteFacts, whose fields it has in
+// their order.
 type doctorRemoteOutput struct {
 	TrackingRef  string `json:"tracking_ref"`
 	Present      bool   `json:"present"`
@@ -118,6 +149,11 @@ type doctorRemoteOutput struct {
 	Error        string `json:"error,omitempty"`
 }
 
+// doctorSidecarOutput is the lag of the index sidecar behind main (-1 when
+// it could not be measured).
+//
+// Invariants: converted from doctorapp.SidecarFacts, whose fields it has in
+// their order.
 type doctorSidecarOutput struct {
 	Path          string `json:"path"`
 	Exists        bool   `json:"exists"`
@@ -126,6 +162,9 @@ type doctorSidecarOutput struct {
 	Error         string `json:"error,omitempty"`
 }
 
+// doctorMaintenanceOutput is the record of the last `maintenance run`, the
+// times in UTC; every field is absent when maintenance never ran, and Error
+// is set when the record cannot be read.
 type doctorMaintenanceOutput struct {
 	LastRunAt     *time.Time `json:"last_run_at,omitempty"`
 	LastStatus    string     `json:"last_status,omitempty"`
@@ -135,6 +174,11 @@ type doctorMaintenanceOutput struct {
 	Error         string     `json:"error,omitempty"`
 }
 
+// doctorOutput is the JSON of doctor: the worst status, the checks in their
+// fixed order and the facts each check graded.
+//
+// Invariants: Checks and StaleLocks are never nil, so none prints []; Sidecar
+// is absent without --db.
 type doctorOutput struct {
 	Status      string                  `json:"status"`
 	Repo        string                  `json:"repo"`
@@ -150,12 +194,20 @@ type doctorOutput struct {
 	Maintenance doctorMaintenanceOutput `json:"maintenance"`
 }
 
+// toDoctorOutput returns the JSON form of report, every time in UTC.
+//
+// Guarantees: manifest.consistent is set only when db.yaml is present and
+// valid and the documents settle a format, and then says whether both name
+// the same layout and history mode.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(k) | Space: O(k), where k is the number of checks and lock files.
 func toDoctorOutput(report doctorapp.Report) doctorOutput {
 	payload := doctorOutput{
 		Status:    string(report.Status),
 		Repo:      report.RepoPath,
 		CheckedAt: report.CheckedAt.UTC(),
-		Checks:    make([]doctorCheckOutput, 0, len(report.Checks)),
+		Checks:    make([]doctorCheckOutput, len(report.Checks)),
 		Main:      doctorMainOutput(report.Main),
 		Manifest: doctorManifestOutput{
 			Present:     report.Manifest.Present,
@@ -164,38 +216,25 @@ func toDoctorOutput(report doctorapp.Report) doctorOutput {
 			Error:       report.Manifest.Error,
 			Detected:    doctorFormatOutput(report.Format),
 		},
-		Objects:    toObjectStatsOutput(report.Objects),
-		StaleLocks: make([]doctorLockOutput, 0, len(report.StaleLocks)),
-		GCAuto:     doctorGCAutoOutput(report.GCAuto),
-		Remote: doctorRemoteOutput{
-			TrackingRef:  report.Remote.TrackingRef,
-			Present:      report.Remote.Present,
-			Hash:         report.Remote.Hash,
-			Ahead:        report.Remote.Ahead,
-			Behind:       report.Remote.Behind,
-			LocalMissing: report.Remote.LocalMissing,
-			Error:        report.Remote.Error,
-		},
+		Objects:     objectStatsOutput(report.Objects),
+		StaleLocks:  make([]doctorLockOutput, len(report.StaleLocks)),
+		GCAuto:      doctorGCAutoOutput(report.GCAuto),
+		Remote:      doctorRemoteOutput(report.Remote),
 		Maintenance: doctorMaintenanceOutput{Error: report.MaintenanceError},
 	}
-	for _, check := range report.Checks {
-		payload.Checks = append(payload.Checks, doctorCheckOutput{Name: check.Name, Status: string(check.Status), Message: check.Message})
+	for i, check := range report.Checks {
+		payload.Checks[i] = doctorCheckOutput{Name: check.Name, Status: string(check.Status), Message: check.Message}
 	}
 	if report.Manifest.Present && report.Manifest.Error == "" && report.Format.Found {
 		consistent := report.Manifest.Layout == report.Format.Layout && report.Manifest.HistoryMode == report.Format.HistoryMode
 		payload.Manifest.Consistent = &consistent
 	}
-	for _, lock := range report.StaleLocks {
-		payload.StaleLocks = append(payload.StaleLocks, doctorLockOutput{Path: lock.Path, AgeSeconds: int64(lock.Age / time.Second)})
+	for i, lock := range report.StaleLocks {
+		payload.StaleLocks[i] = doctorLockOutput{Path: lock.Path, AgeSeconds: int64(lock.Age / time.Second)}
 	}
 	if report.Sidecar != nil {
-		payload.Sidecar = &doctorSidecarOutput{
-			Path:          report.Sidecar.Path,
-			Exists:        report.Sidecar.Exists,
-			LastCommit:    report.Sidecar.LastCommit,
-			BehindCommits: report.Sidecar.BehindCommits,
-			Error:         report.Sidecar.Error,
-		}
+		sidecar := doctorSidecarOutput(*report.Sidecar)
+		payload.Sidecar = &sidecar
 	}
 	if record := report.Maintenance; record != nil {
 		finished := record.FinishedAt.UTC()
@@ -211,14 +250,21 @@ func toDoctorOutput(report doctorapp.Report) doctorOutput {
 	return payload
 }
 
+// writeDoctorReport prints report on the stdout of cmd: doctorOutput with
+// asJSON, else a status line with the repository and one line per check,
+// each status padded to eight columns and styled by its grade.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(k) | Space: O(k) with asJSON, O(1) without, where k is the number
+// of checks and lock files.
 func writeDoctorReport(cmd *cobra.Command, report doctorapp.Report, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(toDoctorOutput(report))
+		return writeJSON(out, toDoctorOutput(report))
 	}
-	ui := newRenderer(out, asJSON)
+	ui := newRenderer(out, false)
 	paint := func(status doctorapp.Status) string {
 		label := fmt.Sprintf("%-8s", status)
 		switch status {
@@ -226,9 +272,8 @@ func writeDoctorReport(cmd *cobra.Command, report doctorapp.Report, asJSON bool)
 			return ui.err(label)
 		case doctorapp.StatusWarn:
 			return ui.warn(label)
-		default:
-			return ui.ok(label)
 		}
+		return ui.ok(label)
 	}
 	if _, err := fmt.Fprintf(out, "%s %s (%s)\n", ui.key("Status:"), paint(report.Status), report.RepoPath); err != nil {
 		return err

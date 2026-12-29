@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	_ "embed"
 	"fmt"
 	"io"
@@ -14,13 +15,16 @@ import (
 	"github.com/spf13/pflag"
 )
 
+// pageTemplate is the page around the generated parts: a text/template
+// whose fields are those of pageData. Read-only.
+//
 //go:embed reference.md.tmpl
 var pageTemplate string
 
 // flagEnvironment names the environment variable that sets the default of a
 // global flag. TestGlobalFlagEnvironment checks every entry against the
 // command tree, and TestEveryEnvironmentVariableIsDocumented checks that no
-// variable the code reads is missing from the page.
+// variable the code reads is missing from the page. Read-only.
 var flagEnvironment = map[string]string{
 	"durability": "LEDGERDB_DURABILITY",
 	"log-format": "LEDGERDB_LOG_FORMAT",
@@ -33,6 +37,13 @@ var flagEnvironment = map[string]string{
 // commandTree returns the CLI's command tree with the defaults a user gets
 // from a clean environment: LEDGERDB_* variables would otherwise leak into the
 // flag defaults on the page.
+//
+// Guarantees: every LEDGERDB_* variable of the process is unset, for good;
+// the tree is built with the zero cli.Deps, which building calls nothing of.
+// Concurrency: not safe while another goroutine reads the environment.
+//
+// Time: O(e + n) | Space: O(n), where e is the number of environment
+// variables and n the number of commands.
 func commandTree() *cobra.Command {
 	for _, kv := range os.Environ() {
 		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "LEDGERDB_") {
@@ -46,6 +57,10 @@ func commandTree() *cobra.Command {
 	return root
 }
 
+// pageData fills the fields of pageTemplate: the version the page
+// documents, the three generated parts (the table of global flags, the
+// index of commands and their sections), and the exit codes and error kinds
+// of the CLI, which the template names rather than repeats.
 type pageData struct {
 	Version     string
 	GlobalFlags string
@@ -55,10 +70,21 @@ type pageData struct {
 	Kind        errorKinds
 }
 
+// exitCodes are the exit codes of the CLI by meaning (cli.Exit*).
 type exitCodes struct{ Internal, Invalid, NotFound, Conflict int }
 
+// errorKinds are the "kind" values of the JSON errors of the CLI, by meaning
+// (cli.Kind*).
 type errorKinds struct{ Internal, Validation, NotFound, Conflict string }
 
+// render writes to w the page that documents the command tree of root as
+// release version.
+//
+// Errors: "parse page template: <cause>"; those of executing the template,
+// which fails on a field pageData lacks (missingkey=error), and of w.
+// Concurrency: one goroutine; it builds a renderer of its own.
+//
+// Time: O(P) | Space: O(P), where P is the size of the page.
 func render(w io.Writer, root *cobra.Command, version string) error {
 	tmpl, err := template.New("page").Option("missingkey=error").Parse(pageTemplate)
 	if err != nil {
@@ -82,6 +108,9 @@ func render(w io.Writer, root *cobra.Command, version string) error {
 
 // availableCommands lists every command `--help` shows, depth first, in
 // cobra's order (sorted by name), without the root itself.
+//
+// Time: O(n) | Space: O(n + d), where n is the number of commands of the
+// tree and d its depth, that of the recursion.
 func availableCommands(root *cobra.Command) []*cobra.Command {
 	var out []*cobra.Command
 	var walk func(*cobra.Command)
@@ -99,6 +128,8 @@ func availableCommands(root *cobra.Command) []*cobra.Command {
 }
 
 // depth is the number of command names below the root ("doc put" is 2).
+//
+// Time: O(d) | Space: O(1), where d is the result.
 func depth(c *cobra.Command) int {
 	n := 0
 	for p := c; p.HasParent(); p = p.Parent() {
@@ -107,7 +138,10 @@ func depth(c *cobra.Command) int {
 	return n
 }
 
-// sentence ends a one-line summary with a period, for use as a paragraph.
+// sentence ends a one-line summary with a period, for use as a paragraph,
+// unless it already ends with a mark that closes a sentence or a colon.
+//
+// Time: O(n) | Space: O(n), where n is len(s).
 func sentence(s string) string {
 	if s == "" || strings.ContainsAny(s[len(s)-1:], ".!?:") {
 		return s
@@ -116,17 +150,29 @@ func sentence(s string) string {
 }
 
 // anchor is the id GitHub gives a heading whose text is the command path.
+//
+// Time: O(n) | Space: O(n), where n is the length of the path.
 func anchor(c *cobra.Command) string {
 	return strings.ReplaceAll(strings.ToLower(c.CommandPath()), " ", "-")
 }
 
+// renderer turns the help texts and flags of one command tree into
+// Markdown.
+//
+// Invariants: built by newRenderer and never changed after.
+// Concurrency: read-only once built; render uses it from one goroutine.
 type renderer struct {
+	// root is the root of the tree, whose persistent flags are the global
+	// flags.
 	root *cobra.Command
 	// commandWords are the first words of a quoted string in help text that
 	// is a command line: ledgerdb and the top-level commands.
 	commandWords map[string]bool
 }
 
+// newRenderer returns the renderer of the tree of root.
+//
+// Time: O(t) | Space: O(t), where t is the number of top-level commands.
 func newRenderer(root *cobra.Command) *renderer {
 	words := map[string]bool{root.Name(): true}
 	for _, c := range root.Commands() {
@@ -135,16 +181,26 @@ func newRenderer(root *cobra.Command) *renderer {
 	return &renderer{root: root, commandWords: words}
 }
 
+// commandLink renders text as inline code that links to the section of c.
+//
+// Time: O(n) | Space: O(n), where n is the length of text and of the path
+// of c.
 func (r *renderer) commandLink(c *cobra.Command, text string) string {
 	return "[" + codeSpan(text) + "](#" + anchor(c) + ")"
 }
 
 // cellCode renders s as inline code inside a table cell, where GFM splits
 // cells on every unescaped pipe, code spans included.
+//
+// Time: O(n) | Space: O(n), where n is len(s).
 func cellCode(s string) string {
 	return codeSpan(strings.ReplaceAll(s, "|", `\|`))
 }
 
+// commandIndex renders the table of commands: a link to the section of each
+// one and its summary, in the order of commands.
+//
+// Time: O(I) | Space: O(I), where I is the size of the table.
 func (r *renderer) commandIndex(commands []*cobra.Command) string {
 	var b strings.Builder
 	b.WriteString("| Command | Description |\n|---|---|\n")
@@ -154,28 +210,31 @@ func (r *renderer) commandIndex(commands []*cobra.Command) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+// commandSections renders the section of every command, in the order of
+// commands.
+//
+// Time: O(S) | Space: O(S), where S is the size of the sections.
 func (r *renderer) commandSections(commands []*cobra.Command) string {
-	sections := make([]string, 0, len(commands))
-	for _, c := range commands {
-		sections = append(sections, r.commandSection(c))
+	sections := make([]string, len(commands))
+	for i, c := range commands {
+		sections[i] = r.commandSection(c)
 	}
 	return strings.Join(sections, "\n\n")
 }
 
+// commandSection renders the section of c: a heading at the level of its
+// depth (at most 6), then each part c has, in this order: its description
+// (the long help, else the summary), its usage lines, aliases, examples, own
+// flags, the flags it inherits below the root, and its subcommands.
+//
+// Time: O(s) | Space: O(s), where s is the size of the section.
 func (r *renderer) commandSection(c *cobra.Command) string {
 	// cobra merges the parents' persistent flags into a command when it runs;
 	// merge them now so that UseLine shows "[flags]" as `--help` does.
 	inherited := r.inheritedBelowRoot(c)
 
-	var parts []string
-	level := min(depth(c)+2, 6)
-	parts = append(parts, strings.Repeat("#", level)+" "+codeSpan(c.CommandPath()))
-
-	description := strings.TrimSpace(c.Long)
-	if description == "" {
-		description = sentence(strings.TrimSpace(c.Short))
-	}
-	if description != "" {
+	parts := []string{strings.Repeat("#", min(depth(c)+2, 6)) + " " + codeSpan(c.CommandPath())}
+	if description := cmp.Or(strings.TrimSpace(c.Long), sentence(strings.TrimSpace(c.Short))); description != "" {
 		parts = append(parts, r.textBlocks(description))
 	}
 
@@ -222,6 +281,8 @@ func (r *renderer) commandSection(c *cobra.Command) string {
 // inheritedBelowRoot returns the flags c inherits from the commands between
 // the root and c. The root's own persistent flags are the global flags, listed
 // once at the top of the page.
+//
+// Time: O(f) | Space: O(f), where f is the number of flags c inherits.
 func (r *renderer) inheritedBelowRoot(c *cobra.Command) *pflag.FlagSet {
 	out := pflag.NewFlagSet(c.Name(), pflag.ContinueOnError)
 	c.InheritedFlags().VisitAll(func(f *pflag.Flag) {
@@ -233,7 +294,11 @@ func (r *renderer) inheritedBelowRoot(c *cobra.Command) *pflag.FlagSet {
 }
 
 // flagTable renders the visible flags of fs sorted by name, or nothing when
-// there are none.
+// there are none: name, shorthand and value name, the environment variable
+// with withEnvironment, the default when it is not a zero value, and the
+// usage, marked "(required)" when cobra requires the flag.
+//
+// Time: O(T) | Space: O(T), where T is the size of the table.
 func (r *renderer) flagTable(fs *pflag.FlagSet, withEnvironment bool) string {
 	var rows []string
 	fs.VisitAll(func(f *pflag.Flag) {
@@ -282,6 +347,8 @@ func isRequired(f *pflag.Flag) bool {
 	return len(values) > 0 && values[0] == "true"
 }
 
+// isZeroDefault reports a default that `--help` does not show either: the
+// zero value of the flag's type as pflag prints it.
 func isZeroDefault(f *pflag.Flag) bool {
 	switch f.DefValue {
 	case "", "false", "0", "0s", "[]", "map[]":
@@ -298,6 +365,8 @@ func isZeroDefault(f *pflag.Flag) bool {
 //   - other indented lines (aligned tables, numbered steps, examples) keep
 //     their layout in a text block;
 //   - a Markdown heading becomes a bold line.
+//
+// Time: O(n) | Space: O(n), where n is len(text).
 func (r *renderer) textBlocks(text string) string {
 	var out, paragraph, indented, items []string
 	flush := func() {
@@ -346,7 +415,10 @@ func (r *renderer) textBlocks(text string) string {
 	return strings.Join(out, "\n\n")
 }
 
-// dedent removes the indentation the non-blank lines have in common.
+// dedent removes the indentation the non-blank lines have in common, and
+// the spaces that end each line.
+//
+// Time: O(n) | Space: O(n), where n is the size of lines.
 func dedent(lines []string) string {
 	indent := -1
 	for _, line := range lines {
@@ -369,12 +441,18 @@ func dedent(lines []string) string {
 }
 
 // fence wraps text in a fenced block longer than any backtick run inside it.
+//
+// Time: O(n) | Space: O(n), where n is len(text).
 func fence(text string) string {
 	marker := strings.Repeat("`", max(3, longestRun(text, '`')+1))
 	return marker + "text\n" + text + "\n" + marker
 }
 
-// codeSpan renders s as inline code.
+// codeSpan renders s as inline code, delimited by one backtick more than
+// the longest run inside it, and padded with a space when s starts or ends
+// with a backtick, as CommonMark requires.
+//
+// Time: O(n) | Space: O(n), where n is len(s).
 func codeSpan(s string) string {
 	marker := strings.Repeat("`", longestRun(s, '`')+1)
 	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
@@ -383,6 +461,9 @@ func codeSpan(s string) string {
 	return marker + s + marker
 }
 
+// longestRun returns the length of the longest run of r in s.
+//
+// Time: O(n) | Space: O(1), where n is len(s).
 func longestRun(s string, r rune) int {
 	longest, run := 0, 0
 	for _, c := range s {
@@ -398,11 +479,15 @@ func longestRun(s string, r rune) int {
 
 // codeLike matches the parts of help text that may be rendered as inline
 // code: a quoted string (code only when it is a command line) or a flag.
+// Read-only.
 var codeLike = regexp.MustCompile(`"[^"\n]*"|--[a-z][a-z0-9-]*(?:=[^\s,;:)"]+)?`)
 
 // inline renders one line of help text as Markdown. Flags and quoted command
 // lines become inline code, and everything else is escaped, so that text such
-// as <commit> or *.lock is shown as written.
+// as <commit> or *.lock is shown as written. inTable escapes the pipes of
+// code spans too, for a table cell.
+//
+// Time: O(n) | Space: O(n), where n is len(text).
 func (r *renderer) inline(text string, inTable bool) string {
 	code := codeSpan
 	if inTable {
@@ -427,21 +512,33 @@ func (r *renderer) inline(text string, inTable bool) string {
 	return b.String()
 }
 
+// isCommandLine reports whether s, a quoted string of help text, starts with
+// ledgerdb or a top-level command.
+//
+// Time: O(n) | Space: O(1), where n is len(s).
 func (r *renderer) isCommandLine(s string) bool {
 	first, _, _ := strings.Cut(s, " ")
 	return r.commandWords[first]
 }
 
 // cell renders help text for a table cell, on one line.
+//
+// Time: O(n) | Space: O(n), where n is len(text).
 func (r *renderer) cell(text string) string {
 	return r.inline(strings.Join(strings.Fields(text), " "), true)
 }
 
+// markdownEscaper escapes the characters that would make plain text
+// Markdown: emphasis, code, links, HTML and table pipes. Read-only; a
+// Replacer is safe for concurrent use.
 var markdownEscaper = strings.NewReplacer(
 	`\`, `\\`, "`", "\\`", `*`, `\*`, `_`, `\_`, `<`, `\<`, `>`, `\>`,
 	`[`, `\[`, `]`, `\]`, `|`, `\|`,
 )
 
+// escape renders s as Markdown text that shows as written.
+//
+// Time: O(n) | Space: O(n), where n is len(s).
 func escape(s string) string {
 	return markdownEscaper.Replace(s)
 }

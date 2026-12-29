@@ -1,12 +1,9 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 
-	"github.com/go-git/go-git/v5/storage"
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
@@ -14,15 +11,20 @@ import (
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
+// ErrorKind names the class of a failure: the "kind" of the error JSON and
+// the text prefix "Error (<kind>)". The CLI reference lists the kinds and the
+// SDKs that drive the CLI match them, so their texts never change.
 type ErrorKind string
 
+// The kinds of failure: a fault of LedgerDB or of what it runs on (the file
+// system, git, a remote), a mistake of the caller, something that does not
+// exist, and a state of the repository that stops the operation (a concurrent
+// writer, a sync conflict, a broken chain).
 const (
 	KindInternal   ErrorKind = "internal"
 	KindValidation ErrorKind = "validation"
@@ -30,6 +32,9 @@ const (
 	KindConflict   ErrorKind = "conflict"
 )
 
+// The exit codes of a failure, one per kind; the CLI reference documents
+// them. doctor reuses 1 and 2 for its warn and critical reports
+// (exitStatusError).
 const (
 	ExitInternal = 1
 	ExitInvalid  = 2
@@ -37,11 +42,25 @@ const (
 	ExitConflict = 4
 )
 
+// ExitError is a failure as the CLI reports it: its exit code, its kind, the
+// message printed, and what the error JSON adds. A command returns one to
+// choose its exit code and kind itself; NormalizeError makes one of any other
+// error.
+//
+// Invariants: a Code of 0 is read as ExitInternal by NormalizeError, and
+// writeCLIError writes nothing for it. It has no Unwrap, so errors.Is does
+// not match Err through it: an ExitError is reported by its own fields,
+// whatever it wraps.
 type ExitError struct {
-	Code    int
-	Kind    ErrorKind
+	// Code is the exit code of the process.
+	Code int
+	// Kind is "" only for an error a command built without one: its text
+	// line then starts with "Error" alone.
+	Kind ErrorKind
+	// Message, when set, is printed instead of the text of Err.
 	Message string
-	Err     error
+	// Err is the failure, whose text is the message otherwise.
+	Err error
 	// Retryable reports that running the same command again can succeed
 	// without changing anything: lock contention or a ref that moved under a
 	// concurrent writer. Conflicts that need a decision are not retryable.
@@ -51,13 +70,133 @@ type ExitError struct {
 	Details any
 }
 
+// Error returns the message the CLI prints for e (see errorMessage).
 func (e ExitError) Error() string {
 	return errorMessage(e)
 }
 
+// errorClass is how the CLI reports the errors that match one of a group of
+// sentinels: the exit code, the kind, whether running the same command again
+// can succeed, and, for sync conflicts, the structured details of the error
+// JSON.
+//
+// Invariants: sentinels holds the addresses of package-level sentinel
+// errors, which their packages never reassign.
+type errorClass struct {
+	code      int
+	kind      ErrorKind
+	retryable bool
+	details   func(error) any // nil: the error JSON has no "details"
+	sentinels []*error
+}
+
+// errorClasses classifies errors by the sentinels of the domain, of the use
+// cases and of the CLI itself, in order: the first class with a sentinel
+// that errors.Is matches decides, so an error that wraps two sentinels gets
+// the class listed first.
+//
+// Invariants: never written.
+// Why only sentinels: the adapters wrap their failures so that errors.Is
+// matches a domain error (a lost compare-and-swap on a ref matches
+// domain.ErrRefChanged, invalid SQL domain.ErrInvalidSQL), so the driving
+// adapter never names the errors of a driven one.
+// Why it holds the addresses of the sentinels and not their values: an
+// address is known when the program is linked, so the linker writes the
+// whole table into the binary and nothing runs for it at start-up. Values
+// would be copied by an init function that reads the sentinels of a dozen
+// packages on every run, failing or not, which raised the peak memory of
+// one-shot commands. The values are read when an error is classified, after
+// every package has initialized its sentinels.
+var errorClasses = []errorClass{
+	{code: ExitNotFound, kind: KindNotFound, sentinels: []*error{
+		&docapp.ErrDocNotFound,
+		&docapp.ErrDocDeleted,
+		&docapp.ErrTxNotFound,
+		&inspectapp.ErrBlobNotFound,
+	}},
+	{code: ExitConflict, kind: KindConflict, retryable: true, sentinels: []*error{
+		&domain.ErrHeadChanged,
+		&domain.ErrRemoteChanged,
+		&domain.ErrRefChanged,
+		&domain.ErrRepoBusy,
+	}},
+	{code: ExitConflict, kind: KindConflict, details: syncConflictDetails, sentinels: []*error{
+		&domain.ErrSyncConflict,
+	}},
+	{code: ExitConflict, kind: KindConflict, sentinels: []*error{
+		&indexapp.ErrCommitNotFound,
+		&indexapp.ErrMissingDocument,
+		&drapp.ErrIntegrityFailed,
+	}},
+	{code: ExitInvalid, kind: KindValidation, sentinels: []*error{
+		&domain.ErrRepoPathRequired,
+		&repoapp.ErrRepoURLRequired,
+		&repoapp.ErrClonePathRequired,
+		&collectionapp.ErrCollectionRequired,
+		&collectionapp.ErrSchemaPathRequired,
+		&collectionapp.ErrInvalidCollectionName,
+		&collectionapp.ErrSchemaInvalidJSON,
+		&docapp.ErrCollectionRequired,
+		&docapp.ErrInvalidCollection,
+		&docapp.ErrDocIDRequired,
+		&docapp.ErrPayloadRequired,
+		&docapp.ErrTxReferenceRequired,
+		&docapp.ErrTxReferenceAmbiguous,
+		&inspectapp.ErrHashRequired,
+		&inspectapp.ErrInvalidHash,
+		&maintenanceapp.ErrInvalidThreshold,
+		&maintenanceapp.ErrInvalidMax,
+		&indexapp.ErrMergeCommitUnsupported,
+		&indexapp.ErrPatchUnsupported,
+		&indexapp.ErrInvalidInterval,
+		&indexapp.ErrInvalidJitter,
+		&statsapp.ErrRefRequired,
+		&statsapp.ErrInvalidLimit,
+		&domain.ErrTxIDRequired,
+		&domain.ErrTimestampRequired,
+		&domain.ErrCollectionRequired,
+		&domain.ErrDocIDRequired,
+		&domain.ErrInvalidOp,
+		&domain.ErrMissingPayload,
+		&domain.ErrUnexpectedPayload,
+		&domain.ErrMultiplePayloads,
+		&migrateapp.ErrInvalidMigrationName,
+		&migrateapp.ErrTargetNotFound,
+		&migrateapp.ErrAppliedMissing,
+		&ErrScaffoldFileExists,
+		&ErrInvalidScaffoldName,
+		&drapp.ErrInvalidBackup,
+		&drapp.ErrTruncateThresholdRequired,
+		&drapp.ErrTruncateConfirmation,
+		&drapp.ErrInvalidThreshold,
+		&domain.ErrInvalidConflictPolicy,
+		&docapp.ErrSchemaViolation,
+		&docapp.ErrInvalidJSON,
+		&docapp.ErrInvalidPatch,
+		&domain.ErrInvalidDurability,
+		&domain.ErrInvalidPrune,
+		&domain.ErrFormatAmbiguous,
+		&drapp.ErrSidecarPathRequired,
+		&domain.ErrInvalidSQL,
+	}},
+}
+
+// NormalizeError returns how the CLI reports err: the ExitError err is or
+// wraps (with a Code of 0 read as ExitInternal), else the class of the first
+// sentinel of errorClasses that err matches, else a validation error for an
+// invocation mistake (isUsageError), else an internal error. The zero
+// ExitError, with Code 0, stands for a nil err.
+//
+// Guarantees: the result of a classified error has Err set to err itself, so
+// its message is err's text.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(s·w) | Space: O(1), plus the details of a sync conflict, where s is
+// the number of sentinels of the table and w the depth of err's wrapping,
+// which each errors.Is walks.
 func NormalizeError(err error) ExitError {
 	if err == nil {
-		return ExitError{Code: 0}
+		return ExitError{}
 	}
 	var exitErr ExitError
 	if errors.As(err, &exitErr) {
@@ -66,94 +205,63 @@ func NormalizeError(err error) ExitError {
 		}
 		return exitErr
 	}
-
-	switch {
-	case errors.Is(err, docapp.ErrDocNotFound),
-		errors.Is(err, docapp.ErrDocDeleted),
-		errors.Is(err, docapp.ErrTxNotFound),
-		errors.Is(err, inspectapp.ErrBlobNotFound):
-		return ExitError{Code: ExitNotFound, Kind: KindNotFound, Err: err}
-	case errors.Is(err, domain.ErrHeadChanged),
-		errors.Is(err, domain.ErrRemoteChanged),
-		errors.Is(err, storage.ErrReferenceHasChanged),
-		errors.Is(err, gitrepo.ErrRepoBusy):
-		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err, Retryable: true}
-	case errors.Is(err, domain.ErrSyncConflict):
-		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err, Details: syncConflictDetails(err)}
-	case errors.Is(err, indexapp.ErrCommitNotFound),
-		errors.Is(err, indexapp.ErrMissingDocument),
-		errors.Is(err, drapp.ErrIntegrityFailed):
-		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err}
-	case errors.Is(err, paths.ErrRepoPathRequired),
-		errors.Is(err, repoapp.ErrRepoURLRequired),
-		errors.Is(err, repoapp.ErrClonePathRequired),
-		errors.Is(err, collectionapp.ErrCollectionRequired),
-		errors.Is(err, collectionapp.ErrSchemaPathRequired),
-		errors.Is(err, collectionapp.ErrInvalidCollectionName),
-		errors.Is(err, collectionapp.ErrSchemaInvalidJSON),
-		errors.Is(err, docapp.ErrCollectionRequired),
-		errors.Is(err, docapp.ErrInvalidCollection),
-		errors.Is(err, docapp.ErrDocIDRequired),
-		errors.Is(err, docapp.ErrPayloadRequired),
-		errors.Is(err, docapp.ErrTxReferenceRequired),
-		errors.Is(err, docapp.ErrTxReferenceAmbiguous),
-		errors.Is(err, inspectapp.ErrHashRequired),
-		errors.Is(err, inspectapp.ErrInvalidHash),
-		errors.Is(err, maintenanceapp.ErrInvalidThreshold),
-		errors.Is(err, maintenanceapp.ErrInvalidMax),
-		errors.Is(err, indexapp.ErrMergeCommitUnsupported),
-		errors.Is(err, indexapp.ErrPatchUnsupported),
-		errors.Is(err, indexapp.ErrInvalidInterval),
-		errors.Is(err, indexapp.ErrInvalidJitter),
-		errors.Is(err, statsapp.ErrRefRequired),
-		errors.Is(err, statsapp.ErrInvalidLimit),
-		errors.Is(err, domain.ErrTxIDRequired),
-		errors.Is(err, domain.ErrTimestampRequired),
-		errors.Is(err, domain.ErrCollectionRequired),
-		errors.Is(err, domain.ErrDocIDRequired),
-		errors.Is(err, domain.ErrInvalidOp),
-		errors.Is(err, domain.ErrMissingPayload),
-		errors.Is(err, domain.ErrUnexpectedPayload),
-		errors.Is(err, domain.ErrMultiplePayloads),
-		errors.Is(err, migrateapp.ErrInvalidMigrationName),
-		errors.Is(err, migrateapp.ErrTargetNotFound),
-		errors.Is(err, migrateapp.ErrAppliedMissing),
-		errors.Is(err, ErrScaffoldFileExists),
-		errors.Is(err, ErrInvalidScaffoldName),
-		errors.Is(err, drapp.ErrInvalidBackup),
-		errors.Is(err, drapp.ErrTruncateThresholdRequired),
-		errors.Is(err, drapp.ErrTruncateConfirmation),
-		errors.Is(err, drapp.ErrInvalidThreshold),
-		errors.Is(err, domain.ErrInvalidConflictPolicy),
-		errors.Is(err, docapp.ErrSchemaViolation),
-		errors.Is(err, docapp.ErrInvalidJSON),
-		errors.Is(err, docapp.ErrInvalidPatch),
-		errors.Is(err, gitrepo.ErrInvalidDurability),
-		errors.Is(err, gitrepo.ErrInvalidPrune),
-		errors.Is(err, gitrepo.ErrFormatAmbiguous),
-		errors.Is(err, drapp.ErrSidecarPathRequired):
-		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
-	case isUsageError(err):
-		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
-	default:
-		return ExitError{Code: ExitInternal, Kind: KindInternal, Err: err}
+	for _, class := range errorClasses {
+		for _, sentinel := range class.sentinels {
+			if !errors.Is(err, *sentinel) {
+				continue
+			}
+			out := ExitError{Code: class.code, Kind: class.kind, Err: err, Retryable: class.retryable}
+			if class.details != nil {
+				out.Details = class.details(err)
+			}
+			return out
+		}
 	}
+	if isUsageError(err) {
+		return validationError(err)
+	}
+	return ExitError{Code: ExitInternal, Kind: KindInternal, Err: err}
 }
 
+// validationError reports err, a mistake in how a command was invoked that
+// no sentinel of errorClasses names (a flag value out of range, two flags
+// that exclude each other, an invocation cobra rejects), as a validation
+// error: exit 2, kind validation, message err's text.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why an ExitError: it carries its class itself, so these mistakes need no
+// sentinel in the shared table of errorClasses.
+func validationError(err error) ExitError {
+	return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
+}
+
+// ExitCode returns the exit code the CLI ends with for err, 0 for nil.
+//
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: see NormalizeError.
 func ExitCode(err error) int {
-	if err == nil {
-		return 0
-	}
 	return NormalizeError(err).Code
 }
 
+// writeCLIError writes exitErr to w the way the CLI reports a failure: with
+// asJSON one indented JSON object {"code", "kind", "message", "retryable",
+// "details"} (details only when set), else the line "Error (<kind>):
+// <message>", whose prefix is red on a terminal. A Code of 0 writes nothing.
+//
+// Guarantees: one write to w.
+// Errors: the writer's; encoding/json's for details it cannot encode.
+//
+// Time: O(m + d) | Space: O(m + d), plus a stat system call for a text line
+// to a file, where m is the length of the message and d the size of the
+// details.
 func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 	if exitErr.Code == 0 {
 		return nil
 	}
 	message := errorMessage(exitErr)
 	if asJSON {
-		payload := struct {
+		return writeJSON(w, struct {
 			Code      int    `json:"code"`
 			Kind      string `json:"kind"`
 			Message   string `json:"message"`
@@ -165,22 +273,18 @@ func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 			Message:   message,
 			Retryable: exitErr.Retryable,
 			Details:   exitErr.Details,
-		}
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		})
 	}
-
-	ui := newRenderer(w, false)
 	prefix := "Error"
 	if exitErr.Kind != "" {
-		prefix = fmt.Sprintf("Error (%s)", exitErr.Kind)
+		prefix += " (" + string(exitErr.Kind) + ")"
 	}
-	prefix = ui.err(prefix)
-	_, err := fmt.Fprintf(w, "%s: %s\n", prefix, message)
+	_, err := io.WriteString(w, newRenderer(w, false).err(prefix)+": "+message+"\n")
 	return err
 }
 
+// errorMessage returns the message of exitErr: Message when set, else the
+// text of Err, else "unknown error".
 func errorMessage(exitErr ExitError) string {
 	if exitErr.Message != "" {
 		return exitErr.Message
@@ -191,7 +295,9 @@ func errorMessage(exitErr ExitError) string {
 	return "unknown error"
 }
 
-// syncConflictDetailsOutput is the error JSON "details" of a sync conflict.
+// syncConflictDetailsOutput is the "details" of the error JSON of a sync
+// conflict: the documents both sides changed, the ref that preserves the
+// local commits, and the two heads.
 type syncConflictDetailsOutput struct {
 	Docs         []syncConflictOutput `json:"docs"`
 	ConflictsRef string               `json:"conflicts_ref,omitempty"`
@@ -199,12 +305,19 @@ type syncConflictDetailsOutput struct {
 	RemoteHead   string               `json:"remote_head,omitempty"`
 }
 
+// syncConflictOutput is one conflicting document in the JSON of sync and of
+// its error: its collection and id when its path names them, and the path of
+// its stream.
 type syncConflictOutput struct {
 	Collection string `json:"collection,omitempty"`
 	DocID      string `json:"doc_id,omitempty"`
 	Stream     string `json:"stream"`
 }
 
+// toSyncConflictOutputs returns the JSON form of conflicts, an empty slice
+// (never nil, so it encodes as []) when there is none.
+//
+// Time: O(n) | Space: O(n), where n is len(conflicts).
 func toSyncConflictOutputs(conflicts []domain.SyncConflict) []syncConflictOutput {
 	out := make([]syncConflictOutput, 0, len(conflicts))
 	for _, c := range conflicts {
@@ -213,8 +326,11 @@ func toSyncConflictOutputs(conflicts []domain.SyncConflict) []syncConflictOutput
 	return out
 }
 
-// syncConflictDetails returns nil (no "details" key) for conflicts without
-// per-document data, such as a rejected push.
+// syncConflictDetails returns the "details" of a sync conflict error, or nil
+// (no "details" key) for a conflict without per-document data, such as a
+// rejected push.
+//
+// Time: O(n) | Space: O(n), where n is the number of conflicts.
 func syncConflictDetails(err error) any {
 	var conflict *domain.SyncConflictError
 	if !errors.As(err, &conflict) {

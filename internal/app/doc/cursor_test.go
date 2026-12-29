@@ -10,6 +10,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// TestEncodeDecodeLogCursorRoundTrip checks that a cursor decodes to the
+// hash and timestamp of the entry it was made from, as version 2, with the
+// base name of the entry's tx file, the position a page resumes at.
 func TestEncodeDecodeLogCursorRoundTrip(t *testing.T) {
 	entry := chain.Entry{
 		Hash: "abc123",
@@ -36,6 +39,8 @@ func TestEncodeDecodeLogCursorRoundTrip(t *testing.T) {
 	}
 }
 
+// TestDecodeLogCursorAcceptsV1 checks that a version 1 cursor of an earlier
+// release still decodes, without a file name.
 func TestDecodeLogCursorAcceptsV1(t *testing.T) {
 	// {"v":1,"ts":42,"h":"abc123"} as emitted by earlier releases.
 	token := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"ts":42,"h":"abc123"}`))
@@ -48,12 +53,17 @@ func TestDecodeLogCursorAcceptsV1(t *testing.T) {
 	}
 }
 
+// TestDecodeLogCursorRejectsGarbage checks that a token that is not base64url
+// is ErrInvalidCursor.
 func TestDecodeLogCursorRejectsGarbage(t *testing.T) {
 	if _, err := decodeLogCursor("!!!not-base64!!!"); !errors.Is(err, ErrInvalidCursor) {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
 	}
 }
 
+// TestDecodeLogCursorRejectsWrongVersion checks that a cursor of a version
+// this release does not know is ErrInvalidCursor, with the reason in the
+// text.
 func TestDecodeLogCursorRejectsWrongVersion(t *testing.T) {
 	// {"v":99,"ts":1,"h":"x"} base64url'd
 	const token = "eyJ2Ijo5OSwidHMiOjEsImgiOiJ4In0"
@@ -66,6 +76,8 @@ func TestDecodeLogCursorRejectsWrongVersion(t *testing.T) {
 	}
 }
 
+// TestDecodeLogCursorRejectsEmptyHash checks that a cursor without a tx hash,
+// which could anchor nothing, is ErrInvalidCursor.
 func TestDecodeLogCursorRejectsEmptyHash(t *testing.T) {
 	// {"v":1,"ts":1,"h":""} base64url'd
 	const token = "eyJ2IjoxLCJ0cyI6MSwiaCI6IiJ9"
@@ -74,6 +86,10 @@ func TestDecodeLogCursorRejectsEmptyHash(t *testing.T) {
 	}
 }
 
+// TestDecodeLogCursorRejectsPathEscape checks that a version 2 file name that
+// is ".." or holds a path separator is ErrInvalidCursor: the name becomes
+// the start of a walk, and a cursor from a caller must not steer it outside
+// the stream's tx directory.
 func TestDecodeLogCursorRejectsPathEscape(t *testing.T) {
 	for _, name := range []string{"../HEAD", "..", "a/b.txpb", `a\b.txpb`} {
 		raw := `{"v":2,"ts":1,"h":"x","n":"` + strings.ReplaceAll(name, `\`, `\\`) + `"}`

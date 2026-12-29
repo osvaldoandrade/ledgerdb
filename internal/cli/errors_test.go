@@ -7,16 +7,16 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/go-git/go-git/v5/storage"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/paths"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
+// TestNormalizeError checks the exit code and the kind NormalizeError gives
+// a sentinel of each class of the table (not found, conflict, validation)
+// and an error of none (internal). Clients branch on both.
 func TestNormalizeError(t *testing.T) {
 	tests := []struct {
 		err      error
@@ -29,7 +29,7 @@ func TestNormalizeError(t *testing.T) {
 		{err: domain.ErrSyncConflict, wantCode: ExitConflict, wantKind: KindConflict},
 		{err: indexapp.ErrCommitNotFound, wantCode: ExitConflict, wantKind: KindConflict},
 		{err: indexapp.ErrMissingDocument, wantCode: ExitConflict, wantKind: KindConflict},
-		{err: paths.ErrRepoPathRequired, wantCode: ExitInvalid, wantKind: KindValidation},
+		{err: domain.ErrRepoPathRequired, wantCode: ExitInvalid, wantKind: KindValidation},
 		{err: maintenanceapp.ErrInvalidThreshold, wantCode: ExitInvalid, wantKind: KindValidation},
 		{err: maintenanceapp.ErrInvalidMax, wantCode: ExitInvalid, wantKind: KindValidation},
 		{err: indexapp.ErrMergeCommitUnsupported, wantCode: ExitInvalid, wantKind: KindValidation},
@@ -51,6 +51,8 @@ func TestNormalizeError(t *testing.T) {
 	}
 }
 
+// TestExitCode checks that ExitCode is 0 for no error and the code of an
+// ExitError a command chose itself.
 func TestExitCode(t *testing.T) {
 	if ExitCode(nil) != 0 {
 		t.Fatalf("expected ExitCode(nil) == 0")
@@ -62,6 +64,12 @@ func TestExitCode(t *testing.T) {
 	}
 }
 
+// TestNormalizeErrorRetryable checks which conflicts are retryable, also
+// when wrapped: a stream head, origin or a ref that moved under a
+// concurrent writer, and a busy repository, are; a rejected push, a sync
+// conflict (the one that carries details), a commit the sidecar does not
+// know and failed integrity are not, and neither are a validation and an
+// internal error. A client retries on that flag alone.
 func TestNormalizeErrorRetryable(t *testing.T) {
 	conflict := &domain.SyncConflictError{
 		Conflicts: []domain.SyncConflict{{Collection: "users", DocID: "u1", Stream: "users/ab/cd/DOC_x"}},
@@ -77,8 +85,11 @@ func TestNormalizeErrorRetryable(t *testing.T) {
 	}{
 		{"head changed", domain.ErrHeadChanged, ExitConflict, KindConflict, true, false},
 		{"remote changed", fmt.Errorf("sync: %w", domain.ErrRemoteChanged), ExitConflict, KindConflict, true, false},
-		{"ref lock contention", fmt.Errorf("sync: %w", storage.ErrReferenceHasChanged), ExitConflict, KindConflict, true, false},
-		{"repo busy", gitrepo.ErrRepoBusy, ExitConflict, KindConflict, true, false},
+		// The git adapter returns every lost compare-and-swap on a ref (its
+		// own, and go-git's from fetch and push) as an error that matches
+		// domain.ErrRefChanged; gitrepo's referr_test.go proves it.
+		{"ref lock contention", fmt.Errorf("sync: %w", domain.ErrRefChanged), ExitConflict, KindConflict, true, false},
+		{"repo busy", domain.ErrRepoBusy, ExitConflict, KindConflict, true, false},
 		{"push rejected", domain.ErrSyncConflict, ExitConflict, KindConflict, false, false},
 		{"sync conflict", fmt.Errorf("sync: %w", conflict), ExitConflict, KindConflict, false, true},
 		{"commit not found", indexapp.ErrCommitNotFound, ExitConflict, KindConflict, false, false},
@@ -99,6 +110,10 @@ func TestNormalizeErrorRetryable(t *testing.T) {
 	}
 }
 
+// TestWriteCLIErrorJSONIncludesRetryableAndDetails checks the error JSON of
+// a sync conflict: retryable false, and details with the conflicts ref, the
+// local head and every conflicting document (one without a collection
+// too); and that an error without details leaves the key out.
 func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
 	conflict := &domain.SyncConflictError{
 		Conflicts:  []domain.SyncConflict{{Collection: "users", DocID: "u1", Stream: "users/ab/cd/DOC_x"}, {Stream: "README.md"}},
@@ -146,11 +161,15 @@ func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
 	}
 }
 
+// TestNormalizeErrorValidationForNewSentinels checks that four sentinels of
+// caller mistakes (a schema violation, an invalid durability, an ambiguous
+// format, a missing sidecar path) are validation errors (exit 2), not
+// retryable, also when wrapped.
 func TestNormalizeErrorValidationForNewSentinels(t *testing.T) {
 	for _, sentinel := range []error{
 		docapp.ErrSchemaViolation,
-		gitrepo.ErrInvalidDurability,
-		gitrepo.ErrFormatAmbiguous,
+		domain.ErrInvalidDurability,
+		domain.ErrFormatAmbiguous,
 		drapp.ErrSidecarPathRequired,
 	} {
 		got := NormalizeError(fmt.Errorf("wrapped: %w", sentinel))

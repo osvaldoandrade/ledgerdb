@@ -6,6 +6,8 @@ import (
 	"testing"
 )
 
+// canonicalize returns the canonical form of input and fails the test on an
+// error.
 func canonicalize(t *testing.T, input string) string {
 	t.Helper()
 	out, err := (Canonicalizer{}).Canonicalize(context.Background(), []byte(input))
@@ -15,6 +17,7 @@ func canonicalize(t *testing.T, input string) string {
 	return string(out)
 }
 
+// TestCanonicalizeSortsKeys checks that members come out sorted by name.
 func TestCanonicalizeSortsKeys(t *testing.T) {
 	input := []byte(`{"b":1,"a":2}`)
 	out, err := (Canonicalizer{}).Canonicalize(context.Background(), input)
@@ -28,9 +31,12 @@ func TestCanonicalizeSortsKeys(t *testing.T) {
 	}
 }
 
-// Reproduces B6: RFC 8785 number canonicalization treats every number as an
-// IEEE 754 double, silently corrupting integers beyond 2^53 and long
-// decimals. Documents must keep the exact number text the client sent.
+// TestCanonicalizePreservesNumbersVerbatim checks that numbers keep the exact
+// text the client sent, the one deliberate deviation from RFC 8785. It
+// reproduces the bug fixed in #129: RFC 8785 number canonicalization treats
+// every number as an IEEE 754 double, silently corrupting integers beyond
+// 2^53 and long decimals, so a ledger would store another value than the one
+// it was given.
 func TestCanonicalizePreservesNumbersVerbatim(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -66,8 +72,10 @@ func TestCanonicalizePreservesNumbersVerbatim(t *testing.T) {
 	}
 }
 
-// Everything except number formatting is still canonicalized, so equal
-// documents keep producing equal bytes (and equal tx hashes).
+// TestCanonicalizeStillNormalizesStructure checks that everything except
+// number formatting is still canonicalized (white space, member order by
+// UTF-16 code units, string escapes), so equal documents keep producing
+// equal bytes (and equal tx hashes).
 func TestCanonicalizeStillNormalizesStructure(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -91,6 +99,9 @@ func TestCanonicalizeStillNormalizesStructure(t *testing.T) {
 	}
 }
 
+// TestCanonicalizeIsIdempotent checks that the canonical form of a canonical
+// form is itself, so a stored document hashes the same when it is
+// canonicalized again.
 func TestCanonicalizeIsIdempotent(t *testing.T) {
 	inputs := []string{
 		`{"z":[9007199254740993,{"b":0.10,"a":-0}],"a":{"id":12345678901234567890, "e": 1E-7}}`,
@@ -106,6 +117,8 @@ func TestCanonicalizeIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestCanonicalizeRejectsInvalidJSON checks that malformed JSON, numbers JSON
+// does not allow and a member name given twice are refused.
 func TestCanonicalizeRejectsInvalidJSON(t *testing.T) {
 	for _, input := range []string{`{"a":}`, `{"a":01}`, `{"a":1.}`, `{"a":+1}`, `{"a":NaN}`, `{"a":1,"a":2}`} {
 		if _, err := (Canonicalizer{}).Canonicalize(context.Background(), []byte(input)); err == nil {
@@ -114,6 +127,9 @@ func TestCanonicalizeRejectsInvalidJSON(t *testing.T) {
 	}
 }
 
+// TestCanonicalizeDoesNotModifyInput checks that the caller's bytes stay as
+// they were: jsontext rewrites a value in place, so the canonicalizer must
+// work on a copy.
 func TestCanonicalizeDoesNotModifyInput(t *testing.T) {
 	input := []byte(` {"b":1, "a":2} `)
 	snapshot := string(input)
@@ -125,6 +141,8 @@ func TestCanonicalizeDoesNotModifyInput(t *testing.T) {
 	}
 }
 
+// TestCanonicalizeHonorsContext checks that a canceled context fails the call
+// with context.Canceled.
 func TestCanonicalizeHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

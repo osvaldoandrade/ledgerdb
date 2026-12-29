@@ -5,6 +5,7 @@ import (
 	"testing"
 )
 
+// TestApplyPatch checks that a replace operation changes the value in place.
 func TestApplyPatch(t *testing.T) {
 	doc := []byte(`{"name":"Ada"}`)
 	patch := []byte(`[{"op":"replace","path":"/name","value":"Grace"}]`)

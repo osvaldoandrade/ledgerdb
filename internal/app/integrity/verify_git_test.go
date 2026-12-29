@@ -1,3 +1,11 @@
+// Package integrity_test runs VerifyService against real repositories,
+// written by the production services of internal/app/doc and
+// internal/app/maintenance through the git adapter, internal/infra/gitrepo,
+// so that verify is checked against every shape of history LedgerDB writes
+// (patches, deletes, re-creations, snapshots) and the state entries beside
+// it. It cannot be a test of package integrity: gitrepo imports integrity,
+// whose scanner and ref ports it implements, so a test inside integrity that
+// imported it would close an import cycle.
 package integrity_test
 
 import (
@@ -17,74 +25,130 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
+// layout is the stream layout of every ledger of these tests: the services
+// write and streamOf names the streams in it.
 const layout = domain.StreamLayoutSharded
 
-// ledger drives the production services against a real repository.
+// ledger drives the production services against a real repository, in
+// append mode, failing its test on the first error: the store and every
+// service it builds are bound to repoPath, as a composition root binds them.
+// It belongs to the test that made it and is used from that test's goroutine
+// only.
 type ledger struct {
-	t     *testing.T
-	ctx   context.Context
-	repo  string
-	store *gitrepo.Store
+	t        *testing.T
+	ctx      context.Context
+	repoPath string
+	store    *gitrepo.Store
 }
 
+// gitRuntime is the git runtime of the test process: every ledger's store
+// shares its repository handles, as the stores of one process share one
+// runtime in production. Sharing it is the point, so it stays at package
+// level; the Windows-only init of idle_close_windows_test.go configures it
+// before any test runs, and nothing changes it afterwards. Its methods may
+// be called from any goroutine, and each test works on a repository of its
+// own.
+var gitRuntime = gitrepo.NewRuntime()
+
+// newLedger initialises an empty repository in a new temporary directory
+// and returns a ledger over it, with a store of gitRuntime bound to it; it
+// fails the test when the repository cannot be created. t.TempDir is
+// absolute and clean, the form a driver resolves a repository path to.
+//
+// Time: O(1), one repository initialised | Space: O(1).
 func newLedger(t *testing.T) *ledger {
 	t.Helper()
-	repo := t.TempDir()
-	store := gitrepo.NewStoreWithOptions(gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
-	if err := store.Init(context.Background(), repo); err != nil {
+	repoPath := t.TempDir()
+	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
+	if err := store.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	return &ledger{t: t, ctx: context.Background(), repo: repo, store: store}
+	return &ledger{t: t, ctx: context.Background(), repoPath: repoPath, store: store}
 }
 
+// put writes payload as document docID of collection "items" through
+// PutService.
+//
+// Time: O(d·log d), plus the store's calls | Space: O(d), where d is the
+// size of payload (canonical JSON sorts the members of every object).
 func (l *ledger) put(docID, payload string) {
 	l.t.Helper()
-	svc := docapp.NewPutService(l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
-	if _, err := svc.Put(l.ctx, l.repo, "items", docID, []byte(payload)); err != nil {
+	svc := docapp.NewPutService(l.repoPath, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Put(l.ctx, "items", docID, []byte(payload)); err != nil {
 		l.t.Fatalf("put %s: %v", docID, err)
 	}
 }
 
+// patch applies the JSON patch ops to document docID through PatchService.
+//
+// Time: O(m·log m), plus the store's calls | Space: O(m), where m is the
+// size of the document and of ops (the state entry answers the current
+// document).
 func (l *ledger) patch(docID, ops string) {
 	l.t.Helper()
-	svc := docapp.NewPatchService(l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
-	if _, err := svc.Patch(l.ctx, l.repo, "items", docID, []byte(ops)); err != nil {
+	svc := docapp.NewPatchService(l.repoPath, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Patch(l.ctx, "items", docID, []byte(ops)); err != nil {
 		l.t.Fatalf("patch %s: %v", docID, err)
 	}
 }
 
+// del deletes document docID through DeleteService.
+//
+// Time: O(h), plus the store's calls | Space: O(h), where h is the size of
+// the head transaction.
 func (l *ledger) del(docID string) {
 	l.t.Helper()
-	svc := docapp.NewDeleteService(l.store, l.store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
-	if _, err := svc.Delete(l.ctx, l.repo, "items", docID); err != nil {
+	svc := docapp.NewDeleteService(l.repoPath, l.store, l.store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	if _, err := svc.Delete(l.ctx, "items", docID); err != nil {
 		l.t.Fatalf("delete %s: %v", docID, err)
 	}
 }
 
+// snapshot runs SnapshotService over the whole repository with the given
+// threshold and returns its result.
+//
+// Time: O(S + Σ(b + k·d)), plus one write per snapshot | Space: O(S + b +
+// d), where S is the number of streams and, for one stream, b is the size
+// of its transactions, k their number and d the size of its document.
 func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 	l.t.Helper()
-	svc := maintenanceapp.NewSnapshotService(l.store, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), domain.HistoryModeAppend)
-	result, err := svc.Snapshot(l.ctx, l.repo, maintenanceapp.SnapshotOptions{Threshold: threshold})
+	svc := maintenanceapp.NewSnapshotService(l.repoPath, l.store, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), domain.HistoryModeAppend)
+	result, err := svc.Snapshot(l.ctx, maintenanceapp.SnapshotOptions{Threshold: threshold})
 	if err != nil {
 		l.t.Fatalf("snapshot: %v", err)
 	}
 	return result
 }
 
+// verify runs VerifyService over the repository with opts and returns its
+// result; the store is both lister and reader, so the scanner and ref
+// capabilities of the git adapter are used.
+//
+// Time: O(R + Σ(b + k·d) + S·log S) | Space: O(S + I + w·B), with R, S, b,
+// k, d, I, w and B as in VerifyService.Verify.
 func (l *ledger) verify(opts integrityapp.VerifyOptions) integrityapp.VerifyResult {
 	l.t.Helper()
-	svc := integrityapp.NewVerifyService(l.store, l.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
-	result, err := svc.Verify(l.ctx, l.repo, opts)
+	svc := integrityapp.NewVerifyService(l.repoPath, l.store, l.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	result, err := svc.Verify(l.ctx, opts)
 	if err != nil {
 		l.t.Fatalf("verify %+v: %v", opts, err)
 	}
 	return result
 }
 
+// streamOf returns the path of the stream of document docID of "items", in
+// layout.
 func streamOf(docID string) string {
 	return domain.StreamPath(layout, "items", docID)
 }
 
+// TestDeepVerifyAcceptsEverythingTheServicesWrite checks that a shallow and
+// a deep verify find no issue in a repository written only by the
+// services: payloads whose canonical form differs from what a JSON patch
+// produces, patches, a delete, a snapshot, a write after the snapshot and a
+// document re-created after its delete. It also checks that a default
+// verify is a full one and writes no ref. A false issue here would make
+// every restore of a sound backup fail.
 func TestDeepVerifyAcceptsEverythingTheServicesWrite(t *testing.T) {
 	l := newLedger(t)
 	// Payloads whose canonical form differs from what JSON patches produce.
@@ -114,16 +178,20 @@ func TestDeepVerifyAcceptsEverythingTheServicesWrite(t *testing.T) {
 			t.Fatalf("deep=%v: a default verify must be a read-only full verify: %+v", deep, result)
 		}
 	}
-	if ref, err := l.store.ReadLedgerRef(l.ctx, l.repo, integrityapp.VerifiedRef); err != nil || ref != "" {
+	if ref, err := l.store.ReadLedgerRef(l.ctx, integrityapp.VerifiedRef); err != nil || ref != "" {
 		t.Fatalf("a full verify must not write refs: %q %v", ref, err)
 	}
 }
 
+// TestDeepVerifyDetectsStateThatDiffersFromTheStream checks that a write
+// whose state entry disagrees with its stream is reported as a
+// state_mismatch of that stream by a deep verify, and ignored by a shallow
+// one, which does not read state.
 func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 	l := newLedger(t)
 	l.put("a", `{"v":1}`)
 	l.put("b", `{"v":1}`)
-	head, err := l.store.LoadStreamHead(l.ctx, l.repo, streamOf("a"))
+	head, err := l.store.LoadStreamHead(l.ctx, streamOf("a"))
 	if err != nil {
 		t.Fatalf("head: %v", err)
 	}
@@ -142,7 +210,7 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 		t.Fatalf("encode: %v", err)
 	}
 	if _, err := l.store.PutTx(l.ctx, docapp.TxWrite{
-		RepoPath: l.repo, StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx,
+		StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx,
 		StatePath: domain.StatePath(layout, "items", "a"), StateTxBytes: stateBytes, StateTxHash: hash.SHA256{}.SumHex(stateBytes), StateTx: stateTx,
 	}); err != nil {
 		t.Fatalf("PutTx: %v", err)
@@ -161,6 +229,11 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 	}
 }
 
+// TestIncrementalVerifyOnGit checks incremental verification on a real
+// repository: the first run verifies everything and records the commit,
+// an unchanged repository verifies nothing, a write verifies only its
+// stream, a deep run keeps a ref of its own and starts over, and a since
+// verify reads the changes without moving a ref.
 func TestIncrementalVerifyOnGit(t *testing.T) {
 	l := newLedger(t)
 	l.put("a", `{"v":1}`)
@@ -170,7 +243,7 @@ func TestIncrementalVerifyOnGit(t *testing.T) {
 	if first.Streams != 2 || !first.RefUpdated || first.BaseCommit != "" {
 		t.Fatalf("first run: %+v", first)
 	}
-	if ref, _ := l.store.ReadLedgerRef(l.ctx, l.repo, integrityapp.VerifiedRef); ref != first.Commit {
+	if ref, _ := l.store.ReadLedgerRef(l.ctx, integrityapp.VerifiedRef); ref != first.Commit {
 		t.Fatalf("verified ref %q, want %q", ref, first.Commit)
 	}
 
@@ -184,7 +257,8 @@ func TestIncrementalVerifyOnGit(t *testing.T) {
 		t.Fatalf("after one write: %+v", third)
 	}
 
-	// Deep incremental tracks its own ref, so its first run rebuilds everything.
+	// Deep incremental tracks its own ref, so its first run rebuilds
+	// everything.
 	deep := l.verify(integrityapp.VerifyOptions{Incremental: true, Deep: true})
 	if deep.Streams != 2 || deep.VerifiedRef != integrityapp.VerifiedDeepRef || !deep.RefUpdated {
 		t.Fatalf("deep incremental: %+v", deep)

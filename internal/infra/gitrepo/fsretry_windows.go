@@ -12,6 +12,12 @@ import (
 // isSharingViolation reports whether err is how Windows refuses an operation
 // on a file that another handle keeps open (opened without FILE_SHARE_DELETE,
 // being renamed, or pending deletion).
+//
+// Why ERROR_ACCESS_DENIED counts: Windows reports a file pending deletion,
+// and a rename onto a file another handle has open, as access denied; a
+// real permission error fails the same way after the last retry.
+//
+// Time: O(d) | Space: O(1), where d is the depth of err's wrapping chain.
 func isSharingViolation(err error) bool {
 	var errno syscall.Errno
 	if !errors.As(err, &errno) {

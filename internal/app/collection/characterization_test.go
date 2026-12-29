@@ -1,0 +1,453 @@
+package collection
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+)
+
+// Characterization tests of the collection use cases: `collection apply`,
+// the schema enforcement switch, and the parsing of index specs. They pin
+// what reaches the store, the order of the checks and the exact errors.
+
+// charSource is a SchemaSource that records the paths it is asked for, and
+// answers each with the scripted data and error. The fakes of this file
+// record every call, unlike those of service_test.go, because these tests
+// pin what reaches each port.
+type charSource struct {
+	data  []byte
+	err   error
+	paths []string
+}
+
+// ReadSchema records path and returns data and err.
+func (s *charSource) ReadSchema(_ context.Context, path string) ([]byte, error) {
+	s.paths = append(s.paths, path)
+	return s.data, s.err
+}
+
+// charValidator is a SchemaValidator that records the schemas it is given.
+type charValidator struct {
+	err     error
+	schemas []string
+}
+
+// Validate records schema and returns err.
+func (v *charValidator) Validate(_ context.Context, schema []byte) error {
+	v.schemas = append(v.schemas, string(schema))
+	return v.err
+}
+
+// charWrite is one WriteSchema call as charStore records it: the
+// collection, the schema as text and the index specs (the store is bound to
+// its repository, so no path is given).
+type charWrite struct {
+	collection string
+	schema     string
+	indexes    []domain.IndexSpec
+}
+
+// charStore is a Store that records every write.
+type charStore struct {
+	err    error
+	writes []charWrite
+}
+
+// WriteSchema records the call, also when it fails, and returns err.
+func (s *charStore) WriteSchema(_ context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error {
+	s.writes = append(s.writes, charWrite{collection: collection, schema: string(schema), indexes: indexes})
+	return s.err
+}
+
+// charPolicies is a PolicyStore that logs its calls.
+type charPolicies struct {
+	policy   domain.CollectionPolicy
+	readErr  error
+	writeErr error
+	log      []string
+}
+
+// ReadCollectionPolicy logs "read <collection>" and returns the scripted
+// policy and readErr.
+func (p *charPolicies) ReadCollectionPolicy(_ context.Context, collection string) (domain.CollectionPolicy, error) {
+	p.log = append(p.log, fmt.Sprintf("read %s", collection))
+	return p.policy, p.readErr
+}
+
+// WriteCollectionPolicy logs "write <collection> <policy>" and returns
+// writeErr.
+func (p *charPolicies) WriteCollectionPolicy(_ context.Context, collection string, policy domain.CollectionPolicy) error {
+	p.log = append(p.log, fmt.Sprintf("write %s %+v", collection, policy))
+	return p.writeErr
+}
+
+// charAbs returns path made absolute the way a driver resolves the --repo
+// flag before it binds the service, and fails the test when the working
+// directory cannot be read.
+//
+// Time: O(n) | Space: O(n), where n is the length of path; a relative path
+// adds a system call for the working directory.
+func charAbs(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	return abs
+}
+
+// TestCharCollectionErrorTexts pins the text of the exported errors, which
+// the CLI prints and maps to exit codes.
+func TestCharCollectionErrorTexts(t *testing.T) {
+	for err, want := range map[error]string{
+		ErrCollectionRequired:    "collection name is required",
+		ErrSchemaPathRequired:    "schema path is required",
+		ErrInvalidCollectionName: "invalid collection name",
+		ErrSchemaInvalidJSON:     "schema is not valid JSON",
+	} {
+		if err.Error() != want {
+			t.Errorf("error text %q, want %q", err.Error(), want)
+		}
+	}
+}
+
+// TestCharApplyArgumentChecks pins the checks `collection apply` runs
+// before it reads anything, their order and their errors: the collection
+// (trimmed; required, then a valid name), the schema path (trimmed;
+// required), the repository path the service is bound to (a driver binds a
+// blank path as it is). Neither the schema source, nor the validator, nor
+// the store is reached.
+func TestCharApplyArgumentChecks(t *testing.T) {
+	for _, tc := range []struct {
+		repo, collection, schemaPath string
+		want                         error
+	}{
+		{"repo", "", "schema.json", ErrCollectionRequired},
+		{"repo", " \t", "schema.json", ErrCollectionRequired},
+		{"repo", "a/b", "schema.json", ErrInvalidCollectionName},
+		{"repo", "..", "schema.json", ErrInvalidCollectionName},
+		{"repo", "users", "", ErrSchemaPathRequired},
+		{"repo", "users", "  ", ErrSchemaPathRequired},
+		{"", "users", "schema.json", domain.ErrRepoPathRequired},
+		{"  ", "users", "schema.json", domain.ErrRepoPathRequired},
+		{"", "", "", ErrCollectionRequired},
+		{"", "a/b", "", ErrInvalidCollectionName},
+		{"", "users", "", ErrSchemaPathRequired},
+	} {
+		source, validator, store := &charSource{data: []byte(`{}`)}, &charValidator{}, &charStore{}
+		err := NewService(tc.repo, store, source, validator).Apply(context.Background(), tc.collection, tc.schemaPath, nil)
+		if err != tc.want {
+			t.Errorf("Apply(repo %q, collection %q, schema %q) = %v, want %v", tc.repo, tc.collection, tc.schemaPath, err, tc.want)
+		}
+		if len(source.paths)+len(validator.schemas)+len(store.writes) != 0 {
+			t.Errorf("Apply(repo %q, collection %q, schema %q) reached a port", tc.repo, tc.collection, tc.schemaPath)
+		}
+	}
+}
+
+// TestCharApplyWritesTheSchemaAsRead pins what a successful apply hands to
+// its ports: the schema source gets the trimmed schema path, which it
+// resolves itself (the file system adapter's tests pin that); the validator
+// and the store get the schema with the surrounding whitespace removed and
+// nothing else changed (the order of keys and the inner spacing are the
+// author's); the store, bound to the repository, gets the trimmed
+// collection, and the index specs normalised and sorted by name, as an
+// empty list rather than nil when there are none. The schema bytes end up in
+// the repository, so a refactor that re-encodes them changes what is
+// committed. The service is bound to the absolute path a driver gives.
+func TestCharApplyWritesTheSchemaAsRead(t *testing.T) {
+	const written = "{ \"type\": \"object\",\n  \"required\": [\"z\", \"a\"] }"
+	source, validator, store := &charSource{data: []byte("\n\t" + written + " \r\n")}, &charValidator{}, &charStore{}
+	err := NewService(charAbs(t, "the/repo"), store, source, validator).Apply(context.Background(), " users ", " schemas/users.json ", []domain.IndexSpec{
+		{Name: "by_org", Fields: []string{"org", "status"}},
+		{Fields: []string{" email "}, Unique: true},
+	})
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if want := []string{"schemas/users.json"}; !reflect.DeepEqual(source.paths, want) {
+		t.Fatalf("schema read from %q, want %q", source.paths, want)
+	}
+	if want := []string{written}; !reflect.DeepEqual(validator.schemas, want) {
+		t.Fatalf("validator saw %q, want %q", validator.schemas, want)
+	}
+	want := []charWrite{{collection: "users", schema: written, indexes: []domain.IndexSpec{
+		{Name: "by_org", Fields: []string{"org", "status"}},
+		{Name: "email", Fields: []string{"email"}, Unique: true},
+	}}}
+	if !reflect.DeepEqual(store.writes, want) {
+		t.Fatalf("store writes:\n got %+v\nwant %+v", store.writes, want)
+	}
+
+	// No indexes: an empty list, not nil. An absolute schema path is kept.
+	absSchema := charAbs(t, "elsewhere/schema.json")
+	source, store = &charSource{data: []byte(`{}`)}, &charStore{}
+	if err := NewService("repo", store, source, nil).Apply(context.Background(), "users", absSchema, nil); err != nil {
+		t.Fatalf("Apply without validator: %v", err)
+	}
+	if len(store.writes) != 1 || store.writes[0].indexes == nil || len(store.writes[0].indexes) != 0 || !reflect.DeepEqual(source.paths, []string{absSchema}) {
+		t.Fatalf("store writes %+v, schema read from %q", store.writes, source.paths)
+	}
+}
+
+// TestCharApplySchemaMustBeJSON pins the service's own check of the schema
+// file: empty, blank or syntactically invalid content is
+// ErrSchemaInvalidJSON, before the validator is asked. Any valid JSON value
+// passes this check; whether it is a JSON Schema is the validator's
+// business, and without a validator it is stored as it is.
+func TestCharApplySchemaMustBeJSON(t *testing.T) {
+	for _, content := range []string{"", " \n\t", "{", `{'type':'object'}`, `{} {}`, `{"type":"object"},`, "\ufeff{}"} {
+		source, validator, store := &charSource{data: []byte(content)}, &charValidator{}, &charStore{}
+		err := NewService("repo", store, source, validator).Apply(context.Background(), "users", "schema.json", nil)
+		if err != ErrSchemaInvalidJSON || len(validator.schemas) != 0 || len(store.writes) != 0 {
+			t.Errorf("schema %q: Apply = %v (validator calls %d, writes %d)", content, err, len(validator.schemas), len(store.writes))
+		}
+	}
+	for _, content := range []string{`{}`, `true`, `null`, `42`, `"text"`, `[]`} {
+		store := &charStore{}
+		if err := NewService("repo", store, &charSource{data: []byte(content)}, nil).Apply(context.Background(), "users", "schema.json", nil); err != nil {
+			t.Errorf("schema %q without a validator: %v", content, err)
+		}
+		if len(store.writes) != 1 || store.writes[0].schema != content {
+			t.Errorf("schema %q: store writes %+v", content, store.writes)
+		}
+	}
+}
+
+// TestCharApplyErrorPrecedence pins the error of an apply for every port
+// that can fail and which is reported first: the schema source, the JSON
+// check, the validator, the index specs ("index[N]: ..." with the position
+// in the list given), the store. Every port's error comes back as it is,
+// and nothing is written unless all of them passed.
+func TestCharApplyErrorPrecedence(t *testing.T) {
+	errRead, errSchema, errWrite := errors.New("no such file"), errors.New("not a schema"), errors.New("write failed")
+	badIndexes := []domain.IndexSpec{{Name: "ok", Fields: []string{"a"}}, {Name: "empty", Fields: []string{" "}}}
+	for _, tc := range []struct {
+		name      string
+		source    charSource
+		validator charValidator
+		indexes   []domain.IndexSpec
+		storeErr  error
+		want      error
+		wantText  string
+		wantWrite bool
+	}{
+		{"everything", charSource{data: []byte("{"), err: errRead}, charValidator{err: errSchema}, badIndexes, errWrite, errRead, "no such file", false},
+		{"from the JSON check on", charSource{data: []byte("{")}, charValidator{err: errSchema}, badIndexes, errWrite, ErrSchemaInvalidJSON, "schema is not valid JSON", false},
+		{"from the validator on", charSource{data: []byte("{}")}, charValidator{err: errSchema}, badIndexes, errWrite, errSchema, "not a schema", false},
+		{"from the indexes on", charSource{data: []byte("{}")}, charValidator{}, badIndexes, errWrite, nil, "index[1]: at least one field is required", false},
+		{"the store", charSource{data: []byte("{}")}, charValidator{}, nil, errWrite, errWrite, "write failed", true},
+	} {
+		source, validator, store := tc.source, tc.validator, &charStore{err: tc.storeErr}
+		err := NewService("repo", store, &source, &validator).Apply(context.Background(), "users", "schema.json", tc.indexes)
+		if err == nil || err.Error() != tc.wantText || (tc.want != nil && err != tc.want) {
+			t.Errorf("%s: Apply = %v, want %q", tc.name, err, tc.wantText)
+		}
+		if (len(store.writes) == 1) != tc.wantWrite {
+			t.Errorf("%s: store writes = %d", tc.name, len(store.writes))
+		}
+	}
+}
+
+// TestCharSetSchemaEnforcement pins the switch behind `collection apply
+// --enforce-schema`: after the same argument checks as apply (without a
+// schema path) it reads the collection's policy from the store it is given,
+// sets the one flag and writes the policy back, also when the flag already
+// had that value. It does not look for a schema: its comment requires one,
+// but neither it nor the git store checks, since the CLI calls it right
+// after the apply that wrote one. The errors of the store come back as they
+// are. The service is bound to the absolute path a driver gives, and the
+// policy store to the same repository.
+func TestCharSetSchemaEnforcement(t *testing.T) {
+	ctx := context.Background()
+	service := NewService(charAbs(t, "the/repo"), nil, nil, nil)
+
+	for _, tc := range []struct {
+		start   bool
+		enforce bool
+		wantLog []string
+	}{
+		{false, true, []string{"read users", "write users {EnforceSchema:true}"}},
+		{true, true, []string{"read users", "write users {EnforceSchema:true}"}},
+		{true, false, []string{"read users", "write users {EnforceSchema:false}"}},
+		{false, false, []string{"read users", "write users {EnforceSchema:false}"}},
+	} {
+		policies := &charPolicies{policy: domain.CollectionPolicy{EnforceSchema: tc.start}}
+		if err := service.SetSchemaEnforcement(ctx, policies, " users ", tc.enforce); err != nil {
+			t.Fatalf("SetSchemaEnforcement(%v -> %v): %v", tc.start, tc.enforce, err)
+		}
+		if !reflect.DeepEqual(policies.log, tc.wantLog) {
+			t.Errorf("%v -> %v: calls %q, want %q", tc.start, tc.enforce, policies.log, tc.wantLog)
+		}
+	}
+
+	for _, tc := range []struct {
+		repo, collection string
+		want             error
+	}{
+		{"repo", "", ErrCollectionRequired},
+		{"repo", "  ", ErrCollectionRequired},
+		{"repo", "a/b", ErrInvalidCollectionName},
+		{"", "users", domain.ErrRepoPathRequired},
+		{"", "", ErrCollectionRequired},
+	} {
+		policies := &charPolicies{}
+		if err := NewService(tc.repo, nil, nil, nil).SetSchemaEnforcement(ctx, policies, tc.collection, true); err != tc.want || len(policies.log) != 0 {
+			t.Errorf("SetSchemaEnforcement(repo %q, collection %q) = %v (calls %q), want %v", tc.repo, tc.collection, err, policies.log, tc.want)
+		}
+	}
+
+	errRead, errWrite := errors.New("collection has no schema"), errors.New("write failed")
+	policies := &charPolicies{readErr: errRead, writeErr: errWrite}
+	if err := service.SetSchemaEnforcement(ctx, policies, "users", true); err != errRead || len(policies.log) != 1 {
+		t.Fatalf("a failed read = %v (calls %q)", err, policies.log)
+	}
+	policies = &charPolicies{writeErr: errWrite}
+	if err := service.SetSchemaEnforcement(ctx, policies, "users", true); err != errWrite || len(policies.log) != 2 {
+		t.Fatalf("a failed write = %v (calls %q)", err, policies.log)
+	}
+}
+
+// TestCharParseIndexSpecs pins the two input forms of `--indexes`. Text
+// that starts with "[" (after trimming) is a JSON array of field names and
+// of {name, fields, unique} objects; anything else is a comma-separated
+// list of field names, blanks dropped. Nothing is normalised here beyond
+// trimming plain field names. One consequence is surprising and is pinned
+// as it is: a JSON object that is not wrapped in an array does not start
+// with "[", so it is cut at its commas into nonsense field names instead
+// of being refused.
+func TestCharParseIndexSpecs(t *testing.T) {
+	single := func(fields ...string) []domain.IndexSpec {
+		specs := make([]domain.IndexSpec, 0, len(fields))
+		for _, field := range fields {
+			specs = append(specs, domain.IndexSpec{Name: field, Fields: []string{field}})
+		}
+		return specs
+	}
+	for _, tc := range []struct {
+		in   string
+		want []domain.IndexSpec
+	}{
+		{"", nil},
+		{" \n", nil},
+		{",,", []domain.IndexSpec{}},
+		{" , email ,, org.id ", single("email", "org.id")},
+		{"first name", single("first name")},
+		{"[]", []domain.IndexSpec{}},
+		{" [ \"email\" ] ", single("email")},
+		{`[" email ", "role"]`, single("email", "role")},
+		{`["a","a"]`, single("a", "a")},
+		{`[{"name":"n","fields":[" a "],"unique":true,"later":1}, "b"]`, []domain.IndexSpec{{Name: "n", Fields: []string{" a "}, Unique: true}, {Name: "b", Fields: []string{"b"}}}},
+		{`[{"fields":["a","b"]}]`, []domain.IndexSpec{{Fields: []string{"a", "b"}}}},
+		// Accepted here; NormalizeIndexSpecs refuses them for having no field.
+		{`[{}]`, []domain.IndexSpec{{}}},
+		{`[null]`, []domain.IndexSpec{{}}},
+		// Possible bug: not an array, so not JSON to this parser.
+		{`{"name":"x","fields":["a","b"]}`, single(`{"name":"x"`, `"fields":["a"`, `"b"]}`)},
+	} {
+		got, err := ParseIndexSpecs(tc.in)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("ParseIndexSpecs(%q) = %#v, %v; want %#v", tc.in, got, err, tc.want)
+		}
+	}
+
+	// Errors of the JSON form. The decoder's own wording differs between Go
+	// releases, so only what this package adds is pinned in full.
+	for _, tc := range []struct {
+		in    string
+		want  string
+		exact bool
+	}{
+		{`[""]`, "index[0]: empty field", true},
+		{`["a", "  "]`, "index[1]: empty field", true},
+		{`[`, "decode indexes: ", false},
+		{`["a",]`, "decode indexes: ", false},
+		{`[1]`, "index[0]: ", false},
+		{`["a", true]`, "index[1]: ", false},
+		{`[["a"]]`, "index[0]: ", false},
+		{`[{"name":"x","fields":"email"}]`, "index[0]: ", false},
+	} {
+		got, err := ParseIndexSpecs(tc.in)
+		if err == nil || got != nil || !strings.HasPrefix(err.Error(), tc.want) || (tc.exact && err.Error() != tc.want) {
+			t.Errorf("ParseIndexSpecs(%q) = %#v, %v; want the error %q", tc.in, got, err, tc.want)
+		}
+	}
+
+	// DecodeIndexesJSON is the JSON form alone: it wants an array.
+	if got, err := DecodeIndexesJSON([]byte(`null`)); err != nil || got == nil || len(got) != 0 {
+		t.Errorf("DecodeIndexesJSON(null) = %#v, %v", got, err)
+	}
+	for _, in := range []string{`{"a":1}`, `"a"`, ``, `a,b`} {
+		if got, err := DecodeIndexesJSON([]byte(in)); err == nil || got != nil || !strings.HasPrefix(err.Error(), "decode indexes: ") {
+			t.Errorf("DecodeIndexesJSON(%q) = %#v, %v", in, got, err)
+		}
+	}
+	// An entry without content cannot come out of a JSON array, but the
+	// function that decodes one entry has an error for it.
+	if _, err := decodeIndexItem(json.RawMessage("  ")); err == nil || err.Error() != "empty entry" {
+		t.Errorf("decodeIndexItem of a blank entry = %v", err)
+	}
+	if spec, err := decodeIndexItem(json.RawMessage(`"unterminated`)); err == nil || !reflect.DeepEqual(spec, domain.IndexSpec{}) {
+		t.Errorf("decodeIndexItem of a broken string = %#v, %v", spec, err)
+	}
+}
+
+// TestCharNormalizeIndexSpecs pins the form in which index specs are
+// stored: fields trimmed and blank ones dropped (repeats stay), a spec
+// without any field refused with its position, the name trimmed or, when
+// empty, derived by joining the fields with "_", and the list sorted by
+// name in byte order. Two specs with the same name are not an error: the
+// first one wins and the other is dropped without a word, also when the
+// names only meet after one was derived and when the dropped one is the
+// unique one. That silent drop is pinned as it is today.
+func TestCharNormalizeIndexSpecs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []domain.IndexSpec
+		want []domain.IndexSpec
+	}{
+		{"nil", nil, []domain.IndexSpec{}},
+		{"empty", []domain.IndexSpec{}, []domain.IndexSpec{}},
+		{"trimmed", []domain.IndexSpec{{Name: " n ", Fields: []string{" a ", "", "  ", "a"}, Unique: true}},
+			[]domain.IndexSpec{{Name: "n", Fields: []string{"a", "a"}, Unique: true}}},
+		{"derived name and byte order", []domain.IndexSpec{{Fields: []string{"b", "a"}}, {Name: "a", Fields: []string{"y"}}, {Name: "B", Fields: []string{"x"}}, {Name: "  ", Fields: []string{"_"}}},
+			[]domain.IndexSpec{{Name: "B", Fields: []string{"x"}}, {Name: "_", Fields: []string{"_"}}, {Name: "a", Fields: []string{"y"}}, {Name: "b_a", Fields: []string{"b", "a"}}}},
+		{"names are not checked", []domain.IndexSpec{{Name: `by "x"`, Fields: []string{"first name", "address.city", "a'b"}}},
+			[]domain.IndexSpec{{Name: `by "x"`, Fields: []string{"first name", "address.city", "a'b"}}}},
+		{"same name: first wins", []domain.IndexSpec{{Name: "x", Fields: []string{"a"}}, {Name: "x", Fields: []string{"b"}, Unique: true}},
+			[]domain.IndexSpec{{Name: "x", Fields: []string{"a"}}}},
+		{"derived name meets a given one", []domain.IndexSpec{{Fields: []string{"a"}}, {Name: " a ", Fields: []string{"z"}, Unique: true}},
+			[]domain.IndexSpec{{Name: "a", Fields: []string{"a"}}}},
+	} {
+		before := fmt.Sprintf("%#v", tc.in)
+		got, err := NormalizeIndexSpecs(tc.in)
+		if err != nil || got == nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: NormalizeIndexSpecs = %#v, %v; want %#v", tc.name, got, err, tc.want)
+		}
+		if after := fmt.Sprintf("%#v", tc.in); after != before {
+			t.Errorf("%s: the input was changed from %s to %s", tc.name, before, after)
+		}
+	}
+
+	for _, tc := range []struct {
+		in   []domain.IndexSpec
+		want string
+	}{
+		{[]domain.IndexSpec{{Name: "bad"}}, "index[0]: at least one field is required"},
+		{[]domain.IndexSpec{{Name: "ok", Fields: []string{"a"}}, {Name: "ok", Fields: []string{"b"}}, {Name: "bad", Fields: []string{"", " "}}}, "index[2]: at least one field is required"},
+		// Checked before the duplicate is dropped.
+		{[]domain.IndexSpec{{Name: "x", Fields: []string{"a"}}, {Name: "x"}}, "index[1]: at least one field is required"},
+	} {
+		got, err := NormalizeIndexSpecs(tc.in)
+		if err == nil || err.Error() != tc.want || got != nil {
+			t.Errorf("NormalizeIndexSpecs(%+v) = %#v, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+}

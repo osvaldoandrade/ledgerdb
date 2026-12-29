@@ -1,0 +1,291 @@
+package ledgerdbsdk
+
+const ConflictFail ConflictPolicy = "fail"
+const ConflictOurs ConflictPolicy = "ours"
+const ConflictTheirs ConflictPolicy = "theirs"
+const DefaultDurability = DurabilityOrdered
+const DefaultQueryPageLimit = 100
+const DoctorCritical DoctorStatus = "critical"
+const DoctorOK DoctorStatus = "ok"
+const DoctorWarn DoctorStatus = "warn"
+const DurabilityFull Durability = "full"
+const DurabilityOrdered Durability = "ordered"
+const DurabilityRelaxed Durability = "relaxed"
+const HistoryModeAmend HistoryMode = "amend"
+const HistoryModeAppend HistoryMode = "append"
+const IndexModeHistory IndexMode = "history"
+const IndexModeState IndexMode = "state"
+const QueryCursorVersion = 1
+const StreamLayoutFlat StreamLayout = "flat"
+const StreamLayoutSharded StreamLayout = "sharded"
+
+var ErrFormatAmbiguous error
+var ErrFsckFailed error
+var ErrHeadChanged error
+var ErrIndexNotOpen error
+var ErrInvalidConflictPolicy error
+var ErrInvalidCursor error
+var ErrInvalidJSON error
+var ErrInvalidPatch error
+var ErrManifestMismatch error
+var ErrMissingOrderBy error
+var ErrNotFound error
+var ErrRemoteChanged error
+var ErrRepoPathRequired error
+var ErrSchemaViolation error
+var ErrSyncConflict error
+var ErrWatchRunning error
+
+func DefaultConfig(string) Config
+func New(Config) (*Client, error)
+func Open(context.Context, Config) (*Client, error)
+
+type Client struct {
+	// has unexported fields
+}
+func (*Client) Close() error
+func (*Client) DB() (*database/sql.DB, error)
+func (*Client) Delete(context.Context, string, string) (PutResult, error)
+func (*Client) Doctor(context.Context) (DoctorReport, error)
+func (*Client) Fetch(context.Context) error
+func (*Client) Get(context.Context, string, string) (Doc, error)
+func (*Client) GetIndexed(context.Context, string, string) (IndexedDoc, error)
+func (*Client) GetIndexedInto(context.Context, string, string, any) (IndexedDoc, error)
+func (*Client) GetInto(context.Context, string, string, any) (DocMeta, error)
+func (*Client) Log(context.Context, string, string) ([]LogEntry, error)
+func (*Client) LogPaginated(context.Context, string, string, LogOptions) (LogPage, error)
+func (*Client) Maintain(context.Context, MaintainOptions) (MaintainResult, error)
+func (*Client) OpenIndex(context.Context) error
+func (*Client) Patch(context.Context, string, string, []byte) (PutResult, error)
+func (*Client) PatchJSON(context.Context, string, string, any) (PutResult, error)
+func (*Client) Push(context.Context) error
+func (*Client) Put(context.Context, string, string, []byte) (PutResult, error)
+func (*Client) PutJSON(context.Context, string, string, any) (PutResult, error)
+func (*Client) Query(context.Context, string, ...any) (*database/sql.Rows, error)
+func (*Client) QueryPaginated(context.Context, string, []any, string, int) ([]QueryRow, string, error)
+func (*Client) RepoPath() string
+func (*Client) Revert(context.Context, string, string, RevertOptions) (PutResult, error)
+func (*Client) StartIndexWatch(context.Context) error
+func (*Client) StopIndexWatch() error
+func (*Client) Sync(context.Context, SyncOptions) (SyncResult, error)
+func (*Client) SyncIndex(context.Context) (IndexSyncResult, error)
+func (*Client) WatchErrors() <-chan error
+func (*Client) WatchResults() <-chan IndexSyncResult
+
+type Config struct {
+	RepoPath string
+	AutoSync bool
+	AutoWatch bool
+	SignCommits bool
+	SignKey string
+	StreamLayout StreamLayout
+	HistoryMode HistoryMode
+	Durability Durability
+	Index IndexConfig
+}
+
+type ConflictPolicy string
+
+type Doc struct {
+	Payload encoding/json.RawMessage
+	TxHash string
+	TxID string
+	Op string
+}
+
+type DocMeta struct {
+	TxHash string
+	TxID string
+	Op string
+}
+
+type DoctorCheck struct {
+	Name string
+	Status DoctorStatus
+	Message string
+}
+
+type DoctorIndex struct {
+	Path string
+	Exists bool
+	LastCommit string
+	BehindCommits int
+}
+
+type DoctorRemote struct {
+	Present bool
+	Ahead int
+	Behind int
+}
+
+type DoctorReport struct {
+	Status DoctorStatus
+	RepoPath string
+	CheckedAt time.Time
+	Checks []DoctorCheck
+	MainHash string
+	Objects ObjectStats
+	StaleLocks []string
+	Remote DoctorRemote
+	Index *DoctorIndex
+	LastMaintenance *MaintenanceRecord
+}
+func (DoctorReport) Check(string) (DoctorCheck, bool)
+
+type DoctorStatus string
+
+type Durability string
+
+type HistoryMode string
+
+type IndexConfig struct {
+	DBPath string
+	Mode IndexMode
+	Interval time.Duration
+	Jitter time.Duration
+	BatchCommits int
+	Fast bool
+	Fetch bool
+	OnlyChanges bool
+	EmitResults bool
+}
+
+type IndexMode string
+
+type IndexSyncResult struct {
+	Reset bool
+	Fetched bool
+	Commits int
+	TxsApplied int
+	DocsUpserted int
+	DocsDeleted int
+	Collections int
+	LastCommit string
+	UniqueViolations int
+}
+
+type IndexedDoc struct {
+	DocID string
+	Payload encoding/json.RawMessage
+	TxHash string
+	TxID string
+	Op string
+	SchemaVersion string
+	UpdatedAtUnixNano int64
+	Deleted bool
+}
+
+type LogEntry struct {
+	TxID string
+	TxHash string
+	ParentHash string
+	Timestamp int64
+	Op string
+}
+
+type LogOptions struct {
+	Limit int
+	Cursor string
+}
+
+type LogPage struct {
+	Entries []LogEntry
+	NextCursor string
+}
+
+type MaintainOptions struct {
+	Full bool
+	Fsck bool
+	SkipIndex bool
+	LockTimeout time.Duration
+}
+
+type MaintainResult struct {
+	Status string
+	Strategy string
+	StartedAt time.Time
+	FinishedAt time.Time
+	Before ObjectStats
+	After ObjectStats
+	Steps []MaintenanceStep
+	FsckRan bool
+	FsckOK bool
+	FsckOutput string
+	IndexMaintained bool
+}
+
+type MaintenanceRecord struct {
+	Status string
+	Strategy string
+	Error string
+	FinishedAt time.Time
+	LastSuccessAt time.Time
+}
+
+type MaintenanceStep struct {
+	Name string
+	Status string
+	Detail string
+	Duration time.Duration
+}
+
+type ObjectStats struct {
+	LooseObjects int64
+	LooseBytes int64
+	Packs int64
+	PackBytes int64
+	IdxBytes int64
+	PendingObjects int64
+}
+
+type PutResult struct {
+	CommitHash string
+	TxHash string
+	TxID string
+}
+
+type QueryRow map[string]any
+
+type RevertOptions struct {
+	TxID string
+	TxHash string
+}
+
+type StreamLayout string
+
+type SyncConflict struct {
+	Collection string
+	DocID string
+	Stream string
+}
+
+type SyncConflictError struct {
+	Conflicts []SyncConflict
+	Ref string
+	LocalHead string
+	RemoteHead string
+	// has unexported fields
+}
+func (*SyncConflictError) Error() string
+func (*SyncConflictError) Is(error) bool
+func (*SyncConflictError) Unwrap() error
+
+type SyncOptions struct {
+	OnConflict ConflictPolicy
+	MaxAttempts int
+}
+
+type SyncResult struct {
+	Remote bool
+	Fetched bool
+	LocalHeadBefore string
+	LocalHead string
+	RemoteHead string
+	FastForwarded bool
+	Replayed int
+	Pushed bool
+	Attempts int
+	Resolution ConflictPolicy
+	Conflicts []SyncConflict
+	ConflictsRef string
+}

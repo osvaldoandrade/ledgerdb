@@ -13,18 +13,33 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
+// Tests of the guard every write carries: the stream head it read, which
+// the store checks before it commits (TxWrite.ExpectedStreamHead), in both
+// history modes. It is what keeps two writers of one document from losing
+// an update, even in amend mode where transactions name no parent.
+
 // guardStore is an in-memory store holding at most one head tx per stream
 // path; it records the last TxWrite so tests can inspect what services send.
+// headCall counts the LoadStreamHead calls. PutTx stores nothing: a test
+// seeds heads with setHead.
+//
+// Concurrency: no lock; one goroutine per store.
 type guardStore struct {
 	heads    map[string][]byte
 	headCall int
 	written  TxWrite
 }
 
+// newGuardStore returns a store without any stream.
 func newGuardStore() *guardStore {
 	return &guardStore{heads: make(map[string][]byte)}
 }
 
+// setHead encodes tx as the only tx of streamPath, a stream or a state
+// entry, and returns its content hash; it fails the test t when tx does not
+// encode.
+//
+// Time: O(b) | Space: O(b), where b is the size of tx.
 func (g *guardStore) setHead(t *testing.T, streamPath string, tx domain.Transaction) string {
 	t.Helper()
 	encoded, err := txv3.Encoder{}.Encode(tx)
@@ -35,7 +50,11 @@ func (g *guardStore) setHead(t *testing.T, streamPath string, tx domain.Transact
 	return hash.SHA256{}.SumHex(encoded)
 }
 
-func (g *guardStore) LoadStreamHead(_ context.Context, _, streamPath string) (string, error) {
+// LoadStreamHead counts the call and returns the hash of the head tx, or ""
+// for a stream without one.
+//
+// Time: O(b) | Space: O(1), where b is the size of the head tx.
+func (g *guardStore) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
 	g.headCall++
 	data, ok := g.heads[streamPath]
 	if !ok {
@@ -44,7 +63,8 @@ func (g *guardStore) LoadStreamHead(_ context.Context, _, streamPath string) (st
 	return hash.SHA256{}.SumHex(data), nil
 }
 
-func (g *guardStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob, error) {
+// LoadHeadTx returns the head tx of streamPath, or ErrDocNotFound.
+func (g *guardStore) LoadHeadTx(_ context.Context, streamPath string) (TxBlob, error) {
 	data, ok := g.heads[streamPath]
 	if !ok {
 		return TxBlob{}, ErrDocNotFound
@@ -52,7 +72,9 @@ func (g *guardStore) LoadHeadTx(_ context.Context, _, streamPath string) (TxBlob
 	return TxBlob{Path: streamPath + "/tx/head", Bytes: data}, nil
 }
 
-func (g *guardStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]TxBlob, error) {
+// LoadStreamTxs returns the head tx of streamPath as the whole stream, or
+// ErrDocNotFound.
+func (g *guardStore) LoadStreamTxs(_ context.Context, streamPath string) ([]TxBlob, error) {
 	data, ok := g.heads[streamPath]
 	if !ok {
 		return nil, ErrDocNotFound
@@ -60,33 +82,54 @@ func (g *guardStore) LoadStreamTxs(_ context.Context, _, streamPath string) ([]T
 	return []TxBlob{{Path: streamPath + "/tx/head", Bytes: data}}, nil
 }
 
+// PutTx keeps write in written and reports its tx hash and id, without
+// storing anything.
 func (g *guardStore) PutTx(_ context.Context, write TxWrite) (PutResult, error) {
 	g.written = write
 	return PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
 }
 
+// guardClock is a Clock stopped at 1700000000 s. The write characterization
+// tests use it too, and the transaction bytes and hashes they pin carry this
+// timestamp.
 type guardClock struct{}
 
+// Now returns the fixed instant.
 func (guardClock) Now() time.Time { return time.Unix(1700000000, 0) }
 
+// guardIDs is an IDGenerator that always returns "01HGUARD", the tx id the
+// write characterization tests pin.
 type guardIDs struct{}
 
+// NewID returns the fixed id.
 func (guardIDs) NewID() (string, error) { return "01HGUARD", nil }
 
+// guardRepo is the repository path the services of the guard tests are
+// bound to. It is absolute, as a driver gives it, and never touched:
+// guardStore is a store of no repository, and a service only checks that
+// its bound path is not blank.
 const guardRepo = "/tmp/ledgerdb-guard-repo"
 
+// guardPut returns a PutService over store with the production codecs,
+// guardClock and guardIDs, in the sharded layout and the given history mode.
 func guardPut(store *guardStore, mode domain.HistoryMode) *PutService {
-	return NewPutService(store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
+	return NewPutService(guardRepo, store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
 }
 
+// guardDelete returns a DeleteService built like guardPut's service.
 func guardDelete(store *guardStore, mode domain.HistoryMode) *DeleteService {
-	return NewDeleteService(store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
+	return NewDeleteService(guardRepo, store, store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
 }
 
+// guardPatch returns a PatchService built like guardPut's service, with the
+// production patcher.
 func guardPatch(store *guardStore, mode domain.HistoryMode) *PatchService {
-	return NewPatchService(store, store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
+	return NewPatchService(guardRepo, store, store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, guardClock{}, guardIDs{}, domain.StreamLayoutSharded, mode)
 }
 
+// seedDoc makes payload the current document users/u1 of store: one PUT
+// that is both the stream head and the state entry, as a put writes it. It
+// returns the head's hash and fails the test t when the PUT does not encode.
 func seedDoc(t *testing.T, store *guardStore, payload string) string {
 	t.Helper()
 	tx := domain.Transaction{
@@ -98,11 +141,15 @@ func seedDoc(t *testing.T, store *guardStore, payload string) string {
 	return head
 }
 
+// TestPutSetsExpectedStreamHead checks, in both history modes, that a put
+// of a new document expects no stream (ExpectNoStream) and a put of an
+// existing one expects the head it read, read once; and that only append
+// mode makes that head the parent.
 func TestPutSetsExpectedStreamHead(t *testing.T) {
 	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, domain.HistoryModeAmend} {
 		t.Run(string(mode), func(t *testing.T) {
 			store := newGuardStore()
-			if _, err := guardPut(store, mode).Put(context.Background(), guardRepo, "users", "u1", []byte(`{"a":1}`)); err != nil {
+			if _, err := guardPut(store, mode).Put(context.Background(), "users", "u1", []byte(`{"a":1}`)); err != nil {
 				t.Fatalf("Put new doc: %v", err)
 			}
 			if store.written.ExpectedStreamHead != ExpectNoStream {
@@ -111,7 +158,7 @@ func TestPutSetsExpectedStreamHead(t *testing.T) {
 
 			head := seedDoc(t, store, `{"a":1}`)
 			store.headCall = 0
-			if _, err := guardPut(store, mode).Put(context.Background(), guardRepo, "users", "u1", []byte(`{"a":2}`)); err != nil {
+			if _, err := guardPut(store, mode).Put(context.Background(), "users", "u1", []byte(`{"a":2}`)); err != nil {
 				t.Fatalf("Put existing doc: %v", err)
 			}
 			if store.headCall != 1 {
@@ -136,18 +183,22 @@ func TestPutSetsExpectedStreamHead(t *testing.T) {
 func TestPutAndDeleteReuseStreamBytesForState(t *testing.T) {
 	store := newGuardStore()
 	seedDoc(t, store, `{"a":1}`)
-	if _, err := guardPut(store, domain.HistoryModeAppend).Put(context.Background(), guardRepo, "users", "u1", []byte(`{"a":2}`)); err != nil {
+	if _, err := guardPut(store, domain.HistoryModeAppend).Put(context.Background(), "users", "u1", []byte(`{"a":2}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	assertStateIsStream(t, store.written)
 
 	seedDoc(t, store, `{"a":1}`)
-	if _, err := guardDelete(store, domain.HistoryModeAppend).Delete(context.Background(), guardRepo, "users", "u1"); err != nil {
+	if _, err := guardDelete(store, domain.HistoryModeAppend).Delete(context.Background(), "users", "u1"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	assertStateIsStream(t, store.written)
 }
 
+// assertStateIsStream fails the test t unless write's state entry is its
+// stream tx itself: the same bytes and hash, the same parent, and a state
+// path. It requires a tx with a parent, so that the parent check means
+// something.
 func assertStateIsStream(t *testing.T, write TxWrite) {
 	t.Helper()
 	if write.Tx.ParentHash == "" {
@@ -161,12 +212,14 @@ func assertStateIsStream(t *testing.T, write TxWrite) {
 	}
 }
 
+// TestDeleteSetsExpectedStreamHead checks, in both history modes, that a
+// delete expects the head it read.
 func TestDeleteSetsExpectedStreamHead(t *testing.T) {
 	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, domain.HistoryModeAmend} {
 		t.Run(string(mode), func(t *testing.T) {
 			store := newGuardStore()
 			head := seedDoc(t, store, `{"a":1}`)
-			if _, err := guardDelete(store, mode).Delete(context.Background(), guardRepo, "users", "u1"); err != nil {
+			if _, err := guardDelete(store, mode).Delete(context.Background(), "users", "u1"); err != nil {
 				t.Fatalf("Delete: %v", err)
 			}
 			if store.written.ExpectedStreamHead != head {
@@ -176,12 +229,15 @@ func TestDeleteSetsExpectedStreamHead(t *testing.T) {
 	}
 }
 
+// TestPatchSetsExpectedStreamHead checks, in both history modes, that a
+// patch expects the head its base document was read at, and that the state
+// entry gets the patched document as a MERGE snapshot.
 func TestPatchSetsExpectedStreamHead(t *testing.T) {
 	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, domain.HistoryModeAmend} {
 		t.Run(string(mode), func(t *testing.T) {
 			store := newGuardStore()
 			head := seedDoc(t, store, `{"a":1}`)
-			if _, err := guardPatch(store, mode).Patch(context.Background(), guardRepo, "users", "u1",
+			if _, err := guardPatch(store, mode).Patch(context.Background(), "users", "u1",
 				[]byte(`[{"op":"replace","path":"/a","value":2}]`)); err != nil {
 				t.Fatalf("Patch: %v", err)
 			}

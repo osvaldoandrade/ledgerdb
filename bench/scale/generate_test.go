@@ -48,6 +48,13 @@ type GenStats struct {
 	HotIDs    []string      `json:"-"`
 }
 
+// profiles are the workloads LEDGERDB_SCALE_PROFILE names, as README.md
+// lists them.
+//
+// Why package-level: it is the table of named workloads, next to the
+// generator they drive. Read-only: TestScale copies the profile it picks
+// before it adjusts the copy, and nothing writes the map after
+// initialisation.
 var profiles = map[string]Profile{
 	// smoke: two days of traffic, payloads at 10% size. Fast enough for PRs.
 	"smoke": {Name: "smoke", Days: 2, CommitsPerDay: 1065, PayloadScale: 0.1, Seed: 1},
@@ -61,6 +68,10 @@ var profiles = map[string]Profile{
 	"measured": {Name: "measured", Days: 16, CommitsPerDay: 1065, PayloadScale: 1, Seed: 1},
 }
 
+// docKind is a category of documents of the generated workspace: the prefix
+// of their ids, their weight among new documents, the range of revisions
+// each gets, whether it is hot (a run record, rewritten while a run is
+// live) and the range of its payload size.
 type docKind struct {
 	prefix  string
 	weight  float64 // share of newly created documents
@@ -73,6 +84,12 @@ type docKind struct {
 
 // Category mix measured on the sample: small work items 42%, hot run records
 // 11%, effort reports 4%, projects 1%, the rest small metadata/wiki documents.
+//
+// pickKind draws the next new document among the kinds that are not hot, by
+// weight; Generate starts the hot kind (kinds[1], run records) itself,
+// while fewer than three runs are live. Package-level because the generator
+// reads it for every new document; read-only: nothing writes it after
+// initialisation.
 var kinds = []docKind{
 	{prefix: "app/flows/work/", weight: 0.48, minRevs: 1, maxRevs: 6, minSize: 300, maxSize: 2_000},
 	{prefix: "app/flows/runs/RUN-", weight: 0.11, minRevs: 5, maxRevs: 400, hot: true, minSize: 140_000, maxSize: 260_000},
@@ -81,6 +98,10 @@ var kinds = []docKind{
 	{prefix: "app/wiki/", weight: 0.34, minRevs: 1, maxRevs: 3, minSize: 300, maxSize: 5_000},
 }
 
+// genDoc is one document of the generated workspace: its id and kind, the
+// number of revisions it will get (target) and has got, its payload size,
+// the hash of its last transaction (the parent of the next) and the text
+// every revision of it varies (revisionText).
 type genDoc struct {
 	id        string
 	kind      docKind
@@ -94,6 +115,17 @@ type genDoc struct {
 // Generate creates a bare, sharded, append-mode LedgerDB repository at dir
 // following p. It streams commits into `git fast-import`, so a year of traffic
 // takes minutes instead of hours.
+//
+// Requires: git on PATH, and dir not a repository yet. Guarantees: the same
+// profile gives the same documents, transactions and commits, which the
+// cache of prepareRepo relies on.
+// Errors: those of init, of starting, feeding and waiting for fast-import
+// (whose stderr is the process's), and of ctx, checked before every commit.
+//
+// Time: O(c·s + d·a) | Space: O(d·s), where c is the number of commits
+// (Days·CommitsPerDay), s the size of a payload, d the number of documents
+// created and a the number of documents with revisions left, which remove
+// scans when one is done; the work of git fast-import comes on top.
 func Generate(ctx context.Context, dir string, p Profile) (GenStats, error) {
 	start := time.Now()
 	if p.Collection == "" {
@@ -102,8 +134,8 @@ func Generate(ctx context.Context, dir string, p Profile) (GenStats, error) {
 	if p.PayloadScale <= 0 {
 		p.PayloadScale = 1
 	}
-	init := repoapp.NewInitService(gitrepo.NewStore(), fixedClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
-	if err := init.Init(ctx, dir, repoapp.InitOptions{
+	init := repoapp.NewInitService(dir, gitrepo.NewRuntime().NewStore(dir, gitrepo.StoreOptions{}), fixedClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
+	if err := init.Init(ctx, repoapp.InitOptions{
 		Name: "scale-" + p.Name, StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend,
 	}); err != nil {
 		return GenStats{}, fmt.Errorf("init: %w", err)
@@ -211,6 +243,18 @@ func Generate(ctx context.Context, dir string, p Profile) (GenStats, error) {
 	return stats, nil
 }
 
+// writeRevision writes the next revision of d, a put of its whole payload
+// at time ts, as commit i of main in the fast-import stream w: the
+// transaction in the document's stream (TxV3, chained to the previous one),
+// the stream's HEAD, and the state entry with its HEAD, laid out as a
+// sharded LedgerDB write would. It advances d (its revision count and the
+// hash of its last transaction) and counts the payload in stats.
+//
+// Errors: those of encoding the payload or the transaction, and of the last
+// write to w; w keeps the first write error, which Generate also gets from
+// its Flush.
+//
+// Time: O(s) | Space: O(s), where s is the size of d's payload.
 func writeRevision(w *bufio.Writer, collection string, d *genDoc, i int, ts int64, stats *GenStats) error {
 	d.revisions++
 	payload := map[string]any{
@@ -252,7 +296,7 @@ func writeRevision(w *bufio.Writer, collection string, d *genDoc, i int, ts int6
 	txName := fmt.Sprintf("tx/%d_put.txpb", ts)
 	msg := "ledgerdb tx " + tx.TxID
 
-	fmt.Fprintf(w, "commit refs/heads/main\ncommitter ledgerdb <ledgerdb@local> %d +0000\ndata %d\n%s\n", ts/1e9, len(msg), msg)
+	_, _ = fmt.Fprintf(w, "commit refs/heads/main\ncommitter ledgerdb <ledgerdb@local> %d +0000\ndata %d\n%s\n", ts/1e9, len(msg), msg)
 	writeInline(w, stream+"/"+txName, txBytes)
 	writeInline(w, stream+"/HEAD", []byte(txName+"\n"))
 	writeInline(w, state+"/tx/current.txpb", stateBytes)
@@ -261,8 +305,14 @@ func writeRevision(w *bufio.Writer, collection string, d *genDoc, i int, ts int6
 	return err
 }
 
+// writeInline adds to the commit being written on w the file path, with
+// data as its content (a fast-import inline modify). It ignores write
+// errors: w keeps the first one, and the caller sees it at its next checked
+// write or at the Flush of Generate.
+//
+// Time: O(n) | Space: O(1), where n is len(data).
 func writeInline(w *bufio.Writer, path string, data []byte) {
-	fmt.Fprintf(w, "M 100644 inline %s\ndata %d\n", path, len(data))
+	_, _ = fmt.Fprintf(w, "M 100644 inline %s\ndata %d\n", path, len(data))
 	_, _ = w.Write(data)
 	_ = w.WriteByte('\n')
 }
@@ -270,6 +320,8 @@ func writeInline(w *bufio.Writer, path string, data []byte) {
 // revisionText mutates a small window of the document per revision, the way a
 // run record gains a few steps at a time, so git delta compression behaves like
 // production data.
+//
+// Time: O(s) | Space: O(s), where s is len(d.base).
 func revisionText(d *genDoc) string {
 	text := append([]byte(nil), d.base...)
 	marker := fmt.Sprintf(" step-%05d-ok ", d.revisions)
@@ -280,9 +332,16 @@ func revisionText(d *genDoc) string {
 	return string(text)
 }
 
+// words is the vocabulary of makeText, words of the measured workspace.
+// Package-level so that it is split once, not for every document; read-only:
+// nothing writes it after initialisation.
 var words = strings.Fields("campanha briefing roteiro criativo cliente marca entrega revisão aprovado " +
 	"pending running completed step agent review asset slide piece prompt output context summary")
 
+// makeText returns size bytes of words drawn from rng, separated by spaces
+// (the last one may be cut).
+//
+// Time: O(size) | Space: O(size).
 func makeText(rng *rand.Rand, size int) []byte {
 	var b strings.Builder
 	for b.Len() < size {
@@ -292,6 +351,12 @@ func makeText(rng *rand.Rand, size int) []byte {
 	return []byte(b.String()[:size])
 }
 
+// sampleRevisions draws from rng the number of revisions a new document of
+// kind k gets, within [k.minRevs, k.maxRevs]: geometric for most kinds, so
+// most documents get one, and log-normal for hot run records, whose median
+// is about 25.
+//
+// Time: O(r) | Space: O(1), where r is k.maxRevs-k.minRevs.
 func sampleRevisions(rng *rand.Rand, k docKind) int {
 	if !k.hot {
 		// Geometric-ish: most documents get one revision.
@@ -312,6 +377,10 @@ func sampleRevisions(rng *rand.Rand, k docKind) int {
 	return v
 }
 
+// pickKind draws from rng the kind of a new document among the kinds that
+// are not hot, in proportion to their weights.
+//
+// Time: O(k) | Space: O(1), where k is len(kinds).
 func pickKind(rng *rand.Rand) docKind {
 	var total float64
 	for _, k := range kinds {
@@ -332,6 +401,11 @@ func pickKind(rng *rand.Rand) docKind {
 	return kinds[0]
 }
 
+// remove returns list without d, moving the last element into its place
+// (the order of an active list does not matter, only its members); list
+// comes back as it was when d is not in it.
+//
+// Time: O(n) | Space: O(1), where n is len(list).
 func remove(list []*genDoc, d *genDoc) []*genDoc {
 	for i, item := range list {
 		if item == d {
@@ -342,6 +416,9 @@ func remove(list []*genDoc, d *genDoc) []*genDoc {
 	return list
 }
 
+// fixedClock is the clock Generate gives the init of a repository, so that
+// every generated repository records the same creation time.
 type fixedClock struct{ t time.Time }
 
+// Now returns the fixed time.
 func (c fixedClock) Now() time.Time { return c.t }

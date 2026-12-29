@@ -12,7 +12,11 @@ import (
 
 // newWALSidecar creates a sidecar with the contract table in WAL mode and
 // leaves frames in the write-ahead log (the writer stays open so the WAL is
-// not checkpointed on close).
+// not checkpointed on close). The state row records lastCommit. It returns
+// the path and the writer, which closes when the test ends, and fails the
+// test on any error.
+//
+// Time: O(1) | Space: O(1): about 100 KiB written in fixed statements.
 func newWALSidecar(t *testing.T, lastCommit string) (string, *sql.DB) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "index.db")
@@ -51,6 +55,9 @@ func newWALSidecar(t *testing.T, lastCommit string) (string, *sql.DB) {
 	return path, db
 }
 
+// TestMaintainCheckpointsAndTruncatesWAL checks that Maintain checkpoints a
+// WAL that holds frames and truncates the -wal file to zero bytes, and that
+// its report says so: not skipped, optimized, not busy, no frame left.
 func TestMaintainCheckpointsAndTruncatesWAL(t *testing.T) {
 	path, _ := newWALSidecar(t, "abc")
 	before, err := os.Stat(path + "-wal")
@@ -73,6 +80,10 @@ func TestMaintainCheckpointsAndTruncatesWAL(t *testing.T) {
 	}
 }
 
+// TestMaintainAndProbeNeverCreateADatabase checks that Maintain and
+// IndexHead on a missing sidecar report it skipped or absent and create
+// neither the file nor its directory: maintenance and doctor must never
+// create a sidecar they were only asked to compact or inspect.
 func TestMaintainAndProbeNeverCreateADatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "index.db")
 	report, err := New().Maintain(context.Background(), path)
@@ -91,6 +102,10 @@ func TestMaintainAndProbeNeverCreateADatabase(t *testing.T) {
 	}
 }
 
+// TestIndexHeadReadsLastCommit checks that IndexHead reads the last indexed
+// commit of a live WAL sidecar, frames not yet checkpointed included, and
+// that a missing state row reads as never synced, an empty commit, not as
+// an error.
 func TestIndexHeadReadsLastCommit(t *testing.T) {
 	path, writer := newWALSidecar(t, "0123456789abcdef0123456789abcdef01234567")
 	head, err := New().IndexHead(context.Background(), path)
@@ -106,6 +121,9 @@ func TestIndexHeadReadsLastCommit(t *testing.T) {
 	}
 }
 
+// TestIndexHeadRejectsForeignDatabase checks that a database without
+// ledger_index_state is reported as existing, with an error, so doctor does
+// not take a foreign file for a sidecar that was never synced.
 func TestIndexHeadRejectsForeignDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "other.db")
 	db, err := sql.Open("sqlite", path)
@@ -122,6 +140,9 @@ func TestIndexHeadRejectsForeignDatabase(t *testing.T) {
 	}
 }
 
+// TestSidecarRejectsAmbiguousPaths checks that a directory, a blank path and
+// a path with a "?", at which the driver would cut it and open another
+// file, are refused.
 func TestSidecarRejectsAmbiguousPaths(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := New().IndexHead(context.Background(), dir); err == nil {

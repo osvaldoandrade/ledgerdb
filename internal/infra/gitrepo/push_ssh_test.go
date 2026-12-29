@@ -89,6 +89,13 @@ func TestSystemGitMayRecoverGoGitSSHFailures(t *testing.T) {
 
 // sshTestServer serves SSH on a loopback port until the test ends, and
 // accepts no client key. ciphers, when set, are the only ones it offers.
+//
+// It returns the listening address. The accept loop runs on a goroutine of
+// its own, which ends when the cleanup closes the listener; each connection
+// gets a goroutine that ends with its (always failed) handshake. Fails the
+// test when it cannot listen.
+//
+// Time: O(1) | Space: O(1), plus one goroutine per open connection.
 func sshTestServer(t *testing.T, hostKey ssh.Signer, ciphers []string) string {
 	t.Helper()
 	config := &ssh.ServerConfig{
@@ -120,6 +127,10 @@ func sshTestServer(t *testing.T, hostKey ssh.Signer, ciphers []string) string {
 	return listener.Addr().String()
 }
 
+// sshTestSigner returns a new ed25519 key as an SSH signer, for a host key
+// or a client key. Fails the test when the key cannot be made.
+//
+// Time: O(1) | Space: O(1): 32 bytes read from crypto/rand.
 func sshTestSigner(t *testing.T) ssh.Signer {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)

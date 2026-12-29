@@ -1,30 +1,31 @@
 package cli
 
 import (
-	"context"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"modernc.org/sqlite"
 )
 
-func newQueryCmd(opts *RootOptions) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "query",
-		Short: "Query the SQLite sidecar index",
-		Args:  groupArgs,
-		RunE:  runHelp,
-	}
-	cmd.AddCommand(newQueryExplainCmd(opts))
-	return cmd
+// newQueryCmd builds `query`, the group of the commands on queries of the
+// SQLite sidecar.
+func newQueryCmd(*RootOptions) *cobra.Command {
+	return groupCmd("query", "Query the SQLite sidecar index")
 }
 
+// newQueryExplainCmd builds `query explain`, which shows how SQLite would
+// run a query on the sidecar (Index.ExplainQueryPlan, on a read-only
+// connection) as a tree (writeExplainResult).
+//
+// Errors: a usage error (exit 2) for a blank query, before the sidecar is
+// opened; domain.ErrInvalidSQL, wrapped, for SQL SQLite rejects or more than
+// one statement, exit 2; a sidecar that cannot be read, exit 1.
+// Concurrency: see RootOptions.
+//
+// Time: O(s) | Space: O(s) for the command, where s is the number of steps
+// of the plan, plus SQLite's planning.
 func newQueryExplainCmd(opts *RootOptions) *cobra.Command {
 	var dbPath string
 	cmd := &cobra.Command{
@@ -36,8 +37,10 @@ Use it to check that a query uses the indexes declared with "ledgerdb
 collection apply".`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			path := resolveSidecarPath(dbPath, opts.RepoPath)
-			plan, err := explainQueryPlan(cmd.Context(), path, args[0])
+			if strings.TrimSpace(args[0]) == "" {
+				return usageError{err: errors.New("sql query is required")}
+			}
+			plan, err := opts.deps.Index.ExplainQueryPlan(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoFlag), args[0])
 			if err != nil {
 				return err
 			}
@@ -48,140 +51,74 @@ collection apply".`,
 	return cmd
 }
 
-// explainPlanColumns are the columns of an EXPLAIN QUERY PLAN result.
-var explainPlanColumns = []string{"id", "parent", "notused", "detail"}
-
-// explainPlanRow mirrors the EXPLAIN QUERY PLAN output columns.
-type explainPlanRow struct {
-	ID     int    `json:"id"`
-	Parent int    `json:"parent"`
-	Detail string `json:"detail"`
-}
-
-func resolveSidecarPath(flag, repoPath string) string {
-	if strings.TrimSpace(flag) != "" {
-		return flag
+// resolveSidecarPath returns the sidecar query explain reads: dbFlag (--db)
+// when it is not blank, else index.db in the directory of repoFlag (--repo
+// as given), or in the working directory when repoFlag is blank.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why the flag as given, not the resolved repository: the default has always
+// been joined to --repo as written, untrimmed, and the resolved path would
+// name another file for a --repo with surrounding spaces.
+func resolveSidecarPath(dbFlag, repoFlag string) string {
+	if strings.TrimSpace(dbFlag) != "" {
+		return dbFlag
 	}
-	if strings.TrimSpace(repoPath) == "" {
+	if strings.TrimSpace(repoFlag) == "" {
 		return "index.db"
 	}
-	return filepath.Join(repoPath, "index.db")
+	return filepath.Join(repoFlag, "index.db")
 }
 
-// sqliteError is SQLITE_ERROR, the primary result code of SQL that SQLite
-// cannot run on this database: a syntax error, a table, column or function
-// that does not exist.
-const sqliteError = 1
-
-// invalidSQL marks err as the caller's mistake (exit 2) when SQLite rejected
-// the query itself. A sidecar that is missing, unreadable or not a database
-// has other result codes and stays an internal error.
-func invalidSQL(step string, err error) error {
-	var sqliteErr *sqlite.Error
-	if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqliteError {
-		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: fmt.Errorf("invalid SQL: %w", err)}
-	}
-	return fmt.Errorf("%s: %w", step, err)
-}
-
-func explainQueryPlan(ctx context.Context, dbPath, query string) ([]explainPlanRow, error) {
-	if strings.TrimSpace(query) == "" {
-		return nil, usageError{err: errors.New("sql query is required")}
-	}
-	if strings.TrimSpace(dbPath) == "" {
-		return nil, fmt.Errorf("sqlite path required")
-	}
-
-	// Open read-only to avoid mutating the sidecar.
-	dsn := "file:" + dbPath + "?mode=ro"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-
-	stmt := "EXPLAIN QUERY PLAN " + query
-	rows, err := db.QueryContext(ctx, stmt)
-	if err != nil {
-		return nil, invalidSQL("explain query plan", err)
-	}
-	defer func() {
-		_ = rows.Close()
-	}()
-
-	// Only the first statement of a query runs under EXPLAIN QUERY PLAN. A
-	// query with more hands back the rows of a later statement, not a plan.
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, invalidSQL("explain query plan", err)
-	}
-	if !slices.Equal(cols, explainPlanColumns) {
-		return nil, ExitError{Code: ExitInvalid, Kind: KindValidation,
-			Err: errors.New("invalid SQL: explain takes one statement, and the query has more")}
-	}
-
-	var plan []explainPlanRow
-	for rows.Next() {
-		var row explainPlanRow
-		var notused int
-		if err := rows.Scan(&row.ID, &row.Parent, &notused, &row.Detail); err != nil {
-			return nil, fmt.Errorf("scan plan row: %w", err)
-		}
-		plan = append(plan, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, invalidSQL("iterate plan rows", err)
-	}
-	return plan, nil
-}
-
-func writeExplainResult(cmd *cobra.Command, plan []explainPlanRow, asJSON bool) error {
+// writeExplainResult prints a query plan on the stdout of cmd: with asJSON
+// the rows as an array, [] for an empty plan; else "(empty plan)", or the
+// title QUERY PLAN and one "- <detail>" line per step, indented two spaces
+// per level below the top.
+//
+// Errors: the writer's; no line is written after the first error.
+// Concurrency: see RootOptions.
+//
+// Time: O(s·d) | Space: O(s), where s is the number of steps and d the depth
+// of the plan.
+func writeExplainResult(cmd *cobra.Command, plan []PlanRow, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		if plan == nil {
-			plan = []explainPlanRow{}
-		}
-		return encoder.Encode(plan)
+		return writeJSON(out, orEmpty(plan))
 	}
-
 	if len(plan) == 0 {
 		_, err := fmt.Fprintln(out, "(empty plan)")
 		return err
 	}
-
-	ui := newRenderer(out, asJSON)
-	indent := childIndentByParent(plan)
+	ui := newRenderer(out, false)
+	depths := planDepths(plan)
 	if _, err := fmt.Fprintf(out, "%s\n", ui.key("QUERY PLAN")); err != nil {
 		return err
 	}
 	for _, row := range plan {
-		prefix := strings.Repeat("  ", indent[row.ID])
-		if _, err := fmt.Fprintf(out, "%s- %s\n", prefix, row.Detail); err != nil {
+		if _, err := fmt.Fprintf(out, "%s- %s\n", strings.Repeat("  ", depths[row.ID]), row.Detail); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// childIndentByParent computes nesting depth for each row id based on parent links.
-func childIndentByParent(plan []explainPlanRow) map[int]int {
+// planDepths returns the depth of every step of plan by its id: 0 for a
+// step at the top (parent 0), else one more than its parent's, with a parent
+// not seen yet counting as the top.
+//
+// Requires: SQLite lists a parent before its children, as EXPLAIN QUERY PLAN
+// does, for the depths to follow the tree.
+// Guarantees: a step whose id repeats gets the depth of its last row.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(s) | Space: O(s), where s is the number of steps.
+func planDepths(plan []PlanRow) map[int]int {
 	depths := make(map[int]int, len(plan))
 	for _, row := range plan {
-		if row.Parent == 0 {
-			depths[row.ID] = 0
-			continue
+		depth := 0
+		if row.Parent != 0 {
+			depth = depths[row.Parent] + 1
 		}
-		parentDepth, ok := depths[row.Parent]
-		if !ok {
-			parentDepth = 0
-		}
-		depths[row.ID] = parentDepth + 1
+		depths[row.ID] = depth
 	}
 	return depths
 }

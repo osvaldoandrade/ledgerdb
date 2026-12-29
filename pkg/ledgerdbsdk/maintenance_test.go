@@ -12,29 +12,43 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 )
 
+// newMaintenanceTestClient returns a client, closed when the test ends, of a
+// new bare sharded/append repository without documents, whose sidecar file
+// is not created yet. It fails the test with t.Fatalf when a step fails.
+//
+// Unlike newFormatTestRepo with offlineTestConfig, it puts the sidecar in a
+// temporary directory of its own, outside the repository, leaves Index.Fetch
+// on (the repository has no origin, so a sync fetches nothing) and writes a
+// db.yaml with another name and no creation time. The maintenance tests
+// check Doctor and Maintain on this setup, so it is kept rather than merged
+// into those helpers; only the client comes from newFormatTestClient.
+//
+// Time: O(1) | Space: O(1): a fixed set of directories and files.
 func newMaintenanceTestClient(t *testing.T) *Client {
 	t.Helper()
 	ctx := context.Background()
 	repo := filepath.Join(t.TempDir(), "repo")
-	store := gitrepo.NewStore()
-	if err := store.Init(ctx, repo); err != nil {
+	store := process.Git.NewStore(repo, gitrepo.StoreOptions{})
+	if err := store.Init(ctx); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	manifest := domain.Manifest{Version: 2, Name: "sdk", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}
-	if err := store.WriteManifest(ctx, repo, manifest); err != nil {
+	if err := store.WriteManifest(ctx, manifest); err != nil {
 		t.Fatalf("manifest: %v", err)
 	}
 	cfg := DefaultConfig(repo)
 	cfg.AutoSync = false
 	cfg.Index.DBPath = filepath.Join(t.TempDir(), "index.db")
-	client, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	return client
+	return newFormatTestClient(t, cfg)
 }
 
+// TestClientMaintainPacksAndKeepsDocumentsReadable checks Maintain end to
+// end on a repository of fifteen writes with a synced sidecar: it leaves
+// fewer objects to consolidate (PendingObjects) and fewer packs than it
+// found, runs fsck and maintains the sidecar, every document still reads
+// back, and Doctor then reports the maintenance, no loose-object problem and
+// a sidecar at main. Maintain runs git, so the test is skipped without git
+// on PATH.
 func TestClientMaintainPacksAndKeepsDocumentsReadable(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary not available")
@@ -92,6 +106,12 @@ func TestClientMaintainPacksAndKeepsDocumentsReadable(t *testing.T) {
 	}
 }
 
+// TestClientDoctorWithoutIndexAndMaintainSkipIndex checks that Doctor on a
+// new repository whose sidecar file does not exist reports no index and
+// skips the sidecar check, finds main in order and no maintenance yet; and
+// that Maintain with SkipIndex leaves the sidecar alone (no sqlite step) and
+// runs no fsck. The Maintain half needs git on PATH and is left out without
+// it.
 func TestClientDoctorWithoutIndexAndMaintainSkipIndex(t *testing.T) {
 	ctx := context.Background()
 	client := newMaintenanceTestClient(t)

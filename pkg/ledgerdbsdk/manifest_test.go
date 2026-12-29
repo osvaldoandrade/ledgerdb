@@ -8,9 +8,11 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Reproduces B2 through the SDK: without db.yaml (a plain git clone) the SDK
-// used to fall back to the flat layout and could not find documents of a
-// sharded repository.
+// TestNewWithoutManifestDetectsShardedLayout reproduces through the SDK the
+// bug fixed in #129 (missing db.yaml): without db.yaml (a plain git clone)
+// the SDK used to fall back to the flat layout and could not find documents
+// of a sharded repository. New must detect sharded/append from the
+// documents, and Get must find them.
 func TestNewWithoutManifestDetectsShardedLayout(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	putFormatTestDocs(t, newFormatTestClient(t, offlineTestConfig(repoPath)), "users", "u1")
@@ -29,6 +31,11 @@ func TestNewWithoutManifestDetectsShardedLayout(t *testing.T) {
 	}
 }
 
+// TestNewWithoutManifestDetectsFlatAmend checks detection for the other
+// format: a flat repository written in amend mode, without db.yaml, opens
+// as flat/amend rather than with the defaults of a new repository
+// (sharded/append), with which its writes would land where its readers do
+// not look.
 func TestNewWithoutManifestDetectsFlatAmend(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutFlat, domain.HistoryModeAmend)
 	putFormatTestDocs(t, newFormatTestClient(t, offlineTestConfig(repoPath)), "users", "u1")
@@ -40,6 +47,10 @@ func TestNewWithoutManifestDetectsFlatAmend(t *testing.T) {
 	}
 }
 
+// TestNewRejectsConfigContradictingDetectedFormat checks that a format
+// detected from the documents binds the client like db.yaml does: a
+// configured layout or history mode that contradicts it fails New with
+// ErrManifestMismatch, and one that agrees is accepted.
 func TestNewRejectsConfigContradictingDetectedFormat(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	putFormatTestDocs(t, newFormatTestClient(t, offlineTestConfig(repoPath)), "users", "u1")
@@ -66,8 +77,10 @@ func TestNewRejectsConfigContradictingDetectedFormat(t *testing.T) {
 	}
 }
 
-// With nothing to detect (no db.yaml, no documents) explicit config decides,
-// as before.
+// TestNewWithoutManifestOrDocumentsUsesExplicitConfig checks that with
+// nothing to detect (no db.yaml, no documents) the configured format
+// decides, as it did before detection existed, and that an empty one takes
+// the defaults of a new repository.
 func TestNewWithoutManifestOrDocumentsUsesExplicitConfig(t *testing.T) {
 	repoPath := newFormatTestRepo(t, "", "")
 
@@ -85,6 +98,10 @@ func TestNewWithoutManifestOrDocumentsUsesExplicitConfig(t *testing.T) {
 	}
 }
 
+// TestNewWithManifestStillRejectsMismatch checks that detection did not
+// weaken the check against db.yaml: a configured layout that contradicts the
+// manifest of a repository without documents still fails New with
+// ErrManifestMismatch.
 func TestNewWithManifestStillRejectsMismatch(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutFlat, domain.HistoryModeAppend)
 	cfg := offlineTestConfig(repoPath)
@@ -94,6 +111,10 @@ func TestNewWithManifestStillRejectsMismatch(t *testing.T) {
 	}
 }
 
+// TestNewWithoutManifestAmbiguousFormatFails checks that New refuses a
+// repository without db.yaml whose collections disagree on the format, with
+// ErrFormatAmbiguous, even when the config names one of the two formats:
+// opening it with either would hide the documents of the other.
 func TestNewWithoutManifestAmbiguousFormatFails(t *testing.T) {
 	repoPath := newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	putFormatTestDocs(t, newFormatTestClient(t, offlineTestConfig(repoPath)), "users", "u1")

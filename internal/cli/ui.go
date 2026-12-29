@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"math"
@@ -10,6 +9,8 @@ import (
 	"time"
 )
 
+// The escape sequences of the text styles: bold or dim, and a foreground
+// colour of the 256-colour palette. A styled text ends with ansiReset.
 const (
 	ansiReset   = "\x1b[0m"
 	ansiBold    = "\x1b[1m"
@@ -21,50 +22,66 @@ const (
 	ansiCyan    = "\x1b[38;5;51m"
 )
 
+// renderer styles the text output of a command: with colour on, each style
+// wraps a text in its escape sequences; with colour off, every style returns
+// the text unchanged, so the same code writes for a terminal and for a
+// program.
+//
+// Invariants: color is decided once per output stream (newRenderer); the zero
+// renderer writes without colour.
+// Concurrency: a plain value; safe from any goroutine.
 type renderer struct {
 	color bool
 }
 
+// newRenderer returns the renderer of the output stream out, in colour when
+// colorEnabled says so.
+//
+// Time: O(1) | Space: O(1), plus one stat system call when out is a file.
 func newRenderer(out io.Writer, asJSON bool) renderer {
 	return renderer{color: colorEnabled(out, asJSON)}
 }
 
+// colorEnabled reports whether the text written to out is coloured: only
+// when out is a terminal (a file that is a character device, with TERM set
+// and not "dumb"), never with --json, and never when NO_COLOR is set to
+// anything but blanks (https://no-color.org).
+//
+// Concurrency: reads the environment; safe from any goroutine.
+// Why only a terminal: a pipe, a file or a buffer (serve, the tests) is read
+// by a program, which escape sequences would confuse.
+//
+// Time: O(1) | Space: O(1), plus one stat system call when out is a file.
 func colorEnabled(out io.Writer, asJSON bool) bool {
-	if asJSON {
-		return false
-	}
-	if strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
-		return false
-	}
-	return isTerminal(out)
-}
-
-func spinnerEnabled(out io.Writer, asJSON bool) bool {
-	if asJSON {
-		return false
-	}
-	if strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
-		return false
-	}
-	return isTerminal(out)
-}
-
-func isTerminal(out io.Writer) bool {
 	file, ok := out.(*os.File)
-	if !ok {
+	if asJSON || !ok || strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
 		return false
 	}
 	info, err := file.Stat()
-	if err != nil {
-		return false
-	}
-	if info.Mode()&os.ModeCharDevice == 0 {
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
 	term := strings.TrimSpace(os.Getenv("TERM"))
 	return term != "" && term != "dumb"
 }
 
+// spinnerEnabled reports whether a spinner is drawn on out while a command
+// works: under the same conditions as colour (colorEnabled), so that a
+// program that reads the output sees neither.
+//
+// Why a name of its own: the commands ask for the spinner and for colour
+// separately, which keeps either rule free to change alone.
+//
+// Time: O(1) | Space: O(1), plus one stat system call when out is a file.
+func spinnerEnabled(out io.Writer, asJSON bool) bool {
+	return colorEnabled(out, asJSON)
+}
+
+// wrap returns value between the escape sequence code and the reset
+// sequence, or value unchanged when colour is off or value is empty: an
+// empty text gets no sequences, which would print nothing.
+//
+// Time: O(n) | Space: O(n) with colour on, where n is len(value).
 func (r renderer) wrap(code, value string) string {
 	if !r.color || value == "" {
 		return value
@@ -72,48 +89,59 @@ func (r renderer) wrap(code, value string) string {
 	return code + value + ansiReset
 }
 
-func (r renderer) key(value string) string {
-	return r.wrap(ansiBold+ansiCyan, value)
-}
+// key styles the key of a "key: value" line and a heading: bold cyan.
+func (r renderer) key(value string) string { return r.wrap(ansiBold+ansiCyan, value) }
 
-func (r renderer) ok(value string) string {
-	return r.wrap(ansiBold+ansiGreen, value)
-}
+// ok styles a success: bold green.
+func (r renderer) ok(value string) string { return r.wrap(ansiBold+ansiGreen, value) }
 
-func (r renderer) warn(value string) string {
-	return r.wrap(ansiBold+ansiYellow, value)
-}
+// warn styles a warning, or what deserves a look: bold yellow.
+func (r renderer) warn(value string) string { return r.wrap(ansiBold+ansiYellow, value) }
 
-func (r renderer) err(value string) string {
-	return r.wrap(ansiBold+ansiRed, value)
-}
+// err styles a failure: bold red.
+func (r renderer) err(value string) string { return r.wrap(ansiBold+ansiRed, value) }
 
-func (r renderer) accent(value string) string {
-	return r.wrap(ansiBold+ansiMagenta, value)
-}
+// accent styles what a command is busy with, or a name to notice: bold
+// magenta.
+func (r renderer) accent(value string) string { return r.wrap(ansiBold+ansiMagenta, value) }
 
-func (r renderer) dim(value string) string {
-	return r.wrap(ansiDim, value)
-}
+// dim styles a secondary detail: dim.
+func (r renderer) dim(value string) string { return r.wrap(ansiDim, value) }
 
-func (r renderer) bar(width int, ratio float64) string {
+// bar returns a progress bar of width cells between brackets ("[===---]"),
+// the share ratio of them filled with "=", rounded to the nearest cell, and
+// the rest with "-". ratio is clamped to [0, 1]; a width of 0 or less draws
+// 20 cells. A bar carries no colour.
+//
+// Requires: ratio is not NaN; the callers divide by a total they checked is
+// not 0.
+//
+// Time: O(w) | Space: O(w), where w is the number of cells.
+func (renderer) bar(width int, ratio float64) string {
 	if width <= 0 {
 		width = 20
 	}
-	if ratio < 0 {
-		ratio = 0
-	}
-	if ratio > 1 {
-		ratio = 1
-	}
-	filled := int(math.Round(ratio * float64(width)))
-	if filled > width {
-		filled = width
-	}
+	filled := int(math.Round(min(max(ratio, 0), 1) * float64(width)))
 	return "[" + strings.Repeat("=", filled) + strings.Repeat("-", width-filled) + "]"
 }
 
-func withSpinner(ctx context.Context, out io.Writer, enabled bool, label string, fn func() error) error {
+// withSpinner runs fn and returns its error. With enabled, it draws a spinner
+// on out while fn runs: every 120ms a carriage return, the next of the frames
+// | / - \, a space and label; once fn returned, a carriage return and the
+// sequence that erases the line, so that what the command prints next starts
+// on a clean line.
+//
+// Requires: with enabled, out is a terminal (spinnerEnabled) and label holds
+// no newline.
+// Concurrency: fn runs on a goroutine of its own, which withSpinner owns and
+// whose end it always awaits; only withSpinner writes to out meanwhile.
+// Why no context: fn works under the context of its command and returns soon
+// once it is cancelled. Returning before fn would leave it running with
+// nobody to await it, and a frame on the line the command writes next; a
+// loop that also waited for a context would spin once it is done.
+//
+// Time: O(t) | Space: O(1), where t is how long fn runs: one frame per 120ms.
+func withSpinner(out io.Writer, enabled bool, label string, fn func() error) error {
 	if !enabled {
 		return fn()
 	}
@@ -125,22 +153,13 @@ func withSpinner(ctx context.Context, out io.Writer, enabled bool, label string,
 	frames := []string{"|", "/", "-", "\\"}
 	ticker := time.NewTicker(120 * time.Millisecond)
 	defer ticker.Stop()
-
-	frame := 0
-	for {
+	for frame := 0; ; frame++ {
 		select {
 		case err := <-done:
-			clearLine(out)
+			_, _ = io.WriteString(out, "\r\x1b[2K")
 			return err
 		case <-ticker.C:
 			_, _ = fmt.Fprintf(out, "\r%s %s", frames[frame%len(frames)], label)
-			frame++
-		case <-ctx.Done():
-			// Continue until fn returns to avoid breaking output mid-flight.
 		}
 	}
-}
-
-func clearLine(out io.Writer) {
-	_, _ = fmt.Fprint(out, "\r\x1b[2K")
 }

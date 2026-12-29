@@ -17,60 +17,82 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-func (s *Store) ListDocStreams(ctx context.Context, repoPath string) ([]string, error) {
+// ListDocStreams returns the path of every document stream on
+// refs/heads/main of the repository of s, e.g.
+// "documents/users/DOC_<hash>", sorted.
+//
+// Guarantees: nil, without error, for a repository without commits (or with
+// an empty main) and for a tree without documents/; every directory right
+// under documents/ is a collection, whatever its name, and below it a
+// directory whose name starts with DOC_ is a stream, at any depth, so both
+// layouts list.
+// Errors: ctx.Err() itself, checked before each collection and each entry;
+// the handle cache's; loadMainTree's; "read documents tree: <cause>"; "read
+// collection tree <name>: <cause>"; collectDocStreams'.
+// Concurrency: holds the handle of the repository for the whole call, so it
+// waits for a maintenance run of the same runtime; it takes no repository lock, so
+// writers and maintenance in other processes do not block it.
+//
+// Time: O(t + s·log s) | Space: O(s + w), where t is the number of entries
+// of the trees below documents/ down to the streams, s the number of
+// streams and w the size of the largest tree read.
+func (s *Store) ListDocStreams(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
 	tree, err := loadMainTree(repo)
+	if errors.Is(err, doc.ErrDocNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, doc.ErrDocNotFound) {
-			return nil, nil
-		}
 		return nil, err
 	}
-
 	docsTree, err := tree.Tree(domain.DocumentsRoot)
+	if errors.Is(err, object.ErrDirectoryNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, object.ErrDirectoryNotFound) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("read documents tree: %w", err)
 	}
 
 	var streams []string
-	for _, collectionEntry := range docsTree.Entries {
+	for _, entry := range docsTree.Entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if collectionEntry.Mode != filemode.Dir {
+		if entry.Mode != filemode.Dir {
 			continue
 		}
-		collectionName := collectionEntry.Name
-		collectionTree, err := docsTree.Tree(collectionName)
+		collection, err := docsTree.Tree(entry.Name)
 		if err != nil {
-			return nil, fmt.Errorf("read collection tree %s: %w", collectionName, err)
+			return nil, fmt.Errorf("read collection tree %s: %w", entry.Name, err)
 		}
-		collectionBase := path.Join(domain.DocumentsRoot, collectionName)
-		colStreams, err := collectDocStreams(ctx, collectionTree, collectionBase)
-		if err != nil {
+		if streams, err = collectDocStreams(ctx, collection, path.Join(domain.DocumentsRoot, entry.Name), streams); err != nil {
 			return nil, err
 		}
-		streams = append(streams, colStreams...)
 	}
-
 	sort.Strings(streams)
 	return streams, nil
 }
 
-func collectDocStreams(ctx context.Context, tree *object.Tree, basePath string) ([]string, error) {
-	var streams []string
+// collectDocStreams appends to streams the path of every stream below tree,
+// which sits at dir: each directory whose name starts with DOC_, without
+// looking inside it, and recursively the streams of every other directory.
+//
+// Errors: ctx.Err() itself, checked before each entry; "read stream tree
+// <path>: <cause>" for a directory that cannot be read. Each comes with a nil
+// list.
+//
+// Time: O(t) | Space: O(s + w), where t is the number of entries below tree
+// down to its streams, s the number of streams and w the size of the largest
+// tree read.
+func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, streams []string) ([]string, error) {
 	for _, entry := range tree.Entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -78,41 +100,56 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, basePath string) 
 		if entry.Mode != filemode.Dir {
 			continue
 		}
-		fullPath := path.Join(basePath, entry.Name)
-		if strings.HasPrefix(entry.Name, "DOC_") {
+		fullPath := path.Join(dir, entry.Name)
+		if strings.HasPrefix(entry.Name, domain.StreamDirPrefix) {
 			streams = append(streams, fullPath)
 			continue
 		}
-
-		childTree, err := tree.Tree(entry.Name)
+		child, err := tree.Tree(entry.Name)
 		if err != nil {
 			return nil, fmt.Errorf("read stream tree %s: %w", fullPath, err)
 		}
-		nested, err := collectDocStreams(ctx, childTree, fullPath)
-		if err != nil {
+		if streams, err = collectDocStreams(ctx, child, fullPath, streams); err != nil {
 			return nil, err
 		}
-		streams = append(streams, nested...)
 	}
 	return streams, nil
 }
 
-// ScanStreams implements integrity.StreamScanner. It resolves main once and
-// walks documents/ (and state/ when opts.IncludeState) in a single pass inside
-// one repository acquisition, instead of re-opening the repository and
-// re-resolving main twice per stream.
+// ScanStreams implements integrity.StreamScanner on the repository of s. It
+// resolves main once and walks documents/ (and state/ when
+// opts.IncludeState) in a single pass inside one repository acquisition,
+// instead of re-opening the repository and re-resolving main twice per
+// stream.
 //
 // With opts.Since, documents/ and state/ are compared with the trees of that
 // commit while descending: a subtree whose hash did not change is skipped
 // whole, so the cost is proportional to what changed. The comparison is by
 // tree content, not history, so it also works for amend-mode repositories
 // whose commits have no parents.
-func (s *Store) ScanStreams(ctx context.Context, repoPath string, opts integrityapp.ScanOptions, fn func(integrityapp.StreamData) error) (integrityapp.ScanResult, error) {
+//
+// Guarantees: fn sees each stream once, in tree order; a stream that cannot
+// be read is still delivered, with its errors in the StreamData; a
+// repository without main is the zero result, without error.
+// Errors: ctx.Err() itself; the handle cache's; "read main ref: ", "read main
+// commit: ", "read main tree: " and "read base tree: ", each with its cause;
+// one wrapping integrity.ErrBaseCommitNotFound, "base commit not found:
+// <since>: <cause>", for an opts.Since that resolves to no commit;
+// rootSubtrees' and descend's; fn's, as it is. Each comes with the zero
+// result.
+// Concurrency: holds the handle of the repository for the whole scan, fn
+// included, so fn must not call back into a store of this runtime bound to
+// the same path.
+//
+// Time: O(t + b) | Space: O(depth·w + B), where t is the number of tree
+// entries visited (only those of changed subtrees with opts.Since), b the
+// bytes of the streams delivered, depth that of the trees, w the size of the
+// largest tree read and B the bytes of the largest stream.
+func (s *Store) ScanStreams(ctx context.Context, opts integrityapp.ScanOptions, fn func(integrityapp.StreamData) error) (integrityapp.ScanResult, error) {
 	if err := ctx.Err(); err != nil {
 		return integrityapp.ScanResult{}, err
 	}
-
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return integrityapp.ScanResult{}, err
 	}
@@ -137,10 +174,7 @@ func (s *Store) ScanStreams(ctx context.Context, repoPath string, opts integrity
 
 	scan := &streamScan{ctx: ctx, includeState: opts.IncludeState, full: true, fn: fn}
 	var level scanLevel
-	if level.doc, err = rootSubtree(tree, domain.DocumentsRoot, true); err != nil {
-		return integrityapp.ScanResult{}, err
-	}
-	if level.state, err = rootSubtree(tree, domain.StateRoot, opts.IncludeState); err != nil {
+	if level.doc, level.state, err = rootSubtrees(tree, opts.IncludeState); err != nil {
 		return integrityapp.ScanResult{}, err
 	}
 	if since := strings.TrimSpace(opts.Since); since != "" {
@@ -152,14 +186,10 @@ func (s *Store) ScanStreams(ctx context.Context, repoPath string, opts integrity
 		if err != nil {
 			return integrityapp.ScanResult{}, fmt.Errorf("read base tree: %w", err)
 		}
-		result.Since = base.Hash.String()
-		scan.full = false
-		if level.baseDoc, err = rootSubtree(baseTree, domain.DocumentsRoot, true); err != nil {
+		if level.baseDoc, level.baseState, err = rootSubtrees(baseTree, opts.IncludeState); err != nil {
 			return integrityapp.ScanResult{}, err
 		}
-		if level.baseState, err = rootSubtree(baseTree, domain.StateRoot, opts.IncludeState); err != nil {
-			return integrityapp.ScanResult{}, err
-		}
+		result.Since, scan.full = base.Hash.String(), false
 	}
 
 	if err := scan.descend(level, domain.DocumentsRoot); err != nil {
@@ -168,6 +198,13 @@ func (s *Store) ScanStreams(ctx context.Context, repoPath string, opts integrity
 	return result, nil
 }
 
+// resolveCommit returns the commit rev names: a full hash is looked up
+// directly, anything else (a ref, a short hash) resolved by go-git first.
+//
+// Errors: go-git's, unwrapped; ScanStreams wraps them.
+//
+// Time: O(r) | Space: O(1), where r is the number of refs go-git may look
+// through.
 func resolveCommit(repo *git.Repository, rev string) (*object.Commit, error) {
 	if plumbing.IsHash(rev) {
 		return repo.CommitObject(plumbing.NewHash(rev))
@@ -179,13 +216,18 @@ func resolveCommit(repo *git.Repository, rev string) (*object.Commit, error) {
 	return repo.CommitObject(*hash)
 }
 
-// rootSubtree returns documents/ or state/ of a commit tree, nil when absent
-// (or not wanted).
-func rootSubtree(tree *object.Tree, name string, wanted bool) (*object.Tree, error) {
-	if !wanted {
-		return nil, nil
+// rootSubtrees returns documents/ of a commit tree and, when withState,
+// state/; each is nil when absent.
+//
+// Errors: childTree's, for a subtree that exists but cannot be read.
+//
+// Time: O(w) | Space: O(w), where w is the size of the trees read.
+func rootSubtrees(tree *object.Tree, withState bool) (docs, state *object.Tree, err error) {
+	if docs, err = childTree(tree, childEntry(tree, domain.DocumentsRoot), domain.DocumentsRoot); err != nil || !withState {
+		return docs, nil, err
 	}
-	return childTree(tree, childEntry(tree, name), name)
+	state, err = childTree(tree, childEntry(tree, domain.StateRoot), domain.StateRoot)
+	return docs, state, err
 }
 
 // scanLevel holds the subtrees at the same relative path under documents/
@@ -195,13 +237,29 @@ type scanLevel struct {
 	baseDoc, baseState *object.Tree
 }
 
+// streamScan is one run of ScanStreams: its context, its options and the
+// function each stream goes to. It belongs to the goroutine of that run.
 type streamScan struct {
 	ctx          context.Context
 	includeState bool
-	full         bool
-	fn           func(integrityapp.StreamData) error
+	// full is false when a base commit was given: descend then skips the
+	// entries that did not change since it.
+	full bool
+	fn   func(integrityapp.StreamData) error
 }
 
+// descend hands fn every stream below the documents/ subtree of level, at
+// dir, and recurses into the other directories; without full, an entry whose
+// documents/ side (and, with state, state/ side) is unchanged since the base
+// is skipped whole.
+//
+// Guarantees: entries right under documents/ are collections, whatever their
+// name (as in ListDocStreams); below them a directory whose name starts with
+// DOC_ is a stream; nothing is done when the documents/ side is absent.
+// Errors: ctx.Err() itself, checked before each entry; readStream's,
+// nextLevel's and fn's, as they are.
+//
+// Time: O(t + b) | Space: O(depth·w + B), as ScanStreams, below dir.
 func (sc *streamScan) descend(level scanLevel, dir string) error {
 	if level.doc == nil {
 		return nil
@@ -225,7 +283,7 @@ func (sc *streamScan) descend(level scanLevel, dir string) error {
 		fullPath := path.Join(dir, entry.Name)
 		// Entries right under documents/ are collections, whatever their
 		// name (as in ListDocStreams); below them DOC_* directories are streams.
-		if dir != domain.DocumentsRoot && strings.HasPrefix(entry.Name, "DOC_") {
+		if dir != domain.DocumentsRoot && strings.HasPrefix(entry.Name, domain.StreamDirPrefix) {
 			data, err := sc.readStream(level, entry, stateEntry, fullPath)
 			if err != nil {
 				return err
@@ -248,6 +306,12 @@ func (sc *streamScan) descend(level scanLevel, dir string) error {
 }
 
 // nextLevel loads the child subtrees of entry on every side of the scan.
+//
+// Guarantees: a side where the entry is absent, or not a directory, is nil;
+// the base sides are loaded only without full.
+// Errors: childTree's.
+//
+// Time: O(w) | Space: O(w), where w is the size of the trees read.
 func (sc *streamScan) nextLevel(level scanLevel, entry object.TreeEntry, stateEntry *object.TreeEntry, fullPath string) (scanLevel, error) {
 	var next scanLevel
 	var err error
@@ -269,6 +333,16 @@ func (sc *streamScan) nextLevel(level scanLevel, entry object.TreeEntry, stateEn
 	return next, nil
 }
 
+// readStream reads the stream entry of level at streamPath and, with state,
+// the transaction its state/ entry points to.
+//
+// Guarantees: what readStreamData reads; with state, State is the blob the
+// state/ HEAD names (nil when the document has no state entry, or its HEAD
+// is missing or empty), and a state entry that cannot be read is recorded in
+// StateErr, not returned.
+// Errors: childTree's, for the stream's own tree.
+//
+// Time: O(b) | Space: O(b), where b is the bytes of the stream.
 func (sc *streamScan) readStream(level scanLevel, entry object.TreeEntry, stateEntry *object.TreeEntry, streamPath string) (integrityapp.StreamData, error) {
 	streamTree, err := childTree(level.doc, &entry, streamPath)
 	if err != nil {
@@ -299,6 +373,16 @@ func (sc *streamScan) readStream(level scanLevel, entry object.TreeEntry, stateE
 
 // readStreamData reads HEAD and every tx of one stream. Read failures are
 // recorded on the result (reported as issues) instead of aborting the scan.
+//
+// Guarantees: Txs are the *.txpb files of tx/, in tree order, up to the
+// first that cannot be read; TxsErr is doc.ErrDocNotFound itself when there
+// is no tx/, "read tx tree: <cause>" or readBlob's error otherwise. HeadHash
+// is the content hash of the file HEAD names, found among the txs already
+// read when HEAD names one of them; an absent or empty HEAD leaves it empty;
+// HeadErr is "stream tx missing at <path>" for a HEAD that names a missing
+// file, or the error of reading it.
+//
+// Time: O(b) | Space: O(b), where b is the bytes of the stream's tx files.
 func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.StreamData {
 	data := integrityapp.StreamData{Path: streamPath}
 	byName := make(map[string][]byte)
@@ -354,6 +438,12 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 
 // readHeadTarget returns the blob HEAD points to inside tree. found is false
 // when there is no HEAD (or it is empty).
+//
+// Guarantees: the blob's path is basePath joined with what HEAD names.
+// Errors: "tx missing at <path>" when HEAD names a file that is not there;
+// readTreeFile's for a file that cannot be read.
+//
+// Time: O(b) | Space: O(b), where b is the size of the blob.
 func readHeadTarget(tree *object.Tree, basePath string) (doc.TxBlob, bool, error) {
 	headContent, err := readTreeFile(tree, domain.StreamHeadFile)
 	if err != nil {
@@ -377,6 +467,11 @@ func readHeadTarget(tree *object.Tree, basePath string) (doc.TxBlob, bool, error
 	return doc.TxBlob{Path: target, Bytes: blob}, true, nil
 }
 
+// childEntry returns the entry called name in tree, or nil when tree is nil
+// or has no such entry.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries of tree: the
+// first lookup in a tree indexes its entries by name.
 func childEntry(tree *object.Tree, name string) *object.TreeEntry {
 	if tree == nil {
 		return nil
@@ -391,6 +486,10 @@ func childEntry(tree *object.Tree, name string) *object.TreeEntry {
 // childTree loads the subtree an entry of parent points to: nil without
 // error when the entry is absent or not a directory, an error when the tree
 // object cannot be read (repository corruption must not look like "absent").
+//
+// Errors: "read tree <fullPath>: <cause>".
+//
+// Time: O(w) | Space: O(w), where w is the size of the subtree.
 func childTree(parent *object.Tree, entry *object.TreeEntry, fullPath string) (*object.Tree, error) {
 	if parent == nil || entry == nil || entry.Mode != filemode.Dir {
 		return nil, nil
@@ -402,6 +501,8 @@ func childTree(parent *object.Tree, entry *object.TreeEntry, fullPath string) (*
 	return tree, nil
 }
 
+// sameEntry reports whether two entries, either possibly absent (nil), are
+// both absent, or name the same object with the same mode.
 func sameEntry(a, b *object.TreeEntry) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil

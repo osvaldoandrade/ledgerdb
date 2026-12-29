@@ -7,18 +7,36 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// The sentinels a caller can match with errors.Is. Each method says which it
+// returns and whether wrapped; their texts never change.
 var (
+	// ErrRepoPathRequired is returned, itself, by New and Open for a blank
+	// Config.RepoPath.
 	ErrRepoPathRequired = errors.New("ledgerdb-sdk: repo path required")
-	ErrIndexNotOpen     = errors.New("ledgerdb-sdk: index database is not open")
-	ErrWatchRunning     = errors.New("ledgerdb-sdk: index watch already running")
-	ErrNotFound         = errors.New("ledgerdb-sdk: document not found")
+	// ErrIndexNotOpen is returned, itself, by the sidecar calls before
+	// OpenIndex and after Close.
+	ErrIndexNotOpen = errors.New("ledgerdb-sdk: index database is not open")
+	// ErrWatchRunning is returned, itself, by StartIndexWatch while a watch
+	// runs.
+	ErrWatchRunning = errors.New("ledgerdb-sdk: index watch already running")
+	// ErrNotFound is returned, itself, for a document that never existed,
+	// by the document calls and GetIndexed. A deleted document is not "not
+	// found" for the document calls (see Client.Get).
+	ErrNotFound = errors.New("ledgerdb-sdk: document not found")
+	// ErrManifestMismatch is returned, wrapped, by New when the configured
+	// format contradicts the repository's (see Config.StreamLayout).
 	ErrManifestMismatch = errors.New("ledgerdb-sdk: config does not match repository manifest")
-	ErrInvalidCursor    = errors.New("ledgerdb-sdk: invalid cursor")
-	ErrMissingOrderBy   = errors.New("ledgerdb-sdk: paginated query must include ORDER BY")
+	// ErrInvalidCursor is returned for a cursor that does not decode: itself
+	// by LogPaginated, wrapped with the reason by QueryPaginated.
+	ErrInvalidCursor = errors.New("ledgerdb-sdk: invalid cursor")
+	// ErrMissingOrderBy is returned, itself, by QueryPaginated for a query
+	// without ORDER BY.
+	ErrMissingOrderBy = errors.New("ledgerdb-sdk: paginated query must include ORDER BY")
 	// ErrSyncConflict reports local and remote work that could not be
 	// integrated automatically: documents changed on both sides (see
-	// *SyncConflictError) or a push rejected because the remote is ahead.
-	// Nothing local is lost; resolve with Sync and a ConflictPolicy.
+	// *SyncConflictError) or, in Sync and in the auto-sync of a write, a
+	// push rejected because the remote is ahead. Nothing local is lost;
+	// resolve with Sync and a ConflictPolicy.
 	ErrSyncConflict = errors.New("ledgerdb-sdk: sync conflict")
 	// ErrRemoteChanged reports that the remote kept moving during a sync.
 	// Retrying is safe.
@@ -39,18 +57,34 @@ var (
 	// another writer changed the same document, read it first if its changes
 	// matter, because a new Put replaces them.
 	ErrHeadChanged = domain.ErrHeadChanged
+	// ErrFormatAmbiguous is returned by New and Open when db.yaml is missing
+	// and the documents in the repository do not share one stream format, so
+	// opening it with either layout would hide documents. Write db.yaml with
+	// `ledgerdb repair manifest` (choosing the format) before opening it.
+	ErrFormatAmbiguous = domain.ErrFormatAmbiguous
+	// ErrFsckFailed is returned by Maintain when the connectivity check
+	// reports problems; the result still carries the fsck output.
+	ErrFsckFailed = errors.New("ledgerdb-sdk: git fsck reported problems")
 )
 
 // SyncConflictError lists the documents changed both locally and remotely.
 // The local tip is preserved under Ref, so no local commit is lost.
+//
+// Invariants: mapSyncErr makes it, with the error of the git adapter as its
+// cause, which Error requires; errors.Is matches ErrSyncConflict, and
+// through the cause the conflict error of the git adapter.
 type SyncConflictError struct {
-	Conflicts  []SyncConflict
-	Ref        string
+	Conflicts []SyncConflict
+	// Ref is where the local commits from before the sync are kept.
+	Ref string
+	// LocalHead and RemoteHead are the two tips that diverged.
 	LocalHead  string
 	RemoteHead string
 	cause      error
 }
 
+// Error returns the text of the cause, which lists the conflicts, prefixed
+// with "ledgerdb-sdk: ".
 func (e *SyncConflictError) Error() string {
 	return "ledgerdb-sdk: " + e.cause.Error()
 }
@@ -60,6 +94,7 @@ func (e *SyncConflictError) Is(target error) bool {
 	return target == ErrSyncConflict
 }
 
+// Unwrap returns the error of the git adapter the conflict came from.
 func (e *SyncConflictError) Unwrap() error {
 	return e.cause
 }

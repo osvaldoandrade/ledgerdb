@@ -9,56 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
-
-// Durability selects how a write reaches stable storage before PutTx returns.
-type Durability string
-
-const (
-	// DurabilityFull orders every object a write creates before
-	// refs/heads/main moves and flushes the write to stable storage (one
-	// full device flush per write) before it is acknowledged, so an
-	// acknowledged write survives a crash or power loss. It is the default.
-	DurabilityFull Durability = "full"
-	// DurabilityOrdered keeps the ordering guarantees of DurabilityFull (the
-	// objects and the new ref value reach the device before the ref moves, so
-	// a crash never leaves a torn pack or a ref pointing at missing data) but
-	// skips the full device flush that makes each acknowledged write survive
-	// a power loss: the last writes before a power loss may be lost, never
-	// the repository. It is what SQLite's default synchronous mode gives on
-	// macOS, at a fraction of the cost of DurabilityFull there.
-	DurabilityOrdered Durability = "ordered"
-	// DurabilityRelaxed keeps the ref update atomic but leaves new objects in
-	// the OS cache. A power loss may lose the latest writes or leave the ref
-	// pointing at objects that never reached the disk. Use it for bulk imports
-	// and tests that can be replayed.
-	DurabilityRelaxed Durability = "relaxed"
-)
-
-// ErrInvalidDurability is returned for durability values other than "full",
-// "ordered" and "relaxed".
-var ErrInvalidDurability = errors.New("invalid durability")
-
-// ParseDurability validates a durability setting. The empty string means the
-// default ("full").
-func ParseDurability(value string) (Durability, error) {
-	switch Durability(strings.ToLower(strings.TrimSpace(value))) {
-	case "", DurabilityFull:
-		return DurabilityFull, nil
-	case DurabilityOrdered:
-		return DurabilityOrdered, nil
-	case DurabilityRelaxed:
-		return DurabilityRelaxed, nil
-	default:
-		return "", fmt.Errorf("%w %q: expected %q, %q or %q", ErrInvalidDurability, value,
-			DurabilityFull, DurabilityOrdered, DurabilityRelaxed)
-	}
-}
 
 // objectBatch is the object store of one write. Reads go to the repository;
 // new objects are staged in memory and become visible together, as one pack,
@@ -82,6 +38,14 @@ func ParseDurability(value string) (Durability, error) {
 // object that already exists elsewhere is simply stored again, which is
 // harmless (maintenance drops duplicates) and never depends on a loose copy
 // an older writer may have left torn by a power loss.
+//
+// Invariants: known holds the hash of every object staged or tracked since
+// the batch began, less the ones rolled back; pending holds the staged
+// objects not published yet, each once; external the tracked objects not
+// flushed yet. Reads see published objects only: a staged object cannot be
+// read through the batch until publish.
+// Concurrency: owned by one write, which holds the handle of its repository
+// for the batch's whole life; not safe for concurrent use.
 type objectBatch struct {
 	storer.EncodedObjectStorer
 
@@ -102,17 +66,31 @@ type objectBatch struct {
 	packs []string
 }
 
-// durabilityOps are the flush primitives of a batch (platform specific);
-// tests replace them to observe the protocol.
+// durabilityOps are the flush primitives of a batch (platform specific); a
+// runtime holds the ones its writes use, which tests replace to observe the
+// protocol.
+//
+// Invariants: every field is set; platformDurabilityOps is the production
+// table, and a test table counts the calls of the protocol.
+// Concurrency: plain function values, read by every write of the runtime;
+// replaced only before the writes that use them start.
 type durabilityOps struct {
+	// writeout pushes a file's data and metadata to the device, without
+	// flushing the device's cache where the platform can tell the two apart.
 	writeout func(*os.File) error
-	barrier  func(path string) error
-	dir      func(path string) error
+	// barrier orders every writeout before it ahead of every write after it,
+	// through a file on the volume.
+	barrier func(path string) error
+	// dir writes out the entries of a directory (renames, new files).
+	dir func(path string) error
+	// external writes out an object file git created (a signed commit).
 	external func(path string) error
 	// fullDir makes a directory entry durable, device cache included.
 	fullDir func(path string) error
 }
 
+// platformDurabilityOps are the flush primitives of this platform: what
+// NewRuntime gives a runtime. Never assigned.
 var platformDurabilityOps = durabilityOps{
 	writeout: syncWriteout,
 	barrier:  syncBarrier,
@@ -121,19 +99,37 @@ var platformDurabilityOps = durabilityOps{
 	fullDir:  syncDirFull,
 }
 
-func newObjectBatch(st storer.EncodedObjectStorer, gitDir string, durability Durability) *objectBatch {
+// newObjectBatch returns the object store of one write over st, flushing at
+// the given durability with ops.
+//
+// Requires: durability was parsed (domain.ParseDurability); any value but
+// relaxed syncs, and only full flushes the device.
+//
+// Time: O(1) | Space: O(1).
+func newObjectBatch(st storer.EncodedObjectStorer, gitDir string, durability domain.Durability, ops durabilityOps) *objectBatch {
 	return &objectBatch{
 		EncodedObjectStorer: st,
 		gitDir:              gitDir,
-		sync:                durability != DurabilityRelaxed,
-		full:                durability == DurabilityFull,
-		ops:                 platformDurabilityOps,
+		sync:                durability != domain.DurabilityRelaxed,
+		full:                durability == domain.DurabilityFull,
+		ops:                 ops,
 		known:               make(map[plumbing.Hash]struct{}),
 	}
 }
 
 // SetEncodedObject stages obj and returns its hash. It is what writeBlob,
 // writeTree and writeUnsignedCommit call through the storer interface.
+//
+// Guarantees: an object the batch already knows is not staged twice; a
+// staged object's content hashes to its id, so a pack never stores an object
+// under a wrong name.
+// Errors: plumbing.ErrInvalidType for a delta object; "stage object <hash>:
+// ..." wrapping an error reading obj, or saying that its content does not
+// match its hash.
+// Concurrency: see objectBatch.
+//
+// Time: O(s) | Space: O(s), where s is the size of obj: one copy and one
+// SHA-1 of its content.
 func (b *objectBatch) SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Hash, error) {
 	if obj.Type() == plumbing.OFSDeltaObject || obj.Type() == plumbing.REFDeltaObject {
 		return plumbing.ZeroHash, plumbing.ErrInvalidType
@@ -154,6 +150,13 @@ func (b *objectBatch) SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Has
 	return hash, nil
 }
 
+// readObjectContent returns the whole content of obj, in a buffer sized
+// from the size obj declares.
+//
+// Errors: the reader's errors, as they are; "read <n> bytes, object declares
+// <size>" when the content and the declared size differ.
+//
+// Time: O(s) | Space: O(s), where s is the size of obj.
 func readObjectContent(obj plumbing.EncodedObject) ([]byte, error) {
 	reader, err := obj.Reader()
 	if err != nil {
@@ -172,10 +175,18 @@ func readObjectContent(obj plumbing.EncodedObject) ([]byte, error) {
 }
 
 // mark returns the staging position, for rollback.
+//
+// Time: O(1) | Space: O(1).
 func (b *objectBatch) mark() int { return len(b.pending) }
 
 // rollback drops the objects staged after mark (a write attempt that lost the
 // compare-and-swap rebuilds its trees on the new base).
+//
+// Requires: mark came from b.mark, with no publish in between.
+// Guarantees: the dropped objects are forgotten, so the next attempt stages
+// them again if it needs them.
+//
+// Time: O(k) | Space: O(1), where k is the number of objects dropped.
 func (b *objectBatch) rollback(mark int) {
 	if mark >= len(b.pending) {
 		return
@@ -188,11 +199,17 @@ func (b *objectBatch) rollback(mark int) {
 
 // trackExternal registers an object written by another process (git
 // commit-tree for signed commits) so publish also makes it durable.
+//
+// Time: O(1) | Space: O(1), amortized.
 func (b *objectBatch) trackExternal(hash plumbing.Hash) {
 	b.known[hash] = struct{}{}
 	b.external = append(b.external, hash)
 }
 
+// loosePath returns where git stores hash as a loose object:
+// objects/<first two hex digits>/<the other 38>.
+//
+// Time: O(1) | Space: O(1).
 func (b *objectBatch) loosePath(hash plumbing.Hash) string {
 	hex := hash.String()
 	return filepath.Join(b.gitDir, "objects", hex[:2], hex[2:])
@@ -201,6 +218,17 @@ func (b *objectBatch) loosePath(hash plumbing.Hash) string {
 // publish makes every staged object visible (and ordered before what follows
 // in synced durability). It must run before anything outside this batch reads
 // the objects: before git commit-tree and before the ref moves.
+//
+// Guarantees: on success the staged objects are in one new pack (none when
+// nothing was staged) and, when synced, the pack's barrier is counted and
+// the tracked external objects and their directories are written out;
+// nothing is left to publish. On error the staged objects stay staged.
+// Errors: those of encodePack and writePackFiles; "sync object <hash>: ..."
+// or "sync object directory: ..." wrapping the error of a flush primitive.
+// Concurrency: see objectBatch.
+//
+// Time: O(S + e) | Space: O(S), where S is the total size of the staged
+// objects and e the number of external objects.
 func (b *objectBatch) publish() error {
 	if len(b.pending) > 0 {
 		files, err := encodePack(b.pending)
@@ -239,6 +267,8 @@ func (b *objectBatch) publish() error {
 }
 
 // discard drops staged objects that were never published (failed write).
+//
+// Time: O(1) | Space: O(1).
 func (b *objectBatch) discard() {
 	b.pending = nil
 }
@@ -246,6 +276,11 @@ func (b *objectBatch) discard() {
 // syncDirWriteout flushes directory entries (renames, new files). Windows
 // cannot fsync directories; NTFS journals metadata itself. Filesystems that do
 // not support fsync on directories report EINVAL, which is not a failure.
+//
+// Errors: the error of opening dir, of the writeout (but EINVAL) or of
+// closing it, as they are.
+//
+// Time: O(1) | Space: O(1): three system calls, none on Windows.
 func syncDirWriteout(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -265,6 +300,11 @@ func syncDirWriteout(dir string) error {
 // syncExternalObject writes out an object file created by git itself. On
 // Windows git creates objects read-only and FlushFileBuffers needs write
 // access; there the commit-tree call is asked to fsync (core.fsync).
+//
+// Errors: the error of opening path, of the writeout or of closing it, as
+// they are; unlike a directory, a file that cannot be synced is a failure.
+//
+// Time: O(1) | Space: O(1): three system calls, none on Windows.
 func syncExternalObject(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -285,6 +325,11 @@ func syncExternalObject(path string) error {
 // darwin os.File.Sync issues F_FULLFSYNC, elsewhere fsync. Windows cannot
 // sync directories (NTFS journals metadata itself); filesystems that do not
 // support it report EINVAL, which is not a failure.
+//
+// Errors: the error of opening dir, of the flush (but EINVAL) or of closing
+// it, as they are.
+//
+// Time: O(1) | Space: O(1): three system calls, none on Windows.
 func syncDirFull(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -304,6 +349,8 @@ func syncDirFull(dir string) error {
 // objectID is the git object id of content. It uses the standard library
 // SHA-1 (hardware accelerated): a consistency check of content we produced
 // needs no collision detection, which costs several times more per byte.
+//
+// Time: O(s) | Space: O(1), where s is len(content).
 func objectID(t plumbing.ObjectType, content []byte) plumbing.Hash {
 	h := sha1.New() //nolint:gosec // git object ids are SHA-1
 	_, _ = fmt.Fprintf(h, "%s %d\x00", t, len(content))

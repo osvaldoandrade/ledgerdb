@@ -1,0 +1,133 @@
+# Characterization transcript of the ledgerdb CLI, written by the tests in
+# internal/cli/characterization*_test.go. Do not edit it by hand.
+#
+# Each block is one invocation: its arguments, its exit code and what it wrote
+# to stdout and stderr (a stream that stayed empty is left out). Every line of
+# output ends with "$"; a last line without a newline ends with "%". A tab is
+# written \t, a carriage return \r and a backslash \\.
+#
+# Values that change from run to run are replaced by placeholders:
+#   <repo>, <db>, ...          a temporary path of the test
+#   <sha1:N>, <sha256:N>       a git object id; a transaction or bundle hash
+#   <ulid:N>, <nanos:N>        a transaction id; its time in Unix nanoseconds
+#   <cursor:N>, <stamp-nano:N> a doc log cursor; the time in a conflicts ref
+#   <rfc3339>, <rfc3339nano>   a UTC time without, and with, a fraction
+#   <stamp>                    the time in a file or branch name
+#   <size>, <bytes>, <duration>, <n>, <time>, <port>
+#                              a size, a duration, a count, a clock reading
+#                              or a port that depends on the run
+# The same number is the same value, and |12 marks a hash cut to 12 digits.
+# Everything else is compared exactly. Other texts in angle brackets, such as
+# <path> or <flat|sharded>, are the CLI's own.
+#
+# After an intentional change, regenerate with:
+#   go test ./internal/cli -run TestCharacterization -update
+
+== index watch --once
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <db>
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 2$
+  Docs Upserted: 1$
+  Docs Deleted: 1$
+  Collections: 1$
+  Last Commit: <sha1:4>$
+
+== index watch --once --only-changes prints nothing when idle
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <db> --only-changes
+exit: 0
+
+== index watch --once --only-changes prints what changed
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <db> --only-changes
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 1$
+  Docs Upserted: 1$
+  Docs Deleted: 0$
+  Collections: 1$
+  Last Commit: <sha1:5>$
+
+== index watch --once --quiet prints nothing
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <db> --quiet
+exit: 0
+
+== index watch --once, --json
+$ ledgerdb --repo <repo> --json index watch --once --fetch=false --db <db>
+exit: 0
+stdout:
+  {$
+    "reset": false,$
+    "fetched": false,$
+    "commits": 1,$
+    "txs_applied": 1,$
+    "docs_upserted": 1,$
+    "docs_deleted": 0,$
+    "collections": 1,$
+    "last_commit": "<sha1:7>"$
+  }$
+
+== index watch --once --audit-log - in history mode
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <history-db> --mode history --audit-log -
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 7$
+  Txs Applied: 7$
+  Docs Upserted: 6$
+  Docs Deleted: 1$
+  Collections: 1$
+  Last Commit: <sha1:7>$
+  {"ts":"<time>","tx_id":"<ulid:1>","collection":"tasks","doc_id":"t1","op":"put","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:2>","collection":"tasks","doc_id":"t2","op":"put","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:3>","collection":"tasks","doc_id":"t1","op":"patch","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:4>","collection":"tasks","doc_id":"t2","op":"delete","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:5>","collection":"tasks","doc_id":"t3","op":"put","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:6>","collection":"tasks","doc_id":"t4","op":"put","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:7>","collection":"tasks","doc_id":"t5","op":"put","actor":"index-watch"}$
+
+== index watch --once --audit-log to a file
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <audited-db> --audit-log <audit-log>
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 5$
+  Docs Upserted: 4$
+  Docs Deleted: 1$
+  Collections: 1$
+  Last Commit: <sha1:7>$
+
+== the audit log file
+audit.jsonl:
+  {"ts":"<time>","tx_id":"<ulid:3>","collection":"tasks","doc_id":"t1","op":"merge","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:4>","collection":"tasks","doc_id":"t2","op":"delete","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:5>","collection":"tasks","doc_id":"t3","op":"put","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:6>","collection":"tasks","doc_id":"t4","op":"put","actor":"index-watch"}$
+  {"ts":"<time>","tx_id":"<ulid:7>","collection":"tasks","doc_id":"t5","op":"put","actor":"index-watch"}$
+
+== index watch --once --metrics-addr
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <db> --metrics-addr 127.0.0.1:0
+exit: 0
+stdout:
+  Status: applied$
+  Fetched: false$
+  Commits: 1$
+  Txs Applied: 1$
+  Docs Upserted: 1$
+  Docs Deleted: 0$
+  Collections: 1$
+  Last Commit: <sha1:8>$
+stderr:
+  metrics: serving /metrics on 127.0.0.1:<port>$
+
+== index watch --once --metrics-addr --quiet
+$ ledgerdb --repo <repo> index watch --once --fetch=false --db <db> --metrics-addr 127.0.0.1:0 --quiet
+exit: 0

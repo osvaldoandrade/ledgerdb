@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -40,15 +39,29 @@ import (
 //
 // Removing or renaming a key, changing a value type or an exit code breaks
 // consumers; adding keys is allowed but must still be recorded.
+
+// updateGolden is the -update flag: with it, the contract and the
+// characterization tests (charCompareGolden) rewrite their golden files
+// instead of comparing with them.
+//
+// Invariants: registered at package level, as flag.Bool must be, before the
+// test binary parses its flags; read-only after.
 var updateGolden = flag.Bool("update", false, "rewrite the CLI contract golden files under testdata/contract")
 
+// contractGoldenDir holds one golden file per step of TestCLIContract,
+// relative to the package directory, the working directory of the test.
 const contractGoldenDir = "testdata/contract"
 
+// contractCollection and contractDocID name the one document of the
+// contract; its stream path, which the layout checks recompute, derives from
+// them.
 const (
 	contractCollection = "tasks"
 	contractDocID      = "task-1"
 )
 
+// contractSchema is the schema of contractCollection; it accepts
+// contractPayload.
 const contractSchema = `{
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
@@ -69,20 +82,33 @@ const contractSchema = `{
 // in the goldens prove that payloads come back as JSON, not as strings.
 const contractPayload = `{"title":"Contract fixture","kind":"task","status":"todo","tags":["cli","contract"],"estimate":3,"done":false,"owner":{"id":"u-1","name":"Ana"},"due":null}`
 
+// The forms of the values the contract checks by pattern: a commit (git
+// object id), a transaction hash, and the name of a transaction file
+// (<unix nanoseconds>_<op>.txpb), whose op group the layout check reads.
+// Compiled once and read-only.
 var (
 	hexCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	hexTxHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	txFilePattern    = regexp.MustCompile(`^[0-9]+_(put|patch|delete|merge)\.txpb$`)
 )
 
+// TestCLIContract runs the commands external tools call, with --json, on one
+// repository (init, collection apply, doc put, get and delete, inspect blob,
+// index sync, integrity verify, status, version, and clone when git is
+// there), and compares the shape of every output and exit code with its
+// golden file under testdata/contract. Along the way it checks the values
+// the goldens leave out: hashes that have the right form, a commit that is
+// refs/heads/main, the tree layout of main and the sidecar a reader
+// queries. A tool that parses one of these outputs breaks when a key goes
+// or changes type.
 func TestCLIContract(t *testing.T) {
 	isolateCLIEnv(t)
 
 	work := t.TempDir()
 	c := &contractRunner{t: t, vars: map[string]string{
 		"<repo>":    filepath.Join(work, "ledger.git"),
-		"<schema>":  writeContractFile(t, work, "task.schema.json", contractSchema),
-		"<payload>": writeContractFile(t, work, "task.json", contractPayload),
+		"<schema>":  charWriteFile(t, filepath.Join(work, "task.schema.json"), contractSchema),
+		"<payload>": charWriteFile(t, filepath.Join(work, "task.json"), contractPayload),
 		"<db>":      filepath.Join(work, "index.db"),
 		"<clone>":   filepath.Join(work, "clone.git"),
 	}}
@@ -192,9 +218,7 @@ func TestCLIContract(t *testing.T) {
 
 	t.Run("clone", func(t *testing.T) {
 		// Cloning a local path goes through git-upload-pack.
-		if _, err := exec.LookPath("git"); err != nil {
-			t.Skip("git not available")
-		}
+		requireGitForCLITest(t)
 		// A clone follows the remote HEAD. Real remotes (GitHub) default to
 		// main, but `init` leaves HEAD on the unborn refs/heads/master, which
 		// clone rejects with "reference not found"; point it at main like a
@@ -208,9 +232,14 @@ func TestCLIContract(t *testing.T) {
 	})
 }
 
-// isolateCLIEnv clears environment defaults the root command reads, so a
-// developer's shell (signing keys, auto-sync, log format) cannot change what
-// the contract observes.
+// isolateCLIEnv clears, for the rest of the test, every LEDGERDB_* variable
+// the root command reads as the default of a global flag, so a developer's
+// shell (signing keys, auto-sync, log format, durability) cannot change what
+// a test observes. charIsolate builds on it.
+//
+// Requires: a test that is not parallel (t.Setenv panics in one).
+//
+// Time: O(v) | Space: O(1), where v is the number of variables (six).
 func isolateCLIEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
@@ -232,12 +261,24 @@ type invocationOutput struct {
 	ExitCode int
 }
 
-// invokeCLI runs a fresh cobra tree in-process exactly like Execute does
-// (error normalization, JSON errors on stderr, exit code), minus os.Args and
-// os.Exit.
+// invokeCLI runs one invocation on a fresh command tree of a process of its
+// own (newTestRootCmd), with an empty stdin, and renders a failure the way
+// the executor does for these commands: NormalizeError's exit code, and the
+// error on stderr, as JSON when the --json flag of the tree is set. It fails
+// the test when the error cannot be written.
+//
+// How it differs from the executor (cliInvokeForTest): it reads --json only
+// from the parsed flag, where the executor also reads the arguments when
+// cobra stopped before the flags; it skips pflag.ErrHelp; and it renders an
+// exitStatusError as an error instead of exiting with its code in silence.
+// None of its callers reaches these cases. runBackupCLI decides on JSON
+// from the arguments instead.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
 func invokeCLI(t *testing.T, args ...string) invocationOutput {
 	t.Helper()
-	cmd := newRootCmd()
+	cmd := newTestRootCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetArgs(args)
 	cmd.SetIn(strings.NewReader(""))
@@ -272,6 +313,11 @@ type contractResult struct {
 	Stderr   map[string]any
 }
 
+// contractRunner runs the steps of a contract test and compares each with
+// its golden file.
+//
+// Concurrency: one per test, used from the goroutine of that test; a
+// subtest that runs steps makes its own over the same vars.
 type contractRunner struct {
 	t *testing.T
 	// vars maps whole-argument placeholders (kept in the goldens) to the
@@ -279,6 +325,14 @@ type contractRunner struct {
 	vars map[string]string
 }
 
+// step runs the invocation args, with its placeholders expanded, through
+// invokeCLI, compares the shape of its output and its exit code with the
+// golden file name, and returns the decoded output for the checks of
+// values. It fails the test when a stream holds anything but one JSON
+// document, or nothing.
+//
+// Time: O(c + o) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
 func (c *contractRunner) step(name string, args ...string) contractResult {
 	c.t.Helper()
 	out := invokeCLI(c.t, c.expand(args)...)
@@ -303,6 +357,10 @@ func (c *contractRunner) step(name string, args ...string) contractResult {
 	return contractResult{ExitCode: out.ExitCode, Stdout: asJSONObject(stdout), Stderr: asJSONObject(stderr)}
 }
 
+// expand returns args with every argument that is a placeholder of c.vars
+// replaced by its value; a placeholder inside a longer argument is kept.
+//
+// Time: O(a) | Space: O(a), where a is len(args).
 func (c *contractRunner) expand(args []string) []string {
 	expanded := make([]string, len(args))
 	for i, arg := range args {
@@ -315,6 +373,12 @@ func (c *contractRunner) expand(args []string) []string {
 	return expanded
 }
 
+// compareGolden compares got with the golden file of the step name, or
+// rewrites the file with -update. A difference fails the test with a report
+// that tells the breaking changes (a key removed, a type or an exit code
+// changed) from the additive ones (goldenDiff).
+//
+// Time: O(g) | Space: O(g), where g is the size of the golden file.
 func (c *contractRunner) compareGolden(name string, got contractGolden) {
 	c.t.Helper()
 	path := filepath.Join(contractGoldenDir, name+".golden.json")
@@ -349,6 +413,10 @@ func (c *contractRunner) compareGolden(name string, got contractGolden) {
 		name, path, report.String())
 }
 
+// writeGolden writes golden to path as indented JSON, creating its
+// directory, and fails the test when it cannot.
+//
+// Time: O(g) | Space: O(g), where g is the size of the encoded golden.
 func writeGolden(t *testing.T, path string, golden contractGolden) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -369,6 +437,8 @@ func writeGolden(t *testing.T, path string, golden contractGolden) {
 
 // normalizeGolden round-trips a golden through JSON so in-memory values have
 // the same dynamic types as values decoded from disk.
+//
+// Time: O(g) | Space: O(g), where g is the size of the encoded golden.
 func normalizeGolden(t *testing.T, golden contractGolden) contractGolden {
 	t.Helper()
 	data, err := json.Marshal(golden)
@@ -383,7 +453,9 @@ func normalizeGolden(t *testing.T, golden contractGolden) contractGolden {
 }
 
 // decodeOutputStream parses a whole output stream as exactly one JSON document.
-// present is false when the stream is empty.
+// present is false when the stream is empty. Numbers stay json.Number.
+//
+// Time: O(n) | Space: O(n), where n is the length of stream.
 func decodeOutputStream(stream string) (value any, present bool, err error) {
 	if strings.TrimSpace(stream) == "" {
 		return nil, false, nil
@@ -402,6 +474,8 @@ func decodeOutputStream(stream string) (value any, present bool, err error) {
 
 // streamShape returns nil (golden `null`) for an empty stream, otherwise the
 // shape of the document.
+//
+// Time: O(n·d) | Space: O(n), as jsonShape.
 func streamShape(value any, present bool) any {
 	if !present {
 		return nil
@@ -412,6 +486,10 @@ func streamShape(value any, present bool) any {
 // jsonShape replaces every scalar by its JSON type name. Arrays keep the
 // distinct shapes of their elements, so a golden pins what an element looks
 // like rather than how many there are.
+//
+// Time: O(n·d) | Space: O(n), where n is the number of values in value and d
+// the largest number of distinct element shapes of one of its arrays, which
+// every new element is compared with (containsShape).
 func jsonShape(value any) any {
 	switch v := value.(type) {
 	case map[string]any:
@@ -442,6 +520,10 @@ func jsonShape(value any) any {
 	}
 }
 
+// containsShape reports whether shapes holds a shape deeply equal to shape.
+//
+// Time: O(d·s) | Space: O(1), where d is len(shapes) and s the size of
+// shape.
 func containsShape(shapes []any, shape any) bool {
 	for _, existing := range shapes {
 		if reflect.DeepEqual(existing, shape) {
@@ -453,6 +535,9 @@ func containsShape(shapes []any, shape any) bool {
 
 // goldenDiff classifies differences: anything a parser could trip over is
 // breaking, new keys or new output are additive.
+//
+// Time: O(s·log s) | Space: O(s), where s is the size of the two shapes
+// (see shapeDiff).
 func goldenDiff(want, got contractGolden) (breaking, additive []string) {
 	if !reflect.DeepEqual(want.Args, got.Args) {
 		breaking = append(breaking, fmt.Sprintf("invocation changed from %q to %q (test edit?)", want.Args, got.Args))
@@ -471,6 +556,14 @@ func goldenDiff(want, got contractGolden) (breaking, additive []string) {
 	return breaking, additive
 }
 
+// shapeDiff lists how the shape got differs from want below path: a key of
+// an object that is gone, or a value whose type changed, is breaking; a key
+// or an output that is new is additive. Keys are visited in sorted order,
+// so the report reads the same on every run. Arrays are compared element
+// shape to element shape only when each has one.
+//
+// Time: O(s·log s) | Space: O(s), where s is the number of keys and values of
+// the two shapes, whose objects it sorts the keys of.
 func shapeDiff(path string, want, got any) (breaking, additive []string) {
 	if reflect.DeepEqual(want, got) {
 		return nil, nil
@@ -483,7 +576,7 @@ func shapeDiff(path string, want, got any) (breaking, additive []string) {
 		if !ok {
 			break
 		}
-		for _, key := range sortedShapeKeys(w) {
+		for _, key := range sortedKeys(w) {
 			child, present := g[key]
 			if !present {
 				breaking = append(breaking, path+"."+key+": removed")
@@ -493,7 +586,7 @@ func shapeDiff(path string, want, got any) (breaking, additive []string) {
 			breaking = append(breaking, b...)
 			additive = append(additive, a...)
 		}
-		for _, key := range sortedShapeKeys(g) {
+		for _, key := range sortedKeys(g) {
 			if _, present := w[key]; !present {
 				additive = append(additive, path+"."+key+": added")
 			}
@@ -507,6 +600,11 @@ func shapeDiff(path string, want, got any) (breaking, additive []string) {
 	return []string{fmt.Sprintf("%s: changed from %s to %s", path, shapeLabel(want), shapeLabel(got))}, nil
 }
 
+// shapeLabel names a shape in a report line: "no output", a type name, "an
+// object", or the JSON of an array of shapes.
+//
+// Time: O(s) | Space: O(s), where s is the size of an array shape, which it
+// encodes; O(1) for any other.
 func shapeLabel(shape any) string {
 	switch s := shape.(type) {
 	case nil:
@@ -521,7 +619,12 @@ func shapeLabel(shape any) string {
 	}
 }
 
-func sortedShapeKeys(m map[string]any) []string {
+// sortedKeys returns the keys of a decoded JSON object, or of its shape, in
+// sorted order: the order shapeDiff reports in, and the form in which
+// TestIntegrityVerifyCLI compares the keys of an output.
+//
+// Time: O(k·log k) | Space: O(k), where k is len(m).
+func sortedKeys(m map[string]any) []string {
 	keys := make([]string, 0, len(m))
 	for key := range m {
 		keys = append(keys, key)
@@ -530,12 +633,20 @@ func sortedShapeKeys(m map[string]any) []string {
 	return keys
 }
 
+// asJSONObject returns value as a JSON object, or nil when it is none (an
+// empty stream, an array, a scalar).
 func asJSONObject(value any) map[string]any {
 	object, _ := value.(map[string]any)
 	return object
 }
 
-// contractMainTree returns the tree and commit hash of refs/heads/main.
+// contractMainTree returns the tree and commit hash of refs/heads/main,
+// read with go-git as an external reader would, and fails the test when
+// either cannot be read.
+//
+// Time: O(r) | Space: O(r), where r is the number of entries of the root
+// tree, which go-git decodes, plus the opening of the repository and the
+// reads of one ref and one commit.
 func contractMainTree(t *testing.T, repoPath string) (*object.Tree, string) {
 	t.Helper()
 	repo, err := git.PlainOpen(repoPath)
@@ -557,6 +668,11 @@ func contractMainTree(t *testing.T, repoPath string) (*object.Tree, string) {
 	return tree, ref.Hash().String()
 }
 
+// pointHeadAtMain makes HEAD of the repository at repoPath a symbolic ref to
+// refs/heads/main, as a hosted remote's is, and fails the test when it
+// cannot.
+//
+// Time: O(1) | Space: O(1): one write of HEAD.
 func pointHeadAtMain(t *testing.T, repoPath string) {
 	t.Helper()
 	repo, err := git.PlainOpen(repoPath)
@@ -574,6 +690,10 @@ func pointHeadAtMain(t *testing.T, repoPath string) {
 // after sha256("<collection>/<doc id>"), a HEAD file per stream naming its
 // newest tx file, and a materialized state entry. It returns the git blob hash
 // of the state entry (`state/.../tx/current.txpb`).
+//
+// Time: O(r + x) | Space: O(x), where r is the number of entries of the root
+// of tree and x the number of transaction files of the stream, plus the
+// reads of the trees and files on the way.
 func assertStreamLayout(t *testing.T, tree *object.Tree, collection, docID string, wantOps []string) string {
 	t.Helper()
 	var roots []string
@@ -623,6 +743,11 @@ func assertStreamLayout(t *testing.T, tree *object.Tree, collection, docID strin
 	return state.Hash.String()
 }
 
+// contractTreeFile returns the content of the file at path in tree, and
+// fails the test when there is none.
+//
+// Time: O(d + f) | Space: O(f), where d is the depth of path, one tree read
+// per level, and f the size of the file.
 func contractTreeFile(t *testing.T, tree *object.Tree, path string) string {
 	t.Helper()
 	file, err := tree.File(path)
@@ -638,6 +763,9 @@ func contractTreeFile(t *testing.T, tree *object.Tree, path string) string {
 
 // assertSidecarContract checks the tables and columns external readers query.
 // Extra tables and columns are allowed.
+//
+// Time: O(c) | Space: O(c), where c is the number of columns of the three
+// tables: one table_info query per table, and one of the registry.
 func assertSidecarContract(t *testing.T, dbPath string) {
 	t.Helper()
 	db := openContractSidecar(t, dbPath)
@@ -684,6 +812,9 @@ func assertSidecarContract(t *testing.T, dbPath string) {
 
 // assertSidecarDoc checks what a reader sees after a sync: the index is at
 // head, and the document is either live with a readable payload or gone.
+//
+// Time: O(p) | Space: O(p), where p is the size of the payload: two point
+// queries of SQLite.
 func assertSidecarDoc(t *testing.T, dbPath, head string, live bool) {
 	t.Helper()
 	db := openContractSidecar(t, dbPath)
@@ -709,6 +840,11 @@ func assertSidecarDoc(t *testing.T, dbPath, head string, live bool) {
 	}
 }
 
+// openContractSidecar opens the sidecar at dbPath with the SQLite driver, as
+// an external reader would, and closes it when the test ends (failing the
+// test if that fails).
+//
+// Time: O(1) | Space: O(1): sql.Open connects lazily.
 func openContractSidecar(t *testing.T, dbPath string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", dbPath)
@@ -723,15 +859,8 @@ func openContractSidecar(t *testing.T, dbPath string) *sql.DB {
 	return db
 }
 
-func writeContractFile(t *testing.T, dir, name, content string) string {
-	t.Helper()
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", name, err)
-	}
-	return path
-}
-
+// contractExit fails the test, showing stderr, when the step label did not
+// exit with want.
 func contractExit(t *testing.T, label string, res contractResult, want int) {
 	t.Helper()
 	if res.ExitCode != want {
@@ -739,6 +868,7 @@ func contractExit(t *testing.T, label string, res contractResult, want int) {
 	}
 }
 
+// contractEqual fails the test when the value label is not want.
 func contractEqual(t *testing.T, label, got, want string) {
 	t.Helper()
 	if got != want {
@@ -746,6 +876,7 @@ func contractEqual(t *testing.T, label, got, want string) {
 	}
 }
 
+// contractMatch fails the test when the value label does not match pattern.
 func contractMatch(t *testing.T, label, got string, pattern *regexp.Regexp) {
 	t.Helper()
 	if !pattern.MatchString(got) {
@@ -755,6 +886,8 @@ func contractMatch(t *testing.T, label, got string, pattern *regexp.Regexp) {
 
 // contractJSONText compares JSON semantically: canonicalization may reorder
 // keys, but the document must carry the same values.
+//
+// Time: O(n) | Space: O(n), where n is the length of got and want.
 func contractJSONText(t *testing.T, label, got, want string) {
 	t.Helper()
 	var gotValue, wantValue any
@@ -771,6 +904,8 @@ func contractJSONText(t *testing.T, label, got, want string) {
 
 // contractJSONValue compares an already decoded value, so a payload that came
 // back double-encoded as a JSON string fails.
+//
+// Time: O(n) | Space: O(n), where n is the size of got and want.
 func contractJSONValue(t *testing.T, label string, got any, want string) {
 	t.Helper()
 	data, err := json.Marshal(got)
@@ -780,6 +915,8 @@ func contractJSONValue(t *testing.T, label string, got any, want string) {
 	contractJSONText(t, label, string(data), want)
 }
 
+// contractString returns the string at key of a decoded output, and fails
+// the test when it is missing or of another type.
 func contractString(t *testing.T, object map[string]any, key string) string {
 	t.Helper()
 	value, ok := object[key].(string)
@@ -789,6 +926,9 @@ func contractString(t *testing.T, object map[string]any, key string) string {
 	return value
 }
 
+// contractNumber returns the number at key of a decoded output as it was
+// written (decodeOutputStream keeps json.Number), and fails the test when
+// it is missing or of another type.
 func contractNumber(t *testing.T, object map[string]any, key string) string {
 	t.Helper()
 	value, ok := object[key].(json.Number)

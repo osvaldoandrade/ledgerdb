@@ -18,13 +18,31 @@ updates:
     directories:
       - /
       - /tools/benchgate
-      - /tools/release
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
     groups:
       go-modules:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  # The release tools are tool directives of their go.mod, which go mod tidy
+  # marks "// indirect" because no Go file imports them; Dependabot updates
+  # only direct requirements unless told otherwise.
+  - package-ecosystem: gomod
+    directory: /tools/release
+    allow:
+      - dependency-type: all
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      release-tools:
         patterns: ['*']
         update-types: [minor, patch]
     commit-message:

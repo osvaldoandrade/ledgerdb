@@ -8,39 +8,41 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// fakeDiffStore is a DiffStore over scripted refs, ranges and commit
+// records; it records nothing and never fails (the failures of the store are
+// pinned by charDiffStore of the characterization tests). A ref it does not
+// know resolves to itself, so a test may name commits directly; that is how
+// it differs from charDiffStore, which also logs every call. No call changes
+// it, so calls may run at once. Like the git adapter's, it stands for a store
+// bound to the repository of the service, so no call names one; the services
+// of this file are bound to ".", which they never read.
 type fakeDiffStore struct {
-	refs         map[string]string
-	commitsByTo  map[string][]string
-	commitTxs    map[string][]TxRecord
-	resolveErr   error
-	commitsErr   error
-	commitTxsErr error
+	refs        map[string]string
+	commitsByTo map[string][]string
+	commitTxs   map[string][]TxRecord
 }
 
-func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, repoPath, ref string) (string, error) {
-	if f.resolveErr != nil {
-		return "", f.resolveErr
-	}
+// ResolveRefHash returns the commit the table holds for ref, or ref itself.
+func (f *fakeDiffStore) ResolveRefHash(ctx context.Context, ref string) (string, error) {
 	if hash, ok := f.refs[ref]; ok {
 		return hash, nil
 	}
 	return ref, nil
 }
 
-func (f *fakeDiffStore) CollectCommitTxs(ctx context.Context, repoPath, commitHash string) ([]TxRecord, error) {
-	if f.commitTxsErr != nil {
-		return nil, f.commitTxsErr
-	}
+// CollectCommitTxs returns the scripted records of commitHash.
+func (f *fakeDiffStore) CollectCommitTxs(ctx context.Context, commitHash string) ([]TxRecord, error) {
 	return f.commitTxs[commitHash], nil
 }
 
-func (f *fakeDiffStore) CommitsInRange(ctx context.Context, repoPath, from, to string) ([]string, error) {
-	if f.commitsErr != nil {
-		return nil, f.commitsErr
-	}
+// CommitsInRange returns the scripted commits reachable from to; from is
+// ignored.
+func (f *fakeDiffStore) CommitsInRange(ctx context.Context, from, to string) ([]string, error) {
 	return f.commitsByTo[to], nil
 }
 
+// TestDiffDetectsAddedChangedRemoved checks the three kinds over two commits
+// and that collections come sorted by name.
 func TestDiffDetectsAddedChangedRemoved(t *testing.T) {
 	store := &fakeDiffStore{
 		refs: map[string]string{
@@ -64,8 +66,8 @@ func TestDiffDetectsAddedChangedRemoved(t *testing.T) {
 		},
 	}
 
-	svc := NewDiffService(store)
-	result, err := svc.Diff(context.Background(), ".", "main~1", "main", DiffOptions{})
+	svc := NewDiffService(".", store)
+	result, err := svc.Diff(context.Background(), "main~1", "main", DiffOptions{})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -95,6 +97,8 @@ func TestDiffDetectsAddedChangedRemoved(t *testing.T) {
 	}
 }
 
+// TestDiffCollectionFilter checks that the collection option keeps one
+// collection.
 func TestDiffCollectionFilter(t *testing.T) {
 	store := &fakeDiffStore{
 		refs:        map[string]string{"a": "A", "b": "B"},
@@ -104,8 +108,8 @@ func TestDiffCollectionFilter(t *testing.T) {
 			"c2": {{Collection: "items", DocID: "i", Op: domain.TxOpPut, TxHash: "h2", Timestamp: 2}},
 		},
 	}
-	svc := NewDiffService(store)
-	result, err := svc.Diff(context.Background(), ".", "a", "b", DiffOptions{Collection: "users"})
+	svc := NewDiffService(".", store)
+	result, err := svc.Diff(context.Background(), "a", "b", DiffOptions{Collection: "users"})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -114,6 +118,8 @@ func TestDiffCollectionFilter(t *testing.T) {
 	}
 }
 
+// TestDiffLimit checks that the limit caps the entries listed but not the
+// total.
 func TestDiffLimit(t *testing.T) {
 	store := &fakeDiffStore{
 		refs:        map[string]string{"a": "A", "b": "B"},
@@ -126,8 +132,8 @@ func TestDiffLimit(t *testing.T) {
 			},
 		},
 	}
-	svc := NewDiffService(store)
-	result, err := svc.Diff(context.Background(), ".", "a", "b", DiffOptions{Limit: 2})
+	svc := NewDiffService(".", store)
+	result, err := svc.Diff(context.Background(), "a", "b", DiffOptions{Limit: 2})
 	if err != nil {
 		t.Fatalf("Diff: %v", err)
 	}
@@ -136,19 +142,22 @@ func TestDiffLimit(t *testing.T) {
 	}
 }
 
+// TestDiffRequiresRef checks that either ref empty is ErrRefRequired.
 func TestDiffRequiresRef(t *testing.T) {
-	svc := NewDiffService(&fakeDiffStore{})
-	if _, err := svc.Diff(context.Background(), ".", "", "x", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
+	svc := NewDiffService(".", &fakeDiffStore{})
+	if _, err := svc.Diff(context.Background(), "", "x", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
 		t.Fatalf("expected ErrRefRequired, got %v", err)
 	}
-	if _, err := svc.Diff(context.Background(), ".", "x", "", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
+	if _, err := svc.Diff(context.Background(), "x", "", DiffOptions{}); !errors.Is(err, ErrRefRequired) {
 		t.Fatalf("expected ErrRefRequired, got %v", err)
 	}
 }
 
+// TestDiffRejectsNegativeLimit checks that a negative limit is
+// ErrInvalidLimit.
 func TestDiffRejectsNegativeLimit(t *testing.T) {
-	svc := NewDiffService(&fakeDiffStore{})
-	if _, err := svc.Diff(context.Background(), ".", "a", "b", DiffOptions{Limit: -1}); !errors.Is(err, ErrInvalidLimit) {
+	svc := NewDiffService(".", &fakeDiffStore{})
+	if _, err := svc.Diff(context.Background(), "a", "b", DiffOptions{Limit: -1}); !errors.Is(err, ErrInvalidLimit) {
 		t.Fatalf("expected ErrInvalidLimit, got %v", err)
 	}
 }

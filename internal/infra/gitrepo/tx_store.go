@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,15 +27,14 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
+// The ledger's branch and the retry policy of a write that loses the
+// compare-and-swap on it: at most casMaxRetries attempts, the n-th (from 0)
+// after a random wait below casBackoffBase << n.
 const (
 	mainRefName    = "refs/heads/main"
 	casMaxRetries  = 5
 	casBackoffBase = 25 * time.Millisecond
 )
-
-// writeLockTimeout bounds how long a write waits for maintenance, which holds
-// the repository lock exclusively, before failing with ErrRepoBusy.
-var writeLockTimeout = 30 * time.Second
 
 // errMainRefEmpty reports a zero-length refs/heads/main: what the old
 // non-atomic ref write (truncate, then write, no fsync) leaves behind after a
@@ -43,74 +43,43 @@ var writeLockTimeout = 30 * time.Second
 var errMainRefEmpty = errors.New("refs/heads/main is empty, probably torn by a crash during an earlier write; " +
 	"restore it (for example from `git fsck --lost-found`) before writing")
 
-// casRetryHook is a test-only telemetry hook fired each time the CAS loop
-// retries because refs/heads/main moved (or was locked) between reading the
-// base and updateRefCAS.
-// It is nil in production (zero overhead) and only set by tests.
-var casRetryHook func(attempt int)
-
-// beforeRefUpdateHook is a test-only hook fired after a write stored its
-// objects and right before refs/heads/main moves.
-var beforeRefUpdateHook func()
-
-func (s *Store) LoadStreamHead(ctx context.Context, repoPath, streamPath string) (string, error) {
+// LoadStreamHead returns the content hash (hex SHA-256) of the transaction
+// the HEAD file of streamPath names on main of the repository of s, or ""
+// when main, the stream or its HEAD does not exist, or HEAD is blank.
+//
+// Errors: ctx.Err() before anything is read; the errors of acquireRepo;
+// "read main ref: ...", "read main commit: ..." or "read main tree: ..."
+// wrapping go-git's error; "stream tx missing at <path>" (no sentinel) when
+// HEAD names a file that does not exist.
+// Concurrency: holds the handle of the repository for the read; main is
+// resolved once, so the result is one commit's view.
+//
+// Time: O(p·log p + T + x) | Space: O(p + T + x), where p is the number of
+// files in objects/pack (see acquireRepo), T the size of the trees on the
+// path to the stream and x the size of the transaction.
+func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
-	repo, release, err := acquireRepo(repoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return "", err
 	}
 	defer release()
 
-	ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
+	tree, err := loadMainTree(repo)
 	if err != nil {
-		if errors.Is(err, plumbing.ErrReferenceNotFound) {
-			return "", nil
-		}
-		return "", fmt.Errorf("read main ref: %w", err)
-	}
-
-	commit, err := repo.CommitObject(ref.Hash())
-	if err != nil {
-		return "", fmt.Errorf("read main commit: %w", err)
-	}
-
-	tree, err := commit.Tree()
-	if err != nil {
-		return "", fmt.Errorf("read main tree: %w", err)
-	}
-
-	streamPath = normalizeTreePath(streamPath)
-	headPath := path.Join(streamPath, domain.StreamHeadFile)
-	headContent, err := readTreeFile(tree, headPath)
-	if err != nil {
-		if errors.Is(err, object.ErrFileNotFound) {
+		if errors.Is(err, doc.ErrDocNotFound) {
 			return "", nil
 		}
 		return "", err
 	}
-
-	relPath := strings.TrimSpace(string(headContent))
-	if relPath == "" {
-		return "", nil
-	}
-
-	txPath := path.Join(streamPath, relPath)
-	txBytes, err := readTreeFile(tree, txPath)
-	if err != nil {
-		if errors.Is(err, object.ErrFileNotFound) {
-			return "", fmt.Errorf("stream tx missing at %s", txPath)
-		}
-		return "", err
-	}
-
-	return hashBytes(txBytes), nil
+	return loadStreamHeadHash(tree, normalizeTreePath(streamPath))
 }
 
 // PutTx appends one transaction to its document stream (and the state
-// snapshot) in a single commit on refs/heads/main.
+// snapshot) in a single commit on refs/heads/main of the repository of s.
 //
 // Concurrency: the commit is built on the current main and published with a
 // git-compatible compare-and-swap (updateRefCAS), retried with backoff when
@@ -122,52 +91,75 @@ func (s *Store) LoadStreamHead(ctx context.Context, repoPath, streamPath string)
 // the ref moves, and the ref update itself is fsynced. The repository lock is
 // held shared for the whole write so maintenance (gc, repack, prune) never
 // removes objects of a write that has not published its ref yet.
+//
+// Guarantees: once the write succeeded, and its locks are released, the
+// packs are compacted when due: inline, or on the runtime's goroutine when
+// background compaction is on. A compaction never fails or undoes the write.
+// Errors: those of putTx.
+//
+// Time: O(W + c·T) | Space: O(W + T), where W is the size of the
+// transaction and state bytes, T the size of the trees on the paths the
+// write edits and c ≤ casMaxRetries the attempts; a compaction that is due
+// adds its own cost (see compactPacksIfDue).
 func (s *Store) PutTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, error) {
-	result, compact, err := s.putTx(ctx, write)
-	if err == nil && compact != nil {
-		// After the write is acknowledged by the ref and every lock of the
-		// write is released: compaction never delays or fails a write.
-		compact()
-	}
-	return result, err
-}
-
-func (s *Store) putTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, func(), error) {
-	result, gitDir, sync, err := s.putTxLocked(ctx, write)
+	result, gitDir, sync, err := s.putTx(ctx, write)
 	if err != nil {
-		return result, nil, err
+		return result, err
 	}
-	compact := func() {
-		if backgroundCompaction.Load() {
-			scheduleCompaction(write.RepoPath, gitDir, sync)
-			return
-		}
-		_, _ = compactPacksIfDue(context.WithoutCancel(ctx), write.RepoPath, gitDir, sync, platformDurabilityOps)
+	// After the write is acknowledged by the ref and every lock of the
+	// write is released: compaction never delays or fails a write.
+	if s.rt.background.Load() {
+		s.rt.scheduleCompaction(s.repoPath, gitDir, sync)
+	} else {
+		_, _ = s.rt.compactPacksIfDue(context.WithoutCancel(ctx), s.repoPath, gitDir, sync)
 	}
-	return result, compact, nil
+	return result, nil
 }
 
-func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResult, string, bool, error) {
+// putTx is PutTx without the compaction: it takes the repository lock and
+// the handle, stores the blobs of the write once, and tries commitTx until
+// main stays still long enough. It returns the result, with the git
+// directory and whether the write synced, which the compaction needs.
+//
+// Guarantees: on error main is unmoved by this write. The objects it
+// published before it failed (an attempt that failed after publish, or a
+// signed commit, whose trees are published before the compare-and-swap)
+// stay unreferenced until gc prunes them.
+// Errors: ctx.Err(); the error of domain.ParseDurability, wrapping
+// domain.ErrInvalidDurability; "open git repo: ..." wrapping
+// git.ErrRepositoryNotExists when the path holds no repository;
+// domain.ErrRepoBusy when maintenance holds the repository lock past the
+// write timeout; domain.ErrHeadChanged, bare, when the stream's head is not
+// the expected one; after casMaxRetries lost compare-and-swaps,
+// domain.ErrHeadChanged wrapping the last ref error, which also matches
+// domain.ErrRefChanged; the other errors of the steps, as they are.
+// Concurrency: takes the repository lock shared, then the handle, and
+// releases both before it returns. It keeps both while it sleeps between
+// attempts, so the other operations of the process on the repository wait
+// for its retries too.
+//
+// Time: O(W + c·T) | Space: O(W + T), as for PutTx.
+func (s *Store) putTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return doc.PutResult{}, "", false, err
 	}
-	durability, err := ParseDurability(string(s.options.Durability))
+	durability, err := domain.ParseDurability(string(s.options.Durability))
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
-	if err := requireRepository(write.RepoPath); err != nil {
+	if err := requireRepository(s.repoPath); err != nil {
 		return doc.PutResult{}, "", false, err
 	}
 
 	// Lock order: the cross-process repository lock is always taken before the
 	// in-process handle, so in-process maintenance cannot deadlock writers.
-	lock, err := LockRepoShared(ctx, write.RepoPath, writeLockTimeout)
+	lock, err := LockRepoShared(ctx, s.repoPath, s.rt.writeLockTimeout)
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	repo, release, err := acquireRepo(write.RepoPath)
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
@@ -177,7 +169,7 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 	if err != nil {
 		return doc.PutResult{}, "", false, err
 	}
-	objects := newObjectBatch(repo.Storer, gitDir, durability)
+	objects := newObjectBatch(repo.Storer, gitDir, durability, s.rt.durability)
 	defer objects.discard()
 
 	// Blobs do not depend on the base commit: store them once for all attempts.
@@ -186,10 +178,11 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 		return doc.PutResult{}, "", false, err
 	}
 
-	for attempt := 0; attempt < casMaxRetries; attempt++ {
+	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return doc.PutResult{}, "", false, err
 		}
+		mark := objects.mark()
 		commitHash, err := s.commitTx(ctx, repo, gitDir, objects, write, edits)
 		if err == nil {
 			return doc.PutResult{
@@ -198,10 +191,13 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 				TxID:       write.Tx.TxID,
 			}, gitDir, objects.sync, nil
 		}
+		// Drop the trees and the commit of the attempt: a retry builds them
+		// again on the new main. The blobs, staged before the mark, stay.
+		objects.rollback(mark)
 		if !errors.Is(err, storage.ErrReferenceHasChanged) {
 			return doc.PutResult{}, "", false, err
 		}
-		if hook := casRetryHook; hook != nil {
+		if hook := s.rt.hooks.casRetry; hook != nil {
 			hook(attempt)
 		}
 		if attempt == casMaxRetries-1 {
@@ -214,13 +210,19 @@ func (s *Store) putTxLocked(ctx context.Context, write doc.TxWrite) (doc.PutResu
 			return doc.PutResult{}, "", false, err
 		}
 	}
-
-	return doc.PutResult{}, "", false, domain.ErrHeadChanged
 }
 
 // writeTxBlobs stores the blobs of a write and returns the tree edits that
 // place them. The state entry reuses the stream tx blob when the bytes are
 // identical (puts and deletes), so git keeps a single copy of the snapshot.
+//
+// Guarantees: the stream gets tx/<name> (txFileName in the append mode,
+// current.txpb in the amend mode) and a HEAD naming it; the state entry,
+// when the write has one, gets tx/current.txpb and its HEAD.
+// Errors: those of writeBlob.
+//
+// Time: O(W) | Space: O(W), where W is the size of the transaction and
+// state bytes.
 func (s *Store) writeTxBlobs(objects storer.EncodedObjectStorer, write doc.TxWrite) ([]treeEdit, error) {
 	streamPath := normalizeTreePath(write.StreamPath)
 	txFileName := txFileName(write.Tx)
@@ -267,17 +269,19 @@ func (s *Store) writeTxBlobs(objects storer.EncodedObjectStorer, write doc.TxWri
 // commitTx runs one compare-and-swap attempt: build the commit on the current
 // main, take the ref lock, publish the objects and move the ref. A moved main
 // surfaces as an error wrapping storage.ErrReferenceHasChanged (the caller
-// retries); the objects staged by a failed attempt are dropped.
+// retries).
+//
+// Requires: the caller holds the repository lock and the handle, and rolls
+// objects back to its mark when the attempt fails.
+// Errors: the errors of loadWriteBase and loadStreamHeadHash;
+// domain.ErrHeadChanged from checkStreamHead; those of applyTreeEdits and
+// writeTxCommit; "update main ref: ..." wrapping the errors of
+// beginRefUpdate (a lost compare-and-swap among them) and of refTxn.commit;
+// those of objectBatch.publish.
+//
+// Time: O(T + w) | Space: O(T + w), where T is the size of the trees on the
+// edited paths and w the size of the objects published.
 func (s *Store) commitTx(ctx context.Context, repo *git.Repository, gitDir string, objects *objectBatch, write doc.TxWrite, edits []treeEdit) (plumbing.Hash, error) {
-	mark := objects.mark()
-	commitHash, err := s.commitTxAttempt(ctx, repo, gitDir, objects, write, edits)
-	if err != nil {
-		objects.rollback(mark)
-	}
-	return commitHash, err
-}
-
-func (s *Store) commitTxAttempt(ctx context.Context, repo *git.Repository, gitDir string, objects *objectBatch, write doc.TxWrite, edits []treeEdit) (plumbing.Hash, error) {
 	base, err := loadWriteBase(repo, gitDir)
 	if err != nil {
 		return plumbing.ZeroHash, err
@@ -294,7 +298,7 @@ func (s *Store) commitTxAttempt(ctx context.Context, repo *git.Repository, gitDi
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
-	commitHash, err := s.writeTxCommit(ctx, write.RepoPath, objects, treeHash, base.ref, write.Tx.TxID)
+	commitHash, err := s.writeTxCommit(ctx, objects, treeHash, base.ref, write.Tx.TxID)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -317,7 +321,7 @@ func (s *Store) commitTxAttempt(ctx context.Context, repo *git.Repository, gitDi
 	if err := objects.publish(); err != nil {
 		return plumbing.ZeroHash, err
 	}
-	if hook := beforeRefUpdateHook; hook != nil {
+	if hook := s.rt.hooks.beforeRefUpdate; hook != nil {
 		hook()
 	}
 	if err := txn.commit(); err != nil {
@@ -327,6 +331,14 @@ func (s *Store) commitTxAttempt(ctx context.Context, repo *git.Repository, gitDi
 }
 
 // checkStreamHead enforces optimistic concurrency on the document stream.
+//
+// Guarantees: nil only when, in the append mode, the stream's head is the
+// transaction's parent, and, in any mode, the head is what the write
+// expects: anything when ExpectedStreamHead is empty, no stream for
+// doc.ExpectNoStream, that exact hash otherwise.
+// Errors: domain.ErrHeadChanged, bare.
+//
+// Time: O(1) | Space: O(1).
 func (s *Store) checkStreamHead(write doc.TxWrite, currentHead string) error {
 	if s.historyMode() != domain.HistoryModeAmend && currentHead != write.Tx.ParentHash {
 		return domain.ErrHeadChanged
@@ -358,6 +370,14 @@ type writeBase struct {
 // loadWriteBase reads refs/heads/main the same way updateRefCAS compares it
 // (loose ref, then packed-refs), so the CAS expectation is exactly what the
 // commit was built on.
+//
+// Errors: errMainRefEmpty for a torn main (ensureMainRefIntact); "read main
+// ref: ...", "read main commit: ..." or "read main tree: ..." wrapping the
+// cause.
+// Requires: the caller holds the handle of repo.
+//
+// Time: O(r + t) | Space: O(t), where r is the size of packed-refs, read
+// only when the loose ref is missing, and t the size of the root tree.
 func loadWriteBase(repo *git.Repository, gitDir string) (writeBase, error) {
 	name := plumbing.ReferenceName(mainRefName)
 	if err := ensureMainRefIntact(gitDir); err != nil {
@@ -389,6 +409,11 @@ func loadWriteBase(repo *git.Repository, gitDir string) (writeBase, error) {
 // ensureMainRefIntact rejects a zero-length loose main ref (see
 // errMainRefEmpty). readRefValue would treat it as absent, or fall back to a
 // stale packed-refs value; either way history would be lost.
+//
+// Errors: errMainRefEmpty (no sentinel outside the package) when the loose
+// ref holds only blanks.
+//
+// Time: O(1) | Space: O(1): one read of a 41-byte file.
 func ensureMainRefIntact(gitDir string) error {
 	data, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(mainRefName)))
 	if err != nil {
@@ -404,17 +429,29 @@ func ensureMainRefIntact(gitDir string) error {
 
 // requireRepository fails like acquireRepo when repoPath is not a git
 // repository, so the write lock file is never created outside a repository.
+//
+// Errors: "open git repo: ..." wrapping git.ErrRepositoryNotExists when the
+// git directory resolveGitDir names has no HEAD.
+//
+// Time: O(l) | Space: O(l), where l is len(repoPath); two stat calls.
 func requireRepository(repoPath string) error {
-	gitDir, err := resolveGitDir(repoPath)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+	if _, err := os.Stat(filepath.Join(resolveGitDir(repoPath), "HEAD")); err != nil {
 		return fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
 	}
 	return nil
 }
 
+// loadStreamHeadHash returns the content hash of the transaction the HEAD
+// file of streamPath names in tree, or "" when tree is nil (no main yet), or
+// the HEAD file is missing or blank.
+//
+// Errors: "stream tx missing at <path>" (no sentinel) when HEAD names a file
+// that does not exist; the errors of readTreeFile.
+// Requires: the caller holds the handle the tree was read through.
+// Why the HEAD file is read inline: see LoadHeadTx; every write reads it.
+//
+// Time: O(T + x) | Space: O(T + x), where T is the size of the trees on the
+// path to the stream and x the size of the transaction.
 func loadStreamHeadHash(tree *object.Tree, streamPath string) (string, error) {
 	if tree == nil {
 		return "", nil
@@ -446,8 +483,14 @@ func loadStreamHeadHash(tree *object.Tree, streamPath string) (string, error) {
 	return hashBytes(txBytes), nil
 }
 
+// sleepWithBackoff waits before the retry that follows attempt, a random
+// time below casBackoffBase << attempt (full jitter, the AWS pattern: writers
+// that collided once spread their retries instead of colliding again).
+//
+// Errors: ctx.Err() when ctx ends first.
+//
+// Time: O(1) | Space: O(1): one timer.
 func sleepWithBackoff(ctx context.Context, attempt int) error {
-	// Full jitter (AWS pattern): sleep ∈ [0, base<<attempt) reduces thundering-herd retry collisions.
 	delay := jitteredBackoff(attempt)
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -459,6 +502,12 @@ func sleepWithBackoff(ctx context.Context, attempt int) error {
 	}
 }
 
+// jitteredBackoff returns a random delay in [0, casBackoffBase << attempt),
+// or casBackoffBase itself when the shift overflows.
+//
+// Concurrency: math/rand/v2's global source is safe for concurrent use.
+//
+// Time: O(1) | Space: O(1).
 func jitteredBackoff(attempt int) time.Duration {
 	maxDelay := int64(casBackoffBase) << attempt
 	if maxDelay <= 0 {
@@ -467,6 +516,16 @@ func jitteredBackoff(attempt int) time.Duration {
 	return time.Duration(rand.Int64N(maxDelay))
 }
 
+// readTreeFile returns the content of the file at filePath (slash
+// separated) in tree.
+//
+// Errors: object.ErrFileNotFound, bare, when no file is at filePath (a
+// directory there included); "read file <path>: ..." wrapping an error
+// reading the blob.
+// Requires: the caller holds the handle the tree was read through.
+//
+// Time: O(T + f) | Space: O(T + f), where T is the size of the trees on
+// filePath and f the size of the file.
 func readTreeFile(tree *object.Tree, filePath string) ([]byte, error) {
 	file, err := tree.File(filePath)
 	if err != nil {
@@ -489,6 +548,12 @@ func readTreeFile(tree *object.Tree, filePath string) ([]byte, error) {
 	return data, nil
 }
 
+// writeBlob stores data as a blob through s and returns its id.
+//
+// Errors: "write blob: ..." wrapping an error of the object's writer; the
+// errors of s.SetEncodedObject, as they are.
+//
+// Time: O(d) | Space: O(d), where d is len(data).
 func writeBlob(s storer.EncodedObjectStorer, data []byte) (plumbing.Hash, error) {
 	obj := s.NewEncodedObject()
 	obj.SetType(plumbing.BlobObject)
@@ -506,6 +571,13 @@ func writeBlob(s storer.EncodedObjectStorer, data []byte) (plumbing.Hash, error)
 	return s.SetEncodedObject(obj)
 }
 
+// writeTree stores tree through s and returns its id.
+//
+// Requires: tree's entries are sorted in git's order (object.TreeEntrySorter).
+// Errors: "encode tree: ..." wrapping go-git's error; the errors of
+// s.SetEncodedObject, as they are.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries.
 func writeTree(s storer.EncodedObjectStorer, tree *object.Tree) (plumbing.Hash, error) {
 	obj := s.NewEncodedObject()
 	if err := tree.Encode(obj); err != nil {
@@ -518,7 +590,14 @@ func writeTree(s storer.EncodedObjectStorer, tree *object.Tree) (plumbing.Hash, 
 // by `git commit-tree`, which reads the tree from disk, so the staged objects
 // are published first; the commit object git writes is then tracked for the
 // durability flush.
-func (s *Store) writeTxCommit(ctx context.Context, repoPath string, objects *objectBatch, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
+//
+// Guarantees: the commit has baseRef as its parent, or none in the amend
+// mode or for the first write.
+// Errors: those of writeUnsignedCommit; for a signed commit, those of
+// objectBatch.publish and commitTree.
+//
+// Time: O(1) | Space: O(1) for an unsigned commit; a signed one runs git.
+func (s *Store) writeTxCommit(ctx context.Context, objects *objectBatch, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
 	parentRef := baseRef
 	if s.historyMode() == domain.HistoryModeAmend {
 		parentRef = nil
@@ -536,7 +615,7 @@ func (s *Store) writeTxCommit(ctx context.Context, repoPath string, objects *obj
 		// writeout done by publish).
 		gitConfig = []string{"core.fsync=loose-object", "core.fsyncMethod=fsync"}
 	}
-	commitHash, err := s.commitTree(ctx, repoPath, treeHash, parentRef, txID, gitConfig)
+	commitHash, err := s.commitTree(ctx, treeHash, parentRef, txID, gitConfig)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -544,6 +623,14 @@ func (s *Store) writeTxCommit(ctx context.Context, repoPath string, objects *obj
 	return commitHash, nil
 }
 
+// writeUnsignedCommit stores the commit of a transaction through s: author
+// and committer "ledgerdb <ledgerdb@local>" at the current UTC time, the
+// message "ledgerdb tx <txID>", and baseRef as the parent when there is one.
+//
+// Errors: "encode commit: ..." wrapping go-git's error; the errors of
+// s.SetEncodedObject, as they are.
+//
+// Time: O(1) | Space: O(1).
 func writeUnsignedCommit(s storer.EncodedObjectStorer, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
 	author := object.Signature{
 		Name:  "ledgerdb",
@@ -552,11 +639,10 @@ func writeUnsignedCommit(s storer.EncodedObjectStorer, treeHash plumbing.Hash, b
 	}
 
 	commit := &object.Commit{
-		Author:       author,
-		Committer:    author,
-		Message:      fmt.Sprintf("ledgerdb tx %s", txID),
-		TreeHash:     treeHash,
-		ParentHashes: nil,
+		Author:    author,
+		Committer: author,
+		Message:   "ledgerdb tx " + txID,
+		TreeHash:  treeHash,
 	}
 
 	if baseRef != nil {
@@ -570,27 +656,49 @@ func writeUnsignedCommit(s storer.EncodedObjectStorer, treeHash plumbing.Hash, b
 	return s.SetEncodedObject(obj)
 }
 
+// historyMode returns the history mode of the store's options, normalized:
+// append unless the options say amend.
+//
+// Time: O(1) | Space: O(1).
 func (s *Store) historyMode() domain.HistoryMode {
 	return domain.NormalizeHistoryMode(s.options.HistoryMode)
 }
 
-// writeSignedCommit creates a signed commit with `git commit-tree -S`.
-func (s *Store) writeSignedCommit(ctx context.Context, repoPath string, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
-	return s.commitTree(ctx, repoPath, treeHash, baseRef, txID, nil)
+// writeSignedCommit creates a signed commit in the repository of s with
+// `git commit-tree -S`.
+//
+// Errors: those of commitTree.
+//
+// Time: O(1) | Space: O(1), besides the git process.
+func (s *Store) writeSignedCommit(ctx context.Context, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
+	return s.commitTree(ctx, treeHash, baseRef, txID, nil)
 }
 
-// commitTree runs `git commit-tree -S` with optional `-c key=value` settings.
-func (s *Store) commitTree(ctx context.Context, repoPath string, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string, gitConfig []string) (plumbing.Hash, error) {
+// commitTree runs `git commit-tree -S` in the repository of s (git -C
+// <path of s>), with optional `-c key=value` settings.
+//
+// Guarantees: the commit's author and committer are "ledgerdb
+// <ledgerdb@local>" at the current second, UTC, and its message
+// "ledgerdb tx <txID>"; it is signed with the store's SignKey, or with the
+// key git configures.
+// Errors: ctx.Err() before git starts; "git commit-tree: ..." wrapping the
+// error of running git, followed by git's trimmed stderr when it wrote one;
+// "git commit-tree returned empty hash".
+// Concurrency: git writes the commit as a loose object, which needs no
+// lock; a cancelled ctx kills the git process.
+//
+// Time: O(1) | Space: O(1), besides the git process.
+func (s *Store) commitTree(ctx context.Context, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string, gitConfig []string) (plumbing.Hash, error) {
 	if err := ctx.Err(); err != nil {
 		return plumbing.ZeroHash, err
 	}
 
-	message := fmt.Sprintf("ledgerdb tx %s", txID)
+	message := "ledgerdb tx " + txID
 	args := make([]string, 0, 2*len(gitConfig)+8)
 	for _, setting := range gitConfig {
 		args = append(args, "-c", setting)
 	}
-	args = append(args, "-C", repoPath, "commit-tree", treeHash.String(), "-m", message)
+	args = append(args, "-C", s.repoPath, "commit-tree", treeHash.String(), "-m", message)
 	if baseRef != nil {
 		args = append(args, "-p", baseRef.Hash().String())
 	}
@@ -632,26 +740,28 @@ func (s *Store) commitTree(ctx context.Context, repoPath string, treeHash plumbi
 	return plumbing.NewHash(hash), nil
 }
 
+// normalizeTreePath turns a stream or state path into the form tree lookups
+// take: forward slashes, without a leading "./".
+//
+// Time: O(l) | Space: O(l), where l is len(p).
 func normalizeTreePath(p string) string {
 	p = strings.ReplaceAll(p, "\\", "/")
 	return strings.TrimPrefix(p, "./")
 }
 
+// txFileName returns the name of tx's file in an append-mode stream:
+// "<unix nanoseconds>_<op>.txpb", where op is domain.TxOp.String(),
+// "unknown" for an operation that is not valid.
+//
+// Time: O(1) | Space: O(1).
 func txFileName(tx domain.Transaction) string {
-	op := "unknown"
-	switch tx.Op {
-	case domain.TxOpPut:
-		op = "put"
-	case domain.TxOpPatch:
-		op = "patch"
-	case domain.TxOpDelete:
-		op = "delete"
-	case domain.TxOpMerge:
-		op = "merge"
-	}
-	return fmt.Sprintf("%d_%s%s", tx.Timestamp, op, domain.TxFileExt)
+	return strconv.FormatInt(tx.Timestamp, 10) + "_" + tx.Op.String() + domain.TxFileExt
 }
 
+// hashBytes returns the content hash of a transaction: the hex SHA-256 of
+// its bytes, which links it to its child (domain.Transaction.ParentHash).
+//
+// Time: O(n) | Space: O(1), where n is len(data).
 func hashBytes(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
