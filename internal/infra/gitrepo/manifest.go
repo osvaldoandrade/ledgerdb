@@ -358,7 +358,7 @@ func (m *ManifestRepair) ReplaceManifest(ctx context.Context, manifest domain.Ma
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return writeManifestFile(m.rt.files, m.repoPath, manifest, true)
+	return writeManifestFile(m.rt.persistFile(true), m.repoPath, manifest, true)
 }
 
 // ReadManifestFile reads db.yaml leniently. A missing file is not an error
@@ -391,9 +391,10 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 // its old content; the temp file (db.yaml.tmp-<random>) never stays behind;
 // the directory is not created, and its absence is an error wrapping
 // os.ErrNotExist; the file is flushed before the rename and the rename on a
-// best-effort basis after it, as always, with the primitives of the
-// platform (platform.FileWriter.WriteFileAtomic). The check of replace false
-// is not atomic with the rename: a db.yaml created in between is replaced.
+// best-effort basis after it, as always and at every durability, with the
+// primitives of the platform (platform.WriteFileAtomic). The check of
+// replace false is not atomic with the rename: a db.yaml created in between
+// is replaced.
 // Errors: "write manifest: <path of db.yaml>: file already exists", wrapping
 // os.ErrExist, when replace is false; "write manifest: <cause>" for every
 // other failure.
@@ -401,17 +402,17 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 //
 // Time: O(n) | Space: O(n), where n is the size of the manifest.
 func WriteManifestFile(path string, manifest domain.Manifest, replace bool) error {
-	return writeManifestFile(platform.FileWriter{}, path, manifest, replace)
+	return writeManifestFile((&Runtime{durability: platformDurabilityOps}).persistFile(true), path, manifest, replace)
 }
 
-// writeManifestFile is WriteManifestFile with the writer files, whose
-// primitives perform the two flushes: the repair and the clone pass their
-// runtime's.
+// writeManifestFile is WriteManifestFile with the two flushes as persist
+// performs them: the repair and the clone pass their runtime's
+// (Runtime.persistFile).
 //
 // Guarantees, errors and concurrency: those of WriteManifestFile.
 //
 // Time: O(n) | Space: O(n), where n is the size of the manifest.
-func writeManifestFile(files platform.FileWriter, path string, manifest domain.Manifest, replace bool) error {
+func writeManifestFile(persist platform.Persist, path string, manifest domain.Manifest, replace bool) error {
 	target := filepath.Join(path, domain.ManifestFileName)
 	if !replace {
 		if _, err := os.Lstat(target); err == nil {
@@ -420,9 +421,7 @@ func writeManifestFile(files platform.FileWriter, path string, manifest domain.M
 			return fmt.Errorf("write manifest: %w", err)
 		}
 	}
-	_, err := files.WriteFileAtomic(target, domain.ManifestFileName+".tmp-*", []byte(renderManifest(manifest)),
-		0o644, platform.FlushFile|platform.FlushDir)
-	if err != nil {
+	if _, err := platform.WriteFileAtomic(target, domain.ManifestFileName+".tmp-*", []byte(renderManifest(manifest)), 0o644, persist); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 	return nil

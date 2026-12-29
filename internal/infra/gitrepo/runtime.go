@@ -1,12 +1,12 @@
 package gitrepo
 
 import (
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // Runtime is the state one process shares between its git stores,
@@ -94,11 +94,12 @@ type Runtime struct {
 	// observe the protocol.
 	durability durabilityOps
 
-	// files writes the small files next to a repository (db.yaml, the
-	// collection files, the maintenance record) and holds the two flush
-	// primitives of those writes. The zero value is production's, the
-	// primitives of the platform; tests replace them to count the flushes.
-	files platform.FileWriter
+	// syncFile flushes one of the small files next to a repository (the
+	// policy of a collection, the maintenance record, a repaired or cloned
+	// db.yaml) to the device before it is renamed into place (persist.go).
+	// Nil is production's, os.File.Sync; tests replace it to count the
+	// flushes.
+	syncFile func(*os.File) error
 
 	hooks testHooks
 }

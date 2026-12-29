@@ -85,15 +85,22 @@
 // maintenance record, is written whole (a temporary file renamed over it),
 // so that neither a reader nor a crash of the process finds half of one:
 // the policy, the record and a repaired or cloned db.yaml as a new file
-// with a fixed mode (platform.FileWriter.WriteFileAtomic), and db.yaml, the
-// schema and the indexes, which used to be written in place, with what the
-// file there has (OverwriteFileAtomic: its mode, the symbolic link in its
-// place). Each file is flushed exactly as its writer always flushed it,
-// since a flush is what such a write costs: the record and a repaired or
-// cloned db.yaml before the rename and, best effort, their directory after
-// it; the policy before the rename only; db.yaml as init and the migrations
-// write it, the schema and the indexes not at all, so a power loss may
-// leave one of these three old, new or empty.
+// with a fixed mode (platform.WriteFileAtomic), and db.yaml, the schema and
+// the indexes, which used to be written in place, with what the file there
+// has (platform.OverwriteFilesAtomic: its mode, the symbolic link in its
+// place). A flush is what such a write costs, so each file is flushed as
+// its purpose asks and no more (persist.go). The configuration a command
+// writes (db.yaml as init and the migrations write it, the schema and the
+// indexes) follows the durability of the store, with the protocol of a
+// document write: under full it survives a power loss once the command has
+// returned, for one flush of the device a call, whether the call writes
+// one file or two; under ordered a power loss leaves each file old or new,
+// never empty or torn; under relaxed nothing is flushed. A file that
+// already holds its bytes is not written, and a call that changes nothing
+// flushes nothing, at every level. The policy is flushed before its rename
+// at every level, and its directory after it under full. The record and a
+// repaired or cloned db.yaml are flushed before the rename and, best
+// effort, their directory after it, at every level.
 //
 // # Durability
 //

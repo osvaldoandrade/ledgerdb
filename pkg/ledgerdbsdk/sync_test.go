@@ -71,7 +71,7 @@ func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	t.Helper()
 	ctx := context.Background()
 	a := filepath.Join(t.TempDir(), "a")
-	store := process().Git.NewStore(a, gitrepo.StoreOptions{})
+	store := process().Git.NewStore(a, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	if err := process().Git.Clone(ctx, remote, b); err != nil {
 		t.Fatal(err)
 	}
-	sdkSyncManifest(t, process().Git.NewStore(b, gitrepo.StoreOptions{}))
+	sdkSyncManifest(t, process().Git.NewStore(b, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed}))
 	return a, b
 }
 

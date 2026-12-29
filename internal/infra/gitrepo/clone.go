@@ -279,7 +279,7 @@ func (rt *Runtime) writeClonedManifest(ctx context.Context, path string) error {
 		}
 		return err
 	}
-	if err := writeManifestFile(rt.files, path, manifest, false); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := writeManifestFile(rt.persistFile(true), path, manifest, false); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return nil

@@ -73,8 +73,8 @@ func (m *Maintainer) ReadRecord(_ context.Context) (domain.MaintenanceRecord, bo
 // <cause>" for a file that is not such a JSON object, an empty one included.
 // Each comes with a zero record and ok false.
 // Concurrency: no lock: the writer replaces the file by renaming
-// (platform.FileWriter.WriteFileAtomic), so a reader sees the old record or
-// the new one, never a mix.
+// (platform.WriteFileAtomic), so a reader sees the old record or the new
+// one, never a mix.
 //
 // Time: O(s) | Space: O(s), where s is the size of the file.
 func readRecord(gitDir string) (domain.MaintenanceRecord, bool, error) {
@@ -125,11 +125,11 @@ var recordWriteTexts = [...]string{
 // Guarantees: JSON indented by two spaces with a final newline; times in
 // UTC; duration_ms is FinishedAt minus StartedAt in whole milliseconds; fsck
 // and last_success_at left out when unset; replaced as
-// platform.FileWriter.WriteFileAtomic says, with mode 0600: the file holds
-// the old record or the new one, and no temporary file
-// (".<name>.<random>.tmp") stays behind. The file is flushed before the
-// rename and the git directory after it, the second on a best-effort basis,
-// as always.
+// platform.WriteFileAtomic says, with mode 0600: the file holds the old
+// record or the new one, and no temporary file (".<name>.<random>.tmp")
+// stays behind. The file is flushed before the rename and the git directory
+// after it, the second on a best-effort basis, as always, at every
+// durability (Runtime.persistFile).
 // Errors: requireGitDir's; "encode maintenance record: <cause>", which no
 // record causes; "create temp file: <cause>"; "write <name>: ", "sync
 // <name>: ", "close <name>: " and "replace <name>: ", each with its cause,
@@ -164,8 +164,8 @@ func (m *Maintainer) WriteRecord(_ context.Context, record domain.MaintenanceRec
 	if err != nil {
 		return fmt.Errorf("encode maintenance record: %w", err)
 	}
-	step, err := m.rt.files.WriteFileAtomic(filepath.Join(gitDir, domain.MaintenanceRecordFile),
-		"."+domain.MaintenanceRecordFile+".*.tmp", append(data, '\n'), 0o600, platform.FlushFile|platform.FlushDir)
+	step, err := platform.WriteFileAtomic(filepath.Join(gitDir, domain.MaintenanceRecordFile),
+		"."+domain.MaintenanceRecordFile+".*.tmp", append(data, '\n'), 0o600, m.rt.persistFile(true))
 	if err != nil {
 		return fmt.Errorf("%s: %w", recordWriteTexts[step], err)
 	}

@@ -53,6 +53,19 @@ func content(t *testing.T, path string) string {
 	return string(data)
 }
 
+// onDevice is the Persist of a file that is flushed to the device before its
+// rename, and its directory after it, with the primitives of the platform.
+func onDevice() Persist {
+	return Persist{File: (*os.File).Sync, Dir: SyncDir}
+}
+
+// overwrite replaces one file as OverwriteFilesAtomic replaces it, without
+// a flush.
+func overwrite(path string, data []byte, perm os.FileMode) error {
+	_, err := OverwriteFilesAtomic([]Overwrite{{Path: path, Data: data, Perm: perm}}, Persist{})
+	return err
+}
+
 // TestWriteFileAtomicReplacesTheFileWhole checks what the writer of the
 // policy, of the maintenance record and of a repaired db.yaml relies on: the
 // target gets the bytes and the permission bits asked for, whatever the file
@@ -61,11 +74,10 @@ func content(t *testing.T, path string) string {
 // open never sees a mix); and no temporary file stays in the directory.
 func TestWriteFileAtomicReplacesTheFileWhole(t *testing.T) {
 	t.Parallel()
-	var files FileWriter // the zero value: the primitives of the platform
 	for _, perm := range []os.FileMode{0o644, 0o600} {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "db.yaml")
-		if _, err := files.WriteFileAtomic(target, "db.yaml.tmp-*", []byte("first\n"), perm, FlushFile|FlushDir); err != nil {
+		if _, err := WriteFileAtomic(target, "db.yaml.tmp-*", []byte("first\n"), perm, onDevice()); err != nil {
 			t.Fatalf("WriteFileAtomic of a new file: %v", err)
 		}
 		// A second name of the file as it is now: the inode an in-place
@@ -81,7 +93,7 @@ func TestWriteFileAtomicReplacesTheFileWhole(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := files.WriteFileAtomic(target, "db.yaml.tmp-*", []byte("second\n"), perm, FlushFile|FlushDir); err != nil {
+		if _, err := WriteFileAtomic(target, "db.yaml.tmp-*", []byte("second\n"), perm, onDevice()); err != nil {
 			t.Fatalf("WriteFileAtomic over a file: %v", err)
 		}
 		if got := content(t, target); got != "second\n" {
@@ -114,11 +126,10 @@ func TestWriteFileAtomicReplacesTheFileWhole(t *testing.T) {
 // pattern gives, which shows in the error of the file system.
 func TestWriteFileAtomicNamesTheStepThatFailed(t *testing.T) {
 	t.Parallel()
-	var files FileWriter // the zero value: the primitives of the platform
 	dir := t.TempDir()
 
 	missing := filepath.Join(dir, "missing")
-	step, err := files.WriteFileAtomic(filepath.Join(missing, "policy.json"), ".policy-*.json", []byte("x"), 0o600, FlushFile|FlushDir)
+	step, err := WriteFileAtomic(filepath.Join(missing, "policy.json"), ".policy-*.json", []byte("x"), 0o600, onDevice())
 	var failed *fs.PathError
 	if step != WriteCreate || !errors.Is(err, os.ErrNotExist) || !errors.As(err, &failed) {
 		t.Fatalf("write into a missing directory: step %d, %v; want WriteCreate and os.ErrNotExist", step, err)
@@ -134,7 +145,7 @@ func TestWriteFileAtomicNamesTheStepThatFailed(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(occupied, "inside"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	step, err = files.WriteFileAtomic(occupied, ".occupied.*.tmp", []byte("x"), 0o644, FlushFile|FlushDir)
+	step, err = WriteFileAtomic(occupied, ".occupied.*.tmp", []byte("x"), 0o644, onDevice())
 	if step != WriteRename || err == nil {
 		t.Fatalf("write over a directory: step %d, %v; want WriteRename and an error", step, err)
 	}
@@ -154,13 +165,12 @@ func TestWriteFileAtomicNamesTheStepThatFailed(t *testing.T) {
 // by a rename, so another name of it keeps the old bytes.
 func TestOverwriteFileAtomicKeepsWhatAnInPlaceWriteKept(t *testing.T) {
 	t.Parallel()
-	var files FileWriter // the zero value: the primitives of the platform
 	t.Run("a new file, then its mode", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		target := filepath.Join(dir, "schema.json")
-		if err := files.OverwriteFileAtomic(target, []byte("first"), 0o644); err != nil {
-			t.Fatalf("OverwriteFileAtomic of a new file: %v", err)
+		if err := overwrite(target, []byte("first"), 0o644); err != nil {
+			t.Fatalf("OverwriteFilesAtomic of a new file: %v", err)
 		}
 		kept := filepath.Join(dir, "kept")
 		if err := os.Link(target, kept); err != nil {
@@ -174,8 +184,8 @@ func TestOverwriteFileAtomicKeepsWhatAnInPlaceWriteKept(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := files.OverwriteFileAtomic(target, []byte("mode "+mode.String()), 0o644); err != nil {
-				t.Fatalf("OverwriteFileAtomic over a file of mode %v: %v", mode, err)
+			if err := overwrite(target, []byte("mode "+mode.String()), 0o644); err != nil {
+				t.Fatalf("OverwriteFilesAtomic over a file of mode %v: %v", mode, err)
 			}
 			info, err := os.Stat(target)
 			if err != nil {
@@ -216,8 +226,8 @@ func TestOverwriteFileAtomicKeepsWhatAnInPlaceWriteKept(t *testing.T) {
 			}
 		}
 		for link, target := range links {
-			if err := files.OverwriteFileAtomic(link, []byte("through "+filepath.Base(link)), 0o644); err != nil {
-				t.Fatalf("OverwriteFileAtomic through the link %s: %v", filepath.Base(link), err)
+			if err := overwrite(link, []byte("through "+filepath.Base(link)), 0o644); err != nil {
+				t.Fatalf("OverwriteFilesAtomic through the link %s: %v", filepath.Base(link), err)
 			}
 			if got, err := os.Readlink(link); err != nil || got != target {
 				t.Fatalf("the link %s now reads %q (%v), want it kept, to %q", filepath.Base(link), got, err, target)
@@ -249,9 +259,9 @@ func TestOverwriteFileAtomicKeepsWhatAnInPlaceWriteKept(t *testing.T) {
 		}
 		// The error an in-place write gives: that of opening the file.
 		_, want := os.OpenFile(target, os.O_WRONLY, 0)
-		err := files.OverwriteFileAtomic(target, []byte("new"), 0o644)
+		err := overwrite(target, []byte("new"), 0o644)
 		if want == nil || err == nil || err.Error() != want.Error() || !errors.Is(err, os.ErrPermission) {
-			t.Fatalf("OverwriteFileAtomic of a read-only file: %v; want %v", err, want)
+			t.Fatalf("OverwriteFilesAtomic of a read-only file: %v; want %v", err, want)
 		}
 		if got := content(t, target); got != "kept" {
 			t.Fatalf("the read-only file holds %q after the refused write", got)
@@ -267,9 +277,9 @@ func TestOverwriteFileAtomicKeepsWhatAnInPlaceWriteKept(t *testing.T) {
 		// The error an in-place write gives names the file, not a temporary
 		// one.
 		_, want := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-		err := files.OverwriteFileAtomic(target, []byte("new"), 0o644)
+		err := overwrite(target, []byte("new"), 0o644)
 		if want == nil || err == nil || err.Error() != want.Error() || !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("OverwriteFileAtomic into a missing directory: %v; want %v", err, want)
+			t.Fatalf("OverwriteFilesAtomic into a missing directory: %v; want %v", err, want)
 		}
 	})
 
@@ -279,7 +289,7 @@ func TestOverwriteFileAtomicKeepsWhatAnInPlaceWriteKept(t *testing.T) {
 			t.Skip("Windows has no permission bits")
 		}
 		target := filepath.Join(t.TempDir(), "indexes.json")
-		if err := files.OverwriteFileAtomic(target, []byte("new"), 0o644); err != nil {
+		if err := overwrite(target, []byte("new"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		info, err := os.Stat(target)
@@ -303,7 +313,6 @@ func TestOverwriteFileAtomicKeepsWhatAnInPlaceWriteKept(t *testing.T) {
 // in-place write refused it.
 func TestOverwriteFileAtomicWritesNothingWhenNothingChanges(t *testing.T) {
 	t.Parallel()
-	var files FileWriter
 	dir := t.TempDir()
 	target := filepath.Join(dir, "schema.json")
 	old := time.Unix(1700000000, 0)
@@ -344,7 +353,7 @@ func TestOverwriteFileAtomicWritesNothingWhenNothingChanges(t *testing.T) {
 		{"no bytes over some", `{"type":"object"}`, "", target, true},
 	} {
 		was := before(tc.held)
-		if err := files.OverwriteFileAtomic(tc.through, []byte(tc.written), 0o644); err != nil {
+		if err := overwrite(tc.through, []byte(tc.written), 0o644); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		now, err := os.Stat(target)
@@ -371,7 +380,7 @@ func TestOverwriteFileAtomicWritesNothingWhenNothingChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "open " + target + ": permission denied"
-	if err := files.OverwriteFileAtomic(target, []byte("kept"), 0o644); err == nil || err.Error() != want {
+	if err := overwrite(target, []byte("kept"), 0o644); err == nil || err.Error() != want {
 		t.Fatalf("the bytes a read-only file already holds: %v; want %q", err, want)
 	}
 	if now, err := os.Stat(target); err != nil || !os.SameFile(was, now) || !now.ModTime().Equal(old) {
@@ -379,116 +388,218 @@ func TestOverwriteFileAtomicWritesNothingWhenNothingChanges(t *testing.T) {
 	}
 }
 
-// flushes is a FileWriter whose two primitives record what they are asked
-// to flush instead of flushing it, each with what the target held at that
-// moment: "file <temporary name, its number as *> while <target>" and "dir
-// <directory> while <target>". fail, when set, is what the primitives
-// return.
+// flushes records what the three functions of a Persist are asked to flush,
+// in order, each with what the watched file held at that moment: "file
+// <temporary name, its number as *> while <content>", "barrier <temporary
+// name> while <content>" and "dir <directory> while <content>". fail, when
+// set, names the kind whose function returns failed.
 type flushes struct {
-	target string
-	fail   error
+	watch  string
+	fail   string
+	failed error
 	seen   []string
 }
 
-// writer returns the FileWriter that records into f.
-func (f *flushes) writer() FileWriter {
-	held := func() string {
-		data, err := os.ReadFile(f.target)
-		if err != nil {
-			return "nothing"
+// persist returns the Persist that records into f.
+func (f *flushes) persist() Persist {
+	note := func(kind, what string) error {
+		held := "nothing"
+		if data, err := os.ReadFile(f.watch); err == nil {
+			held = string(data)
 		}
-		return string(data)
+		f.seen = append(f.seen, kind+" "+what+" while "+held)
+		if kind == f.fail {
+			return f.failed
+		}
+		return nil
 	}
-	return FileWriter{
-		SyncFile: func(file *os.File) error {
-			name := regexp.MustCompile(`[0-9]+`).ReplaceAllString(filepath.Base(file.Name()), "*")
-			f.seen = append(f.seen, "file "+name+" while "+held())
-			return f.fail
-		},
-		SyncDir: func(dir string) error {
-			f.seen = append(f.seen, "dir "+dir+" while "+held())
-			return f.fail
-		},
+	temp := func(path string) string {
+		return regexp.MustCompile(`[0-9]+`).ReplaceAllString(filepath.Base(path), "*")
+	}
+	return Persist{
+		File:    func(file *os.File) error { return note("file", temp(file.Name())) },
+		Barrier: func(path string) error { return note("barrier", temp(path)) },
+		Dir:     func(dir string) error { return note("dir", dir) },
 	}
 }
 
-// TestWritersFlushWhatTheirCallerNamesAndNothingElse pins the flushes of
-// the two writers, which are what their writes cost: each flush waits for
-// the device. WriteFileAtomic flushes the temporary file before the rename
-// when its caller names FlushFile and the directory after the rename when
-// it names FlushDir, once each, and nothing when it names neither;
-// OverwriteFileAtomic, the writer of db.yaml, of the schema and of the
-// indexes, never flushes, whether the file is new, is there, or is behind a
-// symbolic link. A flush of the file that fails fails the write and leaves
-// the target as it was; a flush of the directory that fails is not an
-// error, since the rename it follows already happened.
-func TestWritersFlushWhatTheirCallerNamesAndNothingElse(t *testing.T) {
+// only returns p with nothing but the functions named: "file", "barrier",
+// "dir".
+func only(p Persist, kinds ...string) Persist {
+	var out Persist
+	if slices.Contains(kinds, "file") {
+		out.File = p.File
+	}
+	if slices.Contains(kinds, "barrier") {
+		out.Barrier = p.Barrier
+	}
+	if slices.Contains(kinds, "dir") {
+		out.Dir = p.Dir
+	}
+	return out
+}
+
+// TestWriteFileAtomicFlushesAsItsPersistSays pins when the writer of a new
+// file flushes, which is what its write costs: the temporary file once its
+// bytes are written, the barrier after it, both before the rename, and the
+// directory after the rename; each only when the Persist holds its
+// function, once, and nothing otherwise. A flush before the rename that
+// fails fails the write at the step WriteSync and leaves the target as it
+// was, with no temporary file; a flush of the directory that fails fails it
+// at WriteDir, with the new file in place.
+func TestWriteFileAtomicFlushesAsItsPersistSays(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	target := filepath.Join(dir, "policy.json")
-	file, after := "file .policy-*.json while ", "dir "+dir+" while "
+	file, barrier, after := "file .policy-*.json while old", "barrier .policy-*.json while old", "dir "+dir+" while new"
 	for _, tc := range []struct {
-		name  string
-		flush Flush
+		kinds []string
 		want  []string
 	}{
-		{"no flush", 0, nil},
-		{"the file", FlushFile, []string{file + "old"}},
-		{"the directory", FlushDir, []string{after + "new"}},
-		{"both", FlushFile | FlushDir, []string{file + "old", after + "new"}},
+		{nil, nil},
+		{[]string{"file"}, []string{file}},
+		{[]string{"dir"}, []string{after}},
+		{[]string{"file", "dir"}, []string{file, after}},
+		{[]string{"file", "barrier"}, []string{file, barrier}},
+		{[]string{"file", "barrier", "dir"}, []string{file, barrier, after}},
 	} {
 		if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		log := flushes{target: target}
-		if _, err := log.writer().WriteFileAtomic(target, ".policy-*.json", []byte("new"), 0o600, tc.flush); err != nil {
-			t.Fatalf("%s: WriteFileAtomic: %v", tc.name, err)
+		log := flushes{watch: target}
+		if _, err := WriteFileAtomic(target, ".policy-*.json", []byte("new"), 0o600, only(log.persist(), tc.kinds...)); err != nil {
+			t.Fatalf("%v: WriteFileAtomic: %v", tc.kinds, err)
 		}
 		if !slices.Equal(log.seen, tc.want) {
-			t.Fatalf("%s: WriteFileAtomic flushed %q, want %q", tc.name, log.seen, tc.want)
+			t.Fatalf("a Persist of %v flushed %q, want %q", tc.kinds, log.seen, tc.want)
 		}
 		if got := content(t, target); got != "new" {
-			t.Fatalf("%s: the target holds %q", tc.name, got)
+			t.Fatalf("%v: the target holds %q", tc.kinds, got)
 		}
 	}
 
-	schema := filepath.Join(dir, "schema.json")
-	link := filepath.Join(dir, "link.json")
-	if runtime.GOOS != "windows" {
-		if err := os.Symlink("schema.json", link); err != nil {
+	failed := errors.New("flush failed")
+	for _, tc := range []struct {
+		fail string
+		step WriteStep
+		held string
+	}{{"file", WriteSync, "old"}, {"barrier", WriteSync, "old"}, {"dir", WriteDir, "newer"}} {
+		if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-	} else {
-		link = schema
-	}
-	log := flushes{target: schema}
-	for i, path := range []string{schema, schema, link} {
-		if err := log.writer().OverwriteFileAtomic(path, []byte{byte('a' + i)}, 0o644); err != nil {
-			t.Fatalf("OverwriteFileAtomic %d: %v", i, err)
+		log := flushes{watch: target, fail: tc.fail, failed: failed}
+		step, err := WriteFileAtomic(target, ".policy-*.json", []byte("newer"), 0o600, log.persist())
+		if step != tc.step || err != failed {
+			t.Fatalf("a %s flush that fails: step %d, %v; want step %d and the error of the flush, as it is", tc.fail, step, err, tc.step)
+		}
+		if got := content(t, target); got != tc.held {
+			t.Fatalf("after a %s flush that failed the target holds %q, want %q", tc.fail, got, tc.held)
+		}
+		if got := strings.Join(names(t, dir), " "); got != "policy.json" {
+			t.Fatalf("after a %s flush that failed the directory holds %q, want no temporary file", tc.fail, got)
 		}
 	}
-	if got := content(t, schema); got != "c" || len(log.seen) != 0 {
-		t.Fatalf("OverwriteFileAtomic left %q and flushed %q; want the last bytes and no flush", got, log.seen)
+}
+
+// TestOverwriteFilesAtomicFlushesOnceForAllItsFiles pins what a call that
+// replaces several files costs: each file that changes is written to its
+// temporary file and flushed, one barrier follows the last of them, all
+// before the first rename, and each directory in which something changed is
+// flushed once after the last one, however many files the call names. A
+// file that already holds its bytes takes no part: with one of two files
+// changed only that one is flushed, and a call that changes nothing calls
+// no function at all. A file marked Remove is removed after the renames and
+// before the directory is flushed, and one that is not there changes
+// nothing. A flush that fails before the renames leaves every file as it
+// was and names the file it was about; a directory that cannot be flushed
+// is an error with the files in place.
+func TestOverwriteFilesAtomicFlushesOnceForAllItsFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	schema, indexes := filepath.Join(dir, "schema.json"), filepath.Join(dir, "indexes.json")
+	set := func(s, x string) []Overwrite {
+		return []Overwrite{{Path: schema, Data: []byte(s), Perm: 0o644}, {Path: indexes, Data: []byte(x), Perm: 0o644}}
+	}
+	run := func(name string, files []Overwrite, want ...string) {
+		t.Helper()
+		log := flushes{watch: schema}
+		if at, err := OverwriteFilesAtomic(files, log.persist()); err != nil {
+			t.Fatalf("%s: file %d: %v", name, at, err)
+		}
+		if !slices.Equal(log.seen, want) {
+			t.Fatalf("%s flushed\n %q, want\n %q", name, log.seen, want)
+		}
+	}
+	run("two new files", set("s1", "x1"),
+		"file .schema.json.*.tmp while nothing", "file .indexes.json.*.tmp while nothing",
+		"barrier .indexes.json.*.tmp while nothing", "dir "+dir+" while s1")
+	run("the same two files", set("s1", "x1"))
+	run("the second file changed", set("s1", "x2"),
+		"file .indexes.json.*.tmp while s1", "barrier .indexes.json.*.tmp while s1", "dir "+dir+" while s1")
+	run("the first file changed", set("s2", "x2"),
+		"file .schema.json.*.tmp while s1", "barrier .schema.json.*.tmp while s1", "dir "+dir+" while s2")
+	run("both changed", set("s3", "x3"),
+		"file .schema.json.*.tmp while s2", "file .indexes.json.*.tmp while s2",
+		"barrier .indexes.json.*.tmp while s2", "dir "+dir+" while s3")
+	without := []Overwrite{{Path: schema, Data: []byte("s3"), Perm: 0o644}, {Path: indexes, Remove: true}}
+	run("the second file removed, the first as it is", without, "dir "+dir+" while s3")
+	if _, err := os.Stat(indexes); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the file marked Remove is still there: %v", err)
+	}
+	run("removed again", without)
+	if got := strings.Join(names(t, dir), " "); got != "schema.json" {
+		t.Fatalf("the directory holds %q, want the one file left", got)
 	}
 
-	flushFailed := errors.New("flush failed")
-	log = flushes{target: target, fail: flushFailed}
-	if _, err := log.writer().WriteFileAtomic(target, ".policy-*.json", []byte("newer"), 0o600, FlushDir); err != nil {
-		t.Fatalf("a failed flush of the directory failed the write: %v", err)
+	failed := errors.New("flush failed")
+	for _, tc := range []struct {
+		fail     string
+		at       int
+		text     string
+		replaced bool
+	}{
+		{"file", 0, "sync " + schema + ": flush failed", false},
+		{"barrier", 1, "sync " + indexes + ": flush failed", false},
+		{"dir", 2, "sync " + dir + ": flush failed", true},
+	} {
+		run("before the failure", set("old", "old"), "file .schema.json.*.tmp while s3", "file .indexes.json.*.tmp while s3",
+			"barrier .indexes.json.*.tmp while s3", "dir "+dir+" while old")
+		log := flushes{watch: schema, fail: tc.fail, failed: failed}
+		at, err := OverwriteFilesAtomic(set("new", "new"), log.persist())
+		if at != tc.at || !errors.Is(err, failed) || err.Error() != tc.text {
+			t.Fatalf("a %s flush that fails: file %d, %v; want file %d and %q", tc.fail, at, err, tc.at, tc.text)
+		}
+		want := "old"
+		if tc.replaced {
+			want = "new"
+		}
+		if s, x := content(t, schema), content(t, indexes); s != want || x != want {
+			t.Fatalf("after a %s flush that failed the files hold %q and %q, want %q", tc.fail, s, x, want)
+		}
+		if got := strings.Join(names(t, dir), " "); got != "indexes.json schema.json" {
+			t.Fatalf("after a %s flush that failed the directory holds %q, want no temporary file", tc.fail, got)
+		}
+		run("to the state the next case starts from", set("s3", "s3"), "file .schema.json.*.tmp while "+want, "file .indexes.json.*.tmp while "+want,
+			"barrier .indexes.json.*.tmp while "+want, "dir "+dir+" while s3")
 	}
-	step, err := log.writer().WriteFileAtomic(target, ".policy-*.json", []byte("newest"), 0o600, FlushFile|FlushDir)
-	if step != WriteSync || err != flushFailed {
-		t.Fatalf("a failed flush of the file: step %d, %v; want WriteSync and the error of the flush, as it is", step, err)
-	}
-	if got := content(t, target); got != "newer" {
-		t.Fatalf("the target holds %q after a write whose flush failed, want what it had", got)
-	}
-	want := []string{after + "newer", file + "newer"}
-	if !slices.Equal(log.seen, want) {
-		t.Fatalf("the two writes flushed %q, want %q", log.seen, want)
-	}
-	if got := strings.Join(names(t, dir), " "); got != "link.json policy.json schema.json" && got != "policy.json schema.json" {
-		t.Fatalf("the directory holds %q, want no temporary file", got)
+
+	// A file that cannot be written fails the call before any file of it is
+	// replaced, and is named with its position.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(indexes, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		log := flushes{watch: schema}
+		at, err := OverwriteFilesAtomic(set("s4", "x4"), log.persist())
+		if want := "open " + indexes + ": permission denied"; at != 1 || err == nil || err.Error() != want {
+			t.Fatalf("a second file that may not be written: file %d, %v; want file 1 and %q", at, err, want)
+		}
+		if got := content(t, schema); got != "s3" {
+			t.Fatalf("the first file was replaced (%q) although the second could not be written", got)
+		}
+		if got := strings.Join(names(t, dir), " "); got != "indexes.json schema.json" {
+			t.Fatalf("the directory holds %q, want no temporary file", got)
+		}
 	}
 }
 
