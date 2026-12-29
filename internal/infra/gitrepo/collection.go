@@ -10,6 +10,7 @@ import (
 
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // The files that define a collection, in collections/<name>/ next to the
@@ -28,16 +29,30 @@ const (
 // the list.
 //
 // Requires: collection names a directory below collections/, used as given
-// (a name with a slash nests); one writer per collection at a time, since
-// both files are rewritten in place.
+// (a name with a slash nests).
 // Guarantees: collections/<collection>/ is created (0755) when missing;
-// schema.json (0644) holds the bytes given, no newline added; indexes.json
-// (0644) is the list as JSON indented by two spaces with a final newline,
-// "unique" left out when false; policy.json is left alone. A crash can leave
-// either file torn: neither goes through a temporary file.
+// schema.json (0644 when new) holds the bytes given, no newline added;
+// indexes.json (0644 when new) is the list as JSON indented by two spaces
+// with a final newline, "unique" left out when false; policy.json is left
+// alone. Each file is written whole
+// (platform.FileWriter.OverwriteFileAtomic): a reader, the schema validator
+// of every write among them, and a crash of the process find the old
+// content or the new, never part of each, while a file that exists keeps
+// its mode and a symbolic link in its place stays, as the plain write they
+// used to be left them. Nothing is flushed, as nothing was: what a power
+// loss leaves of either file is the file system's to say. The two files are
+// not replaced together: a crash between them leaves the new schema with
+// the old index list. A file that already holds the bytes to write is not
+// written at all, so applying the collection an application already has,
+// as clients do at every start, touches nothing; its modification time
+// then stays, which nothing reads (the cache of compiled schemas keys on
+// the SHA-256 of the bytes, and a backup stamps every entry with its own
+// time).
 // Errors: ctx.Err() itself, before anything is touched; "create collection
 // dir: ", "write schema: ", "remove indexes: ", "encode indexes: " and
 // "write indexes: ", each with its cause.
+// Concurrency: no lock: writers of one collection race and, for each file,
+// the last rename wins, whole.
 //
 // Time: O(s + x) | Space: O(x), where s is len(schema) and x the size of the
 // encoded index list.
@@ -49,7 +64,7 @@ func (s *Store) WriteSchema(ctx context.Context, collection string, schema []byt
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create collection dir: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, collectionSchemaFile), schema, 0o644); err != nil {
+	if err := s.rt.files.OverwriteFileAtomic(filepath.Join(dir, collectionSchemaFile), schema, 0o644); err != nil {
 		return fmt.Errorf("write schema: %w", err)
 	}
 
@@ -64,7 +79,7 @@ func (s *Store) WriteSchema(ctx context.Context, collection string, schema []byt
 	if err != nil {
 		return fmt.Errorf("encode indexes: %w", err)
 	}
-	if err := os.WriteFile(indexPath, append(payload, '\n'), 0o644); err != nil {
+	if err := s.rt.files.OverwriteFileAtomic(indexPath, append(payload, '\n'), 0o644); err != nil {
 		return fmt.Errorf("write indexes: %w", err)
 	}
 	return nil
@@ -94,15 +109,28 @@ func (s *Store) ReadCollectionIndexes(ctx context.Context, collection string) ([
 	return collectionapp.DecodeIndexesJSON(data)
 }
 
+// policyWriteVerbs words a failed step of the policy's write as its writer
+// always did, by platform.WriteStep: "<verb> collection policy: <cause>".
+// Read-only.
+var policyWriteVerbs = [...]string{
+	platform.WriteCreate: "write",
+	platform.WriteData:   "write",
+	platform.WriteSync:   "sync",
+	platform.WriteClose:  "close",
+	platform.WriteRename: "commit",
+}
+
 // WriteCollectionPolicy stores the write policy of a collection of the
 // repository of s atomically.
 //
 // Guarantees: policy.json is the policy as JSON indented by two spaces with
 // a final newline, or keeps its old content: it is written to a temporary
-// file (.policy-<random>.json), flushed and renamed into place, and the
-// temporary file never stays behind. collections/<collection>/ is created
-// (0755) when missing. The file has mode 0600, that of the temporary file:
-// pinned as found, although schema.json is 0644.
+// file (.policy-<random>.json), flushed and renamed into place
+// (platform.FileWriter.WriteFileAtomic), and the temporary file never stays
+// behind. The file is flushed and its directory is not, as always: after a
+// power loss policy.json is the old policy or the new one, whole.
+// collections/<collection>/ is created (0755) when missing. The file has
+// mode 0600: pinned as found, although schema.json is 0644.
 // Errors: ctx.Err() itself, before anything is touched; "create collection
 // dir: ", "encode collection policy: ", "write collection policy: ", "sync
 // collection policy: ", "close collection policy: " and "commit collection
@@ -122,25 +150,10 @@ func (s *Store) WriteCollectionPolicy(ctx context.Context, collection string, po
 	if err != nil {
 		return fmt.Errorf("encode collection policy: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".policy-*.json")
+	step, err := s.rt.files.WriteFileAtomic(filepath.Join(dir, collectionPolicyFile), ".policy-*.json",
+		append(payload, '\n'), 0o600, platform.FlushFile)
 	if err != nil {
-		return fmt.Errorf("write collection policy: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(append(payload, '\n')); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write collection policy: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync collection policy: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close collection policy: %w", err)
-	}
-	if err := os.Rename(tmpName, filepath.Join(dir, collectionPolicyFile)); err != nil {
-		return fmt.Errorf("commit collection policy: %w", err)
+		return fmt.Errorf("%s collection policy: %w", policyWriteVerbs[step], err)
 	}
 	return nil
 }

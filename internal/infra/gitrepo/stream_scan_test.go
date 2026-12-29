@@ -150,8 +150,8 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	}
 	base = mainCommit(t, a.repo)
 	if _, err := a.store.PutTx(a.ctx, chain.TxWrite{
-		StreamPath: dummy, TxBytes: dummyBytes, TxHash: hashBytes(dummyBytes), Tx: dummyTx,
-		StatePath: domain.StatePath(domain.StreamLayoutSharded, "users", "b"), StateTxBytes: staleBytes, StateTxHash: hashBytes(staleBytes), StateTx: stale,
+		StreamPath: dummy, TxBytes: dummyBytes, TxHash: domain.TxHash(dummyBytes), Tx: dummyTx,
+		StatePath: domain.StatePath(domain.StreamLayoutSharded, "users", "b"), StateTxBytes: staleBytes, StateTxHash: domain.TxHash(staleBytes), StateTx: stale,
 	}); err != nil {
 		t.Fatalf("PutTx: %v", err)
 	}

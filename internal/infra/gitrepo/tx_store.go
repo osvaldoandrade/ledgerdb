@@ -3,14 +3,11 @@ package gitrepo
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -496,7 +493,7 @@ func loadStreamHeadHash(tree *object.Tree, streamPath string) (string, error) {
 		return "", err
 	}
 
-	return hashBytes(txBytes), nil
+	return domain.TxHash(txBytes), nil
 }
 
 // sleepWithBackoff waits before the retry that follows attempt, a random
@@ -619,14 +616,14 @@ func (s *Store) writeTxCommit(ctx context.Context, objects *objectBatch, treeHas
 	if err := objects.publish(); err != nil {
 		return plumbing.ZeroHash, err
 	}
-	var gitConfig []string
+	var extras gitExtra
 	if objects.sync {
 		// Ask git to fsync the commit object before renaming it into place
 		// (git >= 2.36; older versions ignore the key and rely on the
 		// writeout done by publish).
-		gitConfig = []string{"core.fsync=loose-object", "core.fsyncMethod=fsync"}
+		extras = gitFsyncObject
 	}
-	commitHash, err := s.commitTree(ctx, treeHash, parentRef, txID, gitConfig)
+	commitHash, err := s.commitTree(ctx, treeHash, parentRef, txID, ledgerCommit(time.Now()), extras)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -667,66 +664,80 @@ func writeUnsignedCommit(s storer.EncodedObjectStorer, treeHash plumbing.Hash, b
 	return s.SetEncodedObject(obj)
 }
 
-// commitTree runs `git commit-tree -S` in the repository of s (git -C
-// <path of s>), with optional `-c key=value` settings.
+// commitIdentity is who a commit written by `git commit-tree` is by, and
+// when: git takes both signatures from its environment.
+type commitIdentity struct {
+	author, committer object.Signature
+}
+
+// ledgerCommit is the identity of a commit of LedgerDB's own: author and
+// committer "ledgerdb <ledgerdb@local>", both at the second of now, UTC.
+func ledgerCommit(now time.Time) commitIdentity {
+	sig := object.Signature{Name: "ledgerdb", Email: "ledgerdb@local", When: now.UTC()}
+	return commitIdentity{author: sig, committer: sig}
+}
+
+// replayedCommit is the identity of the signed rewrite of original that a
+// sync replays on top of origin's main: the author of original, whole (name,
+// email, date and zone), and its committer's name and email at now, UTC.
+// It is what an unsigned replay keeps (replayer.commitReplayed), so signing
+// a commit again does not rewrite who wrote it and when.
+func replayedCommit(original *object.Commit, now time.Time) commitIdentity {
+	return commitIdentity{
+		author:    original.Author,
+		committer: object.Signature{Name: original.Committer.Name, Email: original.Committer.Email, When: now.UTC()},
+	}
+}
+
+// env returns the variables that make git write id into a commit: the name,
+// the email and the date of the author and of the committer. A date goes as
+// "@<unix seconds> <zone offset>", the form git stores, so the zone of each
+// signature is kept; the "@" makes git read the number as seconds whatever
+// its length (without it, a date before 1973 reads as a calendar date).
 //
-// Guarantees: the commit's author and committer are "ledgerdb
-// <ledgerdb@local>" at the current second, UTC, and its message
-// "ledgerdb tx <txID>"; it is signed with the store's SignKey, or with the
-// key git configures.
-// Errors: ctx.Err() before git starts; "git commit-tree: ..." wrapping the
-// error of running git, followed by git's trimmed stderr when it wrote one;
-// "git commit-tree returned empty hash".
+// Time: O(1) | Space: O(1): six short strings.
+func (id commitIdentity) env() []string {
+	date := func(t time.Time) string { return "@" + strconv.FormatInt(t.Unix(), 10) + t.Format(" -0700") }
+	return []string{
+		"GIT_AUTHOR_NAME=" + id.author.Name, "GIT_AUTHOR_EMAIL=" + id.author.Email, "GIT_AUTHOR_DATE=" + date(id.author.When),
+		"GIT_COMMITTER_NAME=" + id.committer.Name, "GIT_COMMITTER_EMAIL=" + id.committer.Email, "GIT_COMMITTER_DATE=" + date(id.committer.When),
+	}
+}
+
+// commitTree runs `git commit-tree -S` in the repository of s, with the
+// settings of extras (see gitExtras).
+//
+// Guarantees: the commit's author and committer are who's, to the second,
+// and its message "ledgerdb tx <txID>"; it is signed with the store's
+// SignKey, or with the key git configures. git works on the path of s
+// whatever GIT_DIR or GIT_OBJECT_DIRECTORY the environment exports
+// (runGitIn), so the commit lands in the object store the ref will be
+// moved in.
+// Errors: ctx.Err() before git starts; runGitIn's "git commit-tree: ..."
+// wrapping the error of running git, followed by git's trimmed stderr when
+// it wrote one, or wrapping ctx.Err() when ctx ended while git ran; "git
+// commit-tree returned empty hash".
 // Concurrency: git writes the commit as a loose object, which needs no
 // lock; a cancelled ctx kills the git process.
 //
 // Time: O(1) | Space: O(1), besides the git process.
-func (s *Store) commitTree(ctx context.Context, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string, gitConfig []string) (plumbing.Hash, error) {
+func (s *Store) commitTree(ctx context.Context, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string, who commitIdentity, extras gitExtra) (plumbing.Hash, error) {
 	if err := ctx.Err(); err != nil {
 		return plumbing.ZeroHash, err
 	}
 
-	message := "ledgerdb tx " + txID
-	args := make([]string, 0, 2*len(gitConfig)+8)
-	for _, setting := range gitConfig {
-		args = append(args, "-c", setting)
-	}
-	args = append(args, "-C", s.repoPath, "commit-tree", treeHash.String(), "-m", message)
+	args := make([]string, 0, 7)
+	args = append(args, "commit-tree", treeHash.String(), "-m", "ledgerdb tx "+txID)
 	if baseRef != nil {
 		args = append(args, "-p", baseRef.Hash().String())
 	}
-	if s.options.SignKey != "" {
-		args = append(args, "-S"+s.options.SignKey)
-	} else {
-		args = append(args, "-S")
+	args = append(args, "-S"+s.options.SignKey)
+
+	out, err := s.rt.runGitIn(ctx, s.repoPath, gitCall{extras: extras, env: who.env()}, args...)
+	if err != nil {
+		return plumbing.ZeroHash, err
 	}
-
-	cmd := exec.CommandContext(ctx, "git", args...)
-	now := time.Now().UTC()
-	date := fmt.Sprintf("%d +0000", now.Unix())
-	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=ledgerdb",
-		"GIT_AUTHOR_EMAIL=ledgerdb@local",
-		"GIT_AUTHOR_DATE="+date,
-		"GIT_COMMITTER_NAME=ledgerdb",
-		"GIT_COMMITTER_EMAIL=ledgerdb@local",
-		"GIT_COMMITTER_DATE="+date,
-	)
-
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return plumbing.ZeroHash, fmt.Errorf("git commit-tree: %w: %s", err, msg)
-		}
-		return plumbing.ZeroHash, fmt.Errorf("git commit-tree: %w", err)
-	}
-
-	hash := strings.TrimSpace(stdout.String())
+	hash := strings.TrimSpace(out.stdout)
 	if hash == "" {
 		return plumbing.ZeroHash, errors.New("git commit-tree returned empty hash")
 	}
@@ -749,13 +760,4 @@ func normalizeTreePath(p string) string {
 // Time: O(1) | Space: O(1).
 func txFileName(tx domain.Transaction) string {
 	return strconv.FormatInt(tx.Timestamp, 10) + "_" + tx.Op.String() + domain.TxFileExt
-}
-
-// hashBytes returns the content hash of a transaction: the hex SHA-256 of
-// its bytes, which links it to its child (domain.Transaction.ParentHash).
-//
-// Time: O(n) | Space: O(1), where n is len(data).
-func hashBytes(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }

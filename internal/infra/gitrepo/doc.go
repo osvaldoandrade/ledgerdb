@@ -9,6 +9,29 @@
 // repository is their argument (Clone, RestoreBundle, ForgetRepo, format
 // detection and the manifest resolution) are the runtime's.
 //
+// # The git program
+//
+// What go-git cannot do (gc, repack, prune, fsck, bundles, signed commits,
+// the plan commit of a truncate, and fetch, push and clone when go-git
+// cannot authenticate) is done by the git program, and every one of its
+// processes is started in one place (gitexec.go): in the directory of its
+// repository (an absolute -C), with the parent of that directory as the
+// ceiling of git's discovery (GIT_CEILING_DIRECTORIES), in an environment
+// without the variables that would point git elsewhere (GIT_DIR,
+// GIT_OBJECT_DIRECTORY and their kin), with prompts off and its output
+// captured. A hook or a shell that exports GIT_DIR therefore cannot make
+// LedgerDB work on another repository, nor can git's discovery climb into
+// one that encloses it; and since git still discovers the repository
+// itself, it still decides what discovery decides: that a repository which
+// is its own git directory is bare, and that one another user owns is not
+// to be trusted (safe.directory), before it reads a line of its
+// configuration. Maintenance is the exception, as found: its five commands
+// (pack-refs, reflog expire, repack, prune, fsck) always named the git
+// directory, so git neither checks the owner for them nor takes the
+// repository as bare. The binary and the environment it starts from belong
+// to the Runtime, which is where a test gives git a configuration of its
+// own.
+//
 // # Repository paths
 //
 // The adapter resolves no repository path: it opens, locks and runs git on
@@ -48,13 +71,27 @@
 //     (packcompact.go) and maintenance repacks them with git. Objects git
 //     wrote itself (signed commits, fetches, older releases) may be loose.
 //   - ledgerdb.lock (the repository lock, repolock.go), ledgerdb-compact.lock
-//     (the compaction lock) and ledgerdb-maintenance.json (the record of the
-//     last maintenance run) are LedgerDB's own files, outside git history:
-//     `git clone` carries none of them.
+//     (the compaction lock), ledgerdb-reflock.lock (the lock that serializes
+//     the takeover of a stale ref lock, refupdate.go) and
+//     ledgerdb-maintenance.json (the record of the last maintenance run) are
+//     LedgerDB's own files, outside git history: `git clone` carries none of
+//     them.
 //
 // The repository path itself, which a checkout keeps apart from .git, holds
-// db.yaml, the manifest, and collections/<name>/, the schema and the indexes
-// of each collection.
+// db.yaml, the manifest, and collections/<name>/, the schema, the indexes
+// and the policy of each collection. Each of these files, like the
+// maintenance record, is written whole (a temporary file renamed over it),
+// so that neither a reader nor a crash of the process finds half of one:
+// the policy, the record and a repaired or cloned db.yaml as a new file
+// with a fixed mode (platform.FileWriter.WriteFileAtomic), and db.yaml, the
+// schema and the indexes, which used to be written in place, with what the
+// file there has (OverwriteFileAtomic: its mode, the symbolic link in its
+// place). Each file is flushed exactly as its writer always flushed it,
+// since a flush is what such a write costs: the record and a repaired or
+// cloned db.yaml before the rename and, best effort, their directory after
+// it; the policy before the rename only; db.yaml as init and the migrations
+// write it, the schema and the indexes not at all, so a power loss may
+// leave one of these three old, new or empty.
 //
 // # Durability
 //
@@ -62,7 +99,10 @@
 // created exclusively, the current value compared with the expected one, the
 // new value written to the lock, the lock renamed over the ref and a reflog
 // line appended. The move is atomic and interoperates with git processes, at
-// every durability.
+// every durability. A lock a crashed writer left is taken over once it is
+// 30 seconds old, by one writer at a time, which removes that lock and no
+// other; a writer that was only slow notices that its lock is gone and
+// starts again.
 //
 // A write orders its objects before the ref that publishes them, so that no
 // crash exposes a ref to missing data (durability.go). Under
@@ -71,14 +111,20 @@
 // temporary files and written out; one barrier orders all of it; the files
 // are renamed into place and the pack directory written out; then the lock is
 // renamed over the ref. Full ends with one flush of the device cache on the
-// ref's directory, so an acknowledged write survives a power loss; ordered
+// ref's directory, so an acknowledged write survives a power loss, and a
+// write whose final flush fails is not acknowledged: its error says that it
+// is committed and that its durability is unknown; ordered
 // writes the directory out instead, which keeps the order but may lose the
 // latest writes. DurabilityRelaxed skips every flush: the ref still moves
 // atomically, but a power loss may lose the latest writes or leave the ref
 // pointing at objects that never reached the disk. On darwin a
 // writeout is fsync(2), the barrier F_BARRIERFSYNC and the device flush
 // F_FULLFSYNC; elsewhere every fsync already flushes the device and the
-// barrier does nothing.
+// barrier does nothing. This protocol covers the writes of documents and
+// the refs LedgerDB moves. What go-git and the git program write on their
+// own LedgerDB does not flush: a clone, at any durability, and the plan
+// commit of a truncate, a loose object whose branch is flushed while it is
+// not (git flushes what its core.fsync says, by default no loose object).
 //
 // # Concurrency
 //

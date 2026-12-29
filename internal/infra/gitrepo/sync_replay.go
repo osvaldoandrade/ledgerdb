@@ -249,7 +249,7 @@ func (rp *replayer) applyEdits(edits []pathEdit) (plumbing.Hash, error) {
 // runs one git process.
 func (rp *replayer) commitReplayed(ctx context.Context, original *object.Commit, tree plumbing.Hash) (plumbing.Hash, error) {
 	if rp.store.options.SignCommits || original.PGPSignature != "" {
-		return rp.signedCommit(ctx, tree, txIDFromMessage(original.Message))
+		return rp.signedCommit(ctx, tree, txIDFromMessage(original.Message), replayedCommit(original, time.Now()))
 	}
 	return rp.storeCommit(&object.Commit{
 		Author: original.Author,
@@ -276,7 +276,7 @@ func (rp *replayer) commitReplayed(ctx context.Context, original *object.Commit,
 // runs one git process.
 func (rp *replayer) commitResolution(ctx context.Context, tree plumbing.Hash, txID string) (plumbing.Hash, error) {
 	if rp.store.options.SignCommits {
-		return rp.signedCommit(ctx, tree, txID)
+		return rp.signedCommit(ctx, tree, txID, ledgerCommit(time.Now()))
 	}
 	sig := object.Signature{Name: "ledgerdb", Email: "ledgerdb@local", When: time.Now().UTC()}
 	return rp.storeCommit(&object.Commit{
@@ -288,18 +288,18 @@ func (rp *replayer) commitResolution(ctx context.Context, tree plumbing.Hash, tx
 	})
 }
 
-// signedCommit writes a signed commit of tree on top of the tip with `git
-// commit-tree -S` (Store.commitTree, with no git setting of its own),
-// message "ledgerdb tx <txID>", and records it in written.
+// signedCommit writes a signed commit of tree on top of the tip, by who,
+// with `git commit-tree -S` (Store.commitTree, with no git setting of its
+// own), message "ledgerdb tx <txID>", and records it in written.
 //
 // Errors: those of commitTree: the git program missing, or failing to sign.
 // Concurrency: as replayer; the git process writes the commit object into
 // the repository.
 //
 // Time: O(1) | Space: O(1): one git process.
-func (rp *replayer) signedCommit(ctx context.Context, tree plumbing.Hash, txID string) (plumbing.Hash, error) {
+func (rp *replayer) signedCommit(ctx context.Context, tree plumbing.Hash, txID string, who commitIdentity) (plumbing.Hash, error) {
 	parent := plumbing.NewHashReference(plumbing.ReferenceName(mainRefName), rp.tip)
-	hash, err := rp.store.commitTree(ctx, tree, parent, txID, nil)
+	hash, err := rp.store.commitTree(ctx, tree, parent, txID, who, 0)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}

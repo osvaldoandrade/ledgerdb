@@ -1,10 +1,8 @@
 package gitrepo
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -33,6 +31,13 @@ const truncateLockTimeout = 2 * time.Minute
 // same second fails instead of moving the first one's. Without the git
 // program there is no plan commit: the plan branch points at main and
 // PlanCommit is empty. The options are not read: the plan says everything.
+// The plan commit is a loose object, which git flushes only when its own
+// configuration says so (core.fsync; by default it does not), and Truncate
+// adds no flush, while the two branches are flushed to the device whatever
+// the durability of the store (their ref updates do not read it): after a
+// power loss the plan branch may name a commit that never reached the disk.
+// Main and the safety branch name commits that were there before and do not
+// depend on it.
 // Errors: ctx.Err() itself; LockRepoExclusive's (domain.ErrRepoBusy after
 // truncateLockTimeout, "open repository lock: <cause>"); the handle cache's;
 // "read main ref: <cause>", plumbing.ErrReferenceNotFound in a repository
@@ -94,8 +99,8 @@ func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, _ t
 	}
 
 	planCommit := mainRef.Hash()
-	if _, err := exec.LookPath("git"); err == nil {
-		planCommit, err = writeTruncatePlanCommit(ctx, repo, s.repoPath, buildTruncateMessage(plan), mainRef.Hash())
+	if s.rt.git.look() == nil {
+		planCommit, err = s.rt.writeTruncatePlanCommit(ctx, repo, s.repoPath, buildTruncateMessage(plan), mainRef.Hash())
 		if err != nil {
 			return truncateapp.TruncateExecution{}, err
 		}
@@ -127,33 +132,25 @@ func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, _ t
 // Requires: the caller holds the repository lock: the commit is a loose
 // object nothing references until a ref points at it, which gc could prune.
 // Guarantees: author and committer are "ledgerdb <ledgerdb@local>", dated
-// now in the zone of the machine; git never prompts.
-// Errors: "read parent commit: <cause>"; gitFailure's "git commit-tree:
+// now in the zone of the machine (gitAsLedger); git never prompts and works
+// on repoPath whatever GIT_DIR the environment exports (runGitIn). Git is
+// not asked to flush the object it writes: see Truncate.
+// Errors: "read parent commit: <cause>"; runGitIn's "git commit-tree:
 // <cause>: <stderr>"; "git commit-tree: unexpected output <output, quoted>"
 // when git prints no hash.
 //
 // Time: O(m) | Space: O(m), plus one run of git, where m is len(message).
-func writeTruncatePlanCommit(ctx context.Context, repo *git.Repository, repoPath, message string, parent plumbing.Hash) (plumbing.Hash, error) {
+func (rt *Runtime) writeTruncatePlanCommit(ctx context.Context, repo *git.Repository, repoPath, message string, parent plumbing.Hash) (plumbing.Hash, error) {
 	parentCommit, err := repo.CommitObject(parent)
 	if err != nil {
 		return plumbing.ZeroHash, fmt.Errorf("read parent commit: %w", err)
 	}
-
-	cmd := exec.CommandContext(ctx, "git", "-C", repoPath, "commit-tree", parentCommit.TreeHash.String(), "-p", parent.String(), "-m", message)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	cmd.Env = append(cmd.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_AUTHOR_NAME=ledgerdb",
-		"GIT_AUTHOR_EMAIL=ledgerdb@local",
-		"GIT_COMMITTER_NAME=ledgerdb",
-		"GIT_COMMITTER_EMAIL=ledgerdb@local",
-	)
-	if err := cmd.Run(); err != nil {
-		return plumbing.ZeroHash, gitFailure("git commit-tree", err, stderr.String())
+	written, err := rt.runGitIn(ctx, repoPath, gitCall{extras: gitAsLedger},
+		"commit-tree", parentCommit.TreeHash.String(), "-p", parent.String(), "-m", message)
+	if err != nil {
+		return plumbing.ZeroHash, err
 	}
-	out := strings.TrimSpace(stdout.String())
+	out := strings.TrimSpace(written.stdout)
 	if !plumbing.IsHash(out) {
 		return plumbing.ZeroHash, fmt.Errorf("git commit-tree: unexpected output %q", out)
 	}

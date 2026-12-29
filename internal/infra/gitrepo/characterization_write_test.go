@@ -252,7 +252,7 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 			t.Parallel()
 			started := time.Now()
 			// The default durability: what a store writes unless told otherwise.
-			w := newCharWriter(t, tc.layout, tc.mode, "")
+			w := newCharWriter(t, testRuntime, tc.layout, tc.mode, "")
 			run := &charWriteRun{
 				mode:    tc.mode,
 				w:       w,
@@ -525,7 +525,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			const trigger = 24
-			w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
+			w := newCharWriter(t, testRuntime, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
 			if background {
 				testRuntime.SetBackgroundCompaction(true)
 				t.Cleanup(func() {
@@ -751,7 +751,8 @@ func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 // (changing which process must flush it), or by building the message another
 // way.
 func TestCharacterizationSignedWriteLeavesLooseCommit(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	keygen, err := exec.LookPath("ssh-keygen")
 	if err != nil {
 		t.Skip("ssh-keygen not available for ssh commit signing")
@@ -762,13 +763,13 @@ func TestCharacterizationSignedWriteLeavesLooseCommit(t *testing.T) {
 	}
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := testRuntime.NewStore(repo, StoreOptions{SignCommits: true})
+	store := rt.NewStore(repo, StoreOptions{SignCommits: true})
 	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	// git config reads '\' as an escape: a Windows path goes in with '/'.
 	for _, kv := range [][2]string{{"gpg.format", "ssh"}, {"user.signingkey", filepath.ToSlash(key)}} {
-		if out, err := exec.Command("git", "-C", repo, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
+		if out, err := gitCommand(rt, "-C", repo, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
 			t.Fatalf("git config: %v %s", err, out)
 		}
 	}

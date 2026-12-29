@@ -1,24 +1,16 @@
 package gitrepo
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/go-git/go-billy/v5"
-	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/transport"
-	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"golang.org/x/crypto/ssh"
@@ -28,8 +20,11 @@ import (
 // originRemoteName is the only remote LedgerDB fetches from and pushes to.
 const originRemoteName = "origin"
 
-// mainPushRefSpec publishes local main as origin's main. It is never forced:
-// a push may only fast-forward the remote, so it cannot discard remote work.
+// mainPushRefSpec publishes local main, by name, as origin's main: what a
+// push sends when it was given no commit and main does not exist, so that
+// the push still reaches origin and reports what origin says. It is never
+// forced: a push may only fast-forward the remote, so it cannot discard
+// remote work.
 var mainPushRefSpec = config.RefSpec(mainRefName + ":" + mainRefName)
 
 // errPushRejected marks a push refused because origin's main moved (or is not
@@ -39,13 +34,16 @@ var errPushRejected = errors.New("push rejected: origin main moved")
 
 // pushOutcome describes a push that did not fail.
 //
-// Invariants: upToDate implies hasOrigin.
+// Invariants: upToDate implies hasOrigin; sent is zero unless hasOrigin.
 type pushOutcome struct {
 	// hasOrigin is false when the repository has no origin: nothing ran.
 	hasOrigin bool
-	// upToDate reports that origin's main already was local main: nothing
-	// was transferred.
+	// upToDate reports that origin's main already was the commit sent:
+	// nothing was transferred.
 	upToDate bool
+	// sent is the commit the push named as origin's new main; zero when
+	// local main does not exist.
+	sent plumbing.Hash
 }
 
 // Push sends local main of the repository of s to origin as a
@@ -62,30 +60,43 @@ type pushOutcome struct {
 //
 // Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
 func (s *Store) Push(ctx context.Context) error {
-	_, err := pushMain(ctx, s.repoPath, plumbing.ZeroHash)
+	_, err := s.rt.pushMain(ctx, s.repoPath, plumbing.ZeroHash, plumbing.ZeroHash)
 	if errors.Is(err, errPushRejected) {
 		return domain.ErrSyncConflict
 	}
 	return err
 }
 
-// pushMain pushes refs/heads/main to origin without force. When expected is
-// not zero the push also requires origin's main to still be at that commit,
-// so a remote that moved since the last fetch is rejected up front instead of
-// after go-git walks the local history looking for the new remote tip.
+// pushMain pushes the commit local to origin as its refs/heads/main,
+// without force; a zero local stands for local main as it is when the push
+// starts. When expected is not zero the push also requires origin's main to
+// still be at that commit, so a remote that moved since the last fetch is
+// rejected up front instead of after go-git walks the local history looking
+// for the new remote tip.
 //
-// Guarantees: origin's main moves only by fast-forward; a repository without
+// Guarantees: origin's main moves only by fast-forward, and only to the
+// commit the outcome names (sent): the push names the commit, not the
+// branch, so a write that moves local main while the push runs is not
+// published by it. A push that transferred something is recorded in the
+// tracking ref refs/remotes/origin/main (trackPush). A repository without
 // origin gives the zero outcome and no error.
 // Errors: the context's error; errPushRejected, with go-git's or git's
 // error as text, when origin refused because its main moved; "push git
 // repo: ..." wrapping go-git's error (matching domain.ErrRefChanged when
 // go-git lost a race on a ref), with git's error appended as text when the
-// fallback failed too; those of opening the repository and of originAuth.
+// fallback failed too; those of opening the repository, of originRemote and
+// of authForURL. A local main that does not read (a torn or symbolic ref)
+// is no error here: the push then names the branch, and fails, or not, as
+// go-git reads the ref.
 // Concurrency: it uses a handle of its own, not acquireRepo, so the cached
 // handle is never locked during network I/O.
+// Why a remote of its own, without fetch refspecs: through the configured
+// one go-git moves the tracking ref itself once the push is done, by
+// rewriting the file in place, without a lock and without a reflog entry,
+// under the fetches and the compare-and-swaps that move the same ref.
 //
 // Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
-func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pushOutcome, error) {
+func (rt *Runtime) pushMain(ctx context.Context, repoPath string, local, expected plumbing.Hash) (pushOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return pushOutcome{}, err
 	}
@@ -93,32 +104,52 @@ func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pus
 	if err != nil {
 		return pushOutcome{}, err
 	}
-	auth, found, err := originAuth(repo)
+	origin, found, err := originRemote(repo)
 	if err != nil || !found {
 		return pushOutcome{}, err
 	}
+	auth, err := authForURL(firstURL(origin))
+	if err != nil {
+		return pushOutcome{}, err
+	}
+	gitDir := resolveGitDir(repoPath)
+	if local.IsZero() {
+		local, _ = readRefValue(gitDir, plumbing.ReferenceName(mainRefName))
+	}
+	spec := mainPushRefSpec
+	if !local.IsZero() {
+		spec = config.RefSpec(local.String() + ":" + mainRefName)
+	}
+	// Where the tracking ref is before the push: what trackPush moves it
+	// from. A ref that does not read is left alone.
+	tracked, trackErr := readRefValue(gitDir, plumbing.ReferenceName(remoteMainRefName))
 
 	options := &git.PushOptions{
 		RemoteName: originRemoteName,
-		RefSpecs:   []config.RefSpec{mainPushRefSpec},
+		RefSpecs:   []config.RefSpec{spec},
 		Auth:       auth,
 	}
 	if !expected.IsZero() {
 		options.RequireRemoteRefs = []config.RefSpec{config.RefSpec(expected.String() + ":" + mainRefName)}
 	}
+	remote := git.NewRemote(repo.Storer, &config.RemoteConfig{Name: originRemoteName, URLs: origin.URLs})
 
-	err = retryTornRefRead(ctx, func() error { return repo.PushContext(ctx, options) })
+	err = retryTornRefRead(ctx, func() error { return remote.PushContext(ctx, options) })
 	switch {
 	case err == nil:
-		return pushOutcome{hasOrigin: true}, nil
+		if trackErr == nil && !local.IsZero() && tracked != local {
+			rt.trackPush(gitDir, tracked, local)
+		}
+		return pushOutcome{hasOrigin: true, sent: local}, nil
 	case errors.Is(err, git.NoErrAlreadyUpToDate):
-		return pushOutcome{hasOrigin: true, upToDate: true}, nil
+		return pushOutcome{hasOrigin: true, upToDate: true, sent: local}, nil
 	case isPushRejection(err):
 		return pushOutcome{hasOrigin: true}, fmt.Errorf("%w: %v", errPushRejected, err)
 	case systemGitMayRecover(err):
-		fallbackErr := pushWithSystemGit(ctx, repoPath)
+		// git records the push in the tracking ref itself.
+		fallbackErr := rt.pushWithSystemGit(ctx, repoPath, spec)
 		if fallbackErr == nil {
-			return pushOutcome{hasOrigin: true}, nil
+			return pushOutcome{hasOrigin: true, sent: local}, nil
 		}
 		if errors.Is(fallbackErr, errPushRejected) {
 			return pushOutcome{hasOrigin: true}, fallbackErr
@@ -127,6 +158,30 @@ func pushMain(ctx context.Context, repoPath string, expected plumbing.Hash) (pus
 	default:
 		return pushOutcome{}, fmt.Errorf("push git repo: %w", refChanged(err))
 	}
+}
+
+// trackPush records a push in refs/remotes/origin/main, which it moves from
+// tracked, the value it had before the push, to pushed, so that ahead and
+// behind counts, and the next push, start from what origin has without
+// another fetch.
+//
+// Guarantees: none, it is best effort: when the tracking ref is no longer
+// at tracked (a fetch moved it first) or the update fails, the ref stays as
+// it is, and the next fetch sets it. The move is a compare-and-swap through
+// git's lockfile protocol, with a reflog line, and without a flush: the ref
+// repeats what origin holds, so a power loss costs one fetch at most.
+// Concurrency: safe against any other writer of the ref.
+//
+// Time: O(p) | Space: O(1), where p is the size of packed-refs, which the
+// swap reads when the ref is not a loose file.
+func (rt *Runtime) trackPush(gitDir string, tracked, pushed plumbing.Hash) {
+	_ = rt.updateRefCAS(gitDir, refUpdate{
+		Name:     plumbing.ReferenceName(remoteMainRefName),
+		Expected: tracked,
+		Next:     pushed,
+		Message:  "ledgerdb push: main published to origin",
+		NoSync:   true,
+	})
 }
 
 // retryTornRefRead runs op, and again while it fails because go-git read a
@@ -157,17 +212,15 @@ func retryTornRefRead(ctx context.Context, op func() error) error {
 	return err
 }
 
-// originAuth resolves the origin remote and the credentials for its first
-// URL (authForURL). found is false when the repository has no origin (a
-// local-only database).
+// originRemote returns the configuration of the origin remote of repo; found
+// is false when the repository has none (a local-only database).
 //
-// Errors: "read git remote: ..." wrapping go-git's error; those of
-// authForURL.
+// Errors: "read git remote: ..." wrapping go-git's error.
 // Concurrency: reads the configuration through repo, which the caller owns.
 //
 // Time: O(g) | Space: O(g), where g is the size of the git configuration,
 // which go-git reads.
-func originAuth(repo *git.Repository) (transport.AuthMethod, bool, error) {
+func originRemote(repo *git.Repository) (*config.RemoteConfig, bool, error) {
 	remote, err := repo.Remote(originRemoteName)
 	if err != nil {
 		if errors.Is(err, git.ErrRemoteNotFound) {
@@ -175,11 +228,33 @@ func originAuth(repo *git.Repository) (transport.AuthMethod, bool, error) {
 		}
 		return nil, false, fmt.Errorf("read git remote: %w", err)
 	}
-	remoteURL := ""
-	if cfg := remote.Config(); cfg != nil && len(cfg.URLs) > 0 {
-		remoteURL = cfg.URLs[0]
+	return remote.Config(), true, nil
+}
+
+// firstURL returns the URL credentials are looked up for: the first one of
+// the remote, or "" when it has none.
+func firstURL(remote *config.RemoteConfig) string {
+	if len(remote.URLs) == 0 {
+		return ""
 	}
-	auth, err := authForURL(remoteURL)
+	return remote.URLs[0]
+}
+
+// originAuth resolves the origin remote and the credentials for its first
+// URL (authForURL). found is false when the repository has no origin (a
+// local-only database).
+//
+// Errors: those of originRemote and of authForURL.
+// Concurrency: reads the configuration through repo, which the caller owns.
+//
+// Time: O(g) | Space: O(g), where g is the size of the git configuration,
+// which go-git reads.
+func originAuth(repo *git.Repository) (transport.AuthMethod, bool, error) {
+	origin, found, err := originRemote(repo)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	auth, err := authForURL(firstURL(origin))
 	if err != nil {
 		return nil, false, err
 	}
@@ -315,19 +390,21 @@ var systemGitRecoverableMarkers = []string{
 
 // pushWithSystemGit retries a push go-git could not complete (see
 // systemGitMayRecover) with the git CLI, so the user's credential helpers,
-// SSH configuration and agent apply. It never prompts and never touches the
-// process's stdio: a resident `serve --stdio` process owns stdout for its
-// protocol, and a prompt would hang a background writer forever.
+// SSH configuration and agent apply: `git push --porcelain origin <spec>`,
+// where spec names the commit pushMain chose. It never prompts and never
+// touches the process's stdio: a resident `serve --stdio` process owns
+// stdout for its protocol, and a prompt would hang a background writer
+// forever.
 //
 // Errors: errPushRejected, with git's error as text, when origin refused
 // main because it moved (porcelainRejected, isPushRejection); the other
-// errors of runSystemGit.
-// Concurrency: as runSystemGit.
+// errors of runRemoteGit.
+// Concurrency: as runRemoteGit.
 //
 // Time: O(t) | Space: O(o), where t is the size of the objects origin lacks
 // and o the size of git's output.
-func pushWithSystemGit(ctx context.Context, repoPath string) error {
-	out, err := runSystemGit(ctx, repoPath, "push", "--porcelain", originRemoteName, string(mainPushRefSpec))
+func (rt *Runtime) pushWithSystemGit(ctx context.Context, repoPath string, spec config.RefSpec) error {
+	out, err := rt.runRemoteGit(ctx, repoPath, "push", "--porcelain", originRemoteName, string(spec))
 	if err == nil {
 		return nil
 	}
@@ -342,13 +419,13 @@ func pushWithSystemGit(ctx context.Context, repoPath string) error {
 // git from also applying a configured fetch refspec (a mirror-style
 // "+refs/heads/*:refs/heads/*" would force-update local main).
 //
-// Errors: those of runSystemGit.
-// Concurrency: as runSystemGit; the caller holds the fetch lock.
+// Errors: those of runRemoteGit.
+// Concurrency: as runRemoteGit; the caller holds the fetch lock.
 //
 // Time: O(t) | Space: O(o), where t is the size of what origin sends and o
 // the size of git's output.
-func fetchWithSystemGit(ctx context.Context, repoPath string) error {
-	_, err := runSystemGit(ctx, repoPath, "fetch", "--no-tags", "--refmap=", originRemoteName, string(remoteMainRefSpec))
+func (rt *Runtime) fetchWithSystemGit(ctx context.Context, repoPath string) error {
+	_, err := rt.runRemoteGit(ctx, repoPath, "fetch", "--no-tags", "--refmap=", originRemoteName, string(remoteMainRefSpec))
 	return err
 }
 
@@ -364,226 +441,6 @@ var porcelainRaceReasons = []string{"non-fast-forward", "fetch first", "stale in
 func porcelainRejected(stdout string) bool {
 	for line := range strings.SplitSeq(stdout, "\n") {
 		if strings.HasPrefix(line, "!") && hasAnyMarker(line, porcelainRaceReasons) {
-			return true
-		}
-	}
-	return false
-}
-
-// systemGitOutput is what a git process wrote to its standard output and
-// error.
-type systemGitOutput struct {
-	stdout string
-	stderr string
-}
-
-// runSystemGit runs git against repoPath (in the current directory when
-// repoPath is empty, for a clone) with stdin closed, terminal and GUI
-// credential prompts disabled, background gc off, and output captured; the
-// captured stderr is part of the returned error.
-//
-// Errors: the context's error, before git starts; "git <command>: ...:
-// <stderr>" wrapping the error of exec (exec.ErrNotFound when there is no
-// git, an *exec.ExitError when git failed or was killed because ctx ended),
-// without the stderr part when git wrote none.
-// Concurrency: safe from any goroutine; the process never reads the
-// caller's stdin nor writes its stdout or stderr. It is killed when ctx
-// ends.
-//
-// Time: the time of the git command | Space: O(o), where o is the size of
-// git's output.
-func runSystemGit(ctx context.Context, repoPath string, args ...string) (systemGitOutput, error) {
-	if err := ctx.Err(); err != nil {
-		return systemGitOutput{}, err
-	}
-	full := []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}
-	if repoPath != "" {
-		full = append(full, "-C", repoPath)
-	}
-	full = append(full, args...)
-	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.Env = append(os.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
-		"GCM_INTERACTIVE=never",
-		// A repository git creates keeps its refs in files, whatever
-		// init.defaultRefFormat says: go-git cannot open one that keeps
-		// them in a reftable. Releases without this variable have no other
-		// format.
-		"GIT_DEFAULT_REF_FORMAT=files",
-	)
-	// ssh asks for passphrases, passwords and host key confirmations on the
-	// terminal, whatever GIT_TERMINAL_PROMPT says. SSH_ASKPASS_REQUIRE=force
-	// (OpenSSH 8.4 and later) sends these questions to SSH_ASKPASS instead,
-	// and false answers none of them: ssh skips the key or refuses the host.
-	// git asks SSH_ASKPASS for HTTPS credentials too when neither
-	// GIT_ASKPASS nor core.askPass is set, so no askpass dialog opens either.
-	// A caller that set SSH_ASKPASS_REQUIRE keeps its own setup.
-	if os.Getenv("SSH_ASKPASS_REQUIRE") == "" {
-		cmd.Env = append(cmd.Env, "SSH_ASKPASS_REQUIRE=force", "SSH_ASKPASS=false")
-	}
-	// A nil Stdin reads from the null device: git and its helpers can never
-	// consume (or block on) the caller's stdin.
-	cmd.Stdin = nil
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	out := systemGitOutput{stdout: stdout.String(), stderr: stderr.String()}
-	if err == nil {
-		return out, nil
-	}
-	if msg := strings.TrimSpace(out.stderr); msg != "" {
-		return out, fmt.Errorf("git %s: %w: %s", args[0], err, msg)
-	}
-	return out, fmt.Errorf("git %s: %w", args[0], err)
-}
-
-// openStableRepo opens a repository like git.PlainOpen, except that directory
-// listings tolerate entries that vanish while they are listed.
-//
-// go-billy's ReadDir lstats every entry and fails the whole listing when one
-// of them disappears in between, and go-git treats that IsNotExist failure on
-// objects/pack as "no pack directory": the handle then indexes no packs at
-// all and reports every packed object as not found for the rest of its life.
-// go-git itself creates and renames loose-object temp files (tmp_obj_*)
-// inside objects/pack, so any concurrent writer can trigger it.
-//
-// It opens a bare repository and a checkout with a .git directory that way.
-// A checkout whose .git is a file (linked worktree, submodule) keeps
-// go-git's own resolution, without the tolerant listing.
-//
-// Requires: repoPath is the path the caller was bound to (the driver
-// resolved it); nothing here resolves it.
-// Guarantees: repoPath is cleaned as text only (filepath.Clean, no system
-// call), so a relative path is opened relative to the working directory and
-// the empty path, which Fetch, Push and Sync pass on as the user gave it,
-// names the working directory itself ("."), the directory it always named.
-// Errors: "open git repo: ..." wrapping git.ErrRepositoryNotExists when
-// repoPath does not exist, or else the error of os or go-git.
-// Concurrency: the handle belongs to the caller: go-git's storage is not
-// safe for concurrent use.
-//
-// Time: O(g + l) | Space: O(g + l), where g is the size of the git
-// configuration, which go-git reads when it opens, and l is len(repoPath).
-func openStableRepo(repoPath string) (*git.Repository, error) {
-	dir := filepath.Clean(repoPath)
-	dotGit := filepath.Join(dir, git.GitDirName)
-	var dot, worktree billy.Filesystem
-	switch info, err := os.Stat(dotGit); {
-	case err == nil && info.IsDir():
-		dot, worktree = osfs.New(dotGit), osfs.New(dir)
-	case err == nil:
-		// A .git file (linked worktree, submodule): keep go-git's resolution.
-		repo, err := git.PlainOpen(dir)
-		if err != nil {
-			return nil, fmt.Errorf("open git repo: %w", err)
-		}
-		return repo, nil
-	default:
-		dot = osfs.New(dir)
-	}
-	if _, err := os.Stat(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("open git repo: %w", git.ErrRepositoryNotExists)
-		}
-		return nil, fmt.Errorf("open git repo: %w", err)
-	}
-	storage := filesystem.NewStorage(stableDirFS{Filesystem: dot}, cache.NewObjectLRUDefault())
-	repo, err := git.Open(storage, worktree)
-	if err != nil {
-		return nil, fmt.Errorf("open git repo: %w", err)
-	}
-	return repo, nil
-}
-
-// stableDirFS is a billy filesystem whose ReadDir skips entries removed
-// between listing the directory and reading their metadata, and pack files
-// without their index (see stableFileInfos). Every other method is the
-// wrapped filesystem's.
-//
-// Requires: the wrapped filesystem is an osfs rooted at Root(): ReadDir
-// lists the operating system's directory itself.
-// Concurrency: as the wrapped filesystem.
-type stableDirFS struct {
-	billy.Filesystem
-}
-
-// Capabilities reports the capabilities of the wrapped filesystem: the
-// embedded billy.Filesystem interface does not carry the method, and
-// without it billy.Capabilities would return its defaults, whatever the
-// wrapped filesystem supports.
-func (fs stableDirFS) Capabilities() billy.Capability {
-	return billy.Capabilities(fs.Filesystem)
-}
-
-// ReadDir lists the directory dir, relative to the root, with os.ReadDir,
-// and returns the metadata stableFileInfos keeps.
-//
-// Errors: the error of listing the directory (matching os.ErrNotExist when
-// it does not exist); that of reading an entry's metadata, unless the entry
-// vanished.
-//
-// Time: O(f) for a sorted listing | Space: O(f), where f is the number of
-// entries (see stableFileInfos).
-func (fs stableDirFS) ReadDir(dir string) ([]os.FileInfo, error) {
-	entries, err := os.ReadDir(filepath.Join(fs.Root(), filepath.FromSlash(dir)))
-	if err != nil {
-		return nil, err
-	}
-	return stableFileInfos(entries)
-}
-
-// stableFileInfos returns the metadata of entries. It skips entries removed
-// since the listing, and every pack-<hash>.pack whose pack-<hash>.idx is not
-// listed with it.
-//
-// A pack file without its index is one git is still publishing (git renames
-// the index last), one being deleted, or one left behind when its deletion
-// removed the index but not the pack file: Windows refuses to delete a file
-// that another process has open. git and packread ignore such a pack. go-git
-// lists packs by their .pack file and loads the index of every pack it lists
-// before its first packed read, so one pack without an index made every
-// packed read through the handle fail with "packfile not found".
-//
-// os.ReadDir sorts entries by name, so a pack's .idx comes before its .pack,
-// with only files of the same pack in between: the check costs a string
-// comparison. Entries in another order are searched.
-//
-// Errors: that of reading an entry's metadata, unless the entry vanished.
-//
-// Time: O(f) for sorted entries, O(f²) at worst | Space: O(f), where f is
-// len(entries).
-func stableFileInfos(entries []os.DirEntry) ([]os.FileInfo, error) {
-	infos := make([]os.FileInfo, 0, len(entries))
-	idxBase := "" // pack-<hash> of the last index listed
-	for _, entry := range entries {
-		if name := entry.Name(); strings.HasPrefix(name, "pack-") {
-			if base, ok := strings.CutSuffix(name, ".idx"); ok {
-				idxBase = base
-			} else if base, ok := strings.CutSuffix(name, ".pack"); ok && base != idxBase && !hasEntry(entries, base+".idx") {
-				continue
-			}
-		}
-		info, err := entry.Info()
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		infos = append(infos, info)
-	}
-	return infos, nil
-}
-
-// hasEntry reports whether entries holds a file called name: the search
-// stableFileInfos falls back to when entries are not sorted.
-//
-// Time: O(f) | Space: O(1), where f is len(entries).
-func hasEntry(entries []os.DirEntry, name string) bool {
-	for _, entry := range entries {
-		if entry.Name() == name {
 			return true
 		}
 	}

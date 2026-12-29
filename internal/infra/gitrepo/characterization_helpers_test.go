@@ -105,19 +105,19 @@ type charWriter struct {
 }
 
 // newCharWriter creates a repository in a temporary directory of t, with a
-// store of testRuntime bound to it, and a writer for it, whose use cases are
-// bound to it too and write in mode, the history mode each of their writes
-// carries to the store; it fails the test when Init fails. An empty
-// durability is the default one; tests that only need a repository to work
-// on pass domain.DurabilityRelaxed, which writes the same bytes without
-// waiting for the disk.
+// store of rt bound to it, and a writer for it, whose use cases are bound to
+// it too and write in mode, the history mode each of their writes carries to
+// the store; it fails the test when Init fails. An empty durability is the
+// default one; tests that only need a repository to work on pass
+// domain.DurabilityRelaxed, which writes the same bytes without waiting for
+// the disk.
 //
 // Time: O(1) | Space: O(1): Init writes a fixed set of files.
-func newCharWriter(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMode, durability domain.Durability) *charWriter {
+func newCharWriter(t *testing.T, rt *Runtime, layout domain.StreamLayout, mode domain.HistoryMode, durability domain.Durability) *charWriter {
 	t.Helper()
 	ctx := context.Background()
 	repo := t.TempDir()
-	store := testRuntime.NewStore(repo, StoreOptions{Durability: durability})
+	store := rt.NewStore(repo, StoreOptions{Durability: durability})
 	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -524,16 +524,16 @@ const charZeroHash = "0000000000000000000000000000000000000000"
 
 // charRepoWithDocs creates a repository holding one put per document id, in
 // the default format (sharded layout, append history), and returns the store
-// that wrote it (relaxed durability), bound to it, and the repository path. The puts go
-// through the put use case into collection users, as the transactions 1, 2,
-// ... of a charWriter, so their bytes are the same on every run. With no id
-// the repository has no commit.
+// of rt that wrote it (relaxed durability), bound to it, and the repository
+// path. The puts go through the put use case into collection users, as the
+// transactions 1, 2, ... of a charWriter, so their bytes are the same on
+// every run. With no id the repository has no commit.
 //
 // Time: O(n·w) | Space: O(w), where n is len(docIDs) and w the cost of one
 // put through the use case (one commit and one pack).
-func charRepoWithDocs(t *testing.T, docIDs ...string) (*Store, string) {
+func charRepoWithDocs(t *testing.T, rt *Runtime, docIDs ...string) (*Store, string) {
 	t.Helper()
-	w := newCharWriter(t, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
+	w := newCharWriter(t, rt, domain.StreamLayoutSharded, domain.HistoryModeAppend, domain.DurabilityRelaxed)
 	for i, id := range docIDs {
 		w.at(i + 1)
 		if _, err := w.put.Put(w.ctx, "users", id, []byte(`{"id":"`+id+`"}`)); err != nil {

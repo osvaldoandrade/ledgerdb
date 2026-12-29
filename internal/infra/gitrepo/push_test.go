@@ -133,18 +133,21 @@ func TestOpenStableRepoBareAndWorktree(t *testing.T) {
 	}
 }
 
-// syncTestFakeGit installs a git executable that records its environment and
-// stdin, writes stdout and stderr, and exits with exitCode (0 to 9).
+// syncTestFakeGit makes a git executable that records its environment and
+// stdin, writes stdout and stderr, and exits with exitCode (0 to 9), and
+// returns a runtime that starts it in place of git, with the file it
+// records to.
 //
-// The fake is a shell script put first on PATH for the rest of the test; it
-// writes GIT_TERMINAL_PROMPT, GCM_INTERACTIVE, SSH_ASKPASS_REQUIRE,
-// SSH_ASKPASS and its arguments to the returned record file, and what it
-// reads on stdin to record+".stdin". It also sets GIT_TERMINAL_PROMPT=1, so
-// a test sees whether the code under test turns prompts off. Skips the test
-// on Windows; requires a test that does not call t.Parallel (t.Setenv).
+// The fake is a shell script; it writes GIT_TERMINAL_PROMPT,
+// GCM_INTERACTIVE, SSH_ASKPASS_REQUIRE, SSH_ASKPASS and its arguments to the
+// record file, and what it reads on stdin to record+".stdin". The runtime
+// starts it with GIT_TERMINAL_PROMPT=1, so a test sees whether the code
+// under test turns prompts off. Skips the test on Windows. Neither PATH nor
+// the environment of the test process is touched, so the test may call
+// t.Parallel.
 //
 // Time: O(1) | Space: O(1): one script written.
-func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) string {
+func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) (*Runtime, string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fake git is unix only")
@@ -160,9 +163,9 @@ func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) string {
 	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("GIT_TERMINAL_PROMPT", "1")
-	return record
+	rt := newTestRuntime(t, "GIT_TERMINAL_PROMPT=1")
+	rt.git.bin = filepath.Join(dir, "git")
+	return rt, record
 }
 
 // syncTestCaptureStdio swaps os.Stdin (with pending data) and os.Stdout for
@@ -213,14 +216,14 @@ func syncTestCaptureStdio(t *testing.T, fn func()) string {
 // its protocol on stdout, and a CLI run by a script has nobody to answer a
 // prompt: either would hang or corrupt the session.
 func TestPushWithSystemGitNeverPromptsNorWritesProcessStdio(t *testing.T) {
-	record := syncTestFakeGit(t, "To remote\n", "fatal: Authentication failed", 1)
+	rt, record := syncTestFakeGit(t, "To remote\n", "fatal: Authentication failed", 1)
 	// The askpass dialog of a Linux desktop session.
 	t.Setenv("SSH_ASKPASS", "/usr/libexec/openssh/gnome-ssh-askpass")
 	t.Setenv("SSH_ASKPASS_REQUIRE", "")
 
 	var err error
 	leaked := syncTestCaptureStdio(t, func() {
-		err = pushWithSystemGit(context.Background(), t.TempDir())
+		err = rt.pushWithSystemGit(context.Background(), t.TempDir(), mainPushRefSpec)
 	})
 	if err == nil || !strings.Contains(err.Error(), "fatal: Authentication failed") {
 		t.Fatalf("error must carry git's stderr, got %v", err)
@@ -254,10 +257,10 @@ func TestPushWithSystemGitNeverPromptsNorWritesProcessStdio(t *testing.T) {
 // A caller that chose how ssh uses askpass (an IDE that answers ssh's
 // questions itself, say) keeps its choice.
 func TestRunSystemGitKeepsCallersAskpassSetup(t *testing.T) {
-	record := syncTestFakeGit(t, "", "", 0)
+	rt, record := syncTestFakeGit(t, "", "", 0)
 	t.Setenv("SSH_ASKPASS_REQUIRE", "prefer")
 	t.Setenv("SSH_ASKPASS", "/opt/ide/askpass")
-	if err := fetchWithSystemGit(context.Background(), t.TempDir()); err != nil {
+	if err := rt.fetchWithSystemGit(context.Background(), t.TempDir()); err != nil {
 		t.Fatalf("fetchWithSystemGit: %v", err)
 	}
 	got, err := os.ReadFile(record)
@@ -274,8 +277,9 @@ func TestRunSystemGitKeepsCallersAskpassSetup(t *testing.T) {
 // output) comes back as errPushRejected: Sync answers it with another pass
 // and Push with domain.ErrSyncConflict, instead of a plain failure.
 func TestPushWithSystemGitClassifiesRejection(t *testing.T) {
-	syncTestFakeGit(t, "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n", "error: failed to push some refs", 1)
-	err := pushWithSystemGit(context.Background(), t.TempDir())
+	t.Parallel()
+	rt, _ := syncTestFakeGit(t, "To remote\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n", "error: failed to push some refs", 1)
+	err := rt.pushWithSystemGit(context.Background(), t.TempDir(), mainPushRefSpec)
 	if !errors.Is(err, errPushRejected) {
 		t.Fatalf("expected errPushRejected, got %v", err)
 	}
@@ -284,8 +288,9 @@ func TestPushWithSystemGitClassifiesRejection(t *testing.T) {
 // TestPushWithSystemGitSuccess checks that a push git reports as done (exit
 // 0, the ref up to date in its porcelain output) returns no error.
 func TestPushWithSystemGitSuccess(t *testing.T) {
-	syncTestFakeGit(t, "To remote\n=\trefs/heads/main:refs/heads/main\t[up to date]\nDone\n", "", 0)
-	if err := pushWithSystemGit(context.Background(), t.TempDir()); err != nil {
+	t.Parallel()
+	rt, _ := syncTestFakeGit(t, "To remote\n=\trefs/heads/main:refs/heads/main\t[up to date]\nDone\n", "", 0)
+	if err := rt.pushWithSystemGit(context.Background(), t.TempDir(), mainPushRefSpec); err != nil {
 		t.Fatalf("pushWithSystemGit: %v", err)
 	}
 }

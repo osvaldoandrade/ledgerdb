@@ -35,17 +35,17 @@ var charULID = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 // charRequireGitForSync skips a test that pushes to, or fetches from, a local
 // remote when git is missing (go-git runs git's upload and receive programs
 // for that), keeps the git configuration of the machine out of it and gives
-// git a fixed identity. It is requireGit and syncTestRequireGit together: the
-// tests of sync_test.go call only the second, and read the machine's git
-// configuration. Both set environment variables with t.Setenv, so the test
-// must not be parallel.
+// git a fixed identity, and returns a runtime of the test's own. It is
+// requireGitInEnv and syncTestRequireGit together: the tests of sync_test.go
+// call only the second, and read the machine's git configuration. Both set
+// environment variables with t.Setenv, so the test must not be parallel.
 //
 // Time: O(d) | Space: O(1), where d is the number of directories in PATH
 // (two exec.LookPath calls).
-func charRequireGitForSync(t *testing.T) {
+func charRequireGitForSync(t *testing.T) *Runtime {
 	t.Helper()
-	requireGit(t)
-	syncTestRequireGit(t)
+	requireGitInEnv(t)
+	return syncTestRequireGit(t)
 }
 
 // charSyncOptions are the options of the stores of the sync tests. Their
@@ -77,13 +77,13 @@ func charLastMove(t *testing.T, repo, ref string, started time.Time) charRefMove
 // db.yaml is not in git, so a clone is where it is written anew; a refactor of
 // the manifest inference must keep producing these bytes.
 func TestCharacterizationCloneOnDisk(t *testing.T) {
-	charRequireGitForSync(t)
+	rt := charRequireGitForSync(t)
 	ctx := context.Background()
-	remote, source, _ := syncTestSeededPair(t, charSyncOptions(), domain.HistoryModeAppend)
+	remote, source, _ := syncTestSeededPair(t, rt, charSyncOptions(), domain.HistoryModeAppend)
 	tip := syncTestMain(t, source.repoPath).String()
 
 	clone := filepath.Join(t.TempDir(), "team ledger")
-	if err := testRuntime.Clone(ctx, remote, clone); err != nil {
+	if err := rt.Clone(ctx, remote, clone); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
 	charEqualStrings(t, "directory of the clone", charListing(t, clone), []string{
@@ -117,7 +117,7 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 	if err != nil || len(packs) != 1 {
 		t.Fatalf("the clone has %d packs (%v), want the one pack that was fetched", len(packs), err)
 	}
-	manifest, from, err := testRuntime.ResolveManifest(ctx, clone, clone)
+	manifest, from, err := rt.ResolveManifest(ctx, clone, clone)
 	want := domain.Manifest{Version: 2, Name: "team ledger", StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend}
 	if err != nil || from != ManifestSourceFile || !charSameManifest(manifest, want) {
 		t.Fatalf("ResolveManifest of the clone = %+v from %q, %v", manifest, from, err)
@@ -125,12 +125,12 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 
 	// The path must not exist: an existing directory, or a file, is refused
 	// with os.ErrExist and is left alone.
-	err = testRuntime.Clone(ctx, remote, clone)
+	err = rt.Clone(ctx, remote, clone)
 	if !errors.Is(err, os.ErrExist) || err.Error() != "clone path already exists: file already exists" {
 		t.Fatalf("Clone into an existing directory: %v", err)
 	}
 	file := filepath.Join(clone, "db.yaml")
-	err = testRuntime.Clone(ctx, remote, file)
+	err = rt.Clone(ctx, remote, file)
 	if !errors.Is(err, os.ErrExist) || err.Error() != "clone path is a file: file already exists" {
 		t.Fatalf("Clone onto a file: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 func TestCharacterizationRepositoryWithoutRemote(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	tip := charReadMain(t, repo).hash.String()
 	refs := charRefs(t, repo)
 	listing := charListing(t, repo)
@@ -184,11 +184,11 @@ func TestCharacterizationRepositoryWithoutRemote(t *testing.T) {
 // is "nothing to integrate" for a fetch, "not found" is what makes it try
 // git). The text git adds is not pinned.
 func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
-	charRequireGitForSync(t)
+	rt := charRequireGitForSync(t)
 	ctx := context.Background()
 
 	clone := filepath.Join(t.TempDir(), "clone")
-	err := testRuntime.Clone(ctx, syncTestRemote(t), clone)
+	err := rt.Clone(ctx, syncTestRemote(t), clone)
 	if !errors.Is(err, transport.ErrEmptyRemoteRepository) || err.Error() != "clone git repo: remote repository is empty" {
 		t.Fatalf("Clone of a remote without commits: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
 		t.Fatalf("a failed clone left its directory: %v", err)
 	}
 
-	store, repo := charRepoWithDocs(t, "a")
+	store, repo := charRepoWithDocs(t, rt, "a")
 	tip := charReadMain(t, repo).hash.String()
 	if err := store.SetRemote(ctx, "origin", filepath.Join(t.TempDir(), "nowhere.git")); err != nil {
 		t.Fatalf("SetRemote: %v", err)
@@ -238,11 +238,11 @@ func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
 // The reflog lines are how an operator reads what happened to main, and the
 // loose objects are what maintenance later packs.
 func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
-	charRequireGitForSync(t)
+	rt := charRequireGitForSync(t)
 	started := time.Now()
 	ctx := context.Background()
 	opts := charSyncOptions()
-	_, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
+	_, a, b := syncTestSeededPair(t, rt, opts, domain.HistoryModeAppend)
 	seed := syncTestMain(t, a.repoPath).String()
 	publish := func(docID string) string {
 		t.Helper()
@@ -358,11 +358,11 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 //     says "replay 0 local commit(s)": the count is of commits replayed as
 //     they were, which a resolution is not (pinned as found).
 func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
-	charRequireGitForSync(t)
+	rt := charRequireGitForSync(t)
 	started := time.Now()
 	ctx := context.Background()
 	opts := charSyncOptions()
-	remote, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
+	remote, a, b := syncTestSeededPair(t, rt, opts, domain.HistoryModeAppend)
 
 	syncTestPut(t, b, "users", "seed", `{"v":"remote"}`)
 	if _, err := b.Sync(ctx, domain.SyncOptions{}); err != nil {
@@ -476,10 +476,10 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 // taken from the options of the sync (domain.SyncOptions.HistoryMode), and
 // its text ends with the advice to use append mode.
 func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
-	charRequireGitForSync(t)
+	rt := charRequireGitForSync(t)
 	ctx := context.Background()
 	opts := charSyncOptions()
-	_, _, b := syncTestSeededPair(t, opts, domain.HistoryModeAmend)
+	_, _, b := syncTestSeededPair(t, rt, opts, domain.HistoryModeAmend)
 	syncTestPut(t, b, "users", "seed", `{"v":"changed"}`)
 
 	_, err := b.Sync(ctx, domain.SyncOptions{HistoryMode: domain.HistoryModeAmend})
@@ -495,7 +495,7 @@ func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	// The same repository synced in append mode (options that name no mode)
 	// reports the conflict without the flag: the sync's option decides, not
 	// the data.
-	_, err = NewStore(b.repoPath).Sync(ctx, domain.SyncOptions{})
+	_, err = rt.NewStore(b.repoPath, StoreOptions{}).Sync(ctx, domain.SyncOptions{})
 	if !errors.As(err, &conflict) || conflict.AmendMode {
 		t.Fatalf("Sync of the same repository in append mode: %v", err)
 	}
@@ -577,10 +577,10 @@ func charCommitFileOnMain(t *testing.T, repoDir, name, content string) {
 // what follows is not a transaction id, and the conflict text counts the path
 // as a "document".
 func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
-	charRequireGitForSync(t)
+	rt := charRequireGitForSync(t)
 	ctx := context.Background()
 	opts := charSyncOptions()
-	remote, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
+	remote, a, b := syncTestSeededPair(t, rt, opts, domain.HistoryModeAppend)
 
 	charCommitFileOnMain(t, b.repoPath, "NOTES.txt", "remote\n")
 	if err := b.Push(ctx); err != nil {
@@ -630,19 +630,19 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 // made, and carries the reason of the last rejection after a fixed prefix.
 // The local commit is not lost: it is on main, replayed.
 func TestCharacterizationSyncGivesUpWhenRemoteKeepsMoving(t *testing.T) {
-	charRequireGitForSync(t)
+	rt := charRequireGitForSync(t)
 	ctx := context.Background()
 	opts := charSyncOptions()
-	_, a, b := syncTestSeededPair(t, opts, domain.HistoryModeAppend)
+	_, a, b := syncTestSeededPair(t, rt, opts, domain.HistoryModeAppend)
 	localTx := syncTestPut(t, a, "users", "a1", `{"from":"a"}`)
 
-	testRuntime.hooks.beforePush = func(attempt int) {
+	rt.hooks.beforePush = func(attempt int) {
 		syncTestPut(t, b, "users", fmt.Sprintf("b%d", attempt), `{"from":"b"}`)
 		if err := b.Push(ctx); err != nil {
 			t.Errorf("push from the other clone: %v", err)
 		}
 	}
-	t.Cleanup(func() { testRuntime.hooks.beforePush = nil })
+	t.Cleanup(func() { rt.hooks.beforePush = nil })
 
 	result, err := a.Sync(ctx, domain.SyncOptions{MaxAttempts: 2})
 	const prefix = "remote changed during sync; retry (gave up after 2 attempts): push rejected: origin main moved: "

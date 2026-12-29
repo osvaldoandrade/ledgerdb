@@ -2,8 +2,6 @@ package gitrepo
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // ManifestSource tells where the manifest returned by ResolveManifest came from.
@@ -347,7 +346,8 @@ func (m *ManifestRepair) ReadManifestFile(ctx context.Context) (repoapp.Manifest
 }
 
 // ReplaceManifest writes manifest as db.yaml of the repository, replacing
-// the file atomically (see WriteManifestFile).
+// the file atomically (see WriteManifestFile), with the flush primitives of
+// the runtime.
 //
 // Errors: ctx.Err() itself, before anything is written; those of
 // WriteManifestFile, as they are.
@@ -358,7 +358,7 @@ func (m *ManifestRepair) ReplaceManifest(ctx context.Context, manifest domain.Ma
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return WriteManifestFile(m.repoPath, manifest, true)
+	return writeManifestFile(m.rt.files, m.repoPath, manifest, true)
 }
 
 // ReadManifestFile reads db.yaml leniently. A missing file is not an error
@@ -382,24 +382,36 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 
 // WriteManifestFile writes db.yaml atomically (temp file, fsync, rename), so
 // concurrent readers never observe a torn manifest. With replace false it
-// refuses to touch an existing db.yaml (the error wraps os.ErrExist).
+// refuses to touch an existing db.yaml (the error wraps os.ErrExist). It is
+// the writer of the clone and of the repair, which put a new file in place;
+// init and the migrations write through Store.WriteManifest, which keeps
+// what the file there has.
 //
 // Guarantees: db.yaml holds renderManifest's bytes, with mode 0644, or keeps
-// its old content; the temp file (db.yaml.tmp-<12 hex digits>) never stays
-// behind; the directory is not created, and its absence is an error
-// wrapping os.ErrNotExist; the rename is flushed on a best-effort basis
-// (syncDirFull, its error dropped: the rename already happened, and a
-// failed flush cannot undo it). The check of replace false is not atomic
-// with the rename: a db.yaml created in between is replaced.
+// its old content; the temp file (db.yaml.tmp-<random>) never stays behind;
+// the directory is not created, and its absence is an error wrapping
+// os.ErrNotExist; the file is flushed before the rename and the rename on a
+// best-effort basis after it, as always, with the primitives of the
+// platform (platform.FileWriter.WriteFileAtomic). The check of replace false
+// is not atomic with the rename: a db.yaml created in between is replaced.
 // Errors: "write manifest: <path of db.yaml>: file already exists", wrapping
 // os.ErrExist, when replace is false; "write manifest: <cause>" for every
 // other failure.
 // Concurrency: no lock: writers race and the last rename wins, whole.
-// Why not writeFileAtomic: db.yaml keeps mode 0644, which a file made by
-// os.CreateTemp (0600) would not have.
 //
 // Time: O(n) | Space: O(n), where n is the size of the manifest.
 func WriteManifestFile(path string, manifest domain.Manifest, replace bool) error {
+	return writeManifestFile(platform.FileWriter{}, path, manifest, replace)
+}
+
+// writeManifestFile is WriteManifestFile with the writer files, whose
+// primitives perform the two flushes: the repair and the clone pass their
+// runtime's.
+//
+// Guarantees, errors and concurrency: those of WriteManifestFile.
+//
+// Time: O(n) | Space: O(n), where n is the size of the manifest.
+func writeManifestFile(files platform.FileWriter, path string, manifest domain.Manifest, replace bool) error {
 	target := filepath.Join(path, domain.ManifestFileName)
 	if !replace {
 		if _, err := os.Lstat(target); err == nil {
@@ -408,44 +420,10 @@ func WriteManifestFile(path string, manifest domain.Manifest, replace bool) erro
 			return fmt.Errorf("write manifest: %w", err)
 		}
 	}
-
-	suffix := make([]byte, 6)
-	if _, err := rand.Read(suffix); err != nil {
-		return fmt.Errorf("write manifest: %w", err)
-	}
-	tmp := target + ".tmp-" + hex.EncodeToString(suffix)
-	if err := writeManifestTemp(tmp, []byte(renderManifest(manifest))); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write manifest: %w", err)
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write manifest: %w", err)
-	}
-	_ = syncDirFull(path)
-	return nil
-}
-
-// writeManifestTemp creates the file path, which must not exist yet, with
-// mode 0644, writes data to it and flushes it to disk.
-//
-// Errors: the operating system's, unwrapped (one wrapping os.ErrExist when
-// path exists). The file is closed in every case, but a partial one stays
-// on disk for the caller to remove.
-//
-// Time: O(n) | Space: O(1), where n is len(data).
-func writeManifestTemp(path string, data []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	_, err := files.WriteFileAtomic(target, domain.ManifestFileName+".tmp-*", []byte(renderManifest(manifest)),
+		0o644, platform.FlushFile|platform.FlushDir)
 	if err != nil {
-		return err
+		return fmt.Errorf("write manifest: %w", err)
 	}
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	return file.Close()
+	return nil
 }

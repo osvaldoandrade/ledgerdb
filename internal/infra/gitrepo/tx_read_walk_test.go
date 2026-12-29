@@ -77,7 +77,7 @@ func (f *walkFixture) writeAt(ts int64, tx domain.Transaction) string {
 	if err != nil {
 		f.t.Fatalf("encode: %v", err)
 	}
-	write := chain.TxWrite{StreamPath: f.stream, TxBytes: data, TxHash: hashBytes(data), Tx: tx}
+	write := chain.TxWrite{StreamPath: f.stream, TxBytes: data, TxHash: domain.TxHash(data), Tx: tx}
 	if f.state {
 		write.StatePath = domain.StatePath(domain.StreamLayoutSharded, "users", f.docID)
 		write.StateTxBytes = data
@@ -185,7 +185,7 @@ func TestWalkStreamTxsVisitsHeadThenOlderNames(t *testing.T) {
 	if err != nil || visits != 1 {
 		t.Fatalf("expected a single visit, got %d (%v)", visits, err)
 	}
-	if hashBytes(first.Bytes) != f.head {
+	if domain.TxHash(first.Bytes) != f.head {
 		t.Fatal("the first blob must be the HEAD target")
 	}
 	found := false

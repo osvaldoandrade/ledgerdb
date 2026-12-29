@@ -37,7 +37,12 @@ import (
 // directory, which exists).
 // Guarantees: the clone has the git configuration of `ledgerdb init`
 // (applyRepoDefaults) and, unless the format is ambiguous, a db.yaml. When
-// the copy itself fails, nothing is left at path.
+// the copy itself fails, nothing is left at path. Clone flushes nothing of
+// the copy, at any durability: go-git flushes nothing it writes, the git
+// program of the fallback only what its own core.fsync says, and Clone adds
+// no flush to either, so a power loss soon after a clone may leave it torn
+// or incomplete, to be cloned again. Only db.yaml is flushed, by its
+// writer.
 // Errors: the context's error; "resolve repo path: <cause>" when the working
 // directory a relative path needs cannot be named; "clone path already
 // exists" and "clone path is a file", wrapping os.ErrExist, and the other
@@ -76,7 +81,7 @@ func (rt *Runtime) Clone(ctx context.Context, url, path string) error {
 		if !systemGitMayRecover(err) {
 			return fmt.Errorf("clone git repo: %w", err)
 		}
-		if fallbackErr := cloneWithSystemGit(ctx, url, path); fallbackErr != nil {
+		if fallbackErr := rt.cloneWithSystemGit(ctx, url, path); fallbackErr != nil {
 			return fmt.Errorf("clone git repo: %w (git clone fallback: %v)", err, fallbackErr)
 		}
 	}
@@ -125,28 +130,28 @@ func (rt *Runtime) cloneMain(ctx context.Context, url, path string, auth transpo
 }
 
 // cloneWithSystemGit clones url into path with the git binary, under the
-// rules of the fetch and push fallbacks (runSystemGit: no prompts, stdin
-// closed, output captured into the error), then gives the clone the layout of
-// a go-git clone. When it fails, nothing is left at path.
+// rules of the fetch and push fallbacks (runRemoteGit: no prompts, stdin
+// closed, output captured into the error), then gives the clone the layout
+// of a go-git clone. When it fails, nothing is left at path.
 //
 // path did not exist when Clone started (ensureClonePath), so whatever is
 // there now was left by the failed go-git attempt; it is removed first, as git
 // refuses to clone into a directory that is not empty.
 //
 // Errors: "remove failed clone: ..." wrapping the error of removing what the
-// go-git attempt left; those of runSystemGit and adoptGoGitCloneLayout.
-// Concurrency: as runSystemGit.
+// go-git attempt left; those of runRemoteGit and adoptGoGitCloneLayout.
+// Concurrency: as runRemoteGit.
 //
 // Time: O(t) | Space: O(o), where t is the size of the repository
 // transferred and o the size of git's output.
-func cloneWithSystemGit(ctx context.Context, url, path string) error {
+func (rt *Runtime) cloneWithSystemGit(ctx context.Context, url, path string) error {
 	if err := retrySharing(func() error { return os.RemoveAll(path) }); err != nil {
 		return fmt.Errorf("remove failed clone: %w", err)
 	}
 	// --template= copies no hooks or other template files (go-git writes
 	// none), and --origin names the remote origin whatever
 	// clone.defaultRemoteName says.
-	_, err := runSystemGit(ctx, "", "clone", "--bare", "--quiet", "--template=", "--origin", originRemoteName, "--", url, path)
+	_, err := rt.runRemoteGit(ctx, "", "clone", "--bare", "--quiet", "--template=", "--origin", originRemoteName, "--", url, path)
 	if err == nil {
 		err = adoptGoGitCloneLayout(path)
 	}
@@ -274,7 +279,7 @@ func (rt *Runtime) writeClonedManifest(ctx context.Context, path string) error {
 		}
 		return err
 	}
-	if err := WriteManifestFile(path, manifest, false); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := writeManifestFile(rt.files, path, manifest, false); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return nil

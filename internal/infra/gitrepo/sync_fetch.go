@@ -120,7 +120,7 @@ func (rt *Runtime) fetchOriginMain(ctx context.Context, repoPath string) (fetchR
 		// The remote has no main yet: there is nothing to integrate.
 		return fetchResult{hasOrigin: true}, nil
 	case systemGitMayRecover(err):
-		if fallbackErr := fetchWithSystemGit(ctx, repoPath); fallbackErr != nil {
+		if fallbackErr := rt.fetchWithSystemGit(ctx, repoPath); fallbackErr != nil {
 			return fetchResult{}, fmt.Errorf("fetch git repo: %w (git fetch fallback: %v)", err, fallbackErr)
 		}
 	default:

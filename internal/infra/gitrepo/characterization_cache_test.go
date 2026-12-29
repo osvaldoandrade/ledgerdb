@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -105,7 +104,7 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	// Concurrent writers through the three stores.
 	counter := &cascadeRetryCounter{}
 	installRetryHook(t, counter)
-	before := countMainCommits(t, repo)
+	before := countMainCommits(t, testRuntime, repo)
 	stores := []*Store{first, second, third}
 	const writers = 12
 	writes := make([]chain.TxWrite, writers)
@@ -132,7 +131,7 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	if retries := counter.total(); retries != 0 {
 		t.Fatalf("%d compare-and-swap retries: writers of one process must be serialized by the shared handle", retries)
 	}
-	if got := countMainCommits(t, repo); got != before+writers {
+	if got := countMainCommits(t, testRuntime, repo); got != before+writers {
 		t.Fatalf("main has %d commits, want %d: one per write, in one chain", got, before+writers)
 	}
 	streams, err := first.ListDocStreams(ctx)
@@ -154,7 +153,7 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 // views drift apart. The second is what this test catches.
 func TestCharacterizationSymlinkedPathIsAnotherHandle(t *testing.T) {
 	t.Parallel()
-	store, repo := charRepoWithDocs(t)
+	store, repo := charRepoWithDocs(t, testRuntime)
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(repo, link); err != nil {
 		t.Skipf("cannot create a symbolic link here: %v", err)
@@ -199,10 +198,11 @@ func TestCharacterizationSymlinkedPathIsAnotherHandle(t *testing.T) {
 // open files: a refactor of the cache must keep refreshing them when the
 // pack directory changes under it.
 func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
-	requireGit(t)
+	t.Parallel()
+	rt := requireGit(t)
 	started := time.Now()
-	store, repo := charRepoWithDocs(t, "a", "b", "c")
-	other := testRuntime.NewStore(repo, StoreOptions{Durability: domain.DurabilityRelaxed})
+	store, repo := charRepoWithDocs(t, rt, "a", "b", "c")
+	other := rt.NewStore(repo, StoreOptions{Durability: domain.DurabilityRelaxed})
 	heads := map[string]string{}
 	for _, id := range []string{"a", "b", "c"} {
 		heads[id] = charHead(t, store, id)
@@ -211,7 +211,7 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 	packsBefore := charPacks(t, repo)
 
 	for _, args := range [][]string{{"repack", "-a", "-d", "-q"}, {"pack-refs", "--all", "--prune"}} {
-		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+		if out, err := gitCommand(rt, append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
 	}
@@ -282,7 +282,7 @@ func TestCharacterizationHandleFollowsRepackByAnotherProcess(t *testing.T) {
 func TestCharacterizationForgetRepo(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, repo := charRepoWithDocs(t, "old")
+	store, repo := charRepoWithDocs(t, testRuntime, "old")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "old")
 	if head := charHead(t, store, "old"); head == "" || !bundleTestHandleOpen(t, repo) {
 		t.Fatalf("expected a document and an open handle before the directory is removed (head %q)", head)
@@ -354,7 +354,7 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 func TestCharacterizationClosePackFilesWhenIdle(t *testing.T) {
 	previous := testRuntime.closeIdle.Load()
 	t.Cleanup(func() { testRuntime.SetClosePackFilesWhenIdle(previous) })
-	store, repo := charRepoWithDocs(t, "a", "b")
+	store, repo := charRepoWithDocs(t, testRuntime, "a", "b")
 	heads := map[string]string{"a": charHead(t, store, "a"), "b": charHead(t, store, "b")}
 
 	testRuntime.SetClosePackFilesWhenIdle(true)
