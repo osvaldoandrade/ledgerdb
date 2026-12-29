@@ -9,19 +9,20 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-// scanStore is a StreamScanner + RefStore fake over prepared streams. It is
-// also the service's StreamLister and ReadStore, and those methods fail: a
-// store that can scan must never be read stream by stream. It records the
-// options of every scan and counts the ref updates. Like the git adapter's,
-// it stands for a store bound to the repository of the service, so no call
-// names one.
+// scanStore is a Store fake over prepared streams. It also has the methods
+// of a plain lister and reader, and those fail: the service must read a
+// Store through its scan only, never stream by stream, as it once did for
+// the stores that could not scan (a type assertion that brought that back
+// would fail here). It records the options of every scan and counts the ref
+// updates. Like the git adapter's, it stands for a store bound to the
+// repository of the service, so no call names one.
 //
 // Concurrency: VerifyService calls a store from the goroutine of Verify
 // only. ScanStreams still records under mu; the ref methods take no lock.
@@ -37,17 +38,17 @@ type scanStore struct {
 	updates  int
 }
 
-// LoadStreamHead fails: a scanner store must not be read per stream.
+// LoadStreamHead fails: a Store must not be read per stream.
 func (s *scanStore) LoadStreamHead(context.Context, string) (string, error) {
 	return "", errors.New("scanner stores must not be read per stream")
 }
 
-// LoadStreamTxs fails: a scanner store must not be read per stream.
-func (s *scanStore) LoadStreamTxs(context.Context, string) ([]doc.TxBlob, error) {
+// LoadStreamTxs fails: a Store must not be read per stream.
+func (s *scanStore) LoadStreamTxs(context.Context, string) ([]chain.TxBlob, error) {
 	return nil, errors.New("scanner stores must not be read per stream")
 }
 
-// ListDocStreams fails: a scanner store must not be listed.
+// ListDocStreams fails: a Store must not be listed.
 func (s *scanStore) ListDocStreams(context.Context) ([]string, error) {
 	return nil, errors.New("scanner stores must not be listed")
 }
@@ -107,7 +108,7 @@ type streamBuilder struct {
 	docID string
 	head  string
 	ts    int64
-	txs   []doc.TxBlob
+	txs   []chain.TxBlob
 	last  domain.Transaction
 }
 
@@ -133,7 +134,7 @@ func (b *streamBuilder) add(tx domain.Transaction) *streamBuilder {
 	if err != nil {
 		b.t.Fatalf("encode: %v", err)
 	}
-	b.txs = append(b.txs, doc.TxBlob{Path: fmt.Sprintf("%s/tx/%d_%s.txpb", b.path, tx.Timestamp, tx.Op), Bytes: data})
+	b.txs = append(b.txs, chain.TxBlob{Path: fmt.Sprintf("%s/tx/%d_%s.txpb", b.path, tx.Timestamp, tx.Op), Bytes: data})
 	b.head = hash.SHA256{}.SumHex(data)
 	b.last = tx
 	return b
@@ -168,7 +169,7 @@ func (b *streamBuilder) snapshot(docJSON string) *streamBuilder {
 // Time: O(t + n) | Space: O(t + n), where t is the number of tx files and n
 // the size of the encoded state.
 func (b *streamBuilder) data(state *domain.Transaction) StreamData {
-	data := StreamData{Path: b.path, HeadHash: b.head, Txs: append([]doc.TxBlob{}, b.txs...)}
+	data := StreamData{Path: b.path, HeadHash: b.head, Txs: append([]chain.TxBlob{}, b.txs...)}
 	if state != nil {
 		tx := *state
 		if tx.TxID == "" {
@@ -181,7 +182,7 @@ func (b *streamBuilder) data(state *domain.Transaction) StreamData {
 		if err != nil {
 			b.t.Fatalf("encode state: %v", err)
 		}
-		data.State = &doc.TxBlob{Path: "state/users/DOC_" + b.docID + "/tx/current.txpb", Bytes: encoded}
+		data.State = &chain.TxBlob{Path: "state/users/DOC_" + b.docID + "/tx/current.txpb", Bytes: encoded}
 	}
 	return data
 }
@@ -192,10 +193,10 @@ func stateSnapshot(docJSON string) *domain.Transaction {
 	return &domain.Transaction{Op: domain.TxOpMerge, Snapshot: []byte(docJSON)}
 }
 
-// newScanVerifier builds a VerifyService bound to repoPath over store, as
-// lister and reader, with the production codecs, so only the store is fake.
+// newScanVerifier builds a VerifyService bound to repoPath over store, with
+// the production codecs, so only the store is fake.
 func newScanVerifier(repoPath string, store *scanStore) *VerifyService {
-	return NewVerifyService(repoPath, store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	return NewVerifyService(repoPath, store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
 }
 
 // codes renders each issue as "<stream path>:<code>", in order, for a
@@ -203,7 +204,7 @@ func newScanVerifier(repoPath string, store *scanStore) *VerifyService {
 //
 // Time: O(n) | Space: O(n), where n is the total length of the rendered
 // issues.
-func codes(issues []Issue) []string {
+func codes(issues []chain.Issue) []string {
 	out := make([]string, 0, len(issues))
 	for _, issue := range issues {
 		out = append(out, issue.StreamPath+":"+issue.Code)
@@ -226,7 +227,7 @@ func TestVerifyScannerReportsIssuesInPathOrder(t *testing.T) {
 		data := b.data(nil)
 		if i%7 == 0 {
 			data.Txs = data.Txs[1:] // drop the parent: chain_invalid
-			want = append([]string{data.Path + ":" + IssueChain}, want...)
+			want = append([]string{data.Path + ":" + chain.IssueChain}, want...)
 		}
 		store.streams = append(store.streams, data)
 	}
@@ -272,40 +273,40 @@ func TestVerifyDeepComparesStateWithRebuiltDocument(t *testing.T) {
 		}, nil},
 		{"different big number", func(t *testing.T) StreamData {
 			return base(t).data(stateSnapshot(`{"big":9007199254740992,"nested":{"x":2,"y":null},"price":1.5,"tags":["a","b"]}`))
-		}, []string{IssueStateMismatch}},
+		}, []string{chain.IssueStateMismatch}},
 		{"array order matters", func(t *testing.T) StreamData {
 			return base(t).data(stateSnapshot(`{"big":9007199254740993,"nested":{"x":2,"y":null},"price":1.5,"tags":["b","a"]}`))
-		}, []string{IssueStateMismatch}},
+		}, []string{chain.IssueStateMismatch}},
 		{"no state entry", func(t *testing.T) StreamData { return base(t).data(nil) }, nil},
 		{"state still deleted", func(t *testing.T) StreamData {
 			return base(t).data(&domain.Transaction{Op: domain.TxOpDelete})
-		}, []string{IssueStateMismatch}},
+		}, []string{chain.IssueStateMismatch}},
 		{"deleted document, deleted state", func(t *testing.T) StreamData {
 			return base(t).del().data(&domain.Transaction{Op: domain.TxOpDelete})
 		}, nil},
 		{"deleted document, live state", func(t *testing.T) StreamData {
 			return base(t).del().data(stateSnapshot(`{"a":1}`))
-		}, []string{IssueStateMismatch}},
+		}, []string{chain.IssueStateMismatch}},
 		{"state of another document", func(t *testing.T) StreamData {
 			return base(t).data(&domain.Transaction{Collection: "users", DocID: "other", Op: domain.TxOpMerge,
 				Snapshot: []byte(`{"big":9007199254740993,"nested":{"x":2,"y":null},"price":1.5,"tags":["a","b"]}`)})
-		}, []string{IssueStateMismatch}},
+		}, []string{chain.IssueStateMismatch}},
 		{"unreadable state", func(t *testing.T) StreamData {
 			data := base(t).data(nil)
 			data.StateErr = errors.New("tx missing at state/...")
 			return data
-		}, []string{IssueStateMismatch}},
+		}, []string{chain.IssueStateMismatch}},
 		{"undecodable state", func(t *testing.T) StreamData {
 			data := base(t).data(nil)
-			data.State = &doc.TxBlob{Path: "state/x", Bytes: []byte{0xff, 0xff}}
+			data.State = &chain.TxBlob{Path: "state/x", Bytes: []byte{0xff, 0xff}}
 			return data
-		}, []string{IssueStateMismatch}},
+		}, []string{chain.IssueStateMismatch}},
 		{"broken history hidden by a snapshot still compares the head", func(t *testing.T) StreamData {
 			return newStreamBuilder(t, "doc").put(`{"a":1}`).
 				patch(`[{"op":"remove","path":"/missing"}]`).
 				snapshot(`{"a":3}`).
 				data(stateSnapshot(`{"a":3}`))
-		}, []string{IssueRehydrate}},
+		}, []string{chain.IssueRehydrate}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -469,15 +470,16 @@ func TestVerifySinceIsReadOnly(t *testing.T) {
 }
 
 // TestVerifyOptionValidation checks that Incremental with Since is
-// ErrConflictingOptions, and that a store that can neither scan nor keep
-// refs answers both modes with ErrIncrementalUnsupported.
+// ErrConflictingOptions, and that plain ports, which can neither select the
+// streams changed since a commit nor keep refs (adapted by eachStream),
+// answer both modes with ErrIncrementalUnsupported.
 func TestVerifyOptionValidation(t *testing.T) {
 	store := &scanStore{refs: map[string]string{}}
 	if _, err := newScanVerifier(t.TempDir(), store).Verify(context.Background(), VerifyOptions{Incremental: true, Since: "c1"}); !errors.Is(err, ErrConflictingOptions) {
 		t.Fatalf("expected ErrConflictingOptions, got %v", err)
 	}
 
-	legacy := NewVerifyService(t.TempDir(), fakeLister{}, fakeStore{}, mapDecoder{}, mapHasher{}, nil)
+	legacy := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{}, store: fakeStore{}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}})
 	for _, opts := range []VerifyOptions{{Incremental: true}, {Since: "c1"}} {
 		if _, err := legacy.Verify(context.Background(), opts); !errors.Is(err, ErrIncrementalUnsupported) {
 			t.Fatalf("%+v on a plain store: expected ErrIncrementalUnsupported, got %v", opts, err)
@@ -523,37 +525,37 @@ func TestVerifyHonoursCancellation(t *testing.T) {
 	}
 }
 
-// stateStore is a plain store (no scanner) that can also read state/ heads,
-// the optional LoadHeadTx capability VerifyService finds with a type
-// assertion. No call changes it.
+// stateStore is a plain store that can also read state/ heads, the optional
+// LoadHeadTx capability eachStream finds with a type assertion. No call
+// changes it.
 type stateStore struct {
 	fakeStore
-	state map[string]doc.TxBlob
+	state map[string]chain.TxBlob
 }
 
 // LoadHeadTx returns the tx the table holds for the state entry at
-// streamPath, and doc.ErrDocNotFound when it holds none.
-func (s stateStore) LoadHeadTx(_ context.Context, streamPath string) (doc.TxBlob, error) {
+// streamPath, and domain.ErrDocNotFound when it holds none.
+func (s stateStore) LoadHeadTx(_ context.Context, streamPath string) (chain.TxBlob, error) {
 	blob, ok := s.state[streamPath]
 	if !ok {
-		return doc.TxBlob{}, doc.ErrDocNotFound
+		return chain.TxBlob{}, domain.ErrDocNotFound
 	}
 	return blob, nil
 }
 
 // TestVerifyDeepReadsStateFromPlainStores checks that a deep verify over a
-// store without a scanner still reads the state entry through LoadHeadTx,
-// at the state/ path of the stream, and reports a mismatch.
+// plain store, adapted by eachStream, still reads the state entry through
+// LoadHeadTx, at the state/ path of the stream, and reports a mismatch.
 func TestVerifyDeepReadsStateFromPlainStores(t *testing.T) {
 	b := newStreamBuilder(t, "doc").put(`{"a":1}`)
 	data := b.data(stateSnapshot(`{"a":2}`))
 	store := stateStore{
 		fakeStore: fakeStore{head: data.HeadHash, txs: data.Txs},
-		state:     map[string]doc.TxBlob{"state/users/DOC_doc": *data.State},
+		state:     map[string]chain.TxBlob{"state/users/DOC_doc": *data.State},
 	}
-	service := NewVerifyService(t.TempDir(), fakeLister{streams: []string{data.Path}}, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	service := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{streams: []string{data.Path}}, store: store}, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
 	result, err := service.Verify(context.Background(), VerifyOptions{Deep: true})
-	if err != nil || len(result.Issues) != 1 || result.Issues[0].Code != IssueStateMismatch {
+	if err != nil || len(result.Issues) != 1 || result.Issues[0].Code != chain.IssueStateMismatch {
 		t.Fatalf("expected a state mismatch, got %+v %v", result, err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
@@ -368,7 +369,7 @@ func newBarrierWriteStore(store *Store, parties int) *barrierWriteStore {
 // Concurrency: takes b.mu to count the arrival, never while it waits.
 //
 // Time: O(1) | Space: O(1), plus the wait and the cost of Store.PutTx.
-func (b *barrierWriteStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.PutResult, error) {
+func (b *barrierWriteStore) PutTx(ctx context.Context, write chain.TxWrite) (chain.PutResult, error) {
 	b.mu.Lock()
 	b.arrived++
 	if b.arrived == b.parties {
@@ -378,38 +379,56 @@ func (b *barrierWriteStore) PutTx(ctx context.Context, write doc.TxWrite) (doc.P
 	select {
 	case <-b.release:
 	case <-ctx.Done():
-		return doc.PutResult{}, ctx.Err()
+		return chain.PutResult{}, ctx.Err()
 	}
 	return b.Store.PutTx(ctx, write)
 }
 
 // newTestPatchService returns the patch use case bound to the repository at
 // repoPath, wired with the real codecs (canonical JSON, TxV3, JSON Patch,
-// SHA-256), the wall clock and a ULID generator, in the sharded layout and
-// the given history mode, over the given stores, which are bound to the same
-// repository: what the CLI runs, with stores a test may wrap.
+// SHA-256), the wall clock and a ULID generator of its own, in the sharded
+// layout and the given history mode, which its writes carry to the store,
+// over the given stores, which are bound to the same repository: what the
+// CLI runs, with stores a test may wrap.
 //
-// Concurrency: the service serves one goroutine at a time (its ULID
-// generator does); concurrent writers each make one.
+// Concurrency: the service is safe for concurrent use whenever its stores
+// are (its codecs, the clock and the ULID generator are).
 func newTestPatchService(repoPath string, write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.PatchService {
-	return doc.NewPatchService(repoPath, write, read, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{},
-		jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(),
-		domain.StreamLayoutSharded, mode)
+	codecs := chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{},
+		Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+	}
+	return doc.NewPatchService(repoPath, doc.Ports{Read: read, Write: write}, codecs, domain.StreamLayoutSharded, mode, doc.Options{})
 }
 
 // newTestPutService returns the put use case bound to repoPath and wired
-// like newTestPatchService, over write. It serves one goroutine at a time,
-// like newTestPatchService.
+// like newTestPatchService, over write. It is safe for concurrent use, like
+// newTestPatchService.
 func newTestPutService(repoPath string, write doc.WriteStore, mode domain.HistoryMode) *doc.PutService {
-	return doc.NewPutService(repoPath, write, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{},
-		platform.RealClock{}, ident.NewULIDGenerator(), domain.StreamLayoutSharded, mode)
+	codecs := chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Hasher: hash.SHA256{},
+		Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+	}
+	return doc.NewPutService(repoPath, doc.Ports{Write: write}, codecs, domain.StreamLayoutSharded, mode, doc.Options{})
+}
+
+// newTestDeleteService returns the delete use case bound to repoPath and
+// wired like newTestPatchService, over write and read. It is safe for
+// concurrent use, like newTestPatchService.
+func newTestDeleteService(repoPath string, write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.DeleteService {
+	codecs := chain.Codecs{
+		Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Hasher: hash.SHA256{},
+		Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+	}
+	return doc.NewDeleteService(repoPath, doc.Ports{Read: read, Write: write}, codecs, domain.StreamLayoutSharded, mode)
 }
 
 // newTestGetService returns the get use case bound to repoPath with the real
 // decoders over read, in the sharded layout. Its codecs keep no state, so it
 // is safe for concurrent use whenever read is (a Store is).
 func newTestGetService(repoPath string, read doc.ReadStore) *doc.GetService {
-	return doc.NewGetService(repoPath, read, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{}, domain.StreamLayoutSharded)
+	codecs := chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}}
+	return doc.NewGetService(repoPath, doc.Ports{Read: read}, codecs, domain.StreamLayoutSharded)
 }
 
 // TestAmendConcurrentPatchesOneGetsHeadChanged reproduces the amend-mode lost
@@ -423,7 +442,9 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 			}
 			ctx := context.Background()
 			repoDir := t.TempDir()
-			store := testRuntime.NewStore(repoDir, StoreOptions{HistoryMode: domain.HistoryModeAmend})
+			// Every write is in the amend mode: the services below carry it
+			// to the store in each write.
+			store := NewStore(repoDir)
 			if err := store.Init(ctx); err != nil {
 				t.Fatalf("Init returned error: %v", err)
 			}
@@ -442,8 +463,7 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 				wg.Add(1)
 				go func(i int, patch string) {
 					defer wg.Done()
-					// One service per writer: like separate CLI invocations
-					// (the ULID generator is not goroutine safe).
+					// One service per writer: like separate CLI invocations.
 					patcher := newTestPatchService(repoDir, barrier, store, domain.HistoryModeAmend)
 					_, errs[i] = patcher.Patch(ctx, "users", "u1", []byte(patch))
 				}(i, patch)

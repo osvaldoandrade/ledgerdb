@@ -36,10 +36,9 @@ type InitOptions struct {
 }
 
 // NewInitService builds an InitService bound to the repository at
-// repoPath, over store, which must be bound to the same path; clock dates
-// the manifest.
-func NewInitService(repoPath string, store Store, clock Clock) *InitService {
-	return &InitService{repoPath: repoPath, store: store, clock: clock}
+// repoPath, over ports whose store must be bound to the same path.
+func NewInitService(repoPath string, ports InitPorts) *InitService {
+	return &InitService{repoPath: repoPath, store: ports.Store, clock: ports.Clock}
 }
 
 // Init creates the repository the service is bound to, writes its manifest

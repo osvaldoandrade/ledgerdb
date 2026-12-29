@@ -53,12 +53,11 @@ type RestoreService struct {
 	clock    Clock
 }
 
-// NewRestoreService builds a RestoreService over its ports. restorer may
-// also implement RepoForgetter. Unlike the other services of the package it
-// is bound to no repository: every call decides its target and hands it to
-// restorer and verifier.
-func NewRestoreService(restorer BundleRestorer, verifier IntegrityVerifier, files RestoreFiles, clock Clock) *RestoreService {
-	return &RestoreService{restorer: restorer, verifier: verifier, files: files, clock: clock}
+// NewRestoreService builds a RestoreService over its ports. Unlike
+// BackupService it is bound to no repository: every call decides its target
+// and hands it to the restorer and the verifier.
+func NewRestoreService(ports RestorePorts) *RestoreService {
+	return &RestoreService{restorer: ports.Restorer, verifier: ports.Verifier, files: ports.Files, clock: ports.Clock}
 }
 
 // Restore restores the archive at opts.InputPath into opts.TargetPath
@@ -111,7 +110,7 @@ func (s *RestoreService) Restore(ctx context.Context, opts RestoreOptions) (Rest
 	defer func() {
 		if !committed {
 			undo()
-			s.forgetRepo(absTarget)
+			s.restorer.ForgetRepo(absTarget)
 		}
 	}()
 	if err := s.restorer.RestoreBundle(ctx, archive.bundlePath, absTarget); err != nil {
@@ -179,7 +178,7 @@ func (s *RestoreService) VerifyBackup(ctx context.Context, inputPath string) (Ba
 	target := filepath.Join(tmpDir, "repo")
 	defer func() {
 		removeTmp()
-		s.forgetRepo(target)
+		s.restorer.ForgetRepo(target)
 	}()
 
 	restored, err := s.Restore(ctx, RestoreOptions{InputPath: absInput, TargetPath: target})
@@ -256,14 +255,6 @@ func (s *RestoreService) openTarget(ctx context.Context, target string) (string,
 		return "", nil, fmt.Errorf("target %s is not empty", absTarget)
 	}
 	return absTarget, undo, nil
-}
-
-// forgetRepo tells a restorer that caches handles per repository path that
-// the repository at target is gone; other restorers keep nothing to forget.
-func (s *RestoreService) forgetRepo(target string) {
-	if forgetter, ok := s.restorer.(RepoForgetter); ok {
-		forgetter.ForgetRepo(target)
-	}
 }
 
 // stagedRepoFile is a repository file of the archive, staged for Install.

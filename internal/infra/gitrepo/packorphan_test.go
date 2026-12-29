@@ -325,7 +325,7 @@ func TestMaintenanceRemovesOldOrphanedPackFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	docs := maintTestWriteDocs(t, store, "orphans", 0, 30)
-	service := maintenanceapp.NewRunService(repoDir, testRuntime.NewMaintainer(repoDir), nil, platform.RealClock{})
+	service := maintenanceapp.NewRunService(repoDir, maintenanceapp.RunPorts{Repo: testRuntime.NewMaintainer(repoDir), Clock: platform.RealClock{}})
 	// A first run consolidates the packs: the run under test has nothing to
 	// repack, so every file it removes is one it found without an index.
 	if result, err := service.Run(ctx, maintenanceapp.RunOptions{}); err != nil || result.OrphanPacksRemoved != 0 {

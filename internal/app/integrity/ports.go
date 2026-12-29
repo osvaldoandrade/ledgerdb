@@ -4,48 +4,34 @@ import (
 	"context"
 	"errors"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 )
 
 // The ports of VerifyService and the vocabulary of its results. The git
-// adapter implements the stores and their optional capabilities
-// (StreamScanner, RefStore, LoadHeadTx), internal/infra the codecs. The
-// stores are bound to the repository the service is bound to, so none of
-// their methods takes a repository path. The stores are called from the
-// goroutine that runs Verify only; the codecs are called from several
-// workers at once and must be safe for that.
+// adapter implements the store, bound to the repository the service is
+// bound to, so none of its methods takes a repository path; the codecs come
+// in a chain.Codecs that the composition root builds once per process. The
+// store is called from the goroutine that runs Verify only; the codecs are
+// called from several workers at once and must be safe for that.
 
-// StreamLister lists the document streams of its repository.
-type StreamLister interface {
-	// ListDocStreams returns the path of every document stream on the main
-	// branch (e.g. "documents/users/DOC_<hash>"); an empty repository has
-	// none.
-	ListDocStreams(ctx context.Context) ([]string, error)
-}
-
-// ReadStore reads one document stream of its repository.
-type ReadStore interface {
-	// LoadStreamHead returns the content hash of the transaction the stream's
-	// HEAD names, or "" when the stream has no HEAD.
-	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
-	// LoadStreamTxs returns every transaction file of the stream.
-	LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error)
-}
-
-// StreamScanner is an optional store capability: read every stream (or only
-// the streams changed since a commit) in a single pass over one snapshot of
-// main. VerifyService uses it when the store passed as ReadStore (or
-// StreamLister) implements it; other stores are read stream by stream with
-// ListDocStreams + LoadStreamHead + LoadStreamTxs, which cannot verify
-// incrementally.
-type StreamScanner interface {
+// Store is what a verify reads and records through: a single pass over one
+// snapshot of main that reads every stream (or only the streams changed
+// since a commit), and the refs that record the last verified commit
+// (refs/ledgerdb/*).
+type Store interface {
 	// ScanStreams calls fn once per stream, in any order, and returns what
 	// it scanned. fn runs while the store holds the repository handle and
 	// must not call back into the store; it may block (VerifyService hands
 	// streams to a worker pool through it). fn's error ends the scan and is
 	// returned as it is.
 	ScanStreams(ctx context.Context, opts ScanOptions, fn func(StreamData) error) (ScanResult, error)
+	// ReadLedgerRef returns the commit a refs/ledgerdb/* ref points to, or ""
+	// when it does not exist.
+	ReadLedgerRef(ctx context.Context, name string) (string, error)
+	// UpdateLedgerRef moves the ref from expected ("" = must not exist) to
+	// next. It returns false without error when another writer moved it
+	// first.
+	UpdateLedgerRef(ctx context.Context, name, expected, next string) (bool, error)
 }
 
 // ScanOptions selects the streams a scan delivers.
@@ -76,45 +62,19 @@ type StreamData struct {
 	// HeadHash is the content hash of the tx HEAD points to; empty when the
 	// stream has no HEAD.
 	HeadHash string
-	// HeadErr is why HEAD could not be read; it becomes an IssueHeadRead.
+	// HeadErr is why HEAD could not be read; it becomes a
+	// chain.IssueHeadRead.
 	HeadErr error
 	// Txs are the transaction files of the stream.
-	Txs []doc.TxBlob
-	// TxsErr is why they could not be read; it becomes an IssueTxRead.
+	Txs []chain.TxBlob
+	// TxsErr is why they could not be read; it becomes a chain.IssueTxRead.
 	TxsErr error
 	// State is the tx the state/ HEAD points to; nil when the document has no
 	// state entry or the scan did not include state.
-	State *doc.TxBlob
+	State *chain.TxBlob
 	// StateErr is why the state entry could not be read; a deep verify
-	// reports it as an IssueStateMismatch.
+	// reports it as a chain.IssueStateMismatch.
 	StateErr error
-}
-
-// RefStore is an optional store capability that persists the last verified
-// commit (refs/ledgerdb/*), required by incremental verification.
-type RefStore interface {
-	// ReadLedgerRef returns the commit a refs/ledgerdb/* ref points to, or ""
-	// when it does not exist.
-	ReadLedgerRef(ctx context.Context, name string) (string, error)
-	// UpdateLedgerRef moves the ref from expected ("" = must not exist) to
-	// next. It returns false without error when another writer moved it first.
-	UpdateLedgerRef(ctx context.Context, name, expected, next string) (bool, error)
-}
-
-// Decoder turns stored transaction bytes (TxV3) back into a transaction.
-type Decoder interface {
-	Decode(data []byte) (domain.Transaction, error)
-}
-
-// Hasher returns the content hash that links a transaction to its parent
-// (hex SHA-256).
-type Hasher interface {
-	SumHex(data []byte) string
-}
-
-// Patcher applies a JSON patch to a document; only a deep verify uses it.
-type Patcher interface {
-	Apply(ctx context.Context, doc, patch []byte) ([]byte, error)
 }
 
 // Verification modes reported in VerifyResult.Mode. They are values of the
@@ -143,7 +103,11 @@ var (
 	// The CLI reports it as a usage error; an incremental verify recovers
 	// from it by verifying everything.
 	ErrBaseCommitNotFound = errors.New("base commit not found")
-	// ErrIncrementalUnsupported reports a store without StreamScanner/RefStore.
+	// ErrIncrementalUnsupported reports a store that cannot select the
+	// streams changed since a commit, or keep the verified refs, returned as
+	// it is or wrapped by Verify. No production store returns it: the git
+	// store scans and keeps refs. It stays because the tests' adapter of a
+	// plain store returns it, and TestVerifyOptionValidation pins it.
 	ErrIncrementalUnsupported = errors.New("store does not support incremental verification")
 	// ErrConflictingOptions reports Incremental combined with Since.
 	ErrConflictingOptions = errors.New("incremental and since cannot be combined")
@@ -175,8 +139,11 @@ type VerifyResult struct {
 	// Valid is the number of streams without issue.
 	Valid int
 	// Issues lists the issues found, ordered by stream path; the issues of
-	// one stream keep the order of the checks.
-	Issues []Issue
+	// one stream keep the order of the checks. A stream gets at most one of
+	// the codes chain.IssueHeadRead to chain.IssueChain, the first that
+	// applies in that order, and then nothing else; chain.IssueOrphanTx,
+	// chain.IssueRehydrate and chain.IssueStateMismatch add up.
+	Issues []chain.Issue
 	// Mode is ModeFull, ModeIncremental or ModeSince.
 	Mode string
 	// BaseCommit is the commit changes were computed from (empty for a full
@@ -189,46 +156,3 @@ type VerifyResult struct {
 	// RefUpdated reports that VerifiedRef was moved to Commit by this run.
 	RefUpdated bool
 }
-
-// Issue reports one problem of one stream; the verify goes on with the next
-// stream.
-type Issue struct {
-	// StreamPath is the path of the stream.
-	StreamPath string
-	// Code is one of the Issue* constants.
-	Code string
-	// Message is the text of the cause, as the CLI prints it.
-	Message string
-}
-
-// Issue codes, one per way a stream can fail verification. They are values
-// of the output of `integrity verify` and of a failed restore, so they never
-// change. A stream gets at most one of the codes up to IssueChain, the first
-// that applies in this order, and then nothing else; IssueOrphanTx,
-// IssueRehydrate and IssueStateMismatch add up.
-const (
-	// IssueHeadRead: the stream's HEAD could not be read.
-	IssueHeadRead = "head_read"
-	// IssueHeadMissing: the stream has no HEAD ("HEAD not found").
-	IssueHeadMissing = "head_missing"
-	// IssueTxRead: the stream's transaction files could not be read.
-	IssueTxRead = "tx_read"
-	// IssueTxMissing: HEAD exists but the stream holds no transaction file
-	// ("no tx blobs found").
-	IssueTxMissing = "tx_missing"
-	// IssueTxDecode: a transaction file does not decode.
-	IssueTxDecode = "tx_decode"
-	// IssueTxInvalid: a transaction decodes but fails validation.
-	IssueTxInvalid = "tx_invalid"
-	// IssueChain: the transactions do not link from HEAD back to a root: two
-	// files with one content, a cycle, or a missing parent (or HEAD target).
-	IssueChain = "chain_invalid"
-	// IssueOrphanTx: transactions the chain from HEAD does not reach ("<n>
-	// orphan tx(s)").
-	IssueOrphanTx = "orphan_tx"
-	// IssueRehydrate: deep only; a patch of the chain does not apply.
-	IssueRehydrate = "rehydrate_failed"
-	// IssueStateMismatch: deep only; the state/ entry cannot be read, or does
-	// not hold the document rebuilt from the stream.
-	IssueStateMismatch = "state_mismatch"
-)

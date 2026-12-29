@@ -6,36 +6,32 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // Service decodes stored transaction blobs for `ledgerdb inspect blob`.
 //
 // Invariants: built by NewService; it holds the repository path it is bound
-// to, which the driver resolved, and its three ports, the reader bound to
-// the same repository; nothing else.
+// to, which the driver resolved, its reader, bound to the same repository,
+// and the decoder and hasher of its codecs; nothing else.
 // Concurrency: safe for concurrent use when its ports are; it adds no lock.
 type Service struct {
 	repoPath string
 	reader   BlobReader
-	decoder  Decoder
-	hasher   Hasher
+	decoder  chain.Decoder
+	hasher   chain.Hasher
 }
 
 // NewService returns a Service bound to the repository at repoPath, over
-// the given ports.
+// reader and the codecs (decoder, hasher).
 //
-// Requires: reader, decoder and hasher are not nil; they are not checked
-// here, so a nil port panics at the first call that needs it. reader is
-// bound to the repository at repoPath.
+// Requires: reader, codecs.Decoder and codecs.Hasher are not nil; they are
+// not checked here, so a nil port panics at the first call that needs it.
+// reader is bound to the repository at repoPath.
 // Concurrency: safe from any goroutine.
-func NewService(repoPath string, reader BlobReader, decoder Decoder, hasher Hasher) *Service {
-	return &Service{
-		repoPath: repoPath,
-		reader:   reader,
-		decoder:  decoder,
-		hasher:   hasher,
-	}
+func NewService(repoPath string, reader BlobReader, codecs chain.Codecs) *Service {
+	return &Service{repoPath: repoPath, reader: reader, decoder: codecs.Decoder, hasher: codecs.Hasher}
 }
 
 // InspectBlob reads the blob objectHash names in the repository the service

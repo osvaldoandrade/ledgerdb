@@ -13,7 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -149,7 +149,7 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 		t.Fatalf("encode: %v", err)
 	}
 	base = mainCommit(t, a.repo)
-	if _, err := a.store.PutTx(a.ctx, doc.TxWrite{
+	if _, err := a.store.PutTx(a.ctx, chain.TxWrite{
 		StreamPath: dummy, TxBytes: dummyBytes, TxHash: hashBytes(dummyBytes), Tx: dummyTx,
 		StatePath: domain.StatePath(domain.StreamLayoutSharded, "users", "b"), StateTxBytes: staleBytes, StateTxHash: hashBytes(staleBytes), StateTx: stale,
 	}); err != nil {
@@ -196,7 +196,7 @@ func TestScanStreamsUnknownBaseAndEmptyRepo(t *testing.T) {
 // TestScanStreamsReportsDanglingHead checks that a scan reports damaged
 // streams in their StreamData instead of failing: a HEAD that names a
 // missing tx file sets HeadErr (the tx files are still read), a stream
-// without tx/ sets TxsErr to doc.ErrDocNotFound, and a collection named
+// without tx/ sets TxsErr to domain.ErrDocNotFound, and a collection named
 // DOC_* is not taken for a stream, while the streams inside it are found.
 func TestScanStreamsReportsDanglingHead(t *testing.T) {
 	t.Parallel()
@@ -219,7 +219,7 @@ func TestScanStreamsReportsDanglingHead(t *testing.T) {
 	if broken.HeadErr == nil || !strings.Contains(broken.HeadErr.Error(), "stream tx missing") || len(broken.Txs) != 1 {
 		t.Fatalf("expected a dangling HEAD error, got %+v", broken)
 	}
-	if noTx := got["documents/c2/DOC_b"]; !errors.Is(noTx.TxsErr, doc.ErrDocNotFound) {
+	if noTx := got["documents/c2/DOC_b"]; !errors.Is(noTx.TxsErr, domain.ErrDocNotFound) {
 		t.Fatalf("a stream without tx/ must report it, got %+v", noTx)
 	}
 	if _, ok := got["documents/DOC_col"]; ok {

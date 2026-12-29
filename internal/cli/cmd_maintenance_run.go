@@ -84,7 +84,7 @@ A failing fsck exits with code 4 after printing the result.`,
 // objectStatsOutput is the object counts of a repository in the JSON of
 // maintenance run (before and after) and of doctor.
 //
-// Invariants: converted from maintenanceapp.ObjectStats, whose fields it has
+// Invariants: converted from domain.ObjectStats, whose fields it has
 // in their order.
 type objectStatsOutput struct {
 	LooseObjects int64 `json:"loose_objects"`
@@ -202,7 +202,7 @@ func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResu
 
 	ui := newRenderer(out, false)
 	status := ui.ok(result.Status)
-	if result.Status != maintenanceapp.RunOK {
+	if result.Status != domain.MaintenanceOK {
 		status = ui.err(result.Status)
 	}
 	if _, err := fmt.Fprintf(out, "%s %s (%s) in %s\n", ui.key("Maintenance"), status, result.Strategy,

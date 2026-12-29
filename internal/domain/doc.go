@@ -7,8 +7,8 @@
 // status.go); the names LedgerDB gives to files and collections (storage.go,
 // names.go); what a collection declares besides its schema (index.go,
 // collection_policy.go); the user-facing contracts of synchronisation and
-// durability (sync.go, durability.go); and the errors callers classify
-// (errors.go, tx.go).
+// durability (sync.go, durability.go); what maintenance counts and records
+// (maintenance.go); and the errors callers classify (errors.go, tx.go).
 //
 // Invariants: the package imports only the standard library and does no
 // I/O, so every function is a pure function of its arguments. Many values

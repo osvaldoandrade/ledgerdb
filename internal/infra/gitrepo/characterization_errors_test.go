@@ -12,12 +12,12 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/storage"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -48,7 +48,7 @@ func charStoreCalls() []charCall {
 		{"LoadHeadTx", func(p string) error { _, err := NewStore(p).LoadHeadTx(ctx, stream); return err }},
 		{"LoadStreamTxs", func(p string) error { _, err := NewStore(p).LoadStreamTxs(ctx, stream); return err }},
 		{"WalkStreamTxs", func(p string) error {
-			return NewStore(p).WalkStreamTxs(ctx, stream, doc.WalkOptions{}, func(doc.TxBlob) (bool, error) { return false, nil })
+			return NewStore(p).WalkStreamTxs(ctx, stream, chain.WalkOptions{}, func(chain.TxBlob) (bool, error) { return false, nil })
 		}},
 		{"ListDocStreams", func(p string) error { _, err := NewStore(p).ListDocStreams(ctx); return err }},
 		{"ScanStreams", func(p string) error {
@@ -56,7 +56,7 @@ func charStoreCalls() []charCall {
 			return err
 		}},
 		{"PutTx", func(p string) error {
-			_, err := NewStore(p).PutTx(ctx, doc.TxWrite{StreamPath: stream, TxBytes: []byte("tx"), Tx: domain.Transaction{TxID: "01CHAR", Timestamp: 1, Op: domain.TxOpPut}})
+			_, err := NewStore(p).PutTx(ctx, chain.TxWrite{StreamPath: stream, TxBytes: []byte("tx"), Tx: domain.Transaction{TxID: "01CHAR", Timestamp: 1, Op: domain.TxOpPut}})
 			return err
 		}},
 		{"LoadStatus", func(p string) error { _, err := NewStore(p).LoadStatus(ctx); return err }},
@@ -120,7 +120,7 @@ func charGitDirCalls() []charCall {
 			return err
 		}},
 		{"Maintainer.ReadRecord", func(p string) error { _, _, err := testRuntime.NewMaintainer(p).ReadRecord(ctx); return err }},
-		{"Maintainer.WriteRecord", func(p string) error { return testRuntime.NewMaintainer(p).WriteRecord(ctx, maintenanceapp.Record{}) }},
+		{"Maintainer.WriteRecord", func(p string) error { return testRuntime.NewMaintainer(p).WriteRecord(ctx, domain.MaintenanceRecord{}) }},
 		{"Inspector.Inspect", func(p string) error { _, err := testRuntime.NewInspector(p).Inspect(ctx); return err }},
 		{"Inspector.Remote", func(p string) error { _, err := testRuntime.NewInspector(p).Remote(ctx, ""); return err }},
 	}
@@ -208,7 +208,7 @@ func TestCharacterizationMissingRepositoryErrors(t *testing.T) {
 // commits "read main ref: reference not found".
 func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 	ctx := context.Background()
-	plan, options := dr.TruncatePlan{}, dr.TruncateOptions{Yes: true}
+	plan, options := truncateapp.TruncatePlan{}, truncateapp.TruncateOptions{Yes: true}
 
 	notARepository := t.TempDir()
 	_, err := NewStore(notARepository).Truncate(ctx, plan, options)
@@ -245,33 +245,33 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 // TestCharacterizationMissingDocumentErrors pins how the store answers for
 // what is not there, in a repository without commits and in one that has
 // other documents: the head hash of a missing stream is "" without error,
-// reading it is doc.ErrDocNotFound itself (not wrapped), listing is empty,
+// reading it is domain.ErrDocNotFound itself (not wrapped), listing is empty,
 // and each lookup of an object or a commit that does not exist has its own
 // sentinel and text.
 //
 // Callers tell "no such document" from a failure by these: the put service
 // creates the document on an empty head hash, and the CLI maps
-// doc.ErrDocNotFound to an exit code of its own. A refactor must not wrap,
+// domain.ErrDocNotFound to an exit code of its own. A refactor must not wrap,
 // reword or swap them.
 func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	const absent = "documents/users/DOC_absent"
-	visitNothing := func(doc.TxBlob) (bool, error) { return false, nil }
+	visitNothing := func(chain.TxBlob) (bool, error) { return false, nil }
 
 	check := func(t *testing.T, store *Store) {
 		t.Helper()
 		if head, err := store.LoadStreamHead(ctx, absent); err != nil || head != "" {
 			t.Errorf("LoadStreamHead = %q, %v; want \"\" and no error", head, err)
 		}
-		if blob, err := store.LoadHeadTx(ctx, absent); err != doc.ErrDocNotFound || blob.Path != "" || blob.Bytes != nil {
-			t.Errorf("LoadHeadTx = %+v, %v; want doc.ErrDocNotFound itself", blob, err)
+		if blob, err := store.LoadHeadTx(ctx, absent); err != domain.ErrDocNotFound || blob.Path != "" || blob.Bytes != nil {
+			t.Errorf("LoadHeadTx = %+v, %v; want domain.ErrDocNotFound itself", blob, err)
 		}
-		if blobs, err := store.LoadStreamTxs(ctx, absent); err != doc.ErrDocNotFound || blobs != nil {
-			t.Errorf("LoadStreamTxs = %v, %v; want doc.ErrDocNotFound itself", blobs, err)
+		if blobs, err := store.LoadStreamTxs(ctx, absent); err != domain.ErrDocNotFound || blobs != nil {
+			t.Errorf("LoadStreamTxs = %v, %v; want domain.ErrDocNotFound itself", blobs, err)
 		}
-		if err := store.WalkStreamTxs(ctx, absent, doc.WalkOptions{}, visitNothing); err != doc.ErrDocNotFound {
-			t.Errorf("WalkStreamTxs: %v; want doc.ErrDocNotFound itself", err)
+		if err := store.WalkStreamTxs(ctx, absent, chain.WalkOptions{}, visitNothing); err != domain.ErrDocNotFound {
+			t.Errorf("WalkStreamTxs: %v; want domain.ErrDocNotFound itself", err)
 		}
 	}
 
@@ -310,7 +310,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 		main := charReadMain(t, repo)
 		check(t, store)
 
-		if err := store.WalkStreamTxs(ctx, absent, doc.WalkOptions{From: "../escape"}, visitNothing); err == nil || err.Error() != `invalid walk start "../escape"` {
+		if err := store.WalkStreamTxs(ctx, absent, chain.WalkOptions{From: "../escape"}, visitNothing); err == nil || err.Error() != `invalid walk start "../escape"` {
 			t.Errorf("WalkStreamTxs from a name with a slash: %v", err)
 		}
 		if _, err := store.ReadBlob(ctx, "not-a-hash"); err != inspectapp.ErrInvalidHash {
@@ -357,9 +357,9 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 //
 //   - HEAD names a file that is not there: LoadStreamHead and WalkStreamTxs
 //     fail with "stream tx missing at <path>", while LoadHeadTx says
-//     doc.ErrDocNotFound, as if there were no document.
+//     domain.ErrDocNotFound, as if there were no document.
 //   - HEAD is empty: LoadStreamHead returns "" (no document yet), LoadHeadTx
-//     and WalkStreamTxs say doc.ErrDocNotFound; a write then proceeds as for
+//     and WalkStreamTxs say domain.ErrDocNotFound; a write then proceeds as for
 //     a new stream.
 //
 // Both are on the read path every command uses.
@@ -374,17 +374,17 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 		blank + "/HEAD":             []byte(" \n"),
 		blank + "/tx/1_put.txpb":    []byte("a tx HEAD does not name"),
 	})
-	visitNothing := func(doc.TxBlob) (bool, error) { return false, nil }
+	visitNothing := func(chain.TxBlob) (bool, error) { return false, nil }
 	const missing = "stream tx missing at " + dangling + "/tx/9_put.txpb"
 
 	if head, err := store.LoadStreamHead(ctx, dangling); head != "" || err == nil || err.Error() != missing {
 		t.Errorf("LoadStreamHead of a dangling HEAD = %q, %v; want the error %q", head, err, missing)
 	}
-	if err := store.WalkStreamTxs(ctx, dangling, doc.WalkOptions{}, visitNothing); err == nil || err.Error() != missing {
+	if err := store.WalkStreamTxs(ctx, dangling, chain.WalkOptions{}, visitNothing); err == nil || err.Error() != missing {
 		t.Errorf("WalkStreamTxs of a dangling HEAD: %v; want the error %q", err, missing)
 	}
-	if _, err := store.LoadHeadTx(ctx, dangling); err != doc.ErrDocNotFound {
-		t.Errorf("LoadHeadTx of a dangling HEAD: %v; want doc.ErrDocNotFound itself", err)
+	if _, err := store.LoadHeadTx(ctx, dangling); err != domain.ErrDocNotFound {
+		t.Errorf("LoadHeadTx of a dangling HEAD: %v; want domain.ErrDocNotFound itself", err)
 	}
 	// The files of tx/ are still listed, whatever HEAD says.
 	if blobs, err := store.LoadStreamTxs(ctx, dangling); err != nil || len(blobs) != 1 || blobs[0].Path != dangling+"/tx/1_put.txpb" {
@@ -394,11 +394,11 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 	if head, err := store.LoadStreamHead(ctx, blank); head != "" || err != nil {
 		t.Errorf("LoadStreamHead of an empty HEAD = %q, %v; want \"\" and no error", head, err)
 	}
-	if _, err := store.LoadHeadTx(ctx, blank); err != doc.ErrDocNotFound {
-		t.Errorf("LoadHeadTx of an empty HEAD: %v; want doc.ErrDocNotFound itself", err)
+	if _, err := store.LoadHeadTx(ctx, blank); err != domain.ErrDocNotFound {
+		t.Errorf("LoadHeadTx of an empty HEAD: %v; want domain.ErrDocNotFound itself", err)
 	}
-	if err := store.WalkStreamTxs(ctx, blank, doc.WalkOptions{}, visitNothing); err != doc.ErrDocNotFound {
-		t.Errorf("WalkStreamTxs of an empty HEAD: %v; want doc.ErrDocNotFound itself", err)
+	if err := store.WalkStreamTxs(ctx, blank, chain.WalkOptions{}, visitNothing); err != domain.ErrDocNotFound {
+		t.Errorf("WalkStreamTxs of an empty HEAD: %v; want domain.ErrDocNotFound itself", err)
 	}
 }
 
@@ -442,8 +442,8 @@ func TestCharacterizationTornMainRef(t *testing.T) {
 	if head, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
 		t.Errorf("LoadStreamHead with an empty main = %q, %v; want \"\" and no error", head, err)
 	}
-	if _, err := store.LoadHeadTx(ctx, stream); err != doc.ErrDocNotFound {
-		t.Errorf("LoadHeadTx with an empty main: %v; want doc.ErrDocNotFound itself", err)
+	if _, err := store.LoadHeadTx(ctx, stream); err != domain.ErrDocNotFound {
+		t.Errorf("LoadHeadTx with an empty main: %v; want domain.ErrDocNotFound itself", err)
 	}
 	if streams, err := store.ListDocStreams(ctx); err != nil || streams != nil {
 		t.Errorf("ListDocStreams with an empty main = %v, %v; want nil", streams, err)
@@ -475,8 +475,9 @@ func TestCharacterizationTornMainRef(t *testing.T) {
 // lost: to a change of the document (the stream head is not what the writer
 // built on) and to contention on refs/heads/main.
 //
-//   - A stale parent hash, in append mode, and a stale expected stream head,
-//     in any mode, return domain.ErrHeadChanged itself, "stream head changed".
+//   - A stale parent hash, in a write of the append mode, and a stale
+//     expected stream head, in a write of any mode, return
+//     domain.ErrHeadChanged itself, "stream head changed".
 //   - A ref lock that is never released exhausts the retries and returns an
 //     error that matches both domain.ErrHeadChanged and go-git's
 //     storage.ErrReferenceHasChanged, with this exact text: existing clients
@@ -496,7 +497,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	main, packs := charReadMain(t, repo).hash, charPacks(t, repo)
-	update := func(parent string) doc.TxWrite {
+	update := func(parent string) chain.TxWrite {
 		tx := putTxDoc("a", 2)
 		tx.ParentHash = parent
 		return buildTxWrite(t, stream, tx)
@@ -508,13 +509,13 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 		t.Errorf("PutTx with a stale parent hash: %v; want domain.ErrHeadChanged itself", err)
 	}
 	stale := update(head)
-	stale.ExpectedStreamHead = doc.ExpectNoStream
+	stale.ExpectedStreamHead = chain.ExpectNoStream
 	if _, err := store.PutTx(ctx, stale); err != domain.ErrHeadChanged {
 		t.Errorf("PutTx expecting no stream: %v; want domain.ErrHeadChanged itself", err)
 	}
 	stale.ExpectedStreamHead = strings.Repeat("0", 64)
-	amend := testRuntime.NewStore(repo, StoreOptions{HistoryMode: domain.HistoryModeAmend})
-	if _, err := amend.PutTx(ctx, stale); err != domain.ErrHeadChanged {
+	stale.HistoryMode = domain.HistoryModeAmend
+	if _, err := store.PutTx(ctx, stale); err != domain.ErrHeadChanged {
 		t.Errorf("PutTx in amend mode with a stale expected head: %v; want domain.ErrHeadChanged itself", err)
 	}
 
@@ -599,7 +600,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	if _, err := maintainer.LockExclusive(ctx, 20*time.Millisecond); err != domain.ErrRepoBusy {
 		t.Errorf("Maintainer.LockExclusive during a write: %v; want domain.ErrRepoBusy itself", err)
 	}
-	service := maintenanceapp.NewRunService(repo, maintainer, nil, &charTickingClock{step: time.Second})
+	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: maintainer, Clock: &charTickingClock{step: time.Second}})
 	_, err = service.Run(ctx, maintenanceapp.RunOptions{LockTimeout: 20 * time.Millisecond})
 	if !errors.Is(err, domain.ErrRepoBusy) || err.Error() != "lock repository for maintenance: "+busy {
 		t.Errorf("maintenance run during a write: %v", err)
@@ -678,8 +679,8 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 //     domain.ErrInvalidConflictPolicy, before the repository is looked at.
 //   - A name outside refs/ledgerdb/, or an id that is not one, is refused by
 //     the ledger refs.
-//   - An unknown history mode is not an error: the store writes as in append
-//     mode.
+//   - An unknown history mode of a write is not an error: the store writes
+//     it as in append mode.
 func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -733,12 +734,12 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	}
 	charEqualStrings(t, "refs after the refused updates", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + main})
 
-	lenient := testRuntime.NewStore(repo, StoreOptions{HistoryMode: "rewrite"})
-	tx := putTxDoc("b", 7)
-	if _, err := lenient.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil {
+	lenient := buildTxWrite(t, stream, putTxDoc("b", 7))
+	lenient.HistoryMode = "rewrite"
+	if _, err := store.PutTx(ctx, lenient); err != nil {
 		t.Fatalf("PutTx with an unknown history mode: %v", err)
 	}
-	if blob, err := lenient.LoadHeadTx(ctx, stream); err != nil || blob.Path != stream+"/tx/7_put.txpb" {
+	if blob, err := store.LoadHeadTx(ctx, stream); err != nil || blob.Path != stream+"/tx/7_put.txpb" {
 		t.Errorf("an unknown history mode wrote %q (%v); want the append-mode name tx/7_put.txpb", blob.Path, err)
 	}
 	if parents := charReadMain(t, repo).commit.ParentHashes; len(parents) != 1 || parents[0].String() != main {

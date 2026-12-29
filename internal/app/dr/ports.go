@@ -4,24 +4,22 @@ import (
 	"context"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// The ports of the three services. The git adapter (internal/infra/gitrepo)
-// implements the bundle, stream and truncate ports, internal/infra the
-// codecs, the sidecar snapshot and the file side, internal/platform the
-// clock, and a verify use case of internal/app/integrity, through
-// IntegrityVerifierFunc, the verifier. An implementation must be safe for
-// the concurrent use its caller makes of the service.
+// The ports of the two services. The git adapter (internal/infra/gitrepo)
+// implements the bundle ports, internal/infra the sidecar snapshot and the
+// file side, internal/platform the clock, and a verify use case of
+// internal/app/integrity, through IntegrityVerifierFunc, the verifier. An
+// implementation must be safe for the concurrent use its caller makes of
+// the service.
 //
-// The ports of BackupService and TruncateService are bound to the
-// repository the service is bound to (the composition root builds both from
-// the one path the driver resolved), so none of their methods takes a
-// repository path. The ports of RestoreService take the path of the
-// target: a restore creates the repository it writes, at a path each call
-// decides, so nothing can be bound to it beforehand.
+// The ports of BackupService are bound to the repository the service is
+// bound to (the composition root builds both from the one path the driver
+// resolved), so none of their methods takes a repository path. The ports of
+// RestoreService take the path of the target: a restore creates the
+// repository it writes, at a path each call decides, so nothing can be bound
+// to it beforehand.
 
 // Bundler writes the git side of a backup.
 type Bundler interface {
@@ -32,21 +30,17 @@ type Bundler interface {
 }
 
 // BundleRestorer restores the git side of a backup into a fresh bare
-// repository.
+// repository, and forgets a repository a failed restore removed.
 type BundleRestorer interface {
 	// RestoreBundle initialises a bare repository at repoPath, the restore
 	// target, which is absent or an empty directory, and pulls every ref
 	// from bundlePath into it. It may leave a partial repository behind when
 	// it fails: Restore then undoes the target.
 	RestoreBundle(ctx context.Context, bundlePath, repoPath string) error
-}
-
-// RepoForgetter is implemented by restorers that keep process-wide state per
-// repository path (cached git handles). Restore calls ForgetRepo after it
-// deletes a repository it created, so a long-lived process (serve, SDK) never
-// reuses a handle for a directory that no longer exists.
-type RepoForgetter interface {
-	// ForgetRepo drops what the restorer keeps for repoPath; it cannot fail.
+	// ForgetRepo drops what the restorer keeps for repoPath (the git adapter
+	// caches repository handles per path), so a long-lived process (serve,
+	// SDK) never reuses a handle for a directory that no longer exists. It
+	// cannot fail; a restorer that keeps nothing does nothing.
 	ForgetRepo(repoPath string)
 }
 
@@ -98,43 +92,29 @@ type Clock interface {
 	Now() time.Time
 }
 
-// TruncateStreamLister enumerates the document streams a truncate plans for.
-type TruncateStreamLister interface {
-	// ListDocStreams returns the path of every document stream on the main
-	// branch of the repository the lister is bound to (e.g.
-	// "documents/users/DOC_<hash>").
-	ListDocStreams(ctx context.Context) ([]string, error)
+// BackupPorts are the ports of a BackupService, bound to its repository: the
+// bundler of the git side, the snapshotter of the sidecar, the file side and
+// the clock that dates the archive.
+//
+// Why named fields: four ports of one constructor read better by name.
+type BackupPorts struct {
+	Bundler Bundler
+	// Snapshotter may be nil when sidecar backups are not needed; requesting
+	// one then fails.
+	Snapshotter SidecarSnapshotter
+	Files       BackupFiles
+	Clock       Clock
 }
 
-// TruncateReadStore reads the transactions of a stream of the repository it
-// is bound to.
-type TruncateReadStore interface {
-	// LoadStreamHead returns the content hash of the transaction the stream's
-	// HEAD names, or "" when the stream has no HEAD.
-	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
-	// LoadStreamTxs returns every transaction file of the stream.
-	LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error)
-}
-
-// TruncateDecoder turns stored transaction bytes (TxV3) back into a
-// transaction.
-type TruncateDecoder interface {
-	Decode(data []byte) (domain.Transaction, error)
-}
-
-// TruncateHasher returns the content hash that links a transaction to its
-// parent (hex SHA-256).
-type TruncateHasher interface {
-	SumHex(data []byte) string
-}
-
-// TruncateExecutor records a truncate plan.
-type TruncateExecutor interface {
-	// Truncate records plan for the repository the executor is bound to and
-	// says where. It must not remove data: it keeps a safety branch at the
-	// current main and records the plan on a separate branch, leaving main
-	// and its history untouched.
-	Truncate(ctx context.Context, plan TruncatePlan, opts TruncateOptions) (TruncateExecution, error)
+// RestorePorts are the ports of a RestoreService: each takes the path of
+// the target a call decides.
+//
+// Why named fields: four ports of one constructor read better by name.
+type RestorePorts struct {
+	Restorer BundleRestorer
+	Verifier IntegrityVerifier
+	Files    RestoreFiles
+	Clock    Clock
 }
 
 // The file side of backup and restore. These ports carry what the use cases

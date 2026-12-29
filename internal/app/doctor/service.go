@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -218,7 +217,7 @@ type Report struct {
 	Main     MainFacts
 	Manifest ManifestFacts
 	Format   FormatFacts
-	Objects  maintenance.ObjectStats
+	Objects  domain.ObjectStats
 	// StaleLocks are the lock files at least StaleLockAge old, sorted by
 	// path; never nil.
 	StaleLocks []LockFile
@@ -228,7 +227,7 @@ type Report struct {
 	Sidecar *SidecarFacts
 	// Maintenance is the inspector's record itself, nil when maintenance
 	// never ran.
-	Maintenance *maintenance.Record
+	Maintenance *domain.MaintenanceRecord
 	// MaintenanceError is set when the maintenance record is unreadable.
 	MaintenanceError string
 }
@@ -244,13 +243,13 @@ type Service struct {
 	clock     Clock
 }
 
-// NewService builds a Service bound to the repository at repoPath, over an
-// inspector bound to the same repository. A blank repoPath is kept as it is
-// and refused by Diagnose. sidecar may be nil when Options.DBPath is never
-// set (the sidecar check then warns that no probe is configured); Diagnose
-// fails without inspector or clock.
-func NewService(repoPath string, inspector RepoInspector, sidecar SidecarProbe, clock Clock) *Service {
-	return &Service{repoPath: repoPath, inspector: inspector, sidecar: sidecar, clock: clock}
+// NewService builds a Service bound to the repository at repoPath, over
+// ports whose inspector is bound to the same repository. A blank repoPath is
+// kept as it is and refused by Diagnose. ports.Sidecar may be nil when
+// Options.DBPath is never set (the sidecar check then warns that no probe is
+// configured); Diagnose fails without ports.Inspector or ports.Clock.
+func NewService(repoPath string, ports Ports) *Service {
+	return &Service{repoPath: repoPath, inspector: ports.Inspector, sidecar: ports.Sidecar, clock: ports.Clock}
 }
 
 // Diagnose inspects the repository the service is bound to and grades what
@@ -262,7 +261,9 @@ func NewService(repoPath string, inspector RepoInspector, sidecar SidecarProbe, 
 // DetectFormat or Remote port that fails (its message is kept in the facts);
 // the report's status is the worst status of its checks.
 // Errors: domain.ErrRepoPathRequired for a blank bound path, then "doctor:
-// missing dependencies", then "inspect repository: <cause>" wrapping the
+// missing dependencies" (no composition root builds a service without its
+// ports: the characterization tests pin this error), then "inspect
+// repository: <cause>" wrapping the
 // inspector's error when the repository cannot be inspected at all; each
 // with a zero report and no later port called.
 // Concurrency: see Service. The ports only read, so a diagnosis may run
@@ -490,6 +491,8 @@ func checkRemote(remote RemoteFacts, amend bool) Check {
 // Time: O(c), plus the probe | Space: O(1), with c as in Diagnose.
 func (s *Service) diagnoseSidecar(ctx context.Context, dbPath string, report Report) (SidecarFacts, Check) {
 	facts := SidecarFacts{Path: dbPath, BehindCommits: -1}
+	// No composition root builds a service without a probe; the
+	// characterization tests pin this check.
 	if s.sidecar == nil {
 		facts.Error = "sidecar probe not configured"
 		return facts, Check{CheckSidecar, StatusWarn, facts.Error}
@@ -564,7 +567,7 @@ func amendMode(report Report) bool {
 // checkMaintenance grades the last maintenance record: an unreadable record
 // or a failed run (any status but "ok") warns. Times are printed in UTC with
 // second precision, whatever the zone of the record.
-func checkMaintenance(record *maintenance.Record, readErr string) Check {
+func checkMaintenance(record *domain.MaintenanceRecord, readErr string) Check {
 	switch {
 	case readErr != "":
 		return Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: " + readErr}
@@ -572,7 +575,7 @@ func checkMaintenance(record *maintenance.Record, readErr string) Check {
 		return Check{CheckMaintenance, StatusOK, "maintenance never ran"}
 	}
 	finished := record.FinishedAt.UTC().Format(time.RFC3339)
-	if record.Status != maintenance.RunOK {
+	if record.Status != domain.MaintenanceOK {
 		return Check{CheckMaintenance, StatusWarn, "last maintenance run failed at " + finished + ": " + record.Error}
 	}
 	return Check{CheckMaintenance, StatusOK, fmt.Sprintf("last maintenance run at %s (%s): %d -> %d loose objects",

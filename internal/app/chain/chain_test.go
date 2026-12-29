@@ -1,11 +1,12 @@
 // Package chain_test tests package chain through its exported API alone, the
-// way the doc, maintenance, integrity and dr use cases call it: chains linked
-// by Index and Follow, loaded by Load (lazily, and through its fallback to a
-// full read) and replayed by Rehydrate and Replay. The streams are real TxV3
-// transactions linked by SHA-256 (testStream), or fake blobs whose links a
-// test chooses (mapCodec), to build what real hashes cannot, such as a
-// cycle. The tests live outside the package so that they can only do what a
-// caller can.
+// way the doc, maintenance, integrity and truncate use cases call it: chains
+// linked by Index and Follow, loaded by Load (lazily, and through its
+// fallback to a full read) and replayed by Rehydrate and Replay; the source
+// NewStreamSource builds over a store (stream_test.go); and the issues those
+// use cases report (issue_test.go). The streams are real TxV3 transactions
+// linked by SHA-256 (testStream), or fake blobs whose links a test chooses
+// (mapCodec), to build what real hashes cannot, such as a cycle. The tests
+// live outside the package so that they can only do what a caller can.
 package chain_test
 
 import (

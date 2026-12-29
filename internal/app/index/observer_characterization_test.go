@@ -83,8 +83,8 @@ func TestCharCombinedObserverNotifiesInOrder(t *testing.T) {
 }
 
 // TestCharNewCombinedObserverSmallInputs pins what the constructor returns
-// when there is nothing to combine: nil for no observers (the caller then
-// skips SetObserver), and the observer itself, not a wrapper, when exactly
+// when there is nothing to combine: nil for no observers (the service is
+// built without one), and the observer itself, not a wrapper, when exactly
 // one is left after dropping nils. It also pins the trap the watch command
 // documents: only untyped nils are dropped, so a nil pointer stored in the
 // interface, such as a nil *telemetry.AuditLogger, is kept and returned; for

@@ -1,6 +1,9 @@
 package domain
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // TxOp is the operation a transaction applies to its document.
 //
@@ -25,7 +28,11 @@ const (
 
 // The errors of Transaction.Validate, one per rule. Validate returns them
 // unwrapped; the CLI prints their texts and maps them to its invalid-input
-// exit code.
+// exit code. The document use cases return three of them, unwrapped too, for
+// a caller's argument that breaks the same rule: ErrCollectionRequired for a
+// blank collection, ErrDocIDRequired for a blank document id and
+// ErrMissingPayload for a put without a document or a patch without
+// operations.
 var (
 	ErrTxIDRequired       = errors.New("tx id is required")
 	ErrTimestampRequired  = errors.New("timestamp is required")
@@ -132,4 +139,31 @@ func (t Transaction) Validate() error {
 		return ErrUnexpectedPayload
 	}
 	return nil
+}
+
+// NextTx completes tx, the next transaction of a document's stream as the
+// write describes it (its collection and document id, operation, schema
+// version and payload), with what every write of a stream sets the same
+// way: id, the time now in Unix nanoseconds, and head, the content hash of
+// the stream's newest transaction ("" for a stream that does not exist
+// yet), as its parent.
+//
+// Guarantees: the parent is head in the append mode and none in the amend
+// mode, which keeps only the newest transaction of a stream, so there is
+// nothing to chain to; any mode but exactly HistoryModeAmend is append, as
+// NormalizeHistoryMode reads it. Every other field of tx comes back as it
+// was given.
+// Concurrency: pure; safe from any goroutine.
+// Why the id and the time are arguments: they come from the id generator and
+// the clock of the use case, ports this package does not call, so that the
+// rule stays a pure function that every writer of a stream (the document
+// writes, the snapshots, the resolutions of a sync) shares.
+//
+// Time: O(1) | Space: O(1).
+func NextTx(tx Transaction, id string, now time.Time, head string, mode HistoryMode) Transaction {
+	tx.TxID, tx.Timestamp, tx.ParentHash = id, now.UnixNano(), head
+	if mode == HistoryModeAmend {
+		tx.ParentHash = ""
+	}
+	return tx
 }

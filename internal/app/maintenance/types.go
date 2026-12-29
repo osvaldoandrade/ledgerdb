@@ -1,5 +1,7 @@
 package maintenance
 
+import "github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+
 // GCOptions configures GCService.GC.
 type GCOptions struct {
 	// Prune is the expiry git gc gives unreachable objects: a git date such
@@ -42,16 +44,9 @@ type SnapshotResult struct {
 	// DryRun echoes SnapshotOptions.DryRun.
 	DryRun bool
 	// Issues lists the streams that could not be snapshotted, in the order
-	// they were examined.
-	Issues []Issue
-}
-
-// Issue reports one stream that could not be snapshotted; the run goes on
-// with the next one.
-type Issue struct {
-	StreamPath string
-	// Code is one of the Issue* constants.
-	Code string
-	// Message is the text of the cause.
-	Message string
+	// they were examined, each with one of the chain.Issue* codes a snapshot
+	// produces: IssueHeadMissing, IssueTxRead, IssueTxMissing, IssueTxDecode,
+	// IssueTxInvalid, IssueChain, IssueRehydrate, IssueCanonicalize and
+	// IssueWriteSnapshot.
+	Issues []chain.Issue
 }

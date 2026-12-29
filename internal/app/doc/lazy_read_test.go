@@ -9,18 +9,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // Tests of the lazy reads: a get, a patch, a revert and a log page over a
 // store that walks read only the transactions they need, fall back to the
 // whole stream when the walk cannot link the chain, and answer as the full
-// read does. The memStore counts what each one reads.
+// read does (plainStore, whose walk visits nothing). The memStore counts
+// what each one reads.
 
 // newGet returns a GetService over store with the production codecs, in the
 // sharded layout.
 func newGet(store ReadStore) *GetService {
-	return NewGetService("repo", store, realDecoder, realHasher, realPatcher, domain.StreamLayoutSharded)
+	return NewGetService("repo", Ports{Read: store}, chain.Codecs{Decoder: realDecoder, Hasher: realHasher, Patcher: realPatcher}, domain.StreamLayoutSharded)
 }
 
 // seedLongStream writes a PUT, `before` patches, a MERGE snapshot and `after`
@@ -45,9 +47,9 @@ func seedLongStream(t *testing.T, store *memStore, docID string, before, after i
 
 // TestGetLazyReadsOnlyUpToNewestSnapshot checks that a get without a state
 // entry reads only the stream down to its newest snapshot (6 of 47 blobs,
-// through the walk, no full load), and that a store that cannot walk returns
-// the same document, hash and id. This is what lets `maintenance snapshot`
-// bound the cost of a read.
+// through the walk, no full load), and that the full read (plainStore,
+// whose walk visits nothing) returns the same document, hash and id. This
+// is what lets `maintenance snapshot` bound the cost of a read.
 func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 	store := newMemStore()
 	seedLongStream(t, store, "doc", 40, 5)
@@ -66,7 +68,8 @@ func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 		t.Fatalf("unexpected head metadata %+v", result)
 	}
 
-	// The full path (store without StreamWalker) returns the same answer.
+	// The full path (plainStore: its walk visits nothing) returns the same
+	// answer.
 	full, err := newGet(plainStore{store}).Get(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Get (full): %v", err)
@@ -121,7 +124,7 @@ func TestGetReadsDocumentRecreatedAfterDelete(t *testing.T) {
 // TestGetDeletedAndCorruptChains checks the errors of a replay: a tombstone
 // at the head, and a patch on top of one, are ErrDocDeleted; a chain that
 // starts with a patch is ErrPatchUnsupported; a document without a stream is
-// ErrDocNotFound on both read paths.
+// domain.ErrDocNotFound on both read paths.
 func TestGetDeletedAndCorruptChains(t *testing.T) {
 	deleted := newMemStore()
 	w := newStreamWriter(t, deleted, "doc")
@@ -149,10 +152,10 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 		t.Fatalf("expected ErrPatchUnsupported, got %v", err)
 	}
 
-	if _, err := newGet(newMemStore()).Get(context.Background(), "users", "missing"); !errors.Is(err, ErrDocNotFound) {
+	if _, err := newGet(newMemStore()).Get(context.Background(), "users", "missing"); !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
-	if _, err := newGet(plainStore{newMemStore()}).Get(context.Background(), "users", "missing"); !errors.Is(err, ErrDocNotFound) {
+	if _, err := newGet(plainStore{newMemStore()}).Get(context.Background(), "users", "missing"); !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("full path: expected ErrDocNotFound, got %v", err)
 	}
 }
@@ -161,7 +164,9 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 // production codecs, a tickClock and seqIDs, in the sharded layout and
 // append mode.
 func newPatch(store *memStore) *PatchService {
-	return NewPatchService("repo", store, store, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	return NewPatchService("repo", Ports{Read: store, Write: store},
+		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: &tickClock{}, IDs: &seqIDs{}},
+		domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 }
 
 // TestPatchCurrentDocIsBoundedBySnapshot checks that a patch of a document
@@ -203,7 +208,9 @@ func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
 // sharded layout and append mode. Two stores, so a test can read through a
 // plainStore and still write to the memStore under it.
 func newRevert(store ReadStore, write WriteStore) *RevertService {
-	return NewRevertService("repo", store, write, realCanon, realEncoder, realDecoder, realPatcher, realHasher, &tickClock{}, &seqIDs{}, domain.StreamLayoutSharded, domain.HistoryModeAppend)
+	return NewRevertService("repo", Ports{Read: store, Write: write},
+		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: &tickClock{}, IDs: &seqIDs{}},
+		domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 }
 
 // revertedSnapshot decodes the head transaction of stream, the one a revert
@@ -247,7 +254,8 @@ func TestRevertLazyReadsFromHeadToTargetBase(t *testing.T) {
 }
 
 // TestRevertByTxIDMatchesFullPath checks that a revert named by tx id
-// restores the same document whether the store walks or not.
+// restores the same document over a store that walks and over plainStore,
+// whose walk visits nothing.
 func TestRevertByTxIDMatchesFullPath(t *testing.T) {
 	for _, mode := range []string{"lazy", "full"} {
 		store := newMemStore()
@@ -335,7 +343,7 @@ func TestRevertAmbiguousTxIDOnTheWalkedChain(t *testing.T) {
 // newLog returns a LogService over store with the production codecs, in the
 // sharded layout.
 func newLog(store ReadStore) *LogService {
-	return NewLogService("repo", store, realDecoder, realHasher, domain.StreamLayoutSharded)
+	return NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: realDecoder, Hasher: realHasher}, domain.StreamLayoutSharded)
 }
 
 // TestLogPaginatedReadsOnePagePerCall checks that paging a log of 95
@@ -452,10 +460,10 @@ func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 
 // TestLogPaginatedReportsMissingDocBeforeBadCursor checks the precedence of
 // a malformed cursor: for a document that does not exist the error is
-// ErrDocNotFound, and only an existing one gets ErrInvalidCursor.
+// domain.ErrDocNotFound, and only an existing one gets ErrInvalidCursor.
 func TestLogPaginatedReportsMissingDocBeforeBadCursor(t *testing.T) {
 	_, err := newLog(newMemStore()).LogPaginated(context.Background(), "users", "missing", LogOptions{Cursor: "!!"})
-	if !errors.Is(err, ErrDocNotFound) {
+	if !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
 

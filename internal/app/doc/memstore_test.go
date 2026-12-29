@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
@@ -18,17 +19,17 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
-// memStore is an in-memory ReadStore + WriteStore + StreamWalker with the
-// same on-disk shapes as the git store (HEAD -> "tx/<name>", state streams
-// with tx/current.txpb). It counts reads so tests can assert that the lazy
-// path stays bounded.
+// memStore is an in-memory ReadStore (its walk included) and WriteStore with
+// the same on-disk shapes as the git store (HEAD -> "tx/<name>", state
+// streams with tx/current.txpb). It counts reads so tests can assert that
+// the lazy path stays bounded.
 //
 // Concurrency: no lock; the maps and the counters belong to the one
 // goroutine of the test that built the store.
 // Why the walk sorts every name on every call: that is the order the git
-// store's walk promises (see StreamWalker), and BenchmarkGetFallback times
-// the walk as part of a read, so its numbers stay comparable across commits
-// only while this cost stays as it is.
+// store's walk promises (see chain.StreamWalker), and BenchmarkGetFallback
+// times the walk as part of a read, so its numbers stay comparable across
+// commits only while this cost stays as it is.
 type memStore struct {
 	streams map[string]*memStream
 
@@ -82,54 +83,54 @@ func (m *memStore) LoadStreamHead(_ context.Context, streamPath string) (string,
 	return hash.SHA256{}.SumHex(s.files[s.head]), nil
 }
 
-// LoadHeadTx returns the file HEAD names, with its tree path; ErrDocNotFound
-// for a stream without HEAD, as the git store answers for a missing state
-// entry.
-func (m *memStore) LoadHeadTx(_ context.Context, streamPath string) (TxBlob, error) {
+// LoadHeadTx returns the file HEAD names, with its tree path;
+// domain.ErrDocNotFound for a stream without HEAD, as the git store answers
+// for a missing state entry.
+func (m *memStore) LoadHeadTx(_ context.Context, streamPath string) (chain.TxBlob, error) {
 	s, ok := m.streams[streamPath]
 	if !ok || s.head == "" {
-		return TxBlob{}, ErrDocNotFound
+		return chain.TxBlob{}, domain.ErrDocNotFound
 	}
-	return TxBlob{Path: path.Join(streamPath, "tx", s.head), Bytes: s.files[s.head]}, nil
+	return chain.TxBlob{Path: path.Join(streamPath, "tx", s.head), Bytes: s.files[s.head]}, nil
 }
 
 // LoadStreamTxs counts a full load and returns every file of the stream in
-// name order; ErrDocNotFound for a stream never written.
+// name order; domain.ErrDocNotFound for a stream never written.
 //
 // Time: O(n log n) | Space: O(n), where n is the number of files of the
 // stream (the bytes are shared, not copied).
-func (m *memStore) LoadStreamTxs(_ context.Context, streamPath string) ([]TxBlob, error) {
+func (m *memStore) LoadStreamTxs(_ context.Context, streamPath string) ([]chain.TxBlob, error) {
 	m.fullLoads++
 	s, ok := m.streams[streamPath]
 	if !ok {
-		return nil, ErrDocNotFound
+		return nil, domain.ErrDocNotFound
 	}
 	names := make([]string, 0, len(s.files))
 	for name := range s.files {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	out := make([]TxBlob, 0, len(names))
+	out := make([]chain.TxBlob, 0, len(names))
 	for _, name := range names {
-		out = append(out, TxBlob{Path: path.Join(streamPath, "tx", name), Bytes: s.files[name]})
+		out = append(out, chain.TxBlob{Path: path.Join(streamPath, "tx", name), Bytes: s.files[name]})
 	}
 	return out, nil
 }
 
-// WalkStreamTxs walks the stream in the order StreamWalker promises: the
-// file HEAD names (or opts.From), then the others newest name first (only
-// those older than opts.From when it is set), skipping hidden names. It
-// counts every blob it hands to fn, and stops when fn asks to or fails.
-// Errors: ErrDocNotFound for a stream without HEAD; fn's error as it is. An
-// opts.From that does not exist visits nothing.
+// WalkStreamTxs walks the stream in the order chain.StreamWalker promises:
+// the file HEAD names (or opts.From), then the others newest name first
+// (only those older than opts.From when it is set), skipping hidden names.
+// It counts every blob it hands to fn, and stops when fn asks to or fails.
+// Errors: domain.ErrDocNotFound for a stream without HEAD; fn's error as it
+// is. An opts.From that does not exist visits nothing.
 //
 // Time: O(n log n + v·c) | Space: O(n), where n is the number of files of
 // the stream, v the number of blobs visited and c the cost of one call of
 // fn.
-func (m *memStore) WalkStreamTxs(_ context.Context, streamPath string, opts WalkOptions, fn func(TxBlob) (bool, error)) error {
+func (m *memStore) WalkStreamTxs(_ context.Context, streamPath string, opts chain.WalkOptions, fn func(chain.TxBlob) (bool, error)) error {
 	s, ok := m.streams[streamPath]
 	if !ok || s.head == "" {
-		return ErrDocNotFound
+		return domain.ErrDocNotFound
 	}
 	type keyed struct {
 		name    string
@@ -175,7 +176,7 @@ func (m *memStore) WalkStreamTxs(_ context.Context, streamPath string, opts Walk
 	}
 	for _, name := range order {
 		m.walkVisits++
-		stop, err := fn(TxBlob{Path: path.Join(streamPath, "tx", name), Bytes: s.files[name]})
+		stop, err := fn(chain.TxBlob{Path: path.Join(streamPath, "tx", name), Bytes: s.files[name]})
 		if err != nil || stop {
 			return err
 		}
@@ -212,20 +213,25 @@ func nameKey(name string) (int64, bool) {
 
 // PutTx stores write.TxBytes as "<timestamp>_<op>.txpb", the stream's new
 // head, and the state tx, when there is one, as the state stream's
-// domain.TxCompactFile. It never fails and does not check
-// write.ExpectedStreamHead; the result is commit "c" with the write's own
-// tx hash and id.
-func (m *memStore) PutTx(_ context.Context, write TxWrite) (PutResult, error) {
+// domain.TxCompactFile. It never fails, does not check
+// write.ExpectedStreamHead and ignores write.HistoryMode (every write gets a
+// file of its own, as in append mode); the result is commit "c" with the
+// write's own tx hash and id.
+func (m *memStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResult, error) {
 	name := fmt.Sprintf("%d_%s.txpb", write.Tx.Timestamp, write.Tx.Op)
 	m.put(write.StreamPath, name, write.TxBytes)
 	if write.StatePath != "" && len(write.StateTxBytes) > 0 {
 		m.put(write.StatePath, domain.TxCompactFile, write.StateTxBytes)
 	}
-	return PutResult{CommitHash: "c", TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
+	return chain.PutResult{CommitHash: "c", TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
 }
 
-// plainStore exposes only ReadStore (no StreamWalker), so services take the
-// full-load path.
+// plainStore is a ReadStore over a memStore whose walk visits nothing, so
+// that every read takes the full-load path: the walk links no chain, and the
+// services then read the stream through LoadStreamHead and LoadStreamTxs,
+// as they did over a store that could not walk before ReadStore required
+// the walk. The tests read through it and through the memStore under it to
+// show that the full path and the lazy one give the same answers.
 type plainStore struct{ m *memStore }
 
 // LoadStreamHead is memStore.LoadStreamHead.
@@ -234,13 +240,20 @@ func (p plainStore) LoadStreamHead(ctx context.Context, stream string) (string, 
 }
 
 // LoadHeadTx is memStore.LoadHeadTx.
-func (p plainStore) LoadHeadTx(ctx context.Context, stream string) (TxBlob, error) {
+func (p plainStore) LoadHeadTx(ctx context.Context, stream string) (chain.TxBlob, error) {
 	return p.m.LoadHeadTx(ctx, stream)
 }
 
 // LoadStreamTxs is memStore.LoadStreamTxs, so it counts a full load.
-func (p plainStore) LoadStreamTxs(ctx context.Context, stream string) ([]TxBlob, error) {
+func (p plainStore) LoadStreamTxs(ctx context.Context, stream string) ([]chain.TxBlob, error) {
 	return p.m.LoadStreamTxs(ctx, stream)
+}
+
+// WalkStreamTxs visits nothing and returns nil, whatever the stream, so the
+// walk never links a chain and the reads fall back to the full load. It
+// does not count as a walk visit.
+func (plainStore) WalkStreamTxs(context.Context, string, chain.WalkOptions, func(chain.TxBlob) (bool, error)) error {
+	return nil
 }
 
 // streamWriter appends real (txv3 + sha256) transactions to one stream of a
@@ -337,7 +350,7 @@ var (
 	realCanon   = canonicaljson.Canonicalizer{}
 )
 
-// tickClock is a Clock that moves 1000 ns forward on every call, from
+// tickClock is a chain.Clock that moves 1000 ns forward on every call, from
 // 1.8e18 ns: the file of a write a service makes then sorts newer than every
 // file a streamWriter wrote, as the walk order expects of the newest write.
 //
@@ -350,7 +363,7 @@ func (c *tickClock) Now() time.Time {
 	return time.Unix(0, 1_800_000_000_000_000_000+c.n.Add(1000))
 }
 
-// seqIDs is an IDGenerator of the ids "01NEW" followed by 1, 2, 3...
+// seqIDs is a chain.IDGenerator of the ids "01NEW" followed by 1, 2, 3...
 // zero-padded to 21 digits, so a test can predict the id of each write.
 //
 // Concurrency: the counter is atomic, like tickClock's.

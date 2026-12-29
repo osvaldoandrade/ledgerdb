@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -21,7 +21,7 @@ type fakeStatsStore struct {
 	status    domain.RepoStatus
 	statusErr error
 	streams   []string
-	streamTxs map[string][]doc.TxBlob
+	streamTxs map[string][]chain.TxBlob
 	objects   CountObjects
 	diskBytes int64
 	ahead     int
@@ -39,7 +39,7 @@ func (f *fakeStatsStore) ListDocStreams(ctx context.Context) ([]string, error) {
 }
 
 // LoadStreamTxs returns the scripted tx files of streamPath.
-func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]doc.TxBlob, error) {
+func (f *fakeStatsStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]chain.TxBlob, error) {
 	return f.streamTxs[streamPath], nil
 }
 
@@ -92,7 +92,7 @@ func TestStatsAggregatesCollections(t *testing.T) {
 			"documents/users/cc/dd/DOC_y",
 			"documents/items/ee/ff/DOC_z",
 		},
-		streamTxs: map[string][]doc.TxBlob{
+		streamTxs: map[string][]chain.TxBlob{
 			"documents/users/aa/bb/DOC_x": {
 				{Bytes: []byte("u1a")},
 				{Bytes: []byte("u1b")},
@@ -119,7 +119,7 @@ func TestStatsAggregatesCollections(t *testing.T) {
 		},
 	}
 
-	svc := NewService(".", store, decoder)
+	svc := NewService(".", store, chain.Codecs{Decoder: decoder})
 	result, err := svc.Stats(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
@@ -160,7 +160,7 @@ func TestStatsCollectionFilter(t *testing.T) {
 			"documents/users/aa/DOC_x",
 			"documents/items/bb/DOC_y",
 		},
-		streamTxs: map[string][]doc.TxBlob{
+		streamTxs: map[string][]chain.TxBlob{
 			"documents/users/aa/DOC_x": {{Bytes: []byte("u")}},
 			"documents/items/bb/DOC_y": {{Bytes: []byte("i")}},
 		},
@@ -171,7 +171,7 @@ func TestStatsCollectionFilter(t *testing.T) {
 			"i": {Timestamp: 2, Collection: "items", DocID: "y", Op: domain.TxOpPut},
 		},
 	}
-	svc := NewService(".", store, decoder)
+	svc := NewService(".", store, chain.Codecs{Decoder: decoder})
 	result, err := svc.Stats(context.Background(), Options{Collection: "users"})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
@@ -186,7 +186,7 @@ func TestStatsCollectionFilter(t *testing.T) {
 func TestStatsPropagatesStatusError(t *testing.T) {
 	wantErr := errors.New("boom")
 	store := &fakeStatsStore{statusErr: wantErr}
-	svc := NewService(".", store, fakeDecoder{})
+	svc := NewService(".", store, chain.Codecs{Decoder: fakeDecoder{}})
 	_, err := svc.Stats(context.Background(), Options{})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected wantErr, got %v", err)

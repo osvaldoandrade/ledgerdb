@@ -16,9 +16,10 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
@@ -27,7 +28,7 @@ import (
 
 // charSameRecord compares two maintenance records; times must be the same
 // instant.
-func charSameRecord(got, want maintenanceapp.Record) bool {
+func charSameRecord(got, want domain.MaintenanceRecord) bool {
 	return got.Version == want.Version && got.Status == want.Status && got.Error == want.Error &&
 		got.Strategy == want.Strategy && got.Before == want.Before && got.After == want.After &&
 		got.FsckRan == want.FsckRan && got.FsckOK == want.FsckOK &&
@@ -54,15 +55,15 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 	ctx := context.Background()
 	// 10:00 at UTC-3 is 13:00 UTC.
 	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.FixedZone("", -3*3600))
-	full := maintenanceapp.Record{
+	full := domain.MaintenanceRecord{
 		Version:       1,
 		Status:        "failed",
 		Error:         "maintenance repack: boom",
 		Strategy:      "geometric",
 		StartedAt:     started,
 		FinishedAt:    started.Add(1500*time.Millisecond + 999*time.Microsecond),
-		Before:        maintenanceapp.ObjectStats{LooseObjects: 9, LooseBytes: 90, Packs: 3, PackBytes: 300, IdxBytes: 30, PendingObjects: 12},
-		After:         maintenanceapp.ObjectStats{Packs: 1, PackBytes: 10, IdxBytes: 2},
+		Before:        domain.ObjectStats{LooseObjects: 9, LooseBytes: 90, Packs: 3, PackBytes: 300, IdxBytes: 30, PendingObjects: 12},
+		After:         domain.ObjectStats{Packs: 1, PackBytes: 10, IdxBytes: 2},
 		FsckRan:       true,
 		FsckOK:        false,
 		LastSuccessAt: started.Add(-time.Hour),
@@ -127,13 +128,13 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 	for _, where := range []struct{ repo, gitDir string }{{bare, bare}, {checkout, filepath.Join(checkout, ".git")}} {
 		before := charListing(t, where.gitDir)
 		maintainer := testRuntime.NewMaintainer(where.repo)
-		if record, ok, err := maintainer.ReadRecord(ctx); err != nil || ok || !charSameRecord(record, maintenanceapp.Record{}) {
+		if record, ok, err := maintainer.ReadRecord(ctx); err != nil || ok || !charSameRecord(record, domain.MaintenanceRecord{}) {
 			t.Fatalf("ReadRecord before any run = %+v, %v, %v", record, ok, err)
 		}
 		for _, tc := range []struct {
-			record maintenanceapp.Record
+			record domain.MaintenanceRecord
 			bytes  string
-		}{{full, fullBytes}, {maintenanceapp.Record{}, zeroBytes}} {
+		}{{full, fullBytes}, {domain.MaintenanceRecord{}, zeroBytes}} {
 			if err := maintainer.WriteRecord(ctx, tc.record); err != nil {
 				t.Fatalf("WriteRecord: %v", err)
 			}
@@ -166,7 +167,7 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok, err := testRuntime.NewMaintainer(bare).ReadRecord(ctx)
-	if err != nil || !ok || !charSameRecord(got, maintenanceapp.Record{Version: 1, Status: "ok"}) {
+	if err != nil || !ok || !charSameRecord(got, domain.MaintenanceRecord{Version: 1, Status: "ok"}) {
 		t.Fatalf("ReadRecord of a partial record = %+v, %v, %v", got, ok, err)
 	}
 	for _, damaged := range []string{"", "{", "not json"} {
@@ -174,7 +175,7 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, ok, err := testRuntime.NewMaintainer(bare).ReadRecord(ctx)
-		if err == nil || ok || !strings.HasPrefix(err.Error(), "parse maintenance record: ") || !charSameRecord(got, maintenanceapp.Record{}) {
+		if err == nil || ok || !strings.HasPrefix(err.Error(), "parse maintenance record: ") || !charSameRecord(got, domain.MaintenanceRecord{}) {
 			t.Fatalf("ReadRecord of %q = %+v, %v, %v", damaged, got, ok, err)
 		}
 	}
@@ -197,7 +198,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 
 	// A clock that advances a quarter of a second each time it is read.
 	clock := &charTickingClock{step: 250 * time.Millisecond}
-	service := maintenanceapp.NewRunService(repo, testRuntime.NewMaintainer(repo), nil, clock)
+	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: testRuntime.NewMaintainer(repo), Clock: clock})
 	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
@@ -287,7 +288,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 	}
 
 	got, ok, err := testRuntime.NewMaintainer(repo).ReadRecord(ctx)
-	want := maintenanceapp.Record{
+	want := domain.MaintenanceRecord{
 		Version: 1, Status: "ok", Strategy: result.Strategy,
 		StartedAt: result.StartedAt, FinishedAt: result.FinishedAt, LastSuccessAt: result.FinishedAt,
 		Before: result.Before, After: result.After, FsckRan: true, FsckOK: true,
@@ -477,7 +478,7 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, "a", "b")
 	main := charReadMain(t, repo).hash.String()
-	verify := integrityapp.NewVerifyService(repo, store, store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	verify := integrityapp.NewVerifyService(repo, store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
 
 	for _, run := range []struct {
 		deep bool
@@ -532,12 +533,12 @@ var charTruncateBranches = regexp.MustCompile(`^refs/heads/ledgerdb-(backup-pret
 // and a collection) over two streams, the one charTruncateMessage records.
 // It returns a new value on every call, so no test sees what another did to
 // its streams.
-func charTruncatePlan() dr.TruncatePlan {
-	return dr.TruncatePlan{
+func charTruncatePlan() truncateapp.TruncatePlan {
+	return truncateapp.TruncatePlan{
 		ThresholdTimestamp: 1_700_000_000_000_002_000,
 		ThresholdTxID:      "01CHARTX000000000000000002",
 		Collection:         "users",
-		Streams: []dr.TruncateStreamPlan{
+		Streams: []truncateapp.TruncateStreamPlan{
 			{StreamPath: "documents/users/DOC_a", KeptTx: 1, DroppedTx: 2},
 			{StreamPath: "documents/users/DOC_b", KeptTx: 3, DroppedTx: 0},
 		},
@@ -589,7 +590,7 @@ func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
 		t.Setenv("TZ", "LDB5")
 	}
 
-	execution, err := store.Truncate(ctx, charTruncatePlan(), dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, charTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
@@ -674,7 +675,7 @@ func TestCharacterizationTruncateWithoutGit(t *testing.T) {
 	listing := charListing(t, repo)
 	t.Setenv("PATH", "")
 
-	execution, err := store.Truncate(ctx, charTruncatePlan(), dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, charTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate without git: %v", err)
 	}
@@ -706,7 +707,7 @@ and every transaction is still present.
 streams affected: 0
 kept tx: 0, tx a future compaction would drop: 0
 `
-	if got := buildTruncateMessage(dr.TruncatePlan{}); got != want {
+	if got := buildTruncateMessage(truncateapp.TruncatePlan{}); got != want {
 		t.Fatalf("message of an empty plan:\n%q\nwant:\n%q", got, want)
 	}
 	if got := buildTruncateMessage(charTruncatePlan()); got != charTruncateMessage {

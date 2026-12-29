@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -17,10 +17,10 @@ import (
 // transaction kept and one dropped below the threshold timestamp 2), made
 // fresh for each call. Truncate records a plan without carrying it out, so
 // these tests check what it writes, not what the plan says.
-func sampleTruncatePlan() dr.TruncatePlan {
-	return dr.TruncatePlan{
+func sampleTruncatePlan() truncateapp.TruncatePlan {
+	return truncateapp.TruncatePlan{
 		ThresholdTimestamp: 2,
-		Streams:            []dr.TruncateStreamPlan{{StreamPath: "documents/users/DOC_x", KeptTx: 1, DroppedTx: 1}},
+		Streams:            []truncateapp.TruncateStreamPlan{{StreamPath: "documents/users/DOC_x", KeptTx: 1, DroppedTx: 1}},
 	}
 }
 
@@ -52,7 +52,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	execution, err := store.Truncate(ctx, sampleTruncatePlan(), dr.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, sampleTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if _, err := store.Truncate(ctx, sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := store.Truncate(ctx, sampleTruncatePlan(), truncateapp.TruncateOptions{Yes: true}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected truncate to wait for the lock, got %v", err)
 	}
 	refs, err := truncateTestRefNames(repoDir)
@@ -153,7 +153,7 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.Truncate(context.Background(), sampleTruncatePlan(), dr.TruncateOptions{Yes: true}); err == nil {
+	if _, err := store.Truncate(context.Background(), sampleTruncatePlan(), truncateapp.TruncateOptions{Yes: true}); err == nil {
 		t.Fatal("expected truncate to refuse an existing branch name")
 	}
 	for i := 0; i < 5; i++ {

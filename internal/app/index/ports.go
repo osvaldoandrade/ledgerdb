@@ -2,7 +2,6 @@ package index
 
 import (
 	"context"
-	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -11,11 +10,11 @@ import (
 // implements the fetcher, the commit source and the spec reader, each bound
 // to the repository whose sidecar the service syncs, so none takes a
 // repository path; the SQLite adapter (internal/infra/sqliteindex) the
-// store; internal/infra the codecs; internal/infra/telemetry the observers;
-// internal/platform the clock. An implementation must be safe for the
-// concurrent use its caller makes of the service; the codecs are pure.
-// Every port's error reaches the caller of Sync as it is, unless the method
-// that calls it says otherwise.
+// store; internal/infra/telemetry the observers. The codecs and the clock
+// come in a chain.Codecs that the composition root builds once per process.
+// An implementation must be safe for the concurrent use its caller makes of
+// the service; the codecs are pure. Every port's error reaches the caller of
+// Sync as it is, unless the method that calls it says otherwise.
 
 // Fetcher brings the commits of the remote into its local repository before
 // a sync that asks for it (SyncOptions.Fetch).
@@ -55,12 +54,6 @@ type CommitSource interface {
 // return (nil, nil) when no spec is declared.
 type IndexSpecReader interface {
 	ReadCollectionIndexes(ctx context.Context, collection string) ([]domain.IndexSpec, error)
-}
-
-// Clock reports the current time, which times a sync for the observer;
-// tests inject a fixed or scripted one.
-type Clock interface {
-	Now() time.Time
 }
 
 // Store is the sidecar outside a transaction.
@@ -104,32 +97,8 @@ type StoreTx interface {
 	Rollback() error
 }
 
-// Canonicalizer turns JSON into canonical JSON, the form of every payload
-// the sidecar stores. It fails on input that is not one valid JSON value.
-type Canonicalizer interface {
-	Canonicalize(ctx context.Context, input []byte) ([]byte, error)
-}
-
-// Decoder turns the stored bytes of a transaction (TxV3) back into a
-// transaction. It does not validate it: the service does.
-type Decoder interface {
-	Decode(data []byte) (domain.Transaction, error)
-}
-
-// Patcher applies a JSON Patch (RFC 6902) to a JSON document. It fails on a
-// malformed patch and on an operation that does not apply.
-type Patcher interface {
-	Apply(ctx context.Context, doc, patch []byte) ([]byte, error)
-}
-
-// Hasher returns the content hash that names a transaction (hex SHA-256),
-// which the sidecar stores with its row.
-type Hasher interface {
-	SumHex(data []byte) string
-}
-
 // TxEvent describes a single transaction applied during a sync. It is emitted
-// to Observers attached via SyncService.SetObserver.
+// to the Observer of the service's Options.
 type TxEvent struct {
 	TxID       string
 	Collection string
@@ -154,4 +123,28 @@ type Observer interface {
 	// OnSyncSuccess fires after a sync finished and the index caught up with
 	// the head it observed.
 	OnSyncSuccess(result SyncResult)
+}
+
+// Ports are the ports a SyncService cannot work without, bound to the
+// repository whose sidecar it syncs: the fetcher, the commit source and the
+// sidecar.
+//
+// Why named fields: three ports of one constructor read better by name.
+type Ports struct {
+	// Fetcher may be nil: SyncOptions.Fetch then fails with
+	// ErrFetchUnavailable.
+	Fetcher Fetcher
+	Commits CommitSource
+	Store   Store
+}
+
+// Options are the optional ports of a SyncService.
+type Options struct {
+	// Observer receives the lifecycle callbacks of every sync; nil reports
+	// nothing. NewCombinedObserver joins several.
+	Observer Observer
+	// IndexSpecs reads the secondary indexes a collection declares, which
+	// the sync materializes and whose duplicate keys it re-checks; nil
+	// emits no index and re-checks nothing.
+	IndexSpecs IndexSpecReader
 }

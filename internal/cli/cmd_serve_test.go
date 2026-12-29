@@ -564,7 +564,7 @@ func TestServeMaintenanceScheduling(t *testing.T) {
 			}
 			// A geometric repack keeps small packs; unreachable objects
 			// younger than the grace period stay loose.
-			return maintenanceapp.RunResult{After: maintenanceapp.ObjectStats{PendingObjects: 60}}, nil
+			return maintenanceapp.RunResult{After: domain.ObjectStats{PendingObjects: 60}}, nil
 		},
 	}
 	ctx := context.Background()

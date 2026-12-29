@@ -15,7 +15,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
@@ -51,7 +51,7 @@ func maintTestWriteDocs(t *testing.T, store *Store, collection string, from, cou
 			t.Fatalf("encode: %v", err)
 		}
 		streamPath := domain.StreamPath(domain.StreamLayoutSharded, collection, tx.DocID)
-		if _, err := store.PutTx(context.Background(), doc.TxWrite{
+		if _, err := store.PutTx(context.Background(), chain.TxWrite{
 			StreamPath: streamPath,
 			TxBytes:    txBytes,
 			TxHash:     hash.SHA256{}.SumHex(txBytes),
@@ -170,7 +170,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	maintTestGarbage(t, repoDir, 600)
 	maintTestReadViaCache(t, repoDir, docs)
 
-	service := maintenanceapp.NewRunService(repoDir, testRuntime.NewMaintainer(repoDir), nil, platform.RealClock{})
+	service := maintenanceapp.NewRunService(repoDir, maintenanceapp.RunPorts{Repo: testRuntime.NewMaintainer(repoDir), Clock: platform.RealClock{}})
 	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
 		t.Fatalf("maintenance run: %v", err)
@@ -221,7 +221,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("ReadRecord: ok=%v err=%v", ok, err)
 	}
-	if record.Status != maintenanceapp.RunOK || record.Strategy != full.Strategy || record.LastSuccessAt.IsZero() {
+	if record.Status != domain.MaintenanceOK || record.Strategy != full.Strategy || record.LastSuccessAt.IsZero() {
 		t.Fatalf("unexpected record %+v", record)
 	}
 }
@@ -356,7 +356,7 @@ func TestObjectStatsCountsLooseObjectsAndPacks(t *testing.T) {
 		t.Fatalf("objectStats: %v", err)
 	}
 	// The fake indexes are unreadable, so only loose objects are pending.
-	want := maintenanceapp.ObjectStats{LooseObjects: 3, LooseBytes: 22, Packs: 2, PackBytes: 4000, IdxBytes: 600, PendingObjects: 3}
+	want := domain.ObjectStats{LooseObjects: 3, LooseBytes: 22, Packs: 2, PackBytes: 4000, IdxBytes: 600, PendingObjects: 3}
 	if stats != want {
 		t.Fatalf("stats = %+v, want %+v", stats, want)
 	}
@@ -410,15 +410,15 @@ func TestMaintenanceRecordRoundTrip(t *testing.T) {
 		t.Fatalf("expected no record yet, ok=%v err=%v", ok, err)
 	}
 	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	record := maintenanceapp.Record{
+	record := domain.MaintenanceRecord{
 		Version:       maintenanceapp.RecordVersion,
-		Status:        maintenanceapp.RunFailed,
+		Status:        domain.MaintenanceFailed,
 		Error:         "boom",
 		Strategy:      RepackGeometric,
 		StartedAt:     start,
 		FinishedAt:    start.Add(1500 * time.Millisecond),
-		Before:        maintenanceapp.ObjectStats{LooseObjects: 9, LooseBytes: 90},
-		After:         maintenanceapp.ObjectStats{Packs: 1, PackBytes: 10, IdxBytes: 2},
+		Before:        domain.ObjectStats{LooseObjects: 9, LooseBytes: 90},
+		After:         domain.ObjectStats{Packs: 1, PackBytes: 10, IdxBytes: 2},
 		FsckRan:       true,
 		FsckOK:        false,
 		LastSuccessAt: start.Add(-time.Hour),

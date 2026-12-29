@@ -5,8 +5,9 @@
 // that imported it would close an import cycle. backup_test.go and
 // restore_test.go check what Backup, Restore and VerifyBackup guarantee;
 // archive_characterization_test.go pins the archives they write and read,
-// byte for byte. The tests that need no adapter (entry names, truncate) are
-// tests of package dr itself.
+// byte for byte. The tests that need no adapter (entry names) are tests of
+// package dr itself; those of truncate moved with the use case to package
+// truncate.
 package dr_test
 
 import (
@@ -50,7 +51,7 @@ var backupTestTime = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 // same repository, recording the version of the running binary unless the
 // options override it. The fake bundler and snapshotter ignore the binding.
 func newBackupService(repoPath string, bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clock dr.Clock) *dr.BackupService {
-	return dr.NewBackupService(repoPath, bundler, snapshotter, backupfile.Files{RepoPath: repoPath}, clock, buildinfo.ResolvedVersion())
+	return dr.NewBackupService(repoPath, dr.BackupPorts{Bundler: bundler, Snapshotter: snapshotter, Files: backupfile.Files{RepoPath: repoPath}, Clock: clock}, buildinfo.ResolvedVersion())
 }
 
 // newTestBackupService builds a BackupService bound to the repository at

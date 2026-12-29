@@ -6,6 +6,19 @@ import (
 	"strings"
 )
 
+// ErrDocNotFound reports a document that has no stream, or whose stream has
+// no HEAD. The document use cases return it unwrapped, and the stores return
+// it for a stream or a file that does not exist; the CLI maps it to "not
+// found" (exit 3) and the SDK to its ErrNotFound, and both print its text,
+// which never changes.
+var ErrDocNotFound = errors.New("document not found")
+
+// ErrInvalidCollectionName rejects a collection name that is not one
+// portable path component (IsValidCollectionName). The document and the
+// collection use cases return it unwrapped, before any port is called; the
+// CLI reports it as invalid input (exit 2) and prints its text.
+var ErrInvalidCollectionName = errors.New("invalid collection name")
+
 // ErrHeadChanged reports a write that lost a race with another writer: the
 // document's stream HEAD is no longer the one the write chained to or
 // expected (optimistic concurrency), or refs/heads/main kept moving through

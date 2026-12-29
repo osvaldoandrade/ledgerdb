@@ -14,15 +14,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
 )
 
-// fakeRestorer is a dr.BundleRestorer and dr.RepoForgetter that records what
-// a restore asked of it: whether it was called, the bundle bytes, the target
-// and every path it was told to forget. It creates the target before it can
-// fail, as git init does, so a test sees what a failed restore must undo.
+// fakeRestorer is a dr.BundleRestorer that records what a restore asked of
+// it: whether it was called, the bundle bytes, the target and every path it
+// was told to forget. It creates the target before it can fail, as git init
+// does, so a test sees what a failed restore must undo.
 //
 // Concurrency: the record is not guarded; a restore calls its ports from
 // its own goroutine and each test owns its restorer.
@@ -54,8 +55,9 @@ func (f *fakeRestorer) RestoreBundle(_ context.Context, bundlePath, repoPath str
 	return f.err
 }
 
-// ForgetRepo records repoPath. Restore finds it with a type assertion to
-// dr.RepoForgetter, so the method is needed although no port declares it.
+// ForgetRepo records repoPath: dr.BundleRestorer declares it, and Restore
+// calls it for the target of a restore it undoes, VerifyBackup for the
+// temporary copy it removes.
 func (f *fakeRestorer) ForgetRepo(repoPath string) {
 	f.forgotten = append(f.forgotten, repoPath)
 }
@@ -82,7 +84,7 @@ func (f *fakeVerifier) Verify(_ context.Context, _ string, opts integrityapp.Ver
 // newRestoreService builds a RestoreService the way the CLI does: over the
 // real archive and file adapter.
 func newRestoreService(restorer dr.BundleRestorer, verifier dr.IntegrityVerifier, clock dr.Clock) *dr.RestoreService {
-	return dr.NewRestoreService(restorer, verifier, backupfile.Files{}, clock)
+	return dr.NewRestoreService(dr.RestorePorts{Restorer: restorer, Verifier: verifier, Files: backupfile.Files{}, Clock: clock})
 }
 
 // newTestRestoreService builds a RestoreService over a new fakeRestorer and
@@ -565,7 +567,7 @@ func TestRestoreFailsOnIntegrityIssueAndCleansUp(t *testing.T) {
 	rs, restorer, verifier := newTestRestoreService()
 	verifier.result = integrityapp.VerifyResult{
 		Streams: 1,
-		Issues:  []integrityapp.Issue{{StreamPath: "x", Code: "chain", Message: "bad"}},
+		Issues:  []chain.Issue{{StreamPath: "x", Code: "chain", Message: "bad"}},
 	}
 	target := filepath.Join(t.TempDir(), "restored2")
 	result, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target})
@@ -692,7 +694,7 @@ func TestVerifyBackupReportsIntegrityFailure(t *testing.T) {
 	verifier.result = integrityapp.VerifyResult{
 		Streams: 2,
 		Valid:   1,
-		Issues:  []integrityapp.Issue{{StreamPath: "documents/users/DOC_x", Code: "chain_invalid", Message: "missing parent"}},
+		Issues:  []chain.Issue{{StreamPath: "documents/users/DOC_x", Code: "chain_invalid", Message: "missing parent"}},
 	}
 	report, err := rs.VerifyBackup(context.Background(), archive)
 	if !errors.Is(err, dr.ErrIntegrityFailed) {

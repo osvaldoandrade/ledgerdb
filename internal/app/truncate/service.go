@@ -1,8 +1,7 @@
-package dr
+package truncate
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -34,45 +33,35 @@ var unixUnits = [...]struct {
 	{1e17, 1e3}, // microseconds
 }
 
-// TruncateService plans the truncation of the history older than a
-// threshold and has the plan recorded. Per stream, the plan keeps the
-// transactions from the oldest one at or after the threshold to the head,
-// and at least the head; it counts the older ones as dropped, and names the
-// first kept one as the new base when it carries the whole document.
-// Nothing is removed: the TruncateExecutor records the plan beside main, for
-// an operator or a future history compaction to act on, and without an
-// executor the service can still produce a dry-run plan.
+// Service plans the truncation of the history older than a threshold and
+// has the plan recorded. Per stream, the plan keeps the transactions from
+// the oldest one at or after the threshold to the head, and at least the
+// head; it counts the older ones as dropped, and names the first kept one as
+// the new base when it carries the whole document. Nothing is removed: the
+// Executor records the plan beside main, for an operator or a future history
+// compaction to act on.
 //
-// Invariants: the lister, the store and the executor are bound to repoPath
-// too; the composition root builds them from the path the driver resolved.
-// Concurrency: the fields are set by NewTruncateService and never change, so
+// Invariants: the ports are bound to repoPath too; the composition root
+// builds them from the path the driver resolved.
+// Concurrency: the fields are set by NewService and never change, so
 // Truncate may run from several goroutines at once when the ports allow it.
-type TruncateService struct {
+type Service struct {
 	repoPath string
-	lister   TruncateStreamLister
-	store    TruncateReadStore
-	decoder  TruncateDecoder
-	hasher   TruncateHasher
-	executor TruncateExecutor // nil: only dry runs succeed
+	ports    Ports
+	decoder  chain.Decoder
+	hasher   chain.Hasher
 }
 
-// NewTruncateService builds a TruncateService bound to the repository at
-// repoPath, over ports bound to the same repository. A blank repoPath is
-// kept as it is and refused by Truncate. executor may be nil when only dry
-// runs are needed.
+// NewService builds a Service bound to the repository at repoPath, over
+// ports bound to the same repository and the codecs (decoder, hasher). A
+// blank repoPath is kept as it is and refused by Truncate. A dry run does not
+// call ports.Executor.
 //
 // Why no stream layout: a truncate names streams by path and filters a
 // collection by the prefix documents/<collection>/, which both layouts
 // share.
-func NewTruncateService(
-	repoPath string,
-	lister TruncateStreamLister,
-	store TruncateReadStore,
-	decoder TruncateDecoder,
-	hasher TruncateHasher,
-	executor TruncateExecutor,
-) *TruncateService {
-	return &TruncateService{repoPath: repoPath, lister: lister, store: store, decoder: decoder, hasher: hasher, executor: executor}
+func NewService(repoPath string, ports Ports, codecs chain.Codecs) *Service {
+	return &Service{repoPath: repoPath, ports: ports, decoder: codecs.Decoder, hasher: codecs.Hasher}
 }
 
 // Truncate plans the truncation of the history of the repository the
@@ -85,16 +74,15 @@ func NewTruncateService(
 // transaction, sorted by path.
 // Errors: ErrTruncateThresholdRequired, ErrTruncateConfirmation and
 // domain.ErrRepoPathRequired for a blank bound path, tested in this order
-// before any port is called; the errors of buildPlan; "truncate executor not
-// configured" when the plan must be recorded without an executor, and the
-// executor's error as it is, both with the result holding the plan. Every
-// other error comes with a zero result.
-// Concurrency: see TruncateService; the streams are planned one at a time.
+// before any port is called; the errors of buildPlan; the executor's error
+// as it is, with the result holding the plan. Every other error comes with a
+// zero result.
+// Concurrency: see Service; the streams are planned one at a time.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), where S is the number of
 // streams listed, b the size of the transactions of one planned stream, B
 // the largest b and P the number of streams in the plan.
-func (s *TruncateService) Truncate(ctx context.Context, opts TruncateOptions) (TruncateResult, error) {
+func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateResult, error) {
 	if strings.TrimSpace(opts.Before) == "" {
 		return TruncateResult{}, ErrTruncateThresholdRequired
 	}
@@ -110,13 +98,10 @@ func (s *TruncateService) Truncate(ctx context.Context, opts TruncateOptions) (T
 	}
 
 	result := TruncateResult{Plan: plan, DryRun: opts.DryRun}
-	switch {
-	case opts.DryRun:
+	if opts.DryRun {
 		return result, nil
-	case s.executor == nil:
-		return result, errors.New("truncate executor not configured")
 	}
-	exec, err := s.executor.Truncate(ctx, plan, opts)
+	exec, err := s.ports.Executor.Truncate(ctx, plan, opts)
 	if err != nil {
 		return result, err
 	}
@@ -135,12 +120,12 @@ func (s *TruncateService) Truncate(ctx context.Context, opts TruncateOptions) (T
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), with S, b, B and P as in
 // Truncate.
-func (s *TruncateService) buildPlan(ctx context.Context, opts TruncateOptions) (TruncatePlan, error) {
+func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (TruncatePlan, error) {
 	thresholdTs, thresholdTxID, err := parseThreshold(opts.Before)
 	if err != nil {
 		return TruncatePlan{}, err
 	}
-	streams, err := s.lister.ListDocStreams(ctx)
+	streams, err := s.ports.Streams.ListDocStreams(ctx)
 	if err != nil {
 		return TruncatePlan{}, err
 	}
@@ -192,15 +177,15 @@ func (s *TruncateService) buildPlan(ctx context.Context, opts TruncateOptions) (
 //
 // Time: O(b + t) | Space: O(b), where b is the size of the stream's
 // transactions and t their number.
-func (s *TruncateService) planStream(ctx context.Context, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
-	head, err := s.store.LoadStreamHead(ctx, streamPath)
+func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
+	head, err := s.ports.Read.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
 	if head == "" {
 		return TruncateStreamPlan{StreamPath: streamPath}, nil
 	}
-	blobs, err := s.store.LoadStreamTxs(ctx, streamPath)
+	blobs, err := s.ports.Read.LoadStreamTxs(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}

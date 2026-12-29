@@ -4,8 +4,7 @@ import (
 	"fmt"
 	"io"
 
-	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
-	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/spf13/cobra"
 )
 
@@ -70,20 +69,12 @@ func writeRows(out io.Writer, ui renderer, rows [][2]string) error {
 	return nil
 }
 
-// streamIssue is the type set of the per-stream problems the commands report:
-// those of a verify (integrity verify, backup verify) and those of a
-// snapshot run. Both are {StreamPath, Code, Message}, so either converts to
-// issueOutput field by field.
-type streamIssue interface {
-	integrityapp.Issue | maintenanceapp.Issue
-}
-
 // issueOutput is one per-stream problem in the JSON of integrity verify,
 // backup verify and maintenance snapshot.
 //
-// Invariants: it has the fields of integrityapp.Issue and
-// maintenanceapp.Issue, in their order, so either converts to it; a field
-// added to one of them breaks the conversions at compile time.
+// Invariants: it has the fields of chain.Issue, which every one of them
+// reports, in their order, so it converts from it; a field added to
+// chain.Issue breaks the conversion at compile time.
 type issueOutput struct {
 	StreamPath string `json:"stream_path"`
 	Code       string `json:"code"`
@@ -97,7 +88,7 @@ type issueOutput struct {
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(issues).
-func issueOutputs[I streamIssue](issues []I) []issueOutput {
+func issueOutputs(issues []chain.Issue) []issueOutput {
 	out := make([]issueOutput, len(issues))
 	for i, issue := range issues {
 		out[i] = issueOutput(issue)
@@ -112,10 +103,9 @@ func issueOutputs[I streamIssue](issues []I) []issueOutput {
 // Concurrency: as safe as out.
 //
 // Time: O(n) | Space: O(1), where n is the length of the issues.
-func writeIssues[I streamIssue](out io.Writer, ui renderer, issues []I) error {
+func writeIssues(out io.Writer, ui renderer, issues []chain.Issue) error {
 	for _, issue := range issues {
-		line := issueOutput(issue)
-		if _, err := fmt.Fprintf(out, "- %s [%s] %s\n", line.StreamPath, ui.err(line.Code), line.Message); err != nil {
+		if _, err := fmt.Fprintf(out, "- %s [%s] %s\n", issue.StreamPath, ui.err(issue.Code), issue.Message); err != nil {
 			return err
 		}
 	}

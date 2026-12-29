@@ -7,15 +7,22 @@ import (
 	"testing"
 )
 
-// TestSyncSentinelTexts pins the text of four errors of errors.go,
-// ErrHeadChanged, ErrSyncConflict, ErrRemoteChanged and
-// ErrInvalidConflictPolicy, and that they are distinct values. The CLI
+// TestSyncSentinelTexts pins the text of six errors of errors.go, and that
+// they are distinct values: the four of a sync, ErrHeadChanged,
+// ErrSyncConflict, ErrRemoteChanged and ErrInvalidConflictPolicy, and the
+// two that the document and collection use cases return, ErrDocNotFound and
+// ErrInvalidCollectionName, which moved here from those use cases with their
+// texts (ErrInvalidCollectionName replaces the two errors of that text, one
+// of the document use cases and one of the collection use case). The CLI
 // prints the texts and maps the values to exit codes, and the SDK hands them
-// to its callers, so a refactor that reworded one or made two of them match
-// would change what a script that drives `ledgerdb sync` sees. The other
-// sentinels of errors.go (ErrRefChanged, ErrRepoBusy, ErrFormatAmbiguous,
-// ErrInvalidPrune, ErrInvalidSQL) are pinned by the tests of the adapters
-// that return them.
+// to its callers (ErrDocNotFound as its ErrNotFound), so a refactor that
+// reworded one or made two of them match would change what a script that
+// drives `ledgerdb` sees. The other sentinels of errors.go (ErrRefChanged,
+// ErrRepoBusy, ErrFormatAmbiguous, ErrInvalidPrune, ErrInvalidSQL) are pinned
+// by the tests of the adapters that return them, and ErrRepoPathRequired by
+// TestErrRepoPathRequiredText.
+//
+// Time: O(n²) | Space: O(1), where n is the number of errors in the table.
 func TestSyncSentinelTexts(t *testing.T) {
 	tests := []struct {
 		name string
@@ -26,6 +33,8 @@ func TestSyncSentinelTexts(t *testing.T) {
 		{"ErrSyncConflict", ErrSyncConflict, "remote ahead; sync required"},
 		{"ErrRemoteChanged", ErrRemoteChanged, "remote changed during sync; retry"},
 		{"ErrInvalidConflictPolicy", ErrInvalidConflictPolicy, "invalid conflict policy (use fail, theirs or ours)"},
+		{"ErrDocNotFound", ErrDocNotFound, "document not found"},
+		{"ErrInvalidCollectionName", ErrInvalidCollectionName, "invalid collection name"},
 	}
 	for i, tc := range tests {
 		if got := tc.err.Error(); got != tc.want {

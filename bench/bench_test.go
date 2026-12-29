@@ -181,15 +181,17 @@ var gitRuntime = gitrepo.NewRuntime()
 
 // initRepo creates a LedgerDB repository at repoPath with layout and history
 // mode, as `ledgerdb init` does (repoapp.InitService), through a store of
-// gitRuntime bound to it, which takes the path as it is. It fails the
-// benchmark with tb.Fatalf when init fails or the layout or mode is unknown.
+// gitRuntime bound to it, which takes the path as it is. The history mode
+// goes into the manifest only: a store has no history mode, every write
+// carries its own, and init writes no transaction. It fails the benchmark
+// with tb.Fatalf when init fails or the layout or mode is unknown.
 //
 // Time: O(1) | Space: O(1): a fixed set of directories and files.
 func initRepo(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode) {
 	tb.Helper()
 	domainHistory := toDomainHistory(tb, history)
-	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{HistoryMode: domainHistory})
-	initSvc := repoapp.NewInitService(repoPath, store, platform.RealClock{})
+	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{})
+	initSvc := repoapp.NewInitService(repoPath, repoapp.InitPorts{Store: store, Clock: platform.RealClock{}})
 	if err := initSvc.Init(context.Background(), repoapp.InitOptions{
 		Name:         "bench",
 		StreamLayout: toDomainLayout(tb, layout),

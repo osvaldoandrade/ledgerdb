@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -115,7 +114,7 @@ func charDiagnose(t *testing.T, inspector RepoInspector, probe SidecarProbe, opt
 	if err != nil {
 		t.Fatalf("Abs: %v", err)
 	}
-	report, err := NewService(repoPath, inspector, probe, fixedClock{}).Diagnose(context.Background(), opts)
+	report, err := NewService(repoPath, Ports{Inspector: inspector, Sidecar: probe, Clock: fixedClock{}}).Diagnose(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}
@@ -202,7 +201,7 @@ func TestCharHealthyReport(t *testing.T) {
 		Main:        MainFacts{Exists: true, Hash: mainHash},
 		Manifest:    ManifestFacts{Present: true, Layout: "sharded", HistoryMode: "append"},
 		Format:      FormatFacts{Found: true, Layout: "sharded", HistoryMode: "append"},
-		Objects:     maintenance.ObjectStats{LooseObjects: 10, Packs: 2, IdxBytes: 1 << 20},
+		Objects:     domain.ObjectStats{LooseObjects: 10, Packs: 2, IdxBytes: 1 << 20},
 		StaleLocks:  []LockFile{},
 		GCAuto:      GCAutoFacts{Set: true, Value: "0"},
 		Remote:      RemoteFacts{TrackingRef: "refs/remotes/origin/main", Present: true, Hash: mainHash},
@@ -231,7 +230,7 @@ func TestCharBrokenReport(t *testing.T) {
 		facts: RepoFacts{
 			Main:             MainFacts{Error: "reference has an invalid value"},
 			Manifest:         ManifestFacts{Error: "parse manifest version: bad"},
-			Objects:          maintenance.ObjectStats{LooseObjects: 50000, LooseBytes: 5 << 20, Packs: 256, PackBytes: 3 << 30},
+			Objects:          domain.ObjectStats{LooseObjects: 50000, LooseBytes: 5 << 20, Packs: 256, PackBytes: 3 << 30},
 			LockFiles:        []LockFile{{Path: "refs/heads/main.lock", ModTime: lockTime}},
 			GCAuto:           GCAutoFacts{Error: "open config: permission denied"},
 			MaintenanceError: "unexpected end of JSON input",
@@ -260,7 +259,7 @@ func TestCharBrokenReport(t *testing.T) {
 		Main:             MainFacts{Error: "reference has an invalid value"},
 		Manifest:         ManifestFacts{Error: "parse manifest version: bad"},
 		Format:           FormatFacts{Error: "collections disagree"},
-		Objects:          maintenance.ObjectStats{LooseObjects: 50000, LooseBytes: 5 << 20, Packs: 256, PackBytes: 3 << 30},
+		Objects:          domain.ObjectStats{LooseObjects: 50000, LooseBytes: 5 << 20, Packs: 256, PackBytes: 3 << 30},
 		StaleLocks:       []LockFile{{Path: "refs/heads/main.lock", ModTime: lockTime, Age: time.Minute}},
 		GCAuto:           GCAutoFacts{Error: "open config: permission denied"},
 		Remote:           RemoteFacts{TrackingRef: "refs/remotes/origin/main", Error: "resolve refs/remotes/origin/main: boom"},
@@ -370,24 +369,24 @@ func TestCharObjectThresholds(t *testing.T) {
 	const packHint = ": every object lookup probes each pack; run `ledgerdb maintenance run`"
 	cases := []struct {
 		name  string
-		stats maintenance.ObjectStats
+		stats domain.ObjectStats
 		want  Check
 	}{
-		{"no loose objects", maintenance.ObjectStats{}, Check{CheckLooseObjects, StatusOK, "0 loose objects (0.0 MiB)"}},
-		{"loose below warn", maintenance.ObjectStats{LooseObjects: 4999, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusOK, "4999 loose objects (1.5 MiB)"}},
-		{"loose at warn", maintenance.ObjectStats{LooseObjects: 5000, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusWarn, "5000 loose objects (1.5 MiB)" + looseHint}},
-		{"loose above warn", maintenance.ObjectStats{LooseObjects: 5001}, Check{CheckLooseObjects, StatusWarn, "5001 loose objects (0.0 MiB)" + looseHint}},
-		{"loose below critical", maintenance.ObjectStats{LooseObjects: 49999, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusWarn, "49999 loose objects (1024.0 MiB)" + looseHint}},
-		{"loose at critical", maintenance.ObjectStats{LooseObjects: 50000, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusCritical, "50000 loose objects (1024.0 MiB)" + looseHint}},
-		{"loose above critical", maintenance.ObjectStats{LooseObjects: 50001}, Check{CheckLooseObjects, StatusCritical, "50001 loose objects (0.0 MiB)" + looseHint}},
+		{"no loose objects", domain.ObjectStats{}, Check{CheckLooseObjects, StatusOK, "0 loose objects (0.0 MiB)"}},
+		{"loose below warn", domain.ObjectStats{LooseObjects: 4999, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusOK, "4999 loose objects (1.5 MiB)"}},
+		{"loose at warn", domain.ObjectStats{LooseObjects: 5000, LooseBytes: 1572864}, Check{CheckLooseObjects, StatusWarn, "5000 loose objects (1.5 MiB)" + looseHint}},
+		{"loose above warn", domain.ObjectStats{LooseObjects: 5001}, Check{CheckLooseObjects, StatusWarn, "5001 loose objects (0.0 MiB)" + looseHint}},
+		{"loose below critical", domain.ObjectStats{LooseObjects: 49999, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusWarn, "49999 loose objects (1024.0 MiB)" + looseHint}},
+		{"loose at critical", domain.ObjectStats{LooseObjects: 50000, LooseBytes: 1 << 30}, Check{CheckLooseObjects, StatusCritical, "50000 loose objects (1024.0 MiB)" + looseHint}},
+		{"loose above critical", domain.ObjectStats{LooseObjects: 50001}, Check{CheckLooseObjects, StatusCritical, "50001 loose objects (0.0 MiB)" + looseHint}},
 
-		{"no packs", maintenance.ObjectStats{}, Check{CheckPacks, StatusOK, "0 packs (0.0 MiB)"}},
-		{"packs below warn", maintenance.ObjectStats{Packs: 63, PackBytes: 104858}, Check{CheckPacks, StatusOK, "63 packs (0.1 MiB)"}},
-		{"packs at warn", maintenance.ObjectStats{Packs: 64, PackBytes: 104858}, Check{CheckPacks, StatusWarn, "64 packs (0.1 MiB)" + packHint}},
-		{"packs above warn", maintenance.ObjectStats{Packs: 65}, Check{CheckPacks, StatusWarn, "65 packs (0.0 MiB)" + packHint}},
-		{"packs below critical", maintenance.ObjectStats{Packs: 255, PackBytes: 5 << 30}, Check{CheckPacks, StatusWarn, "255 packs (5120.0 MiB)" + packHint}},
-		{"packs at critical", maintenance.ObjectStats{Packs: 256, PackBytes: 5 << 30}, Check{CheckPacks, StatusCritical, "256 packs (5120.0 MiB)" + packHint}},
-		{"packs above critical", maintenance.ObjectStats{Packs: 257}, Check{CheckPacks, StatusCritical, "257 packs (0.0 MiB)" + packHint}},
+		{"no packs", domain.ObjectStats{}, Check{CheckPacks, StatusOK, "0 packs (0.0 MiB)"}},
+		{"packs below warn", domain.ObjectStats{Packs: 63, PackBytes: 104858}, Check{CheckPacks, StatusOK, "63 packs (0.1 MiB)"}},
+		{"packs at warn", domain.ObjectStats{Packs: 64, PackBytes: 104858}, Check{CheckPacks, StatusWarn, "64 packs (0.1 MiB)" + packHint}},
+		{"packs above warn", domain.ObjectStats{Packs: 65}, Check{CheckPacks, StatusWarn, "65 packs (0.0 MiB)" + packHint}},
+		{"packs below critical", domain.ObjectStats{Packs: 255, PackBytes: 5 << 30}, Check{CheckPacks, StatusWarn, "255 packs (5120.0 MiB)" + packHint}},
+		{"packs at critical", domain.ObjectStats{Packs: 256, PackBytes: 5 << 30}, Check{CheckPacks, StatusCritical, "256 packs (5120.0 MiB)" + packHint}},
+		{"packs above critical", domain.ObjectStats{Packs: 257}, Check{CheckPacks, StatusCritical, "257 packs (0.0 MiB)" + packHint}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -705,22 +704,22 @@ func TestCharSidecarCheckIsOptional(t *testing.T) {
 func TestCharMaintenanceCheck(t *testing.T) {
 	// 10:30:15.9 at +02:00 is 08:30:15 UTC.
 	finished := time.Date(2026, 12, 20, 10, 30, 15, 900_000_000, time.FixedZone("EET", 2*3600))
-	ok := &maintenance.Record{
-		Status: maintenance.RunOK, Strategy: "full-cruft", FinishedAt: finished,
-		Before: maintenance.ObjectStats{LooseObjects: 6000}, After: maintenance.ObjectStats{LooseObjects: 12},
+	ok := &domain.MaintenanceRecord{
+		Status: domain.MaintenanceOK, Strategy: "full-cruft", FinishedAt: finished,
+		Before: domain.ObjectStats{LooseObjects: 6000}, After: domain.ObjectStats{LooseObjects: 12},
 	}
-	failed := &maintenance.Record{Status: maintenance.RunFailed, Error: "maintenance repack: disk full", Strategy: "geometric", FinishedAt: finished}
+	failed := &domain.MaintenanceRecord{Status: domain.MaintenanceFailed, Error: "maintenance repack: disk full", Strategy: "geometric", FinishedAt: finished}
 	cases := []struct {
 		name    string
-		record  *maintenance.Record
+		record  *domain.MaintenanceRecord
 		readErr string
 		want    Check
 	}{
 		{"never ran", nil, "", Check{CheckMaintenance, StatusOK, "maintenance never ran"}},
 		{"ok", ok, "", Check{CheckMaintenance, StatusOK, "last maintenance run at 2026-12-20T08:30:15Z (full-cruft): 6000 -> 12 loose objects"}},
 		{"failed", failed, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 2026-12-20T08:30:15Z: maintenance repack: disk full"}},
-		{"status missing counts as failed", &maintenance.Record{FinishedAt: finished}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 2026-12-20T08:30:15Z: "}},
-		{"zero record", &maintenance.Record{}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 0001-01-01T00:00:00Z: "}},
+		{"status missing counts as failed", &domain.MaintenanceRecord{FinishedAt: finished}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 2026-12-20T08:30:15Z: "}},
+		{"zero record", &domain.MaintenanceRecord{}, "", Check{CheckMaintenance, StatusWarn, "last maintenance run failed at 0001-01-01T00:00:00Z: "}},
 		{"unreadable", nil, "unexpected end of JSON input", Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: unexpected end of JSON input"}},
 		{"unreadable wins over a record", ok, "permission denied", Check{CheckMaintenance, StatusWarn, "cannot read the maintenance record: permission denied"}},
 	}
@@ -790,8 +789,8 @@ func TestCharDiagnoseErrors(t *testing.T) {
 
 	for _, repoPath := range []string{"", " \t"} {
 		for name, service := range map[string]*Service{
-			"complete service":  NewService(repoPath, charHealthy(), nil, fixedClock{}),
-			"without inspector": NewService(repoPath, nil, nil, fixedClock{}),
+			"complete service":  NewService(repoPath, Ports{Inspector: charHealthy(), Clock: fixedClock{}}),
+			"without inspector": NewService(repoPath, Ports{Clock: fixedClock{}}),
 		} {
 			report, err := service.Diagnose(ctx, Options{})
 			if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(report, Report{}) {
@@ -801,8 +800,8 @@ func TestCharDiagnoseErrors(t *testing.T) {
 	}
 
 	for name, service := range map[string]*Service{
-		"without inspector": NewService(t.TempDir(), nil, nil, fixedClock{}),
-		"without clock":     NewService(t.TempDir(), charHealthy(), nil, nil),
+		"without inspector": NewService(t.TempDir(), Ports{Clock: fixedClock{}}),
+		"without clock":     NewService(t.TempDir(), Ports{Inspector: charHealthy()}),
 	} {
 		report, err := service.Diagnose(ctx, Options{})
 		if err == nil || err.Error() != "doctor: missing dependencies" || !reflect.DeepEqual(report, Report{}) {
@@ -813,7 +812,7 @@ func TestCharDiagnoseErrors(t *testing.T) {
 	cause := errors.New("not a git repository")
 	inspector := charHealthy()
 	inspector.inspectErr = cause
-	report, err := NewService(t.TempDir(), inspector, &charProbe{}, fixedClock{}).Diagnose(ctx, Options{DBPath: charDBPath})
+	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Sidecar: &charProbe{}, Clock: fixedClock{}}).Diagnose(ctx, Options{DBPath: charDBPath})
 	if err == nil || err.Error() != "inspect repository: not a git repository" || !errors.Is(err, cause) {
 		t.Fatalf("err %q, want %q wrapping the cause", err, "inspect repository: not a git repository")
 	}

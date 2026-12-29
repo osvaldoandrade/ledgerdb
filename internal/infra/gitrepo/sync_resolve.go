@@ -98,7 +98,7 @@ func (rp *replayer) keepLocalDoc(ctx context.Context, unit syncUnit, localTree p
 	if local.deleted {
 		tx.Op, tx.Snapshot = domain.TxOpDelete, nil
 	}
-	if remoteFound && rp.store.historyMode() != domain.HistoryModeAmend {
+	if remoteFound && rp.mode != domain.HistoryModeAmend {
 		tx.ParentHash = remoteHead.hash
 	}
 	edits, err := rp.docTxEdits(unit.key, tx)
@@ -139,7 +139,7 @@ func (rp *replayer) docTxEdits(key string, tx domain.Transaction) ([]pathEdit, e
 		return nil, err
 	}
 	fileName := domain.TxCompactFile
-	if rp.store.historyMode() != domain.HistoryModeAmend {
+	if rp.mode != domain.HistoryModeAmend {
 		fileName = fmt.Sprintf("%d_%s%s", tx.Timestamp, tx.Op.String(), domain.TxFileExt)
 	}
 	streamHead, err := w.storeBlob([]byte(path.Join(domain.TxDirName, fileName) + "\n"))

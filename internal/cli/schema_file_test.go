@@ -1,4 +1,4 @@
-package filesystem
+package cli
 
 import (
 	"bytes"
@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// TestReadSchemaReturnsTheFileBytes pins that ReadSchema hands back the file
+// TestReadSchemaReturnsTheFileBytes pins that readSchema hands back the file
 // exactly as it is on disk: no trimming, no line ending or encoding change,
 // no check that it is JSON, and an empty file is an empty result without an
 // error. `collection apply` trims the bytes and checks them itself, and
@@ -40,12 +40,12 @@ func TestReadSchemaReturnsTheFileBytes(t *testing.T) {
 			if err := os.WriteFile(path, tc.content, 0o644); err != nil {
 				t.Fatalf("WriteFile: %v", err)
 			}
-			got, err := (SchemaSource{}).ReadSchema(context.Background(), path)
+			got, err := readSchema(context.Background(), path)
 			if err != nil {
-				t.Fatalf("ReadSchema error = %v", err)
+				t.Fatalf("readSchema error = %v", err)
 			}
 			if !bytes.Equal(got, tc.content) {
-				t.Fatalf("ReadSchema = %q, want %q", got, tc.content)
+				t.Fatalf("readSchema = %q, want %q", got, tc.content)
 			}
 		})
 	}
@@ -72,9 +72,9 @@ func TestReadSchemaMissingFile(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			path := tc.path
-			data, err := (SchemaSource{}).ReadSchema(context.Background(), path)
+			data, err := readSchema(context.Background(), path)
 			if err == nil {
-				t.Fatalf("ReadSchema(%q) = %q, nil; want an error", path, data)
+				t.Fatalf("readSchema(%q) = %q, nil; want an error", path, data)
 			}
 			if data != nil {
 				t.Errorf("data = %q, want nil with the error", data)
@@ -111,9 +111,9 @@ func TestReadSchemaMissingFile(t *testing.T) {
 // change what `collection apply --schema <dir>` does.
 func TestReadSchemaOnADirectory(t *testing.T) {
 	dir := t.TempDir()
-	data, err := (SchemaSource{}).ReadSchema(context.Background(), dir)
+	data, err := readSchema(context.Background(), dir)
 	if err == nil {
-		t.Fatalf("ReadSchema(%q) = %q, nil; want an error", dir, data)
+		t.Fatalf("readSchema(%q) = %q, nil; want an error", dir, data)
 	}
 	if data != nil {
 		t.Errorf("data = %q, want nil with the error", data)
@@ -154,9 +154,9 @@ func TestReadSchemaWithoutPermission(t *testing.T) {
 	if _, err := os.ReadFile(path); err == nil {
 		t.Skip("this user can read a file without permission bits")
 	}
-	data, err := (SchemaSource{}).ReadSchema(context.Background(), path)
+	data, err := readSchema(context.Background(), path)
 	if err == nil {
-		t.Fatalf("ReadSchema = %q, nil; want an error", data)
+		t.Fatalf("readSchema = %q, nil; want an error", data)
 	}
 	if data != nil {
 		t.Errorf("data = %q, want nil with the error", data)
@@ -171,7 +171,7 @@ func TestReadSchemaWithoutPermission(t *testing.T) {
 
 // TestReadSchemaChecksTheContextFirst pins that a context that is already
 // done wins over everything but the resolution of a relative path (see
-// TestReadSchemaWithoutWorkingDirectory): ReadSchema returns the context's
+// TestReadSchemaWithoutWorkingDirectory): readSchema returns the context's
 // own error, unwrapped and without the "read schema: " prefix, and no data,
 // whether the file exists or not. A refactor that read the file first, or wrapped the
 // context error like the others, would change what a cancelled command
@@ -202,7 +202,7 @@ func TestReadSchemaChecksTheContextFirst(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := (SchemaSource{}).ReadSchema(tc.ctx, tc.path)
+			data, err := readSchema(tc.ctx, tc.path)
 			if err != tc.want {
 				t.Fatalf("error = %v, want %v itself", err, tc.want)
 			}
@@ -213,8 +213,8 @@ func TestReadSchemaChecksTheContextFirst(t *testing.T) {
 	}
 }
 
-// TestReadSchemaResolvesThePath pins the resolution ReadSchema makes before it
-// reads, which the collection use case made before it called the source: a
+// TestReadSchemaResolvesThePath pins the resolution readSchema makes before it
+// reads, the one the collection use case made when it read the file itself: a
 // relative path is read from the working directory of the process, and the
 // errors name the absolute, cleaned path (filepath.Abs); an absolute path
 // that is not clean is cleaned. `collection apply --schema schemas/x.json`
@@ -238,8 +238,8 @@ func TestReadSchemaResolvesThePath(t *testing.T) {
 		t.Fatalf("Getwd: %v", err)
 	}
 
-	if got, err := (SchemaSource{}).ReadSchema(context.Background(), "schemas/users.json"); err != nil || !bytes.Equal(got, content) {
-		t.Fatalf("ReadSchema of a relative path = %q, %v; want %q", got, err, content)
+	if got, err := readSchema(context.Background(), "schemas/users.json"); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("readSchema of a relative path = %q, %v; want %q", got, err, content)
 	}
 	sep := string(filepath.Separator)
 	for _, tc := range []struct{ name, path, want string }{
@@ -247,10 +247,10 @@ func TestReadSchemaResolvesThePath(t *testing.T) {
 		{"a relative path with dots", "./schemas/../schemas/missing.json", filepath.Join(wd, "schemas", "missing.json")},
 		{"an absolute path that is not clean", wd + sep + "schemas" + sep + "." + sep + ".." + sep + "missing.json", filepath.Join(wd, "missing.json")},
 	} {
-		_, err := (SchemaSource{}).ReadSchema(context.Background(), tc.path)
+		_, err := readSchema(context.Background(), tc.path)
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || pathErr.Path != tc.want || !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("%s: ReadSchema(%q) = %v; want a missing file named %q", tc.name, tc.path, err, tc.want)
+			t.Errorf("%s: readSchema(%q) = %v; want a missing file named %q", tc.name, tc.path, err, tc.want)
 			continue
 		}
 		if want := "read schema: " + pathErr.Error(); err.Error() != want {
@@ -287,7 +287,7 @@ func TestReadSchemaWithoutWorkingDirectory(t *testing.T) {
 		t.Skipf("cannot remove the working directory: %v", err)
 	}
 
-	if got, err := (SchemaSource{}).ReadSchema(context.Background(), schema); err != nil || string(got) != "{}" {
+	if got, err := readSchema(context.Background(), schema); err != nil || string(got) != "{}" {
 		t.Errorf("absolute path without a working directory = %q, %v; want {}", got, err)
 	}
 
@@ -298,9 +298,9 @@ func TestReadSchemaWithoutWorkingDirectory(t *testing.T) {
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, ctx := range []context.Context{context.Background(), cancelled} {
-		data, err := (SchemaSource{}).ReadSchema(ctx, "schema.json")
+		data, err := readSchema(ctx, "schema.json")
 		if err == nil || data != nil {
-			t.Fatalf("ReadSchema(\"schema.json\") = %q, %v; want no data and an error", data, err)
+			t.Fatalf("readSchema(\"schema.json\") = %q, %v; want no data and an error", data, err)
 		}
 		if want := "resolve schema path: " + cause.Error(); err.Error() != want {
 			t.Errorf("error = %q, want %q", err, want)

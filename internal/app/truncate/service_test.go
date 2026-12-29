@@ -1,4 +1,4 @@
-package dr
+package truncate
 
 import (
 	"context"
@@ -8,16 +8,17 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// The fakes of the truncate ports below never fail and record nothing; no
-// call changes them, so calls may run at once. Like the git adapter's, they
-// stand for ports bound to the repository of the service, so no call names
-// one.
+// The fakes of the ports and codecs of a truncate below never fail and
+// record nothing; no call changes them, so calls may run at once. Like the
+// git adapter's, the ports stand for ports bound to the repository of the
+// service, so no call names one. No test here records a plan: the dry runs
+// and the requests refused before any port is called never reach an
+// executor, so the services are built without one.
 
-// fakeLister is a TruncateStreamLister that lists the scripted streams.
+// fakeLister is a chain.StreamLister that lists the scripted streams.
 type fakeLister struct{ streams []string }
 
 // ListDocStreams returns the scripted streams.
@@ -25,11 +26,11 @@ func (f fakeLister) ListDocStreams(context.Context) ([]string, error) {
 	return f.streams, nil
 }
 
-// fakeReadStore is a TruncateReadStore over a scripted head and tx files per
-// stream.
+// fakeReadStore is a chain.StreamReader over a scripted head and tx files
+// per stream.
 type fakeReadStore struct {
 	head  map[string]string
-	blobs map[string][]doc.TxBlob
+	blobs map[string][]chain.TxBlob
 }
 
 // LoadStreamHead returns the scripted head of stream, "" when it has none.
@@ -38,11 +39,11 @@ func (f fakeReadStore) LoadStreamHead(_ context.Context, stream string) (string,
 }
 
 // LoadStreamTxs returns the scripted tx files of stream.
-func (f fakeReadStore) LoadStreamTxs(_ context.Context, stream string) ([]doc.TxBlob, error) {
+func (f fakeReadStore) LoadStreamTxs(_ context.Context, stream string) ([]chain.TxBlob, error) {
 	return f.blobs[stream], nil
 }
 
-// fakeDecoder is a TruncateDecoder that looks the bytes of a tx file up in a
+// fakeDecoder is a chain.Decoder that looks the bytes of a tx file up in a
 // table.
 type fakeDecoder struct {
 	byBytes map[string]domain.Transaction
@@ -54,8 +55,8 @@ func (f fakeDecoder) Decode(b []byte) (domain.Transaction, error) {
 	return f.byBytes[string(b)], nil
 }
 
-// fakeHasher is a TruncateHasher whose hash of a tx file is its content, so
-// a parent hash in a test reads as the bytes of the parent ("tx1").
+// fakeHasher is a chain.Hasher whose hash of a tx file is its content, so a
+// parent hash in a test reads as the bytes of the parent ("tx1").
 type fakeHasher struct{}
 
 // SumHex returns b as a string.
@@ -125,7 +126,7 @@ func TestParseThresholdRejectsInvalid(t *testing.T) {
 // dry run nor confirmed fails with ErrTruncateConfirmation: recording a plan
 // and safety branches must be asked for explicitly.
 func TestTruncateRequiresConfirmation(t *testing.T) {
-	svc := NewTruncateService(t.TempDir(), fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
+	svc := NewService(t.TempDir(), Ports{Streams: fakeLister{}, Read: fakeReadStore{}}, chain.Codecs{Decoder: fakeDecoder{}, Hasher: fakeHasher{}})
 	_, err := svc.Truncate(context.Background(), TruncateOptions{Before: "2026-01-01"})
 	if !errors.Is(err, ErrTruncateConfirmation) {
 		t.Fatalf("expected ErrTruncateConfirmation, got %v", err)
@@ -135,14 +136,14 @@ func TestTruncateRequiresConfirmation(t *testing.T) {
 // TestTruncateRequiresThreshold checks that a truncate without a threshold
 // fails with ErrTruncateThresholdRequired, even as a dry run.
 func TestTruncateRequiresThreshold(t *testing.T) {
-	svc := NewTruncateService(t.TempDir(), fakeLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
+	svc := NewService(t.TempDir(), Ports{Streams: fakeLister{}, Read: fakeReadStore{}}, chain.Codecs{Decoder: fakeDecoder{}, Hasher: fakeHasher{}})
 	_, err := svc.Truncate(context.Background(), TruncateOptions{DryRun: true})
 	if !errors.Is(err, ErrTruncateThresholdRequired) {
 		t.Fatalf("expected ErrTruncateThresholdRequired, got %v", err)
 	}
 }
 
-// panicLister is a TruncateStreamLister that must not be reached: a check
+// panicLister is a chain.StreamLister that must not be reached: a check
 // that fails before the listing ends the call first.
 type panicLister struct{}
 
@@ -169,7 +170,7 @@ func TestTruncateChecksOptionsBeforeTheRepositoryPath(t *testing.T) {
 		{" \t", TruncateOptions{Before: "2026-01-01", Yes: true}, domain.ErrRepoPathRequired},
 	}
 	for _, tc := range cases {
-		svc := NewTruncateService(tc.repoPath, panicLister{}, fakeReadStore{}, fakeDecoder{}, fakeHasher{}, nil)
+		svc := NewService(tc.repoPath, Ports{Streams: panicLister{}, Read: fakeReadStore{}}, chain.Codecs{Decoder: fakeDecoder{}, Hasher: fakeHasher{}})
 		result, err := svc.Truncate(context.Background(), tc.opts)
 		if err != tc.want || !reflect.DeepEqual(result, TruncateResult{}) {
 			t.Fatalf("repo %q, %+v: result %+v, err %v; want a zero result and %v", tc.repoPath, tc.opts, result, err, tc.want)
@@ -247,7 +248,7 @@ func twoTxStream(stream string) (fakeReadStore, fakeDecoder) {
 	}
 	store := fakeReadStore{
 		head: map[string]string{stream: "tx2"},
-		blobs: map[string][]doc.TxBlob{stream: {
+		blobs: map[string][]chain.TxBlob{stream: {
 			{Path: "tx1", Bytes: []byte("tx1")},
 			{Path: "tx2", Bytes: []byte("tx2")},
 		}},
@@ -262,7 +263,7 @@ func twoTxStream(stream string) (fakeReadStore, fakeDecoder) {
 func TestTruncatePlansDropForOlderTxs(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
-	svc := NewTruncateService(t.TempDir(), fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
+	svc := NewService(t.TempDir(), Ports{Streams: fakeLister{streams: []string{stream}}, Read: store}, chain.Codecs{Decoder: decoder, Hasher: fakeHasher{}})
 
 	// The same instant in seconds, milliseconds and nanoseconds (2022-04-15).
 	// Before the magnitude fix, "1650000000" was read as nanoseconds (1970)
@@ -298,8 +299,8 @@ func TestTruncatePlansDropForOlderTxs(t *testing.T) {
 func TestTruncateRejectsDuplicateTxContent(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
-	store.blobs[stream] = append(store.blobs[stream], doc.TxBlob{Path: "copy", Bytes: []byte("tx1")})
-	svc := NewTruncateService(t.TempDir(), fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
+	store.blobs[stream] = append(store.blobs[stream], chain.TxBlob{Path: "copy", Bytes: []byte("tx1")})
+	svc := NewService(t.TempDir(), Ports{Streams: fakeLister{streams: []string{stream}}, Read: store}, chain.Codecs{Decoder: decoder, Hasher: fakeHasher{}})
 
 	_, err := svc.Truncate(context.Background(), TruncateOptions{Before: "1650000000", DryRun: true})
 	if !errors.Is(err, chain.ErrDuplicateHash) || !strings.Contains(err.Error(), stream) {
@@ -313,7 +314,7 @@ func TestTruncateRejectsBrokenChain(t *testing.T) {
 	const stream = "documents/users/DOC_abc"
 	store, decoder := twoTxStream(stream)
 	store.blobs[stream] = store.blobs[stream][1:] // drop the parent
-	svc := NewTruncateService(t.TempDir(), fakeLister{streams: []string{stream}}, store, decoder, fakeHasher{}, nil)
+	svc := NewService(t.TempDir(), Ports{Streams: fakeLister{streams: []string{stream}}, Read: store}, chain.Codecs{Decoder: decoder, Hasher: fakeHasher{}})
 
 	_, err := svc.Truncate(context.Background(), TruncateOptions{Before: "1650000000", DryRun: true})
 	if !errors.Is(err, chain.ErrMissingTx) {

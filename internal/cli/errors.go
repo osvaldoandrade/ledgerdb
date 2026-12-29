@@ -13,6 +13,7 @@ import (
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
+	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -109,7 +110,7 @@ type errorClass struct {
 // every package has initialized its sentinels.
 var errorClasses = []errorClass{
 	{code: ExitNotFound, kind: KindNotFound, sentinels: []*error{
-		&docapp.ErrDocNotFound,
+		&domain.ErrDocNotFound,
 		&docapp.ErrDocDeleted,
 		&docapp.ErrTxNotFound,
 		&inspectapp.ErrBlobNotFound,
@@ -134,12 +135,8 @@ var errorClasses = []errorClass{
 		&repoapp.ErrClonePathRequired,
 		&collectionapp.ErrCollectionRequired,
 		&collectionapp.ErrSchemaPathRequired,
-		&collectionapp.ErrInvalidCollectionName,
+		&domain.ErrInvalidCollectionName,
 		&collectionapp.ErrSchemaInvalidJSON,
-		&docapp.ErrCollectionRequired,
-		&docapp.ErrInvalidCollection,
-		&docapp.ErrDocIDRequired,
-		&docapp.ErrPayloadRequired,
 		&docapp.ErrTxReferenceRequired,
 		&docapp.ErrTxReferenceAmbiguous,
 		&inspectapp.ErrHashRequired,
@@ -166,9 +163,9 @@ var errorClasses = []errorClass{
 		&ErrScaffoldFileExists,
 		&ErrInvalidScaffoldName,
 		&drapp.ErrInvalidBackup,
-		&drapp.ErrTruncateThresholdRequired,
-		&drapp.ErrTruncateConfirmation,
-		&drapp.ErrInvalidThreshold,
+		&truncateapp.ErrTruncateThresholdRequired,
+		&truncateapp.ErrTruncateConfirmation,
+		&truncateapp.ErrInvalidThreshold,
 		&domain.ErrInvalidConflictPolicy,
 		&docapp.ErrSchemaViolation,
 		&docapp.ErrInvalidJSON,

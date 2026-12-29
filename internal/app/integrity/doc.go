@@ -16,15 +16,16 @@
 // the commit recorded in refs/ledgerdb/verified (refs/ledgerdb/verified-deep
 // for a deep one), and moves that ref to the verified commit when it finds no
 // issue; a verify since a given commit selects streams the same way and
-// records nothing. Both need a store that can compare two commits
-// (StreamScanner), and the first one a store that keeps the ref (RefStore).
+// records nothing. The store compares the two commits while it scans, and
+// keeps the ref.
 //
-// The package does no I/O itself: git and the codecs are reached through the
-// ports of ports.go, which the composition roots fill with the git adapter
-// (internal/infra/gitrepo) and the codecs of internal/infra. A VerifyService
-// is bound to one repository, the path NewVerifyService takes first, which
-// the driver resolved (for a restore, the composition root binds one to each
-// target); its stores are bound to the same repository.
+// The package does no I/O itself: git is reached through the Store of
+// ports.go, which the composition roots fill with the git adapter
+// (internal/infra/gitrepo), and the codecs through a chain.Codecs; the
+// issues it reports are the chain.Issue that maintenance reports too. A
+// VerifyService is bound to one repository, the path NewVerifyService takes
+// first, which the driver resolved (for a restore, the composition root
+// binds one to each target); its store is bound to the same repository.
 //
 // Concurrency: a VerifyService holds only its repository path and the ports
 // it was built with and never changes them, so it is safe for concurrent use

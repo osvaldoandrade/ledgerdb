@@ -23,11 +23,11 @@
 // is recorded in ledger_index_violations and never fails a sync.
 //
 // The package does no I/O itself. The repository (internal/infra/gitrepo,
-// bound to one repository), the sidecar (internal/infra/sqliteindex), the
-// codecs, the observers (internal/infra/telemetry) and the clock that times
-// a sync (internal/platform) are reached through the ports of ports.go,
-// which the composition roots, the CLI and the SDK, fill; the tests fill
-// them with fakes.
+// bound to one repository), the sidecar (internal/infra/sqliteindex) and the
+// observers (internal/infra/telemetry) are reached through the ports of
+// ports.go, the codecs and the clock that times a sync (internal/platform)
+// through a chain.Codecs; the composition roots, the CLI's and the SDK's,
+// fill them, the tests with fakes.
 //
 // Errors: the sentinels of errors.go can be matched with errors.Is. The CLI
 // prints their texts and maps them to exit codes, and a failed sync reports
@@ -35,9 +35,9 @@
 // ledgerdb_sync_errors_total (see classifyErr), so their texts and their
 // reasons never change.
 //
-// Concurrency: a SyncService only reads the ports it was built with, so it
-// is safe for concurrent use whenever they are; SetObserver and
-// WithIndexSpecReader are part of building it. Two syncs of one sidecar are
-// not coordinated here: the sidecar's adapter decides what may run at once.
+// Concurrency: a SyncService is complete once NewSyncService returns and only
+// reads the ports it was built with, so it is safe for concurrent use
+// whenever they are. Two syncs of one sidecar are not coordinated here: the
+// sidecar's adapter decides what may run at once.
 // A WatchLoop runs in the goroutine that calls Run.
 package index

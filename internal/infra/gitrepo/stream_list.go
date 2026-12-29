@@ -12,7 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -47,7 +47,7 @@ func (s *Store) ListDocStreams(ctx context.Context) ([]string, error) {
 	defer release()
 
 	tree, err := loadMainTree(repo)
-	if errors.Is(err, doc.ErrDocNotFound) {
+	if errors.Is(err, domain.ErrDocNotFound) {
 		return nil, nil
 	}
 	if err != nil {
@@ -116,8 +116,8 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, strea
 	return streams, nil
 }
 
-// ScanStreams implements integrity.StreamScanner on the repository of s. It
-// resolves main once and walks documents/ (and state/ when
+// ScanStreams implements the scan of integrity.Store on the repository of
+// s. It resolves main once and walks documents/ (and state/ when
 // opts.IncludeState) in a single pass inside one repository acquisition,
 // instead of re-opening the repository and re-resolving main twice per
 // stream.
@@ -375,7 +375,7 @@ func (sc *streamScan) readStream(level scanLevel, entry object.TreeEntry, stateE
 // recorded on the result (reported as issues) instead of aborting the scan.
 //
 // Guarantees: Txs are the *.txpb files of tx/, in tree order, up to the
-// first that cannot be read; TxsErr is doc.ErrDocNotFound itself when there
+// first that cannot be read; TxsErr is domain.ErrDocNotFound itself when there
 // is no tx/, "read tx tree: <cause>" or readBlob's error otherwise. HeadHash
 // is the content hash of the file HEAD names, found among the txs already
 // read when HEAD names one of them; an absent or empty HEAD leaves it empty;
@@ -389,7 +389,7 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 	txTree, err := streamTree.Tree(domain.TxDirName)
 	switch {
 	case errors.Is(err, object.ErrDirectoryNotFound):
-		data.TxsErr = doc.ErrDocNotFound
+		data.TxsErr = domain.ErrDocNotFound
 	case err != nil:
 		data.TxsErr = fmt.Errorf("read tx tree: %w", err)
 	default:
@@ -403,7 +403,7 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 				break
 			}
 			byName[txEntry.Name] = blob
-			data.Txs = append(data.Txs, doc.TxBlob{Path: path.Join(streamPath, domain.TxDirName, txEntry.Name), Bytes: blob})
+			data.Txs = append(data.Txs, chain.TxBlob{Path: path.Join(streamPath, domain.TxDirName, txEntry.Name), Bytes: blob})
 		}
 	}
 
@@ -444,27 +444,27 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 // readTreeFile's for a file that cannot be read.
 //
 // Time: O(b) | Space: O(b), where b is the size of the blob.
-func readHeadTarget(tree *object.Tree, basePath string) (doc.TxBlob, bool, error) {
+func readHeadTarget(tree *object.Tree, basePath string) (chain.TxBlob, bool, error) {
 	headContent, err := readTreeFile(tree, domain.StreamHeadFile)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
-			return doc.TxBlob{}, false, nil
+			return chain.TxBlob{}, false, nil
 		}
-		return doc.TxBlob{}, false, err
+		return chain.TxBlob{}, false, err
 	}
 	relPath := strings.TrimSpace(string(headContent))
 	if relPath == "" {
-		return doc.TxBlob{}, false, nil
+		return chain.TxBlob{}, false, nil
 	}
 	target := path.Join(basePath, relPath)
 	blob, err := readTreeFile(tree, relPath)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
-			return doc.TxBlob{}, false, fmt.Errorf("tx missing at %s", target)
+			return chain.TxBlob{}, false, fmt.Errorf("tx missing at %s", target)
 		}
-		return doc.TxBlob{}, false, err
+		return chain.TxBlob{}, false, err
 	}
-	return doc.TxBlob{Path: target, Bytes: blob}, true, nil
+	return chain.TxBlob{Path: target, Bytes: blob}, true, nil
 }
 
 // childEntry returns the entry called name in tree, or nil when tree is nil

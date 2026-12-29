@@ -9,7 +9,8 @@ import (
 
 // The remote operations have no use case: each runs a store of cfg bound to
 // the repository of cfg, whose signing and durability the commits a sync
-// replays follow, as the SDK's Client does.
+// replays follow, as the SDK's Client does; the commits a sync resolution
+// writes follow the history mode of cfg.
 
 // Fetch implements cli.Remote: origin's main fetched, and local main
 // fast-forwarded to it when that discards nothing.
@@ -23,7 +24,8 @@ func (p *Process) Fetch(ctx context.Context, cfg cli.Config) error {
 }
 
 // Sync implements cli.Remote: origin's main integrated and the local
-// commits pushed, without discarding any.
+// commits pushed, without discarding any, in the history mode of cfg (the
+// one the document writes of cfg follow), whatever opts says.
 //
 // Errors and concurrency: those of gitrepo.Store.Sync.
 //
@@ -32,6 +34,7 @@ func (p *Process) Fetch(ctx context.Context, cfg cli.Config) error {
 // transfer, d the commits walked, r the local commits replayed and s the
 // entries of the directories one of them changes.
 func (p *Process) Sync(ctx context.Context, cfg cli.Config, opts domain.SyncOptions) (domain.SyncResult, error) {
+	opts.HistoryMode = cfg.HistoryMode
 	return p.repo(cfg).Store.Sync(ctx, opts)
 }
 

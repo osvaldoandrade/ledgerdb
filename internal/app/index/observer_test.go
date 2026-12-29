@@ -29,7 +29,7 @@ func TestCombinedObserverFansOut(t *testing.T) {
 }
 
 // TestNewCombinedObserverReturnsNilWhenEmpty checks that nothing but nils
-// combines into no observer at all, so the caller can skip SetObserver.
+// combines into no observer at all, so the service is built without one.
 func TestNewCombinedObserverReturnsNilWhenEmpty(t *testing.T) {
 	if observer := NewCombinedObserver(nil, nil); observer != nil {
 		t.Fatalf("expected nil for all-nil inputs, got %T", observer)

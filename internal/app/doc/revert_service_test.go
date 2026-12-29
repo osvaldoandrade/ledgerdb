@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -32,7 +33,9 @@ func (dataHasher) SumHex(data []byte) string {
 // id nor a tx hash fails with ErrTxReferenceRequired.
 func TestRevertRequiresReference(t *testing.T) {
 	store := &fakeStore{}
-	service := NewRevertService("repo", store, store, passCanonicalizer{}, &fakeEncoder{}, mapDecoder{}, nil, dataHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewRevertService("repo", Ports{Read: store, Write: store},
+		chain.Codecs{Canonicalizer: passCanonicalizer{}, Encoder: &fakeEncoder{}, Decoder: mapDecoder{}, Hasher: dataHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{})
 	if !errors.Is(err, ErrTxReferenceRequired) {
@@ -47,7 +50,7 @@ func TestRevertRequiresReference(t *testing.T) {
 func TestRevertUsesTargetSnapshot(t *testing.T) {
 	store := &fakeStore{
 		head: "hash:tx2",
-		txs: []TxBlob{
+		txs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
 		},
@@ -77,7 +80,9 @@ func TestRevertUsesTargetSnapshot(t *testing.T) {
 	clock := fakeClock{now: time.Unix(1, 0).UTC()}
 	idGen := fakeIDGen{id: "01HREV"}
 
-	service := NewRevertService("repo", store, store, passCanonicalizer{}, encoder, decoder, nil, dataHasher{}, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewRevertService("repo", Ports{Read: store, Write: store},
+		chain.Codecs{Canonicalizer: passCanonicalizer{}, Encoder: encoder, Decoder: decoder, Hasher: dataHasher{}, Clock: clock, IDs: idGen},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{TxID: "tx1"})
 	if err != nil {

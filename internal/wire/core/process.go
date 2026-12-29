@@ -4,11 +4,12 @@
 // build it here.
 //
 // A Process holds what one process shares between its stores, maintainers,
-// inspectors and schema validators: the git runtime and the cache of compiled
-// schemas. A Repo is a store of a process bound to one repository, with the
-// settings of one SDK client or one CLI invocation, and builds the document
-// use cases on it, bound to the same repository. OpenSidecar opens the SQLite
-// sidecar both index syncs fill.
+// inspectors, schema validators and use cases: the git runtime, the cache of
+// compiled schemas, and the codecs, the wall clock and the one id generator
+// every use case is built with. A Repo is a store of a process bound to one
+// repository, with the settings of one SDK client or one CLI invocation, and
+// builds the document use cases on it, bound to the same repository.
+// OpenSidecar opens the SQLite sidecar both index syncs fill.
 //
 // Invariants: everything is built on the git runtime of its Process, so two
 // clients or invocations of one process share repository handles,
@@ -28,22 +29,30 @@
 package core
 
 import (
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqlitemaint"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
-// Process is what the stores, maintainers, inspectors and schema validators
-// of one process share: the git runtime (repository handles, background
-// compaction, fetch locks, the version of git) and the cache of compiled
-// schemas.
+// Process is what the stores, maintainers, inspectors, schema validators and
+// use cases of one process share: the git runtime (repository handles,
+// background compaction, fetch locks, the version of git), the cache of
+// compiled schemas, and the codecs, the wall clock and the id generator.
 //
 // Invariants: NewProcess makes one per process (the CLI per invocation it
 // executes, shared by the requests of serve; the SDK one for its whole
-// process); every store of the process comes from Repo.
+// process); every store of the process comes from Repo, and every use case
+// is built with Codecs, whose IDs is ids. A Process is used through its
+// pointer only: ids holds a lock.
 // Concurrency: safe for use from any number of goroutines.
 type Process struct {
 	// Git is the git runtime of the process. Its owner calls its switches
@@ -51,18 +60,39 @@ type Process struct {
 	// resident process, the manifest of a repository, and, in tests, the
 	// closing of pack files between operations.
 	Git *gitrepo.Runtime
+	// Codecs are the codecs, the wall clock and the id generator of every
+	// use case of the process: built once here, so that the roots do not
+	// list them at every constructor, and so that every write of the
+	// process takes its ids from one generator. Never written after
+	// NewProcess.
+	Codecs chain.Codecs
 	// schemas keeps the JSON Schemas the writes of every Repo of the process
 	// compiled, so that a collection's schema compiles once per process.
 	schemas *schema.Cache
+	// ids is the id generator of Codecs: one per process, safe for
+	// concurrent use, held by value so that it costs no allocation of its
+	// own, and reading no randomness before the first write.
+	ids ident.ULIDGenerator
 }
 
 // NewProcess returns a process with a new git runtime, which behaves as the
-// git adapter does with nothing switched (see gitrepo.NewRuntime), and an
-// empty schema cache.
+// git adapter does with nothing switched (see gitrepo.NewRuntime), an empty
+// schema cache, and its codecs: canonical JSON, TxV3, JSON Patch, SHA-256,
+// the wall clock and its id generator.
 //
 // Time: O(1) | Space: O(1).
 func NewProcess() *Process {
-	return &Process{Git: gitrepo.NewRuntime(), schemas: schema.NewCache()}
+	p := &Process{Git: gitrepo.NewRuntime(), schemas: schema.NewCache()}
+	p.Codecs = chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{},
+		Encoder:       txv3.Encoder{},
+		Decoder:       txv3.Decoder{},
+		Patcher:       jsonpatch.Patcher{},
+		Hasher:        hash.SHA256{},
+		Clock:         platform.RealClock{},
+		IDs:           &p.ids,
+	}
+	return p
 }
 
 // Close waits for the background compactions of the process and closes the
@@ -88,7 +118,7 @@ func (p *Process) Close() {
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
-	return maintenanceapp.NewRunService(repoPath, p.Git.NewMaintainer(repoPath), sqlitemaint.New(), platform.RealClock{})
+	return maintenanceapp.NewRunService(repoPath, maintenanceapp.RunPorts{Repo: p.Git.NewMaintainer(repoPath), Sidecar: sqlitemaint.New(), Clock: p.Codecs.Clock})
 }
 
 // DoctorService returns the health report (`ledgerdb doctor`,
@@ -100,7 +130,7 @@ func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
 //
 // Time: O(1) | Space: O(1).
 func (p *Process) DoctorService(repoPath string) *doctorapp.Service {
-	return doctorapp.NewService(repoPath, p.Git.NewInspector(repoPath), sqlitemaint.New(), platform.RealClock{})
+	return doctorapp.NewService(repoPath, doctorapp.Ports{Inspector: p.Git.NewInspector(repoPath), Sidecar: sqlitemaint.New(), Clock: p.Codecs.Clock})
 }
 
 // ManifestSource tells where the manifest of a repository came from (see

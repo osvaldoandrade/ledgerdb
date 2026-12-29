@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -14,8 +15,8 @@ import (
 // for the unit tests of the services: LoadStreamHead returns head,
 // LoadHeadTx headTx (for a stream and a state entry alike), LoadStreamTxs
 // txs, and no read fails. PutTx keeps the write in received and returns an
-// empty result, so the service fills in the tx hash and id itself. It
-// cannot walk, so the services read a stream through LoadStreamTxs.
+// empty result, so the service fills in the tx hash and id itself. Its walk
+// visits nothing, so the services read a stream through LoadStreamTxs.
 //
 // A test sets only the answers its service reads; a field left zero reads
 // as nothing stored (no head, an empty head tx, no tx file).
@@ -25,9 +26,9 @@ import (
 // the characterization tests script store failures through charStore.
 type fakeStore struct {
 	head     string
-	headTx   TxBlob
-	txs      []TxBlob
-	received TxWrite
+	headTx   chain.TxBlob
+	txs      []chain.TxBlob
+	received chain.TxWrite
 }
 
 // LoadStreamHead returns the scripted head hash, whatever stream is asked.
@@ -36,19 +37,25 @@ func (f *fakeStore) LoadStreamHead(context.Context, string) (string, error) {
 }
 
 // LoadHeadTx returns the scripted head tx, whatever path is asked.
-func (f *fakeStore) LoadHeadTx(context.Context, string) (TxBlob, error) {
+func (f *fakeStore) LoadHeadTx(context.Context, string) (chain.TxBlob, error) {
 	return f.headTx, nil
 }
 
 // LoadStreamTxs returns the scripted tx files, whatever stream is asked.
-func (f *fakeStore) LoadStreamTxs(context.Context, string) ([]TxBlob, error) {
+func (f *fakeStore) LoadStreamTxs(context.Context, string) ([]chain.TxBlob, error) {
 	return f.txs, nil
 }
 
+// WalkStreamTxs visits nothing and returns nil, whatever stream is asked,
+// so the services fall back to LoadStreamHead and LoadStreamTxs.
+func (f *fakeStore) WalkStreamTxs(context.Context, string, chain.WalkOptions, func(chain.TxBlob) (bool, error)) error {
+	return nil
+}
+
 // PutTx keeps write in received and succeeds with an empty result.
-func (f *fakeStore) PutTx(_ context.Context, write TxWrite) (PutResult, error) {
+func (f *fakeStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResult, error) {
 	f.received = write
-	return PutResult{}, nil
+	return chain.PutResult{}, nil
 }
 
 // fakeCanonicalizer returns out whatever the input, so a test can tell the
@@ -88,7 +95,7 @@ func (f fakeHasher) SumHex(data []byte) string {
 	return f.sum
 }
 
-// fakeClock is a Clock stopped at now.
+// fakeClock is a chain.Clock stopped at now.
 type fakeClock struct {
 	now time.Time
 }
@@ -111,44 +118,52 @@ func (f fakeIDGen) NewID() (string, error) {
 }
 
 // TestPutRequiresCollection checks that a put with a blank collection fails
-// with ErrCollectionRequired, which the CLI reports as invalid input.
+// with domain.ErrCollectionRequired, which the CLI reports as invalid input.
 func TestPutRequiresCollection(t *testing.T) {
-	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPutService("repo", Ports{Write: &fakeStore{}},
+		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), " ", "doc", []byte(`{}`))
-	if !errors.Is(err, ErrCollectionRequired) {
+	if !errors.Is(err, domain.ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
 }
 
 // TestPutRejectsInvalidCollection checks that a collection name that is not
-// one portable path component fails with ErrInvalidCollection: the name
-// becomes a directory of the repository, so a name like "users/.." must not
-// reach the store.
+// one portable path component fails with domain.ErrInvalidCollectionName:
+// the name becomes a directory of the repository, so a name like "users/.."
+// must not reach the store.
 func TestPutRejectsInvalidCollection(t *testing.T) {
-	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPutService("repo", Ports{Write: &fakeStore{}},
+		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), "users/..", "doc", []byte(`{}`))
-	if !errors.Is(err, ErrInvalidCollection) {
-		t.Fatalf("expected ErrInvalidCollection, got %v", err)
+	if !errors.Is(err, domain.ErrInvalidCollectionName) {
+		t.Fatalf("expected ErrInvalidCollectionName, got %v", err)
 	}
 }
 
 // TestPutRequiresDocID checks that a put with a blank document id fails with
-// ErrDocIDRequired.
+// domain.ErrDocIDRequired.
 func TestPutRequiresDocID(t *testing.T) {
-	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPutService("repo", Ports{Write: &fakeStore{}},
+		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), "users", " ", []byte(`{}`))
-	if !errors.Is(err, ErrDocIDRequired) {
+	if !errors.Is(err, domain.ErrDocIDRequired) {
 		t.Fatalf("expected ErrDocIDRequired, got %v", err)
 	}
 }
 
 // TestPutRequiresPayload checks that a put without a document fails with
-// ErrPayloadRequired instead of storing an empty one.
+// domain.ErrMissingPayload instead of storing an empty one.
 func TestPutRequiresPayload(t *testing.T) {
-	service := NewPutService("repo", &fakeStore{}, fakeCanonicalizer{}, &fakeEncoder{}, fakeHasher{}, fakeClock{}, fakeIDGen{}, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPutService("repo", Ports{Write: &fakeStore{}},
+		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), "users", "doc", nil)
-	if !errors.Is(err, ErrPayloadRequired) {
-		t.Fatalf("expected ErrPayloadRequired, got %v", err)
+	if !errors.Is(err, domain.ErrMissingPayload) {
+		t.Fatalf("expected ErrMissingPayload, got %v", err)
 	}
 }
 
@@ -164,7 +179,9 @@ func TestPutBuildsTxAndWrites(t *testing.T) {
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 2).UTC()}
 	idGen := fakeIDGen{id: "01H123"}
-	service := NewPutService("repo", store, fakeCanonicalizer{out: canonical}, encoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAppend)
+	service := NewPutService("repo", Ports{Write: store},
+		chain.Codecs{Canonicalizer: fakeCanonicalizer{out: canonical}, Encoder: encoder, Hasher: hasher, Clock: clock, IDs: idGen},
+		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	result, err := service.Put(context.Background(), "users", "doc1", []byte(`{"b":2}`))
 	if err != nil {
@@ -205,7 +222,9 @@ func TestPutAmendSkipsParentHash(t *testing.T) {
 	hasher := fakeHasher{sum: "hash"}
 	clock := fakeClock{now: time.Unix(1, 2).UTC()}
 	idGen := fakeIDGen{id: "01H123"}
-	service := NewPutService("repo", store, fakeCanonicalizer{out: canonical}, encoder, hasher, clock, idGen, domain.StreamLayoutFlat, domain.HistoryModeAmend)
+	service := NewPutService("repo", Ports{Write: store},
+		chain.Codecs{Canonicalizer: fakeCanonicalizer{out: canonical}, Encoder: encoder, Hasher: hasher, Clock: clock, IDs: idGen},
+		domain.StreamLayoutFlat, domain.HistoryModeAmend, Options{})
 
 	_, err := service.Put(context.Background(), "users", "doc1", []byte(`{"b":2}`))
 	if err != nil {

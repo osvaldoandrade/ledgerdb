@@ -134,7 +134,10 @@ func Generate(ctx context.Context, dir string, p Profile) (GenStats, error) {
 	if p.PayloadScale <= 0 {
 		p.PayloadScale = 1
 	}
-	init := repoapp.NewInitService(dir, gitrepo.NewRuntime().NewStore(dir, gitrepo.StoreOptions{}), fixedClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
+	init := repoapp.NewInitService(dir, repoapp.InitPorts{
+		Store: gitrepo.NewRuntime().NewStore(dir, gitrepo.StoreOptions{}),
+		Clock: fixedClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+	})
 	if err := init.Init(ctx, repoapp.InitOptions{
 		Name: "scale-" + p.Name, StreamLayout: domain.StreamLayoutSharded, HistoryMode: domain.HistoryModeAppend,
 	}); err != nil {

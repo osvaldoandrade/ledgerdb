@@ -63,24 +63,23 @@ func (m *charManifest) WriteManifest(_ context.Context, manifest domain.Manifest
 	return nil
 }
 
-// charApply is one call of the collection applier, with what the schema
-// file held while the call ran. The applier is bound to the repository, so
-// a call names none.
+// charApply is one call of the collection applier, with the schema it was
+// given as text. The applier is bound to the repository, so a call names
+// none.
 type charApply struct {
 	collection string
-	schemaDir  string
-	schemaName string
 	schema     string
 	indexes    []domain.IndexSpec
 }
 
-// charApplier is a CollectionApplier that reads the schema file it is given
-// and records the call. It needs t, through which it reports a schema file
-// it cannot read.
+// charApplier is a CollectionApplier that records every call, with a copy
+// of the schema it is given.
+//
+// Why it no longer needs t: the schema used to come in a temporary file,
+// which it read during the call and reported through t when it could not;
+// review item C31 removed that file, and the schema comes as bytes.
 type charApplier struct {
-	t     *testing.T
 	calls []charApply
-	paths []string
 	// err fails the call number errAt (1-based).
 	err   error
 	errAt int
@@ -88,53 +87,19 @@ type charApplier struct {
 	before func(call int)
 }
 
-// Apply runs before with the number of this call, reads the schema file
-// while the call runs (failing the test with t.Errorf when it cannot),
-// records the call, and returns err when this is the errAt-th call.
+// Apply runs before with the number of this call, records the call with
+// the schema as text, and returns err when this is the errAt-th call.
 //
-// Time: O(s) | Space: O(s), where s is the size of the schema file.
-func (a *charApplier) Apply(_ context.Context, collection, schemaPath string, indexes []domain.IndexSpec) error {
+// Time: O(s) | Space: O(s), where s is the size of the schema.
+func (a *charApplier) Apply(_ context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error {
 	if a.before != nil {
 		a.before(len(a.calls) + 1)
 	}
-	schema, err := os.ReadFile(schemaPath)
-	if err != nil {
-		a.t.Errorf("the schema file of %s cannot be read during the call: %v", collection, err)
-	}
-	a.paths = append(a.paths, schemaPath)
-	a.calls = append(a.calls, charApply{
-		collection: collection,
-		schemaDir:  filepath.Dir(schemaPath), schemaName: filepath.Base(schemaPath), schema: string(schema),
-		indexes: indexes,
-	})
+	a.calls = append(a.calls, charApply{collection: collection, schema: string(schema), indexes: indexes})
 	if a.err != nil && len(a.calls) == a.errAt {
 		return a.err
 	}
 	return nil
-}
-
-// charTempDir points the process' temporary directory at a directory of the
-// test, because applying a migration writes its schema to a temporary file.
-// It sets TMPDIR, TMP and TEMP with t.Setenv, so its test must not run in
-// parallel, and skips the test where the system ignores them. It returns
-// the directory as the system spells it.
-//
-// Time: O(1) | Space: O(1): one directory and two stats.
-func charTempDir(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
-		t.Setenv(name, dir)
-	}
-	// The system may spell the directory differently: compare the files, and
-	// use the system's spelling from here on.
-	got := os.TempDir()
-	want, wantErr := os.Stat(dir)
-	have, haveErr := os.Stat(got)
-	if wantErr != nil || haveErr != nil || !os.SameFile(want, have) {
-		t.Skipf("cannot redirect the temporary directory on this system: %s", got)
-	}
-	return filepath.Clean(got)
 }
 
 // charRepo creates a repository directory with the given migration files
@@ -203,7 +168,7 @@ func TestCharDiscoveryOrderAndIgnoredEntries(t *testing.T) {
 	writeMigration(t, filepath.Join(repo, "migrations", "nested"), "0007_inside.json", charMigration("inside"))
 
 	want := []string{"0001_first", "00002_c", "0002_a", "0010_b", "9999_e-f_G", "10000_d"}
-	status, err := migrate.NewService(repo, &charApplier{t: t}, &charManifest{}, filesystem.MigrationFiles{RepoPath: repo}).Status(context.Background())
+	status, err := migrate.NewService(repo, migrate.Ports{Applier: &charApplier{}, Manifest: &charManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}}).Status(context.Background())
 	if err != nil || !reflect.DeepEqual(status.Pending, want) {
 		t.Fatalf("pending = %v, %v; want %v", status.Pending, err, want)
 	}
@@ -250,8 +215,8 @@ func TestCharInvalidMigrationNames(t *testing.T) {
 		"0001users.json",
 	} {
 		repo := charRepo(t, map[string]string{name: charMigration("users"), "0002_fine.json": charMigration("fine")})
-		applier, manifest := &charApplier{t: t}, &charManifest{}
-		service := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo})
+		applier, manifest := &charApplier{}, &charManifest{}
+		service := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 		want := "invalid migration filename (expected NNNN_slug.json): " + name
 
 		_, err := service.Status(context.Background())
@@ -271,13 +236,13 @@ func TestCharInvalidMigrationNames(t *testing.T) {
 
 	// With several bad names the first in the order of the file names wins.
 	repo := charRepo(t, map[string]string{"zz.json": "{}", "aa.json": "{}", "mm.json": "{}"})
-	if _, err := migrate.NewService(repo, &charApplier{t: t}, &charManifest{}, filesystem.MigrationFiles{RepoPath: repo}).Status(context.Background()); err == nil ||
+	if _, err := migrate.NewService(repo, migrate.Ports{Applier: &charApplier{}, Manifest: &charManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}}).Status(context.Background()); err == nil ||
 		err.Error() != "invalid migration filename (expected NNNN_slug.json): aa.json" {
 		t.Fatalf("several invalid names: %v", err)
 	}
 
 	repo = charRepo(t, map[string]string{"99999999999999999999_big.json": charMigration("big")})
-	_, err := migrate.NewService(repo, &charApplier{t: t}, &charManifest{}, filesystem.MigrationFiles{RepoPath: repo}).Status(context.Background())
+	_, err := migrate.NewService(repo, migrate.Ports{Applier: &charApplier{}, Manifest: &charManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}}).Status(context.Background())
 	const wantRange = `parse migration number 99999999999999999999_big.json: strconv.Atoi: parsing "99999999999999999999": value out of range`
 	if err == nil || err.Error() != wantRange || !errors.Is(err, strconv.ErrRange) || errors.Is(err, migrate.ErrInvalidMigrationName) {
 		t.Fatalf("a number beyond int = %v, want %q", err, wantRange)
@@ -294,7 +259,7 @@ func TestCharInvalidMigrationNames(t *testing.T) {
 func TestCharMigrationsDirectory(t *testing.T) {
 	bare := t.TempDir()
 	manifest := &charManifest{}
-	service := migrate.NewService(bare, &charApplier{t: t}, manifest, filesystem.MigrationFiles{RepoPath: bare})
+	service := migrate.NewService(bare, migrate.Ports{Applier: &charApplier{}, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: bare}})
 	status, err := service.Status(context.Background())
 	if err != nil || !reflect.DeepEqual(status, migrate.StatusResult{Applied: []string{}, Pending: []string{}}) {
 		t.Fatalf("Status without migrations/ = %+v, %v", status, err)
@@ -308,7 +273,7 @@ func TestCharMigrationsDirectory(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(blocked, "migrations"), []byte("a file, not a directory"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	blockedService := migrate.NewService(blocked, &charApplier{t: t}, manifest, filesystem.MigrationFiles{RepoPath: blocked})
+	blockedService := migrate.NewService(blocked, migrate.Ports{Applier: &charApplier{}, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: blocked}})
 	if runtime.GOOS == "windows" {
 		// Windows answers a directory listing of a regular file with "path
 		// not found", which reads as fs.ErrNotExist: the file reads as a
@@ -337,7 +302,7 @@ func TestCharMigrationsDirectory(t *testing.T) {
 		t.Fatalf("abs: %v", err)
 	}
 	relative := &charManifest{}
-	if _, err := migrate.NewService(abs, &charApplier{t: t}, relative, filesystem.MigrationFiles{RepoPath: abs}).Status(context.Background()); err != nil {
+	if _, err := migrate.NewService(abs, migrate.Ports{Applier: &charApplier{}, Manifest: relative, Files: filesystem.MigrationFiles{RepoPath: abs}}).Status(context.Background()); err != nil {
 		t.Fatalf("Status on a resolved relative path: %v", err)
 	}
 	if relative.loads != 1 {
@@ -346,10 +311,10 @@ func TestCharMigrationsDirectory(t *testing.T) {
 
 	for _, empty := range []string{"", "  "} {
 		untouched := &charManifest{}
-		if _, err := migrate.NewService(empty, &charApplier{t: t}, untouched, filesystem.MigrationFiles{RepoPath: empty}).Status(context.Background()); err != domain.ErrRepoPathRequired {
+		if _, err := migrate.NewService(empty, migrate.Ports{Applier: &charApplier{}, Manifest: untouched, Files: filesystem.MigrationFiles{RepoPath: empty}}).Status(context.Background()); err != domain.ErrRepoPathRequired {
 			t.Errorf("Status(%q) = %v", empty, err)
 		}
-		if _, err := migrate.NewService(empty, &charApplier{t: t}, untouched, filesystem.MigrationFiles{RepoPath: empty}).Apply(context.Background(), migrate.ApplyOptions{}); err != domain.ErrRepoPathRequired {
+		if _, err := migrate.NewService(empty, migrate.Ports{Applier: &charApplier{}, Manifest: untouched, Files: filesystem.MigrationFiles{RepoPath: empty}}).Apply(context.Background(), migrate.ApplyOptions{}); err != domain.ErrRepoPathRequired {
 			t.Errorf("Apply(%q) = %v", empty, err)
 		}
 		if untouched.loads != 0 {
@@ -383,7 +348,7 @@ func TestCharStatus(t *testing.T) {
 		{[]string{"0001_a.json"}, `{"applied":["0001_a.json"],"pending":["0001_a","0002_b","0003_c"]}`},
 	} {
 		manifest := &charManifest{manifest: domain.Manifest{AppliedMigrations: tc.applied}}
-		status, err := migrate.NewService(repo, &charApplier{t: t}, manifest, filesystem.MigrationFiles{RepoPath: repo}).Status(context.Background())
+		status, err := migrate.NewService(repo, migrate.Ports{Applier: &charApplier{}, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Status(context.Background())
 		if err != nil {
 			t.Fatalf("applied %v: %v", tc.applied, err)
 		}
@@ -403,10 +368,10 @@ func TestCharStatus(t *testing.T) {
 	}
 
 	failing := errors.New("manifest unreadable")
-	if _, err := migrate.NewService(repo, &charApplier{t: t}, &charManifest{loadErr: failing}, filesystem.MigrationFiles{RepoPath: repo}).Status(context.Background()); err != failing {
+	if _, err := migrate.NewService(repo, migrate.Ports{Applier: &charApplier{}, Manifest: &charManifest{loadErr: failing}, Files: filesystem.MigrationFiles{RepoPath: repo}}).Status(context.Background()); err != failing {
 		t.Fatalf("Status with an unreadable manifest = %v", err)
 	}
-	if _, err := migrate.NewService(repo, &charApplier{t: t}, &charManifest{loadErr: failing}, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{}); err != failing {
+	if _, err := migrate.NewService(repo, migrate.Ports{Applier: &charApplier{}, Manifest: &charManifest{loadErr: failing}, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{}); err != failing {
 		t.Fatalf("Apply with an unreadable manifest = %v", err)
 	}
 }
@@ -450,9 +415,9 @@ func TestCharApplyPlan(t *testing.T) {
 		// The missing file is reported before the unknown target.
 		{[]string{"0009_gone"}, 4, "", "applied migration missing from migrations directory: 0009_gone", migrate.ErrAppliedMissing},
 	} {
-		applier := &charApplier{t: t}
+		applier := &charApplier{}
 		manifest := &charManifest{manifest: domain.Manifest{AppliedMigrations: tc.applied}}
-		result, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{Target: tc.target, DryRun: true})
+		result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{Target: tc.target, DryRun: true})
 		if len(applier.calls) != 0 || len(manifest.writes) != 0 {
 			t.Errorf("applied %v, target %d: a dry run changed something", tc.applied, tc.target)
 		}
@@ -469,12 +434,12 @@ func TestCharApplyPlan(t *testing.T) {
 	}
 
 	// The same errors without the dry run, and nothing was applied.
-	applier := &charApplier{t: t}
+	applier := &charApplier{}
 	manifest := &charManifest{manifest: domain.Manifest{AppliedMigrations: []string{"0009_gone"}}}
-	if _, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{}); !errors.Is(err, migrate.ErrAppliedMissing) {
+	if _, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{}); !errors.Is(err, migrate.ErrAppliedMissing) {
 		t.Fatalf("Apply with a missing applied migration = %v", err)
 	}
-	if _, err := migrate.NewService(repo, applier, &charManifest{}, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{Target: 4}); !errors.Is(err, migrate.ErrTargetNotFound) {
+	if _, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: &charManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{Target: 4}); !errors.Is(err, migrate.ErrTargetNotFound) {
 		t.Fatalf("Apply with an unknown target = %v", err)
 	}
 	if len(applier.calls) != 0 || len(manifest.writes) != 0 {
@@ -485,16 +450,18 @@ func TestCharApplyPlan(t *testing.T) {
 // TestCharApplyRunsEachMigration pins one whole apply. For every selected
 // migration, in order, the collection applier (bound, like the manifest
 // store, to the repository of the service) is called with the trimmed
-// collection, the path of a temporary file that holds the schema exactly as
-// it is written in the migration (also when it is not an object), and one
-// single-field index per non-blank entry of "indexes", trimmed. The
-// temporary file is named ledgerdb-migrate-*.json, lives in the system's
-// temporary directory and is gone when the migration is done. After each
-// migration the manifest is written with that name appended to the applied
-// list and every other field untouched, so an interrupted apply resumes
-// where it stopped.
+// collection, the schema exactly as it is written in the migration (also
+// when it is not an object), and one single-field index per non-blank entry
+// of "indexes", trimmed. After each migration the manifest is written with
+// that name appended to the applied list and every other field untouched,
+// so an interrupted apply resumes where it stopped.
+//
+// The schema used to reach the applier in a temporary file,
+// ledgerdb-migrate-*.json in the system's temporary directory, removed
+// before the next migration and gone at the end, and this test pinned that
+// file; review item C31 removed it on purpose, and the applier gets the
+// bytes, compared here as it compared the file's content.
 func TestCharApplyRunsEachMigration(t *testing.T) {
-	tmp := charTempDir(t)
 	repo := charRepo(t, map[string]string{
 		"0001_users.json":  `{"collection":" users ","schema":{"type":"object","required":["email"]},"indexes":[" email ","", "  ", "org.id"]}`,
 		"0002_orders.json": `{"collection":"orders","schema":true,"unknown":"keys are ignored"}`,
@@ -507,17 +474,9 @@ func TestCharApplyRunsEachMigration(t *testing.T) {
 		StreamLayout: domain.StreamLayoutFlat, HistoryMode: domain.HistoryModeAmend,
 		AppliedMigrations: []string{"0003_done"},
 	}}
-	applier := &charApplier{t: t}
-	applier.before = func(call int) {
-		// The schema file of the previous migration is already removed.
-		for _, earlier := range applier.paths {
-			if _, err := os.Stat(earlier); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("call %d: the schema file of an earlier migration is still there (%v)", call, err)
-			}
-		}
-	}
+	applier := &charApplier{}
 
-	result, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{})
+	result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
@@ -538,16 +497,9 @@ func TestCharApplyRunsEachMigration(t *testing.T) {
 		t.Fatalf("applier calls = %+v", applier.calls)
 	}
 	for i, got := range applier.calls {
-		if got.schemaDir != tmp || !strings.HasPrefix(got.schemaName, "ledgerdb-migrate-") || !strings.HasSuffix(got.schemaName, ".json") {
-			t.Errorf("call %d: schema file %s in %s, want ledgerdb-migrate-*.json in %s", i+1, got.schemaName, got.schemaDir, tmp)
-		}
-		got.schemaDir, got.schemaName = "", ""
 		if !reflect.DeepEqual(got, wantCalls[i]) {
 			t.Errorf("call %d = %+v, want %+v", i+1, got, wantCalls[i])
 		}
-	}
-	if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
-		t.Fatalf("temporary files left behind: %v (%v)", left, err)
 	}
 
 	wantApplied := [][]string{
@@ -566,7 +518,7 @@ func TestCharApplyRunsEachMigration(t *testing.T) {
 	}
 
 	// Applying again finds nothing to do and writes nothing.
-	again, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{})
+	again, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 	if err != nil || !reflect.DeepEqual(again, migrate.ApplyResult{}) || len(applier.calls) != 3 || len(manifest.writes) != 3 {
 		t.Fatalf("second Apply = %+v, %v", again, err)
 	}
@@ -575,16 +527,15 @@ func TestCharApplyRunsEachMigration(t *testing.T) {
 // TestCharApplyKeepsTheSchemaBytes pins that the schema reaches the applier
 // byte for byte as the migration file has it: the order of its keys and its
 // spacing are not normalised on the way. The collection use case stores
-// what it reads from that file, so a refactor that decodes and re-encodes
+// what it is given, only trimmed, so a refactor that decodes and re-encodes
 // the schema would change the collection files written to the repository.
 func TestCharApplyKeepsTheSchemaBytes(t *testing.T) {
-	charTempDir(t)
 	const schema = `{ "type" : "object",
   "properties": {"z": {"type":"string"}, "a": {"type":"number"}},
 	"description": "<b>&amp;</b>" }`
 	repo := charRepo(t, map[string]string{"0001_spaced.json": `{"collection":"spaced", "schema": ` + schema + ` }`})
-	applier := &charApplier{t: t}
-	if _, err := migrate.NewService(repo, applier, &charManifest{}, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{}); err != nil {
+	applier := &charApplier{}
+	if _, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: &charManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{}); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
 	if len(applier.calls) != 1 || applier.calls[0].schema != schema {
@@ -598,13 +549,17 @@ func TestCharApplyKeepsTheSchemaBytes(t *testing.T) {
 // is only read when its turn comes. Two details matter to whoever resumes:
 // a manifest that cannot be written is "persist manifest after N: <cause>",
 // and N is then already in the result's applied list although the manifest
-// does not hold it, so the next apply runs N again; and the temporary
-// schema file is removed on failure too.
+// does not hold it, so the next apply runs N again.
+//
+// The temporary schema file this test also pinned (removed on failure too,
+// and an apply that failed with "create temp schema: ..." when there was no
+// temporary directory) is gone with review item C31: an apply no longer
+// needs a temporary directory, which the sub-test "no temporary directory"
+// now pins.
 func TestCharApplyFailures(t *testing.T) {
 	boom := errors.New("boom")
 
 	t.Run("migration file content", func(t *testing.T) {
-		tmp := charTempDir(t)
 		for _, tc := range []struct {
 			body     string
 			wantErr  string
@@ -622,8 +577,8 @@ func TestCharApplyFailures(t *testing.T) {
 			{`{}`, "apply 0002_bad: migration 0002_bad: collection is required", true, 1, false},
 		} {
 			repo := charRepo(t, map[string]string{"0001_ok.json": charMigration("ok"), "0002_bad.json": tc.body, "0003_never.json": charMigration("never")})
-			applier, manifest := &charApplier{t: t}, &charManifest{}
-			result, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{})
+			applier, manifest := &charApplier{}, &charManifest{}
+			result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 			if err == nil || !strings.HasPrefix(err.Error(), tc.wantErr) || (tc.exact && err.Error() != tc.wantErr) {
 				t.Errorf("body %q: Apply = %v, want %q", tc.body, err, tc.wantErr)
 			}
@@ -632,16 +587,12 @@ func TestCharApplyFailures(t *testing.T) {
 				t.Errorf("body %q: result %+v, %d applier call(s), manifest %v", tc.body, result, len(applier.calls), manifest.manifest.AppliedMigrations)
 			}
 		}
-		if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
-			t.Fatalf("temporary files left behind: %v (%v)", left, err)
-		}
 	})
 
 	t.Run("applier", func(t *testing.T) {
-		tmp := charTempDir(t)
 		repo := charRepo(t, map[string]string{"0001_a.json": charMigration("a"), "0002_b.json": charMigration("b"), "0003_c.json": charMigration("c")})
-		applier, manifest := &charApplier{t: t, err: boom, errAt: 2}, &charManifest{}
-		result, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{})
+		applier, manifest := &charApplier{err: boom, errAt: 2}, &charManifest{}
+		result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 		if !errors.Is(err, boom) || err.Error() != "apply 0002_b: boom" {
 			t.Fatalf("Apply = %v", err)
 		}
@@ -649,16 +600,12 @@ func TestCharApplyFailures(t *testing.T) {
 			!reflect.DeepEqual(manifest.manifest.AppliedMigrations, []string{"0001_a"}) {
 			t.Fatalf("result %+v, %d applier call(s), manifest writes %+v", result, len(applier.calls), manifest.writes)
 		}
-		if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
-			t.Fatalf("temporary files left behind: %v (%v)", left, err)
-		}
 	})
 
 	t.Run("manifest write", func(t *testing.T) {
-		charTempDir(t)
 		repo := charRepo(t, map[string]string{"0001_a.json": charMigration("a"), "0002_b.json": charMigration("b"), "0003_c.json": charMigration("c")})
-		applier, manifest := &charApplier{t: t}, &charManifest{writeErr: boom, writeErrAt: 2}
-		result, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{})
+		applier, manifest := &charApplier{}, &charManifest{writeErr: boom, writeErrAt: 2}
+		result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 		if !errors.Is(err, boom) || err.Error() != "persist manifest after 0002_b: boom" {
 			t.Fatalf("Apply = %v", err)
 		}
@@ -669,6 +616,10 @@ func TestCharApplyFailures(t *testing.T) {
 		}
 	})
 
+	// Without a temporary directory an apply works: the schema reaches the
+	// applier as bytes (review item C31). Before, it failed with "apply
+	// 0001_a: create temp schema: <cause>", having applied and written
+	// nothing.
 	t.Run("no temporary directory", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "missing")
 		for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
@@ -678,26 +629,27 @@ func TestCharApplyFailures(t *testing.T) {
 			t.Skipf("cannot redirect the temporary directory on this system: %s", os.TempDir())
 		}
 		repo := charRepo(t, map[string]string{"0001_a.json": charMigration("a")})
-		applier, manifest := &charApplier{t: t}, &charManifest{}
-		result, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{})
-		if !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "apply 0001_a: create temp schema: ") {
+		applier, manifest := &charApplier{}, &charManifest{}
+		result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
+		if err != nil {
 			t.Fatalf("Apply = %v", err)
 		}
-		if !reflect.DeepEqual(result, migrate.ApplyResult{}) || len(applier.calls) != 0 || len(manifest.writes) != 0 {
-			t.Fatalf("result %+v, %d applier call(s), manifest writes %+v", result, len(applier.calls), manifest.writes)
+		if !reflect.DeepEqual(result, migrate.ApplyResult{Applied: []string{"0001_a"}}) ||
+			!reflect.DeepEqual(applier.calls, []charApply{{collection: "a", schema: `{"type":"object"}`, indexes: []domain.IndexSpec{}}}) ||
+			len(manifest.writes) != 1 || !reflect.DeepEqual(manifest.manifest.AppliedMigrations, []string{"0001_a"}) {
+			t.Fatalf("result %+v, applier calls %+v, manifest writes %+v", result, applier.calls, manifest.writes)
 		}
 	})
 
 	t.Run("migration file removed meanwhile", func(t *testing.T) {
-		charTempDir(t)
 		repo := charRepo(t, map[string]string{"0001_a.json": charMigration("a"), "0002_b.json": charMigration("b")})
-		applier, manifest := &charApplier{t: t}, &charManifest{}
+		applier, manifest := &charApplier{}, &charManifest{}
 		applier.before = func(int) {
 			if err := os.Remove(filepath.Join(repo, "migrations", "0002_b.json")); err != nil {
 				t.Errorf("remove: %v", err)
 			}
 		}
-		result, err := migrate.NewService(repo, applier, manifest, filesystem.MigrationFiles{RepoPath: repo}).Apply(context.Background(), migrate.ApplyOptions{})
+		result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 		if !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "apply 0002_b: read migration: ") {
 			t.Fatalf("Apply = %v", err)
 		}

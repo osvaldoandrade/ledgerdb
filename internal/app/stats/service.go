@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -19,24 +20,26 @@ const (
 // Service computes the summary of `ledgerdb stats`.
 //
 // Invariants: built by NewService; it holds the repository path it is bound
-// to and its two ports, and nothing else; the store is bound to the same
-// repository.
+// to, its store, bound to the same repository, and the decoder of its
+// codecs, and nothing else.
 // Concurrency: safe for concurrent use when its ports are; it adds no lock.
 type Service struct {
 	repoPath string
 	store    StatsStore
-	decoder  Decoder
+	// decoder reads only the timestamp of a tx file; a file that does not
+	// decode is skipped, not reported.
+	decoder chain.Decoder
 }
 
 // NewService returns a Service bound to the repository at repoPath, over a
-// store bound to the same repository and decoder. A blank repoPath is kept
-// as it is and refused by Stats.
+// store bound to the same repository and the decoder of codecs. A blank
+// repoPath is kept as it is and refused by Stats.
 //
-// Requires: neither port is nil; they are not checked here, so a nil port
-// panics at the first call that needs it.
+// Requires: store and codecs.Decoder are not nil; they are not checked here,
+// so a nil port panics at the first call that needs it.
 // Concurrency: safe from any goroutine.
-func NewService(repoPath string, store StatsStore, decoder Decoder) *Service {
-	return &Service{repoPath: repoPath, store: store, decoder: decoder}
+func NewService(repoPath string, store StatsStore, codecs chain.Codecs) *Service {
+	return &Service{repoPath: repoPath, store: store, decoder: codecs.Decoder}
 }
 
 // Options narrows what a Stats call looks at.

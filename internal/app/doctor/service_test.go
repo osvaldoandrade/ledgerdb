@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // testNow is the time of fixedClock. The tests of both files of the package
@@ -77,10 +77,10 @@ func healthy() *fakeInspector {
 		facts: RepoFacts{
 			Main:     MainFacts{Exists: true, Hash: mainHash},
 			Manifest: ManifestFacts{Present: true, Layout: "sharded", HistoryMode: "append"},
-			Objects:  maintenance.ObjectStats{LooseObjects: 10, Packs: 2, IdxBytes: 1 << 20},
+			Objects:  domain.ObjectStats{LooseObjects: 10, Packs: 2, IdxBytes: 1 << 20},
 			GCAuto:   GCAutoFacts{Set: true, Value: "0"},
-			Maintenance: &maintenance.Record{
-				Status: maintenance.RunOK, Strategy: "geometric", FinishedAt: testNow.Add(-time.Hour),
+			Maintenance: &domain.MaintenanceRecord{
+				Status: domain.MaintenanceOK, Strategy: "geometric", FinishedAt: testNow.Add(-time.Hour),
 			},
 		},
 		format: FormatFacts{Found: true, Layout: "sharded", HistoryMode: "append"},
@@ -111,7 +111,7 @@ func checkByName(t *testing.T, report Report, name string) Check {
 // the number of lock files the inspector reports.
 func diagnose(t *testing.T, inspector *fakeInspector, probe SidecarProbe, opts Options) Report {
 	t.Helper()
-	report, err := NewService(t.TempDir(), inspector, probe, fixedClock{}).Diagnose(context.Background(), opts)
+	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Sidecar: probe, Clock: fixedClock{}}).Diagnose(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestDiagnoseThresholdsAndSeverities(t *testing.T) {
 			f.remote = RemoteFacts{}
 		}, CheckRemote, StatusOK, "no remote tracking ref"},
 		{"maintenance failed", func(f *fakeInspector) {
-			f.facts.Maintenance = &maintenance.Record{Status: maintenance.RunFailed, Error: "disk full", FinishedAt: testNow}
+			f.facts.Maintenance = &domain.MaintenanceRecord{Status: domain.MaintenanceFailed, Error: "disk full", FinishedAt: testNow}
 		}, CheckMaintenance, StatusWarn, "disk full"},
 		{"maintenance never ran", func(f *fakeInspector) { f.facts.Maintenance = nil }, CheckMaintenance, StatusOK, "never ran"},
 	}
@@ -271,10 +271,10 @@ func TestDiagnoseSidecarLag(t *testing.T) {
 func TestDiagnoseFailsOnlyWhenRepositoryCannotBeInspected(t *testing.T) {
 	inspector := healthy()
 	inspector.inspectErr = errors.New("not a git repository")
-	if _, err := NewService(t.TempDir(), inspector, nil, fixedClock{}).Diagnose(context.Background(), Options{}); err == nil {
+	if _, err := NewService(t.TempDir(), Ports{Inspector: inspector, Clock: fixedClock{}}).Diagnose(context.Background(), Options{}); err == nil {
 		t.Fatal("expected an error")
 	}
-	if _, err := NewService("", healthy(), nil, fixedClock{}).Diagnose(context.Background(), Options{}); err == nil {
+	if _, err := NewService("", Ports{Inspector: healthy(), Clock: fixedClock{}}).Diagnose(context.Background(), Options{}); err == nil {
 		t.Fatal("expected an error for an empty path")
 	}
 }

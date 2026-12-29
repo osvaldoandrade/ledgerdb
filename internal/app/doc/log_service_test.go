@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -37,29 +38,29 @@ func (m mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 }
 
 // TestLogRequiresCollection checks that a log with a blank collection fails
-// with ErrCollectionRequired.
+// with domain.ErrCollectionRequired.
 func TestLogRequiresCollection(t *testing.T) {
-	service := NewLogService("repo", &fakeStore{}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", Ports{Read: &fakeStore{}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}}, domain.StreamLayoutFlat)
 	_, err := service.Log(context.Background(), " ", "doc")
-	if !errors.Is(err, ErrCollectionRequired) {
+	if !errors.Is(err, domain.ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
 	}
 }
 
 // TestLogNotFound checks that the log of a document whose stream has no head
-// is ErrDocNotFound.
+// is domain.ErrDocNotFound.
 func TestLogNotFound(t *testing.T) {
-	service := NewLogService("repo", &fakeStore{head: ""}, mapDecoder{}, mapHasher{}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", Ports{Read: &fakeStore{head: ""}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}}, domain.StreamLayoutFlat)
 	_, err := service.Log(context.Background(), "users", "doc")
-	if !errors.Is(err, ErrDocNotFound) {
+	if !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
 }
 
 // TestLogPaginatedRoundTrip checks that paging a chain of five transactions
 // two at a time returns every entry once, newest first, with a next cursor
-// on each full page and none on the last. The store cannot walk, so each
-// page is cut from the full chain.
+// on each full page and none on the last. The store's walk visits nothing,
+// so each page is cut from the full chain.
 func TestLogPaginatedRoundTrip(t *testing.T) {
 	// Build a chain of 5 txs: hash1 -> hash2 -> hash3 -> hash4 -> hash5 (head).
 	txs := []domain.Transaction{
@@ -71,15 +72,15 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	}
 	decoderValues := map[string]domain.Transaction{}
 	hasherValues := map[string]string{}
-	blobs := make([]TxBlob, len(txs))
+	blobs := make([]chain.TxBlob, len(txs))
 	for i, tx := range txs {
 		key := "tx" + string(rune('1'+i))
 		decoderValues[key] = tx
 		hasherValues[key] = "hash" + string(rune('1'+i))
-		blobs[i] = TxBlob{Bytes: []byte(key)}
+		blobs[i] = chain.TxBlob{Bytes: []byte(key)}
 	}
 	store := &fakeStore{head: "hash5", txs: blobs}
-	service := NewLogService("repo", store, mapDecoder{values: decoderValues}, mapHasher{values: hasherValues}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: mapDecoder{values: decoderValues}, Hasher: mapHasher{values: hasherValues}}, domain.StreamLayoutFlat)
 
 	// Page 1 of 2 (limit 2, expect 2 entries + next cursor).
 	page, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2})
@@ -133,11 +134,13 @@ func TestLogPaginatedRejectsInvalidCursor(t *testing.T) {
 	tx1 := domain.Transaction{TxID: "a", ParentHash: "", Timestamp: 1, Op: domain.TxOpPut}
 	store := &fakeStore{
 		head: "hash1",
-		txs:  []TxBlob{{Bytes: []byte("tx1")}},
+		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
-	service := NewLogService("repo", store,
-		mapDecoder{values: map[string]domain.Transaction{"tx1": tx1}},
-		mapHasher{values: map[string]string{"tx1": "hash1"}},
+	service := NewLogService("repo", Ports{Read: store},
+		chain.Codecs{
+			Decoder: mapDecoder{values: map[string]domain.Transaction{"tx1": tx1}},
+			Hasher:  mapHasher{values: map[string]string{"tx1": "hash1"}},
+		},
 		domain.StreamLayoutFlat,
 	)
 
@@ -171,13 +174,13 @@ func TestLogOrdersByParentChain(t *testing.T) {
 	}
 	store := &fakeStore{
 		head: "hash3",
-		txs: []TxBlob{
+		txs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
 			{Bytes: []byte("tx3")},
 		},
 	}
-	service := NewLogService("repo", store, decoder, hasher, domain.StreamLayoutFlat)
+	service := NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: decoder, Hasher: hasher}, domain.StreamLayoutFlat)
 
 	entries, err := service.Log(context.Background(), "users", "doc")
 	if err != nil {

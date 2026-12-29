@@ -4,14 +4,15 @@
 // so that verify is checked against every shape of history LedgerDB writes
 // (patches, deletes, re-creations, snapshots) and the state entries beside
 // it. It cannot be a test of package integrity: gitrepo imports integrity,
-// whose scanner and ref ports it implements, so a test inside integrity that
-// imported it would close an import cycle.
+// whose Store port it implements, so a test inside integrity that imported
+// it would close an import cycle.
 package integrity_test
 
 import (
 	"context"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
@@ -30,8 +31,9 @@ import (
 const layout = domain.StreamLayoutSharded
 
 // ledger drives the production services against a real repository, in
-// append mode, failing its test on the first error: the store and every
-// service it builds are bound to repoPath, as a composition root binds them.
+// append mode, failing its test on the first error: every service it builds
+// is given that mode and hands it to the store in its writes, and the store
+// and every service are bound to repoPath, as a composition root binds them.
 // It belongs to the test that made it and is used from that test's goroutine
 // only.
 type ledger struct {
@@ -59,7 +61,7 @@ var gitRuntime = gitrepo.NewRuntime()
 func newLedger(t *testing.T) *ledger {
 	t.Helper()
 	repoPath := t.TempDir()
-	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{HistoryMode: domain.HistoryModeAppend})
+	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{})
 	if err := store.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -73,7 +75,13 @@ func newLedger(t *testing.T) *ledger {
 // size of payload (canonical JSON sorts the members of every object).
 func (l *ledger) put(docID, payload string) {
 	l.t.Helper()
-	svc := docapp.NewPutService(l.repoPath, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	svc := docapp.NewPutService(l.repoPath, docapp.Ports{Read: l.store, Write: l.store}, chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{},
+		Encoder:       txv3.Encoder{},
+		Hasher:        hash.SHA256{},
+		Clock:         platform.RealClock{},
+		IDs:           ident.NewULIDGenerator(),
+	}, layout, domain.HistoryModeAppend, docapp.Options{})
 	if _, err := svc.Put(l.ctx, "items", docID, []byte(payload)); err != nil {
 		l.t.Fatalf("put %s: %v", docID, err)
 	}
@@ -86,7 +94,15 @@ func (l *ledger) put(docID, payload string) {
 // document).
 func (l *ledger) patch(docID, ops string) {
 	l.t.Helper()
-	svc := docapp.NewPatchService(l.repoPath, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	svc := docapp.NewPatchService(l.repoPath, docapp.Ports{Read: l.store, Write: l.store}, chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{},
+		Encoder:       txv3.Encoder{},
+		Decoder:       txv3.Decoder{},
+		Patcher:       jsonpatch.Patcher{},
+		Hasher:        hash.SHA256{},
+		Clock:         platform.RealClock{},
+		IDs:           ident.NewULIDGenerator(),
+	}, layout, domain.HistoryModeAppend, docapp.Options{})
 	if _, err := svc.Patch(l.ctx, "items", docID, []byte(ops)); err != nil {
 		l.t.Fatalf("patch %s: %v", docID, err)
 	}
@@ -98,7 +114,13 @@ func (l *ledger) patch(docID, ops string) {
 // the head transaction.
 func (l *ledger) del(docID string) {
 	l.t.Helper()
-	svc := docapp.NewDeleteService(l.repoPath, l.store, l.store, txv3.Encoder{}, txv3.Decoder{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), layout, domain.HistoryModeAppend)
+	svc := docapp.NewDeleteService(l.repoPath, docapp.Ports{Read: l.store, Write: l.store}, chain.Codecs{
+		Encoder: txv3.Encoder{},
+		Decoder: txv3.Decoder{},
+		Hasher:  hash.SHA256{},
+		Clock:   platform.RealClock{},
+		IDs:     ident.NewULIDGenerator(),
+	}, layout, domain.HistoryModeAppend)
 	if _, err := svc.Delete(l.ctx, "items", docID); err != nil {
 		l.t.Fatalf("delete %s: %v", docID, err)
 	}
@@ -112,7 +134,15 @@ func (l *ledger) del(docID string) {
 // of its transactions, k their number and d the size of its document.
 func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 	l.t.Helper()
-	svc := maintenanceapp.NewSnapshotService(l.repoPath, l.store, l.store, l.store, canonicaljson.Canonicalizer{}, txv3.Encoder{}, txv3.Decoder{}, jsonpatch.Patcher{}, hash.SHA256{}, platform.RealClock{}, ident.NewULIDGenerator(), domain.HistoryModeAppend)
+	svc := maintenanceapp.NewSnapshotService(l.repoPath, maintenanceapp.SnapshotPorts{Streams: l.store, Read: l.store, Write: l.store}, chain.Codecs{
+		Canonicalizer: canonicaljson.Canonicalizer{},
+		Encoder:       txv3.Encoder{},
+		Decoder:       txv3.Decoder{},
+		Patcher:       jsonpatch.Patcher{},
+		Hasher:        hash.SHA256{},
+		Clock:         platform.RealClock{},
+		IDs:           ident.NewULIDGenerator(),
+	}, domain.HistoryModeAppend)
 	result, err := svc.Snapshot(l.ctx, maintenanceapp.SnapshotOptions{Threshold: threshold})
 	if err != nil {
 		l.t.Fatalf("snapshot: %v", err)
@@ -121,14 +151,14 @@ func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 }
 
 // verify runs VerifyService over the repository with opts and returns its
-// result; the store is both lister and reader, so the scanner and ref
-// capabilities of the git adapter are used.
+// result, over the git adapter's store, which scans and keeps the verified
+// refs.
 //
 // Time: O(R + Σ(b + k·d) + S·log S) | Space: O(S + I + w·B), with R, S, b,
 // k, d, I, w and B as in VerifyService.Verify.
 func (l *ledger) verify(opts integrityapp.VerifyOptions) integrityapp.VerifyResult {
 	l.t.Helper()
-	svc := integrityapp.NewVerifyService(l.repoPath, l.store, l.store, txv3.Decoder{}, hash.SHA256{}, jsonpatch.Patcher{})
+	svc := integrityapp.NewVerifyService(l.repoPath, l.store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
 	result, err := svc.Verify(l.ctx, opts)
 	if err != nil {
 		l.t.Fatalf("verify %+v: %v", opts, err)
@@ -209,8 +239,8 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	if _, err := l.store.PutTx(l.ctx, docapp.TxWrite{
-		StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx,
+	if _, err := l.store.PutTx(l.ctx, chain.TxWrite{
+		StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx, HistoryMode: domain.HistoryModeAppend,
 		StatePath: domain.StatePath(layout, "items", "a"), StateTxBytes: stateBytes, StateTxHash: hash.SHA256{}.SumHex(stateBytes), StateTx: stateTx,
 	}); err != nil {
 		t.Fatalf("PutTx: %v", err)
@@ -224,7 +254,7 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 		t.Fatalf("expected one state mismatch, got %+v", deep)
 	}
 	issue := deep.Issues[0]
-	if issue.Code != integrityapp.IssueStateMismatch || issue.StreamPath != streamOf("a") {
+	if issue.Code != chain.IssueStateMismatch || issue.StreamPath != streamOf("a") {
 		t.Fatalf("unexpected issue %+v", issue)
 	}
 }

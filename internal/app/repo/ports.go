@@ -46,6 +46,16 @@ type Clock interface {
 	Now() time.Time
 }
 
+// InitPorts are the ports of an InitService: the store that creates the
+// repository and the clock that dates its manifest.
+//
+// Why named fields: the constructors of the package take two ports or more
+// by name.
+type InitPorts struct {
+	Store Store
+	Clock Clock
+}
+
 // ManifestRepairStore is the port RepairManifestService uses to inspect the
 // repository it is bound to and persist its db.yaml.
 type ManifestRepairStore interface {

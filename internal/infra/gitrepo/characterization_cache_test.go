@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -108,11 +108,11 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 	before := countMainCommits(t, repo)
 	stores := []*Store{first, second, third}
 	const writers = 12
-	writes := make([]doc.TxWrite, writers)
+	writes := make([]chain.TxWrite, writers)
 	for i := range writes {
 		tx := putTxDoc(fmt.Sprintf("concurrent-%d", i), int64(100+i))
 		writes[i] = buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
-		writes[i].ExpectedStreamHead = doc.ExpectNoStream
+		writes[i].ExpectedStreamHead = chain.ExpectNoStream
 	}
 	var wg sync.WaitGroup
 	errs := make([]error, writers)
@@ -295,8 +295,8 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 	if head, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
 		t.Errorf("LoadStreamHead through the stale handle = %q, %v; want \"\" and no error", head, err)
 	}
-	if _, err := store.LoadHeadTx(ctx, stream); err != doc.ErrDocNotFound {
-		t.Errorf("LoadHeadTx through the stale handle: %v; want doc.ErrDocNotFound", err)
+	if _, err := store.LoadHeadTx(ctx, stream); err != domain.ErrDocNotFound {
+		t.Errorf("LoadHeadTx through the stale handle: %v; want domain.ErrDocNotFound", err)
 	}
 	if streams, err := store.ListDocStreams(ctx); err != nil || streams != nil {
 		t.Errorf("ListDocStreams through the stale handle = %v, %v; want nil", streams, err)
