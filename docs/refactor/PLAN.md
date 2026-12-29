@@ -281,9 +281,19 @@ Round 1 reviewed `4d4ee12`; `REVIEWS.md` holds the three reviews, whose items
 are named here by reviewer and number (A1 is item 1 of reviewer A). Every item
 is implemented, or refused for a reason recorded in `REVIEWS.md` when the
 round closes. Contracts change first, in series (R2-1, then R2-5a, then
-R2-5b); the other packages run in parallel on disjoint files, in two
-batches: R2-6a, R2-8 and R2-10, then R2-6b, R2-7, R2-9 and R2-10b, because
-the CLI, sync and truncate packages build on what the first batch adds.
+R2-5b); the other packages run in parallel on disjoint files, in three
+batches: R2-6a, R2-8 and R2-10; then R2-6b, R2-7 and R2-10b, which build on
+the git runner, the atomic writer and the use cases of the first; then R2-9,
+because the sync package adds the class of its "committed, not published"
+error to the CLI's error table, a file the CLI package rewrites.
+
+Items that span packages are split by file. The due policy of A14, the
+doctor verdict of B7 and the remedies of A16 are added by R2-10 and adopted
+by the CLI in R2-9. The truncate parts of C48 and B29 and the `Since`
+classification of C44 are R2-6b's. Sync's copies of the next-transaction
+rule (B6), of the tree editor (B10) and of the transaction file name (A6)
+go in R2-7, which owns `tree_edit.go` with the sync files. The backup
+package's directory flush (A6) and duplicates (B28) are R2-10b's.
 
 | WP | Items | Files | After |
 | --- | --- | --- | --- |
@@ -298,9 +308,9 @@ the CLI, sync and truncate packages build on what the first batch adds.
 | R2-6a git core | A8, B4, C9 (one git runner, whose environment is a test boundary so the git adapter's tests can run in parallel), A7, B11, C10, A6 (one atomic writer, names, hashes), C2, C7, C26 (signing, push), B16 | `internal/infra/gitrepo` but `sync*.go`, `internal/infra/hash`, the shared file helpers in `internal/platform` | R2-5b |
 | R2-8 SDK | B15, C22, C25, A20, A4/C43 (lazy process), A2/B7/C24 (watch loop), C50 (example) | `pkg/ledgerdbsdk` but `doc.go`, `sync.go`; `tests/sdk_example` | R2-5b |
 | R2-10 use cases | C4, C13 (index), C15, C45, C47, C16, B7 and A16 (doctor verdict, remedies), A14 (due policy), C48 (the 10-method port), B28, B8, C28, C39, C38 (doc), B29, C44 (wrapping) | `internal/app` but `dr` and `truncate`, `internal/infra/sqliteindex`, the wiring of what it changes | R2-5b |
-| R2-6b git performance | B3, C1, C3, C11, C12, C14, C13 (state walk), B2, C41, C45 (compaction), C48 and B29 (truncate, both sides), C44 (`Since` classification) | `internal/infra/gitrepo` but `sync*.go`, `push.go`; `internal/app/truncate` | R2-6a, R2-10 |
-| R2-7 sync | A1, B1, C30, A2/B7 (auto-sync), C5, C8, B13, C26 (sync), C45 (sync), C10 (fetch), C12 (fetch), C47 (sync), B19 (sync), B25 (refspecs), B15 and C23 (the SDK's write-then-sync and Push) | `internal/infra/gitrepo/sync*.go`, `push.go`, a new use case in `internal/app`, `internal/wire/remote.go`, `internal/cli/{autosync,cmd_sync}.go`, `pkg/ledgerdbsdk/{doc,sync}.go` | R2-6a, R2-10 |
-| R2-9 CLI | C6, B14, C29, A14 (serve calls the use cases and the due policy), C27, A4/B25/C43 (logger, streams), C45 (serve), C47 (buffered stats, serve's write-through), B24, B23/C42, B22, C44, C39, C48 (scaffold), C21, C38, B7 (doctor verdict), A16 (short hashes), B29 (metrics output) | `internal/cli` but the sync files, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-10 |
+| R2-6b git performance | B3, C1, C3, C11, C12, C14, C13 (state walk), B2, C41, C45 (compaction), C48 and B29 (truncate, both sides), C44 (`Since` classification) | `internal/infra/gitrepo` but `sync*.go`, `push.go`, `tree_edit.go`; `internal/app/truncate`; the constants it shares with `internal/domain`, `internal/app/{doctor,stats}`; the compaction hook in `internal/wire/core` | R2-6a, R2-10 |
+| R2-7 sync | A1, B1, C30, A2/B7 (auto-sync), C5, C8, B13, C26 (sync), C45 (sync), C10 (fetch), C12 (fetch), C47 (sync), B19 (sync), B25 (refspecs), B15 and C23 (the SDK's write-then-sync and Push), B6, B10 and A6 (sync's copies of the next transaction, the tree editor, the file name) | `internal/infra/gitrepo/sync*.go`, `push.go`, `tree_edit.go`, a new use case in `internal/app`, the stream-directory predicate in `internal/domain`, `internal/wire/remote.go`, `internal/cli/{autosync,cmd_sync}.go` and the class of its error in `internal/cli/errors.go`, `pkg/ledgerdbsdk/{doc,sync}.go` | R2-6a, R2-10 |
+| R2-9 CLI | C6, B14, C29, A14 (serve calls the use cases and the due policy), C27, A4/B25/C43 (logger, streams), C45 (serve), C47 (buffered stats, serve's write-through), B24, B23/C42, B22, C44, C39, C48 (scaffold), C21, C38, B7 (doctor verdict), A16 (short hashes), B29 (metrics output) | `internal/cli` but the sync files, `internal/platform`, `pkg/ledgerdb`, `cmd`, `internal/archtest` | R2-10, R2-7 |
 | R2-10b backup and restore | C17, C18, C10 (restore), A6 (directory flush), B28, C47 (staging), C48, B29, C42, C39, B22 (dr parts) | `internal/app/dr`, `internal/infra/backupfile` | R2-6a |
 | R2-11 git packages | A6 (split), B16, C41, C42 (gitrepo) | `internal/infra/gitrepo` | R2-6b, R2-7 |
 | R2-12 tests | A18, B30, B31, C33, C34, C35 (benchmarks), C50 (benchmarks), C51 | `*_test.go`, `bench`, `internal/testutil` | R2-11 |
