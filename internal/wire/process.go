@@ -36,19 +36,21 @@ import (
 // with the methods that implement every family of cli.Deps on it. Its
 // methods take the cli.Config of an invocation and each builds one thing.
 //
-// Invariants: made by NewProcess, so the embedded process is never nil; its
-// Close (core.Process.Close) releases the files of the process, which stays
-// usable.
+// Invariants: made by NewProcess, which initializes the embedded process in
+// place (core.InitProcess); its Close (core.Process.Close) releases the
+// files of the process, which stays usable. A Process is used through its
+// pointer only, as the process it embeds.
 // Concurrency: see the package comment.
-// Why a struct that embeds the pointer: Close, Git and Codecs of the shared
-// process are its own without a forwarder, and the methods of the CLI stay
+// Why a struct that embeds the shared process: Close, Git and Codecs are its
+// own without a forwarder or a conversion, and the methods of the CLI stay
 // apart from the constructors the SDK shares.
-// Why pointer receivers: the families of Deps hold the one *Process, and
-// the binary carries one copy of each method; value receivers would add a
-// wrapper for each (about 36 KiB of binary) to save the one small
-// allocation of NewProcess.
+// Why embedded by value, with pointer receivers: one allocation holds both
+// (a pointer to the shared process would cost every CLI process a second
+// one), the families of Deps hold the one *Process, and the binary carries
+// one copy of each method (value receivers would add a wrapper for each,
+// about 36 KiB of binary).
 type Process struct {
-	*core.Process
+	core.Process
 }
 
 // NewProcess returns the composition root of a new process (see
@@ -57,7 +59,9 @@ type Process struct {
 //
 // Time: O(1) | Space: O(1).
 func NewProcess() *Process {
-	return &Process{core.NewProcess()}
+	p := new(Process)
+	core.InitProcess(&p.Process)
+	return p
 }
 
 // Deps returns the dependencies of the commands, every family implemented by

@@ -51,11 +51,12 @@ import (
 // background compaction, fetch locks, the version of git), the cache of
 // compiled schemas, and the codecs, the wall clock and the id generator.
 //
-// Invariants: NewProcess makes one per process (the CLI per invocation it
-// executes, shared by the requests of serve; the SDK one for its whole
-// process); every store of the process comes from Repo, and every use case
-// is built with Codecs, whose IDs is ids. A Process is used through its
-// pointer only: ids holds a lock.
+// Invariants: NewProcess, or InitProcess in place, makes one per process
+// (the CLI per invocation it executes, shared by the requests of serve; the
+// SDK one for its whole process); every store of the process comes from
+// Repo, and every use case is built with Codecs, whose IDs is ids. A Process
+// is used through its pointer only, and never copied: ids holds a lock, and
+// Codecs.IDs points to it.
 // Concurrency: safe for use from any number of goroutines.
 type Process struct {
 	// Git is the git runtime of the process. Its owner calls its switches
@@ -67,7 +68,7 @@ type Process struct {
 	// use case of the process: built once here, so that the roots do not
 	// list them at every constructor, and so that every write of the
 	// process takes its ids from one generator. Never written after
-	// NewProcess.
+	// InitProcess.
 	Codecs chain.Codecs
 	// schemas keeps the JSON Schemas the writes of every Repo of the process
 	// compiled, so that a collection's schema compiles once per process.
@@ -85,7 +86,22 @@ type Process struct {
 //
 // Time: O(1) | Space: O(1).
 func NewProcess() *Process {
-	p := &Process{Git: gitrepo.NewRuntime(), schemas: schema.NewCache()}
+	p := new(Process)
+	InitProcess(p)
+	return p
+}
+
+// InitProcess makes *p the process NewProcess returns, in place, for an
+// owner that holds the Process inside a value of its own: the CLI's root
+// embeds it, so the two cost one allocation.
+//
+// Requires: p points to a zero Process at the address it keeps for its
+// whole life, which nothing uses yet: Codecs.IDs points into it.
+// Concurrency: the caller's alone until it returns.
+//
+// Time: O(1) | Space: O(1).
+func InitProcess(p *Process) {
+	p.Git, p.schemas = gitrepo.NewRuntime(), schema.NewCache()
 	p.Codecs = chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{},
 		Encoder:       txv3.Encoder{},
@@ -95,7 +111,6 @@ func NewProcess() *Process {
 		Clock:         platform.RealClock{},
 		IDs:           &p.ids,
 	}
-	return p
 }
 
 // Close waits for the background compactions of the process and closes the
