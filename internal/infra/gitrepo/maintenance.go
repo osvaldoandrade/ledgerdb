@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,8 +46,10 @@ const maxFsckOutput = 8 << 10
 // to the git CLI because go-git cannot repack or prune.
 //
 // Invariants: rt is never nil; repoPath is used as given, as a Store uses
-// its path (the path the driver resolved).
-// Concurrency: a Maintainer never changes after NewMaintainer and its
+// its path (the path the driver resolved). A maintainer serves one run:
+// every composition root makes one for each `maintenance run`.
+// Concurrency: a Maintainer never changes after NewMaintainer, but for
+// start, which its first git command fills, once (sync.Once), and its
 // methods may be called from any goroutine. As the port requires, every
 // method but LockExclusive, ReadRecord and WriteRecord runs while its
 // caller holds the lock LockExclusive returned: repack and prune delete
@@ -57,6 +60,18 @@ type Maintainer struct {
 	rt *Runtime
 	// repoPath is the repository every method works on.
 	repoPath string
+	// start is how the git commands of this maintainer are started: what
+	// does not change during a run and costs system calls to find, asked
+	// once, by the first command, for the four or five a run makes.
+	start struct {
+		sync.Once
+		// found is the git binary as PATH gives it and the ceiling that
+		// keeps git's discovery in repoPath (gitFound).
+		found gitFound
+		// options make git take the repository for what it took it for
+		// when maintenance named the git directory (asNamedGitDir).
+		options []string
+	}
 }
 
 // NewMaintainer returns the git maintenance adapter of rt for the
@@ -146,30 +161,44 @@ func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error
 
 // git runs git with args against exactly the repository of m, with its
 // output captured, and returns the combined output for diagnostics, also
-// with an error. Maintenance must never fall back to git's discovery, which
-// would silently operate on an enclosing repository, so the path is checked
-// before git starts.
+// with an error. Maintenance answers a path that holds no repository with
+// its own error, so the path is checked before git starts.
 //
 // Requires: args[0] is the git command; errors name it.
-// Guarantees: git runs as runGitIn runs it for gitCall.gitDir: with
-// -C <path>, --git-dir=<the git directory requireGitDir found> and the
+// Guarantees: git runs as runGitIn runs every git of the package: started
+// in the repository, which it finds itself, under a ceiling and in the
 // runner's environment, so neither discovery nor the environment can point
 // it at another repository, and it never writes to this process's stdout
 // (the serve protocol stream) nor waits for a terminal; the output is
 // stdout and stderr, each trimmed, joined by a newline and trimmed again.
-// What naming the git directory leaves out, pinned as found: git checks
-// who owns a repository only when it discovers one, so these commands
-// (pack-refs, reflog expire, repack, prune and fsck) do not get that check
-// and never did: they run on a repository another user owns, obey its
-// configuration and run its hooks (reference-transaction, when pack-refs
-// moves the refs), where every other git of the package is refused. Nor is
-// git told that the repository is bare: with the configuration of
-// `ledgerdb init` it takes the repository for a checkout of its own
-// directory, so a full repack writes no bitmap.
+// Because git discovers the repository, it decides whether to trust it:
+// one another user owns is refused ("detected dubious ownership", unless
+// safe.directory lists it) before git reads its configuration or runs one
+// of its hooks.
+// Everything else is as it was while maintenance named the git directory
+// (asNamedGitDir): git takes a repository for bare, or for a checkout of
+// its own directory, exactly as it did then. With the configuration of
+// `ledgerdb init` that is a checkout, so a full repack writes no bitmap;
+// with the one git's own clone writes it is bare, and the repack writes
+// one.
 // Errors: requireGitDir's; runGitIn's: "git <cmd>: <ctx.Err()>" when ctx
 // ended, which killed git; otherwise "git <cmd>: <cause>: <stderr>", with
-// stderr cut at maxFsckOutput (gitCall.cut).
-// Concurrency: no shared state; git has exited when it returns.
+// stderr cut at maxFsckOutput (gitCall.cut), git's refusal of a repository
+// it does not trust among them.
+// Concurrency: safe from any goroutine; the first call fills m.start, the
+// others read it. Git has exited when it returns.
+// Why not --git-dir, which these commands passed until they needed the
+// check: a git directory given by name is one git trusts without looking.
+// pack-refs, reflog expire, repack, prune and fsck ran on a repository
+// another user owns, obeyed its configuration and ran its hooks
+// (reference-transaction, when pack-refs moves the refs), where every
+// other git of the package was refused.
+// Why m.start: the ceiling asks the kernel for the name of the directory
+// and the options read the configuration, which is two files opened for
+// each command. Asked once, and with the search of PATH for git, which
+// every command used to repeat, asked once as well, a run does less work
+// than it did before git had to find the repository. The path is still
+// checked before each command.
 //
 // Time: O(g) | Space: O(e), where g is the work of the git command and e the
 // size of its output.
@@ -178,7 +207,19 @@ func (m *Maintainer) git(ctx context.Context, args ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := m.rt.runGitIn(ctx, m.repoPath, gitCall{cut: maxFsckOutput, gitDir: gitDir}, args...)
+	m.start.Do(func() {
+		if program, err := exec.LookPath(m.rt.git.name()); err == nil {
+			m.start.found.program = program
+		}
+		if dir, err := filepath.Abs(m.repoPath); err == nil {
+			m.start.found.ceiling = gitCeiling(dir)
+		}
+		m.start.options = asNamedGitDir(m.repoPath, gitDir, m.rt.git.environ())
+	})
+	// The options go before the command, so the label is set here:
+	// runGitIn would name the call after its first argument.
+	call := gitCall{label: "git " + args[0], cut: maxFsckOutput, found: m.start.found}
+	out, err := m.rt.runGitIn(ctx, m.repoPath, call, append(slices.Clip(m.start.options), args...)...)
 	return out.combined(), err
 }
 

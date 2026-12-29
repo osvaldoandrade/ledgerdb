@@ -142,14 +142,22 @@ type gitCall struct {
 	// cuts: fsck of a damaged repository can name every broken object. The
 	// other commands quote git whole, as they always did.
 	cut int
-	// gitDir, when not empty, is the git directory runGitIn names to git
-	// (--git-dir) instead of letting git find the repository in the
-	// directory it is started in. Maintenance always ran git that way, on
-	// the directory requireGitDir finds, and keeps doing so, pinned as
-	// found, with what it brings: git does not check who owns a repository
-	// it is given by name, and takes one that go-git created for a
-	// checkout of its own directory. See runGitIn.
-	gitDir string
+	// found is what a caller that runs several commands on one repository
+	// found for the first one and hands to the others, which then do not
+	// ask again. The zero value makes every call find its own.
+	found gitFound
+}
+
+// gitFound is what does not change between the git commands of one run on
+// one repository and costs system calls to find. Maintenance, which runs
+// four or five commands, finds it once (Maintainer.git).
+type gitFound struct {
+	// program is the git binary as PATH gives it (exec.LookPath of the
+	// runtime's git); "" makes runGit search PATH, as every other call does.
+	program string
+	// ceiling is the ceiling of git's discovery for the repository
+	// (gitCeiling); "" makes runGitIn ask the kernel for it.
+	ceiling string
 }
 
 // gitOutput is what a git process wrote to its standard output and error.
@@ -253,7 +261,14 @@ func (rt *Runtime) runGit(ctx context.Context, call gitCall, args ...string) (gi
 			argv = append(argv, "-c", setting)
 		}
 	}
-	cmd := exec.CommandContext(ctx, rt.git.name(), append(argv, args...)...)
+	program := rt.git.name()
+	if call.found.program != "" {
+		program = call.found.program
+	}
+	cmd := exec.CommandContext(ctx, program, append(argv, args...)...)
+	// git is started under the name it always had, whatever path a caller
+	// found it at.
+	cmd.Args[0] = rt.git.name()
 	cmd.Env = gitEnv(rt.git.environ(), call)
 	// A nil Stdin reads from the null device: git and its helpers can never
 	// consume (or block on) the caller's stdin.
@@ -295,19 +310,15 @@ func (rt *Runtime) runGit(ctx context.Context, call gitCall, args ...string) (gi
 // gpg.ssh.program, core.sshCommand, core.hooksPath and the hooks
 // themselves). A relative repoPath, the blank one included, is resolved
 // against the working directory of this process.
-// With call.gitDir git is not left to discover anything: it gets
-// --git-dir=<call.gitDir, made absolute> after -C, the command line
-// maintenance always had, and no ceiling; it then neither checks the owner
-// nor concludes that a repository is bare.
-// Errors: "<label>: <cause>" when the working directory a relative path
+// Errors: "<label>: <cause>" when the working directory a relative repoPath
 // needs cannot be named; those of runGit.
 // Concurrency: as runGit.
 // Why a ceiling and not --git-dir: a git directory given by name is one git
-// trusts without looking, so naming it, which this runner did for a while,
-// switched the ownership check off for every command and made each of them
-// obey the configuration of a repository anyone might have prepared. The
-// ceiling keeps discovery, and with it the check, while taking away the one
-// thing discovery did wrong here, the climb.
+// trusts without looking, so naming it, which this runner did for a while
+// and maintenance had always done, switched the ownership check off and
+// made git obey the configuration of a repository anyone might have
+// prepared. The ceiling keeps discovery, and with it the check, while
+// taking away the one thing discovery did wrong here, the climb.
 //
 // Time: O(g) | Space: O(e), as for runGit, plus the cost of gitCeiling.
 func (rt *Runtime) runGitIn(ctx context.Context, repoPath string, call gitCall, args ...string) (gitOutput, error) {
@@ -318,50 +329,13 @@ func (rt *Runtime) runGitIn(ctx context.Context, repoPath string, call gitCall, 
 	if err != nil {
 		return gitOutput{}, fmt.Errorf("%s: %w", call.label, err)
 	}
-	if call.gitDir != "" {
-		// Absolute: git reads --git-dir after -C, so a relative one
-		// would be resolved twice.
-		gitDir, err := filepath.Abs(call.gitDir)
-		if err != nil {
-			return gitOutput{}, fmt.Errorf("%s: %w", call.label, err)
-		}
-		return rt.runGit(ctx, call, append([]string{"-C", dir, "--git-dir=" + gitDir}, args...)...)
+	ceiling := call.found.ceiling
+	if ceiling == "" {
+		ceiling = gitCeiling(dir)
 	}
 	// A slice of its own: the caller's may have room, and is not ours.
-	call.env = append(slices.Clip(call.env), gitCeiling(dir))
+	call.env = append(slices.Clip(call.env), ceiling)
 	return rt.runGit(ctx, call, append([]string{"-C", dir}, args...)...)
-}
-
-// gitCeiling returns the variable that keeps the discovery of a git started
-// in dir from leaving it: GIT_CEILING_DIRECTORIES with the parent of dir,
-// the directory git may not climb into. Git then looks for a repository in
-// dir and nowhere else.
-//
-// Requires: dir is absolute.
-// Guarantees: the parent is that of dir as the kernel names it
-// (physicalDir), because git compares the ceiling, as text, with its own
-// working directory, which the kernel names: the parent of a symbolic link
-// is not the parent of the directory the link leads to, and on a volume
-// that ignores letter case a path typed in another case is not the text
-// git sees. A ceiling the kernel named is marked as needing no resolution
-// of its own (physicalCeiling). For the root of a file system the ceiling
-// is the root itself, above which there is nothing to find. When dir
-// cannot be asked about (it does not exist, and git fails there too, or it
-// may not be opened), the parent is that of dir as given, whose links git
-// resolves itself.
-// A ceiling is one entry of a list and git has no way to quote the
-// separator: a parent whose path contains it (":" on POSIX) gives no
-// ceiling, and git then climbs from a directory that is not a repository,
-// as it did before there was one.
-//
-// Time: O(d) | Space: O(d), where d is the length of dir: a few system
-// calls (see physicalDir).
-func gitCeiling(dir string) string {
-	physical, err := physicalDir(dir)
-	if err != nil {
-		return "GIT_CEILING_DIRECTORIES=" + filepath.Dir(dir)
-	}
-	return "GIT_CEILING_DIRECTORIES=" + physicalCeiling + filepath.Dir(physical)
 }
 
 // runRemoteGit runs one of the commands that talk to origin when go-git

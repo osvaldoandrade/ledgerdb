@@ -25,12 +25,14 @@
 // itself, it still decides what discovery decides: that a repository which
 // is its own git directory is bare, and that one another user owns is not
 // to be trusted (safe.directory), before it reads a line of its
-// configuration. Maintenance is the exception, as found: its five commands
-// (pack-refs, reflog expire, repack, prune, fsck) always named the git
-// directory, so git neither checks the owner for them nor takes the
-// repository as bare. The binary and the environment it starts from belong
-// to the Runtime, which is where a test gives git a configuration of its
-// own.
+// configuration. The five commands of maintenance (pack-refs, reflog
+// expire, repack, prune, fsck) named the git directory until they needed
+// that check. They are started like the others now, with one thing kept: a
+// git handed a git directory took a repository go-git created for a
+// checkout of its own directory, not for a bare one, and is told to take
+// it so still (asNamedGitDir), so that maintenance leaves the files it
+// left. The binary and the environment it starts from belong to the
+// Runtime, which is where a test gives git a configuration of its own.
 //
 // # Repository paths
 //
