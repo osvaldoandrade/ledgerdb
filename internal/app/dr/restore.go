@@ -38,10 +38,16 @@ var archiveFormats = [BackupFormatVersion + 1]archiveFormat{
 	2: {check: checkV2},
 }
 
+// buildDirName names, inside the scratch directory of a restore, the
+// directory the repository is built in. It is none of the names extraction
+// stages entries at (repo.bundle, repo, legacy).
+const buildDirName = "restored"
+
 // RestoreService reverses BackupService: it validates the archive, restores
 // the bundle into a fresh bare repository, writes back db.yaml, collections/
-// and migrations/, and runs a deep integrity verify. The SQLite sidecar is
-// never restored; it is rebuilt from the repository with `index sync`.
+// and migrations/, runs a deep integrity verify and only then moves the
+// repository to its target. The SQLite sidecar is never restored; it is
+// rebuilt from the repository with `index sync`.
 //
 // Concurrency: the fields are set by NewRestoreService and never change, so
 // Restore and VerifyBackup may run from several goroutines at once when the
@@ -55,32 +61,46 @@ type RestoreService struct {
 
 // NewRestoreService builds a RestoreService over its ports. Unlike
 // BackupService it is bound to no repository: every call decides its target
-// and hands it to the restorer and the verifier.
+// and hands the directory it builds in to the restorer and the verifier.
 func NewRestoreService(ports RestorePorts) *RestoreService {
 	return &RestoreService{restorer: ports.Restorer, verifier: ports.Verifier, files: ports.Files, clock: ports.Clock}
 }
 
 // Restore restores the archive at opts.InputPath into opts.TargetPath
 // (default restored-<utc> in the working directory). It accepts format v1 and
-// v2 archives: the whole archive is staged and every hash it records checked
-// before anything is written to the target; then the bundle is restored, the
-// repository files are installed and, unless opts.SkipVerify, a deep
-// integrity verify runs on the result.
+// v2 archives, in four steps: validate (the input path and the target),
+// extract (the whole archive is staged and every hash it records checked),
+// rebuild (the bundle is restored, the repository files are installed and,
+// unless opts.SkipVerify, a deep integrity verify runs on the result) and
+// publish (the repository moves to the target).
 //
 // Requires: a target that does not exist or is an empty directory; any other
 // is refused before anything is staged.
-// Guarantees: when a step after the checks fails (bundle import, file
-// install, integrity verify), everything the restore created at the target
-// is removed again and the restorer forgets the path; a target directory
-// that existed stays. The staging directory is removed in every case.
+// Guarantees: before the last step the restore writes only in a private
+// directory of its own on the file system of the target,
+// ledgerdb-restore-<digits>, where the archive is staged and the repository
+// built: beside a target that does not exist (in the nearest directory above
+// it that does), inside one that is an empty directory, which may be a mount
+// point. That directory is removed in every case, after the restorer forgot
+// the repository built in it; a restore that is killed leaves it behind. A
+// target that does not exist appears whole, by one rename, or not at all; an
+// empty directory receives every entry of the repository or none. What
+// appears at the target while the restore runs is never taken for the target
+// nor deleted: the restore then fails as it does for a target that was taken
+// before. The restorer forgets the target too, whatever it cached for that
+// path.
 // Errors: ErrInvalidBackup when the input path is blank or the archive fails
-// a check, before the target is touched; "resolve input path: <cause>"; the
-// errors of openTarget; "create staging dir: <cause>"; the errors of
-// RestoreFiles as they are; the restorer's error as it is; "verify restored
-// repo: <cause>"; ErrIntegrityFailed when the verify reports issues, with
-// the result (and its issues) beside the error. Every other error comes
+// a check, before the repository is built; "resolve input path: <cause>";
+// the errors of openTarget; "create staging dir: <cause>" when no directory
+// can be made at the target's place; the errors of RestoreFiles as they are;
+// the restorer's error as it is; "verify restored repo: <cause>";
+// ErrIntegrityFailed when the verify reports issues, with the result (and its
+// issues) beside the error; the errors of publish. Every other error comes
 // with a zero result.
 // Concurrency: see RestoreService.
+// Why not in the system's temporary directory: the staged bundle and the
+// repository are as large as the data, and only a directory on the target's
+// file system can be renamed into place.
 //
 // Time: O(A + V) | Space: O(e + k), where A is the uncompressed size of the
 // archive, V the cost of the integrity verify, e the number of entries and k
@@ -90,78 +110,53 @@ func (s *RestoreService) Restore(ctx context.Context, opts RestoreOptions) (Rest
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	absTarget, undo, err := s.openTarget(ctx, opts.TargetPath)
+	absTarget, near, err := s.openTarget(ctx, opts.TargetPath)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	stagingDir, removeStaging, err := s.files.Scratch(ctx, "ledgerdb-restore-")
+	work, removeWork, err := s.files.Scratch(ctx, near, "ledgerdb-restore-")
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("create staging dir: %w", err)
 	}
-	defer removeStaging()
-	archive, err := s.extract(ctx, absInput, stagingDir)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-
-	// From here on the target is written: anything but success undoes it,
-	// a panic included.
-	committed := false
+	build := filepath.Join(work, buildDirName)
+	// Whatever happens, a panic included: the handles first, the files
+	// after, and the target's handle last, once the target holds what it
+	// will hold.
 	defer func() {
-		if !committed {
-			undo()
-			s.restorer.ForgetRepo(absTarget)
-		}
+		s.restorer.ForgetRepo(build)
+		removeWork()
+		s.restorer.ForgetRepo(absTarget)
 	}()
-	if err := s.restorer.RestoreBundle(ctx, archive.bundlePath, absTarget); err != nil {
-		return RestoreResult{}, err
-	}
-	if err := s.files.Install(ctx, absTarget, archive.repoFiles); err != nil {
-		return RestoreResult{}, err
-	}
-	result := RestoreResult{
-		TargetPath:            absTarget,
-		BundleHash:            archive.bundleHash,
-		FormatVersion:         archive.manifest.FormatVersion,
-		VerifiedFiles:         archive.verifiedFiles,
-		RestoredFiles:         make([]string, 0, len(archive.repoFiles)),
-		SidecarInBackup:       archive.sidecar,
-		BackupCreatedAt:       archive.manifest.CreatedAt,
-		BackupLedgerDBVersion: archive.manifest.LedgerDBVersion,
-	}
-	for _, file := range archive.repoFiles {
-		result.RestoredFiles = append(result.RestoredFiles, file.Rel)
-	}
-	if opts.SkipVerify {
-		result.IntegritySkipped = true
-		committed = true
-		return result, nil
-	}
 
-	verify, err := s.verifier.Verify(ctx, absTarget, integrityapp.VerifyOptions{Deep: true})
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("verify restored repo: %w", err)
+	result, err := s.rebuild(ctx, absInput, work, build, opts.SkipVerify)
+	if err == nil {
+		err = s.publish(ctx, build, absTarget)
 	}
-	result.Streams, result.IntegrityValid, result.Issues = verify.Streams, verify.Valid, verify.Issues
-	if len(verify.Issues) > 0 {
-		return result, fmt.Errorf("%w: %d issue(s) in %d stream(s)",
-			ErrIntegrityFailed, len(verify.Issues), verify.Streams)
+	if err != nil && !errors.Is(err, ErrIntegrityFailed) {
+		return RestoreResult{}, err
 	}
-	committed = true
-	return result, nil
+	result.TargetPath = absTarget
+	return result, err
 }
 
 // VerifyBackup proves that the archive at inputPath can be restored: it
-// checks every recorded hash, restores into a temporary directory, runs a
-// deep integrity verify there and removes the copy.
+// checks every recorded hash, rebuilds the repository in a temporary
+// directory, runs a deep integrity verify there and removes the copy. It is
+// a restore without a target: nothing is published.
 //
-// Guarantees: the temporary directory is removed and the restorer forgets
-// the repository restored into it, whatever happens.
-// Errors: those of Restore, and "create verify dir: <cause>". When the
-// restored repository fails verification the report (with its issues) is
-// returned together with an error wrapping ErrIntegrityFailed; any other
-// error comes with a zero report.
+// Guarantees: the temporary directory, ledgerdb-backup-verify-<digits> in
+// the system's temporary directory, is removed, after the restorer forgot
+// the repository built in it, whatever happens.
+// Errors: ErrInvalidBackup, "resolve input path: <cause>", "create verify
+// dir: <cause>", and those of rebuild. When the rebuilt repository fails
+// verification the report (with its issues) is returned together with an
+// error wrapping ErrIntegrityFailed; any other error comes with a zero
+// report.
 // Concurrency: see RestoreService.
+// Why still the system's temporary directory, which a restore and a backup
+// left: a verify has neither a target nor an output to work next to, and the
+// directory of the archive may be one it cannot or should not write
+// (backup media).
 //
 // Time: O(A + V) | Space: O(e + k), as for Restore: A is the uncompressed
 // size of the archive, V the cost of the integrity verify, e the number of
@@ -171,19 +166,24 @@ func (s *RestoreService) VerifyBackup(ctx context.Context, inputPath string) (Ba
 	if err != nil {
 		return BackupVerifyResult{}, err
 	}
-	tmpDir, removeTmp, err := s.files.Scratch(ctx, "ledgerdb-backup-verify-")
+	work, removeWork, err := s.files.Scratch(ctx, "", "ledgerdb-backup-verify-")
 	if err != nil {
 		return BackupVerifyResult{}, fmt.Errorf("create verify dir: %w", err)
 	}
-	target := filepath.Join(tmpDir, "repo")
+	build := filepath.Join(work, buildDirName)
+	// The handles first, the files after.
 	defer func() {
-		removeTmp()
-		s.restorer.ForgetRepo(target)
+		s.restorer.ForgetRepo(build)
+		removeWork()
 	}()
 
-	restored, err := s.Restore(ctx, RestoreOptions{InputPath: absInput, TargetPath: target})
-	report := BackupVerifyResult{
+	restored, err := s.rebuild(ctx, absInput, work, build, false)
+	if err != nil && !errors.Is(err, ErrIntegrityFailed) {
+		return BackupVerifyResult{}, err
+	}
+	return BackupVerifyResult{
 		InputPath:       absInput,
+		Valid:           err == nil,
 		FormatVersion:   restored.FormatVersion,
 		CreatedAt:       restored.BackupCreatedAt,
 		LedgerDBVersion: restored.BackupLedgerDBVersion,
@@ -194,15 +194,7 @@ func (s *RestoreService) VerifyBackup(ctx context.Context, inputPath string) (Ba
 		Streams:         restored.Streams,
 		IntegrityValid:  restored.IntegrityValid,
 		Issues:          restored.Issues,
-	}
-	if err != nil {
-		if errors.Is(err, ErrIntegrityFailed) {
-			return report, err
-		}
-		return BackupVerifyResult{}, err
-	}
-	report.Valid = true
-	return report, nil
+	}, err
 }
 
 // resolveInput returns the absolute path of the archive a caller names.
@@ -216,45 +208,149 @@ func (s *RestoreService) resolveInput(input string) (string, error) {
 	if input == "" {
 		return "", fmt.Errorf("%w: input path required", ErrInvalidBackup)
 	}
-	absInput, err := s.files.Abs(input)
-	if err != nil {
-		return "", fmt.Errorf("resolve input path: %w", err)
-	}
-	return absInput, nil
+	return absPath(s.files, "input", input)
 }
 
-// openTarget resolves the directory a restore writes to, target or, when it
-// is blank, restored-<UTC time to the second> in the working directory, and
-// returns its absolute path with the undo of RestoreFiles.Target.
+// openTarget resolves the directory a restore publishes to, target or, when
+// it is blank, restored-<UTC time to the second> in the working directory,
+// and returns its absolute path with near, the place the restore works next
+// to: the target itself when it is an empty directory, so that the scratch
+// directory is made inside it, else the directory the target will be an
+// entry of, so that it is made beside it.
 //
 // Guarantees: the target is absent or an empty directory; nothing is written
 // to it.
 // Errors: "resolve target path: <cause>"; the error of RestoreFiles.Target as
-// it is; "target <path> exists and is not a directory"; "target <path> is
-// not empty". None wraps a sentinel of this package.
+// it is; those of refusal. None wraps a sentinel of this package.
 //
 // Time: O(n + d) | Space: O(n + d), where n is the length of the path and d
 // the number of entries of a directory already there (Target lists them).
-func (s *RestoreService) openTarget(ctx context.Context, target string) (string, func(), error) {
+func (s *RestoreService) openTarget(ctx context.Context, target string) (absTarget, near string, err error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		target = "restored-" + s.clock.Now().UTC().Format("20060102T150405Z")
 	}
-	absTarget, err := s.files.Abs(target)
-	if err != nil {
-		return "", nil, fmt.Errorf("resolve target path: %w", err)
+	if absTarget, err = absPath(s.files, "target", target); err != nil {
+		return "", "", err
 	}
-	state, undo, err := s.files.Target(ctx, absTarget)
-	if err != nil {
-		return "", nil, err
+	state, err := s.files.Target(ctx, absTarget)
+	if err == nil {
+		err = refusal(state, absTarget)
 	}
+	if err != nil {
+		return "", "", err
+	}
+	if state == TargetEmpty {
+		return absTarget, absTarget, nil
+	}
+	return absTarget, filepath.Dir(absTarget), nil
+}
+
+// refusal returns the error of a target in a state a restore does not
+// publish to, and nil for the two it does (absent, an empty directory).
+// Restore asks it twice: before anything is staged, and when the repository
+// is published, for a target that was taken meanwhile.
+//
+// Errors: "target <path> exists and is not a directory"; "target <path> is
+// not empty". Neither wraps a sentinel.
+//
+// Time: O(n) | Space: O(n), where n is the length of target.
+func refusal(state TargetState, target string) error {
 	switch state {
 	case TargetNotDir:
-		return "", nil, fmt.Errorf("target %s exists and is not a directory", absTarget)
+		return fmt.Errorf("target %s exists and is not a directory", target)
 	case TargetNotEmpty:
-		return "", nil, fmt.Errorf("target %s is not empty", absTarget)
+		return fmt.Errorf("target %s is not empty", target)
 	}
-	return absTarget, undo, nil
+	return nil
+}
+
+// rebuild stages the archive at absInput in work, checks it, builds the
+// repository it holds at build, a directory of work that does not exist yet,
+// and, unless skipVerify, runs a deep integrity verify on it: every step of
+// a restore that needs no target. Restore publishes what it leaves at build;
+// VerifyBackup only reads the result.
+//
+// Requires: work is private to this call, and its caller forgets build and
+// removes work whatever rebuild returns.
+// Guarantees: the result reports the archive and the repository, with no
+// TargetPath. It is zero with every error but ErrIntegrityFailed.
+// Errors: those of extract; the restorer's error as it is; the error of
+// RestoreFiles.Install as it is; those of verify.
+//
+// Time: O(A + V) | Space: O(e + k), as for Restore.
+func (s *RestoreService) rebuild(ctx context.Context, absInput, work, build string, skipVerify bool) (RestoreResult, error) {
+	archive, err := s.extract(ctx, absInput, work)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if err := s.restorer.RestoreBundle(ctx, archive.bundlePath, build); err != nil {
+		return RestoreResult{}, err
+	}
+	if err := s.files.Install(ctx, build, archive.repoFiles); err != nil {
+		return RestoreResult{}, err
+	}
+	result := RestoreResult{
+		BundleHash:            archive.bundleHash,
+		FormatVersion:         archive.manifest.FormatVersion,
+		VerifiedFiles:         archive.verifiedFiles,
+		RestoredFiles:         make([]string, 0, len(archive.repoFiles)),
+		SidecarInBackup:       archive.sidecar,
+		BackupCreatedAt:       archive.manifest.CreatedAt,
+		BackupLedgerDBVersion: archive.manifest.LedgerDBVersion,
+	}
+	for _, file := range archive.repoFiles {
+		result.RestoredFiles = append(result.RestoredFiles, file.Rel)
+	}
+	if skipVerify {
+		result.IntegritySkipped = true
+		return result, nil
+	}
+	return s.verify(ctx, build, result)
+}
+
+// verify runs the deep integrity verify on the repository built at build and
+// returns result completed with its figures.
+//
+// Errors: "verify restored repo: <cause>", with a zero result;
+// ErrIntegrityFailed, "<n> issue(s) in <m> stream(s)", when the verify
+// reports issues, with the result that lists them.
+//
+// Time: O(V) | Space: O(i), where V is the cost of the verify and i the
+// number of issues.
+func (s *RestoreService) verify(ctx context.Context, build string, result RestoreResult) (RestoreResult, error) {
+	verify, err := s.verifier.Verify(ctx, build, integrityapp.VerifyOptions{Deep: true})
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("verify restored repo: %w", err)
+	}
+	result.Streams, result.IntegrityValid, result.Issues = verify.Streams, verify.Valid, verify.Issues
+	if len(verify.Issues) > 0 {
+		return result, fmt.Errorf("%w: %d issue(s) in %d stream(s)",
+			ErrIntegrityFailed, len(verify.Issues), verify.Streams)
+	}
+	return result, nil
+}
+
+// publish moves the repository built at build to target, the last step of a
+// restore and the only one that writes there.
+//
+// Requires: nothing reads build any more. The restorer forgets it first: its
+// cached handle keeps pack files open, which on Windows blocks the move, and
+// names a path that is about to be gone.
+// Guarantees: see RestoreFiles.Publish: the target holds the whole
+// repository, or what it held.
+// Errors: the error of RestoreFiles.Publish as it is; those of refusal for a
+// target that came to hold something while the restore ran.
+//
+// Time: O(d) | Space: O(d), where d is the number of entries of the
+// repository directory (one rename when the target does not exist).
+func (s *RestoreService) publish(ctx context.Context, build, target string) error {
+	s.restorer.ForgetRepo(build)
+	state, err := s.files.Publish(ctx, build, target)
+	if err != nil {
+		return err
+	}
+	return refusal(state, target)
 }
 
 // stagedRepoFile is a repository file of the archive, staged for Install.

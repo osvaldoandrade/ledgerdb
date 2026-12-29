@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -373,5 +374,147 @@ func TestCopyEntryDetectsSourceChangingSize(t *testing.T) {
 				t.Fatal("expected error for a source that changed while being archived")
 			}
 		})
+	}
+}
+
+// TestRepoFilesCopiesTheFilesItLists pins what RepoFiles hands out: a source
+// for every file, in the order of the roots and of the walk, that holds the
+// bytes the file had during the call and names no file, so that the archive
+// written from the sources later is the repository as it was then, whatever
+// happened to its files since: one changed, one removed, one added.
+func TestRepoFilesCopiesTheFilesItLists(t *testing.T) {
+	repoDir, fixture := writeRepoFixture(t)
+	charWriteFile(t, filepath.Join(repoDir, "migrations", "0002_empty.json"), "")
+	fixture["migrations/0002_empty.json"] = ""
+	name := func(rel string) (string, error) { return "repo/" + rel, nil }
+	sources, err := Files{RepoPath: repoDir}.RepoFiles(context.Background(), []string{"db.yaml", "collections", "migrations", "missing"}, name, 1<<20)
+	if err != nil {
+		t.Fatalf("RepoFiles: %v", err)
+	}
+	wantOrder := []string{
+		"repo/db.yaml",
+		"repo/collections/orders/schema.json",
+		"repo/collections/users/indexes.json",
+		"repo/collections/users/schema.json",
+		"repo/migrations/0001_add_status.json",
+		"repo/migrations/0002_empty.json",
+	}
+	var order []string
+	for _, source := range sources {
+		order = append(order, source.Name)
+		if source.Path != "" {
+			t.Fatalf("source %s names the file %s: it would be read again when the archive is written", source.Name, source.Path)
+		}
+		if want := fixture[strings.TrimPrefix(source.Name, "repo/")]; string(source.Data) != want {
+			t.Fatalf("source %s holds %q, want %q", source.Name, source.Data, want)
+		}
+	}
+	if strings.Join(order, "\n") != strings.Join(wantOrder, "\n") {
+		t.Fatalf("sources:\n got: %q\nwant: %q", order, wantOrder)
+	}
+
+	// The repository moves on; the archive does not.
+	charWriteFile(t, filepath.Join(repoDir, "db.yaml"), "version: 2\nname: later\n")
+	charWriteFile(t, filepath.Join(repoDir, "collections", "invoices", "schema.json"), "{}")
+	if err := os.Remove(filepath.Join(repoDir, "collections", "users", "schema.json")); err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	var archived []dr.BackupFile
+	trailer := func(files []dr.BackupFile) (string, []byte, error) {
+		archived = files
+		return manifestTrailer(files)
+	}
+	if err := writeArchive(context.Background(), &archive, sources, backupTestTime, trailer); err != nil {
+		t.Fatalf("writeArchive: %v", err)
+	}
+	if len(archived) != len(wantOrder) {
+		t.Fatalf("archived %d files, want %d", len(archived), len(wantOrder))
+	}
+	for i, file := range archived {
+		want := fixture[strings.TrimPrefix(wantOrder[i], "repo/")]
+		if file.Name != wantOrder[i] || file.Size != int64(len(want)) || file.SHA256 != digest(want) {
+			t.Fatalf("archived[%d] = %+v, want %s with the bytes it had when it was listed", i, file, wantOrder[i])
+		}
+	}
+}
+
+// TestRepoFilesReportsAFileItCannotRead pins the errors of the copy: a file
+// that cannot be opened fails the call with "open <path>: " and the error of
+// the operating system, the text the archive writer gave it when the file
+// was read there, and a file that is refused while it is listed still fails
+// with the listing's error, before anything is read.
+func TestRepoFilesReportsAFileItCannotRead(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a file mode that refuses reads")
+	}
+	repoDir, _ := writeRepoFixture(t)
+	locked := filepath.Join(repoDir, "db.yaml")
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	name := func(rel string) (string, error) { return "repo/" + rel, nil }
+	roots := []string{"db.yaml", "collections", "migrations"}
+	_, err := Files{RepoPath: repoDir}.RepoFiles(context.Background(), roots, name, 1<<20)
+	var pathErr *fs.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "open" || err.Error() != "open "+locked+": "+pathErr.Error() || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("RepoFiles with an unreadable file = %v", err)
+	}
+
+	// The listing fails first: the dangling link is met after db.yaml, and
+	// reported before db.yaml is opened.
+	link := filepath.Join(repoDir, "migrations", "0009_gone.json")
+	if err := os.Symlink(filepath.Join(repoDir, "missing"), link); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Files{RepoPath: repoDir}.RepoFiles(context.Background(), roots, name, 1<<20)
+	if !errors.As(err, &pathErr) || pathErr.Op != "stat" || err.Error() != "collect migrations: stat "+link+": "+pathErr.Error() {
+		t.Fatalf("RepoFiles with a dangling link = %v", err)
+	}
+}
+
+// TestRepoFilesLeavesOnDiskWhatDoesNotFit pins the bound of the copy: the
+// files are held in memory, in order, while they fit in the room given; one
+// that does not fit in what is left stays a source on disk, archived by
+// streaming as it is when the archive is written, and the smaller files
+// after it are still copied. A stray file of any size in collections/ or
+// migrations/ therefore costs a backup no memory.
+func TestRepoFilesLeavesOnDiskWhatDoesNotFit(t *testing.T) {
+	repoDir := t.TempDir()
+	big := strings.Repeat("b", 200)
+	charWriteFile(t, filepath.Join(repoDir, "db.yaml"), "version: 2\n")                  // 11 bytes: fits
+	charWriteFile(t, filepath.Join(repoDir, "collections", "users", "export.json"), big) // does not fit in what is left
+	charWriteFile(t, filepath.Join(repoDir, "collections", "users", "schema.json"), `{"type":"object"}`)
+	charWriteFile(t, filepath.Join(repoDir, "migrations", "0001_a.json"), strings.Repeat("m", 80)) // 11+17+80 > 100
+	name := func(rel string) (string, error) { return "repo/" + rel, nil }
+	sources, err := Files{RepoPath: repoDir}.RepoFiles(context.Background(), []string{"db.yaml", "collections", "migrations"}, name, 100)
+	if err != nil {
+		t.Fatalf("RepoFiles: %v", err)
+	}
+	want := []dr.ArchiveSource{
+		{Name: "repo/db.yaml", Data: []byte("version: 2\n")},
+		{Name: "repo/collections/users/export.json", Path: filepath.Join(repoDir, "collections", "users", "export.json")},
+		{Name: "repo/collections/users/schema.json", Data: []byte(`{"type":"object"}`)},
+		{Name: "repo/migrations/0001_a.json", Path: filepath.Join(repoDir, "migrations", "0001_a.json")},
+	}
+	if len(sources) != len(want) {
+		t.Fatalf("sources = %+v", sources)
+	}
+	for i, source := range sources {
+		if source.Name != want[i].Name || source.Path != want[i].Path || string(source.Data) != string(want[i].Data) {
+			t.Fatalf("sources[%d] = {%s %s %q}, want {%s %s %q}", i, source.Name, source.Path, source.Data, want[i].Name, want[i].Path, want[i].Data)
+		}
+	}
+
+	var archived []dr.BackupFile
+	trailer := func(files []dr.BackupFile) (string, []byte, error) {
+		archived = files
+		return manifestTrailer(files)
+	}
+	if err := writeArchive(context.Background(), io.Discard, sources, backupTestTime, trailer); err != nil {
+		t.Fatalf("writeArchive: %v", err)
+	}
+	if len(archived) != 4 || archived[1].Size != 200 || archived[1].SHA256 != digest(big) || archived[2].SHA256 != digest(`{"type":"object"}`) {
+		t.Fatalf("archived = %+v", archived)
 	}
 }

@@ -2,8 +2,10 @@ package backupfile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -52,22 +54,44 @@ func (Files) Abs(path string) (string, error) {
 	return filepath.Abs(path)
 }
 
-// Scratch creates a new directory, private to the user (0700), in the
-// system's temporary directory, named prefix followed by random digits (see
-// os.MkdirTemp), and returns it with remove, which deletes it and everything
-// it holds.
+// Scratch creates a new directory, private to the user (0700), named prefix
+// followed by random digits (see os.MkdirTemp), and returns it with remove,
+// which deletes it and everything it holds. With near it is made in the
+// directory near, or, while near does not exist, in the nearest directory
+// above it that does: on the file system where the work of the caller ends
+// (the archive of a backup, the target of a restore), so that what is staged
+// there needs no room in the system's temporary directory and can be renamed
+// into place. With an empty near it is made in the system's temporary
+// directory.
 //
-// Errors: the error of os.MkdirTemp, unwrapped (for a missing temporary
-// directory, the error of its stat): the use case says what the directory is
-// for. remove ignores errors, so what it cannot delete stays behind.
+// Requires: near is absolute and clean, or empty.
+// Errors: the error of os.MkdirTemp, unwrapped: the use case says what the
+// directory is for. For a directory that does not exist it is the error of
+// its stat; with near, that of the last directory tried, which exists: one
+// that cannot be written, or a file where a directory was expected. Nothing
+// is created then. remove ignores errors, so what it cannot delete stays
+// behind.
 // Concurrency: safe; every call gets a directory of its own. ctx is not
 // consulted: creating one directory is not worth cancelling, and a canceled
 // operation stops in its next copy, as it always has.
+// Why the walk upwards only for a directory that does not exist: a backup
+// creates the directories of its output, and a restore those of its target,
+// only once the work is done; until then the nearest directory that exists
+// is on the file system they will be on.
 //
-// Time: O(1), and O(n) for remove | Space: O(1), where n is the number of
-// entries under the directory when remove runs.
-func (Files) Scratch(_ context.Context, prefix string) (string, func(), error) {
-	dir, err := os.MkdirTemp("", prefix)
+// Time: O(k), and O(n) for remove | Space: O(1), where k is the number of
+// directories above near that do not exist (none: one system call) and n the
+// number of entries under the directory when remove runs.
+func (Files) Scratch(_ context.Context, near, prefix string) (string, func(), error) {
+	dir, err := os.MkdirTemp(near, prefix)
+	for near != "" && errors.Is(err, fs.ErrNotExist) {
+		parent := filepath.Dir(near)
+		if parent == near {
+			break
+		}
+		near = parent
+		dir, err = os.MkdirTemp(near, prefix)
+	}
 	if err != nil {
 		return "", nil, err
 	}

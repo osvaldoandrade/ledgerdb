@@ -63,7 +63,9 @@ var (
 	ErrIntegrityFailed = errors.New("restored repository failed integrity verification")
 
 	// ErrSidecarPathRequired is returned when a sidecar is requested without
-	// the path of the SQLite database to snapshot.
+	// the path of the SQLite database to snapshot. Its text names the CLI
+	// flag although the use case knows no flag: the text is what scripts
+	// read, so it stays as the first release worded it.
 	ErrSidecarPathRequired = errors.New("including the sidecar requires its path (--sidecar-path)")
 )
 
@@ -80,9 +82,11 @@ type BackupOptions struct {
 	// SidecarPath is the path to the SQLite index, blanks around it ignored;
 	// required with IncludeSidecar (ErrSidecarPathRequired), unused without.
 	SidecarPath string
-	// LedgerDBVersion overrides the version recorded in backup.json (tests).
-	// It defaults to the version the service was built with, which the
-	// composition root sets to the version of the running binary.
+	// LedgerDBVersion overrides the version recorded in backup.json. It
+	// defaults to the version the service was built with, which the
+	// composition root sets to the version of the running binary. Only
+	// tests set it (no flag of the CLI does); it stays because they pin the
+	// field and the override, which gives their archives fixed bytes.
 	LedgerDBVersion string
 }
 
@@ -151,7 +155,8 @@ type RestoreOptions struct {
 	InputPath string
 	// TargetPath is the directory to restore into, absent or empty, blanks
 	// around it ignored and relative to the working directory. Blank means
-	// restored-<UTC time to the second> in the working directory.
+	// restored-<UTC time to the second> in the working directory. The
+	// repository appears there only once it is whole and verified.
 	TargetPath string
 	// SkipVerify skips the deep integrity verify of the restored repository.
 	SkipVerify bool
