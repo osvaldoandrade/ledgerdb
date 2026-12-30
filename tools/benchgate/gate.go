@@ -15,7 +15,9 @@ import (
 // key identifies one measured quantity: a benchmark of a package in a unit.
 // The two sides are paired by key, so a benchmark name that two packages use
 // never mixes. A key with an empty unit names the benchmark itself (see
-// benchmarkOf); report.added and report.removed hold such keys.
+// benchmarkOf); report.added and report.removed hold such keys for the
+// benchmarks one side lacks, and keys with a unit for the metrics one side
+// lacks of a benchmark both measured.
 type key struct {
 	pkg, name, unit string
 }
@@ -212,12 +214,14 @@ type row struct {
 //
 // Invariants: rows follow the order of the head's keys, added that order
 // and removed the base's, so the same files always give the same report;
-// added and removed hold each benchmark once, with an empty unit.
+// added and removed hold each entry once: a benchmark only one side
+// measured, with an empty unit, or one metric, with its unit, of a
+// benchmark both sides measured (see appendOneSided).
 // Concurrency: compare builds it; afterwards it is only read.
 type report struct {
 	rows    []row
-	added   []key // benchmarks with a unit, not ignored, that the base lacks: new benchmarks, or new metrics
-	removed []key // benchmarks with a unit, not ignored, that the head lacks
+	added   []key // what the base lacks, of the units that are not ignored: new benchmarks, and new metrics of benchmarks it has
+	removed []key // what the head lacks, of the units that are not ignored: benchmarks, and metrics of benchmarks it has
 	// geomean is the change of the geometric mean of the time per operation
 	// (p50-ms where a benchmark reports it, sec/op otherwise) over the geoN
 	// judged benchmarks measured on both sides (head/base - 1), and
@@ -292,8 +296,9 @@ func timedByMedian(base, head *results, ignore map[string]bool) map[key]bool {
 }
 
 // compare judges every result of the head against the same key on the base,
-// lists the benchmarks measured on one side only and computes the change of
-// the geometric mean of the time per operation.
+// lists what was measured on one side only (whole benchmarks, and single
+// metrics of benchmarks both sides measured) and computes the change of the
+// geometric mean of the time per operation.
 //
 // A key gets no row when its unit is ignored (see classify), nor does the
 // sec/op of a benchmark timed by its median (see timedByMedian). So each
@@ -307,11 +312,17 @@ func timedByMedian(base, head *results, ignore map[string]bool) map[key]bool {
 // Time: O(k·j + k² + k_b²) | Space: O(k + s), where k and k_b are the
 // numbers of keys of the head and of the base, s the most values a key has
 // on one side and j the cost of judge for s values; the squares are
-// appendName's scans, over the few benchmarks measured on one side only.
+// appendOneSided's scans, over the few entries measured on one side only.
 func compare(base, head *results, pol policy) report {
 	th := benchmath.DefaultThresholds
 	th.CompareAlpha = pol.alpha
 	byMedian := timedByMedian(base, head, pol.ignore)
+	both := map[key]bool{} // the benchmarks both sides measured, in any unit
+	for _, k := range head.keys {
+		if _, ok := base.values[k]; ok {
+			both[benchmarkOf(k)] = true
+		}
+	}
 	var rep report
 	var logSum float64 // sum of log(head/base) over the time rows the geometric mean counts
 	for _, k := range head.keys {
@@ -321,7 +332,7 @@ func compare(base, head *results, pol policy) report {
 		}
 		baseValues, ok := base.values[k]
 		if !ok {
-			rep.added = appendName(rep.added, k)
+			rep.added = appendOneSided(rep.added, k, both)
 			continue
 		}
 		r := judge(k, c, baseValues, head.values[k], pol, &th)
@@ -333,7 +344,7 @@ func compare(base, head *results, pol policy) report {
 	}
 	for _, k := range base.keys {
 		if _, ok := head.values[k]; !ok && classify(k.unit, pol.ignore) != classIgnored {
-			rep.removed = appendName(rep.removed, k)
+			rep.removed = appendOneSided(rep.removed, k, both)
 		}
 	}
 	if rep.geoN > 0 {
@@ -435,12 +446,24 @@ func change(base, head float64) float64 {
 	return head/base - 1
 }
 
-// appendName appends the benchmark k measures to keys unless keys holds it
-// already, so a benchmark is listed once whatever the number of its units.
+// appendOneSided appends to keys what k, a key only one side measured,
+// stands for, unless keys holds it already: the benchmark of k, with an
+// empty unit, when that side alone measured the benchmark, so that it is
+// listed once whatever the number of its units; k itself, with its unit,
+// when both holds its benchmark, that is when the other side measured the
+// benchmark too and lacks this metric only.
+//
+// Why the two differ: "removed: ServeDocGet" for a benchmark that stopped
+// reporting its allocations, or "new: CLIDocPut" for one that gained a
+// metric, would say that a benchmark still compared in its other units left
+// or entered the comparison.
 //
 // Time: O(a) | Space: O(1) amortized, where a is len(keys).
-func appendName(keys []key, k key) []key {
-	if k = benchmarkOf(k); slices.Contains(keys, k) {
+func appendOneSided(keys []key, k key, both map[key]bool) []key {
+	if !both[benchmarkOf(k)] {
+		k = benchmarkOf(k)
+	}
+	if slices.Contains(keys, k) {
 		return keys
 	}
 	return append(keys, k)
@@ -458,4 +481,16 @@ func (k key) String() string {
 		return k.name
 	}
 	return pkg + " " + k.name
+}
+
+// oneSided names an entry of report.added or report.removed: the benchmark
+// as String names it, and after it the unit when the entry is one metric of
+// a benchmark both sides measured ("bench CLIDocPut merge-put-ms").
+//
+// Time: O(l) | Space: O(l), where l is the length of the name returned.
+func (k key) oneSided() string {
+	if k.unit == "" {
+		return k.String()
+	}
+	return k.String() + " " + k.unit
 }

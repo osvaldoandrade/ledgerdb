@@ -309,6 +309,57 @@ func TestAddedAndRemovedBenchmarksAreReportedNotJudged(t *testing.T) {
 	}
 }
 
+// TestAMetricOnOneSideIsListedWithItsUnit checks what the reports say when
+// both sides measured a benchmark and one of them lacks a metric of it: the
+// metric is listed with its unit, as new when the base lacks it and as
+// removed when the head does, each unit once; the benchmark is still
+// compared in the units both have, and nothing fails. "removed: bench
+// Serve" for a benchmark that only stopped reporting its allocations, or
+// "new: bench Put" for one that gained a metric, read as if the benchmark
+// had left or entered the comparison; a benchmark one side lacks whole is
+// still listed by its name alone
+// (TestAddedAndRemovedBenchmarksAreReportedNotJudged).
+func TestAMetricOnOneSideIsListedWithItsUnit(t *testing.T) {
+	dir := t.TempDir()
+	base := writeInput(t, dir, "base.txt", bench("Serve", series(1000, 8), "\t 64 B/op\t 2 allocs/op")+
+		bench("Put", series(2000, 8), "\t 1.00 p50-ms")+bench("Old", series(1000, 8), "\t 1 allocs/op"))
+	head := writeInput(t, dir, "head.txt", bench("Serve", series(1000, 8), "")+
+		bench("Put", series(2000, 8), "\t 1.00 p50-ms\t 9.00 merge-put-ms")+bench("New", series(1000, 8), "\t 1 allocs/op"))
+	summary := filepath.Join(dir, "summary.md")
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"-summary", summary, base, head}, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q; want 0 and nothing", code, errOut.String())
+	}
+	wantText := "benchmark    unit    base         head         delta                 verdict\n" +
+		"bench Serve  sec/op  998.7n ± 0%  998.7n ± 0%  ~      p=1.000 n=8+8  \n" +
+		"bench Put    p50-ms  1.000 ± 0%   1.000 ± 0%   ~      p=1.000 n=8+8  \n" +
+		"\n" +
+		"geomean of the time per operation over 2 benchmarks: +0.00%\n" +
+		"new (no baseline): bench Put merge-put-ms\n" +
+		"new (no baseline): bench New\n" +
+		"removed: bench Serve B/op\n" +
+		"removed: bench Serve allocs/op\n" +
+		"removed: bench Old\n" +
+		"\n" +
+		"verdict: no significant regression\n"
+	if got := out.String(); got != wantText {
+		t.Errorf("text report =\n%s\nwant\n%s", got, wantText)
+	}
+	md, err := os.ReadFile(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"New, without a baseline: `bench Put merge-put-ms`, `bench New`.\n",
+		"Measured on the base only: `bench Serve B/op`, `bench Serve allocs/op`, `bench Old`.\n",
+	} {
+		if !strings.Contains(string(md), want) {
+			t.Errorf("Markdown report lacks %q:\n%s", want, md)
+		}
+	}
+}
+
 // TestRunExitCodesAndReports checks run end to end, on files: identical
 // results exit 0; a head 50% slower exits 1, its text report shows
 // REGRESSION, and the Markdown report of -summary and -context carries the

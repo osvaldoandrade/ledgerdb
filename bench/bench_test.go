@@ -15,14 +15,33 @@
 // same work on both sides and in every round: build expensive fixtures once
 // per process (sharedRepo) and pin the iteration count (-benchtime=Nx in
 // gate.conf) wherever an operation gets more expensive as writes accumulate.
+//
+// A fixture must also be the same thing on both sides. The SDK merges the
+// packs of its writes on a background goroutine, so the packs a seed leaves
+// depend on how that goroutine raced it: two fixtures of the same documents
+// once had 22 packs and 5, and every read searched four times as many pack
+// indexes on one side. So a fixture is never read as its seed left it: git
+// packs it into a set of packs that depends on its documents alone
+// (packGeometric), a benchmark that builds its own repository writes it
+// through the process of the package, whose merges run inside the write
+// that triggers them (see process), and both check what they built
+// (requirePacked, BenchmarkSnapshotCompaction) and fail instead of
+// measuring something else.
+//
+// The fixtures need git on PATH; it runs without the user's and the
+// system's configuration (git).
 package bench
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,7 +49,7 @@ import (
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
 	"github.com/osvaldoandrade/ledgerdb/pkg/ledgerdbsdk"
 )
 
@@ -45,16 +64,17 @@ const benchCollection = "bench"
 //
 // LEDGERDB_BENCH_FIXTURES names a directory that outlives the process, so
 // repeated runs (the gate runs each benchmark once per round) seed the shared
-// repositories once. A repository there is reused only after it was seeded
-// completely, which its ".ready" marker records.
+// repositories once. A repository there is reused only after it was built
+// completely, which its ".ready" marker records, and only while it still
+// holds the packs it was built with (requirePacked).
 //
 // Fields: dir is the fixture directory, made on first use; persistent says
-// it is LEDGERDB_BENCH_FIXTURES's, which TestMain keeps; repos maps a
-// "<layout>-<docs>" key to a seeded repository; bin is the ledgerdb binary
-// cliBinary built.
-// Concurrency: mu guards every field (sharedRepo, cliBinary and TestMain
+// it is LEDGERDB_BENCH_FIXTURES's, which TestMain keeps; repos maps the key
+// of a fixture to its repository, built and checked; bin is the ledgerdb
+// binary cliBinary built.
+// Concurrency: mu guards every field (packedFixture, cliBinary and TestMain
 // take it; fixturePathLocked and remember expect it held), so benchmarks
-// that run at once seed each fixture once.
+// that run at once build each fixture once.
 var fixtures struct {
 	mu         sync.Mutex
 	dir        string
@@ -102,48 +122,207 @@ func fixturePathLocked(tb testing.TB, name string) string {
 }
 
 // sharedRepo returns a repository holding docs documents, docKey(0) to
-// docKey(docs-1) with samplePayload, in append history mode. It is written
-// once per process and must only be read. It takes fixtures.mu for the
-// whole call, and fails the benchmark with tb.Fatalf when seeding fails.
+// docKey(docs-1) with samplePayload, in append history mode, one commit per
+// document, written by an SDK client with relaxed durability and packed as
+// packedFixture packs every fixture. It must only be read.
 //
-// Time: O(d·w) | Space: O(1) on the first call of the process for a layout
-// and size whose fixture is not ready on disk, where d is docs and w the
-// cost of one relaxed Put; O(1) otherwise.
+// Why "-v2" in the key: a fixture directory that outlives the process may
+// hold a repository of the same documents that an earlier version left as
+// its seed left it; it has another name, so it is not taken for this one.
+//
+// Time: O(d·w + g) | Space: O(1) when it is built, where d is docs, w the
+// cost of one relaxed Put and g the cost of packGeometric; see
+// packedFixture otherwise.
 func sharedRepo(tb testing.TB, layout ledgerdbsdk.StreamLayout, docs int) string {
+	tb.Helper()
+	return packedFixture(tb, fmt.Sprintf("%s-%d-v2", layout, docs), layout, docs, func(seed string) {
+		client := newClient(tb, seed, layout, ledgerdbsdk.HistoryModeAppend, ledgerdbsdk.DurabilityRelaxed)
+		ctx := context.Background()
+		for i := 0; i < docs; i++ {
+			if _, err := client.Put(ctx, benchCollection, docKey(i), samplePayload(i)); err != nil {
+				_ = client.Close()
+				tb.Fatalf("seed put: %v", err)
+			}
+		}
+		// Close waits for the background pack compaction of the SDK, so git
+		// reads packs that no merge is replacing.
+		if err := client.Close(); err != nil {
+			tb.Fatalf("close seed client: %v", err)
+		}
+	})
+}
+
+// packedFixture returns the repository of the fixture directory named key:
+// a repository of layout, in append history mode, whose main is the line of
+// commits commits that write wrote, packed by packGeometric. It is built
+// once per process, or once per fixture directory when that one outlives
+// the process. Benchmarks only read it, or work on a copy. It takes
+// fixtures.mu for the whole call.
+//
+// The build: write fills a scratch repository beside the fixture (its path
+// and ".seed"), which `ledgerdb init` made, with one commit per write;
+// packGeometric packs that history into the fixture, another repository
+// init made; the scratch one is removed.
+//
+// Requires: write leaves the scratch repository with exactly commits
+// commits on main and nothing writing to it.
+// Guarantees: the repository holds its objects in len(halves(commits))
+// packs and no loose object, whoever built it and whenever: requirePacked
+// checks it on the first use of every process, so the two sides of a
+// comparison read the same number of packs of the same sizes, or the
+// benchmark fails.
+// Errors: tb.Fatalf when a step of the build fails or the check does.
+// Why a scratch repository and not the packs replaced in place: the process
+// that wrote them keeps the handle of the repository, and on Windows an
+// open pack file cannot be deleted. Nothing opens the scratch one again;
+// where it cannot be removed yet (Windows), it goes with the fixture
+// directory.
+//
+// Time: O(W + g) | Space: O(1) on the first call of the process for a key
+// whose fixture is not ready on disk, where W is the cost of write and g
+// that of packGeometric; one listing of the object directories on the
+// first call for one that is; O(1) after.
+func packedFixture(tb testing.TB, key string, layout ledgerdbsdk.StreamLayout, commits int, write func(seed string)) string {
 	tb.Helper()
 	fixtures.mu.Lock()
 	defer fixtures.mu.Unlock()
-
-	key := fmt.Sprintf("%s-%d", layout, docs)
 	if repo, ok := fixtures.repos[key]; ok {
 		return repo
 	}
 	repo := fixturePathLocked(tb, key)
-	ready := repo + ".ready"
-	if _, err := os.Stat(ready); err == nil {
-		return remember(key, repo)
-	}
-	if err := os.RemoveAll(repo); err != nil { // a seed interrupted earlier
-		tb.Fatalf("remove partial fixture: %v", err)
-	}
-	initRepo(tb, repo, layout, ledgerdbsdk.HistoryModeAppend)
-	client := newClient(tb, repo, layout, ledgerdbsdk.HistoryModeAppend, ledgerdbsdk.DurabilityRelaxed)
-	ctx := context.Background()
-	for i := 0; i < docs; i++ {
-		if _, err := client.Put(ctx, benchCollection, docKey(i), samplePayload(i)); err != nil {
-			_ = client.Close()
-			tb.Fatalf("seed put: %v", err)
+	ready, seed := repo+".ready", repo+".seed"
+	if _, err := os.Stat(ready); err != nil {
+		for _, dir := range []string{repo, seed} { // a build interrupted earlier
+			if err := os.RemoveAll(dir); err != nil {
+				tb.Fatalf("remove partial fixture: %v", err)
+			}
+			initRepo(tb, dir, layout, ledgerdbsdk.HistoryModeAppend)
+		}
+		write(seed)
+		packGeometric(tb, seed, repo, commits)
+		_ = os.RemoveAll(seed)
+		if err := os.WriteFile(ready, nil, 0o644); err != nil {
+			tb.Fatalf("mark fixture ready: %v", err)
 		}
 	}
-	// Close waits for the background pack compaction of the SDK, so every
-	// benchmark reads the same set of packs.
-	if err := client.Close(); err != nil {
-		tb.Fatalf("close seed client: %v", err)
-	}
-	if err := os.WriteFile(ready, nil, 0o644); err != nil {
-		tb.Fatalf("mark fixture ready: %v", err)
-	}
+	requirePacked(tb, repo, len(halves(commits)))
 	return remember(key, repo)
+}
+
+// halves returns where the packs of a history of n commits end, as counts
+// of commits from the oldest: each pack takes the older half, rounded up,
+// of the commits the packs before it left, down to a pack of one commit.
+// For 1,000 commits that is 500, 750, 875, 938, 969, 985, 993, 997, 999 and
+// 1,000: ten packs.
+//
+// Why halves: it is the shape LedgerDB's own compaction converges to, a
+// geometric progression of factor 2 with the newest writes in the smallest
+// packs (objstore.MergeDuePacks), so a read still searches several pack
+// indexes of very different sizes, as it does in a repository in use; one
+// pack would hide what a lookup costs per pack.
+//
+// Time: O(log n) | Space: O(log n).
+func halves(n int) []int {
+	var ends []int
+	for done := 0; done < n; {
+		done += (n - done + 1) / 2
+		ends = append(ends, done)
+	}
+	return ends
+}
+
+// packGeometric copies the history of main of the repository at seed into
+// the repository at repo, which has no object yet, as one pack per range of
+// halves(commits): `git pack-objects --revs` writes each range of commits,
+// with the trees and blobs they add, straight into objects/pack of repo,
+// and main of repo is then set to the tip.
+//
+// Requires: main of seed is a line of exactly commits commits (the append
+// mode makes one per write), and nothing writes seed meanwhile.
+// Guarantees: repo holds every object main reaches, whole (--window=0: no
+// delta, as in the packs LedgerDB writes, whose compressed objects git
+// copies as they are), in len(halves(commits)) packs of a .pack and an .idx
+// each, and git's connectivity check passes. The packs depend on the
+// history alone: not on how the seed's own packs were merged, and not on
+// the code of the side that wrote them.
+// Errors: tb.Fatalf when the history has another length or git fails.
+//
+// Time: O(o + c) | Space: O(1) here, where o is the number of objects and c
+// the number of commits git walks; one git process per pack and four more.
+func packGeometric(tb testing.TB, seed, repo string, commits int) {
+	tb.Helper()
+	tip := git(tb, seed, "", "rev-parse", "--verify", "refs/heads/main")
+	if n := git(tb, seed, "", "rev-list", "--count", tip); n != strconv.Itoa(commits) {
+		tb.Fatalf("the seed has %s commits, want %d: one per write", n, commits)
+	}
+	packs := filepath.Join(repo, "objects", "pack")
+	if err := os.MkdirAll(packs, 0o755); err != nil {
+		tb.Fatalf("pack directory: %v", err)
+	}
+	from := 0
+	for _, to := range halves(commits) {
+		revs := fmt.Sprintf("%s~%d\n", tip, commits-to)
+		if from > 0 {
+			revs += fmt.Sprintf("^%s~%d\n", tip, commits-from)
+		}
+		git(tb, seed, revs, "-c", "pack.writeReverseIndex=false", "pack-objects", "--revs", "--window=0", "--depth=0", "-q",
+			filepath.Join(packs, "pack"))
+		from = to
+	}
+	git(tb, repo, "", "update-ref", "refs/heads/main", tip)
+	git(tb, repo, "", "fsck", "--connectivity-only")
+}
+
+// requirePacked fails the benchmark unless the repository at repo holds
+// exactly packs packs, each with its index, and no loose object: the state
+// packGeometric leaves. It is what makes a fixture that differs fail
+// loudly: a repository with other packs would be read at another cost, and
+// the comparison would measure the fixtures.
+//
+// Errors: tb.Fatalf, naming what it found and how to rebuild the fixture.
+//
+// Time: O(e) | Space: O(e), where e is the number of entries of objects/
+// and of its subdirectories.
+func requirePacked(tb testing.TB, repo string, packs int) {
+	tb.Helper()
+	objects := filepath.Join(repo, "objects")
+	count := func(pattern string) int {
+		matches, err := filepath.Glob(filepath.Join(objects, pattern))
+		if err != nil {
+			tb.Fatalf("list %s: %v", pattern, err)
+		}
+		return len(matches)
+	}
+	gotPacks, gotIdx, loose := count("pack/pack-*.pack"), count("pack/pack-*.idx"), count("[0-9a-f][0-9a-f]/*")
+	if gotPacks != packs || gotIdx != packs || loose != 0 {
+		tb.Fatalf("fixture %s holds %d packs, %d pack indexes and %d loose objects, want %d, %d and 0: "+
+			"something wrote to it; remove it and its .ready file, and run again", repo, gotPacks, gotIdx, loose, packs, packs)
+	}
+}
+
+// git runs git with args in the repository at dir, feeding it stdin, and
+// returns its standard output without the surrounding space. git reads
+// neither the user's nor the system's configuration (GIT_CONFIG_GLOBAL is
+// the null device, GIT_CONFIG_NOSYSTEM is set), so a setting of the machine
+// (a pack window, a compression level) cannot change a fixture.
+//
+// Errors: tb.Fatalf, quoting git's standard error, when git is not on PATH
+// or exits with an error.
+//
+// Time: O(1) | Space: O(o + e) here, besides the process, where o and e are
+// the sizes of its two outputs.
+func git(tb testing.TB, dir, stdin string, args ...string) string {
+	tb.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Stdin = strings.NewReader(stdin)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		tb.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, stderr.String())
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // remember records a shared repository. The caller holds fixtures.mu.
@@ -169,29 +348,42 @@ func setupRepo(b *testing.B, layout ledgerdbsdk.StreamLayout, history ledgerdbsd
 	return client, repoPath
 }
 
-// gitRuntime is the git runtime of the stores the benchmarks build
-// themselves (repository creation, snapshot compaction). The SDK clients use
-// the runtime of the SDK.
+// process is the process of the benchmarks that build what the SDK has no
+// call for: the creation of a repository, snapshot compaction, a revert on
+// a stream they wrote themselves. It is the shared composition root
+// (internal/wire/core), so its stores and use cases are wired as the CLI's
+// and the SDK's are, by the same constructors. The SDK clients use the
+// process of the SDK.
 //
-// Why package-level: one runtime per test binary, as a composition root
+// Its git runtime is as core.NewProcess made it: a write merges the packs
+// that are due before it returns, so a repository written through it holds
+// the same packs every time, where the SDK's background merges would leave
+// what their race with the writes gave.
+//
+// Why package-level: one process per test binary, as a composition root
 // makes one per process, so the stores of every benchmark share its handle
-// cache as the stores of one process do. It is made at initialisation and
-// never replaced, and a runtime may be used from any goroutine.
-var gitRuntime = gitrepo.NewRuntime()
+// cache and its id generator as the stores of one process do. It is made at
+// initialisation and never replaced, and a process may be used from any
+// goroutine.
+var process = core.NewProcess()
 
 // initRepo creates a LedgerDB repository at repoPath with layout and history
 // mode, as `ledgerdb init` does (repoapp.InitService), through a store of
-// gitRuntime bound to it, which takes the path as it is. The history mode
-// goes into the manifest only: a store has no history mode, every write
-// carries its own, and init writes no transaction. It fails the benchmark
-// with tb.Fatalf when init fails or the layout or mode is unknown.
+// process bound to it, which takes the path as it is, and with the clock of
+// process. The store has relaxed durability: no benchmark times this init
+// (BenchmarkCLIInit runs the command), so its db.yaml is not flushed to the
+// device, which every repository a benchmark makes would otherwise pay
+// for. The history mode goes into the manifest only: a store has no
+// history mode, every write carries its own, and init writes no
+// transaction. It fails the benchmark with tb.Fatalf when init fails or the
+// layout or mode is unknown.
 //
 // Time: O(1) | Space: O(1): a fixed set of directories and files.
 func initRepo(tb testing.TB, repoPath string, layout ledgerdbsdk.StreamLayout, history ledgerdbsdk.HistoryMode) {
 	tb.Helper()
 	domainHistory := toDomainHistory(tb, history)
-	store := gitRuntime.NewStore(repoPath, gitrepo.StoreOptions{})
-	initSvc := repoapp.NewInitService(repoPath, repoapp.InitPorts{Store: store, Clock: platform.RealClock{}})
+	store := process.Repo(repoPath, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed}).Store
+	initSvc := repoapp.NewInitService(repoPath, repoapp.InitPorts{Store: store, Clock: process.Codecs.Clock})
 	if err := initSvc.Init(context.Background(), repoapp.InitOptions{
 		Name:         "bench",
 		StreamLayout: toDomainLayout(tb, layout),
@@ -290,16 +482,23 @@ func (l *latency) time(op func()) {
 	l.samples = append(l.samples, time.Since(start))
 }
 
-// report adds the median of the recorded durations as p50-ms; it reports
-// nothing when no sample was recorded. Call it after b.StopTimer: it sorts
-// a copy of the samples.
+// report adds the median of the recorded durations as p50-ms, the unit the
+// gate judges a write benchmark by; it reports nothing when no sample was
+// recorded. Call it after b.StopTimer: it sorts a copy of the samples.
 //
 // Time: O(n log n) | Space: O(n), where n is the number of samples.
-func (l *latency) report(b *testing.B) {
+func (l *latency) report(b *testing.B) { l.reportAs(b, "p50-ms") }
+
+// reportAs adds the median of the recorded durations, in milliseconds, as
+// unit, which ends in "-ms" for the gate to judge it as a time; it reports
+// nothing when no sample was recorded. Call it after b.StopTimer.
+//
+// Time: O(n log n) | Space: O(n), where n is the number of samples.
+func (l *latency) reportAs(b *testing.B, unit string) {
 	if len(l.samples) == 0 {
 		return
 	}
 	sorted := slices.Clone(l.samples)
 	slices.Sort(sorted)
-	b.ReportMetric(float64(sorted[(len(sorted)-1)/2].Nanoseconds())/1e6, "p50-ms")
+	b.ReportMetric(float64(sorted[(len(sorted)-1)/2].Nanoseconds())/1e6, unit)
 }

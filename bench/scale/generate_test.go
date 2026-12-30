@@ -82,14 +82,19 @@ type docKind struct {
 	maxSize int
 }
 
-// Category mix measured on the sample: small work items 42%, hot run records
-// 11%, effort reports 4%, projects 1%, the rest small metadata/wiki documents.
+// kinds is the category mix of the generated workspace, after the measured
+// sample. The weights are shares of the new documents and add up to 1: work
+// items 48%, hot run records 11%, effort reports 5%, projects 2%, and wiki
+// and metadata documents 34%.
 //
-// pickKind draws the next new document among the kinds that are not hot, by
-// weight; Generate starts the hot kind (kinds[1], run records) itself,
-// while fewer than three runs are live. Package-level because the generator
-// reads it for every new document; read-only: nothing writes it after
-// initialisation.
+// pickKind draws the next new document among the kinds that are not hot, in
+// proportion to their weights, which add up to 0.89: about 54% work items,
+// 6% effort reports, 2% projects and 38% wiki documents. The weight of the
+// hot kind (kinds[1], run records) is not drawn from: Generate starts a run
+// itself, with a probability of 2% per commit while fewer than three are
+// live, since runs are bounded by how many are live, not by a share.
+// Package-level because the generator reads it for every new document;
+// read-only: nothing writes it after initialisation.
 var kinds = []docKind{
 	{prefix: "app/flows/work/", weight: 0.48, minRevs: 1, maxRevs: 6, minSize: 300, maxSize: 2_000},
 	{prefix: "app/flows/runs/RUN-", weight: 0.11, minRevs: 5, maxRevs: 400, hot: true, minSize: 140_000, maxSize: 260_000},
@@ -118,7 +123,9 @@ type genDoc struct {
 //
 // Requires: git on PATH, and dir not a repository yet. Guarantees: the same
 // profile gives the same documents, transactions and commits, which the
-// cache of prepareRepo relies on.
+// cache of prepareRepo relies on. However it returns, the fast-import it
+// started has ended and been waited for, and its pipe is closed
+// (fastImport.abort): an error leaves no process and no descriptor behind.
 // Errors: those of init, of starting, feeding and waiting for fast-import
 // (whose stderr is the process's), and of ctx, checked before every commit.
 //
@@ -144,16 +151,12 @@ func Generate(ctx context.Context, dir string, p Profile) (GenStats, error) {
 		return GenStats{}, fmt.Errorf("init: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "fast-import", "--quiet", "--done")
-	cmd.Stderr = os.Stderr
-	stdin, err := cmd.StdinPipe()
+	imp, err := startFastImport(ctx, dir)
 	if err != nil {
 		return GenStats{}, err
 	}
-	if err := cmd.Start(); err != nil {
-		return GenStats{}, fmt.Errorf("start fast-import: %w", err)
-	}
-	w := bufio.NewWriterSize(stdin, 1<<20)
+	defer imp.abort()
+	w := imp.w
 
 	rng := rand.New(rand.NewSource(p.Seed))
 	total := p.Days * p.CommitsPerDay
@@ -215,17 +218,8 @@ func Generate(ctx context.Context, dir string, p Profile) (GenStats, error) {
 			}
 		}
 	}
-	if _, err := io.WriteString(w, "done\n"); err != nil {
+	if err := imp.finish(); err != nil {
 		return stats, err
-	}
-	if err := w.Flush(); err != nil {
-		return stats, err
-	}
-	if err := stdin.Close(); err != nil {
-		return stats, err
-	}
-	if err := cmd.Wait(); err != nil {
-		return stats, fmt.Errorf("fast-import: %w", err)
 	}
 
 	stats.Docs = len(docs)
@@ -244,6 +238,109 @@ func Generate(ctx context.Context, dir string, p Profile) (GenStats, error) {
 	}
 	stats.Duration = time.Since(start)
 	return stats, nil
+}
+
+// fastImport is a running `git fast-import` and the stream that feeds it:
+// the process, the pipe to its standard input and a buffered writer on the
+// pipe.
+//
+// Invariants: made by startFastImport, with the process started; ended is
+// set once the process has been waited for, and nothing uses the value
+// afterwards but abort, which then does nothing.
+// Concurrency: one goroutine, the generator's.
+type fastImport struct {
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	w     *bufio.Writer
+	ended bool
+}
+
+// startFastImport starts `git fast-import --quiet --done` in the repository
+// at dir, without the user's and the system's git configuration (gitCommand)
+// and with the standard error of this process. ctx kills it when it ends.
+// The caller ends the stream with finish, and calls abort on every path
+// (deferred): after finish it does nothing.
+//
+// Errors: the error of the pipe, as it is; "start fast-import: ..."
+// wrapping the error of the start, which closes both ends of the pipe
+// itself (os/exec). Nothing runs and nothing is open then.
+//
+// Time: O(1) | Space: O(1): one process and a buffer of 1 MiB.
+func startFastImport(ctx context.Context, dir string) (*fastImport, error) {
+	cmd := gitCommand(ctx, dir, "fast-import", "--quiet", "--done")
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start fast-import: %w", err)
+	}
+	return &fastImport{cmd: cmd, stdin: stdin, w: bufio.NewWriterSize(stdin, 1<<20)}, nil
+}
+
+// finish ends the stream: it writes the "done" command, flushes the buffer,
+// closes the pipe and waits for git to exit.
+//
+// Guarantees: when the wait was reached, the process has ended whatever it
+// returned, and abort does nothing more. When a write or the close failed
+// first, the process may still run: abort, which the caller deferred, kills
+// it and waits.
+// Errors: the first error of the write, the flush or the close, as it is (a
+// write to the pipe of a git that died is "broken pipe"); "fast-import:
+// ..." wrapping the error of the wait: a failed exit, or ctx's kill.
+//
+// Time: O(b) | Space: O(1), where b is what the buffer still holds, besides
+// the wait for git to store what it was sent.
+func (f *fastImport) finish() error {
+	if _, err := io.WriteString(f.w, "done\n"); err != nil {
+		return err
+	}
+	if err := f.w.Flush(); err != nil {
+		return err
+	}
+	if err := f.stdin.Close(); err != nil {
+		return err
+	}
+	f.ended = true
+	if err := f.cmd.Wait(); err != nil {
+		return fmt.Errorf("fast-import: %w", err)
+	}
+	return nil
+}
+
+// abort ends a fast-import whose stream was not finished: it closes the
+// pipe, kills the process and waits for it, so that an error path of the
+// generator leaves no zombie, no goroutine watching the context and no
+// open descriptor. After finish reached its wait, it does nothing.
+//
+// Guarantees: errors are dropped: the pipe may be closed already, the
+// process may have died by itself or by ctx, and the wait then reports how;
+// the caller returns the error that made it stop.
+//
+// Time: O(1) | Space: O(1), besides the wait for the killed process.
+func (f *fastImport) abort() {
+	if f.ended {
+		return
+	}
+	f.ended = true
+	_ = f.stdin.Close()
+	_ = f.cmd.Process.Kill()
+	_ = f.cmd.Wait()
+}
+
+// gitCommand returns git with args, to run in the repository at dir until
+// ctx ends, without the user's and the system's git configuration
+// (GIT_CONFIG_GLOBAL is the null device, GIT_CONFIG_NOSYSTEM is set): a
+// setting of the machine (a pack size, a compression level, a hook path)
+// must not change the repository the harness measures.
+//
+// Time: O(v) | Space: O(v), where v is the number of variables of the
+// environment.
+func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	return cmd
 }
 
 // writeRevision writes the next revision of d, a put of its whole payload
