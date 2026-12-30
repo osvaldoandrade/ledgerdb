@@ -48,6 +48,14 @@ is called out under **Storage contract**.
   the schema version; a collection named `DOC_*` is no longer taken for one
   stream; a signed replay keeps the original author and date; the backoff is
   capped at 6.4 s.
+- **`sync --on-conflict ours` stops when it cannot read origin's version of
+  a document.** It wrote its resolution anyway, without knowing what it
+  replaced.
+- **`clone` refuses an origin whose `main` holds a collection named as git's
+  own directory**, with the error of a fetch, and leaves nothing at its
+  path.
+- **`sync` refuses a `--durability` that does not exist** (exit 2). A replay
+  flushed as under `full` and the flag was ignored.
 - **A restore never deletes what appeared at its target** (#173). It builds
   next to the target, verifies there and publishes with one rename: a failed
   restore leaves nothing at the target, and something that comes to be there
@@ -134,8 +142,14 @@ is called out under **Storage contract**.
 - **`index watch`** (#173): with `--audit-log -` results and audit records
   no longer interleave on standard output; the error of closing the audit
   log is printed; a failure of the metrics server is reported from the watch
-  loop. A collection name that is not valid UTF-8 no longer panics the
-  metrics observer and ends the watch (#166).
+  loop. A flush of the audit log that fails while the watch runs is printed
+  (`audit log error: …`), once per distinct failure; only the error of
+  closing it was. A collection name that is not valid UTF-8 no longer
+  panics the metrics observer and ends the watch (#166).
+- **A usage mistake is reported before anything is fetched**: the
+  `--threshold` and `--max` of `maintenance snapshot`, and the collection
+  name and schema file of `collection apply`, were checked only after the
+  automatic sync with origin.
 - **`schema scaffold`** no longer writes through a dangling symbolic link
   (#173).
 - **A pack compaction that fails is reported**, once, as a warning on
