@@ -9,7 +9,7 @@ import (
 )
 
 // newSyncCmd builds `sync`, which fetches origin's main, integrates it and
-// pushes local commits (Remote.Sync) behind the spinner, resolving the
+// pushes local commits (RemoteService.Sync) behind the spinner, resolving the
 // documents changed on both sides as --on-conflict says, and prints the
 // outcome (writeSyncResult).
 //
@@ -20,8 +20,9 @@ import (
 // domain.ErrRemoteChanged when origin kept moving, exit 4 and retryable;
 // the transport's errors, exit 1.
 // Concurrency: see RootOptions.
-// Why it draws its own spinner: its label is dim, like those of the
-// automatic sync around writes, where spin draws accent labels.
+// Why the label of its spinner is dim: a sync is an exchange with origin,
+// like the automatic fetch and sync around writes, whose labels are dim;
+// the step of a command itself gets an accent label (spin).
 //
 // Time: O(c) | Space: O(c) for the command, where c is the number of
 // conflicting documents, plus the sync.
@@ -42,7 +43,8 @@ unchanged. A document changed on both sides is a conflict:
 
 Before any resolution the local tip is saved under refs/ledgerdb/conflicts/,
 so local commits are never lost.`,
-		Args: noArgs,
+		Args:        noArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			policy, err := domain.ParseConflictPolicy(onConflict)
 			if err != nil {
@@ -50,7 +52,7 @@ so local commits are never lost.`,
 			}
 			var result domain.SyncResult
 			err = spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() (err error) {
-				result, err = opts.deps.Remote.Sync(cmd.Context(), opts.Config, domain.SyncOptions{OnConflict: policy})
+				result, err = opts.deps.Remote.RemoteService(opts.Config).Sync(cmd.Context(), domain.SyncOptions{OnConflict: policy})
 				return err
 			})
 			if err != nil {
@@ -115,9 +117,10 @@ func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain
 		})
 	}
 
-	ui := newRenderer(out, false)
+	w := newLineWriter(out)
 	if !result.Remote {
-		return writeKV(out, ui, "Remote", ui.dim("(no origin configured)"))
+		w.rows([][2]string{{"Remote", w.ui.dim("(no origin configured)")}})
+		return w.end()
 	}
 	rows := make([][2]string, 0, 7)
 	rows = append(rows,
@@ -131,15 +134,11 @@ func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain
 	}
 	if len(result.Conflicts) > 0 {
 		summary := fmt.Sprintf("%d resolved with %s (local commits kept at %s)", len(result.Conflicts), result.Resolution, result.ConflictsRef)
-		rows = append(rows, [2]string{"Conflicts", ui.warn(summary)})
+		rows = append(rows, [2]string{"Conflicts", w.ui.warn(summary)})
 	}
-	if err := writeRows(out, ui, rows); err != nil {
-		return err
-	}
+	w.rows(rows)
 	for _, conflict := range result.Conflicts {
-		if _, err := fmt.Fprintf(out, "  - %s\n", conflict.Label()); err != nil {
-			return err
-		}
+		w.printf("  - %s\n", conflict.Label())
 	}
-	return nil
+	return w.end()
 }

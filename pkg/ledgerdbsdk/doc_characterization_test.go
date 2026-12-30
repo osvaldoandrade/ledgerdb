@@ -763,7 +763,7 @@ func TestSchemaEnforcementThroughTheClient(t *testing.T) {
 	ctx := context.Background()
 	client, repoPath := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	const schema = `{"type":"object","required":["title"],"properties":{"title":{"type":"string"}}}`
-	store := process().Git.NewStore(repoPath, gitrepo.StoreOptions{})
+	store := process().Git.NewStore(repoPath, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.WriteSchema(ctx, "tasks", []byte(schema), nil); err != nil {
 		t.Fatalf("write schema: %v", err)
 	}

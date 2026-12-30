@@ -8,189 +8,323 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 )
 
-// This file holds the file primitives the driven adapters share: the writer
-// of the small files LedgerDB keeps next to a repository (db.yaml, the
-// collection files, the maintenance record) and the flush of a directory.
-// They live here, not in the git adapter that uses them first, so that the
-// backup adapter can use the same ones without importing it.
+// This file holds the file primitives the driven adapters share: the two
+// writers of the small files LedgerDB keeps next to a repository (db.yaml,
+// the collection files, the maintenance record) and the flush of a
+// directory. They live here, not in the git adapter that uses them first,
+// so that the backup adapter can use the same ones without importing it.
 //
-// A flush is the expensive part of these writes: on darwin each one is an
-// F_FULLFSYNC, which waits for the device to empty its cache (milliseconds),
-// and elsewhere an fsync. A write therefore performs the flushes its caller
-// names and no other, each file exactly those its writer always performed,
-// and every one of them goes through the two primitives a FileWriter holds,
-// where a test counts them.
+// A flush is the expensive part of these writes: one that empties the cache
+// of the device waits for it (milliseconds; on darwin F_FULLFSYNC, elsewhere
+// every fsync). A write therefore flushes when its caller says and with what
+// its caller hands it (Persist), and in no other way: the caller counts the
+// device flushes, and a test counts the calls.
 
-// WriteStep names a step of FileWriter.WriteFileAtomic, in the order the
-// steps run. A caller words a failure by the step that failed, as its file's
-// writer always did ("sync collection policy: ...", "replace <name>: ...").
+// WriteStep names a step of WriteFileAtomic, in the order the steps run. A
+// caller words a failure by the step that failed, as its file's writer
+// always did ("sync collection policy: ...", "replace <name>: ...").
 type WriteStep int
 
-// The steps of FileWriter.WriteFileAtomic.
+// The steps of WriteFileAtomic.
 const (
 	// WriteCreate creates the temporary file next to the target.
 	WriteCreate WriteStep = iota
 	// WriteData writes the bytes into it.
 	WriteData
-	// WriteSync flushes it to stable storage (FlushFile).
+	// WriteSync flushes it before the rename (Persist.File, Persist.Barrier).
 	WriteSync
 	// WriteClose closes it.
 	WriteClose
 	// WriteRename renames it over the target.
 	WriteRename
+	// WriteDir flushes the directory (Persist.Dir). The file is in place
+	// when this step fails.
+	WriteDir
 )
 
-// Flush names the flushes of one FileWriter.WriteFileAtomic, as a set. The
-// zero value is a write that flushes nothing: atomic for every reader, and
-// durable when the kernel gets to it.
-type Flush uint8
-
-// The flushes of a write.
-const (
-	// FlushFile flushes the temporary file before it is renamed: the name
-	// never points at content that is not on stable storage. Its failure
-	// fails the write (WriteSync).
-	FlushFile Flush = 1 << iota
-	// FlushDir flushes the directory after the rename, which makes the
-	// rename itself durable. Best effort: the rename already happened, and
-	// a flush that fails cannot undo it, so its error is dropped.
-	FlushDir
-)
+// Persist is how a write of files is made durable: the three moments at
+// which a write may flush, each as the function that flushes, nil when that
+// flush is left out. The zero value flushes nothing: the write is atomic for
+// every reader, and durable when the kernel gets to it.
+//
+// The three together are the protocol of a write that survives a power loss
+// with one flush of the device: File pushes the bytes of each new file to
+// the device, Barrier makes the device keep them before whatever is written
+// next, the files are renamed, and Dir flushes the device once, through the
+// directory, which makes the bytes and the names durable together. File and
+// Barrier without Dir give a write that a power loss may undo but never
+// tear. File alone, with a function that empties the cache of the device,
+// gives a file that is whole on the device before its name points at it.
+//
+// Concurrency: plain function values; a Persist is safe to copy and to use
+// from any goroutine when its functions are.
+type Persist struct {
+	// File flushes one temporary file once its bytes are written, before it
+	// is closed and before any file of the write is renamed. Its error
+	// fails the write and leaves every target as it was.
+	File func(*os.File) error
+	// Barrier runs once, when File has run for every file of the write and
+	// before the first rename, with the path of one of the temporary files:
+	// it orders what was flushed before it ahead of what is written after
+	// it. Its error fails the write and leaves every target as it was.
+	Barrier func(path string) error
+	// Dir flushes a directory once every file of the write in it is in
+	// place. Its error fails the write, whose files are in place by then.
+	Dir func(dir string) error
+}
 
 // tempAttempts bounds how many names a writer tries for its temporary file
 // before it gives up on a directory where every one of them exists.
 const tempAttempts = 100
 
-// linkDepth bounds the symbolic links OverwriteFileAtomic follows from one
+// linkDepth bounds the symbolic links OverwriteFilesAtomic follows from one
 // path, as the kernel bounds them: a longer chain is a loop.
 const linkDepth = 40
 
-// FileWriter writes small files whole: a temporary file next to the target,
-// renamed over it. It holds the two flush primitives its writes use.
-//
-// Invariants: the zero value is production's and flushes with the
-// primitives of the platform ((*os.File).Sync and SyncDir). A write calls a
-// primitive only for a flush its caller named (Flush), and flushes in no
-// other way, so a test that sets both sees every flush of a write.
-// Concurrency: plain function values, copied with the writer; a writer is
-// safe for concurrent use when its primitives are.
-type FileWriter struct {
-	// SyncFile flushes an open file to stable storage, device cache
-	// included; nil is (*os.File).Sync.
-	SyncFile func(*os.File) error
-	// SyncDir makes the entries of a directory durable; nil is SyncDir.
-	SyncDir func(dir string) error
-}
-
 // WriteFileAtomic replaces the file at path with data without ever exposing
 // a torn file: it writes data to a temporary file in the same directory and
-// renames it over path, with the flushes flush names and no other. It is
+// renames it over path, flushing as persist says and in no other way. It is
 // the writer of the files that always were a new file renamed into place:
 // the file it leaves is a new one, with the mode asked for.
 //
 // Requires: temp is the base name of the temporary file, in which "*"
 // stands for a random number, as os.CreateTemp reads a pattern. Each file
 // keeps the pattern its writer always had, since the name shows in the
-// errors of the file system. flush is what the writer of that file always
-// flushed: a flush added here costs every write of the file a device flush.
+// errors of the file system. persist is what the writer of that file
+// flushes: a flush added there costs every write of the file a wait for the
+// device.
 // Guarantees: path holds data, whole, or keeps the content it had; a reader
 // that opens path at any moment, in any process, reads one or the other. The
 // file gets the permission bits perm, less the umask of the process; the
 // file it replaces lends neither its mode nor its owner, and a symbolic
 // link at path is replaced, not followed. The temporary file never stays
-// behind when a step fails. The directory is not created. After a power
-// loss: with FlushFile the file is the old one or the new one, never an
-// empty or a torn one; with FlushDir as well, and when that flush
-// succeeded, it is the new one.
-// Errors: the operating system's error, unwrapped, with the step that
-// failed, so that the caller words it; os.ErrNotExist, behind WriteCreate,
-// when the directory does not exist. The step means nothing when the error
-// is nil.
+// behind when a step fails. The directory is not created. The flushes run
+// in the order of Persist: File on the temporary file, which is then
+// closed, Barrier with its path, the rename, Dir with the directory.
+// Errors: the error of the operating system, or of the function of persist
+// that failed, unwrapped, with the step that failed, so that the caller
+// words it; os.ErrNotExist, behind WriteCreate, when the directory does not
+// exist. Only WriteDir fails with the file already in place. The step means
+// nothing when the error is nil.
 // Concurrency: safe from any goroutine and any process: writers of one path
 // race and the last rename wins, whole.
 // Why a rename: it is the only way POSIX and NTFS offer to replace the
 // content of a file in one step.
 //
 // Time: O(n) | Space: O(1), where n is len(data): one create, one write,
-// one rename, and one device flush for each flush named.
-func (w FileWriter) WriteFileAtomic(path, temp string, data []byte, perm os.FileMode, flush Flush) (WriteStep, error) {
-	return w.replaceFile(path, temp, data, perm, false, flush)
+// one rename, and the flushes of persist.
+func WriteFileAtomic(path, temp string, data []byte, perm os.FileMode, persist Persist) (WriteStep, error) {
+	dir := filepath.Dir(path)
+	name, step, err := stage(dir, temp, data, perm, false, persist.File)
+	if err == nil && persist.Barrier != nil {
+		step, err = WriteSync, persist.Barrier(name)
+	}
+	if err == nil {
+		step, err = WriteRename, os.Rename(name, path)
+	}
+	if err != nil {
+		if name != "" {
+			_ = os.Remove(name)
+		}
+		return step, err
+	}
+	if persist.Dir != nil {
+		return WriteDir, persist.Dir(dir)
+	}
+	return WriteRename, nil
 }
 
-// OverwriteFileAtomic is os.WriteFile(path, data, perm) without the torn
-// file: for the files that used to be written in place (db.yaml, the schema
-// and the indexes of a collection), it keeps everything an in-place write
-// gave them but the window in which a reader finds half a file.
+// Overwrite is one file of OverwriteFilesAtomic: Data replaces the content
+// of the file at Path, which gets the mode Perm when it is new; with Remove
+// the file is removed instead, and Data and Perm are not read.
+type Overwrite struct {
+	Path   string
+	Data   []byte
+	Perm   os.FileMode
+	Remove bool
+}
+
+// staged is a file of OverwriteFilesAtomic whose new content waits in a
+// temporary file for its rename.
+type staged struct {
+	// index is the position of the file in the call; path is the path the
+	// caller gave, which errors name, and target the file the rename
+	// replaces (path, or the file a symbolic link at path leads to).
+	index        int
+	path, target string
+	// temp is the temporary file, next to target.
+	temp string
+}
+
+// OverwriteFilesAtomic is os.WriteFile for each of files, and os.Remove for
+// the ones marked so, without the torn file and with the flushes of persist
+// shared by all of them: for the files that used to be written in place
+// (db.yaml, the schema and the indexes of a collection), it keeps everything
+// an in-place write gave them but the window in which a reader finds half a
+// file, and makes several of them durable for the price of one.
 //
 // Guarantees: a reader sees the old file or the new one, never a partial
 // one, and so does whoever reads after the process crashed at any step. As
-// with os.WriteFile: a file that exists keeps its mode (perm is for a new
-// file only, less the umask); a symbolic link at path stays, and the file
+// with os.WriteFile: a file that exists keeps its mode (Perm is for a new
+// file only, less the umask); a symbolic link at a path stays, and the file
 // it names, existing or not, is the one written; a file that exists and
 // cannot be opened for writing is an error, found before anything is
-// written; what is not a regular file (a device, a pipe) is written in
-// place, by os.WriteFile itself. The temporary file (".<name>.<random>.tmp",
-// next to the file written) never stays behind when a step fails.
-// A rewrite that changes nothing writes nothing: when the file may be
-// written and already holds exactly data, it is left as it is. That is the
-// common call (an application applies the collections it has at every
-// start) and costs two opens and a read where a replacement costs a new
-// file and its rename. What it leaves different from the in-place write:
-// the modification time of the file does not move, since nothing touched
-// it.
-// What it does not guarantee: anything about a power loss. Nothing is
-// flushed, neither the file nor its directory, so after a power loss the
-// file may be the old one, the new one or, on a file system that does not
-// order the data of a file before its rename, an empty one: as with the
-// in-place write it replaces, which could also leave half of the new one.
-// What an in-place write gave and this cannot: the directory of the file
-// must be writable, since the new content arrives as a new file; other hard
+// replaced; what is not a regular file (a device, a pipe) is written in
+// place, by os.WriteFile itself. No temporary file (".<name>.<random>.tmp",
+// next to the file written) stays behind when a step fails. A file marked
+// Remove that is not there is left out, as one that is already gone.
+// A rewrite that changes nothing writes nothing and flushes nothing: a file
+// that may be written and already holds exactly its Data is left as it is.
+// That is the common call (an application applies the collections it has at
+// every start) and costs two opens and a read where a replacement costs a
+// new file and its rename. What it leaves different from the in-place
+// write: the modification time of the file does not move, since nothing
+// touched it. When no file of the call changes, no function of persist
+// runs.
+// The order: every file that changes is written to its temporary file and
+// flushed (persist.File); then persist.Barrier runs, once; then the files
+// are renamed, in the order given, and the files to remove removed; then
+// persist.Dir runs once for each directory in which something changed. So a
+// failure before the first rename leaves every file as it was, and the
+// device is flushed once for the whole call, not once for each file.
+// What an in-place write gave and this cannot: the directory of a file must
+// be writable, since the new content arrives as a new file; other hard
 // links to the old file keep the old content; and the new file belongs to
-// the user of this process, whoever owned the old one.
-// Errors: those of os.WriteFile, as it worded them: an *fs.PathError that
-// names path, whichever file the step touched ("open <path>: permission
-// denied", "write <path>: no space left on device"); and, for the steps an
-// in-place write does not have, "chmod <path>: ..." and the *os.LinkError
-// of the rename.
-// Concurrency: as WriteFileAtomic. The check that the file is writable and
-// the rename are two steps: a mode changed in between is not seen.
-// Why no flush: these writes never flushed, and a flush costs each of them
-// a device flush (init, collection apply and every migration write these
-// files); the callers' tests pin that none is performed.
+// the user of this process, whoever owned the old one. The files of one
+// call are not replaced together: a crash between two renames leaves the
+// first new and the second old.
+// Errors: the position in files of the file the error is about (len(files)
+// for a directory that could not be flushed), and the error, worded as
+// os.WriteFile and os.Remove word theirs: an *fs.PathError that names the
+// path given, whichever file the step touched ("open <path>: permission
+// denied", "write <path>: no space left on device", "remove <path>: ..."),
+// "sync <path>: ..." and "chmod <path>: ..." for the steps an in-place write
+// does not have, the *os.LinkError of a rename, and "sync <directory>: ..."
+// for persist.Dir. The position means nothing when the error is nil.
+// Concurrency: as WriteFileAtomic. The check that a file is writable and its
+// rename are two steps: a mode changed in between is not seen.
 //
-// Time: O(n) | Space: O(n), where n is len(data), plus one lstat per link
-// followed; no flush. The space is the copy of a file of the same size that
-// is read to be compared.
-func (w FileWriter) OverwriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	keep := false
-	switch probe, err := os.OpenFile(path, os.O_WRONLY, 0); {
-	case err == nil:
-		info, statErr := probe.Stat()
-		_ = probe.Close()
-		if statErr != nil || !info.Mode().IsRegular() {
-			return os.WriteFile(path, data, perm)
+// Time: O(n) | Space: O(n), where n is the total size of the data, plus one
+// lstat per link followed. The space is the copy of each file of the same
+// size as its data, read to be compared.
+func OverwriteFilesAtomic(files []Overwrite, persist Persist) (int, error) {
+	var ready []staged
+	discard := func() {
+		for _, file := range ready {
+			_ = os.Remove(file.temp)
 		}
-		if info.Size() == int64(len(data)) && holds(path, data) {
-			return nil
-		}
-		perm, keep = info.Mode(), true
-	case !errors.Is(err, fs.ErrNotExist):
-		return err
 	}
-	target := followLinks(path)
-	_, err := w.replaceFile(target, "."+filepath.Base(target)+".*.tmp", data, perm, keep, 0)
-	// The caller asked for path to be written: the error names it, not the
-	// temporary file the step happened to touch.
+	for i, file := range files {
+		if file.Remove {
+			continue
+		}
+		perm, keep, write, err := probe(file)
+		if err != nil || !write {
+			if err != nil {
+				discard()
+				return i, err
+			}
+			continue
+		}
+		target := followLinks(file.Path)
+		temp, _, err := stage(filepath.Dir(target), "."+filepath.Base(target)+".*.tmp", file.Data, perm, keep, persist.File)
+		if err != nil {
+			if temp != "" {
+				_ = os.Remove(temp)
+			}
+			discard()
+			return i, named(err, file.Path)
+		}
+		ready = append(ready, staged{index: i, path: file.Path, target: target, temp: temp})
+	}
+	if len(ready) > 0 && persist.Barrier != nil {
+		last := ready[len(ready)-1]
+		if err := persist.Barrier(last.temp); err != nil {
+			discard()
+			return last.index, named(err, last.path)
+		}
+	}
+	var changed []string
+	for n, file := range ready {
+		if err := os.Rename(file.temp, file.target); err != nil {
+			ready = ready[n:]
+			discard()
+			return file.index, err
+		}
+		changed = append(changed, filepath.Dir(file.target))
+	}
+	for i, file := range files {
+		if !file.Remove {
+			continue
+		}
+		switch err := os.Remove(file.Path); {
+		case err == nil:
+			changed = append(changed, filepath.Dir(file.Path))
+		case !errors.Is(err, fs.ErrNotExist):
+			return i, err
+		}
+	}
+	if persist.Dir != nil {
+		slices.Sort(changed)
+		for _, dir := range slices.Compact(changed) {
+			if err := persist.Dir(dir); err != nil {
+				return len(files), named(err, dir)
+			}
+		}
+	}
+	return 0, nil
+}
+
+// probe looks at the file an Overwrite replaces, as os.WriteFile would open
+// it: perm is the mode of the new file and keep says that it is the mode of
+// the file there, to be given exactly; write is false when nothing is left
+// to do, the file holding the data already or having been written in place.
+//
+// Guarantees: a file that exists and may not be opened for writing is an
+// error, also when it holds the data; a file that is not regular is written
+// in place here, by os.WriteFile, and reported as done.
+// Errors: those of os.WriteFile, as they are.
+//
+// Time: O(n) | Space: O(n), where n is len(file.Data), read only for a file
+// of exactly that size.
+func probe(file Overwrite) (perm os.FileMode, keep, write bool, err error) {
+	opened, err := os.OpenFile(file.Path, os.O_WRONLY, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return file.Perm, false, true, nil
+		}
+		return 0, false, false, err
+	}
+	info, statErr := opened.Stat()
+	_ = opened.Close()
+	if statErr != nil || !info.Mode().IsRegular() {
+		return 0, false, false, os.WriteFile(file.Path, file.Data, file.Perm)
+	}
+	if info.Size() == int64(len(file.Data)) && holds(file.Path, file.Data) {
+		return 0, false, false, nil
+	}
+	return info.Mode(), true, true, nil
+}
+
+// named returns err as an error about path: an *fs.PathError keeps its
+// operation and its cause and names path in place of the temporary file the
+// step touched, and any other error (that of a flush function) becomes the
+// cause of "sync <path>". The caller asked for path to be written: the
+// error names it.
+//
+// Time: O(1) | Space: O(1).
+func named(err error, path string) error {
 	var failed *fs.PathError
 	if errors.As(err, &failed) {
 		return &fs.PathError{Op: failed.Op, Path: path, Err: failed.Err}
 	}
-	return err
+	return &fs.PathError{Op: "sync", Path: path, Err: err}
 }
 
 // holds reports whether the file at path holds exactly data. A file that
@@ -230,41 +364,39 @@ func followLinks(path string) string {
 	return path
 }
 
-// replaceFile is the body of both writers: it creates the temporary file
-// temp names next to path, with the mode perm, fills it and renames it over
-// path, flushing what flush names. keepMode gives the file exactly perm,
-// whatever the umask: the mode of the file it replaces.
+// stage writes data to a new temporary file in dir, named by the pattern
+// temp, flushes it with flush when there is one and closes it: the first
+// half of both writers. keepMode gives the file exactly perm, whatever the
+// umask: the mode of the file it will replace.
 //
-// Guarantees and errors: those of WriteFileAtomic; a mode that cannot be
-// set fails the step WriteCreate. The file is flushed before the rename and
-// the directory after it; with a zero flush no primitive is called.
+// Guarantees: the file is closed in every case. Its name comes back also
+// with an error, for the caller to remove it, and is empty only when the
+// file could not be created.
+// Errors: the error of the operating system or of flush, as it is, with the
+// step that failed; a mode that cannot be set fails WriteCreate.
 //
 // Time: O(n) | Space: O(1), where n is len(data).
-func (w FileWriter) replaceFile(path, temp string, data []byte, perm os.FileMode, keepMode bool, flush Flush) (WriteStep, error) {
-	tmp, err := createTemp(filepath.Dir(path), temp, perm)
+func stage(dir, temp string, data []byte, perm os.FileMode, keepMode bool, flush func(*os.File) error) (string, WriteStep, error) {
+	tmp, err := createTemp(dir, temp, perm)
 	if err != nil {
-		return WriteCreate, err
+		return "", WriteCreate, err
 	}
 	step := WriteCreate
 	if keepMode {
 		err = tmp.Chmod(perm)
 	}
 	if err == nil {
-		step, err = w.fill(tmp, data, flush&FlushFile != 0)
-	} else {
-		_ = tmp.Close()
+		step = WriteData
+		_, err = tmp.Write(data)
 	}
-	if err == nil {
-		step, err = WriteRename, os.Rename(tmp.Name(), path)
+	if err == nil && flush != nil {
+		step, err = WriteSync, flush(tmp)
 	}
 	if err != nil {
-		_ = os.Remove(tmp.Name())
-		return step, err
+		_ = tmp.Close()
+		return tmp.Name(), step, err
 	}
-	if flush&FlushDir != 0 {
-		_ = w.syncDir(filepath.Dir(path))
-	}
-	return WriteRename, nil
+	return tmp.Name(), WriteClose, tmp.Close()
 }
 
 // createTemp creates the temporary file of a write: a new file in dir whose
@@ -291,47 +423,6 @@ func createTemp(dir, pattern string, perm os.FileMode) (*os.File, error) {
 		}
 	}
 	return nil, err
-}
-
-// fill writes data to tmp, flushes it when flush says so and closes it, and
-// returns the step that failed with its error.
-//
-// Guarantees: tmp is closed in every case.
-//
-// Time: O(n) | Space: O(1), where n is len(data).
-func (w FileWriter) fill(tmp *os.File, data []byte, flush bool) (WriteStep, error) {
-	step := WriteData
-	_, err := tmp.Write(data)
-	if err == nil && flush {
-		step, err = WriteSync, w.syncFile(tmp)
-	}
-	if err != nil {
-		_ = tmp.Close()
-		return step, err
-	}
-	return WriteClose, tmp.Close()
-}
-
-// syncFile flushes f with the primitive of w, the platform's when w holds
-// none.
-//
-// Time: O(1) | Space: O(1): one device flush.
-func (w FileWriter) syncFile(f *os.File) error {
-	if w.SyncFile != nil {
-		return w.SyncFile(f)
-	}
-	return f.Sync()
-}
-
-// syncDir flushes dir with the primitive of w, the platform's when w holds
-// none.
-//
-// Time: O(1) | Space: O(1): one device flush.
-func (w FileWriter) syncDir(dir string) error {
-	if w.SyncDir != nil {
-		return w.SyncDir(dir)
-	}
-	return SyncDir(dir)
 }
 
 // SyncDir makes the entries of dir durable, device cache included: a file

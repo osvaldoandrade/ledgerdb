@@ -19,6 +19,7 @@ import (
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"google.golang.org/protobuf/proto"
 )
@@ -708,7 +709,7 @@ func TestCharacterizationRemoteCredentialsFromEnvironment(t *testing.T) {
 	}
 	credentials := func(rawURL string) *http.BasicAuth {
 		t.Helper()
-		auth, err := authForURL(rawURL)
+		auth, err := remote.AuthForURL(rawURL)
 		if err != nil {
 			t.Fatalf("authForURL(%q): %v", rawURL, err)
 		}
@@ -755,7 +756,7 @@ func TestCharacterizationRemoteCredentialsFromEnvironment(t *testing.T) {
 			t.Fatalf("credentials for %q: %+v, want none", other, got)
 		}
 	}
-	if auth, err := authForURL("https://[::1"); auth != nil || err == nil || !strings.HasPrefix(err.Error(), "parse remote URL: ") {
+	if auth, err := remote.AuthForURL("https://[::1"); auth != nil || err == nil || !strings.HasPrefix(err.Error(), "parse remote URL: ") {
 		t.Fatalf("authForURL of a malformed URL = %v, %v", auth, err)
 	}
 }

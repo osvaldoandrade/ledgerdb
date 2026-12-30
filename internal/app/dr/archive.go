@@ -16,9 +16,20 @@ import (
 
 // repoArchiveRoots are the repository files git does not track that a usable
 // restore needs: the manifest (layout, history mode, applied migrations),
-// collection schemas and index specs, and migration files. Backup archives
-// them in this order. Read-only.
-var repoArchiveRoots = []string{domain.ManifestFileName, "collections", "migrations"}
+// collection schemas and index specs, and migration files. Backup reads and
+// archives them in this order, the manifest first: a migration records
+// itself there last, so the manifest read first never names a migration
+// whose files the later reads miss (see BackupService.stageSources).
+// Read-only: an array, so that no caller can grow or reslice it.
+var repoArchiveRoots = [...]string{domain.ManifestFileName, "collections", "migrations"}
+
+// repoCopyLimit bounds what a backup holds in memory of the files under
+// repoArchiveRoots, which it copies before it bundles the repository: far
+// more than the configuration of a repository weighs (db.yaml, schemas,
+// index lists and migrations are kilobytes). The roots are directories of
+// the user all the same, where a file of any size may lie: one that does not
+// fit is archived from disk when the archive is written, outside the copy.
+const repoCopyLimit = 64 << 20
 
 // isRestorableRepoFile reports whether rel (slash-separated, relative to the
 // repository directory) belongs to repoArchiveRoots. Anything else under

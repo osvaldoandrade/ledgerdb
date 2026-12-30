@@ -4,9 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"io"
 
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
@@ -39,7 +39,7 @@ collection, the documents added, changed and removed from refA to refB. The
 state of each document at each ref is folded from the transactions
 reachable from it. Counts are always complete; --limit caps the documents
 listed per category and collection.`,
-		Args: cobra.ExactArgs(2),
+		Args: twoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			result, err := opts.deps.Inspect.DiffService(opts.Config).Diff(cmd.Context(), args[0], args[1], f)
 			if err != nil {
@@ -117,10 +117,8 @@ func writeDiffResult(cmd *cobra.Command, result statsapp.DiffResult, asJSON bool
 		return writeJSON(out, diffOutput{RefA: result.RefA, RefB: result.RefB, HashA: result.HashA, HashB: result.HashB, Limit: result.Limit, Collections: collections})
 	}
 
-	ui := newRenderer(out, false)
-	if _, err := fmt.Fprintf(out, "%s %s..%s\n", ui.key("Diff"), cmp.Or(shortHash(result.HashA), result.RefA), cmp.Or(shortHash(result.HashB), result.RefB)); err != nil {
-		return err
-	}
+	w := newLineWriter(out)
+	w.printf("%s %s..%s\n", w.ui.key("Diff"), cmp.Or(domain.ShortHash(result.HashA), result.RefA), cmp.Or(domain.ShortHash(result.HashB), result.RefB))
 	changed := make([]statsapp.DiffCollectionSummary, 0, len(result.Collections))
 	for _, col := range result.Collections {
 		if col.AddedTotal+col.ChangedAll+col.RemovedAll > 0 {
@@ -128,58 +126,38 @@ func writeDiffResult(cmd *cobra.Command, result statsapp.DiffResult, asJSON bool
 		}
 	}
 	if len(changed) == 0 {
-		_, err := fmt.Fprintln(out, ui.dim("  (no changes)"))
-		return err
+		w.line(w.ui.dim("  (no changes)"))
+		return w.end()
 	}
-	if _, err := fmt.Fprintln(out, ui.dim(fmt.Sprintf("  %-24s %-8s %-8s %-8s", "Collection", "Added", "Changed", "Removed"))); err != nil {
-		return err
-	}
+	w.line(w.ui.dim(fmt.Sprintf("  %-24s %-8s %-8s %-8s", "Collection", "Added", "Changed", "Removed")))
 	for _, col := range changed {
-		if _, err := fmt.Fprintf(out, "  %-24s %-8d %-8d %-8d\n", col.Collection, col.AddedTotal, col.ChangedAll, col.RemovedAll); err != nil {
-			return err
-		}
+		w.printf("  %-24s %-8d %-8d %-8d\n", col.Collection, col.AddedTotal, col.ChangedAll, col.RemovedAll)
 	}
 	for _, col := range changed {
 		if len(col.Added)+len(col.Changed)+len(col.Removed) == 0 {
 			continue
 		}
-		if _, err := fmt.Fprintf(out, "\n%s %s\n", ui.accent("Collection"), col.Collection); err != nil {
-			return err
-		}
-		if err := writeDiffSection(out, ui, "Added", col.Added, col.AddedTotal); err != nil {
-			return err
-		}
-		if err := writeDiffSection(out, ui, "Changed", col.Changed, col.ChangedAll); err != nil {
-			return err
-		}
-		if err := writeDiffSection(out, ui, "Removed", col.Removed, col.RemovedAll); err != nil {
-			return err
-		}
+		w.printf("\n%s %s\n", w.ui.accent("Collection"), col.Collection)
+		w.diffSection("Added", col.Added, col.AddedTotal)
+		w.diffSection("Changed", col.Changed, col.ChangedAll)
+		w.diffSection("Removed", col.Removed, col.RemovedAll)
 	}
-	return nil
+	return w.end()
 }
 
-// writeDiffSection writes the documents listed of one kind of a collection:
-// a line "<label> (<listed>/<total>)", then one "- <doc_id>" line each;
-// nothing when none is listed.
-//
-// Errors: the writer's; no line is written after the first error.
-// Concurrency: as safe as out.
+// diffSection adds the documents listed of one kind of a collection: a line
+// "<label> (<listed>/<total>)", then one "- <doc_id>" line each; nothing
+// when none is listed.
 //
 // Time: O(n) | Space: O(1), where n is len(entries).
-func writeDiffSection(out io.Writer, ui renderer, label string, entries []statsapp.DiffEntry, total int) error {
+func (w *lineWriter) diffSection(label string, entries []statsapp.DiffEntry, total int) {
 	if len(entries) == 0 {
-		return nil
+		return
 	}
-	if _, err := fmt.Fprintln(out, ui.dim(fmt.Sprintf("  %s (%d/%d)", label, len(entries), total))); err != nil {
-		return err
-	}
+	w.line(w.ui.dim(fmt.Sprintf("  %s (%d/%d)", label, len(entries), total)))
 	for _, entry := range entries {
-		if _, err := fmt.Fprintf(out, "    - %s\n", entry.DocID); err != nil {
-			return err
-		}
+		w.printf("    - %s\n", entry.DocID)
 	}
-	return nil
 }
 
 // diffEntriesOutput returns the JSON form of entries, in order, or nil for

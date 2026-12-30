@@ -41,11 +41,12 @@ type SchemaEnforcer interface {
 //
 // Errors: --indexes that does not parse (collectionapp.ParseIndexSpecs),
 // exit 1 as the characterization pins, before anything is fetched or
-// written; a usage error (exit 2) without --schema; those of applySchema:
-// collectionapp.ErrCollectionRequired, domain.ErrInvalidCollectionName,
-// collectionapp.ErrSchemaPathRequired and collectionapp.ErrSchemaInvalidJSON,
-// exit 2, and the error of reading the schema file, exit 1; those of the
-// enforcement switch and of the automatic fetch and sync.
+// written; a usage error (exit 2) without --schema (requireFlags); those of
+// applySchema: collectionapp.ErrCollectionRequired,
+// domain.ErrInvalidCollectionName, collectionapp.ErrSchemaPathRequired and
+// collectionapp.ErrSchemaInvalidJSON, exit 2, and the error of reading the
+// schema file, exit 1; those of the enforcement switch and of the automatic
+// fetch and sync.
 // Concurrency: see RootOptions.
 // Why only an explicit flag changes enforcement: callers that apply their
 // schemas again at every session keep the policy someone else set.
@@ -74,7 +75,9 @@ out keeps the current setting.
 
 The definition is stored in collections/<name>/ in the repository directory,
 outside the git history: backups include it, but clones do not.`,
-		Args: cobra.ExactArgs(1),
+		Args:        oneArg,
+		Annotations: opts.marks[roleMutating],
+		PreRunE:     requireFlags,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			indexes, err := collectionapp.ParseIndexSpecs(f.indexes)
 			if err != nil {

@@ -19,6 +19,7 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // charCall is one call of the adapter on a repository path, reduced to the
@@ -196,29 +197,30 @@ func TestCharacterizationMissingRepositoryErrors(t *testing.T) {
 }
 
 // TestCharacterizationTruncateOutsideRepository pins what Truncate does to a
-// path that is not a repository. It looks like a bug, and is pinned as found:
-// Truncate takes the repository lock before it checks that there is a
-// repository (writes and gc check first), so it creates ledgerdb.lock in a
-// directory that is not one, and with an empty path in the working directory
-// of the process.
+// path that is not a repository: it fails, and it leaves nothing behind.
+// Truncate used to take the repository lock before it checked that there was
+// a repository (writes and gc check first), so it created ledgerdb.lock in
+// a directory that is not one, and with an empty path in the working
+// directory of the process; the two listings below pinned that file, and
+// now pin that there is none.
 //
-// The errors are pinned too: a directory that is not a repository gives the
-// store's "repository does not exist", a path that does not exist an error
-// about the lock file that wraps os.ErrNotExist, and a repository without
-// commits "read main ref: reference not found".
+// The errors are pinned, as they were: a directory that is not a repository
+// gives the store's "repository does not exist", a path that does not exist
+// an error about the lock file that wraps os.ErrNotExist, and a repository
+// without commits "read main ref: reference not found".
 func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 	ctx := context.Background()
-	plan, options := truncateapp.TruncatePlan{}, truncateapp.TruncateOptions{Yes: true}
+	plan, unbound := truncateapp.TruncatePlan{}, ""
 
 	notARepository := t.TempDir()
-	_, err := NewStore(notARepository).Truncate(ctx, plan, options)
+	_, err := NewStore(notARepository).Truncate(ctx, plan, unbound)
 	if err == nil || err.Error() != "open git repo: repository does not exist" || !errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("Truncate of a directory that is not a repository: %v", err)
 	}
-	charEqualStrings(t, "directory that is not a repository, after Truncate", charListing(t, notARepository), []string{"ledgerdb.lock"})
+	charEqualStrings(t, "directory that is not a repository, after Truncate", charListing(t, notARepository), nil)
 
 	missing := filepath.Join(t.TempDir(), "missing")
-	_, err = NewStore(missing).Truncate(ctx, plan, options)
+	_, err = NewStore(missing).Truncate(ctx, plan, unbound)
 	if !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "open repository lock: ") || errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("Truncate of a missing path: %v", err)
 	}
@@ -228,14 +230,14 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 
 	workDir := t.TempDir()
 	t.Chdir(workDir)
-	_, err = NewStore("").Truncate(ctx, plan, options)
+	_, err = NewStore("").Truncate(ctx, plan, unbound)
 	if err == nil || err.Error() != "open git repo: empty path" {
 		t.Fatalf("Truncate of an empty path: %v", err)
 	}
-	charEqualStrings(t, "working directory after Truncate of an empty path", charListing(t, workDir), []string{"ledgerdb.lock"})
+	charEqualStrings(t, "working directory after Truncate of an empty path", charListing(t, workDir), nil)
 
 	emptyRepo := newBareRepo(t)
-	_, err = NewStore(emptyRepo).Truncate(ctx, plan, options)
+	_, err = NewStore(emptyRepo).Truncate(ctx, plan, unbound)
 	if err == nil || err.Error() != "read main ref: reference not found" || !errors.Is(err, plumbing.ErrReferenceNotFound) {
 		t.Fatalf("Truncate of a repository without commits: %v", err)
 	}
@@ -570,7 +572,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	maintainer := testRuntime.NewMaintainer(repo)
 	packs := charPacks(t, repo)
 
-	exclusive, err := LockRepoExclusive(ctx, repo, time.Second)
+	exclusive, err := objstore.LockRepoExclusive(ctx, repo, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +591,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	shared, err := LockRepoShared(ctx, repo, time.Second)
+	shared, err := objstore.LockRepoShared(ctx, repo, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -637,7 +639,7 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 	tx := putTxDoc("b", 2)
 	write := buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
 
-	maintenance, err := LockRepoExclusive(ctx, repo, time.Second)
+	maintenance, err := objstore.LockRepoExclusive(ctx, repo, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,7 +42,8 @@ type indexSyncFlags struct {
 	autoRebuild  bool
 }
 
-// register adds the shared flags to cmd, --db required.
+// register adds the shared flags to cmd, --db required (requireFlags marks
+// its absence as a usage error).
 //
 // Concurrency: called while the command is built, by its builder alone.
 func (f *indexSyncFlags) register(cmd *cobra.Command) {
@@ -54,6 +57,7 @@ func (f *indexSyncFlags) register(cmd *cobra.Command) {
 	flags.BoolVar(&f.autoRebuild, "auto-rebuild", false, "Reset and rebuild the index when its last indexed commit no longer exists (amend mode always does)")
 	// It fails only for a flag that does not exist.
 	_ = cmd.MarkFlagRequired("db")
+	cmd.PreRunE = requireFlags
 }
 
 // syncOptions checks the flags and returns the options of a sync of the
@@ -63,7 +67,7 @@ func (f *indexSyncFlags) register(cmd *cobra.Command) {
 // Errors, in this order: indexapp.SyncOptions.Validate's,
 // indexapp.ErrInvalidBatchCommits for --batch-commits below 1, exit 1 as
 // the characterization pins; a validation error for --batch-docs below 1,
-// which the use case would read as its default; a usage error wrapping
+// which the use case would read as its default; a validation error with
 // indexapp.ParseMode's for a --mode that does not exist; both exit 2.
 // Concurrency: see RootOptions.
 // Why the mode is parsed last: the errors keep the order they always had.
@@ -84,7 +88,7 @@ func (f *indexSyncFlags) syncOptions(opts *RootOptions) (indexapp.SyncOptions, e
 	}
 	mode, err := indexapp.ParseMode(f.mode)
 	if err != nil {
-		return indexapp.SyncOptions{}, usageError{err: err}
+		return indexapp.SyncOptions{}, validationError(err)
 	}
 	syncOpts.Mode = mode
 	return syncOpts, nil
@@ -152,7 +156,8 @@ with --auto-rebuild; otherwise the sync fails (exit 4).`,
 			if err != nil {
 				return err
 			}
-			return writeIndexSyncResult(cmd, result, opts.JSONOutput)
+			out := cmd.OutOrStdout()
+			return writeIndexSyncResult(out, newRenderer(out, false), result, opts.JSONOutput)
 		},
 	}
 	f.register(cmd)
@@ -172,6 +177,72 @@ type indexWatchFlags struct {
 	metricsAddr, auditLog                   string
 }
 
+// lockedWriter makes the writes to a stream that two goroutines share take
+// turns: index watch prints the result of every sync on its stdout, where
+// the flusher of the audit log (--audit-log -) writes its records too.
+//
+// Guarantees: a Write is whole on the stream before the next one starts, so
+// a result written in one piece and a batch of records never interleave.
+// Concurrency: safe for concurrent use; mu guards w.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+// Write writes p to the stream under the lock, and returns what the stream
+// returned.
+//
+// Time: O(n) | Space: O(1), where n is len(p), plus the wait for the lock.
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// watchStreams is where an index watch reports, and what it has to report
+// besides its syncs.
+//
+// Invariants: out wraps the stdout of the command and ui is the renderer of
+// that stdout; metricsErr has room for the one error a metrics server fails
+// with.
+// Concurrency: out may be written from any goroutine; stderr is written by
+// the goroutine of the watch loop alone, which is the one that draws the
+// spinner on it; metricsFailed may be called from any goroutine.
+type watchStreams struct {
+	out        *lockedWriter // the results, and the audit log of --audit-log -
+	ui         renderer      // styles the results
+	stderr     io.Writer     // the spinner, the failures, the notices
+	asJSON     bool          // --json
+	metricsErr chan error    // the failure of the metrics server, until the loop reports it
+}
+
+// metricsFailed is the error callback of the metrics server, which calls it
+// from its own goroutine: it keeps err for the watch loop to report
+// (reportMetrics), instead of writing to stderr while the spinner draws
+// there.
+//
+// Guarantees: never blocks; of several errors before a report the first is
+// kept.
+func (w *watchStreams) metricsFailed(err error) {
+	select {
+	case w.metricsErr <- err:
+	default:
+	}
+}
+
+// reportMetrics writes the failure of the metrics server on stderr, as
+// "metrics server error: <cause>", when one is waiting. The watch loop calls
+// it between two syncs, and once more when it ends.
+//
+// Time: O(m) | Space: O(m), where m is the length of the error.
+func (w *watchStreams) reportMetrics() {
+	select {
+	case err := <-w.metricsErr:
+		_, _ = fmt.Fprintf(w.stderr, "metrics server error: %v\n", err)
+	default:
+	}
+}
+
 // newIndexWatchCmd builds `index watch`, which syncs the sidecar of --db
 // again and again (indexapp.WatchLoop) until SIGINT or SIGTERM, optionally
 // serving Prometheus metrics and writing an audit log of every sync.
@@ -179,20 +250,15 @@ type indexWatchFlags struct {
 // Guarantees: a failed sync is reported on stderr (writeWatchFailure), even
 // with --quiet, and retried with backoff; the observers exist before the
 // first sync and are stopped, then the sidecar closed, when the command
-// ends.
-// Errors: indexapp.WatchLoop.Validate's (indexapp.ErrInvalidInterval
-// without --once and with an interval that is not positive,
-// indexapp.ErrInvalidJitter for a negative jitter), then a validation error
-// for a negative --exit-after-errors, all exit 2, before the repository is
-// touched; those of syncOptions and of opening the sidecar; those of
-// starting the metrics server (a non-loopback address without
-// --metrics-allow-public exits 1, as the characterization pins) and of
-// opening the audit log; the loop's (the last sync error once
-// --exit-after-errors is reached). A signal ends the command with no error,
-// also when it arrives while the sidecar opens.
+// ends. Everything the command writes to stderr comes from the goroutine of
+// its loop, and what it writes to stdout shares one lock with the audit log.
+// Errors: those of schedule, before the repository is touched; those of
+// opening the sidecar; those of openObservers; the loop's (the last sync
+// error once --exit-after-errors is reached). A signal ends the command with
+// no error, also when it arrives while the sidecar opens.
 // Concurrency: see RootOptions; the metrics server and the audit flusher run
 // on goroutines of the telemetry adapter, owned by the context of the
-// command and stopped by the deferred calls.
+// command and stopped when it ends.
 //
 // Time: O(n) | Space: O(1) for the command, where n is the number of syncs
 // it runs, plus each sync.
@@ -208,21 +274,10 @@ with --quiet) and in the metrics, and the sync is retried with exponential
 backoff starting at --interval and capped at one minute. Use
 --exit-after-errors to let a supervisor restart a watcher that keeps failing.
 SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
-		Args: noArgs,
+		Args:        noArgs,
+		Annotations: opts.marks[roleUnsupported],
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			loop := &indexapp.WatchLoop{
-				Interval:        f.interval,
-				Jitter:          f.jitter,
-				Once:            f.once,
-				ExitAfterErrors: f.exitAfterErrors,
-			}
-			if err := loop.Validate(); err != nil {
-				return err
-			}
-			if f.exitAfterErrors < 0 {
-				return validationError(errors.New("--exit-after-errors must be >= 0"))
-			}
-			syncOpts, err := f.syncOptions(opts)
+			loop, syncOpts, err := f.schedule(opts)
 			if err != nil {
 				return err
 			}
@@ -246,58 +301,20 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 				_ = sidecar.Close()
 			}()
 
-			// The observers are added only once they exist: the Deps never
-			// hand back a typed nil, which an Observer interface would hold
-			// as a non-nil value that crashes on the first callback.
-			stderr := cmd.ErrOrStderr()
-			var observers []indexapp.Observer
-			if strings.TrimSpace(f.metricsAddr) != "" {
-				metrics, addr, stopMetrics, err := opts.deps.Index.ServeMetrics(ctx, f.metricsAddr, f.metricsPublic, func(err error) {
-					_, _ = fmt.Fprintf(stderr, "metrics server error: %v\n", err)
-				})
-				if err != nil {
-					return err
-				}
-				defer func() {
-					_ = stopMetrics()
-				}()
-				if !f.quiet {
-					_, _ = fmt.Fprintf(stderr, "metrics: serving /metrics on %s\n", addr)
-				}
-				observers = append(observers, metrics)
+			stdout := cmd.OutOrStdout()
+			streams := &watchStreams{
+				out:        &lockedWriter{w: stdout},
+				ui:         newRenderer(stdout, false),
+				stderr:     cmd.ErrOrStderr(),
+				asJSON:     opts.JSONOutput,
+				metricsErr: make(chan error, 1),
 			}
-			if strings.TrimSpace(f.auditLog) != "" {
-				audit, auditLog, err := opts.deps.Index.OpenAuditLog(ctx, f.auditLog, cmd.OutOrStdout(), f.auditFlush)
-				if err != nil {
-					return err
-				}
-				defer func() {
-					_ = auditLog.Close()
-				}()
-				observers = append(observers, audit)
+			observer, closeObservers, err := f.openObservers(ctx, opts.deps.Index, streams)
+			if err != nil {
+				return err
 			}
-			service := build(indexapp.NewCombinedObserver(observers...))
-
-			spinning := spinnerEnabled(stderr, opts.JSONOutput) && !f.quiet
-			label := newRenderer(stderr, opts.JSONOutput).accent("Syncing index")
-			loop.Sync = func(ctx context.Context) (indexapp.SyncResult, error) {
-				var result indexapp.SyncResult
-				err := withSpinner(stderr, spinning, label, func() (err error) {
-					result, err = service.Sync(ctx, syncOpts)
-					return err
-				})
-				return result, err
-			}
-			loop.OnResult = func(result indexapp.SyncResult) error {
-				if f.quiet || (f.onlyChanges && !result.Changed()) {
-					return nil
-				}
-				return writeIndexSyncResult(cmd, result, opts.JSONOutput)
-			}
-			loop.OnError = func(failure indexapp.WatchFailure) {
-				writeWatchFailure(stderr, failure, opts.JSONOutput)
-			}
-			return loop.Run(ctx)
+			defer closeObservers()
+			return f.run(ctx, loop, build(observer), syncOpts, streams)
 		},
 	}
 	f.register(cmd)
@@ -315,6 +332,124 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 	return cmd
 }
 
+// schedule checks the flags of a watch and returns its loop, with the
+// schedule set and nothing to run yet (run adds that), and the options of
+// each of its syncs.
+//
+// Errors, in this order: indexapp.WatchLoop.Validate's
+// (indexapp.ErrInvalidInterval without --once and with an interval that is
+// not positive, indexapp.ErrInvalidJitter for a negative jitter), then a
+// validation error for a negative --exit-after-errors, all exit 2; those of
+// syncOptions.
+// Concurrency: see RootOptions.
+func (f *indexWatchFlags) schedule(opts *RootOptions) (*indexapp.WatchLoop, indexapp.SyncOptions, error) {
+	loop := &indexapp.WatchLoop{
+		Interval:        f.interval,
+		Jitter:          f.jitter,
+		Once:            f.once,
+		ExitAfterErrors: f.exitAfterErrors,
+	}
+	if err := loop.Validate(); err != nil {
+		return nil, indexapp.SyncOptions{}, err
+	}
+	if f.exitAfterErrors < 0 {
+		return nil, indexapp.SyncOptions{}, validationError(errors.New("--exit-after-errors must be >= 0"))
+	}
+	syncOpts, err := f.syncOptions(opts)
+	return loop, syncOpts, err
+}
+
+// openObservers starts what --metrics-addr and --audit-log ask for and
+// returns the observer that feeds them (one that does nothing without
+// either) and the function that ends them: it closes the audit log, whose
+// error it prints on stderr ("audit log error: <cause>"), then stops the
+// metrics server.
+//
+// Guarantees: on an error nothing it started is left running. The observers
+// are added only once they exist: the Deps never hand back a typed nil,
+// which an Observer interface would hold as a non-nil value that crashes on
+// the first callback. Without --quiet the address the metrics server bound
+// is announced on stderr.
+// Errors: those of starting the metrics server (a non-loopback address
+// without --metrics-allow-public exits 1, as the characterization pins) and
+// of opening the audit log.
+// Concurrency: called before the loop starts; the function it returns is
+// called once, after the loop ended.
+//
+// Time: O(1) | Space: O(1).
+func (f *indexWatchFlags) openObservers(ctx context.Context, index Index, streams *watchStreams) (indexapp.Observer, func(), error) {
+	var observers []indexapp.Observer
+	stopMetrics := func() error { return nil }
+	if strings.TrimSpace(f.metricsAddr) != "" {
+		metrics, addr, stop, err := index.ServeMetrics(ctx, f.metricsAddr, f.metricsPublic, streams.metricsFailed)
+		if err != nil {
+			return nil, nil, err
+		}
+		stopMetrics = stop
+		if !f.quiet {
+			_, _ = fmt.Fprintf(streams.stderr, "metrics: serving /metrics on %s\n", addr)
+		}
+		observers = append(observers, metrics)
+	}
+	var auditLog io.Closer
+	if strings.TrimSpace(f.auditLog) != "" {
+		audit, log, err := index.OpenAuditLog(ctx, f.auditLog, streams.out, f.auditFlush)
+		if err != nil {
+			_ = stopMetrics()
+			return nil, nil, err
+		}
+		auditLog = log
+		observers = append(observers, audit)
+	}
+	return indexapp.NewCombinedObserver(observers...), func() {
+		if auditLog != nil {
+			if err := auditLog.Close(); err != nil {
+				_, _ = fmt.Fprintf(streams.stderr, "audit log error: %v\n", err)
+			}
+		}
+		_ = stopMetrics()
+	}, nil
+}
+
+// run gives loop what it runs and reports, and runs it until ctx ends or it
+// gives up: each sync of service behind the spinner (unless --quiet), each
+// result on stdout (unless --quiet, or --only-changes for a sync that
+// applied nothing), each failure on stderr.
+//
+// Guarantees: a failure of the metrics server is reported on stderr before
+// the next sync, and once more when the loop ends, never while the spinner
+// draws.
+// Errors: those of the loop (indexapp.WatchLoop.Run).
+// Concurrency: the callbacks run on the goroutine of the loop, one at a
+// time; the sync itself runs on the goroutine of the spinner.
+//
+// Time: O(n) | Space: O(1), where n is the number of syncs, plus each sync.
+func (f *indexWatchFlags) run(ctx context.Context, loop *indexapp.WatchLoop, service IndexSyncer, syncOpts indexapp.SyncOptions, streams *watchStreams) error {
+	spinning := spinnerEnabled(streams.stderr, streams.asJSON) && !f.quiet
+	label := newRenderer(streams.stderr, streams.asJSON).accent("Syncing index")
+	loop.Sync = func(ctx context.Context) (indexapp.SyncResult, error) {
+		streams.reportMetrics()
+		var result indexapp.SyncResult
+		err := withSpinner(streams.stderr, spinning, label, func() (err error) {
+			result, err = service.Sync(ctx, syncOpts)
+			return err
+		})
+		return result, err
+	}
+	loop.OnResult = func(result indexapp.SyncResult) error {
+		if f.quiet || (f.onlyChanges && !result.Changed()) {
+			return nil
+		}
+		return writeIndexSyncResult(streams.out, streams.ui, result, streams.asJSON)
+	}
+	loop.OnError = func(failure indexapp.WatchFailure) {
+		writeWatchFailure(streams.stderr, failure, streams.asJSON)
+	}
+	err := loop.Run(ctx)
+	streams.reportMetrics()
+	return err
+}
+
 // indexSyncOutput is the JSON of one index sync: whether the sidecar was
 // rebuilt or fetched first, what was applied, and the commit it now
 // corresponds to.
@@ -330,18 +465,19 @@ type indexSyncOutput struct {
 	UniqueViolations int    `json:"unique_violations,omitempty"`
 }
 
-// writeIndexSyncResult prints the outcome of one sync on the stdout of cmd:
+// writeIndexSyncResult prints the outcome of one sync on out, styled by ui:
 // indexSyncOutput with asJSON, else one "key: value" line per count, Status
 // "applied" when commits or transactions were applied and "idle" otherwise,
 // Reset and Unique Violations only when they happened.
 //
+// Guarantees: one write to out, so a result never interleaves with what
+// another goroutine writes to a stream both share (lockedWriter).
 // Errors: the writer's.
-// Concurrency: see RootOptions; index watch calls it from the goroutine of
+// Concurrency: as safe as out; index watch calls it from the goroutine of
 // its loop, one sync at a time.
 //
 // Time: O(1) | Space: O(1).
-func writeIndexSyncResult(cmd *cobra.Command, result indexapp.SyncResult, asJSON bool) error {
-	out := cmd.OutOrStdout()
+func writeIndexSyncResult(out io.Writer, ui renderer, result indexapp.SyncResult, asJSON bool) error {
 	if asJSON {
 		return writeJSON(out, indexSyncOutput{
 			Reset:            result.Reset,
@@ -356,7 +492,6 @@ func writeIndexSyncResult(cmd *cobra.Command, result indexapp.SyncResult, asJSON
 		})
 	}
 
-	ui := newRenderer(out, false)
 	state := ui.dim("idle")
 	if result.TxsApplied > 0 || result.Commits > 0 {
 		state = ui.ok("applied")
@@ -381,7 +516,12 @@ func writeIndexSyncResult(cmd *cobra.Command, result indexapp.SyncResult, asJSON
 	if last == "" {
 		last = ui.dim("(none)")
 	}
-	return writeRows(out, ui, append(rows, [2]string{"Last Commit", last}))
+	// The rows are put together first, so that the result is one write.
+	var text bytes.Buffer
+	text.Grow(512)
+	_ = writeRows(&text, ui, append(rows, [2]string{"Last Commit", last}))
+	_, err := out.Write(text.Bytes())
+	return err
 }
 
 // writeWatchFailure reports a failed sync of index watch on w, whatever

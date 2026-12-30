@@ -43,7 +43,8 @@ given to repl, apply to every line that does not set them. Words can be
 quoted with double or single quotes. Type \h for help, and \q or exit to
 quit. With --script the lines come from a file, and the REPL ends at its
 end.`,
-		Args: noArgs,
+		Args:        noArgs,
+		Annotations: opts.marks[roleUnsupported],
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(scriptPath) == "" {
 				return runRepl(cmd, opts, os.Stdin, true)
@@ -61,15 +62,15 @@ end.`,
 }
 
 // runRepl reads input line by line and runs each line as a ledgerdb command
-// (dispatchReplCommand), until the end of input or a line "\q", "exit" or
-// "quit". A blank line is skipped, "\h" and "help" print the help. When
-// interactive, it prints a banner first and a prompt (the --repo value, or
-// "ledgerdb" for the current directory) before every line, and once more
-// before the end of input.
+// (runReplLine), until the end of input or a line "\q", "exit" or "quit". A
+// blank line is skipped, "\h" and "help" print the help. When interactive,
+// it prints a banner first and a prompt (the --repo value, or "ledgerdb" for
+// the current directory) before every line, and once more before the end of
+// input.
 //
-// Guarantees: a line that does not split, or whose command fails, is
-// reported on stderr (the error as the CLI renders it, as JSON with the
-// --json of repl) and the REPL goes on.
+// Guarantees: a line that does not split is reported on stderr, a line
+// whose command fails renders its error as the CLI does (runReplLine), and
+// the REPL goes on.
 // Errors: the writer's for the banner or a prompt; "read input: " with the
 // cause when input fails, a line longer than 1 MiB included.
 // Concurrency: lines run one after the other, on the goroutine of the repl
@@ -88,6 +89,7 @@ func runRepl(cmd *cobra.Command, opts *RootOptions, input io.Reader, interactive
 			return err
 		}
 	}
+	given := passedOn(cmd)
 
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -119,9 +121,7 @@ lines:
 		if len(args) == 0 {
 			continue
 		}
-		if err := dispatchReplCommand(cmd, opts, args); err != nil {
-			_ = writeCLIError(errOut, NormalizeError(err), opts.JSONOutput)
-		}
+		runReplLine(cmd, opts.deps, given, args)
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("read input: %w", err)
@@ -129,35 +129,42 @@ lines:
 	return nil
 }
 
-// dispatchReplCommand runs one REPL line, args, on a fresh command tree built
-// on the dependencies of the repl command, so that every line runs in the
-// process of the REPL, with the output streams and the context of the repl
-// command. The --repo and --json of the REPL apply unless the line sets its
-// own.
+// runReplLine runs one REPL line, args, as an invocation of its own
+// (runInvocation): a fresh command tree on the dependencies of the repl
+// command, so that every line runs in the process of the REPL, with its
+// output streams and its context. given are the global flags the REPL
+// itself was started with (passedOn): each applies to the line unless the
+// line sets its own.
 //
-// Errors: the command's, as cobra returns it; the REPL renders it.
+// Guarantees: the line ends as the same command does outside the REPL: its
+// error is rendered on stderr, as JSON when the line asks for it, with
+// --json of its own or the REPL's; a command that ends with an exit status
+// after printing its report (doctor) prints nothing more. The exit code of
+// the line is dropped: the REPL goes on, and ends with its own.
 // Concurrency: lines run one after the other, on the REPL's goroutine.
 // Why a fresh tree per line: a tree keeps the flags it parsed, so a line
 // must not see those of the line before.
 // Why the --repo of the REPL as given, not the path its pre-run resolved:
 // the tree of the line resolves it in its own pre-run, and what derives from
 // the flag (the advice of a damaged db.yaml) quotes it as the user wrote it.
+// Why the standard input is left to cobra's default, the process's: it is
+// what a line has always had.
 //
 // Time: O(c + n) | Space: O(c + n), plus the command, where c is the size of
-// the command tree and n is len(args).
-func dispatchReplCommand(parent *cobra.Command, opts *RootOptions, args []string) error {
-	line := make([]string, 0, len(args)+3)
-	if !lineSetsFlag(args, "--repo") && strings.TrimSpace(opts.RepoFlag) != "" {
-		line = append(line, "--repo", opts.RepoFlag)
+// the command tree and n is len(args) plus len(given).
+func runReplLine(parent *cobra.Command, deps Deps, given, args []string) {
+	line := make([]string, 0, len(given)+len(args))
+	for _, flag := range given {
+		if name, _, _ := strings.Cut(flag, "="); !lineSetsFlag(args, name) {
+			line = append(line, flag)
+		}
 	}
-	if opts.JSONOutput && !lineSetsFlag(args, "--json") {
-		line = append(line, "--json")
-	}
-	root := newRootCmd(opts.deps)
-	root.SetOut(parent.OutOrStdout())
-	root.SetErr(parent.ErrOrStderr())
-	root.SetArgs(append(line, args...))
-	return root.ExecuteContext(parent.Context())
+	runInvocation(parent.Context(), invocation{
+		Args:   append(line, args...),
+		Stdout: parent.OutOrStdout(),
+		Stderr: parent.ErrOrStderr(),
+		Deps:   deps,
+	})
 }
 
 // lineSetsFlag reports whether args, the words of a REPL line, set the long

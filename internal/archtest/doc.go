@@ -27,17 +27,18 @@
 //     or WalkDir (a repository path is resolved by the driver, once), and no
 //     time.Now, Since or Until (the clock is a port).
 //   - An adapter imports neither the CLI nor a composition root.
-//   - The CLI imports the domain, the use cases, internal/platform (its
-//     logger), internal/buildinfo (the only leaf it may import), and cobra
-//     and pflag among the modules; it opens no database.
+//   - The CLI imports the domain, the use cases, internal/buildinfo (the
+//     only leaf it may import), and cobra and pflag among the modules; it
+//     names no adapter (its logger comes from the composition root) and
+//     opens no database.
 //   - Composition roots import each other only along the edges of the CLI
 //     entry (pkg/ledgerdb → internal/wire → internal/wire/core, cmd/ledgerdb
-//     → pkg/ledgerdb) and of the SDK (pkg/ledgerdbsdk → internal/wire/core),
-//     and nothing the SDK reaches, however deep, links cobra, pflag or
-//     Prometheus: a program that embeds the SDK must carry neither the CLI's
-//     framework nor collectors that register themselves at start-up. A root
-//     imports any use case and any adapter: the SDK names the git store and
-//     the SQLite sidecar itself.
+//     → pkg/ledgerdb) and of the SDK (pkg/ledgerdbsdk → internal/wire/core);
+//     only internal/wire and pkg/ledgerdb import the CLI; and nothing the SDK
+//     reaches, however deep, links cobra, pflag or Prometheus: a program that
+//     embeds the SDK must carry neither the CLI's framework nor collectors
+//     that register themselves at start-up. A root imports any use case and
+//     any adapter: the SDK names the git store and the SQLite sidecar itself.
 //   - A leaf imports nothing of the module.
 //
 // The package has no code of its own: its only file besides this one is the

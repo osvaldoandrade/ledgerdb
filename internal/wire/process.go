@@ -79,6 +79,7 @@ func (p *Process) Deps() cli.Deps {
 		Recovery:    p,
 		Inspect:     p,
 		Resident:    p,
+		Logging:     p,
 	}
 }
 

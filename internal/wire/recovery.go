@@ -29,11 +29,11 @@ func (p *Process) BackupService(cfg cli.Config) cli.Backuper {
 }
 
 // RestoreService implements cli.Recovery: `ledgerdb restore` and `backup
-// verify`, which restore into a target of their own through the git runtime
-// of p (which also forgets a target a failed restore removed), and verify
-// what they restored with a verify bound to that target, on a store with the
-// settings of cfg. cfg.RepoPath plays no part: neither command works on
-// --repo.
+// verify`, which build the repository of an archive in a directory of their
+// own through the git runtime of p (which also forgets that directory before
+// it is moved or removed, and the target of a restore), and verify what they
+// built with a verify bound to that directory, on a store with the settings
+// of cfg. cfg.RepoPath plays no part: neither command works on --repo.
 //
 // Time: O(1) | Space: O(1): the restore, and the closure of its verify.
 func (p *Process) RestoreService(cfg cli.Config) cli.Restorer {

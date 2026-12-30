@@ -153,10 +153,11 @@ func TestCharacterizationServeProtocol(t *testing.T) {
 // absence above the level (--log-level, LEDGERDB_LOG_LEVEL). The response
 // reports the failure in index_sync and the command still succeeds.
 //
-// The logger is configured by the pre-run of serve (RootOptions.configure)
-// and handed to the server (newServer), which makes it the default again
-// after every request, whose own pre-run configures another: a refactor of
-// that hand-over changes what this test reads.
+// The logger is configured by the pre-run of serve (RootOptions.configure),
+// which installs it as the default logger of the process, and handed to the
+// server (newServer); the pre-run of a request builds a logger of its own
+// and installs none: a refactor of that hand-over changes what this test
+// reads.
 func TestCharacterizationServeLogs(t *testing.T) {
 	// logRecord hides the time of a log record, which slog writes in local
 	// time, and the quotes its text format puts around a path with a space
@@ -213,9 +214,9 @@ func TestCharacterizationServeLogs(t *testing.T) {
 // Pinned as is: the script exits 0 although lines failed, and a line that
 // starts with "#" is not a comment: it runs as a command and fails.
 //
-// The REPL builds a fresh command tree for every line (dispatchReplCommand)
-// and renders errors itself, apart from the executor: two places a refactor
-// of the executor has to keep in step with it.
+// The REPL runs every line as an invocation of its own (runReplLine): a
+// fresh command tree, whose error the executor renders as it does for the
+// process.
 func TestCharacterizationRepl(t *testing.T) {
 	charIsolate(t)
 	work := t.TempDir()

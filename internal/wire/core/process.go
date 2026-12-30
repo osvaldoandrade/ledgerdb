@@ -32,6 +32,8 @@
 package core
 
 import (
+	"log/slog"
+
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
@@ -80,9 +82,10 @@ type Process struct {
 }
 
 // NewProcess returns a process with a new git runtime, which behaves as the
-// git adapter does with nothing switched (see gitrepo.NewRuntime), an empty
-// schema cache, and its codecs: canonical JSON, TxV3, JSON Patch, SHA-256,
-// the wall clock and its id generator.
+// git adapter does with nothing switched (see gitrepo.NewRuntime) and logs
+// the pack compactions that fail (logCompactionFailure), an empty schema
+// cache, and its codecs: canonical JSON, TxV3, JSON Patch, SHA-256, the wall
+// clock and its id generator.
 //
 // Time: O(1) | Space: O(1).
 func NewProcess() *Process {
@@ -101,7 +104,8 @@ func NewProcess() *Process {
 //
 // Time: O(1) | Space: O(1).
 func InitProcess(p *Process) {
-	p.Git, p.schemas = gitrepo.NewRuntime(), schema.NewCache()
+	p.Git = gitrepo.NewRuntime(gitrepo.RuntimeOptions{CompactionFailed: logCompactionFailure})
+	p.schemas = schema.NewCache()
 	p.Codecs = chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{},
 		Encoder:       txv3.Encoder{},
@@ -113,10 +117,11 @@ func InitProcess(p *Process) {
 	}
 }
 
-// Close waits for the background compactions of the process and closes the
-// pack files its repository handles keep open; the process stays usable. An
-// owner that ends before its process calls it, so that no file stays open:
-// Windows cannot delete a repository whose files a process holds.
+// Close stops the background compactions of the process, waits for them to
+// end, and closes the pack files its repository handles keep open; the
+// process stays usable. An owner that ends before its process calls it, so
+// that no file stays open: Windows cannot delete a repository whose files a
+// process holds.
 //
 // Concurrency: see gitrepo.Runtime.Close.
 //
@@ -124,6 +129,24 @@ func InitProcess(p *Process) {
 // handles and f the number of files they keep open.
 func (p *Process) Close() {
 	p.Git.Close()
+}
+
+// logCompactionFailure is the hook both roots give their git runtime: it
+// logs, as a warning of the default logger, a merge of the packs of a
+// repository that failed. A write never fails for it and never reports it,
+// so without the line nobody would learn that the packs of the repository
+// no longer merge and that every lookup searches more of them. The runtime
+// calls it once per failure, not once per write (see
+// gitrepo.RuntimeOptions.CompactionFailed).
+//
+// Concurrency: called from the goroutine of the compaction; slog is safe
+// for concurrent use.
+// Why the default logger: the CLI configures it per invocation, on stderr,
+// and a program that embeds the SDK gives it the handler it wants.
+//
+// Time: O(e) | Space: O(e), where e is the length of the error: one record.
+func logCompactionFailure(repoPath string, err error) {
+	slog.Warn("pack compaction failed", "repo", repoPath, "error", err)
 }
 
 // RunService returns the maintenance run (`ledgerdb maintenance run`,

@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // sampleTruncatePlan returns a small truncate plan (one stream, one
@@ -47,25 +48,25 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mainBefore, err := readRefValue(repoDir, plumbing.ReferenceName(mainRefName))
+	mainBefore, err := objstore.ReadRef(repoDir, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	execution, err := store.Truncate(ctx, sampleTruncatePlan(), truncateapp.TruncateOptions{Yes: true})
+	execution, err := store.Truncate(ctx, sampleTruncatePlan(), "")
 	if err != nil {
 		t.Fatalf("Truncate: %v", err)
 	}
 
-	mainAfter, _ := readRefValue(repoDir, plumbing.ReferenceName(mainRefName))
+	mainAfter, _ := objstore.ReadRef(repoDir, plumbing.ReferenceName(mainRefName))
 	if mainAfter != mainBefore {
 		t.Fatalf("truncate moved main: %s -> %s", mainBefore, mainAfter)
 	}
-	backup, _ := readRefValue(repoDir, plumbing.ReferenceName(execution.BackupBranch))
+	backup, _ := objstore.ReadRef(repoDir, plumbing.ReferenceName(execution.BackupBranch))
 	if backup != mainBefore {
 		t.Fatalf("safety branch %s = %s, want main %s", execution.BackupBranch, backup, mainBefore)
 	}
-	planRef, _ := readRefValue(repoDir, plumbing.ReferenceName(execution.NewBranch))
+	planRef, _ := objstore.ReadRef(repoDir, plumbing.ReferenceName(execution.NewBranch))
 	if execution.PlanCommit == "" || planRef.String() != execution.PlanCommit {
 		t.Fatalf("plan branch %s = %s, plan commit %q", execution.NewBranch, planRef, execution.PlanCommit)
 	}
@@ -97,7 +98,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatalf("transactions changed: before %d after %d (%v)", len(txsBefore), len(txsAfter), err)
 	}
 
-	lock, err := LockRepoExclusive(ctx, repoDir, 0)
+	lock, err := objstore.LockRepoExclusive(ctx, repoDir, 0)
 	if err != nil {
 		t.Fatalf("truncate must release the maintenance lock: %v", err)
 	}
@@ -110,7 +111,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 	t.Parallel()
 	requireGitOnPath(t)
 	store, repoDir := newBundleTestRepo(t, "alice")
-	writer, err := LockRepoShared(context.Background(), repoDir, time.Second)
+	writer, err := objstore.LockRepoShared(context.Background(), repoDir, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +119,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if _, err := store.Truncate(ctx, sampleTruncatePlan(), truncateapp.TruncateOptions{Yes: true}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := store.Truncate(ctx, sampleTruncatePlan(), ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected truncate to wait for the lock, got %v", err)
 	}
 	refs, err := truncateTestRefNames(repoDir)
@@ -149,16 +150,16 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	start := time.Now().UTC()
 	for i := 0; i < 5; i++ {
 		name := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + start.Add(time.Duration(i)*time.Second).Format("20060102T150405Z"))
-		if err := testRuntime.updateRefCAS(repoDir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}); err != nil {
+		if err := objstore.UpdateRef(repoDir, objstore.RefUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}, testRuntime.durability); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.Truncate(context.Background(), sampleTruncatePlan(), truncateapp.TruncateOptions{Yes: true}); err == nil {
+	if _, err := store.Truncate(context.Background(), sampleTruncatePlan(), ""); err == nil {
 		t.Fatal("expected truncate to refuse an existing branch name")
 	}
 	for i := 0; i < 5; i++ {
 		name := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + start.Add(time.Duration(i)*time.Second).Format("20060102T150405Z"))
-		if got, _ := readRefValue(repoDir, name); got != sentinel {
+		if got, _ := objstore.ReadRef(repoDir, name); got != sentinel {
 			t.Fatalf("%s was overwritten", name)
 		}
 	}
@@ -187,4 +188,70 @@ func truncateTestRefNames(repoDir string) ([]string, error) {
 		return nil
 	})
 	return names, err
+}
+
+// TestTruncateRefusesAPlanComputedOnAnotherCommit checks what binds a plan
+// to the commit it was computed on. A truncate names main (MainHead) before
+// it reads the streams it plans, and hands the commit back with the plan:
+// when a write moved main in between, the plan counts the transactions of
+// another commit, and recording it on top of the new main, as Truncate did,
+// would record a plan that fits no commit. It is refused, with the error of
+// a lost compare-and-swap, and nothing is written; computed again on the
+// new main, it is recorded on it.
+func TestTruncateRefusesAPlanComputedOnAnotherCommit(t *testing.T) {
+	t.Parallel()
+	rt := requireGit(t)
+	store, repo := charRepoWithDocs(t, rt, "a")
+	ctx := context.Background()
+
+	planned, err := store.MainHead(ctx)
+	if err != nil || !plumbing.IsHash(planned) {
+		t.Fatalf("MainHead = %q, %v", planned, err)
+	}
+	if main := charReadMain(t, repo); main.hash.String() != planned {
+		t.Fatalf("MainHead = %s, main is at %s", planned, main.hash)
+	}
+	charPut(t, store, "b", 2) // main moves while the plan is computed
+	moved, err := store.MainHead(ctx)
+	if err != nil || moved == planned {
+		t.Fatalf("MainHead after a write = %q, %v", moved, err)
+	}
+	refs, listing := charRefs(t, repo), charListing(t, repo)
+
+	_, err = store.Truncate(ctx, sampleTruncatePlan(), planned)
+	want := "reference has changed concurrently: refs/heads/main is at " + moved + ", expected " + planned
+	if err == nil || err.Error() != want || !errors.Is(err, domain.ErrRefChanged) {
+		t.Fatalf("Truncate of a plan computed on an older main: %v; want %q, matching domain.ErrRefChanged", err, want)
+	}
+	charEqualStrings(t, "refs after the refused plan", charRefs(t, repo), refs)
+	charEqualStrings(t, "files after the refused plan", charListing(t, repo), listing)
+
+	execution, err := store.Truncate(ctx, sampleTruncatePlan(), moved)
+	if err != nil || !plumbing.IsHash(execution.PlanCommit) {
+		t.Fatalf("Truncate of a plan computed on main = %+v, %v", execution, err)
+	}
+	opened, err := git.PlainOpen(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := opened.CommitObject(plumbing.NewHash(execution.PlanCommit))
+	if err != nil || len(plan.ParentHashes) != 1 || plan.ParentHashes[0].String() != moved {
+		t.Fatalf("the plan commit has parents %v, %v; want the commit the plan was computed on, %s", plan.ParentHashes, err, moved)
+	}
+
+	// A repository without commits has no head to bind a plan to.
+	empty := rt.NewStore(newBareRepo(t), StoreOptions{})
+	if head, err := empty.MainHead(ctx); head != "" || err != nil {
+		t.Fatalf("MainHead of a repository without commits = %q, %v", head, err)
+	}
+	// Nor has a directory that is not a repository: recording a plan there
+	// is what fails, and leaves nothing behind.
+	outside := t.TempDir()
+	if head, err := rt.NewStore(outside, StoreOptions{}).MainHead(ctx); head != "" || err != nil {
+		t.Fatalf("MainHead outside a repository = %q, %v", head, err)
+	}
+	if _, err := rt.NewStore(outside, StoreOptions{}).Truncate(ctx, sampleTruncatePlan(), ""); err == nil || err.Error() != "open git repo: repository does not exist" {
+		t.Fatalf("Truncate outside a repository: %v", err)
+	}
+	charEqualStrings(t, "files outside a repository after MainHead and Truncate", charListing(t, outside), nil)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // putTxDoc returns a put of users/<id> at timestamp ts, with the id "01H"+id,
@@ -43,7 +44,7 @@ func TestPutTxWaitsForMaintenanceLock(t *testing.T) {
 	tx := putTxDoc("locked", 1)
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 
-	maintenance, err := LockRepoExclusive(ctx, repoDir, time.Second)
+	maintenance, err := objstore.LockRepoExclusive(ctx, repoDir, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +301,7 @@ func mainTreeEntryHash(t *testing.T, repoDir, entryPath string) string {
 		t.Fatal(err)
 	}
 	defer release()
-	tree, err := loadMainTree(repo)
+	_, tree, err := loadMain(repo)
 	if err != nil {
 		t.Fatal(err)
 	}

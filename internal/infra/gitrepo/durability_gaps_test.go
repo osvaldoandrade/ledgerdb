@@ -3,10 +3,14 @@ package gitrepo
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // TestRefFlushFailureIsReportedAsCommittedNotLost fails the device flush
@@ -30,7 +34,7 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 			if err := store.Init(ctx); err != nil {
 				t.Fatal(err)
 			}
-			rt.durability.fullDir = func(string) error { return flushFailed }
+			rt.durability.FullDir = func(string) error { return flushFailed }
 
 			tx := putTxDoc("a", 1)
 			write := buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
@@ -45,7 +49,7 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 				return
 			}
 			const prefix = "update main ref: write committed, durability unknown: the ref moved but its flush to disk failed: flush "
-			if !errors.Is(err, errDurabilityUnknown) || !errors.Is(err, flushFailed) || !strings.HasPrefix(err.Error(), prefix) {
+			if !errors.Is(err, objstore.ErrDurabilityUnknown) || !errors.Is(err, flushFailed) || !strings.HasPrefix(err.Error(), prefix) {
 				t.Fatalf("PutTx whose final flush failed: %v; want errDurabilityUnknown wrapping the cause, %q...", err, prefix)
 			}
 			if errors.Is(err, domain.ErrRefChanged) || errors.Is(err, domain.ErrHeadChanged) {
@@ -57,10 +61,52 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 				t.Fatalf("the same write again: %v; want domain.ErrHeadChanged", err)
 			}
 			// A ref moved outside a write reports it the same way.
-			err = rt.updateRefCAS(repo, refUpdate{Name: "refs/ledgerdb/verified", Next: hashOf(1)})
-			if got, readErr := readRefValue(repo, "refs/ledgerdb/verified"); !errors.Is(err, errDurabilityUnknown) || readErr != nil || got != hashOf(1) {
+			err = objstore.UpdateRef(repo, objstore.RefUpdate{Name: "refs/ledgerdb/verified", Next: hashOf(1)}, rt.durability)
+			if got, readErr := objstore.ReadRef(repo, "refs/ledgerdb/verified"); !errors.Is(err, objstore.ErrDurabilityUnknown) || readErr != nil || got != hashOf(1) {
 				t.Fatalf("updateRefCAS whose final flush failed: %v, ref %s (%v); want errDurabilityUnknown and the ref moved", err, got, readErr)
 			}
 		})
 	}
+}
+
+// TestTruncateFlushesThePlanCommitBeforeItsBranch checks the order of a
+// truncate's writes: the plan commit, a loose object git wrote, is written
+// out with the two directories that name it after the safety branch exists
+// and before the plan branch moves to it. The commit used not to be flushed
+// at all, so a power loss could leave a branch whose flushed ref named an
+// object that was gone.
+func TestTruncateFlushesThePlanCommitBeforeItsBranch(t *testing.T) {
+	t.Parallel()
+	rt := requireGit(t)
+	store, repo := charRepoWithDocs(t, rt, "a")
+	var log flushLog
+	log.install(rt)
+
+	execution, err := store.Truncate(context.Background(), charTruncatePlan(), "")
+	if err != nil || !plumbing.IsHash(execution.PlanCommit) {
+		t.Fatalf("Truncate = %+v, %v", execution, err)
+	}
+	// The handle names the git directory with its links resolved.
+	gitDir, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The flushes of the objects and of the device, without the writeouts
+	// and barriers of the two ref locks; the log writes every number as "*".
+	var got []string
+	for _, event := range log.take(gitDir) {
+		if strings.HasPrefix(event, "write out object ") || strings.HasPrefix(event, "write out dir ") || strings.HasPrefix(event, "flush dir ") {
+			got = append(got, event)
+		}
+	}
+	id := regexp.MustCompile(`[0-9]+`).ReplaceAllString(execution.PlanCommit[:2]+"/"+execution.PlanCommit[2:], "*")
+	const heads = "flush dir ./refs/heads"
+	want := []string{
+		heads, // the safety branch
+		"write out object ./objects/" + id,
+		"write out dir ./objects/" + strings.SplitN(id, "/", 2)[0],
+		"write out dir ./objects",
+		heads, // the plan branch
+	}
+	charEqualStrings(t, "flushes of a truncate", got, want)
 }

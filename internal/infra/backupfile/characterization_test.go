@@ -120,10 +120,11 @@ func charAssertErr(t *testing.T, err error, want string, is ...error) {
 
 // charIsolateTemp points the temporary directory of the process at a new
 // directory of the test and returns it. Backup stages its work in
-// Files.Scratch, which calls os.MkdirTemp("", ...): this keeps every write
-// under t.TempDir and lets a test prove that nothing is left behind. It
-// sets environment variables with t.Setenv, so the test must not be
-// parallel.
+// Files.Scratch, next to its output; only a backup whose output directory
+// cannot take the staging directory calls os.MkdirTemp("", ...). This keeps
+// every such write under t.TempDir and lets a test prove that nothing is
+// written there, or left behind. It sets environment variables with
+// t.Setenv, so the test must not be parallel.
 //
 // Time: O(1), one temporary directory | Space: O(1).
 func charIsolateTemp(t *testing.T) string {

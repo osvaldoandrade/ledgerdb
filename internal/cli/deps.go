@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"io"
+	"log/slog"
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -58,9 +59,10 @@ type Config struct {
 // configured with the rest of cfg, built without I/O, so a command asks for
 // one each time it runs.
 // Concurrency: a member is called from the goroutine of the command that
-// runs, and serve runs one request at a time; an implementation shares its
-// state (the git runtime, the schema cache) between the invocations of its
-// process.
+// runs (the members of Index that take a callback call it from goroutines
+// of their own), and serve runs one request at a time; an implementation
+// shares its state (the git runtime, the schema cache) between the
+// invocations of its process.
 // Why one interface per family: each is the port of the commands that use
 // it, small and named by the consumer, and a test fakes only the family it
 // needs.
@@ -79,6 +81,24 @@ type Deps struct {
 	Recovery    Recovery    // backup, backup verify, restore, truncate
 	Inspect     Inspection  // inspect blob, integrity verify, stats, diff
 	Resident    Resident    // serve
+	Logging     Logging     // the pre-run of every command that logs
+}
+
+// Logging is what the pre-run of a command needs to log as --log-level and
+// --log-format say.
+type Logging interface {
+	// LogHandler returns the handler of a logger that writes the records of
+	// level and above to out, in format (text or json; a blank value is the
+	// default of each: info, text). It installs nothing: the invocation of
+	// the process makes its logger the default of the process itself (see
+	// RootOptions.logging). Errors: `invalid log level "<level>"` and
+	// `invalid log format "<format>"`, the level checked first.
+	// Why a handler and not the logger: the composition root implements
+	// every family on one type, and the linker keeps every exported method
+	// of a type that the signature of such a method names; slog.Handler is
+	// an interface and has none, where *slog.Logger would bring all of its
+	// own into every binary.
+	LogHandler(level, format string, out io.Writer) (slog.Handler, error)
 }
 
 // Repository is what the root command and the repository commands (init,
@@ -154,12 +174,15 @@ type Index interface {
 	// at addr ("auto" is 127.0.0.1:9090; a host other than a loopback one
 	// only with allowPublic) until stop is called or ctx ends. It returns
 	// the observer that feeds the metrics, the address it bound and stop;
-	// onError gets the error the server fails with later, if any.
+	// onError gets the error the server fails with later, if any, from the
+	// goroutine of the server.
 	ServeMetrics(ctx context.Context, addr string, allowPublic bool, onError func(error)) (indexapp.Observer, string, func() error, error)
 	// OpenAuditLog opens the JSON Lines audit log at path ("-" writes to
-	// stdout) and flushes it every flush until ctx ends. It returns the
-	// observer that writes the records, and the log, to close once the
-	// watch is done.
+	// stdout, from the goroutine of its flusher, so stdout must take writes
+	// from several goroutines) and flushes it every flush until ctx ends.
+	// It returns the observer that writes the records, and the log, to
+	// close once the watch is done; the error of closing it is the one of
+	// its last flush.
 	OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration) (indexapp.Observer, io.Closer, error)
 	// ExplainService returns `query explain`, which reads the plan of a
 	// query on the sidecar the command names, on a query-only connection.
@@ -184,19 +207,13 @@ type Maintenance interface {
 }
 
 // Remote is what sync, push and the automatic sync around every write need
-// from origin: they have no use case. Each method works on the repository
-// of cfg through a store with the settings of cfg, so replayed commits are
-// signed and flushed like the writes of the invocation.
+// from origin.
 type Remote interface {
-	// Fetch fetches origin's main and fast-forwards local main to it when
-	// that discards nothing.
-	Fetch(ctx context.Context, cfg Config) error
-	// Sync integrates origin's main and pushes local commits without
-	// discarding any (see `ledgerdb sync --help`).
-	Sync(ctx context.Context, cfg Config, opts domain.SyncOptions) (domain.SyncResult, error)
-	// Push pushes local main to origin as a fast-forward; a rejected push
-	// returns domain.ErrSyncConflict.
-	Push(ctx context.Context, cfg Config) error
+	// RemoteService returns the exchanges of the repository of cfg with its
+	// origin, through a store with the settings of cfg, so replayed commits
+	// are signed and flushed like the writes of the invocation, and in its
+	// history mode.
+	RemoteService(cfg Config) RemoteService
 }
 
 // Recovery is what backup, backup verify, restore and truncate need.

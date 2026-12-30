@@ -10,13 +10,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// The branches whose distance Stats reports: the local main, and origin's
-// main as the last fetch left it (Stats fetches nothing).
-const (
-	localMain  = "refs/heads/main"
-	originMain = "refs/remotes/origin/main"
-)
-
 // Service computes the summary of `ledgerdb stats`.
 //
 // Invariants: built by NewService; it holds the repository path it is bound
@@ -102,7 +95,9 @@ func (s *Service) Stats(ctx context.Context, opts Options) (Result, error) {
 	if res.Collections, err = s.collectionStats(ctx, opts); err != nil {
 		return Result{}, err
 	}
-	if res.Ahead, res.Behind, err = s.store.AheadBehind(ctx, localMain, originMain); err != nil {
+	// The local main against origin's as the last fetch left it: Stats
+	// fetches nothing.
+	if res.Ahead, res.Behind, err = s.store.AheadBehind(ctx, domain.MainRef, domain.RemoteMainRef); err != nil {
 		return Result{}, err
 	}
 	return res, nil

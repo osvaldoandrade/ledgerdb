@@ -56,7 +56,7 @@ created_at and updated_at and allows no other properties than the ones it
 lists; --minimal writes only "type": "object". An existing file is kept
 unless --force is given. Edit the file, then pass it to "ledgerdb
 collection apply --schema".`,
-		Args: cobra.ExactArgs(1),
+		Args: oneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := strings.TrimSpace(args[0])
 			if name == "" {
@@ -88,20 +88,32 @@ collection apply --schema".`,
 // directories (0755) and the file (0644), and replacing an existing file
 // only when force is set.
 //
+// Guarantees: without force the file is created exclusively (O_EXCL), so of
+// two scaffolds of one path exactly one writes it and the other is refused:
+// the file that exists is never overwritten, whenever it appeared.
 // Errors: ErrScaffoldFileExists, wrapped with the path and the remedy, when
 // the file exists without force; "stat output: <cause>",
 // "create output dir: <cause>" and "write schema: <cause>", each with the
 // error of the file system wrapped.
-// Concurrency: no shared state; two calls for one path race on the file.
+// Concurrency: no shared state; safe from any goroutine and any process.
+// Why the path is still looked at first: the look decides nothing (the
+// exclusive creation does), but it reports what it always reported, before
+// a directory is made: a file that is there, and a path that cannot be
+// read.
 // Why ctx is not consulted: the file system calls take none, and checking it
 // between them would let a cancelled command leave a directory without its
 // file.
 //
-// Time: O(b) | Space: O(b), where b is the size of body.
+// Time: O(b) | Space: O(1), where b is the size of body.
 func writeScaffoldFile(_ context.Context, path, body string, force bool) error {
+	exists := func() error {
+		return fmt.Errorf("%w: %s (use --force to overwrite)", ErrScaffoldFileExists, path)
+	}
+	flag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	if !force {
+		flag = os.O_WRONLY | os.O_CREATE | os.O_EXCL
 		if _, err := os.Stat(path); err == nil {
-			return fmt.Errorf("%w: %s (use --force to overwrite)", ErrScaffoldFileExists, path)
+			return exists()
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("stat output: %w", err)
 		}
@@ -111,7 +123,18 @@ func writeScaffoldFile(_ context.Context, path, body string, force bool) error {
 			return fmt.Errorf("create output dir: %w", err)
 		}
 	}
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+	file, err := os.OpenFile(path, flag, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		// Another scaffold created the file since the look above.
+		return exists()
+	}
+	if err == nil {
+		_, err = file.WriteString(body)
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("write schema: %w", err)
 	}
 	return nil

@@ -26,12 +26,12 @@ func TestCollectionSchemaEnforcementEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mustRunCLI(t, "--repo", repo, "init", "--name", "t")
-	mustRunCLI(t, "--repo", repo, "--sync=false", "collection", "apply", "tasks", "--schema", schemaPath)
+	mustRunCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "t")
+	mustRunCLI(t, "--repo", repo, "--sync=false", "--durability", "relaxed", "collection", "apply", "tasks", "--schema", schemaPath)
 	// Default: not enforced.
 	mustRunCLI(t, "--repo", repo, "--sync=false", "doc", "put", "tasks", "t0", "--payload", `{"other":true}`)
 
-	mustRunCLI(t, "--repo", repo, "--sync=false", "collection", "apply", "tasks", "--schema", schemaPath, "--enforce-schema")
+	mustRunCLI(t, "--repo", repo, "--sync=false", "--durability", "relaxed", "collection", "apply", "tasks", "--schema", schemaPath, "--enforce-schema")
 	if _, err := runCLI(t, "--repo", repo, "--sync=false", "doc", "put", "tasks", "t1", "--payload", `{"other":true}`); !errors.Is(err, docapp.ErrSchemaViolation) {
 		t.Fatalf("expected schema violation, got %v", err)
 	}
@@ -42,7 +42,7 @@ func TestCollectionSchemaEnforcementEndToEnd(t *testing.T) {
 	}
 
 	// Re-applying the schema without the flag keeps enforcement on.
-	mustRunCLI(t, "--repo", repo, "--sync=false", "collection", "apply", "tasks", "--schema", schemaPath)
+	mustRunCLI(t, "--repo", repo, "--sync=false", "--durability", "relaxed", "collection", "apply", "tasks", "--schema", schemaPath)
 	if _, err := runCLI(t, "--repo", repo, "--sync=false", "doc", "put", "tasks", "t3", "--payload", `{}`); !errors.Is(err, docapp.ErrSchemaViolation) {
 		t.Fatalf("enforcement must survive a plain re-apply, got %v", err)
 	}
@@ -56,7 +56,7 @@ func TestCollectionSchemaEnforcementEndToEnd(t *testing.T) {
 		t.Fatalf("doc get: %q %v", out, err)
 	}
 
-	mustRunCLI(t, "--repo", repo, "--sync=false", "collection", "apply", "tasks", "--schema", schemaPath, "--enforce-schema=false")
+	mustRunCLI(t, "--repo", repo, "--sync=false", "--durability", "relaxed", "collection", "apply", "tasks", "--schema", schemaPath, "--enforce-schema=false")
 	mustRunCLI(t, "--repo", repo, "--sync=false", "doc", "put", "tasks", "t4", "--payload", `{}`)
 
 	policy, err := os.ReadFile(filepath.Join(repo, "collections", "tasks", "policy.json"))

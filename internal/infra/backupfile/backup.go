@@ -3,6 +3,7 @@ package backupfile
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -13,10 +14,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // archiveWriteBuffer batches the small writes compress/flate emits (a few
@@ -26,27 +27,43 @@ import (
 const archiveWriteBuffer = 1 << 20
 
 // RepoFiles returns an archive source for every file under roots of the
-// repository at f.RepoPath, root by root: a root that is a file is itself the
+// repository at f.RepoPath, holding the bytes the file had when the call read
+// it. The files are listed root by root: a root that is a file is itself the
 // source, a directory is walked in lexical order (filepath.WalkDir, so a
-// directory comes before the files that sort after its name), and a root that
-// does not exist is skipped. name maps the slash-separated path of a file
-// relative to f.RepoPath to its entry name, or refuses it.
+// directory comes before the files that sort after its name), and a root
+// that does not exist is skipped. Then every file is read, once, in the order
+// listed. name maps the slash-separated path of a file relative to
+// f.RepoPath to its entry name, or refuses it.
 //
-// Guarantees: a link to a regular file is archived by content under the name
-// of the link; anything else that is not a regular file fails the call
-// instead of being left out.
+// Guarantees: the sources are one copy of the roots, taken in the order of
+// roots: a file of an earlier root is read before every file of a later one,
+// and nothing of the repository is read again when the archive is written,
+// however long the caller takes until then. The copy holds room bytes at
+// most: a file that does not fit in what the files before it left stays a
+// source on disk (it keeps its Path), read when the archive is written, as
+// every file used to be. A link to a regular file is read by content under
+// the name of the link; anything else that is not a regular file fails the
+// call instead of being left out.
 // Errors: "stat <root path>: <cause>" when a root cannot be examined; for a
 // failure inside a root, "collect <root>: " followed by the walk's own error
 // (a directory that cannot be read), "stat <file>: <cause>", "cannot archive
 // <file>: not a regular file", "relative path of <file>: <cause>", or
-// "cannot archive <file>: " and name's error.
-// Concurrency: safe; nothing is written. ctx is not consulted: the walk
-// covers a few small directories, and a canceled backup stops in the copy
-// that follows, as it always has.
+// "cannot archive <file>: " and name's error; then, for a file that cannot
+// be read, those of hold. A failed listing reads nothing.
+// Concurrency: safe; nothing is written. ctx is not consulted: the roots are
+// a few small directories, and a canceled backup stops in the copy that
+// follows, as it always has.
+// Why in memory: the files are the configuration of a repository (db.yaml,
+// schemas, index lists, migrations), kilobytes in all; a copy on disk would
+// cost a file created and written for each, and reading them when the
+// archive is written, as this used to, archives a db.yaml newer than the
+// listing (see dr.BackupService). Why bounded all the same: the roots are
+// directories of the user, where a file of any size may lie.
 //
-// Time: O(f·log f) | Space: O(f), where f is the number of files and
-// directories under the roots (each directory is read and sorted whole).
-func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string) (string, error)) ([]dr.ArchiveSource, error) {
+// Time: O(f·log f + c) | Space: O(f + min(c, room)), where f is the number
+// of files and directories under the roots (each directory is read and
+// sorted whole) and c the total size of the files.
+func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string) (string, error), room int64) ([]dr.ArchiveSource, error) {
 	var sources []dr.ArchiveSource
 	for _, root := range roots {
 		rootPath := filepath.Join(f.RepoPath, root)
@@ -72,6 +89,11 @@ func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string
 		})
 		if err != nil {
 			return nil, fmt.Errorf("collect %s: %w", root, err)
+		}
+	}
+	for i := range sources {
+		if err := hold(&sources[i], &room); err != nil {
+			return nil, err
 		}
 	}
 	return sources, nil
@@ -106,6 +128,67 @@ func repoFileSource(repoPath, filePath string, name func(rel string) (string, er
 	return dr.ArchiveSource{Name: entry, Path: filePath}, nil
 }
 
+// openSource opens the file of source for reading and returns it with its
+// size, once it is known to be a regular file. The caller closes it.
+//
+// Errors: "open <path>: <cause>", "stat <path>: <cause>", "cannot archive
+// <path>: not a regular file"; the file is closed then.
+// Why the open file is examined: a source may have changed since it was
+// listed, and what is archived must describe the file actually opened.
+//
+// Time: O(1) | Space: O(1): two system calls.
+func openSource(source dr.ArchiveSource) (*os.File, int64, error) {
+	f, err := os.Open(source.Path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open %s: %w", source.Path, err)
+	}
+	info, err := f.Stat()
+	switch {
+	case err != nil:
+		err = fmt.Errorf("stat %s: %w", source.Path, err)
+	case !info.Mode().IsRegular():
+		err = fmt.Errorf("cannot archive %s: not a regular file", source.Path)
+	default:
+		return f, info.Size(), nil
+	}
+	_ = f.Close()
+	return nil, 0, err
+}
+
+// hold replaces the file of source by its bytes, read once, when they fit in
+// room, and takes them from room: the copy of a repository file that
+// RepoFiles hands out. A larger file is left as it is, a source on disk.
+//
+// Guarantees: the bytes are those of one pass over the file, up to the size
+// it had when it was opened; a file that shrank meanwhile gives what was
+// left of it. The files a repository changes are replaced by a rename
+// (db.yaml, schema.json, indexes.json), so a pass never sees half of one.
+// Errors: those of openSource; "archive <name>: <cause>" when the file cannot
+// be read, as the copy of a file into the archive words it.
+// Concurrency: it only reads; the file is opened and closed here.
+//
+// Time: O(b) | Space: O(b), where b is the size of the file: one buffer of
+// that size and one read, or neither for a file that does not fit.
+func hold(source *dr.ArchiveSource, room *int64) error {
+	f, size, err := openSource(*source)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	if size > *room {
+		return nil
+	}
+	data := make([]byte, size)
+	n, err := io.ReadFull(f, data)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("archive %s: %w", source.Name, err)
+	}
+	*source, *room = dr.ArchiveSource{Name: source.Name, Data: data[:n]}, *room-size
+	return nil
+}
+
 // WriteArchive writes the archive of sources and trailer (see
 // dr.BackupFiles) to a unique temporary file in the directory of outputPath,
 // named <base of outputPath>.<random digits>.tmp and private to the user
@@ -120,7 +203,10 @@ func repoFileSource(repoPath, filePath string, name func(rel string) (string, er
 // <cause>", the errors of writeArchive, "sync backup archive: <cause>",
 // "close backup archive: <cause>", "move backup archive into place:
 // <cause>", each with its cause wrapped. A failure to flush the directory
-// after the rename is ignored (see syncDir).
+// after the rename is ignored: the archive is complete at its path by then,
+// and a directory that cannot be flushed leaves only the durability of the
+// rename to the file system (platform.SyncDir, the flush the module shares,
+// does nothing on Windows).
 // Concurrency: safe for distinct output paths.
 // Why fsync before the rename: without it a crash after the rename could
 // expose a complete looking archive whose data never reached the disk.
@@ -165,7 +251,7 @@ func (f Files) WriteArchive(ctx context.Context, outputPath string, sources []dr
 	if err = os.Rename(tmpPath, outputPath); err != nil {
 		return fmt.Errorf("move backup archive into place: %w", err)
 	}
-	syncDir(dir)
+	_ = platform.SyncDir(dir)
 	return nil
 }
 
@@ -176,7 +262,7 @@ func (f Files) WriteArchive(ctx context.Context, outputPath string, sources []dr
 // write the final blocks and the gzip footer, and ignoring a failure there
 // used to report a truncated archive as a successful backup.
 //
-// Errors: those of addFileEntry; trailer's error as it is; "write tar header
+// Errors: those of addEntry; trailer's error as it is; "write tar header
 // <name>: <cause>" and "write tar body <name>: <cause>" for the trailer's
 // entry; "finish tar stream: <cause>", "finish gzip stream: <cause>", "write
 // backup archive: <cause>". A failure of w can surface in any of these, since
@@ -194,7 +280,7 @@ func writeArchive(ctx context.Context, w io.Writer, sources []dr.ArchiveSource, 
 
 	files := make([]dr.BackupFile, 0, len(sources))
 	for _, source := range sources {
-		file, err := addFileEntry(ctx, tw, source, modTime)
+		file, err := addEntry(ctx, tw, source, modTime)
 		if err != nil {
 			return err
 		}
@@ -205,8 +291,11 @@ func writeArchive(ctx context.Context, w io.Writer, sources []dr.ArchiveSource, 
 	if err != nil {
 		return err
 	}
-	if err := addBytesEntry(tw, name, data, modTime); err != nil {
+	if err := writeHeader(tw, name, int64(len(data)), modTime); err != nil {
 		return err
+	}
+	if _, err := tw.Write(data); err != nil {
+		return fmt.Errorf("write tar body %s: %w", name, err)
 	}
 	if err := tw.Close(); err != nil {
 		return fmt.Errorf("finish tar stream: %w", err)
@@ -220,33 +309,27 @@ func writeArchive(ctx context.Context, w io.Writer, sources []dr.ArchiveSource, 
 	return nil
 }
 
-// addFileEntry archives the file of source under its name, with the size
-// the open file has.
+// addEntry archives source under its name: the bytes it holds, or, for a
+// source on disk, the file, with the size the open file has.
 //
-// Errors: "open <path>: <cause>", "stat <path>: <cause>", "cannot archive
-// <path>: not a regular file", and those of copyEntry.
-// Concurrency: the call owns tw; the file is opened and closed here.
-// Why the open file is examined: a source may have changed since it was
-// listed, and the header must promise the size of the file actually opened;
-// copyEntry then catches a change during the copy.
+// Errors: those of openSource for a source on disk, and those of copyEntry.
+// Concurrency: the call owns tw; a file is opened and closed here.
+// Why the size comes from the open file: the header must promise the size of
+// the file actually opened; copyEntry then catches a change during the copy.
 //
-// Time: O(b) | Space: O(1), where b is the size of the file.
-func addFileEntry(ctx context.Context, tw *tar.Writer, source dr.ArchiveSource, modTime time.Time) (dr.BackupFile, error) {
-	f, err := os.Open(source.Path)
+// Time: O(b) | Space: O(1), where b is the size of the source.
+func addEntry(ctx context.Context, tw *tar.Writer, source dr.ArchiveSource, modTime time.Time) (dr.BackupFile, error) {
+	if source.Path == "" {
+		return copyEntry(ctx, tw, source.Name, bytes.NewReader(source.Data), int64(len(source.Data)), modTime)
+	}
+	f, size, err := openSource(source)
 	if err != nil {
-		return dr.BackupFile{}, fmt.Errorf("open %s: %w", source.Path, err)
+		return dr.BackupFile{}, err
 	}
 	defer func() {
 		_ = f.Close()
 	}()
-	info, err := f.Stat()
-	if err != nil {
-		return dr.BackupFile{}, fmt.Errorf("stat %s: %w", source.Path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return dr.BackupFile{}, fmt.Errorf("cannot archive %s: not a regular file", source.Path)
-	}
-	return copyEntry(ctx, tw, source.Name, f, info.Size(), modTime)
+	return copyEntry(ctx, tw, source.Name, f, size, modTime)
 }
 
 // copyEntry streams exactly size bytes from r into the archive as name and
@@ -264,15 +347,8 @@ func addFileEntry(ctx context.Context, tw *tar.Writer, source dr.ArchiveSource, 
 //
 // Time: O(size) | Space: O(1).
 func copyEntry(ctx context.Context, tw *tar.Writer, name string, r io.Reader, size int64, modTime time.Time) (dr.BackupFile, error) {
-	header := &tar.Header{
-		Typeflag: tar.TypeReg,
-		Name:     name,
-		Mode:     0o644,
-		Size:     size,
-		ModTime:  modTime,
-	}
-	if err := tw.WriteHeader(header); err != nil {
-		return dr.BackupFile{}, fmt.Errorf("write tar header %s: %w", name, err)
+	if err := writeHeader(tw, name, size, modTime); err != nil {
+		return dr.BackupFile{}, err
 	}
 	hasher := sha256.New()
 	written, err := io.Copy(io.MultiWriter(tw, hasher), &contextReader{ctx: ctx, r: io.LimitReader(r, size)})
@@ -289,49 +365,24 @@ func copyEntry(ctx context.Context, tw *tar.Writer, name string, r io.Reader, si
 	return dr.BackupFile{Name: name, Size: size, SHA256: hex.EncodeToString(hasher.Sum(nil))}, nil
 }
 
-// addBytesEntry archives data as the regular file name, with the header
-// every entry has (mode 0644, modTime).
+// writeHeader starts the entry name of size bytes: the header every entry of
+// an archive has, a regular file with mode 0644 and modTime, the sources and
+// the trailer alike. The header is the backup format.
 //
-// Errors: "write tar header <name>: <cause>", "write tar body <name>:
-// <cause>".
+// Errors: "write tar header <name>: <cause>".
 // Concurrency: the call owns tw.
 //
-// Time: O(len(data)) | Space: O(1).
-func addBytesEntry(tw *tar.Writer, name string, data []byte, modTime time.Time) error {
+// Time: O(n) | Space: O(n), where n is the length of name.
+func writeHeader(tw *tar.Writer, name string, size int64, modTime time.Time) error {
 	header := &tar.Header{
 		Typeflag: tar.TypeReg,
 		Name:     name,
 		Mode:     0o644,
-		Size:     int64(len(data)),
+		Size:     size,
 		ModTime:  modTime,
 	}
 	if err := tw.WriteHeader(header); err != nil {
 		return fmt.Errorf("write tar header %s: %w", name, err)
 	}
-	if _, err := tw.Write(data); err != nil {
-		return fmt.Errorf("write tar body %s: %w", name, err)
-	}
 	return nil
-}
-
-// syncDir flushes a directory entry (a rename) to stable storage. It is best
-// effort, and does nothing on Windows, which cannot fsync directories (NTFS
-// journals metadata itself).
-//
-// Errors: none reported: the archive is already complete at its path, and a
-// directory that cannot be opened or flushed leaves only the rename's
-// durability to the file system.
-// Concurrency: safe from any goroutine.
-//
-// Time: O(1) | Space: O(1).
-func syncDir(dir string) {
-	if runtime.GOOS == "windows" {
-		return
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	_ = d.Sync()
-	_ = d.Close()
 }

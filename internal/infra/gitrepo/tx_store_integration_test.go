@@ -146,10 +146,10 @@ func TestReadBlob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquireRepo returned error: %v", err)
 	}
-	tree, err := loadMainTree(repo)
+	_, tree, err := loadMain(repo)
 	if err != nil {
 		release()
-		t.Fatalf("loadMainTree returned error: %v", err)
+		t.Fatalf("loadMain returned error: %v", err)
 	}
 
 	txPath := path.Join(normalizeTreePath(streamPath), domain.TxDirName, txFileName(tx))

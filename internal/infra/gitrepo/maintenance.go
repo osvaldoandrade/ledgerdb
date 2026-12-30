@@ -2,13 +2,10 @@ package gitrepo
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +14,9 @@ import (
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/maint"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // Repack strategies reported by Maintainer.Repack. The maintenance record,
@@ -66,8 +66,8 @@ type Maintainer struct {
 	start struct {
 		sync.Once
 		// found is the git binary as PATH gives it and the ceiling that
-		// keeps git's discovery in repoPath (gitFound).
-		found gitFound
+		// keeps git's discovery in repoPath (gitexec.Found).
+		found gitexec.Found
 		// options make git take the repository for what it took it for
 		// when maintenance named the git directory (asNamedGitDir).
 		options []string
@@ -90,7 +90,7 @@ func (rt *Runtime) NewMaintainer(repoPath string) *Maintainer {
 // times; once makes the first call the only one that releases.
 type maintenanceLock struct {
 	once    sync.Once
-	lock    *RepoLock
+	lock    *objstore.RepoLock
 	release func()
 }
 
@@ -130,7 +130,7 @@ func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (
 	if _, err := requireGitDir(m.repoPath); err != nil {
 		return nil, err
 	}
-	lock, err := LockRepoExclusive(ctx, m.repoPath, timeout)
+	lock, err := objstore.LockRepoExclusive(ctx, m.repoPath, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -146,17 +146,17 @@ func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (
 }
 
 // ObjectStats counts the loose objects and pack files of the repository of
-// m on disk, without git; see objectStats.
+// m on disk, without git; see maint.ObjectStats.
 //
-// Errors: requireGitDir's; objectStats'.
+// Errors: requireGitDir's; maint.ObjectStats'.
 //
-// Time: O(n) | Space: O(d), with n and d as in objectStats.
+// Time: O(n) | Space: O(d), with n and d as in maint.ObjectStats.
 func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error) {
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
 		return domain.ObjectStats{}, err
 	}
-	return objectStats(ctx, gitDir)
+	return maint.ObjectStats(ctx, gitDir)
 }
 
 // git runs git with args against exactly the repository of m, with its
@@ -165,26 +165,24 @@ func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error
 // its own error, so the path is checked before git starts.
 //
 // Requires: args[0] is the git command; errors name it.
-// Guarantees: git runs as runGitIn runs every git of the package: started
-// in the repository, which it finds itself, under a ceiling and in the
-// runner's environment, so neither discovery nor the environment can point
-// it at another repository, and it never writes to this process's stdout
-// (the serve protocol stream) nor waits for a terminal; the output is
-// stdout and stderr, each trimmed, joined by a newline and trimmed again.
-// Because git discovers the repository, it decides whether to trust it:
-// one another user owns is refused ("detected dubious ownership", unless
-// safe.directory lists it) before git reads its configuration or runs one
-// of its hooks.
-// Everything else is as it was while maintenance named the git directory
-// (asNamedGitDir): git takes a repository for bare, or for a checkout of
-// its own directory, exactly as it did then. With the configuration of
-// `ledgerdb init` that is a checkout, so a full repack writes no bitmap;
-// with the one git's own clone writes it is bare, and the repack writes
-// one.
-// Errors: requireGitDir's; runGitIn's: "git <cmd>: <ctx.Err()>" when ctx
-// ended, which killed git; otherwise "git <cmd>: <cause>: <stderr>", with
-// stderr cut at maxFsckOutput (gitCall.cut), git's refusal of a repository
-// it does not trust among them.
+// Guarantees: git runs as gitexec.Program.RunIn runs every git of the adapter:
+// started in the repository, which it finds itself, under a ceiling and in the
+// runner's environment, so neither discovery nor the environment can point it
+// at another repository, and it never writes to this process's stdout (the
+// serve protocol stream) nor waits for a terminal; the output is stdout and
+// stderr, each trimmed, joined by a newline and trimmed again. Because git
+// discovers the repository, it decides whether to trust it: one another user
+// owns is refused ("detected dubious ownership", unless safe.directory lists
+// it) before git reads its configuration or runs one of its hooks. Everything
+// else is as it was while maintenance named the git directory (asNamedGitDir):
+// git takes a repository for bare, or for a checkout of its own directory,
+// exactly as it did then. With the configuration of `ledgerdb init` that is a
+// checkout, so a full repack writes no bitmap; with the one git's own clone
+// writes it is bare, and the repack writes one.
+// Errors: requireGitDir's; gitexec.Program.RunIn's: "git <cmd>: <ctx.Err()>"
+// when ctx ended, which killed git; otherwise "git <cmd>: <cause>: <stderr>",
+// with stderr cut at maxFsckOutput (gitexec.Call.Cut), git's refusal of a
+// repository it does not trust among them.
 // Concurrency: safe from any goroutine; the first call fills m.start, the
 // others read it. Git has exited when it returns.
 // Why not --git-dir, which these commands passed until they needed the
@@ -208,19 +206,19 @@ func (m *Maintainer) git(ctx context.Context, args ...string) (string, error) {
 		return "", err
 	}
 	m.start.Do(func() {
-		if program, err := exec.LookPath(m.rt.git.name()); err == nil {
-			m.start.found.program = program
+		if program, err := exec.LookPath(m.rt.git.Name()); err == nil {
+			m.start.found.Program = program
 		}
 		if dir, err := filepath.Abs(m.repoPath); err == nil {
-			m.start.found.ceiling = gitCeiling(dir)
+			m.start.found.Ceiling = gitexec.Ceiling(dir)
 		}
-		m.start.options = asNamedGitDir(m.repoPath, gitDir, m.rt.git.environ())
+		m.start.options = asNamedGitDir(m.repoPath, gitDir, m.rt.git.Environ())
 	})
 	// The options go before the command, so the label is set here:
-	// runGitIn would name the call after its first argument.
-	call := gitCall{label: "git " + args[0], cut: maxFsckOutput, found: m.start.found}
-	out, err := m.rt.runGitIn(ctx, m.repoPath, call, append(slices.Clip(m.start.options), args...)...)
-	return out.combined(), err
+	// RunIn would name the call after its first argument.
+	call := gitexec.Call{Label: "git " + args[0], Cut: maxFsckOutput, Found: m.start.found}
+	out, err := m.rt.git.RunIn(ctx, m.repoPath, call, append(slices.Clip(m.start.options), args...)...)
+	return out.Combined(), err
 }
 
 // PackRefs moves the loose refs of the repository of m into packed-refs
@@ -269,11 +267,11 @@ func (m *Maintainer) Repack(ctx context.Context, full bool, unreachableExpire st
 
 // RemoveOrphanPacks deletes the pack files without an index and the indexes
 // without a pack file that were last modified more than minAge ago; see
-// removeOrphanPacks.
+// maint.RemoveOrphanPacks.
 //
-// Errors: requireGitDir's; ctx.Err() itself; removeOrphanPacks'.
+// Errors: requireGitDir's; ctx.Err() itself; maint.RemoveOrphanPacks'.
 //
-// Time: O(n) | Space: O(n), with n as in removeOrphanPacks.
+// Time: O(n) | Space: O(n), with n as in maint.RemoveOrphanPacks.
 func (m *Maintainer) RemoveOrphanPacks(ctx context.Context, minAge time.Duration) (int, error) {
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
@@ -282,113 +280,7 @@ func (m *Maintainer) RemoveOrphanPacks(ctx context.Context, minAge time.Duration
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return m.rt.removeOrphanPacks(filepath.Join(gitDir, "objects", "pack"), time.Now().Add(-minAge))
-}
-
-// orphanKinds are the files removeOrphanPacks deletes when the counterpart
-// file of their pack is missing, with the companion files of the same pack
-// it deletes after them. Read-only.
-var orphanKinds = map[string]struct {
-	counterpart string
-	companions  []string
-}{
-	".pack": {".idx", []string{".rev", ".bitmap", ".mtimes", ".promisor"}},
-	".idx":  {".pack", []string{".rev", ".bitmap", ".mtimes"}},
-}
-
-// removeOrphanPacks deletes the files packs left under packDir without their
-// counterpart and last modified before cutoff: every pack-<40 hex>.pack that
-// has no .idx, and every pack-<40 hex>.idx that has no .pack, each with the
-// companion files of its pack (orphanKinds). It returns how many pack files
-// and indexes it deleted.
-//
-// No reader uses one without the other (git and packread list packs by their
-// index and skip an index whose pack file is missing; go-git handles skip a
-// pack file without its index, see stableFileInfos), and neither git repack
-// nor compaction lists them, so nothing else ever deletes them. Compactions
-// leave them behind on Windows: a reader that has the index of a merged pack
-// open keeps it from being deleted with its pack file, and earlier versions
-// deleted the index of a pack file another process had open.
-//
-// A recent one may belong to a pack that is still being written. git renames
-// a new pack file into place before its index, while ledgerdb (packwrite,
-// compaction) and go-git (fetch, which takes no repository lock) publish the
-// index first, so a fresh index without its pack file can be a write in
-// progress. The age floor (OrphanPackExpire, an hour) is what makes deleting
-// them safe: writers publish both files of a pack within moments of writing
-// them. A pack with a .keep file is left alone whatever its age: git creates
-// the .keep of a pack it receives (fetch, push) before it renames the pack
-// file into place, and deletes it once the refs point into the pack.
-//
-// Guarantees: a pack whose two files are both present is never touched, nor
-// is anything that is not a regular file; a counterpart renamed into place
-// after the listing is seen (each candidate is checked again just before it
-// is deleted).
-// Errors: "read pack directory: <cause>"; a missing directory deletes
-// nothing and is not an error, nor is a file that cannot be deleted: it is
-// left for the next run.
-// Concurrency: runs under the exclusive repository lock, like every deletion
-// of maintenance; the age floor protects the writers that take no lock.
-//
-// Time: O(n) | Space: O(n), where n is the number of entries in packDir: one
-// listing, a set of the names, and two stats per candidate.
-func (rt *Runtime) removeOrphanPacks(packDir string, cutoff time.Time) (int, error) {
-	entries, err := os.ReadDir(packDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("read pack directory: %w", err)
-	}
-	names := make(map[string]bool, len(entries))
-	for _, entry := range entries {
-		names[entry.Name()] = true
-	}
-	removed := 0
-	for _, entry := range entries {
-		ext := filepath.Ext(entry.Name())
-		name := strings.TrimSuffix(entry.Name(), ext)
-		kind, ok := orphanKinds[ext]
-		if !ok || !isPackBaseName(name) || names[name+kind.counterpart] || names[name+".keep"] {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
-			continue // removed since the listing, not a file, or recent
-		}
-		base := filepath.Join(packDir, name)
-		// The counterpart may have been renamed into place since the listing.
-		if _, err := os.Lstat(base + kind.counterpart); !errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if rt.removeLeftover(base, ext, kind.companions) {
-			removed++
-		}
-	}
-	return removed, nil
-}
-
-// removeLeftover deletes base+ext, then the companion files of its pack, and
-// reports whether it deleted base+ext. When that file cannot be deleted (on
-// Windows, another process has it open), nothing else is: the next
-// maintenance run finds the same leftover and tries again. A companion that
-// is absent or cannot be deleted is passed over.
-//
-// Why the chmod on Windows: it refuses to delete a read-only file, and git
-// writes the files of a pack read-only.
-//
-// Time: O(c) | Space: O(c), where c is len(companions).
-func (rt *Runtime) removeLeftover(base, ext string, companions []string) bool {
-	for i, e := range append([]string{ext}, companions...) {
-		path := base + e
-		if runtime.GOOS == "windows" {
-			_ = os.Chmod(path, 0o644)
-		}
-		if err := rt.removePackFile(path); err != nil && i == 0 {
-			return false
-		}
-	}
-	return true
+	return maint.RemoveOrphanPacks(filepath.Join(gitDir, "objects", "pack"), time.Now().Add(-minAge), m.rt.removePackFile)
 }
 
 // PruneLoose deletes the unreachable loose objects older than expire, a date
@@ -416,160 +308,12 @@ func (m *Maintainer) PruneLoose(ctx context.Context, expire string) error {
 // objects.
 func (m *Maintainer) CheckConnectivity(ctx context.Context) (maintenanceapp.FsckReport, error) {
 	output, err := m.git(ctx, "fsck", "--connectivity-only", "--no-dangling", "--no-progress")
-	report := maintenanceapp.FsckReport{OK: err == nil, Output: truncateOutput(output, maxFsckOutput)}
+	report := maintenanceapp.FsckReport{OK: err == nil, Output: gitexec.TruncateOutput(output, maxFsckOutput)}
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) {
 		return report, err
 	}
 	return report, nil
-}
-
-// objectStats walks objects/ of the git directory gitDir like `git
-// count-objects`, and also counts the bytes of the pack indexes and the
-// objects maintenance would consolidate (domain.ObjectStats).
-//
-// Guarantees: a file removed while it is listed is passed over, so a write
-// or a repack running meanwhile makes the counts approximate, not an error.
-// Errors: countLooseObjects' and countPacks'. The counts gathered so far come
-// with the error, and callers discard them.
-// Concurrency: reads only; safe beside any other operation.
-//
-// Time: O(n) | Space: O(d), where n is the number of entries below objects/
-// and d the number of entries of its largest directory.
-func objectStats(ctx context.Context, gitDir string) (domain.ObjectStats, error) {
-	var stats domain.ObjectStats
-	objectsDir := filepath.Join(gitDir, "objects")
-	if err := countLooseObjects(ctx, objectsDir, &stats); err != nil {
-		return stats, err
-	}
-	largest, err := countPacks(filepath.Join(objectsDir, "pack"), &stats)
-	if err != nil {
-		return stats, err
-	}
-	// Every loose object needs packing; the largest pack is the one the
-	// others get merged into.
-	stats.PendingObjects += stats.LooseObjects - largest
-	return stats, nil
-}
-
-// countLooseObjects adds to stats the number and the bytes of the loose
-// objects below objectsDir: the files of its two-hex-digit fan-out
-// directories named by the rest of an object id, 38 hex digits for SHA-1 or
-// 62 for SHA-256, which leaves out git's tmp_obj_* files.
-//
-// Errors: ctx.Err() itself, checked before each fan-out directory; "read
-// objects directory: <cause>"; "stat loose object: <cause>".
-//
-// Time: O(n) | Space: O(d), where n is the number of entries below
-// objectsDir and d the number of entries of its largest directory.
-func countLooseObjects(ctx context.Context, objectsDir string, stats *domain.ObjectStats) error {
-	fanout, err := os.ReadDir(objectsDir)
-	if err != nil {
-		return fmt.Errorf("read objects directory: %w", err)
-	}
-	for _, dir := range fanout {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !dir.IsDir() || len(dir.Name()) != 2 || !isHexString(dir.Name()) {
-			continue
-		}
-		files, err := os.ReadDir(filepath.Join(objectsDir, dir.Name()))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("read objects directory: %w", err)
-		}
-		for _, file := range files {
-			name := file.Name()
-			if file.IsDir() || (len(name) != 38 && len(name) != 62) || !isHexString(name) {
-				continue
-			}
-			info, err := file.Info()
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("stat loose object: %w", err)
-			}
-			stats.LooseObjects++
-			stats.LooseBytes += info.Size()
-		}
-	}
-	return nil
-}
-
-// countPacks adds to stats the pack files of packDir and their bytes, the
-// bytes of their indexes and the objects of every pack, which its index
-// counts, and returns the object count of the largest pack. A missing
-// directory holds no pack.
-//
-// Errors: "read pack directory: <cause>"; "stat pack file: <cause>". An
-// index that cannot be read (removed or replaced while listing, or not of
-// version 2) adds its bytes but no objects.
-//
-// Time: O(p) | Space: O(p), where p is the number of entries in packDir;
-// each index costs two reads of 4 bytes.
-func countPacks(packDir string, stats *domain.ObjectStats) (int64, error) {
-	entries, err := os.ReadDir(packDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 0, fmt.Errorf("read pack directory: %w", err)
-	}
-	var largest int64
-	for _, file := range entries {
-		name, ext := file.Name(), filepath.Ext(file.Name())
-		if file.IsDir() || !strings.HasPrefix(name, "pack-") || (ext != ".pack" && ext != ".idx") {
-			continue
-		}
-		info, err := file.Info()
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return 0, fmt.Errorf("stat pack file: %w", err)
-		}
-		if ext == ".pack" {
-			stats.Packs++
-			stats.PackBytes += info.Size()
-			continue
-		}
-		stats.IdxBytes += info.Size()
-		if count, err := packIndexObjectCount(filepath.Join(packDir, name)); err == nil {
-			stats.PendingObjects += count
-			largest = max(largest, count)
-		}
-	}
-	return largest, nil
-}
-
-// packIndexObjectCount reads the object count of a version 2 pack index
-// without loading it: the last entry of its fan-out table, which counts the
-// objects whose id starts with a byte up to 0xff, that is all of them.
-//
-// Errors: the operating system's, unwrapped (io.EOF for a short file);
-// "<name>: unsupported pack index version" for a file that does not start
-// with the version 2 magic "\377tOc".
-//
-// Time: O(1) | Space: O(1).
-func packIndexObjectCount(path string) (int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
-	var head [8]byte
-	if _, err := f.ReadAt(head[:], 0); err != nil {
-		return 0, err
-	}
-	if string(head[:4]) != "\xfftOc" {
-		return 0, fmt.Errorf("%s: unsupported pack index version", filepath.Base(path))
-	}
-	var count [4]byte
-	if _, err := f.ReadAt(count[:], 8+255*4); err != nil {
-		return 0, err
-	}
-	return int64(binary.BigEndian.Uint32(count[:])), nil
 }
 
 // gitVersion is the version of the installed git: the numbers the repack
@@ -615,7 +359,7 @@ func (rt *Runtime) detectGitVersion(ctx context.Context) (gitVersion, error) {
 	// A context that ended before git starts reads as any other failure to
 	// run it did, trailing colon included.
 	started := ctx.Err() == nil
-	out, err := rt.runGit(ctx, gitCall{}, "version")
+	out, err := rt.git.Run(ctx, gitexec.Call{}, "version")
 	// The cause without the runner's label and wording: this call worded
 	// its errors itself, and their texts stay.
 	switch cause := errors.Unwrap(err); {
@@ -625,9 +369,9 @@ func (rt *Runtime) detectGitVersion(ctx context.Context) (gitVersion, error) {
 	case started && ctx.Err() != nil:
 		return gitVersion{}, err
 	default:
-		return gitVersion{}, fmt.Errorf("git version: %w: %s", cause, strings.TrimSpace(out.stderr))
+		return gitVersion{}, fmt.Errorf("git version: %w: %s", cause, strings.TrimSpace(out.Stderr))
 	}
-	version, err := parseGitVersion(out.stdout)
+	version, err := parseGitVersion(out.Stdout)
 	if err != nil {
 		return gitVersion{}, err
 	}

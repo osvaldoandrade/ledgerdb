@@ -10,17 +10,19 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // Store is the git adapter of the use cases for one repository: it reads
 // and writes the repository at repoPath, with its options, through the
 // handles of its runtime.
 //
-// Invariants: rt is never nil, and repoPath and options never change once
-// NewStore returned. repoPath is used as given: the composition root binds
-// the path its driver resolved once (absolute and clean), so the handle
-// cache, the locks and the git commands key on it as it is and resolve
-// nothing (see repoCacheKey).
+// Invariants: rt is never nil, and repoPath, options and durabilityErr
+// never change once NewStore returned. repoPath is used as given: the
+// composition root binds the path its driver resolved once (absolute and
+// clean), so the handle cache, the locks and the git commands key on it as
+// it is and resolve nothing (see repoCacheKey). options.Durability is a
+// level domain.ParseDurability read, unless durabilityErr is set.
 // Concurrency: safe for concurrent use. A store keeps no mutable state of
 // its own: every operation goes through the handle of repoPath in rt, which
 // puts the operations of one process on one repository in line (see
@@ -35,6 +37,10 @@ type Store struct {
 	rt       *Runtime
 	repoPath string
 	options  StoreOptions
+	// durabilityErr is the error of domain.ParseDurability for the
+	// durability the root chose, when it is not one: every write of the
+	// store returns it, as each used to find it out for itself.
+	durabilityErr error
 }
 
 // StoreOptions are what a composition root chooses for the writes of a
@@ -65,19 +71,40 @@ type StoreOptions struct {
 // Requires: repoPath is the path the driver resolved (absolute and clean)
 // or, to let an operation fail as it always did, the blank path the user
 // gave; nothing here resolves or checks it.
+// Guarantees: the durability is read once, here (domain.ParseDurability),
+// and the store keeps the level it names, DurabilityFull for the empty one.
+// A durability that does not exist is not refused here: the store keeps
+// the value as given, and its writes fail with the parser's error.
 // Concurrency: safe from any goroutine; it reads nothing of rt.
 //
 // Time: O(1) | Space: O(1).
 func (rt *Runtime) NewStore(repoPath string, options StoreOptions) *Store {
-	return &Store{rt: rt, repoPath: repoPath, options: options}
+	s := &Store{rt: rt, repoPath: repoPath, options: options}
+	if durability, err := domain.ParseDurability(string(options.Durability)); err != nil {
+		s.durabilityErr = err
+	} else {
+		s.options.Durability = durability
+	}
+	return s
 }
 
 // Init creates a bare repository at the path of s; see initRepo.
 //
-// Errors and concurrency: those of initRepo.
+// Errors and concurrency: those of initRepo; before them, and before
+// anything is created, the error of domain.ParseDurability for a store
+// whose durability does not exist. `ledgerdb init` writes db.yaml next,
+// which is flushed as that durability says (WriteManifest): a level nobody
+// can read is refused here, not after the repository exists without its
+// manifest.
 //
 // Time: O(1) | Space: O(1): a fixed set of directories and files.
 func (s *Store) Init(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.durabilityErr != nil {
+		return s.durabilityErr
+	}
 	return initRepo(ctx, s.repoPath)
 }
 
@@ -174,23 +201,37 @@ func (s *Store) LoadManifest(ctx context.Context) (domain.Manifest, error) {
 
 // WriteManifest writes db.yaml, rendered from manifest, at the path of s
 // (outside .git in a checkout), in place of the content that is there
-// (platform.FileWriter.OverwriteFileAtomic).
+// (platform.OverwriteFilesAtomic), and makes it as durable as the store's
+// durability says.
 //
 // Guarantees: db.yaml holds the bytes renderManifest gives, or keeps its old
 // content: a crash of the process during `init` or `migrate apply` cannot
 // tear the manifest of the repository, and a reader in another process
 // never reads half of it. Everything else is as the plain write it used to
 // be left it: a new file gets mode 0644, a file that exists keeps its mode,
-// a symbolic link at db.yaml stays, the file it names being the one
-// written, and nothing is flushed, at any durability: what a power loss
-// leaves of the file is the file system's to say, as it was
-// (TestConfigurationWritesFlushWhatTheyAlwaysDid pins the flushes). A
-// db.yaml that already holds these bytes is not written at all, and keeps
-// its modification time, which nothing reads.
-// Errors: ctx.Err() before anything is written; "write manifest: ..."
-// wrapping the error of the file system, which names db.yaml ("write
-// manifest: open <path>: permission denied" for a file the process may not
-// write, with nothing written).
+// and a symbolic link at db.yaml stays, the file it names being the one
+// written. A db.yaml that already holds these bytes is not written at all,
+// at any durability, and keeps its modification time, which nothing reads.
+// Durability (Runtime.persistConfig; the empty level is full):
+//   - full: once WriteManifest returns nil the manifest survives a power
+//     loss; before that a power loss leaves the old one or the new one. It
+//     costs one flush of the device.
+//   - ordered: a power loss leaves the old manifest or the new one, never
+//     an empty or a torn one, and may lose the write. No device flush.
+//   - relaxed: nothing is flushed; what a power loss leaves of the file is
+//     the file system's to say.
+//
+// What it does not cover: the repository `init` created just before (HEAD,
+// the git configuration, the directory itself) is written by go-git, which
+// flushes nothing, as before.
+// Errors: ctx.Err() before anything is written; the error of
+// domain.ParseDurability, wrapping domain.ErrInvalidDurability, for a
+// durability that does not exist, with nothing written, as a document write
+// answers it; "write manifest: ..." wrapping the error of the file system,
+// which names db.yaml ("write manifest: open <path>: permission denied" for
+// a file the process may not write, with nothing written) or, when the
+// directory could not be flushed under full durability, the directory: the
+// file is in place then, and its durability unknown.
 // Concurrency: takes no lock; writers race and the last rename wins, whole.
 //
 // Time: O(m) | Space: O(m), where m is the size of the manifest.
@@ -198,8 +239,11 @@ func (s *Store) WriteManifest(ctx context.Context, manifest domain.Manifest) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	path := filepath.Join(s.repoPath, domain.ManifestFileName)
-	if err := s.rt.files.OverwriteFileAtomic(path, []byte(renderManifest(manifest)), 0o644); err != nil {
+	if s.durabilityErr != nil {
+		return s.durabilityErr
+	}
+	file := platform.Overwrite{Path: filepath.Join(s.repoPath, domain.ManifestFileName), Data: []byte(renderManifest(manifest)), Perm: 0o644}
+	if _, err := platform.OverwriteFilesAtomic([]platform.Overwrite{file}, s.rt.persistConfig(s.options.Durability)); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 	return nil

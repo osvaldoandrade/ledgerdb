@@ -13,14 +13,18 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 )
 
 // Tests of Files on its own, for the parts the moved use case tests do not
-// drive: what Target reports and what its undo deletes, what Extract does
-// with each plan and which archives it refuses, what Install and Scratch do.
+// drive: what Target reports and what the cleanup of a restore leaves there,
+// what Extract does with each plan and which archives it refuses, what
+// Install, Scratch and Publish do.
 
 // testEntry is one entry of an archive a test writes.
 type testEntry struct {
@@ -74,11 +78,16 @@ func digest(data string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TestTargetStatesAndUndo pins the state Target reports for each kind of
-// path and what its undo deletes after a restore wrote there: the whole path
-// when it was absent, the content only when it was an empty directory, and
-// nothing for the states a restore refuses.
-func TestTargetStatesAndUndo(t *testing.T) {
+// TestTargetStatesAndScratchCleanup pins the state Target reports for each
+// kind of path and what is left there once a restore that worked next to it
+// cleaned up: nothing at a path that was absent, an empty directory where
+// one was, and everything that was there otherwise. It is the test of
+// Target's undo (TestTargetStatesAndUndo) moved to what replaced it: a
+// restore no longer writes at its target and undoes that, it writes in the
+// scratch directory Scratch makes near the target and removes that
+// directory, so its cleanup cannot delete what was at the target, nor what
+// another process put there meanwhile.
+func TestTargetStatesAndScratchCleanup(t *testing.T) {
 	base := t.TempDir()
 	absent := filepath.Join(base, "absent")
 	empty := filepath.Join(base, "empty")
@@ -91,25 +100,34 @@ func TestTargetStatesAndUndo(t *testing.T) {
 	charWriteFile(t, file, "x")
 
 	cases := []struct {
-		path      string
-		state     dr.TargetState
-		afterUndo []string // entries of path after undo; nil: path is gone
+		path  string
+		state dr.TargetState
+		// scratchIn is the directory the scratch directory of a restore to
+		// path is made in.
+		scratchIn string
+		// afterCleanup lists the entries of path after the cleanup; nil:
+		// nothing is at path.
+		afterCleanup []string
 	}{
-		{absent, dr.TargetAbsent, nil},
-		{empty, dr.TargetEmpty, []string{}},
-		{full, dr.TargetNotEmpty, []string{"keep", "restored"}},
+		{absent, dr.TargetAbsent, base, nil},
+		{empty, dr.TargetEmpty, empty, []string{}},
+		{full, dr.TargetNotEmpty, full, []string{"keep"}},
 	}
 	for _, tc := range cases {
-		state, undo, err := Files{}.Target(context.Background(), tc.path)
+		state, err := Files{}.Target(context.Background(), tc.path)
 		if err != nil || state != tc.state {
 			t.Fatalf("Target(%s) = %v, %v; want %v", tc.path, state, err, tc.state)
 		}
-		charWriteFile(t, filepath.Join(tc.path, "restored"), "x")
-		undo()
+		scratch, remove, err := Files{}.Scratch(context.Background(), tc.path, "ledgerdb-restore-")
+		if err != nil || filepath.Dir(scratch) != tc.scratchIn {
+			t.Fatalf("Scratch near %s = %s, %v; want a directory of %s", tc.path, scratch, err, tc.scratchIn)
+		}
+		charWriteFile(t, filepath.Join(scratch, "restored", "objects", "pack"), "x")
+		remove()
 		entries, err := os.ReadDir(tc.path)
-		if tc.afterUndo == nil {
+		if tc.afterCleanup == nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				t.Fatalf("%s survived undo: %v", tc.path, err)
+				t.Fatalf("%s exists after the cleanup: %v", tc.path, err)
 			}
 			continue
 		}
@@ -117,25 +135,25 @@ func TestTargetStatesAndUndo(t *testing.T) {
 		for _, entry := range entries {
 			names = append(names, entry.Name())
 		}
-		if err != nil || !reflect.DeepEqual(names, tc.afterUndo) {
-			t.Fatalf("after undo %s holds %q (%v), want %q", tc.path, names, err, tc.afterUndo)
+		if err != nil || !reflect.DeepEqual(names, tc.afterCleanup) {
+			t.Fatalf("after the cleanup %s holds %q (%v), want %q", tc.path, names, err, tc.afterCleanup)
 		}
 	}
+	if names := backupDirEntries(t, base); !reflect.DeepEqual(names, []string{"empty", "file", "full"}) {
+		t.Fatalf("after the cleanups %s holds %q", base, names)
+	}
 
-	state, undo, err := Files{}.Target(context.Background(), file)
+	state, err := Files{}.Target(context.Background(), file)
 	if err != nil || state != dr.TargetNotDir {
 		t.Fatalf("Target(file) = %v, %v", state, err)
-	}
-	undo()
-	if data, err := os.ReadFile(file); err != nil || string(data) != "x" {
-		t.Fatalf("undo touched a file it must keep: %q %v", data, err)
 	}
 
 	// A path that cannot be examined: below a file. Windows answers a stat
 	// of it with "path not found", which reads as fs.ErrNotExist: there the
-	// path is an absent target, and its undo must still leave the file alone.
+	// path is an absent target, and a restore to it must still leave the
+	// file alone: nothing can be published below a file.
 	below := filepath.Join(file, "child")
-	state, undo, err = Files{}.Target(context.Background(), below)
+	state, err = Files{}.Target(context.Background(), below)
 	if runtime.GOOS == "windows" {
 		if err != nil || state != dr.TargetAbsent {
 			t.Fatalf("Target below a file (Windows) = %v, %v; want an absent target", state, err)
@@ -146,9 +164,13 @@ func TestTargetStatesAndUndo(t *testing.T) {
 			t.Fatalf("Target below a file = %v", err)
 		}
 	}
-	undo()
+	build := filepath.Join(base, "ledgerdb-restore-1", "restored")
+	charWriteFile(t, filepath.Join(build, "HEAD"), "ref: refs/heads/main\n")
+	if state, err := (Files{}).Publish(context.Background(), build, below); err == nil && state != dr.TargetNotDir && state != dr.TargetNotEmpty {
+		t.Fatalf("Publish below a file = %v, %v; want it refused", state, err)
+	}
 	if data, err := os.ReadFile(file); err != nil || string(data) != "x" {
-		t.Fatalf("undo of a target below a file touched the file: %q %v", data, err)
+		t.Fatalf("a restore to a target below a file touched the file: %q %v", data, err)
 	}
 }
 
@@ -163,7 +185,7 @@ func TestTargetUnreadableDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-	_, _, err := Files{}.Target(context.Background(), locked)
+	_, err := Files{}.Target(context.Background(), locked)
 	var pathErr *fs.PathError
 	if !errors.As(err, &pathErr) || err.Error() != "read target dir: "+pathErr.Error() || !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("Target of an unreadable directory = %v", err)
@@ -337,16 +359,16 @@ func TestInstallCopiesStagedFiles(t *testing.T) {
 	}
 }
 
-// TestScratchAndAbs pins that Scratch creates a private directory named after
-// its prefix in the system's temporary directory and that remove deletes it
-// with its content, that its error is the operating system's, unwrapped, and
-// that Abs is filepath.Abs.
+// TestScratchAndAbs pins that Scratch, given no place, creates a private
+// directory named after its prefix in the system's temporary directory and
+// that remove deletes it with its content, that its error is the operating
+// system's, unwrapped, and that Abs is filepath.Abs.
 func TestScratchAndAbs(t *testing.T) {
 	tmp := t.TempDir()
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(key, tmp)
 	}
-	dir, remove, err := Files{}.Scratch(context.Background(), "ledgerdb-test-")
+	dir, remove, err := Files{}.Scratch(context.Background(), "", "ledgerdb-test-")
 	if err != nil {
 		t.Fatalf("Scratch: %v", err)
 	}
@@ -369,7 +391,7 @@ func TestScratchAndAbs(t *testing.T) {
 		t.Setenv(key, missing)
 	}
 	if filepath.Clean(os.TempDir()) == missing {
-		_, _, err = Files{}.Scratch(context.Background(), "ledgerdb-test-")
+		_, _, err = Files{}.Scratch(context.Background(), "", "ledgerdb-test-")
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("Scratch without a temporary directory = %v", err)
@@ -382,5 +404,276 @@ func TestScratchAndAbs(t *testing.T) {
 		if got != want || (err == nil) != (wantErr == nil) {
 			t.Fatalf("Abs(%q) = %q, %v; want %q, %v", path, got, err, want, wantErr)
 		}
+	}
+}
+
+// TestScratchNearAPath pins where Scratch makes its directory when it is
+// given a place: in that directory when it exists, else in the nearest
+// directory above it that does, creating none of the missing ones, private
+// to the user and named after the prefix; and its error, the operating
+// system's, when the nearest thing that exists is a file. A backup stages
+// next to its output and a restore next to its target with it, so that a
+// bundle never lands in a temporary directory too small for it.
+func TestScratchNearAPath(t *testing.T) {
+	// The temporary directory of the process is one nothing may use here.
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, missing)
+	}
+	base := t.TempDir()
+	for _, tc := range []struct{ name, near string }{
+		{"a directory that exists", base},
+		{"a directory that does not exist", filepath.Join(base, "new")},
+		{"a directory several levels below what exists", filepath.Join(base, "a", "b", "c")},
+	} {
+		dir, remove, err := Files{}.Scratch(context.Background(), tc.near, "ledgerdb-test-")
+		if err != nil {
+			t.Fatalf("%s: Scratch: %v", tc.name, err)
+		}
+		if filepath.Dir(dir) != base || !strings.HasPrefix(filepath.Base(dir), "ledgerdb-test-") {
+			t.Fatalf("%s: scratch directory %s is not ledgerdb-test-* in %s", tc.name, dir, base)
+		}
+		if info, err := os.Stat(dir); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
+			t.Fatalf("%s: scratch directory mode %v (%v), want 0700", tc.name, info.Mode().Perm(), err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "staged"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		remove()
+		if names := backupDirEntries(t, base); len(names) != 0 {
+			t.Fatalf("%s: %s holds %q after remove", tc.name, base, names)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return // a path below a file reads as one that does not exist there
+	}
+	file := filepath.Join(base, "file")
+	charWriteFile(t, file, "x")
+	for _, near := range []string{file, filepath.Join(file, "below")} {
+		_, _, err := Files{}.Scratch(context.Background(), near, "ledgerdb-test-")
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Scratch near %s = %v, want the error of a file where a directory was expected", near, err)
+		}
+	}
+	if names := backupDirEntries(t, base); !reflect.DeepEqual(names, []string{"file"}) {
+		t.Fatalf("%s holds %q after the refused calls", base, names)
+	}
+}
+
+// builtRepository writes, in a scratch directory made in target when it is a
+// directory and beside it otherwise, what a restore builds there, and returns
+// the directory it built in: the entries of a small repository, HEAD among
+// them.
+func builtRepository(t *testing.T, target string) (build string, remove func()) {
+	t.Helper()
+	scratch, remove, err := Files{}.Scratch(context.Background(), target, "ledgerdb-restore-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	build = filepath.Join(scratch, "restored")
+	for _, file := range []charFile{
+		{"HEAD", "ref: refs/heads/main\n"},
+		{"config", "[core]\n\tbare = true\n"},
+		{"db.yaml", "version: 2\n"},
+		{"objects/pack/pack-1.pack", "PACK"},
+		{"refs/heads/main", "0000000000000000000000000000000000000000\n"},
+	} {
+		charWriteFile(t, filepath.Join(build, filepath.FromSlash(file.name)), file.content)
+	}
+	return build, remove
+}
+
+// builtEntries are the entries of the directory builtRepository builds.
+var builtEntries = []string{"HEAD", "config", "db.yaml", "objects", "refs"}
+
+// TestPublishMovesTheRepositoryToItsTarget pins the two ways Publish puts a
+// repository in place: by one rename where nothing was, the directories
+// above the target created when they are missing, and entry by entry into
+// the empty directory the scratch directory was made in, which stays the
+// directory it was.
+func TestPublishMovesTheRepositoryToItsTarget(t *testing.T) {
+	base := t.TempDir()
+	for _, tc := range []struct {
+		name   string
+		target string
+		empty  bool
+		state  dr.TargetState
+	}{
+		{"where nothing was", filepath.Join(base, "restored"), false, dr.TargetAbsent},
+		{"below directories that do not exist", filepath.Join(base, "a", "b", "restored"), false, dr.TargetAbsent},
+		{"into an empty directory", filepath.Join(base, "empty"), true, dr.TargetEmpty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var before os.FileInfo
+			if tc.empty {
+				if err := os.Mkdir(tc.target, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				before, _ = os.Stat(tc.target)
+			}
+			build, remove := builtRepository(t, tc.target)
+			state, err := Files{}.Publish(context.Background(), build, tc.target)
+			if err != nil || state != tc.state {
+				t.Fatalf("Publish = %v, %v; want %v", state, err, tc.state)
+			}
+			remove()
+			charAssertDir(t, tc.target, builtEntries...)
+			if data, err := os.ReadFile(filepath.Join(tc.target, "objects", "pack", "pack-1.pack")); err != nil || string(data) != "PACK" {
+				t.Fatalf("the pack was published as %q (%v)", data, err)
+			}
+			if tc.empty {
+				after, err := os.Stat(tc.target)
+				if err != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() {
+					t.Fatalf("the empty directory was replaced, not filled (%v)", err)
+				}
+			}
+		})
+	}
+	charAssertDir(t, base, "a", "empty", "restored")
+	charAssertDir(t, filepath.Join(base, "a", "b"), "restored")
+}
+
+// TestPublishRefusesATargetThatWasTaken pins what Publish does when the
+// target came to hold something while the restore ran: it reports what is
+// there with no error, moves nothing, and leaves both what appeared and the
+// repository it built as they are.
+func TestPublishRefusesATargetThatWasTaken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		empty bool // the target was an empty directory
+		file  bool // a file appears at the target, else a file inside it
+		state dr.TargetState
+	}{
+		{"a directory with entries where nothing was", false, false, dr.TargetNotEmpty},
+		{"a file where nothing was", false, true, dr.TargetNotDir},
+		{"an entry in the empty directory", true, false, dr.TargetNotEmpty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			target := filepath.Join(base, "restored")
+			if tc.empty {
+				if err := os.Mkdir(target, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			build, remove := builtRepository(t, target)
+			theirs := filepath.Join(target, "config")
+			if tc.file {
+				theirs = target
+			}
+			charWriteFile(t, theirs, "theirs")
+
+			state, err := Files{}.Publish(context.Background(), build, target)
+			if err != nil || state != tc.state {
+				t.Fatalf("Publish = %v, %v; want %v and no error", state, err, tc.state)
+			}
+			if data, err := os.ReadFile(theirs); err != nil || string(data) != "theirs" {
+				t.Fatalf("what appeared at the target was touched: %q (%v)", data, err)
+			}
+			charAssertDir(t, build, builtEntries...)
+			remove()
+			if !tc.file {
+				charAssertDir(t, target, "config")
+			}
+			charAssertDir(t, base, "restored")
+		})
+	}
+}
+
+// TestPublishIntoADirectoryMovesEverythingOrNothing pins the two guarantees
+// of a publish into an empty directory, which cannot be one rename: the
+// entries move from the last name to the first, so HEAD arrives after the
+// objects and the refs, and when one of them cannot be moved the ones moved
+// before it are moved back, the error says what was being done, and the
+// directory holds only the scratch directory again.
+func TestPublishIntoADirectoryMovesEverythingOrNothing(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory the user cannot move: one it may not write")
+	}
+	target := t.TempDir()
+	build, remove := builtRepository(t, target)
+	// A directory that may not be written cannot be given another parent;
+	// it sorts between the entries that move before it (refs, objects) and
+	// those that would move after (db.yaml, config, HEAD).
+	stuck := filepath.Join(build, "logs")
+	if err := os.Mkdir(stuck, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stuck, 0o755) })
+
+	state, err := Files{}.Publish(context.Background(), build, target)
+	var linkErr *os.LinkError
+	if !errors.As(err, &linkErr) || linkErr.Old != stuck || err.Error() != "move restored repository into place: "+linkErr.Error() || errors.Is(err, dr.ErrInvalidBackup) {
+		t.Fatalf("Publish = %v, %v; want the rename error of %s", state, err, stuck)
+	}
+	charAssertDir(t, target, filepath.Base(filepath.Dir(build)))
+	charAssertDir(t, build, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
+	if data, err := os.ReadFile(filepath.Join(build, "objects", "pack", "pack-1.pack")); err != nil || string(data) != "PACK" {
+		t.Fatalf("the pack was not moved back: %q (%v)", data, err)
+	}
+
+	if err := os.Chmod(stuck, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := (Files{}).Publish(context.Background(), build, target); err != nil || state != dr.TargetEmpty {
+		t.Fatalf("Publish = %v, %v; want the repository in place", state, err)
+	}
+	remove()
+	charAssertDir(t, target, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
+}
+
+// TestPublishReportsAMoveThatFails pins the error of a publish that fails
+// for another reason than a target that was taken: "move restored repository
+// into place: " and the cause, here a repository that is not where the
+// restore said it built it. Nothing appears at the target.
+func TestPublishReportsAMoveThatFails(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "restored")
+	build := filepath.Join(base, "ledgerdb-restore-1", "restored")
+	state, err := Files{}.Publish(context.Background(), build, target)
+	var linkErr *os.LinkError
+	if !errors.As(err, &linkErr) || err.Error() != "move restored repository into place: "+linkErr.Error() || !errors.Is(err, fs.ErrNotExist) || errors.Is(err, dr.ErrInvalidBackup) {
+		t.Fatalf("Publish of a missing directory = %v, %v", state, err)
+	}
+	charAssertDir(t, base)
+}
+
+// TestHeldOpen pins which failures of a rename are tried again: the three
+// ways Windows refuses to move what another handle keeps open, also wrapped
+// as os.Rename wraps them, and nothing on any other system, where the same
+// numbers mean an I/O error or a broken pipe and waiting helps nothing.
+func TestHeldOpen(t *testing.T) {
+	wrapped := func(errno syscall.Errno) error {
+		return &os.LinkError{Op: "rename", Old: "a", New: "b", Err: errno}
+	}
+	for _, tc := range []struct {
+		goos string
+		err  error
+		want bool
+	}{
+		{"windows", wrapped(5), true},
+		{"windows", wrapped(32), true},
+		{"windows", wrapped(33), true},
+		{"windows", syscall.Errno(32), true},
+		{"windows", wrapped(2), false},
+		{"windows", wrapped(145), false}, // ERROR_DIR_NOT_EMPTY
+		{"windows", errors.New("rename a b: access is denied"), false},
+		{"windows", nil, false},
+		{"linux", wrapped(5), false},
+		{"darwin", wrapped(32), false},
+		{"linux", nil, false},
+	} {
+		if got := heldOpen(tc.goos, tc.err); got != tc.want {
+			t.Errorf("heldOpen(%s, %v) = %v, want %v", tc.goos, tc.err, got, tc.want)
+		}
+	}
+	var total time.Duration
+	for _, delay := range heldRetryDelays {
+		total += delay
+	}
+	if total != 631*time.Millisecond {
+		t.Errorf("the waits add up to %v, want 631ms, as the git adapter's", total)
 	}
 }

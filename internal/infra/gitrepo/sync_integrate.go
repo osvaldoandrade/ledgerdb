@@ -11,255 +11,203 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage"
+	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
-// integrateStep is what one integration did to local main, for recordStep
-// and syncOnce.
+// integration is local main of a repository held for one integration of
+// origin's main: remoteapp.Integration, made by Store.Integrate. It rewrites
+// local commits on top of the remote tip, keeping their tree edits (tx
+// blobs and stream subtrees are reused by hash, so tx bytes and
+// per-document hash chains are unchanged), their author and their message.
 //
-// Invariants: localAfter is localBefore unless main moved; conflictsRef is
-// set whenever conflicts is, unless saving the ref failed; resolution is
-// empty under ConflictFail and when there was no conflict.
-type integrateStep struct {
-	localBefore   plumbing.Hash         // local main, read under the repository lock
-	localAfter    plumbing.Hash         // local main when the integration ended
-	fastForwarded bool                  // main moved to the remote tip as it is
-	replayed      int                   // local commits rewritten on top of the remote tip
-	conflicts     []domain.SyncConflict // units changed on both sides, in the order met
-	conflictsRef  string                // the ref that keeps localBefore, when there were conflicts
-	resolution    domain.ConflictPolicy // the policy applied to the conflicts
-	needPush      bool                  // local main holds commits origin lacks
+// Invariants: local is local main as read under the repository lock, and
+// only MoveMain moves it; tip is the last commit written (remote before the
+// first) and tipTree its tree, zero when remote is; wrote lists every object
+// stored, for the flush before main moves (flushReplayed); rel is valid
+// once related is set; localTree, child and parent are the trees
+// remoteapp.Local, Commit and Parent name, zero outside the calls that set
+// them (Replay).
+// Concurrency: owned by the goroutine that runs the function Integrate was
+// given, which holds the repository lock and the handle repo.
+type integration struct {
+	store  *Store          // signing, durability and repository of the writes
+	repo   *git.Repository // the cached handle the integration holds
+	gitDir string
+	trees  *treeReader   // decoded trees, shared by every read and write
+	wrote  recorder      // the storer of the writes, with what it stored
+	local  plumbing.Hash // local main, read under the repository lock
+	remote plumbing.Hash // origin's main; zero when origin has none
+	before plumbing.Hash // origin's main before the fetch, zero when unknown
+
+	rel     relation // how local stands to remote, once related
+	related bool
+
+	tip      plumbing.Hash // the last commit written
+	tipTree  plumbing.Hash // the tree of tip
+	replayed int           // local commits rewritten so far
+
+	localTree plumbing.Hash // the tree of local, known once Replay ran
+	child     plumbing.Hash // the tree of the commit being replayed
+	parent    plumbing.Hash // the tree of its parent; zero without one
 }
 
-// integrate brings remoteTip into local main of the repository of s:
-// nothing when they are equal or origin has no main, a fast-forward when
-// local main is missing or behind, nothing but a push when it is ahead, and
-// a replay of the local-only commits on top of remoteTip when the histories
-// diverged or are unrelated.
+// Local implements remoteapp.Integration: local main as the integration
+// read it, "" when the branch does not exist.
 //
-// Requires: remoteTip is zero or a commit the last fetch stored;
-// opts.OnConflict is a parsed policy.
-// Guarantees: main moves only by compare-and-swap from localBefore
-// (moveMain), and the step says whether a push is needed. The step is
-// returned also on error, with what was done until then.
-// Errors: domain.ErrRepoBusy when maintenance holds the repository past
-// syncLockTimeout; errStaleRepoView when the cached handle cannot read
-// remoteTip; errLocalMainMoved when a local writer moved main first; those
-// of opening the handle, of reading main, of relateHistories and of
-// replayLocal.
-// Concurrency: holds the repository lock shared (maintenance holds it
-// exclusively, so the objects written here cannot be pruned before main
-// references them) and the cached handle, which serializes it with the
-// in-process writers.
+// Time: O(1) | Space: O(1): one 40-byte string.
+func (in *integration) Local() string { return hashString(in.local) }
+
+// Relate implements remoteapp.Integration: how local main stands to
+// origin's main. A missing side is decided without reading a commit:
+// nothing on either side is Same, no origin's main is Ahead, no local main
+// is Behind; two commits are related by their histories (relateHistories),
+// unrelated ones being Diverged like those with a common ancestor.
 //
-// Time: O(d + r·s·log s) | Space: O(d + r·s), where d is the commits
-// relateHistories walks, r the local-only commits replayed and s the entries
-// of the directories along the paths one of them changes.
-func (s *Store) integrate(ctx context.Context, remoteTip plumbing.Hash, opts domain.SyncOptions) (integrateStep, error) {
-	lock, err := LockRepoShared(ctx, s.repoPath, syncLockTimeout)
-	if err != nil {
-		return integrateStep{}, err
+// Guarantees: the relation is computed once and kept. When origin's main is
+// about to enter local main (Behind, Diverged), a tree that would bring in a
+// collection git takes for its own directory is refused first
+// (refuseGitDirCollections), before anything is written.
+// Errors: the context's error; those of relateHistories,
+// errAmbiguousMergeBase (matching domain.ErrSyncConflict) among them;
+// domain.ErrInvalidCollectionName, wrapped.
+// Concurrency: as integration.
+//
+// Time: O(d) | Space: O(d), where d is the commits relateHistories walks.
+func (in *integration) Relate(ctx context.Context) (remoteapp.Relation, error) {
+	if !in.related {
+		if err := in.relate(ctx); err != nil {
+			return remoteapp.Same, err
+		}
+		in.related = true
 	}
-	defer func() { _ = lock.Unlock() }()
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
-	if err != nil {
-		return integrateStep{}, err
-	}
-	defer release()
+	return [...]remoteapp.Relation{
+		relSame:      remoteapp.Same,
+		relBehind:    remoteapp.Behind,
+		relAhead:     remoteapp.Ahead,
+		relDiverged:  remoteapp.Diverged,
+		relUnrelated: remoteapp.Diverged,
+	}[in.rel.kind], nil
+}
 
-	gitDir, err := gitDirOf(repo)
-	if err != nil {
-		return integrateStep{}, err
-	}
-	local, err := readRefValue(gitDir, plumbing.ReferenceName(mainRefName))
-	if err != nil {
-		return integrateStep{}, err
-	}
-
-	step := integrateStep{localBefore: local, localAfter: local}
+// relate computes in.rel, the relation Relate reports, and refuses an
+// origin's main that may not enter local main.
+//
+// Errors: as Relate.
+//
+// Time: O(d) | Space: O(d), as Relate.
+func (in *integration) relate(ctx context.Context) error {
+	held := plumbing.ZeroHash
 	switch {
-	case remoteTip.IsZero():
-		step.needPush = !local.IsZero()
-		return step, nil
-	case local == remoteTip:
-		return step, nil
+	case in.remote.IsZero() && in.local.IsZero(), in.local == in.remote:
+		in.rel = relation{kind: relSame, base: in.local}
+	case in.remote.IsZero():
+		in.rel = relation{kind: relAhead}
+	case in.local.IsZero():
+		in.rel = relation{kind: relBehind}
+	default:
+		rel, err := relateHistories(ctx, in.repo, in.local, in.remote)
+		if err != nil {
+			return err
+		}
+		if rel.kind != relAhead && rel.kind != relSame {
+			if held, err = localTree(in.repo, rel, in.local); err != nil {
+				return err
+			}
+		}
+		in.rel = rel
 	}
-	if err := requireCommit(repo, remoteTip); err != nil {
-		return step, err
+	if in.rel.kind == relSame || in.rel.kind == relAhead {
+		return nil
 	}
-	if local.IsZero() {
-		err := step.fastForward(s.rt, gitDir, remoteTip)
-		return step, err
-	}
+	return refuseGitDirCollections(in.trees, in.tipTree, held)
+}
 
-	rel, err := relateHistories(ctx, repo, local, remoteTip)
-	if err != nil {
-		return step, err
+// MoveMain implements remoteapp.Integration: local main moved to the tip.
+// A fast-forward (the relation is Behind) moves it to origin's main as it
+// is; a replay first puts what it wrote on disk as the durability of the
+// store asks (flushReplayed), then moves main to the last commit written,
+// with the same durability. Any other relation moves nothing.
+//
+// Guarantees: main moves only by compare-and-swap from Local (moveMain),
+// with a reflog line that says which move it was: "ledgerdb sync:
+// fast-forward to origin/main" or "ledgerdb sync: replay <n> local
+// commit(s) onto <origin's main>", n being the commits Replay rewrote. The
+// objects a replay wrote are ordered before the ref under full and ordered
+// durability, and durable with it under full.
+// Errors: remoteapp.ErrMainMoved, joined to the lost swap, when a local
+// writer moved main first; those of Relate, of flushReplayed and of the
+// ref update.
+// Concurrency: as integration; the ref's lockfile makes the swap atomic
+// against any writer.
+// Why a fast-forward is flushed at every durability, and a replay as its
+// store says: the pack a fetch brought is on the device already (the
+// fetch of package remote flushed it), so the ref that names it is made as
+// durable; what a replay wrote follows the durability of the write it is.
+// A durability that does not parse counts as full, which is how every sync
+// flushed before it read the durability at all.
+//
+// Time: O(o + p) | Space: O(o), where o is the objects the replay wrote and
+// p the size of packed-refs, which the swap reads when main is not a loose
+// file.
+func (in *integration) MoveMain(ctx context.Context) (string, error) {
+	if _, err := in.Relate(ctx); err != nil {
+		return "", err
 	}
-	switch rel.kind {
+	move := objstore.RefUpdate{Expected: in.local, Next: in.tip}
+	switch in.rel.kind {
+	case relSame, relAhead:
+		return in.Local(), nil
 	case relBehind:
-		err := step.fastForward(s.rt, gitDir, remoteTip)
-		return step, err
-	case relAhead:
-		step.needPush = true
-		return step, nil
+		move.Message = "ledgerdb sync: fast-forward to origin/main"
+	default:
+		durability, err := domain.ParseDurability(string(in.store.options.Durability))
+		if err != nil {
+			durability = domain.DurabilityFull
+		}
+		move.NoSync, move.NoFullFlush = durability == domain.DurabilityRelaxed, durability != domain.DurabilityFull
+		if err := in.store.rt.flushReplayed(in.gitDir, in.wrote.written, !move.NoSync); err != nil {
+			return "", err
+		}
+		move.Message = fmt.Sprintf("ledgerdb sync: replay %d local commit(s) onto %s", in.replayed, in.remote)
 	}
-	return s.replayLocal(ctx, repo, gitDir, rel, remoteTip, opts, step)
+	if err := in.store.rt.moveMain(in.gitDir, move); err != nil {
+		return "", err
+	}
+	return in.tip.String(), nil
 }
 
-// fastForward moves local main from st.localBefore to tip (moveMain) and
-// records the move in st.
+// moveMain is the only way sync and fetch move local main: the
+// compare-and-swap move describes, from the value read at the start of the
+// integration, recorded in the reflog with its message.
 //
-// Errors: those of moveMain; st is unchanged then.
-// Concurrency: as moveMain; st belongs to the caller.
-//
-// Time: O(p) | Space: O(1), where p is the size of packed-refs (see
-// moveMain).
-func (st *integrateStep) fastForward(rt *Runtime, gitDir string, tip plumbing.Hash) error {
-	if err := rt.moveMain(gitDir, st.localBefore, tip, "ledgerdb sync: fast-forward to origin/main"); err != nil {
-		return err
-	}
-	st.localAfter = tip
-	st.fastForwarded = true
-	return nil
-}
-
-// moveMain is the only way sync and fetch move local main: a
-// compare-and-swap from expected, the value read at the start of the pass,
-// to next, recorded in the reflog with message.
-//
-// Errors: errLocalMainMoved joined to the lost compare-and-swap (so the
+// Requires: move names no ref; it is always main's.
+// Errors: remoteapp.ErrMainMoved joined to the lost compare-and-swap (so the
 // error also matches domain.ErrRefChanged) when a local writer moved or
-// locked main first; the other errors of updateRefCAS as they are.
+// locked main first; the other errors of objstore.UpdateRef as they are.
 // Concurrency: the ref's lockfile makes the swap atomic against any writer,
 // in this process or another. The hook beforeMainMove runs right before it.
 //
 // Time: O(p) | Space: O(1), where p is the size of packed-refs, which the
 // swap reads when main is not a loose file.
-func (rt *Runtime) moveMain(gitDir string, expected, next plumbing.Hash, message string) error {
+func (rt *Runtime) moveMain(gitDir string, move objstore.RefUpdate) error {
 	if hook := rt.hooks.beforeMainMove; hook != nil {
 		hook()
 	}
-	err := rt.updateRefCAS(gitDir, refUpdate{
-		Name:     plumbing.ReferenceName(mainRefName),
-		Expected: expected,
-		Next:     next,
-		Message:  message,
-	})
+	move.Name = plumbing.ReferenceName(mainRefName)
+	err := objstore.UpdateRef(gitDir, move, rt.durability)
 	if errors.Is(err, storage.ErrReferenceHasChanged) {
-		return fmt.Errorf("%w: %w", errLocalMainMoved, err)
+		return fmt.Errorf("%w: %w", remoteapp.ErrMainMoved, err)
 	}
 	return err
 }
 
-// replayLocal rewrites the local-only commits on top of remoteTip, settles
-// the conflicts the replay met under policy, flushes what it wrote and moves
-// main to the result.
-//
-// Requires: the caller holds the repository lock shared and the cached
-// handle repo; rel relates step.localBefore to remoteTip and is diverged or
-// unrelated.
-// Guarantees: a unit (one document stream, or one path outside the layout)
-// that only the local side changed is replayed, one that both sides changed
-// is a conflict (replayer.replay). Under ConflictFail main does not move.
-// The objects are on disk before main references them.
-// Errors: errNonLinearHistory for local merge commits; those of
-// settleConflicts, the *domain.SyncConflictError of ConflictFail among
-// them; errLocalMainMoved when a local writer moved main first; those of
-// reading, writing and flushing objects.
-// Concurrency: as integrate, its only caller.
-//
-// Time: O(r·s·log s + k·s) | Space: O(r·s), where r is the number of
-// local-only commits, s the entries of the directories along the paths one
-// of them changes and k the conflicting units ConflictOurs rewrites.
-func (s *Store) replayLocal(ctx context.Context, repo *git.Repository, gitDir string, rel relation, remoteTip plumbing.Hash, opts domain.SyncOptions, step integrateStep) (integrateStep, error) {
-	commits, err := localOnlyCommits(ctx, repo, rel, step.localBefore)
-	if err != nil {
-		return step, err
-	}
-	remoteCommit, err := repo.CommitObject(remoteTip)
-	if err != nil {
-		return step, fmt.Errorf("read remote commit: %w", err)
-	}
-
-	rp := s.newReplayer(repo, remoteCommit, opts.HistoryMode)
-	for _, commit := range commits {
-		if err := rp.replay(ctx, commit); err != nil {
-			return step, err
-		}
-	}
-	step.replayed = rp.replayed
-	if len(rp.conflicts) > 0 {
-		if err := s.settleConflicts(ctx, rp, gitDir, remoteTip, opts.OnConflict, &step); err != nil {
-			return step, err
-		}
-	}
-
-	if err := syncLooseObjects(gitDir, rp.written); err != nil {
-		return step, err
-	}
-	message := fmt.Sprintf("ledgerdb sync: replay %d local commit(s) onto %s", rp.replayed, remoteTip)
-	if err := s.rt.moveMain(gitDir, step.localBefore, rp.tip, message); err != nil {
-		return step, err
-	}
-	step.localAfter = rp.tip
-	step.needPush = rp.tip != remoteTip
-	return step, nil
-}
-
-// settleConflicts saves the local tip of a replay that met conflicts, then
-// applies policy: ConflictFail stops with a *domain.SyncConflictError,
-// ConflictTheirs keeps the remote version of the conflicting units (the
-// replay did not apply them), and ConflictOurs writes their local final
-// state on top of the tip (keepOurs).
-//
-// Requires: rp met conflicts; step.localBefore is the local tip it started
-// from.
-// Guarantees: step records the conflicts, then their ref, then the
-// resolution, in that order, so a failure leaves in it what was done. The
-// ref is saved before main can move, so every local commit stays reachable
-// whatever the resolution.
-// Errors: under ConflictFail, the *domain.SyncConflictError (matching
-// domain.ErrSyncConflict) that names the conflicts, the ref and both heads;
-// those of saveConflictRef; "read local commit: ..." wrapping go-git's
-// error; those of keepOurs.
-// Concurrency: as replayLocal.
-//
-// Time: O(c + p + k·s) | Space: O(c + s), where c is the number of refs
-// (saveConflictRef looks for one to reuse), p the size of packed-refs, k the
-// number of conflicting units and s the entries of the directories along the
-// paths of one of them.
-func (s *Store) settleConflicts(ctx context.Context, rp *replayer, gitDir string, remoteTip plumbing.Hash, policy domain.ConflictPolicy, step *integrateStep) error {
-	step.conflicts = rp.conflicts
-	ref, err := s.rt.saveConflictRef(rp.repo, gitDir, step.localBefore)
-	if err != nil {
-		return err
-	}
-	step.conflictsRef = ref
-	if policy == domain.ConflictFail {
-		return &domain.SyncConflictError{
-			Conflicts:  step.conflicts,
-			Ref:        ref,
-			LocalHead:  step.localBefore.String(),
-			RemoteHead: remoteTip.String(),
-			AmendMode:  rp.mode == domain.HistoryModeAmend,
-		}
-	}
-	step.resolution = policy
-	if policy != domain.ConflictOurs {
-		return nil
-	}
-	local, err := rp.repo.CommitObject(step.localBefore)
-	if err != nil {
-		return fmt.Errorf("read local commit: %w", err)
-	}
-	return rp.keepOurs(ctx, local.TreeHash)
-}
-
-// saveConflictRef keeps tip under refs/ledgerdb/conflicts/<UTC time with
-// nanoseconds> and returns the ref's name. A conflicts ref that already
-// holds tip is reused, so repeated failing syncs do not pile up refs; a name
-// another sync took in the same nanosecond gets a suffix, -1 to -99.
+// SaveLocal implements remoteapp.Integration: local main kept under
+// refs/ledgerdb/conflicts/<UTC time with nanoseconds>, whose name it
+// returns. A conflicts ref that already holds that commit is reused, so
+// repeated failing syncs do not pile up refs; a name another sync took in
+// the same nanosecond gets a suffix, -1 to -99. It does not consult ctx.
 //
 // Errors: "save conflicts ref: ..." wrapping the ref update's error; "save
 // conflicts ref: no free ref name" when all hundred names are taken.
@@ -268,8 +216,8 @@ func (s *Store) settleConflicts(ctx context.Context, rp *replayer, gitDir string
 //
 // Time: O(c + p) | Space: O(c), where c is the number of refs of the
 // repository and p the size of packed-refs.
-func (rt *Runtime) saveConflictRef(repo *git.Repository, gitDir string, tip plumbing.Hash) (string, error) {
-	if name, ok := findConflictRef(repo, tip); ok {
+func (in *integration) SaveLocal(context.Context) (string, error) {
+	if name, ok := findConflictRef(in.repo, in.local); ok {
 		return name, nil
 	}
 	base := conflictRefPrefix + time.Now().UTC().Format("20060102T150405.000000000Z")
@@ -278,12 +226,12 @@ func (rt *Runtime) saveConflictRef(repo *git.Repository, gitDir string, tip plum
 		if i > 0 {
 			name = fmt.Sprintf("%s-%d", base, i)
 		}
-		err := rt.updateRefCAS(gitDir, refUpdate{
+		err := objstore.UpdateRef(in.gitDir, objstore.RefUpdate{
 			Name:     plumbing.ReferenceName(name),
 			Expected: plumbing.ZeroHash,
-			Next:     tip,
+			Next:     in.local,
 			Message:  "ledgerdb sync: preserve local main before conflict resolution",
-		})
+		}, in.store.rt.durability)
 		if err == nil {
 			return name, nil
 		}

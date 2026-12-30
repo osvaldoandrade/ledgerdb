@@ -176,7 +176,7 @@ func TestEveryCommandChecksItsArguments(t *testing.T) {
 func TestStrayArgumentRunsNothing(t *testing.T) {
 	dir := t.TempDir()
 	repo, stray := filepath.Join(dir, "repo"), filepath.Join(dir, "data")
-	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "init", stray, "--name", "test")
+	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--durability", "relaxed", "init", stray, "--name", "test")
 	want := fmt.Sprintf("unknown command %q for %q", stray, "ledgerdb init")
 	if code != ExitInvalid || stdout != "" || !strings.Contains(stderr, want) {
 		t.Fatalf("exit %d, stdout %q, stderr %q; want exit %d and %q", code, stdout, stderr, ExitInvalid, want)
@@ -194,7 +194,7 @@ func TestStrayArgumentRunsNothing(t *testing.T) {
 // commands ignored it before they checked their arguments, and still do.
 func TestEmptyArgumentIsAccepted(t *testing.T) {
 	repo := filepath.Join(t.TempDir(), "repo")
-	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "init", "--name", "test", ""); code != 0 {
+	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "test", ""); code != 0 {
 		t.Fatalf("init with an empty argument: exit %d, %s", code, stderr)
 	}
 	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "status", ""); code != 0 {

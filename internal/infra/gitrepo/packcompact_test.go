@@ -13,48 +13,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
-
-// packSizes returns one pack per size, named p0, p1, ... and in the order
-// given: selectGeometricRollup looks only at the sizes.
-//
-// Time: O(n) | Space: O(n), where n is len(sizes).
-func packSizes(sizes ...int64) []packOnDisk {
-	packs := make([]packOnDisk, len(sizes))
-	for i, size := range sizes {
-		packs[i] = packOnDisk{base: fmt.Sprintf("p%d", i), size: size}
-	}
-	return packs
-}
-
-// TestSelectGeometricRollup pins which packs a compaction merges, as git's
-// geometric repack does: the smallest packs up to where a progression of
-// factor 2 breaks, the rollup growing into the next pack while that pack is
-// smaller than twice the rollup; never a pack of compactMaxPackBytes or more;
-// and nothing when the packs already progress or there is only one. It keeps
-// the number of packs logarithmic in the number of writes without rewriting
-// the big packs at every write.
-func TestSelectGeometricRollup(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name  string
-		sizes []int64
-		want  int
-	}{
-		{"single pack", []int64{100}, 0},
-		{"already geometric", []int64{10, 20, 40, 80, 1000}, 0},
-		{"equal small packs roll up", []int64{10, 10, 10, 10, 1000}, 4},
-		{"rollup grows into the next pack", []int64{10, 10, 10, 50, 1000}, 4},
-		{"big packs are never candidates", []int64{10, 10, compactMaxPackBytes, compactMaxPackBytes}, 2},
-		{"progression restored above the rollup", []int64{1, 1, 1, 1, 100, 300, 1000}, 4},
-	}
-	for _, tc := range cases {
-		got := selectGeometricRollup(packSizes(tc.sizes...))
-		if len(got) != tc.want {
-			t.Errorf("%s: rolled up %d packs, want %d", tc.name, len(got), tc.want)
-		}
-	}
-}
 
 // writeDocs performs n puts of a few documents with the given store, into
 // the repository it is bound to.
@@ -80,7 +40,7 @@ func writeDocs(t *testing.T, ctx context.Context, store *Store, n int, prefix st
 
 // TestWritesKeepPackCountBounded checks that inline compaction bounds the
 // packs a long run of writes leaves: after 200 writes, each of which stores
-// a pack, fewer than compactTriggerPacks+12 remain; no temporary file stays,
+// a pack, fewer than objstore.CompactTriggerPacks+12 remain; no temporary file stays,
 // git verifies every pack, fsck passes, and every revision of every
 // document reads through the cached handle and through a fresh one. A
 // reader searches the index of every pack, so unbounded packs would make
@@ -97,7 +57,7 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	writeDocs(t, ctx, store, 200, "doc")
 
 	packs := packFilesIn(t, repoDir, "pack-*.pack")
-	if len(packs) >= compactTriggerPacks+12 {
+	if len(packs) >= objstore.CompactTriggerPacks+12 {
 		t.Fatalf("%d packs after 200 writes: compaction is not bounding them", len(packs))
 	}
 	if left := stagedTempFiles(t, repoDir); len(left) != 0 {
@@ -128,7 +88,7 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	}
 }
 
-// TestMergePacksResolvesDeltaEntries checks mergePacks on a pack git made,
+// TestMergePacksResolvesDeltaEntries checks objstore.MergePacks on a pack git made,
 // full of deltas, next to LedgerDB's own packs of whole objects: the merged
 // pack holds every object, git verifies it, fsck passes, and in synced mode
 // the merge writes out the pack and its index and issues two barriers, so
@@ -150,7 +110,7 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 		t.Fatalf("repack: %v\n%s", err, out)
 	}
 	writeDocs(t, ctx, store, 6, "b")
-	packs, err := listPacks(filepath.Join(repoDir, "objects", "pack"))
+	packs, err := objstore.ListPacks(filepath.Join(repoDir, "objects", "pack"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,13 +120,13 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	before := allObjectIDs(t, rt, repoDir)
 
 	counter := &syncCounter{}
-	base, err := mergePacks(repoDir, packs, true, counter.ops())
+	base, err := objstore.MergePacks(ctx, repoDir, packs, true, counter.ops())
 	if err != nil {
 		t.Fatalf("mergePacks: %v", err)
 	}
 	rt.invalidateRepo(repoDir)
 	for _, p := range packs {
-		if err := rt.removePack(p.base); err != nil {
+		if err := rt.removePack(p.Base); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -205,7 +165,7 @@ func allObjectIDs(t *testing.T, rt *Runtime, repoDir string) map[string]bool {
 	return ids
 }
 
-// TestMergePacksRejectsCorruptEntries checks that mergePacks verifies the
+// TestMergePacksRejectsCorruptEntries checks that objstore.MergePacks verifies the
 // CRC of every entry it copies: one byte flipped inside an entry fails the
 // merge with a CRC error, leaves no temporary file and leaves the packs as
 // they were. Copying the entry would carry the corruption into the merged
@@ -220,12 +180,12 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeDocs(t, ctx, store, 3, "c")
-	packs, err := listPacks(filepath.Join(repoDir, "objects", "pack"))
+	packs, err := objstore.ListPacks(filepath.Join(repoDir, "objects", "pack"))
 	if err != nil || len(packs) != 3 {
 		t.Fatalf("listPacks = %d, %v", len(packs), err)
 	}
 	// Flip one byte inside the first entry of one pack (not its trailer).
-	path := packs[1].base + ".pack"
+	path := packs[1].Base + ".pack"
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -235,7 +195,7 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mergePacks(repoDir, packs, false, platformDurabilityOps); err == nil || !strings.Contains(err.Error(), "CRC") {
+	if _, err := objstore.MergePacks(ctx, repoDir, packs, false, objstore.PlatformOps); err == nil || !strings.Contains(err.Error(), "CRC") {
 		t.Fatalf("mergePacks error = %v, want a CRC failure", err)
 	}
 	if left := stagedTempFiles(t, repoDir); len(left) != 0 {
@@ -328,19 +288,8 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 			}
 		}
 	}
-	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= compactTriggerPacks+12 {
+	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= objstore.CompactTriggerPacks+12 {
 		t.Fatalf("%d packs: compaction did not keep up", n)
-	}
-}
-
-// TestEncodePackRejectsDuplicates checks that encodePack refuses an object
-// listed twice: a pack index names each object once, and a duplicate would
-// mean the batch staged an object twice.
-func TestEncodePackRejectsDuplicates(t *testing.T) {
-	t.Parallel()
-	obj := packObject{hash: plumbing.ComputeHash(plumbing.BlobObject, []byte("x")), typ: plumbing.BlobObject, data: []byte("x")}
-	if _, err := encodePack([]packObject{obj, obj}); err == nil {
-		t.Fatal("encodePack accepted the same object twice")
 	}
 }
 
@@ -366,7 +315,7 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	}
 	writeDocs(t, ctx, store, 120, "bg")
 	rt.WaitBackgroundCompaction()
-	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= compactTriggerPacks+12 {
+	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= objstore.CompactTriggerPacks+12 {
 		t.Fatalf("%d packs: background compaction did not run", n)
 	}
 	gitFsck(t, rt, repoDir, "--full", "--strict")
@@ -375,48 +324,5 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 		if txs, err := store.LoadStreamTxs(ctx, stream); err != nil || len(txs) < 17 {
 			t.Fatalf("bg-%d: %d revisions, %v", d, len(txs), err)
 		}
-	}
-}
-
-// TestObjectIDMatchesGit checks that objectID, the plain SHA-1 a batch uses
-// to check that a staged object's content matches its id, gives git's id
-// (plumbing.ComputeHash) for blobs, trees and commits of empty, small and
-// large content. A different id would make the batch refuse every object.
-func TestObjectIDMatchesGit(t *testing.T) {
-	t.Parallel()
-	for _, typ := range []plumbing.ObjectType{plumbing.BlobObject, plumbing.TreeObject, plumbing.CommitObject} {
-		for _, content := range [][]byte{nil, []byte("x"), []byte(strings.Repeat("ledger ", 5000))} {
-			if got, want := objectID(typ, content), plumbing.ComputeHash(typ, content); got != want {
-				t.Fatalf("objectID(%s, %d bytes) = %s, want %s", typ, len(content), got, want)
-			}
-		}
-	}
-}
-
-// TestListPacksSkipsKeptAndCruftPacks checks that compaction lists only
-// plain packs: a pack with a .keep, a cruft pack (.mtimes: unreachable
-// objects with their own expiry times, which a merge would reset) and a
-// promisor pack are left out, so a merge never undoes what git keeps them
-// apart for.
-func TestListPacksSkipsKeptAndCruftPacks(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	for _, name := range []string{"a", "b", "c", "d"} {
-		base := filepath.Join(dir, "pack-"+strings.Repeat(name, 40))
-		for _, ext := range []string{".pack", ".idx"} {
-			if err := os.WriteFile(base+ext, []byte("x"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	for _, marker := range []string{"pack-" + strings.Repeat("b", 40) + ".keep", "pack-" + strings.Repeat("c", 40) + ".mtimes",
-		"pack-" + strings.Repeat("d", 40) + ".promisor"} {
-		if err := os.WriteFile(filepath.Join(dir, marker), nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	packs, err := listPacks(dir)
-	if err != nil || len(packs) != 1 || filepath.Base(packs[0].base) != "pack-"+strings.Repeat("a", 40) {
-		t.Fatalf("listPacks = %v, %v; want only the plain pack", packs, err)
 	}
 }

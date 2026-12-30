@@ -42,7 +42,7 @@ func newInspectBlobCmd(opts *RootOptions) *cobra.Command {
 hash (as "git ls-tree" shows it), and print its fields: tx_hash, tx_id,
 timestamp, collection, doc_id, op, parent_hash, schema_version, and the
 snapshot or the patch.`,
-		Args: cobra.ExactArgs(1),
+		Args: oneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			result, err := opts.deps.Inspect.InspectService(opts.Config).InspectBlob(cmd.Context(), args[0])
 			if err != nil {

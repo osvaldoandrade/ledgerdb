@@ -77,12 +77,12 @@ func mustRunBackupCLI(t *testing.T, args ...string) backupCLIResult {
 func newBackupTestRepo(t *testing.T) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "repo")
-	mustRunBackupCLI(t, "--repo", repo, "init", "--name", "backup-e2e", "--layout", "sharded", "--history-mode", "append")
+	mustRunBackupCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "backup-e2e", "--layout", "sharded", "--history-mode", "append")
 	schema := filepath.Join(t.TempDir(), "users.schema.json")
 	if err := os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "collection", "apply", "users", "--schema", schema, "--indexes", "kind")
+	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "--durability", "relaxed", "collection", "apply", "users", "--schema", schema, "--indexes", "kind")
 	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"kind":"person","name":"Alice"}`)
 	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"kind":"person","name":"Bob"}`)
 	migrations := filepath.Join(repo, "migrations")

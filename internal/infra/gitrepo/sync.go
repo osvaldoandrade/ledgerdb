@@ -1,74 +1,65 @@
 package gitrepo
 
-// Synchronisation with origin. Sync, in this file, runs passes of fetch,
-// integration and push until one succeeds. The steps of a pass live in files
-// of their own, each read top to bottom:
+// Synchronisation with origin. The sync itself, its passes, its conflict
+// policy and its resolutions, is a use case (internal/app/remote); this
+// package is its repository: Store implements remoteapp.Repository (here,
+// in fetch.go and in read_main_head.go), and an integration implements
+// remoteapp.Integration. What crosses the network (the fetch into the
+// remote-tracking ref, the push, the clone through git) is package
+// remote's; the git mechanics of what a repository does with it live in
+// files of their own here, each read top to bottom:
 //
-//   - sync_fetch.go: fetch origin's main into its remote-tracking ref, and the
-//     fast-forward of Store.Fetch;
-//   - sync_integrate.go: bring the fetched tip into local main, by
-//     fast-forward or by replay, and settle the conflicts of a replay;
-//   - sync_history.go: how local and remote main relate, and which local
-//     commits a replay rewrites;
-//   - sync_replay.go: rewrite the local commits on top of the remote tip, one
-//     document stream at a time;
-//   - sync_resolve.go: the "ours" resolution of conflicting streams;
-//   - sync_tree.go: the tree reads, diffs and writes of a replay;
-//   - sync_durability.go: the flushes that put fetched packs and replayed
-//     objects on disk before main references them.
+//   - sync_fetch.go: the fast-forward of Store.Fetch (fetch.go), and what
+//     keeps a fetched main out when it would bring a collection git takes
+//     for its own directory;
+//   - sync_integrate.go: local main held for one integration: how it
+//     relates to origin's main, the conflicts ref, and the moves of main;
+//   - sync_history.go: how two histories relate, which local commits a
+//     replay rewrites, and what a commit without parent was built on;
+//   - sync_replay.go: rewrite the local commits on top of the remote tip,
+//     one unit at a time, asking the use case what to do with each;
+//   - sync_resolve.go: what a resolution writes on the tip;
+//   - sync_tree.go: the tree reads and diffs of a replay (the writes go
+//     through the tree editor of tree_edit.go);
+//   - sync_durability.go: the flushes that put replayed objects on disk
+//     before main references them.
 //
-// push.go publishes local main, clone.go copies a repository, and
-// index_source.go reads main for the index sync.
+// clone.go copies a repository, and index_source.go reads main for the
+// index sync.
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // The names and bounds of a sync.
 const (
-	// remoteMainRefName is the remote-tracking ref of origin's main: the only
-	// ref a fetch writes, the value a push expects origin's main to still
-	// have, and what stats and doctor compare local main with.
-	remoteMainRefName = "refs/remotes/origin/main"
 	// conflictRefPrefix is the namespace of the refs that keep the local tip
 	// of a sync that met conflicts (saveConflictRef). Under refs/ledgerdb/
 	// they are no branch, and gc keeps the commits they name.
 	conflictRefPrefix = "refs/ledgerdb/conflicts/"
-	// defaultSyncAttempts is the number of passes when SyncOptions.MaxAttempts
-	// is zero or less.
-	defaultSyncAttempts = 3
 	// syncLockTimeout bounds how long an integration or a fast-forward waits
 	// for the repository lock, which maintenance holds exclusively.
 	syncLockTimeout = 30 * time.Second
-	// syncBackoffBase bounds the wait before the second pass; the bound
-	// doubles with every further pass (syncBackoff).
-	syncBackoffBase = 100 * time.Millisecond
 )
 
-// The errors of the steps of a pass. They are unexported: a caller matches
-// the domain sentinels they wrap or are joined to, or reads their text.
+// The errors of the mechanics of a sync. They are unexported: a caller
+// matches the sentinels they wrap or are joined to (those of the domain,
+// and of the use case for the two a new pass settles: remoteapp.ErrMainMoved
+// and remoteapp.ErrPushRejected), or reads their text.
 var (
-	// errLocalMainMoved means a local writer moved main while a sync was
-	// integrating: the pass runs again and nothing is lost. moveMain returns
-	// it joined to the lost compare-and-swap, so that error also matches
-	// domain.ErrRefChanged; Sync wraps the last one when the passes run out.
-	errLocalMainMoved = errors.New("local main moved during sync")
 	// errNonLinearHistory and errAmbiguousMergeBase are histories replay
 	// cannot integrate automatically (merge commits made outside LedgerDB).
 	// Both wrap domain.ErrSyncConflict.
 	errNonLinearHistory   = fmt.Errorf("%w: local history contains merge commits and cannot be replayed automatically", domain.ErrSyncConflict)
 	errAmbiguousMergeBase = fmt.Errorf("%w: local and remote main have several merge bases", domain.ErrSyncConflict)
-	// errStateUnavailable means the final state of a conflicting document
-	// cannot be read without replaying patches, which the "ours" resolution
-	// does not do; keepLocalDoc returns it wrapped.
-	errStateUnavailable = errors.New("document state cannot be materialized without replaying patches")
 	// errStaleRepoView means the cached handle cannot read a commit a fetch
 	// just stored (its pack index was built while another fetch was writing
 	// the pack); the operation is retried once on a freshly opened handle,
@@ -76,282 +67,135 @@ var (
 	errStaleRepoView = errors.New("cached repository view is stale")
 )
 
-// Sync publishes the local commits of the repository of s and integrates
-// remote ones without ever discarding an acknowledged local commit. A pass fetches origin's main,
-// integrates it into local main (a fast-forward, or a replay of the
-// local-only commits on top of the remote tip with per-document conflict
-// detection, under opts.OnConflict, writing the commits of a resolution in
-// opts.HistoryMode) and pushes the result as a fast-forward.
-// A pass that loses a race, to a local writer that moved main or to a writer
-// that moved origin before the push, runs again after a random wait, up to
-// opts.MaxAttempts passes. With opts.PushFirst, a plain push is tried before
-// the first fetch.
+// TrackedMain implements remoteapp.Repository: origin's main as the last
+// fetch or push of the repository of s recorded it in
+// refs/remotes/origin/main, "" when the ref does not exist. It does not
+// consult ctx, as MainHead (read_main_head.go).
 //
-// Requires: the path of s is a LedgerDB repository. Without an origin remote
-// nothing runs, and the result reports Remote false.
-// Guarantees: local main only moves by compare-and-swap from the value the
-// pass read under the repository lock, and origin's main only by
-// fast-forward, so every local commit stays reachable: from main, or from
-// the conflicts ref the result names. The result tells what was done also
-// when an error is returned.
-// Errors: the context's error; domain.ErrInvalidConflictPolicy, wrapped;
-// under ConflictFail, a *domain.SyncConflictError (matching
-// domain.ErrSyncConflict) when documents changed on both sides; for
-// histories replay cannot handle (merge commits, several merge bases), an
-// error wrapping domain.ErrSyncConflict; domain.ErrRemoteChanged, wrapped,
-// when origin moved before every push; when local writers won every pass,
-// "sync gave up after <n> attempts: ..." wrapping the last loss, which
-// matches domain.ErrRefChanged; domain.ErrRepoBusy when maintenance holds
-// the repository; and the errors of fetching, reading and writing objects
-// and pushing.
-// Concurrency: safe from any goroutine and any process. Fetches of one
-// repository are serialized within the runtime (lockFetch); integrations
-// are serialized with the other writers of the runtime by the cached handle,
-// and with maintenance by the repository lock, held shared. Pushes are not
-// serialized: of two racing pushes origin rejects one, whose sync runs
-// another pass.
-// Why passes rather than a lock: origin offers no lock to hold across fetch
-// and push; compare-and-swap on both sides makes every race harmless, and a
-// new pass settles it.
+// Errors and concurrency: as MainHead.
 //
-// Time: O(a·(t + d + r·s·log s)) | Space: O(t + d + r·s), where a is the
-// number of passes, t the size of what one fetch and one push transfer, d
-// the commits relateHistories walks, r the local commits replayed and s the
-// entries of the directories along the paths one of them changes; the waits
-// between passes add up to less than syncBackoffBase·2^(a−1).
-func (s *Store) Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncResult, error) {
-	if err := ctx.Err(); err != nil {
-		return domain.SyncResult{}, err
-	}
-	policy, err := domain.ParseConflictPolicy(string(opts.OnConflict))
-	if err != nil {
-		return domain.SyncResult{}, err
-	}
-	opts.OnConflict = policy
-	attempts := opts.MaxAttempts
-	if attempts <= 0 {
-		attempts = defaultSyncAttempts
-	}
-
-	result := domain.SyncResult{Attempts: 1}
-	if local, err := readMainValue(s.repoPath); err == nil && !local.IsZero() {
-		result.LocalHeadBefore = local.String()
-		result.LocalHead = result.LocalHeadBefore
-	}
-	if opts.PushFirst {
-		if done, err := s.rt.pushFirst(ctx, s.repoPath, &result); err != nil || done {
-			return result, err
-		}
-	}
-
-	var lastErr error
-	for attempt := 1; attempt <= attempts; attempt++ {
-		result.Attempts = attempt
-		if attempt > 1 {
-			if err := syncBackoff(ctx, attempt); err != nil {
-				return result, err
-			}
-		}
-		err := s.syncOnce(ctx, opts, attempt, &result)
-		if err == nil {
-			return result, nil
-		}
-		if !errors.Is(err, errLocalMainMoved) && !errors.Is(err, errPushRejected) {
-			return result, err
-		}
-		lastErr = err
-	}
-	if errors.Is(lastErr, errPushRejected) {
-		// The rejection stays text: the error matches ErrRemoteChanged only.
-		return result, fmt.Errorf("%w (gave up after %d attempts): %v", domain.ErrRemoteChanged, attempts, lastErr)
-	}
-	return result, fmt.Errorf("sync gave up after %d attempts: %w", attempts, lastErr)
+// Time: O(p) | Space: O(1), as MainHead.
+func (s *Store) TrackedMain(context.Context) (string, error) {
+	hash, err := objstore.ReadRef(objstore.ResolveGitDir(s.repoPath), plumbing.ReferenceName(domain.RemoteMainRef))
+	return hashString(hash), err
 }
 
-// syncOnce runs one pass of Sync, fetch, integrate and push, and records in
-// result what it did. A repository without origin, or a pass that leaves
-// nothing to push, ends after the integration. An integration that met a
-// stale cached handle drops the handle and runs once more on a fresh one.
+// FetchMain implements remoteapp.Repository: origin's main fetched into its
+// tracking ref (remote.Origin.FetchMain), with the value the ref had before.
 //
-// Requires: attempt is the number of the pass, from 1; the hook beforePush
-// receives it. opts.OnConflict is a parsed policy.
-// Guarantees: result records the integration also when it failed
-// (recordStep); after a push, RemoteHead is the pushed tip and the tracking
-// ref follows it.
-// Errors: those of fetchOriginMain, integrate and pushMain; among them
-// errLocalMainMoved and errPushRejected, which Sync retries.
-// Concurrency: as Sync; the hook beforePush runs between integration and
-// push.
+// Errors and concurrency: those of remote.Origin.FetchMain.
 //
-// Time: O(t + d + r·s·log s) | Space: O(t + d + r·s), with the variables of
-// Sync.
-func (s *Store) syncOnce(ctx context.Context, opts domain.SyncOptions, attempt int, result *domain.SyncResult) error {
-	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath)
+// Time: O(t) | Space: O(t), where t is the size of what origin sends.
+func (s *Store) FetchMain(ctx context.Context) (remoteapp.Fetched, error) {
+	fetched, err := s.rt.origin.FetchMain(ctx, s.repoPath, true, s.rt.flushFile)
+	if err != nil {
+		return remoteapp.Fetched{}, err
+	}
+	return remoteapp.Fetched{Origin: fetched.HasOrigin, Tip: hashString(fetched.Tip), Before: hashString(fetched.Before)}, nil
+}
+
+// PushMain implements remoteapp.Repository: commit pushed to origin as its
+// main, as a fast-forward that, with expected, also requires origin's main
+// to still be that commit (remote.Origin.PushMain). "" stands for local
+// main as it is when the push starts; a repository without origin is a
+// no-op. When go-git fails in a way the git binary may not
+// (remote.SystemGitMayRecover), the push runs again with git.
+//
+// Errors: remoteapp.ErrPushRejected, wrapped, when origin's main moved or
+// is not an ancestor of commit; the other errors of remote.Origin.PushMain.
+// Concurrency: safe from any goroutine and any process. It takes no lock:
+// origin moves its main under its own ref lock, and of two racing pushes it
+// refuses one.
+//
+// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
+func (s *Store) PushMain(ctx context.Context, commit, expected string) (remoteapp.Pushed, error) {
+	outcome, err := s.rt.origin.PushMain(ctx, s.repoPath, plumbing.NewHash(commit), plumbing.NewHash(expected))
+	return remoteapp.Pushed{Origin: outcome.HasOrigin, UpToDate: outcome.UpToDate}, err
+}
+
+// Integrate implements remoteapp.Repository: it holds local main of the
+// repository of s for one integration of fetched and runs fn on it.
+//
+// Requires: fetched.Tip is "" or a commit the last fetch stored.
+// Guarantees: fn runs with the repository lock held shared (maintenance
+// holds it exclusively, so the objects the integration writes cannot be
+// pruned before main references them) and with the cached handle, which
+// serializes it with the in-process writers; both are released when
+// Integrate returns. Local main is read under them, and a torn one is
+// refused (readIntactMain). A handle that cannot read the fetched commit is
+// dropped and opened again, once, before fn runs.
+// Errors: domain.ErrRepoBusy when maintenance holds the repository past
+// syncLockTimeout; errMainRefEmpty; errStaleRepoView when a fresh handle
+// cannot read fetched.Tip either; those of opening the handle and of
+// reading main; fn's, as it is.
+// Concurrency: see Guarantees; safe from any goroutine and any process.
+// Why a second handle: the cached one may have indexed a pack while a fetch
+// was writing it; a fresh handle reads the pack as it is now.
+//
+// Time: O(f) | Space: O(f), where f is the cost of fn, plus the handle
+// (acquireRepo).
+func (s *Store) Integrate(ctx context.Context, fetched remoteapp.Fetched, fn func(remoteapp.Integration) error) error {
+	lock, err := objstore.LockRepoShared(ctx, s.repoPath, syncLockTimeout)
 	if err != nil {
 		return err
 	}
-	result.Remote = fetched.hasOrigin
-	if !fetched.hasOrigin {
-		return nil
-	}
-	result.Fetched = true
-	result.RemoteHead = hashString(fetched.tip)
-
-	step, err := s.integrate(ctx, fetched.tip, opts)
-	if errors.Is(err, errStaleRepoView) {
+	defer func() { _ = lock.Unlock() }()
+	remote := plumbing.NewHash(fetched.Tip)
+	for fresh := false; ; fresh = true {
+		err := s.integrateOn(remote, plumbing.NewHash(fetched.Before), fn)
+		if fresh || !errors.Is(err, errStaleRepoView) {
+			return err
+		}
 		s.rt.invalidateRepo(s.repoPath)
-		step, err = s.integrate(ctx, fetched.tip, opts)
 	}
-	recordStep(result, step)
-	if err != nil || !step.needPush {
-		return err
-	}
-	if hook := s.rt.hooks.beforePush; hook != nil {
-		hook(attempt)
-	}
-	outcome, err := s.rt.pushMain(ctx, s.repoPath, step.localAfter, fetched.tip)
+}
+
+// integrateOn is Integrate once the repository lock is held: it takes the
+// cached handle, reads local main, checks that the handle reads remote, and
+// runs fn on the integration.
+//
+// Errors: errStaleRepoView, before fn runs, when the handle cannot read
+// remote; the others of Integrate.
+// Concurrency: holds the handle until it returns.
+//
+// Time: O(f) | Space: O(f), as Integrate.
+func (s *Store) integrateOn(remote, before plumbing.Hash, fn func(remoteapp.Integration) error) error {
+	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
 		return err
 	}
-	// "Already up to date" means another sync in this process published the
-	// same commit first; nothing was transferred by this one.
-	result.Pushed = result.Pushed || !outcome.upToDate
-	result.RemoteHead = step.localAfter.String()
-	s.rt.advanceTrackingRef(s.repoPath, fetched.tip, step.localAfter)
-	return nil
-}
-
-// pushFirst tries the push of SyncOptions.PushFirst before any fetch: local
-// main as a fast-forward that also requires origin's main to still be where
-// the tracking ref last saw it. done reports that the sync is over (pushed,
-// already up to date, or no origin); a rejected push, or a local main that
-// does not exist, give done false, and the caller runs full passes.
-//
-// Guarantees: result is written only when done; the tracking ref follows a
-// push that transferred something.
-// Errors: those of reading the two refs, and of pushMain except a
-// rejection.
-// Concurrency: the refs are read without a lock (a ref is replaced
-// atomically); see Sync.
-//
-// Time: O(t + p) | Space: O(t), where t is the size of what the push
-// transfers and p the size of packed-refs (see readMainValue).
-func (rt *Runtime) pushFirst(ctx context.Context, repoPath string, result *domain.SyncResult) (bool, error) {
-	gitDir := resolveGitDir(repoPath)
-	local, err := readRefValue(gitDir, plumbing.ReferenceName(mainRefName))
-	if err != nil || local.IsZero() {
-		return false, err
-	}
-	expected, err := readRefValue(gitDir, plumbing.ReferenceName(remoteMainRefName))
+	defer release()
+	gitDir, err := gitDirOf(repo)
 	if err != nil {
-		return false, err
+		return err
 	}
-	outcome, err := rt.pushMain(ctx, repoPath, local, expected)
-	if errors.Is(err, errPushRejected) {
-		return false, nil
-	}
+	local, err := readIntactMain(gitDir)
 	if err != nil {
-		return false, err
+		return err
 	}
-	result.Remote = outcome.hasOrigin
-	if !outcome.hasOrigin {
-		return true, nil
+	in := &integration{
+		store:  s,
+		repo:   repo,
+		gitDir: gitDir,
+		local:  local,
+		remote: remote,
+		before: before,
+		tip:    remote,
+		trees:  newTreeReader(repo.Storer),
+		wrote:  recorder{EncodedObjectStorer: repo.Storer},
 	}
-	result.LocalHead = local.String()
-	result.RemoteHead = result.LocalHead
-	result.Pushed = !outcome.upToDate
-	if result.Pushed {
-		rt.advanceTrackingRef(repoPath, expected, local)
+	if !remote.IsZero() && local != remote {
+		commit, err := requireCommit(repo, remote)
+		if err != nil {
+			return err
+		}
+		in.tipTree = commit.TreeHash
 	}
-	return true, nil
+	return fn(in)
 }
 
-// recordStep copies into r what one integration did: local main after it,
-// whether it fast-forwarded, how many commits it replayed, and its conflicts
-// with their ref and resolution.
-//
-// Guarantees: LocalHead is replaced whenever main exists after the
-// integration, Replayed only by a count above zero and the conflicts only by
-// a non-empty list, and FastForwarded accumulates, so the result of a
-// retried sync still tells what an earlier pass replayed or met.
-// Concurrency: r belongs to the caller's goroutine.
-//
-// Time: O(1) | Space: O(1): one hash formatted.
-func recordStep(r *domain.SyncResult, step integrateStep) {
-	if !step.localAfter.IsZero() {
-		r.LocalHead = step.localAfter.String()
-	}
-	r.FastForwarded = r.FastForwarded || step.fastForwarded
-	if step.replayed > 0 {
-		r.Replayed = step.replayed
-	}
-	if len(step.conflicts) > 0 {
-		r.Conflicts = step.conflicts
-		r.ConflictsRef = step.conflictsRef
-		r.Resolution = step.resolution
-	}
-}
-
-// syncBackoff waits before pass attempt for a random time of 1 ns to limit,
-// where limit is syncBackoffBase doubled for each pass after the second.
-//
-// Requires: attempt >= 2. The limit overflows past attempt 38, which no
-// caller reaches: the waits before it add up to centuries.
-// Errors: the context's error when it ends first.
-// Concurrency: blocks the calling goroutine only.
-// Why full jitter: two writers that keep racing each other's pushes would
-// otherwise retry in lockstep and race again.
-//
-// Time: O(1), a wait below syncBackoffBase·2^(attempt−2) | Space: O(1).
-func syncBackoff(ctx context.Context, attempt int) error {
-	limit := int64(syncBackoffBase) << (attempt - 2)
-	timer := time.NewTimer(time.Duration(rand.Int64N(limit) + 1))
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-// advanceTrackingRef records a push in refs/remotes/origin/main, moving it
-// from expected to next, so that ahead and behind reports stay right without
-// another fetch.
-//
-// Guarantees: none, it is best effort: when the tracking ref is no longer at
-// expected (a fetch moved it first) or the update fails, the ref stays as it
-// is, and the next fetch sets it.
-// Concurrency: a compare-and-swap through git's lockfile protocol, safe
-// against any other writer of the ref.
-//
-// Time: O(p) | Space: O(1), where p is the size of packed-refs, which the
-// swap reads when the ref is not a loose file.
-func (rt *Runtime) advanceTrackingRef(repoPath string, expected, next plumbing.Hash) {
-	_ = rt.updateRefCAS(resolveGitDir(repoPath), refUpdate{
-		Name:     plumbing.ReferenceName(remoteMainRefName),
-		Expected: expected,
-		Next:     next,
-		Message:  "ledgerdb sync: pushed main",
-	})
-}
-
-// readMainValue returns local main of the repository at repoPath, or the
-// zero hash when main does not exist, from the files of the git directory,
-// without opening the repository.
-//
-// Errors: those of readRefValue (an unreadable, symbolic or invalid ref).
-// Concurrency: no lock: a ref is replaced atomically, so the value is one
-// main had.
-//
-// Time: O(p) | Space: O(1), where p is the size of packed-refs, read when
-// main is not a loose file.
-func readMainValue(repoPath string) (plumbing.Hash, error) {
-	return readRefValue(resolveGitDir(repoPath), plumbing.ReferenceName(mainRefName))
-}
-
-// hashString formats h as SyncResult holds heads: the empty string for the
-// zero hash (a branch that does not exist), the full hexadecimal hash
+// hashString formats h as the use cases name commits: the empty string for
+// the zero hash (a branch that does not exist), the full hexadecimal hash
 // otherwise.
 //
 // Time: O(1) | Space: O(1): one 40-byte string.

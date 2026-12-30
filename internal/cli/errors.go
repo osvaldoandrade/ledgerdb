@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"io"
 
@@ -9,8 +10,11 @@ import (
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
+	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
+	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
@@ -94,7 +98,22 @@ type errorClass struct {
 // errorClasses classifies errors by the sentinels of the domain, of the use
 // cases and of the CLI itself, in order: the first class with a sentinel
 // that errors.Is matches decides, so an error that wraps two sentinels gets
-// the class listed first.
+// the class listed first. An error that matches none is an internal error
+// (classify), unless it is marked as an invocation mistake (usageError) or
+// carries its class itself (ExitError: the mistakes a command finds in its
+// flags, which belong to no use case).
+//
+// The last two classes report as the default does, exit 1 and kind
+// internal, and say why. The faults are named so that no later sentinel
+// claims them: a panic of a worker, a watch that gave up (its last failure
+// decides when it has a class of its own), a command ended by its context.
+// The compatibility class holds what are mistakes of the caller by their
+// meaning and would be validation errors (exit 2) were their exit code not
+// pinned at 1 by the characterization of the CLI and relied on by its
+// clients: a commit batch size below one, a cursor that is not one. Other
+// pinned ones have no sentinel the CLI may name and stay with the default
+// for the same reason: index specs that do not parse, a repository that
+// already exists, a metrics address that is not loopback.
 //
 // Invariants: never written.
 // Why only sentinels: the adapters wrap their failures so that errors.Is
@@ -120,6 +139,7 @@ var errorClasses = []errorClass{
 		&domain.ErrRemoteChanged,
 		&domain.ErrRefChanged,
 		&domain.ErrRepoBusy,
+		&indexapp.ErrStateChanged,
 	}},
 	{code: ExitConflict, kind: KindConflict, details: syncConflictDetails, sentinels: []*error{
 		&domain.ErrSyncConflict,
@@ -128,6 +148,8 @@ var errorClasses = []errorClass{
 		&indexapp.ErrCommitNotFound,
 		&indexapp.ErrMissingDocument,
 		&drapp.ErrIntegrityFailed,
+		&maintenanceapp.ErrFsckFailed,
+		&repoapp.ErrRepairNeedsForce,
 	}},
 	{code: ExitInvalid, kind: KindValidation, sentinels: []*error{
 		&domain.ErrRepoPathRequired,
@@ -175,6 +197,21 @@ var errorClasses = []errorClass{
 		&domain.ErrFormatAmbiguous,
 		&drapp.ErrSidecarPathRequired,
 		&domain.ErrInvalidSQL,
+		&integrityapp.ErrBaseCommitNotFound,
+		&queryapp.ErrQueryRequired,
+		&repoapp.ErrRepairNeedsFormat,
+	}},
+	// Faults, named.
+	{code: ExitInternal, kind: KindInternal, sentinels: []*error{
+		&integrityapp.ErrWorkerPanic,
+		&indexapp.ErrWatchGaveUp,
+		&context.Canceled,
+		&context.DeadlineExceeded,
+	}},
+	// Compatibility: mistakes of the caller whose exit code 1 is pinned.
+	{code: ExitInternal, kind: KindInternal, sentinels: []*error{
+		&indexapp.ErrInvalidBatchCommits,
+		&docapp.ErrInvalidCursor,
 	}},
 }
 
@@ -183,6 +220,12 @@ var errorClasses = []errorClass{
 // sentinel of errorClasses that err matches, else a validation error for an
 // invocation mistake (isUsageError), else an internal error. The zero
 // ExitError, with Code 0, stands for a nil err.
+//
+// An error of a write that is committed while the sync after it failed (a
+// *remoteapp.UnpublishedError) keeps the exit code and the kind of the
+// error of the sync, which it reads and matches as, and is never
+// retryable, whatever that class says: running the command again would
+// apply the write a second time. Its details say so (unpublishedDetails).
 //
 // Guarantees: the result of a classified error has Err set to err itself, so
 // its message is err's text.
@@ -202,6 +245,25 @@ func NormalizeError(err error) ExitError {
 		}
 		return exitErr
 	}
+	out := classify(err)
+	var unpublished *remoteapp.UnpublishedError
+	if errors.As(err, &unpublished) {
+		out.Retryable, out.Details = false, unpublishedDetails(unpublished)
+	}
+	return out
+}
+
+// classify returns the class of err by errorClasses: that of the first
+// sentinel err matches, else a validation error for an invocation mistake
+// (isUsageError), else an internal error.
+//
+// Requires: err is not nil and holds no ExitError.
+// Guarantees: Err is err itself, and Message is empty: a command that words
+// the error for its flags sets it on the result.
+// Concurrency: pure; safe from any goroutine.
+//
+// Time: O(s·w) | Space: O(1), as NormalizeError.
+func classify(err error) ExitError {
 	for _, class := range errorClasses {
 		for _, sentinel := range class.sentinels {
 			if !errors.Is(err, *sentinel) {
@@ -220,19 +282,24 @@ func NormalizeError(err error) ExitError {
 	return ExitError{Code: ExitInternal, Kind: KindInternal, Err: err}
 }
 
-// validationError reports err, a mistake in how a command was invoked that
-// no sentinel of errorClasses names (a flag value out of range, two flags
-// that exclude each other, an invocation cobra rejects), as a validation
-// error: exit 2, kind validation, message err's text.
+// validationError reports err, a mistake a command found in its flags or
+// its input once cobra had parsed them, and that no sentinel of
+// errorClasses names (a flag value out of range, two flags that exclude each
+// other, a layout that does not exist), as a validation error: exit 2, kind
+// validation, message err's text.
 //
 // Concurrency: pure; safe from any goroutine.
 // Why an ExitError: it carries its class itself, so these mistakes need no
-// sentinel in the shared table of errorClasses.
+// sentinel in the shared table of errorClasses. Why not usageError: that
+// one marks what cobra refused before the command ran, where --json may not
+// have been read yet (exitCodeFor).
 func validationError(err error) ExitError {
 	return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 }
 
-// ExitCode returns the exit code the CLI ends with for err, 0 for nil.
+// ExitCode returns the exit code the CLI ends with for err, 0 for nil. No
+// command calls it: it is exported for the tests, which pin it
+// (TestExitCode) and read the code of an error through it.
 //
 // Concurrency: pure; safe from any goroutine.
 //
@@ -339,4 +406,30 @@ func syncConflictDetails(err error) any {
 		LocalHead:    conflict.LocalHead,
 		RemoteHead:   conflict.RemoteHead,
 	}
+}
+
+// unpublishedDetailsOutput is the "details" of the error JSON of a write
+// that is committed locally while the sync after it failed: that it is
+// committed, the commit, the id of its transaction, and, when the sync
+// stopped on a conflict, the fields of that conflict as the error of `sync`
+// reports them.
+type unpublishedDetailsOutput struct {
+	Committed bool   `json:"committed"`
+	Commit    string `json:"commit,omitempty"`
+	TxID      string `json:"tx_id,omitempty"`
+	*syncConflictDetailsOutput
+}
+
+// unpublishedDetails returns the "details" of err, the error of a write
+// that is committed and not published: {"committed": true, "commit",
+// "tx_id"}, with the details of the sync conflict next to them when the
+// sync stopped on one.
+//
+// Time: O(n) | Space: O(n), where n is the number of conflicts.
+func unpublishedDetails(err *remoteapp.UnpublishedError) any {
+	out := unpublishedDetailsOutput{Committed: true, Commit: err.Commit, TxID: err.TxID}
+	if conflict, ok := syncConflictDetails(err).(syncConflictDetailsOutput); ok {
+		out.syncConflictDetailsOutput = &conflict
+	}
+	return out
 }

@@ -285,13 +285,12 @@ func TestConfigureLoggerLevelFilter(t *testing.T) {
 // package, write through it, to the same writer, in the same format and
 // under the same level. The log package's lines arrive at level info without
 // its own timestamp (its flags are set to 0), and are dropped when the level
-// is above info. A second call replaces the first. The CLI keeps the logger
-// it gets for the commands that log (serve), but the default is still read:
-// the standard log package writes through it, net/http and
-// golang.org/x/crypto/ssh log there (see ConfigureLogger), and serve puts
-// its logger back as the default after every request. A refactor that
-// returned the logger without installing it (to get rid of the global state)
-// would let those lines bypass --log-level and --log-format.
+// is above info. A second call replaces the first. The default is read
+// whatever logger the commands are handed: the standard log package writes
+// through it, and net/http and golang.org/x/crypto/ssh log there (see
+// ConfigureLogger). An invocation that is not the one of its process builds
+// its logger on NewLogHandler, which installs nothing
+// (TestNewLogHandlerInstallsNothing).
 func TestConfigureLoggerBecomesTheProcessDefault(t *testing.T) {
 	keepGlobalLoggers(t)
 	jsonLine := func(rest string) *regexp.Regexp {
@@ -342,6 +341,50 @@ func TestConfigureLoggerBecomesTheProcessDefault(t *testing.T) {
 	}
 	if want := regexp.MustCompile(`^time=\S+ level=WARN msg=kept\n$`); !want.MatchString(second.String()) {
 		t.Errorf("the second writer got %q, want a line like %s", second.String(), want)
+	}
+}
+
+// TestNewLogHandlerInstallsNothing checks the logger of an invocation that
+// is not the one of its process (a request of serve, a line of the REPL):
+// built on the handler of NewLogHandler, it writes to its own stream, at its
+// own level and in its own format, and the default logger of the process,
+// with the standard log package behind it, stays as it was. Its errors are
+// those of ConfigureLogger.
+func TestNewLogHandlerInstallsNothing(t *testing.T) {
+	keepGlobalLoggers(t)
+	var process bytes.Buffer
+	installed, err := ConfigureLogger("info", "text", &process)
+	if err != nil {
+		t.Fatalf("ConfigureLogger error = %v", err)
+	}
+
+	var request bytes.Buffer
+	handler, err := NewLogHandler("warn", "json", &request)
+	if err != nil {
+		t.Fatalf("NewLogHandler error = %v", err)
+	}
+	if slog.Default() != installed {
+		t.Fatalf("NewLogHandler replaced the default logger")
+	}
+	logger := slog.New(handler)
+	logger.Info("dropped: below the level of the request")
+	logger.Warn("to the request", "n", 1)
+	slog.Info("to the process")
+	log.Print("through the log package")
+
+	if want := regexp.MustCompile(`^\{"time":"[^"]+","level":"WARN","msg":"to the request","n":1\}\n$`); !want.MatchString(request.String()) {
+		t.Errorf("the logger of the request wrote %q, want a line like %s", request.String(), want)
+	}
+	if lines := strings.Split(strings.TrimSuffix(process.String(), "\n"), "\n"); len(lines) != 2 ||
+		!strings.HasSuffix(lines[0], `level=INFO msg="to the process"`) || !strings.HasSuffix(lines[1], `level=INFO msg="through the log package"`) {
+		t.Errorf("the default logger wrote %q, want the two records of the process", process.String())
+	}
+
+	if handler, err := NewLogHandler("loud", "xml", &request); handler != nil || errorText(err) != `invalid log level "loud"` {
+		t.Errorf("NewLogHandler with a bad level = %v, %v; want no handler and the error of the level", handler, err)
+	}
+	if handler, err := NewLogHandler("info", "xml", &request); handler != nil || errorText(err) != `invalid log format "xml"` {
+		t.Errorf("NewLogHandler with a bad format = %v, %v; want no handler and the error of the format", handler, err)
 	}
 }
 

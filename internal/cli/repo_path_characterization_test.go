@@ -271,7 +271,7 @@ func TestPreRunBindsTheResolvedRepository(t *testing.T) {
 		probe := &repoProbe{}
 		var stderr bytes.Buffer
 		code := runInvocation(context.Background(), invocation{
-			Args: []string{"--repo", tc.flag, "status"}, Stdout: io.Discard, Stderr: &stderr, Deps: Deps{Repo: probe},
+			Args: []string{"--repo", tc.flag, "status"}, Stdout: io.Discard, Stderr: &stderr, Deps: Deps{Repo: probe, Logging: plainLogging{}},
 		}).Code
 		if code != ExitInternal || !strings.Contains(stderr.String(), errRepoProbeStop.Error()) {
 			t.Fatalf("--repo %q: exit %d, stderr %q; want the probe to stop the command", tc.flag, code, stderr.String())

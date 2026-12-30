@@ -9,8 +9,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
+
+// newBareRepo creates an empty bare repository with go-git in a temporary
+// directory and returns its path: a git directory and nothing else (no
+// LedgerDB configuration, no db.yaml, no commit), for tests of refs, locks,
+// packs and records. Fails the test with t.Fatalf when go-git cannot create
+// it. The tests of package objstore, where the ref tests went, have the
+// same helper.
+//
+// Time: O(1) | Space: O(1): one git init on disk.
+func newBareRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if _, err := git.PlainInit(dir, true); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	return dir
+}
+
+// hashOf returns a made-up object id, 39 zeros and the digit n+1: distinct
+// ids for n from 0 to 8, which no object stands behind (the tests only
+// compare and store them). The ref tests of package objstore have the same
+// helper.
+func hashOf(n int) plumbing.Hash {
+	return plumbing.NewHash(strings.Repeat("0", 39) + string(rune('1'+n)))
+}
 
 // testRuntime is the runtime of the test process. The tests of this package
 // share it to model one process, as they shared the package variables it
@@ -56,7 +83,7 @@ func newTestRuntime(tb testing.TB, env ...string) *Runtime {
 	tb.Helper()
 	rt := NewRuntime()
 	rt.SetClosePackFilesWhenIdle(testRuntime.closeIdle.Load())
-	rt.git.env = func() []string { return append(os.Environ(), env...) }
+	rt.git.Env = func() []string { return append(os.Environ(), env...) }
 	tb.Cleanup(rt.Close)
 	return rt
 }
@@ -70,8 +97,8 @@ func newTestRuntime(tb testing.TB, env ...string) *Runtime {
 //
 // Time: O(1) | Space: O(1).
 func gitSetenv(rt *Runtime, env ...string) {
-	base := rt.git.env
-	rt.git.env = func() []string { return append(base(), env...) }
+	base := rt.git.Env
+	rt.git.Env = func() []string { return append(base(), env...) }
 }
 
 // processGitEnv sets env ("NAME=value") in the environment of the test
@@ -97,8 +124,8 @@ func processGitEnv(tb testing.TB, env ...string) {
 //
 // Time: O(v) | Space: O(v), where v is the number of variables.
 func gitCommand(rt *Runtime, args ...string) *exec.Cmd {
-	cmd := exec.Command(rt.git.name(), args...)
-	cmd.Env = rt.git.environ()
+	cmd := exec.Command(rt.git.Name(), args...)
+	cmd.Env = rt.git.Environ()
 	return cmd
 }
 
@@ -122,8 +149,8 @@ func TestNewRuntimeBehavesAsThePackageDid(t *testing.T) {
 		t.Fatalf("lock timeouts %v and %v, want 30s for a write and 2m for gc", rt.writeLockTimeout, rt.gcLockTimeout)
 	case rt.background.Load() || rt.closeIdle.Load():
 		t.Fatal("a new runtime compacts in the background or closes pack files when idle")
-	case rt.durability.writeout == nil || rt.durability.barrier == nil || rt.durability.dir == nil ||
-		rt.durability.external == nil || rt.durability.fullDir == nil:
+	case rt.durability.Writeout == nil || rt.durability.Barrier == nil || rt.durability.Dir == nil ||
+		rt.durability.External == nil || rt.durability.FullDir == nil:
 		t.Fatal("a new runtime lacks a flush primitive")
 	case !reflect.ValueOf(rt.hooks).IsZero() || len(rt.handles.byPath) != 0:
 		t.Fatal("a new runtime has a hook set or a handle cached")

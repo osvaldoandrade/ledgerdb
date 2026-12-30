@@ -131,7 +131,7 @@ func TestSyncIndexBuildsDeclaredIndexesAndCountsViolations(t *testing.T) {
 				{Name: "by_email", Fields: []string{"email"}, Unique: true},
 				{Name: "by_name", Fields: []string{"name"}},
 			}
-			if err := process().Git.NewStore(repoPath, gitrepo.StoreOptions{}).WriteSchema(ctx, "users", []byte(`{}`), specs); err != nil {
+			if err := process().Git.NewStore(repoPath, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed}).WriteSchema(ctx, "users", []byte(`{}`), specs); err != nil {
 				t.Fatalf("declare the indexes of users: %v", err)
 			}
 			cfg := offlineTestConfig(repoPath)

@@ -271,12 +271,14 @@ func charAssertErr(t *testing.T, err error, want string, is ...error) {
 
 // charIsolateTemp points the temporary directory of the process at a new
 // directory of the test and returns it. Backup and restore stage their work
-// in Files.Scratch of internal/infra/backupfile, which calls
-// os.MkdirTemp("", ...): this keeps every write under t.TempDir and lets a
-// test prove that nothing is left behind. Call it on the test that runs the
-// operation; a subtest started afterwards would create its own temporary root
-// inside the returned directory. It sets environment variables with
-// t.Setenv, so the test must not be parallel.
+// in Files.Scratch of internal/infra/backupfile, next to the output or the
+// target; only a backup whose output directory cannot take the staging
+// directory, and backup verify, use os.MkdirTemp("", ...). This keeps every
+// such write under t.TempDir and lets a test prove that nothing is written
+// there, or left behind. Call it on the test that runs the operation; a
+// subtest started afterwards would create its own temporary root inside the
+// returned directory. It sets environment variables with t.Setenv, so the
+// test must not be parallel.
 //
 // Time: O(1), one temporary directory | Space: O(1).
 func charIsolateTemp(t *testing.T) string {
@@ -584,16 +586,17 @@ func charTarStream(t *testing.T, modTime time.Time, files []charFile) []byte {
 }
 
 // charAssertStagingDir fails unless path is named like a directory
-// os.MkdirTemp creates with the given name prefix, directly in the
-// temporary directory of the process. It looks at the name only: by the
-// time a test calls it, Backup has removed the directory.
+// os.MkdirTemp creates with the given name prefix, directly in parent: the
+// directory the archive goes to, since a backup stages next to its output
+// and no longer in the temporary directory of the process. It looks at the
+// name only: by the time a test calls it, Backup has removed the directory.
 //
 // Time: O(n) | Space: O(n), where n is the length of path and prefix (the
 // pattern is compiled on each call).
-func charAssertStagingDir(t *testing.T, path, prefix string) {
+func charAssertStagingDir(t *testing.T, path, parent, prefix string) {
 	t.Helper()
-	if filepath.Dir(path) != filepath.Clean(os.TempDir()) {
-		t.Fatalf("staging directory %s is not directly inside %s", path, os.TempDir())
+	if filepath.Dir(path) != filepath.Clean(parent) {
+		t.Fatalf("staging directory %s is not directly inside %s", path, parent)
 	}
 	if !regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `[0-9]+$`).MatchString(filepath.Base(path)) {
 		t.Fatalf("staging directory %s is not named %s<digits>", path, prefix)
@@ -899,9 +902,11 @@ func TestCharBackupArchiveLayout(t *testing.T) {
 			}
 
 			// The ports: the sidecar is snapshotted before the repository is
-			// bundled, both into a private staging directory that is gone
-			// when Backup returns. The bundler is bound to the repository
-			// by whoever builds it, so it is told only where to write.
+			// bundled, both into a private staging directory next to the
+			// output that is gone when Backup returns; nothing is written
+			// in the temporary directory. The bundler is bound to the
+			// repository by whoever builds it, so it is told only where to
+			// write.
 			wantCalls := []string{"bundle"}
 			if tc.sidecar {
 				wantCalls = []string{"snapshot", "bundle"}
@@ -910,7 +915,7 @@ func TestCharBackupArchiveLayout(t *testing.T) {
 				t.Fatalf("port calls = %q, want %q", calls, wantCalls)
 			}
 			stagingDir := filepath.Dir(bundler.bundlePath)
-			charAssertStagingDir(t, stagingDir, "ledgerdb-backup-")
+			charAssertStagingDir(t, stagingDir, outDir, "ledgerdb-backup-")
 			if filepath.Base(bundler.bundlePath) != "repo.bundle" {
 				t.Fatalf("bundler got bundle %q", bundler.bundlePath)
 			}
@@ -1347,10 +1352,12 @@ func TestCharBackupPortFailures(t *testing.T) {
 // TestCharBackupOutputPathFailures pins the errors of an output path that
 // cannot receive the archive, without any injected seam: a destination that
 // is a directory (the rename fails, and its error names the temporary file,
-// which shows where and how that file is named), a parent that is a file, a
-// directory that cannot be written and a missing temporary directory. The
-// repository is bundled before the output path is touched, so each of these
-// is found only after the costly step; the order is pinned as it is.
+// which shows where and how that file is named), a parent that is a file and
+// a directory that cannot be written; and what a missing temporary directory
+// does: nothing to a backup that stages next to its output, and the error it
+// always was to one that has no other place to stage. The repository is
+// bundled before the output path is touched, so each of the first three is
+// found only after the costly step; the order is pinned as it is.
 func TestCharBackupOutputPathFailures(t *testing.T) {
 	clock := fakeClock{now: charClockTime}
 
@@ -1434,9 +1441,43 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 			t.Setenv(key, missing)
 		}
 		bundler := &charBundler{payload: []byte(charBundlePayload)}
+		out := filepath.Join(outDir, "b.tgz")
+		_, err := newBackupService(charWriteRepo(t), bundler, nil, clock).
+			Backup(context.Background(), dr.BackupOptions{OutputPath: out})
+		// The backup stages next to its output: it needs no temporary
+		// directory, and used to fail here with "create staging dir: ...".
+		if err != nil {
+			t.Fatalf("backup without a temporary directory: %v", err)
+		}
+		charAssertStagingDir(t, filepath.Dir(bundler.bundlePath), outDir, "ledgerdb-backup-")
+		if got := charReadArchive(t, out).names(); got[0] != "repo.bundle" || got[len(got)-1] != "backup.json" {
+			t.Fatalf("the archive is not in place: %q", got)
+		}
+		charAssertDir(t, outDir, "b.tgz")
+	})
+
+	t.Run("no directory can take the staging directory", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("a read-only directory does not refuse new directories on Windows")
+		}
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		missing := filepath.Join(t.TempDir(), "missing")
+		outDir := t.TempDir()
+		for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+			t.Setenv(key, missing)
+		}
+		if err := os.Chmod(outDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(outDir, 0o755) })
+		bundler := &charBundler{payload: []byte(charBundlePayload)}
 		_, err := newBackupService(charWriteRepo(t), bundler, nil, clock).
 			Backup(context.Background(), dr.BackupOptions{OutputPath: filepath.Join(outDir, "b.tgz")})
-		// os.MkdirTemp reports the missing parent, not the name it tried.
+		// The error is that of the temporary directory, the last place
+		// tried: os.MkdirTemp reports the missing parent, not the name it
+		// tried.
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || pathErr.Path != missing {
 			t.Fatalf("error = %v, want an error about %s", err, missing)
@@ -1616,6 +1657,9 @@ func TestCharBackupOfDirectoryNamedDbYaml(t *testing.T) {
 		t.Fatal("nothing may be restored from a refused archive")
 	}
 	charAssertDir(t, tmp)
+	// Neither the target nor the directory the archive was staged in, next
+	// to it, is left.
+	charAssertDir(t, filepath.Dir(target))
 }
 
 // TestCharBackupLongAndNonASCIINames pins that names the classic tar header
@@ -1667,4 +1711,6 @@ func TestCharBackupLongAndNonASCIINames(t *testing.T) {
 		}
 	}
 	charAssertDir(t, tmp)
+	// The restore staged next to its target, and left nothing there.
+	charAssertDir(t, filepath.Dir(target), "restored")
 }

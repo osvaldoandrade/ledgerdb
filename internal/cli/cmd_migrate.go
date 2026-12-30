@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"strconv"
 
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
@@ -31,7 +29,7 @@ type Migrator interface {
 // newMigrateApplyCmd builds `migrate apply`, which applies the pending
 // migrations in order (migrateapp.Service.Apply) under auto-sync and prints
 // what it applied, or with --dry-run what it would apply
-// (writeMigrateApplyResult).
+// (writeMigrateApplyResult), without any exchange with origin.
 //
 // Errors: migrateapp.ErrAppliedMissing (db.yaml names a migration without
 // its file), ErrTargetNotFound and ErrInvalidMigrationName, exit 2, before
@@ -55,16 +53,23 @@ is a "ledgerdb collection apply" of that collection. The names of applied
 migrations are recorded in db.yaml (applied_migrations). --target stops
 after the migration with that number, and --dry-run only lists what would
 run.`,
-		Args: noArgs,
+		Args:        noArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Collections.MigrateService(opts.Config)
-			return runWithAutoSync(cmd, opts, func() error {
+			apply := func() error {
 				result, err := service.Apply(cmd.Context(), f)
 				if err != nil {
 					return err
 				}
 				return writeMigrateApplyResult(cmd, result, opts.JSONOutput)
-			})
+			}
+			if f.DryRun {
+				// A dry run writes nothing, so it has nothing to fetch for
+				// and nothing to publish.
+				return apply()
+			}
+			return runWithAutoSync(cmd, opts, apply)
 		},
 	}
 	cmd.Flags().IntVar(&f.Target, "target", 0, "Apply up to this migration number (0 = apply all)")
@@ -133,21 +138,18 @@ func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, 
 	if asJSON {
 		return writeJSON(out, migrateApplyOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending), DryRun: result.DryRun})
 	}
-	ui := newRenderer(out, false)
-	if result.DryRun {
-		if _, err := fmt.Fprintf(out, "%s: %d pending migration(s)\n", ui.warn("Dry run"), len(result.Pending)); err != nil {
-			return err
-		}
-		return writeNames(out, "- ", result.Pending)
+	w := newLineWriter(out)
+	switch {
+	case result.DryRun:
+		w.printf("%s: %d pending migration(s)\n", w.ui.warn("Dry run"), len(result.Pending))
+		w.names("- ", result.Pending)
+	case len(result.Applied) == 0:
+		w.printf("%s: nothing to apply\n", w.ui.ok("OK"))
+	default:
+		w.printf("%s: applied %d migration(s)\n", w.ui.ok("OK"), len(result.Applied))
+		w.names("- ", result.Applied)
 	}
-	if len(result.Applied) == 0 {
-		_, err := fmt.Fprintf(out, "%s: nothing to apply\n", ui.ok("OK"))
-		return err
-	}
-	if _, err := fmt.Fprintf(out, "%s: applied %d migration(s)\n", ui.ok("OK"), len(result.Applied)); err != nil {
-		return err
-	}
-	return writeNames(out, "- ", result.Applied)
+	return w.end()
 }
 
 // writeMigrateStatusResult prints the status of the migrations on the stdout
@@ -163,30 +165,19 @@ func writeMigrateStatusResult(cmd *cobra.Command, result migrateapp.StatusResult
 	if asJSON {
 		return writeJSON(out, migrateStatusOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending)})
 	}
-	ui := newRenderer(out, false)
-	if err := writeKV(out, ui, "Applied", strconv.Itoa(len(result.Applied))); err != nil {
-		return err
-	}
-	if err := writeNames(out, "  + ", result.Applied); err != nil {
-		return err
-	}
-	if err := writeKV(out, ui, "Pending", strconv.Itoa(len(result.Pending))); err != nil {
-		return err
-	}
-	return writeNames(out, "  - ", result.Pending)
+	w := newLineWriter(out)
+	w.rows([][2]string{{"Applied", strconv.Itoa(len(result.Applied))}})
+	w.names("  + ", result.Applied)
+	w.rows([][2]string{{"Pending", strconv.Itoa(len(result.Pending))}})
+	w.names("  - ", result.Pending)
+	return w.end()
 }
 
-// writeNames writes one line per migration name, after prefix.
-//
-// Errors: the writer's; no line is written after the first error.
-// Concurrency: as safe as out.
+// names adds one line per migration name, after prefix.
 //
 // Time: O(n) | Space: O(1), where n is the total length of the names.
-func writeNames(out io.Writer, prefix string, names []string) error {
+func (w *lineWriter) names(prefix string, names []string) {
 	for _, name := range names {
-		if _, err := fmt.Fprintf(out, "%s%s\n", prefix, name); err != nil {
-			return err
-		}
+		w.printf("%s%s\n", prefix, name)
 	}
-	return nil
 }

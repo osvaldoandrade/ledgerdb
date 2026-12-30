@@ -205,9 +205,10 @@ type doctorOutput struct {
 
 // toDoctorOutput returns the JSON form of report, every time in UTC.
 //
-// Guarantees: manifest.consistent is set only when db.yaml is present and
-// valid and the documents settle a format, and then says whether both name
-// the same layout and history mode.
+// Guarantees: manifest.consistent is the verdict of the use case
+// (doctorapp.Report.Consistent): absent when db.yaml is missing or invalid
+// or the documents settle no format, else whether both name the same layout
+// and history mode.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(k) | Space: O(k), where k is the number of checks and lock files.
@@ -224,6 +225,7 @@ func toDoctorOutput(report doctorapp.Report) doctorOutput {
 			HistoryMode: report.Manifest.HistoryMode,
 			Error:       report.Manifest.Error,
 			Detected:    doctorFormatOutput(report.Format),
+			Consistent:  report.Consistent,
 		},
 		Objects:     objectStatsOutput(report.Objects),
 		StaleLocks:  make([]doctorLockOutput, len(report.StaleLocks)),
@@ -233,10 +235,6 @@ func toDoctorOutput(report doctorapp.Report) doctorOutput {
 	}
 	for i, check := range report.Checks {
 		payload.Checks[i] = doctorCheckOutput{Name: check.Name, Status: string(check.Status), Message: check.Message}
-	}
-	if report.Manifest.Present && report.Manifest.Error == "" && report.Format.Found {
-		consistent := report.Manifest.Layout == report.Format.Layout && report.Manifest.HistoryMode == report.Format.HistoryMode
-		payload.Manifest.Consistent = &consistent
 	}
 	for i, lock := range report.StaleLocks {
 		payload.StaleLocks[i] = doctorLockOutput{Path: lock.Path, AgeSeconds: int64(lock.Age / time.Second)}
@@ -261,7 +259,9 @@ func toDoctorOutput(report doctorapp.Report) doctorOutput {
 
 // writeDoctorReport prints report on the stdout of cmd: doctorOutput with
 // asJSON, else a status line with the repository and one line per check,
-// each status padded to eight columns and styled by its grade.
+// each status padded to eight columns and styled by its grade (wordStyles),
+// each message as the use case worded it, the hint of its remedy included
+// (doctorapp.Check.Remedy).
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
@@ -273,24 +273,15 @@ func writeDoctorReport(cmd *cobra.Command, report doctorapp.Report, asJSON bool)
 	if asJSON {
 		return writeJSON(out, toDoctorOutput(report))
 	}
-	ui := newRenderer(out, false)
+	w := newLineWriter(out)
+	// A status is padded to its column before it is styled, so that the
+	// escape sequences of a terminal do not count as its width.
 	paint := func(status doctorapp.Status) string {
-		label := fmt.Sprintf("%-8s", status)
-		switch status {
-		case doctorapp.StatusCritical:
-			return ui.err(label)
-		case doctorapp.StatusWarn:
-			return ui.warn(label)
-		}
-		return ui.ok(label)
+		return w.ui.styled(string(status), fmt.Sprintf("%-8s", status), renderer.ok)
 	}
-	if _, err := fmt.Fprintf(out, "%s %s (%s)\n", ui.key("Status:"), paint(report.Status), report.RepoPath); err != nil {
-		return err
-	}
+	w.printf("%s %s (%s)\n", w.ui.key("Status:"), paint(report.Status), report.RepoPath)
 	for _, check := range report.Checks {
-		if _, err := fmt.Fprintf(out, "  %s %-18s %s\n", paint(check.Status), check.Name, check.Message); err != nil {
-			return err
-		}
+		w.printf("  %s %-18s %s\n", paint(check.Status), check.Name, check.Message)
 	}
-	return nil
+	return w.end()
 }

@@ -163,9 +163,9 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 		t.Fatalf("acquireRepo: %v", err)
 	}
 	defer release()
-	tree, err := loadMainTree(repo) // loads pack indexes into the handle
+	_, tree, err := loadMain(repo) // loads pack indexes into the handle
 	if err != nil {
-		t.Fatalf("loadMainTree: %v", err)
+		t.Fatalf("loadMain: %v", err)
 	}
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, "c", "d2")
 	head, err := readTreeFile(tree, normalizeTreePath(streamPath)+"/HEAD")
@@ -192,7 +192,7 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 }
 
 // TestAcquireRepoNamesAMissingRepositoryOnce: acquireRepo wrapped the error of
-// openStableRepo in the prefix that error already had, so every read and
+// objstore.OpenStableRepo in the prefix that error already had, so every read and
 // write on a path that is not a repository said "open git repo: open git
 // repo: repository does not exist".
 func TestAcquireRepoNamesAMissingRepositoryOnce(t *testing.T) {

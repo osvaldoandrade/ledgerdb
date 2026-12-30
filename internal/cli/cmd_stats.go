@@ -1,9 +1,9 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"strconv"
 	"time"
 
@@ -146,90 +146,95 @@ func toStatsOutput(result statsapp.Result) statsOutput {
 // asJSON, else four sections, Repo, Storage, Collections (a table) and
 // Replication, each a title and its lines indented by two spaces.
 //
-// Errors: the writer's; no line is written after the first error.
+// Guarantees: the text is buffered, so it reaches the stream in one write
+// per 4096 bytes, not one per line, however many collections it lists.
+// Errors: the writer's.
 // Concurrency: see RootOptions.
 //
-// Time: O(c) | Space: O(c) with asJSON, O(1) without, where c is the number
-// of collections.
+// Time: O(c) | Space: O(c), where c is the number of collections.
 func writeStatsResult(cmd *cobra.Command, result statsapp.Result, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
 		return writeJSON(out, toStatsOutput(result))
 	}
+	buffered := bufio.NewWriter(out)
+	w := lineWriter{out: buffered, ui: newRenderer(out, false)}
+	w.section("Repo", statsRepoRows(w.ui, result))
+	w.section("Storage", statsStorageRows(result))
+	w.statsCollections(result.Collections)
+	// Replication is always printed: the use case counts against origin's
+	// main also when there is none (statsapp.Result.HasRemote is always
+	// true).
+	w.section("Replication", [][2]string{
+		{"  Ahead origin/main", strconv.Itoa(result.Ahead)},
+		{"  Behind origin/main", strconv.Itoa(result.Behind)},
+	})
+	// The buffer keeps the first error of the stream, and Flush returns it.
+	return buffered.Flush()
+}
 
-	ui := newRenderer(out, false)
-	repo := make([][2]string, 0, 5)
-	repo = append(repo, [2]string{"  Path", result.RepoPath})
+// section adds a section of a text report: its title in the accent style,
+// then its rows (rows).
+//
+// Time: O(r) | Space: O(1), where r is the length of the rows.
+func (w *lineWriter) section(title string, rows [][2]string) {
+	w.line(w.ui.accent(title))
+	w.rows(rows)
+}
+
+// statsRepoRows returns the rows of the Repo section: the path, the
+// manifest (its layout, history mode and version, or "(missing)"), and the
+// head once the repository has a commit.
+//
+// Concurrency: pure; safe from any goroutine.
+func statsRepoRows(ui renderer, result statsapp.Result) [][2]string {
+	rows := make([][2]string, 0, 5)
+	rows = append(rows, [2]string{"  Path", result.RepoPath})
 	if result.HasManifest {
-		repo = append(repo,
+		rows = append(rows,
 			[2]string{"  Layout", string(result.Manifest.StreamLayout)},
 			[2]string{"  History", string(result.Manifest.HistoryMode)},
 			[2]string{"  Version", strconv.Itoa(result.Manifest.Version)})
 	} else {
-		repo = append(repo, [2]string{"  Manifest", ui.dim("(missing)")})
+		rows = append(rows, [2]string{"  Manifest", ui.dim("(missing)")})
 	}
 	if result.HasHead {
-		repo = append(repo, [2]string{"  Head", result.HeadHash})
+		rows = append(rows, [2]string{"  Head", result.HeadHash})
 	}
-	if err := writeStatsSection(out, ui, "Repo", repo); err != nil {
-		return err
-	}
-	storage := make([][2]string, 0, 4)
-	storage = append(storage,
+	return rows
+}
+
+// statsStorageRows returns the rows of the Storage section: the size on
+// disk, the loose objects, the packs and, when there is one, their size.
+//
+// Concurrency: pure; safe from any goroutine.
+func statsStorageRows(result statsapp.Result) [][2]string {
+	rows := make([][2]string, 0, 4)
+	rows = append(rows,
 		[2]string{"  Size On Disk", humanBytes(result.DiskBytes)},
 		[2]string{"  Loose Objects", strconv.FormatInt(result.CountObjects.LooseObjects, 10)},
 		[2]string{"  Pack Count", strconv.FormatInt(result.CountObjects.PackCount, 10)})
 	if result.CountObjects.SizePackKB > 0 {
-		storage = append(storage, [2]string{"  Pack Size", humanBytes(result.CountObjects.SizePackKB * 1024)})
+		rows = append(rows, [2]string{"  Pack Size", humanBytes(result.CountObjects.SizePackKB * 1024)})
 	}
-	if err := writeStatsSection(out, ui, "Storage", storage); err != nil {
-		return err
-	}
-
-	if _, err := fmt.Fprintln(out, ui.accent("Collections")); err != nil {
-		return err
-	}
-	if len(result.Collections) == 0 {
-		if _, err := fmt.Fprintln(out, "  "+ui.dim("(none)")); err != nil {
-			return err
-		}
-	} else {
-		if _, err := fmt.Fprintln(out, ui.dim(fmt.Sprintf("  %-24s %-10s %-12s %-12s %s", "Name", "Docs", "Avg Chain", "Max Chain", "Last Tx"))); err != nil {
-			return err
-		}
-		for _, col := range result.Collections {
-			if _, err := fmt.Fprintf(out, "  %-24s %-10d %-12.2f %-12d %s\n",
-				col.Name, col.DocCount, col.AvgChainDepth, col.MaxChainDepth, formatTimestamp(col.LastTimestamp)); err != nil {
-				return err
-			}
-		}
-	}
-
-	if !result.HasRemote {
-		if _, err := fmt.Fprintln(out, ui.accent("Replication")); err != nil {
-			return err
-		}
-		_, err := fmt.Fprintln(out, "  "+ui.dim("(no origin/main)"))
-		return err
-	}
-	return writeStatsSection(out, ui, "Replication", [][2]string{
-		{"  Ahead origin/main", strconv.Itoa(result.Ahead)},
-		{"  Behind origin/main", strconv.Itoa(result.Behind)},
-	})
+	return rows
 }
 
-// writeStatsSection writes a section of the stats text: its title in the
-// accent style, then its rows (writeRows).
+// statsCollections adds the Collections section: its title, then "(none)"
+// or a table with one line per collection under a dimmed header.
 //
-// Errors: the writer's; no line is written after the first error.
-// Concurrency: as safe as out.
-//
-// Time: O(r) | Space: O(1), where r is the length of the rows.
-func writeStatsSection(out io.Writer, ui renderer, title string, rows [][2]string) error {
-	if _, err := fmt.Fprintln(out, ui.accent(title)); err != nil {
-		return err
+// Time: O(c) | Space: O(1), where c is the number of collections.
+func (w *lineWriter) statsCollections(collections []statsapp.CollectionStat) {
+	w.line(w.ui.accent("Collections"))
+	if len(collections) == 0 {
+		w.line("  " + w.ui.dim("(none)"))
+		return
 	}
-	return writeRows(out, ui, rows)
+	w.line(w.ui.dim(fmt.Sprintf("  %-24s %-10s %-12s %-12s %s", "Name", "Docs", "Avg Chain", "Max Chain", "Last Tx")))
+	for _, col := range collections {
+		w.printf("  %-24s %-10d %-12.2f %-12d %s\n",
+			col.Name, col.DocCount, col.AvgChainDepth, col.MaxChainDepth, formatTimestamp(col.LastTimestamp))
+	}
 }
 
 // formatTimestamp returns a time in Unix nanoseconds as UTC to the second

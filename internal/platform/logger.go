@@ -18,27 +18,24 @@ const (
 	LogFormatJSON LogFormat = "json"
 )
 
-// ConfigureLogger returns a logger that writes records of levelValue and
-// above to out, in formatValue, and installs it as the default logger of the
-// process (slog.SetDefault).
+// NewLogHandler returns the handler of a logger that writes records of
+// levelValue and above to out, in formatValue. It installs nothing: the
+// process keeps its default logger. The requests of a resident process and
+// the lines of a REPL get their logger this way (slog.New of the handler),
+// so that none of them replaces the logger of the process it runs in.
 //
 // Guarantees: records carry the keys time, level and msg first, then their
-// attributes, without the source location. On an error nothing is installed
-// and the default logger stays as it was.
+// attributes, without the source location.
 // Errors: ParseLogLevel's, then ParseLogFormat's, as they are: the level is
 // checked first.
-// Concurrency: safe from any goroutine; the default logger is the process's,
-// so the last call wins.
-// Why it still installs the default: the CLI passes the logger it gets to
-// what logs (serve), but the default stays read. slog.SetDefault also makes
-// the standard log package write through the logger, at level info, and
-// net/http (the server errors of the metrics endpoint of `index watch`) and
-// golang.org/x/crypto/ssh (its debug output) log there; without it their
-// lines would bypass --log-level and --log-format. A characterization test
-// pins it.
+// Concurrency: pure but for out, which the handler writes to under a lock of
+// its own; safe from any goroutine.
+// Why the handler and not the logger: the composition root hands it to the
+// CLI through a method, and a method that named *slog.Logger would make the
+// linker keep every exported method of that type in every binary.
 //
 // Time: O(1) | Space: O(1).
-func ConfigureLogger(levelValue, formatValue string, out io.Writer) (*slog.Logger, error) {
+func NewLogHandler(levelValue, formatValue string, out io.Writer) (slog.Handler, error) {
 	level, err := ParseLogLevel(levelValue)
 	if err != nil {
 		return nil, err
@@ -47,13 +44,38 @@ func ConfigureLogger(levelValue, formatValue string, out io.Writer) (*slog.Logge
 	if err != nil {
 		return nil, err
 	}
-
 	handlerOpts := &slog.HandlerOptions{Level: level}
-	var handler slog.Handler
 	if format == LogFormatJSON {
-		handler = slog.NewJSONHandler(out, handlerOpts)
-	} else {
-		handler = slog.NewTextHandler(out, handlerOpts)
+		return slog.NewJSONHandler(out, handlerOpts), nil
+	}
+	return slog.NewTextHandler(out, handlerOpts), nil
+}
+
+// ConfigureLogger returns the logger of NewLogHandler, installed as the
+// default logger of the process (slog.SetDefault): what a process does
+// once, for the invocation it was started for.
+//
+// Guarantees: NewLogHandler's. On an error nothing is installed and the
+// default logger stays as it was.
+// Errors: NewLogHandler's.
+// Concurrency: safe from any goroutine; the default logger is the process's,
+// so the last call wins.
+// Why the default is installed at all: the code that logs through a logger
+// it was handed (serve) does not need it, but the default stays read.
+// slog.SetDefault also makes the standard log package write through the
+// logger, at level info, and net/http (the server errors of the metrics
+// endpoint of `index watch`), golang.org/x/crypto/ssh (its debug output)
+// and the hook of a failed pack compaction log there; without it their
+// lines would bypass --log-level and --log-format. A characterization test
+// pins it. The CLI does the same with the handler its composition root
+// hands it (RootOptions.logging of internal/cli), so no code of the module
+// calls this function but its tests, which pin that effect here.
+//
+// Time: O(1) | Space: O(1).
+func ConfigureLogger(levelValue, formatValue string, out io.Writer) (*slog.Logger, error) {
+	handler, err := NewLogHandler(levelValue, formatValue, out)
+	if err != nil {
+		return nil, err
 	}
 	logger := slog.New(handler)
 	slog.SetDefault(logger)

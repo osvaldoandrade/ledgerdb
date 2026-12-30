@@ -1,20 +1,28 @@
 // Package platform holds the driven adapters that serve the whole process
-// rather than one use case: RealClock, the clock behind the Clock ports of
-// the use cases, and the logger (ConfigureLogger, with ParseLogLevel and
-// ParseLogFormat for --log-level and --log-format), which the CLI configures
-// before a command runs.
+// rather than one use case: RealClock and MonotonicClock, the clocks behind
+// the Clock ports of the use cases; the logger (NewLogHandler and
+// ConfigureLogger, with ParseLogLevel and ParseLogFormat for --log-level and
+// --log-format), which the composition root of the CLI hands to its
+// commands; and the file primitives the adapters that write files share
+// (atomicfile.go): WriteFileAtomic and OverwriteFilesAtomic, which replace a
+// file, or several, by rename, SyncDir, and Persist, which says at which
+// moments such a write flushes.
 //
 // Invariants: the package keeps no state of its own. Its one effect on the
 // process is ConfigureLogger's: the logger it builds becomes log/slog's
 // default, and the standard log package writes through it, so code that
-// logs through either follows the flags. The characterization tests pin the
-// flag values, the error texts, the shape of a log line and that effect.
+// logs through either follows the flags; NewLogHandler builds the handler of
+// the same logger and installs nothing. The characterization tests pin the flag values, the
+// error texts, the shape of a log line and that effect. A file is written
+// and flushed only as the Persist its caller hands over says.
 //
-// Concurrency: RealClock is safe for concurrent use. ConfigureLogger
+// Concurrency: the clocks are safe for concurrent use. ConfigureLogger
 // replaces process-wide defaults, so it belongs at start-up, before the
-// goroutines that log.
+// goroutines that log. The file primitives share no state; two writers of
+// one file are serialized by their callers.
 //
-// Why apart from internal/infra: the layer rules let the CLI, a driving
-// adapter, import this package for its logger, and no package of
-// internal/infra.
+// Why apart from internal/infra: what is here belongs to no adapter of one
+// port. The composition roots hand the clock and the logger to whoever asks
+// for them, and the git adapter and the backup adapter write their files
+// with the same primitives without importing each other.
 package platform

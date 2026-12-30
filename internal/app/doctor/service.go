@@ -75,16 +75,17 @@ const (
 	// lock is held for long periods) or maintenance never ran.
 	PacksWarn     = 64
 	PacksCritical = 256
-	// StaleLockAge matches the age after which ledgerdb writers reclaim an
-	// abandoned ref lock: git holds ref locks for milliseconds.
-	StaleLockAge = 30 * time.Second
+	// StaleLockAge is the age after which ledgerdb writers reclaim an
+	// abandoned ref lock (domain.StaleRefLockAge, the one value both read):
+	// git holds ref locks for milliseconds.
+	StaleLockAge = domain.StaleRefLockAge
 	// SidecarLagWalkLimit bounds the commits walked to measure sidecar lag.
 	SidecarLagWalkLimit = 100000
 )
 
 // RemoteTrackingRef is the ref refs/heads/main is compared with, and the one
-// a report names when the inspector names none.
-const RemoteTrackingRef = "refs/remotes/origin/main"
+// a report names when the inspector names none: domain.RemoteMainRef.
+const RemoteTrackingRef = domain.RemoteMainRef
 
 // Remedy names what an operator can do about a check, as a code a program
 // can act on without reading the message. The message of the check ends

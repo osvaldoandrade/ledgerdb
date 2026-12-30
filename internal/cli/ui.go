@@ -108,6 +108,48 @@ func (r renderer) accent(value string) string { return r.wrap(ansiBold+ansiMagen
 // dim styles a secondary detail: dim.
 func (r renderer) dim(value string) string { return r.wrap(ansiDim, value) }
 
+// wordStyles is the one table of the words the text output styles by what
+// they say: the status of a doctor check ("ok", "warn", "critical"), of a
+// maintenance run and of each of its steps ("ok", "failed", "skipped"), and
+// the operation of a transaction ("put", "patch", "merge", "delete"). The
+// words are those of doctorapp.Status, domain.MaintenanceOK and
+// MaintenanceFailed, maintenanceapp.StepOK, StepSkipped and StepFailed, and
+// domain.TxOp.String.
+//
+// Invariants: never written. An array of constants and method expressions,
+// so the linker lays it out and nothing runs for it at start-up.
+var wordStyles = [...]struct {
+	word  string
+	style func(renderer, string) string
+}{
+	{"ok", renderer.ok},
+	{"warn", renderer.warn},
+	{"critical", renderer.err},
+	{"failed", renderer.err},
+	{"skipped", renderer.dim},
+	{"put", renderer.ok},
+	{"patch", renderer.warn},
+	{"merge", renderer.accent},
+	{"delete", renderer.err},
+}
+
+// styled returns text in the style wordStyles gives word, or in fallback for
+// a word the table does not have. text is what is printed for word: the
+// word itself, or the word padded to its column, so that the padding is
+// counted before the escape sequences are added and the columns of a
+// terminal stay aligned.
+//
+// Time: O(w + n) | Space: O(n) with colour on, where w is the number of
+// words of the table and n is len(text).
+func (r renderer) styled(word, text string, fallback func(renderer, string) string) string {
+	for _, s := range wordStyles {
+		if s.word == word {
+			return s.style(r, text)
+		}
+	}
+	return fallback(r, text)
+}
+
 // bar returns a progress bar of width cells between brackets ("[===---]"),
 // the share ratio of them filled with "=", rounded to the nearest cell, and
 // the rest with "-". ratio is clamped to [0, 1]; a width of 0 or less draws

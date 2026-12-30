@@ -158,6 +158,14 @@ const testHelpers = "internal/testutil"
 // at link time, which `ledgerdb version` and --version print.
 const cliLeaf = "internal/buildinfo"
 
+// cliRoots are the only composition roots that may import the CLI: the one
+// that implements its dependencies, and the entry that hands them to it. The
+// SDK and the constructors it shares with the CLI's root (internal/wire/core)
+// may not: the CLI links cobra, which no program that embeds the SDK may
+// carry, and an import of the CLI would be the shortest way to it. Each
+// entry is that package alone, not the packages below it. Read-only.
+var cliRoots = []string{"internal/wire", "pkg/ledgerdb"}
+
 // violation returns why pkg (in ring from) may not import imp, or "" when it
 // may. imp is a full import path; pkg is relative to the module.
 //
@@ -196,7 +204,7 @@ func violation(pkg string, from ring, imp string) string {
 		switch {
 		case own && to == leaf && rel != cliLeaf:
 			return "the CLI imports no leaf package but " + cliLeaf
-		case own && to != domain && to != usecase && to != leaf && rel != "internal/platform":
+		case own && to != domain && to != usecase && to != leaf:
 			return "the CLI names no adapter and no composition root"
 		case !own && !isStd(imp) && !hasPrefixIn(imp, driverModules):
 			return "the CLI imports no module but its command-line framework"
@@ -204,8 +212,11 @@ func violation(pkg string, from ring, imp string) string {
 			return "the CLI opens no database"
 		}
 	case root:
-		if own && to == root && !rootEdges[[2]string{pkg, rel}] {
+		switch {
+		case own && to == root && !rootEdges[[2]string{pkg, rel}]:
 			return "composition roots do not import each other"
+		case own && to == driver && !slices.Contains(cliRoots, pkg):
+			return "only the CLI's own roots import the CLI"
 		}
 	case leaf:
 		if own {
@@ -596,7 +607,7 @@ func TestViolationRules(t *testing.T) {
 		{"internal/infra/sqliteindex", module + "internal/wire/core", true},   // an adapter names no root
 		{"internal/infra/sqliteindex", module + "pkg/ledgerdbsdk", true},      // nor the SDK that reads through it
 		{"internal/cli", module + "internal/app/doc", false},
-		{"internal/cli", module + "internal/platform", false},
+		{"internal/cli", module + "internal/platform", true}, // the logger comes through the Logging family
 		{"internal/cli", module + "internal/buildinfo", false},
 		{"internal/cli", module + "internal/thirdparty/jsonschema", true},
 		{"internal/cli", "github.com/spf13/cobra", false},
@@ -620,6 +631,12 @@ func TestViolationRules(t *testing.T) {
 		{"pkg/ledgerdbsdk", module + "internal/wire", true},
 		{"pkg/ledgerdbsdk", module + "pkg/ledgerdb", true},
 		{"cmd/ledgerdb", module + "pkg/ledgerdb", false},
+		{"internal/wire", module + "internal/cli", false},     // the root that implements the CLI's dependencies
+		{"pkg/ledgerdb", module + "internal/cli", false},      // the entry that hands them to it
+		{"pkg/ledgerdbsdk", module + "internal/cli", true},    // the SDK links no CLI
+		{"internal/wire/core", module + "internal/cli", true}, // nor do the constructors it shares
+		{"cmd/ledgerdb", module + "internal/cli", true},       // the binary goes through the entry
+		{"internal/wire", module + "internal/platform", false},
 		{"internal/buildinfo", module + "internal/domain", true},
 		{"internal/app/doc", module + testHelpers + "/apirender", true},
 		{"pkg/ledgerdbsdk", module + testHelpers + "/apirender", true},

@@ -71,7 +71,7 @@ func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	t.Helper()
 	ctx := context.Background()
 	a := filepath.Join(t.TempDir(), "a")
-	store := process().Git.NewStore(a, gitrepo.StoreOptions{})
+	store := process().Git.NewStore(a, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed})
 	if err := store.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func sdkSyncRepos(t *testing.T, remote string) (string, string) {
 	if err := process().Git.Clone(ctx, remote, b); err != nil {
 		t.Fatal(err)
 	}
-	sdkSyncManifest(t, process().Git.NewStore(b, gitrepo.StoreOptions{}))
+	sdkSyncManifest(t, process().Git.NewStore(b, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed}))
 	return a, b
 }
 
@@ -210,5 +210,110 @@ func TestClientSyncConflictErrorAndResolution(t *testing.T) {
 	}
 	if got := sdkSyncDoc(t, clientB, "other"); got != "x" {
 		t.Fatalf("other on b = %q", got)
+	}
+}
+
+// TestAutoSyncWriteReturnsItsResultWhenTheSyncFails checks what a caller
+// learns of a write that is committed while the sync after it failed: the
+// result of the write comes back with the error, so the caller knows which
+// commit and which transaction it now holds locally and does not write
+// again. The error is still the conflict of the sync, text and all. The
+// result used to be the zero PutResult, which left a caller unable to tell
+// a write that was committed from one that never happened.
+func TestAutoSyncWriteReturnsItsResultWhenTheSyncFails(t *testing.T) {
+	remote := sdkSyncRemote(t)
+	ctx := context.Background()
+	a, b := sdkSyncRepos(t, remote)
+	clientB := sdkSyncClient(t, b, true)
+	localA := sdkSyncClient(t, a, false)
+	autoA := sdkSyncClient(t, a, true)
+
+	if _, err := clientB.PutJSON(ctx, "users", "seed", map[string]any{"v": "remote"}); err != nil {
+		t.Fatalf("b put: %v", err)
+	}
+	if _, err := localA.PutJSON(ctx, "users", "seed", map[string]any{"v": "local"}); err != nil {
+		t.Fatalf("a local put: %v", err)
+	}
+
+	result, err := autoA.PutJSON(ctx, "users", "other", map[string]any{"v": "x"})
+	var conflict *SyncConflictError
+	if !errors.Is(err, ErrSyncConflict) || !errors.Is(err, domain.ErrSyncConflict) || !errors.As(err, &conflict) {
+		t.Fatalf("autosync write whose sync conflicts: %v; want the conflict of the sync", err)
+	}
+	if want := "ledgerdb-sdk: sync conflict: 1 document(s) changed both locally and remotely (users/seed); local commits preserved at " +
+		conflict.Ref + "; resolve with `ledgerdb sync --on-conflict theirs|ours`"; err.Error() != want {
+		t.Fatalf("error text %q, want %q", err.Error(), want)
+	}
+	if result.CommitHash == "" || result.TxHash == "" || result.TxID == "" {
+		t.Fatalf("result of a committed write whose sync failed = %+v; want its commit, tx hash and tx id", result)
+	}
+	// The result names what the repository now holds.
+	doc, err := localA.Get(ctx, "users", "other")
+	if err != nil || doc.TxID != result.TxID || doc.TxHash != result.TxHash {
+		t.Fatalf("the document the write committed: %+v, %v; want the transaction %s the result names", doc, err, result.TxID)
+	}
+	if head := sdkMainHead(t, a); head != result.CommitHash {
+		t.Fatalf("local main = %s, want the commit %s the result names", head, result.CommitHash)
+	}
+
+	// A write that fails before it commits still returns nothing.
+	result, err = autoA.Patch(ctx, "users", "missing", []byte(`[{"op":"add","path":"/a","value":1}]`))
+	if !errors.Is(err, ErrNotFound) || result != (PutResult{}) {
+		t.Fatalf("a write that failed = %+v, %v; want ErrNotFound and the zero result", result, err)
+	}
+}
+
+// sdkMainHead returns the commit refs/heads/main of the repository at repo
+// points to, and fails the test when the ref does not resolve.
+//
+// Time: O(1) | Space: O(1): one repository opened, one ref read.
+func sdkMainHead(t *testing.T, repo string) string {
+	t.Helper()
+	r, err := git.PlainOpen(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := r.Reference(plumbing.ReferenceName("refs/heads/main"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref.Hash().String()
+}
+
+// TestPushRejectedMatchesErrSyncConflict checks the error of a Push origin
+// refuses because it is ahead: it matches ErrSyncConflict, the sentinel a
+// Sync of the same repository reports its conflicts with, where a caller
+// could only compare its text before, and it still reads "remote ahead;
+// sync required" and matches what it matched.
+func TestPushRejectedMatchesErrSyncConflict(t *testing.T) {
+	remote := sdkSyncRemote(t)
+	ctx := context.Background()
+	a, b := sdkSyncRepos(t, remote)
+	clientB := sdkSyncClient(t, b, true)
+	localA := sdkSyncClient(t, a, false)
+
+	if err := localA.Push(ctx); err != nil {
+		t.Fatalf("Push with nothing to push: %v", err)
+	}
+	if _, err := clientB.PutJSON(ctx, "users", "bob", map[string]any{"v": "b"}); err != nil {
+		t.Fatalf("b put: %v", err)
+	}
+	if _, err := localA.PutJSON(ctx, "users", "alice", map[string]any{"v": "a"}); err != nil {
+		t.Fatalf("a local put: %v", err)
+	}
+	err := localA.Push(ctx)
+	if !errors.Is(err, ErrSyncConflict) {
+		t.Fatalf("Push when origin is ahead: %v; want an error that matches ErrSyncConflict", err)
+	}
+	if !errors.Is(err, domain.ErrSyncConflict) || err.Error() != "remote ahead; sync required" {
+		t.Fatalf("Push when origin is ahead: %q; want the text and the domain error it always had", err)
+	}
+	var conflict *SyncConflictError
+	if errors.As(err, &conflict) {
+		t.Fatalf("a rejected push names no documents, got %+v", conflict)
+	}
+	// Sync integrates, as the error says.
+	if result, err := localA.Sync(ctx, SyncOptions{}); err != nil || !result.Pushed || result.Replayed != 1 {
+		t.Fatalf("Sync after the rejected push = %+v, %v", result, err)
 	}
 }

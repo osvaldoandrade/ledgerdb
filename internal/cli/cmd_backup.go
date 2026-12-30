@@ -23,9 +23,10 @@ type Backuper interface {
 // it holds (writeBackupResult).
 //
 // Errors: a usage error (exit 2) for one of --include-sidecar and
-// --sidecar-path without the other; those of the backup, exit 1 unless a
-// sentinel of errorClasses names them (drapp.ErrSidecarPathRequired,
-// exit 2). A failed backup leaves no partial archive.
+// --sidecar-path without the other (requireFlags); those of the backup,
+// exit 1 unless a sentinel of errorClasses names them
+// (drapp.ErrSidecarPathRequired, exit 2). A failed backup leaves no partial
+// archive.
 // Concurrency: see RootOptions.
 //
 // Time: O(1) | Space: O(1) for the command, plus the backup.
@@ -47,7 +48,8 @@ at --sidecar-path, taken safely while the index is in use. Restore never
 restores it: the index is rebuilt with "ledgerdb index sync".
 
 Check an archive with "ledgerdb backup verify <file>".`,
-		Args: noArgs,
+		Args:    noArgs,
+		PreRunE: requireFlags,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Recovery.BackupService(opts.Config)
 			var result drapp.BackupResult
@@ -126,9 +128,9 @@ func writeBackupResult(cmd *cobra.Command, result drapp.BackupResult, asJSON boo
 // deep verify, exit 4, after the report is printed; the other errors of the
 // verify, exit 1.
 // Concurrency: see RootOptions.
-// Why its own pre-run: archives live outside any repository, so the command
-// must not load db.yaml from --repo as the root's pre-run does; it only
-// configures logging.
+// Why its own pre-run (logging): archives live outside any repository, so
+// the command must not load db.yaml from --repo as the root's pre-run does;
+// it only configures logging.
 //
 // Time: O(i) | Space: O(i) for the command, where i is the number of issues
 // found, plus the verify.
@@ -142,10 +144,8 @@ Every hash recorded in backup.json is checked, the archive is restored into a
 temporary directory, "integrity verify --deep" runs on the result and the
 temporary copy is removed. Exits non-zero when the archive is invalid (exit 2)
 or the restored repository fails verification (exit 4).`,
-		Args: cobra.ExactArgs(1),
-		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			return configureLogger(cmd, opts)
-		},
+		Args:              oneArg,
+		PersistentPreRunE: opts.logging,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Recovery.RestoreService(opts.Config)
 			var result drapp.BackupVerifyResult
@@ -221,10 +221,10 @@ func writeBackupVerifyResult(cmd *cobra.Command, result drapp.BackupVerifyResult
 		})
 	}
 
-	ui := newRenderer(out, false)
-	status := ui.ok("OK")
+	w := newLineWriter(out)
+	status := w.ui.ok("OK")
 	if !result.Valid {
-		status = ui.err("FAILED")
+		status = w.ui.err("FAILED")
 	}
 	rows := make([][2]string, 0, 6)
 	rows = append(rows,
@@ -237,9 +237,7 @@ func writeBackupVerifyResult(cmd *cobra.Command, result drapp.BackupVerifyResult
 	if result.LedgerDBVersion != "" {
 		rows = append(rows, [2]string{"Written By", "ledgerdb " + result.LedgerDBVersion})
 	}
-	rows = append(rows, [2]string{"Integrity", fmt.Sprintf("%d/%d streams valid", result.IntegrityValid, result.Streams)})
-	if err := writeRows(out, ui, rows); err != nil {
-		return err
-	}
-	return writeIssues(out, renderer{}, result.Issues)
+	w.rows(append(rows, [2]string{"Integrity", fmt.Sprintf("%d/%d streams valid", result.IntegrityValid, result.Streams)}))
+	w.issues(renderer{}, result.Issues)
+	return w.end()
 }

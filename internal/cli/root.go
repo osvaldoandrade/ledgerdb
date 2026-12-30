@@ -11,6 +11,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // RootOptions is the state one command tree shares between its commands: the
@@ -18,16 +19,16 @@ import (
 // the invocation, and the logger its pre-run configured. Every command reads
 // it through the pointer its constructor received.
 //
-// Invariants: newRootCmd makes one per tree and sets deps, which never
-// changes; Config is final once the pre-run of the command that runs
+// Invariants: newTree makes one per tree and sets deps and process, which
+// never change; Config is final once the pre-run of the command that runs
 // returned; log is nil until a pre-run configured logging.
 // Concurrency: a tree runs one command at a time, from one goroutine, which
 // owns its options.
 // Why RepoFlag apart from Config.RepoPath: the use cases work on the path
 // the pre-run resolved, while what derives from the flag as the user wrote
-// it keeps the flag: the advice of a damaged db.yaml, the --repo the REPL
-// passes to its lines and shows in its prompt, the default sidecar of query
-// explain, and serve, which resolves its own.
+// it keeps the flag: the advice of a damaged db.yaml, the prompt of the
+// REPL, the default sidecar of query explain, and serve, which resolves its
+// own.
 type RootOptions struct {
 	RepoFlag   string // --repo as given: the repository, "." by default
 	JSONOutput bool   // --json: JSON on stdout, and errors as JSON on stderr
@@ -41,35 +42,56 @@ type RootOptions struct {
 
 	deps Deps         // the dependencies of the invocation
 	log  *slog.Logger // the logger configure set up
+	// process says that the tree is the one of the invocation the process
+	// was started for (invocation.Process): its logger becomes the default
+	// logger of the process.
+	process bool
+	// marks holds, by role, the annotations the constructors give the
+	// commands serve treats apart (serveMarks): nil maps, and so no
+	// annotation, in every tree but those of the requests of serve.
+	marks serveMarks
 }
 
-// commandEntry is one command of the CLI below the root: the name of its
-// parent ("" for the root) and the constructor that builds it on the options
-// of its tree.
-type commandEntry struct {
-	parent string
-	build  func(*RootOptions) *cobra.Command
+// commandNode is one command of the CLI in the table of newTree: the
+// constructor that builds it on the options of its tree, and the commands
+// below it.
+type commandNode struct {
+	build func(*RootOptions) *cobra.Command
+	sub   []commandNode
 }
 
-// newRootCmd builds the command tree of one invocation on deps: the root
+// newRootCmd builds a command tree on deps that is neither the tree of the
+// invocation of a process nor the tree of a request of serve (newTree): the
+// tree of a test, or of the CLI reference (CommandTree).
+//
+// Time: O(c) | Space: O(c), where c is the number of commands and flags.
+func newRootCmd(deps Deps) *cobra.Command {
+	return newTree(deps, false, serveMarks{})
+}
+
+// newTree builds the command tree of one invocation on deps: the root
 // command with the global flags, whose defaults come from the LEDGERDB_*
 // variables, and below it every command of the table. The root's pre-run
 // (preRun) configures logging, resolves --repo and loads its manifest into
-// the Config of the tree.
+// the Config of the tree. process says that the invocation is the one the
+// process was started for (invocation.Process), and marks are the
+// annotations its constructors give the commands serve treats apart
+// (invocation.Marks).
 //
 // Guarantees: building calls no member of deps; every flag error of any
 // command is a usage error (exit 2); the environment is read now, so --help
 // shows the defaults every command of the tree gets.
 // Concurrency: the tree belongs to the goroutine that runs it.
-// Why a table: it is the one place that lists the whole CLI. The order of the
-// entries is the order cobra adds the commands in, which decides the order
-// of "Did you mean this?" suggestions (help lists commands sorted by name).
+// Why a table: it is the one place that lists the whole CLI, each group
+// with its commands below it. The order of the entries of a level is the
+// order cobra adds the commands in, which decides the order of "Did you mean
+// this?" suggestions (help lists commands sorted by name).
 // Why not a package-level table: it would name the constructors of repl and
 // serve, which build trees through this function, which reads the table; Go
 // rejects that as an initialization cycle.
 //
 // Time: O(c) | Space: O(c), where c is the number of commands and flags.
-func newRootCmd(deps Deps) *cobra.Command {
+func newTree(deps Deps, process bool, marks serveMarks) *cobra.Command {
 	opts := &RootOptions{
 		LogLevel:  envDefault("LEDGERDB_LOG_LEVEL", "info"),
 		LogFormat: envDefault("LEDGERDB_LOG_FORMAT", "text"),
@@ -81,7 +103,9 @@ func newRootCmd(deps Deps) *cobra.Command {
 			HistoryMode:  domain.HistoryModeAppend,
 			Durability:   domain.Durability(envDefault("LEDGERDB_DURABILITY", "full")),
 		},
-		deps: deps,
+		deps:    deps,
+		process: process,
+		marks:   marks,
 	}
 	cmd := &cobra.Command{
 		Use:               "ledgerdb",
@@ -104,74 +128,89 @@ func newRootCmd(deps Deps) *cobra.Command {
 	flags.StringVar((*string)(&opts.Durability), "durability", string(opts.Durability), "Write durability: full (every acknowledged write survives a power loss), ordered (never corrupts; a power loss may lose the last writes), relaxed (bulk imports)")
 	cmd.SetVersionTemplate("{{.Version}}\n")
 
-	attachCommands(cmd, opts, []commandEntry{
-		{"", newCloneCmd},
-		{"", newInitCmd},
-		{"", newStatusCmd},
-		{"", newPushCmd},
-		{"", newCollectionCmd},
-		{"", newSchemaCmd},
-		{"", newMigrateCmd},
-		{"", newDocCmd},
-		{"", newIndexCmd},
-		{"", newInspectCmd},
-		{"", newMaintenanceCmd},
-		{"", newIntegrityCmd},
-		{"", newStatsCmd},
-		{"", newDiffCmd},
-		{"", newBackupCmd},
-		{"", newRestoreCmd},
-		{"", newTruncateCmd},
-		{"", newQueryCmd},
-		{"", newReplCmd},
-		{"", newDoctorCmd},
-		{"", newRepairCmd},
-		{"", newServeCmd},
-		{"", newSyncCmd},
-		{"", newVersionCmd},
-		{"collection", newCollectionApplyCmd},
-		{"schema", newSchemaScaffoldCmd},
-		{"migrate", newMigrateApplyCmd},
-		{"migrate", newMigrateStatusCmd},
-		{"doc", newDocPutCmd},
-		{"doc", newDocGetCmd},
-		{"doc", newDocPatchCmd},
-		{"doc", newDocDeleteCmd},
-		{"doc", newDocRevertCmd},
-		{"doc", newDocLogCmd},
-		{"index", newIndexSyncCmd},
-		{"index", newIndexWatchCmd},
-		{"inspect", newInspectBlobCmd},
-		{"maintenance", newMaintenanceGCCmd},
-		{"maintenance", newMaintenanceSnapshotCmd},
-		{"maintenance", newMaintenanceRunCmd},
-		{"integrity", newIntegrityVerifyCmd},
-		{"backup", newBackupVerifyCmd},
-		{"query", newQueryExplainCmd},
-		{"repair", newRepairManifestCmd},
+	addCommands(cmd, opts, []commandNode{
+		{build: newCloneCmd},
+		{build: newInitCmd},
+		{build: newStatusCmd},
+		{build: newPushCmd},
+		{newCollectionCmd, []commandNode{{build: newCollectionApplyCmd}}},
+		{newSchemaCmd, []commandNode{{build: newSchemaScaffoldCmd}}},
+		{newMigrateCmd, []commandNode{{build: newMigrateApplyCmd}, {build: newMigrateStatusCmd}}},
+		{newDocCmd, []commandNode{
+			{build: newDocPutCmd},
+			{build: newDocGetCmd},
+			{build: newDocPatchCmd},
+			{build: newDocDeleteCmd},
+			{build: newDocRevertCmd},
+			{build: newDocLogCmd},
+		}},
+		{newIndexCmd, []commandNode{{build: newIndexSyncCmd}, {build: newIndexWatchCmd}}},
+		{newInspectCmd, []commandNode{{build: newInspectBlobCmd}}},
+		{newMaintenanceCmd, []commandNode{
+			{build: newMaintenanceGCCmd},
+			{build: newMaintenanceSnapshotCmd},
+			{build: newMaintenanceRunCmd},
+		}},
+		{newIntegrityCmd, []commandNode{{build: newIntegrityVerifyCmd}}},
+		{build: newStatsCmd},
+		{build: newDiffCmd},
+		{newBackupCmd, []commandNode{{build: newBackupVerifyCmd}}},
+		{build: newRestoreCmd},
+		{build: newTruncateCmd},
+		{newQueryCmd, []commandNode{{build: newQueryExplainCmd}}},
+		{build: newReplCmd},
+		{build: newDoctorCmd},
+		{newRepairCmd, []commandNode{{build: newRepairManifestCmd}}},
+		{build: newServeCmd},
+		{build: newSyncCmd},
+		{build: newVersionCmd},
 	})
 	// Flag errors of every subcommand become validation errors (exit 2).
 	cmd.SetFlagErrorFunc(markUsageError)
 	return cmd
 }
 
+// addCommands builds every command of nodes on opts, with the commands
+// below each one, and adds them to parent in the order of nodes.
+//
+// Guarantees: each command lists its children in table order.
+// Why a command gets its children before it goes under its parent: cobra
+// computes the path of every command it adds, one concatenation per level
+// above it, so the children of a group cost one each, not two.
+// Why it never calls Commands: cobra sorts the children of a parent in place
+// when they are listed, and the insertion order must survive (newTree).
+//
+// Time: O(n) | Space: O(d), where n is the number of commands of nodes and
+// below, and d the depth of the table, which the recursion follows.
+func addCommands(parent *cobra.Command, opts *RootOptions, nodes []commandNode) {
+	for i := range nodes {
+		cmd := nodes[i].build(opts)
+		addCommands(cmd, opts, nodes[i].sub)
+		parent.AddCommand(cmd)
+	}
+}
+
+// commandEntry is one command of the flat table attachCommands reads: the
+// name of its parent ("" for the root) and the constructor that builds it.
+// Like attachCommands, it serves the tests of the table only.
+type commandEntry struct {
+	parent string
+	build  func(*RootOptions) *cobra.Command
+}
+
 // attachCommands builds every command of table on opts and adds it below
 // root: under root when its parent is "", else under the top-level command
-// of that name.
+// of that name. The command tree is no longer built with it: newTree nests
+// its table (addCommands), where a command cannot name a parent that does
+// not exist. It stays because TestCommandTableAttachesUnderParent and
+// TestCommandTableUnknownParentPanics pin what it does with a parent given
+// by name.
 //
 // Requires: the top-level commands come first in table, then the
 // subcommands, a run of entries per parent.
 // Guarantees: each parent lists its children in table order.
 // Errors: none; a parent that is not a top-level command of the table is a
-// programming error and panics, which every test that builds the tree
-// catches.
-// Why runs, subcommands first: cobra grows the list of children of a parent
-// with every call, and computes the path of every command it adds, one
-// concatenation per level above it; adding a run at once, before its parent
-// goes under the root, costs what the commands cost when each group added
-// its own.
-// Why it never calls Commands: cobra sorts the children of a parent in place
-// when they are listed, and the insertion order must survive (newRootCmd).
+// programming error and panics.
 //
 // Time: O(t·g) | Space: O(t), where t is the number of entries and g the
 // number of top-level commands, which a parent lookup scans.
@@ -202,6 +241,30 @@ func attachCommands(root *cobra.Command, opts *RootOptions, table []commandEntry
 	root.AddCommand(built[:top]...)
 }
 
+// passedOn returns the global flags the invocation of cmd set itself, each
+// as one argument "--<name>=<value>", in the order of their names: what
+// serve hands to every request and the REPL to every line, which run as
+// invocations of their own and would otherwise start from the defaults.
+//
+// Guarantees: a flag left at its default is not listed, so the tree of the
+// request or line reads it from the environment as this one did; the value
+// is the one the flag holds, as flag parsing printed it back.
+// Concurrency: see RootOptions.
+// Why every flag is visited and asked whether it changed: cobra parses the
+// arguments on the flag set of the command that runs, which shares the
+// flags of the root but keeps its own record of the ones that were set.
+//
+// Time: O(f) | Space: O(f), where f is the number of global flags.
+func passedOn(cmd *cobra.Command) []string {
+	var flags []string
+	cmd.Root().PersistentFlags().VisitAll(func(f *pflag.Flag) {
+		if f.Changed {
+			flags = append(flags, "--"+f.Name+"="+f.Value.String())
+		}
+	})
+	return flags
+}
+
 // preRun is the pre-run of every command that has none of its own (cobra
 // runs only the nearest one): bind, then the load of the manifest of the
 // repository, whose stream layout and history mode go into the Config of
@@ -216,7 +279,8 @@ func attachCommands(root *cobra.Command, opts *RootOptions, table []commandEntry
 //	           their own, and serve, which resolves its --repo once
 //	           (newServer) while each request resolves its own in the
 //	           pre-run of its tree
-//	their own  version and backup verify, which need no repository
+//	logging    backup verify, which needs no repository
+//	its own    version, which needs neither
 //
 // Errors: bind's; those of Repository.LoadManifest, as they are (the
 // problems of a damaged db.yaml, whose advice quotes --repo as given,
@@ -258,25 +322,51 @@ func (o *RootOptions) bind(cmd *cobra.Command, args []string) error {
 }
 
 // configure does what every command does before it runs, whichever pre-run
-// it has: a sign key turns signing on, and logging is configured from
-// --log-level and --log-format. It is the first step of bind, and the whole
-// pre-run of clone, restore and serve, which do not work on the repository
-// of --repo (see preRun).
+// it has: a sign key turns signing on, and logging is configured (logging).
+// It is the first step of bind, and the whole pre-run of clone, restore and
+// serve, which do not work on the repository of --repo (see preRun).
 //
 // Why each command declares its pre-run, next to its definition: what a
 // command works on is a property of the command, and a central list of
 // names would have to be kept in step with the tree.
 //
-// Errors: a usage error for a log level or format that does not exist (see
-// configureLogger).
+// Errors: logging's.
 // Concurrency: see RootOptions.
-//
-// Time: O(1) | Space: O(1).
-func (o *RootOptions) configure(cmd *cobra.Command, _ []string) error {
+func (o *RootOptions) configure(cmd *cobra.Command, args []string) error {
 	if strings.TrimSpace(o.SignKey) != "" {
 		o.SignCommits = true
 	}
-	return configureLogger(cmd, o)
+	return o.logging(cmd, args)
+}
+
+// logging sets up logging from --log-level and --log-format, on the stderr
+// of cmd, and keeps the logger in the options for the commands that log
+// (serve). In the tree of the invocation of the process it also installs
+// the logger as the default logger of the process, once: the standard log
+// package then writes through it, and net/http (the metrics endpoint of
+// index watch), golang.org/x/crypto/ssh and the hook of a failed pack
+// compaction log there. It is the last step of configure, and the whole
+// pre-run of backup verify, which works on no repository.
+//
+// Guarantees: the tree of a request of serve or of a line of the REPL never
+// replaces the default logger of the process it runs in; its logger writes
+// to the stderr of that request or line.
+// Errors: a level or format Logging.LogHandler does not know, as a
+// validation error (exit 2), like any flag value a command refuses.
+// Concurrency: see RootOptions; the default logger is the process's, and
+// only the one invocation of the process writes it.
+//
+// Time: O(1) | Space: O(1).
+func (o *RootOptions) logging(cmd *cobra.Command, _ []string) error {
+	handler, err := o.deps.Logging.LogHandler(o.LogLevel, o.LogFormat, cmd.ErrOrStderr())
+	if err != nil {
+		return validationError(err)
+	}
+	o.log = slog.New(handler)
+	if o.process {
+		slog.SetDefault(o.log)
+	}
+	return nil
 }
 
 // resolveRepoPath returns the repository path the commands of a tree work

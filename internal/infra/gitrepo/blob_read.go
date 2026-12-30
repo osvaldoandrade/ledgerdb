@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -20,8 +19,9 @@ import (
 // another type included); "read blob: ..." wrapping any other error.
 // Concurrency: holds the handle of the repository for the read.
 //
-// Time: O(p·log p + b) | Space: O(p + b), where p is the number of files in
-// objects/pack (see acquireRepo) and b the size of the blob.
+// Time: O(p + b) | Space: O(b), where p is the cost of taking the handle
+// (see acquireRepo: one stat while objects/pack is quiet, its files listed
+// otherwise) and b the size of the blob.
 func (s *Store) ReadBlob(ctx context.Context, objectHash string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -45,15 +45,7 @@ func (s *Store) ReadBlob(ctx context.Context, objectHash string) ([]byte, error)
 		return nil, fmt.Errorf("read blob: %w", err)
 	}
 
-	reader, err := blob.Reader()
-	if err != nil {
-		return nil, fmt.Errorf("read blob: %w", err)
-	}
-	defer func() {
-		_ = reader.Close()
-	}()
-
-	data, err := io.ReadAll(reader)
+	data, err := blobBytes(blob)
 	if err != nil {
 		return nil, fmt.Errorf("read blob: %w", err)
 	}

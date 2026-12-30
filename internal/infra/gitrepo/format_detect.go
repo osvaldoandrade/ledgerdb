@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // formatFallbackRef is sampled when refs/heads/main does not exist yet: a
@@ -95,8 +96,8 @@ func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (Str
 		return StreamFormat{}, err
 	}
 	result := StreamFormat{Ref: ref.String()}
-	docsEntry, ok := formatTreeDir(root, domain.DocumentsRoot)
-	if !ok {
+	docsEntry := childEntry(root, domain.DocumentsRoot)
+	if docsEntry == nil || docsEntry.Mode != filemode.Dir {
 		return result, nil
 	}
 	docs, err := object.GetTree(repo.Storer, docsEntry.Hash)
@@ -257,8 +258,8 @@ func formatStreamCompacted(s storer.EncodedObjectStorer, stream object.TreeEntry
 	if err != nil {
 		return false, err
 	}
-	txEntry, ok := formatTreeDir(streamTree, domain.TxDirName)
-	if !ok {
+	txEntry := childEntry(streamTree, domain.TxDirName)
+	if txEntry == nil || txEntry.Mode != filemode.Dir {
 		return false, nil
 	}
 	txTree, err := object.GetTree(s, txEntry.Hash)
@@ -324,19 +325,6 @@ func summarizeFormatCollections(names []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(names[:maxNames], ", "), len(names)-maxNames)
 }
 
-// formatTreeDir returns the entry called name; ok is false when it is missing
-// or not a directory.
-//
-// Time: O(e) | Space: O(1), where e is the number of entries of tree.
-func formatTreeDir(tree *object.Tree, name string) (object.TreeEntry, bool) {
-	for _, entry := range tree.Entries {
-		if entry.Name == name {
-			return entry, entry.Mode == filemode.Dir
-		}
-	}
-	return object.TreeEntry{}, false
-}
-
 // formatFirstDir returns the first directory entry whose name matches.
 //
 // Time: O(e) | Space: O(1), where e is the number of entries of tree.
@@ -353,11 +341,11 @@ func formatFirstDir(tree *object.Tree, match func(string) bool) (object.TreeEntr
 // stream (domain.StreamPath).
 func isFormatStreamDir(name string) bool {
 	const prefix = domain.StreamDirPrefix
-	return len(name) == len(prefix)+64 && strings.HasPrefix(name, prefix) && isHexString(name[len(prefix):])
+	return len(name) == len(prefix)+64 && strings.HasPrefix(name, prefix) && objstore.IsHexString(name[len(prefix):])
 }
 
 // isFormatShardDir matches the two-hex-digit fan-out directories of the
 // sharded layout.
 func isFormatShardDir(name string) bool {
-	return len(name) == 2 && isHexString(name)
+	return len(name) == 2 && objstore.IsHexString(name)
 }

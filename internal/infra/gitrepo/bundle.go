@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
 )
 
 // Bundle creates a single-file git bundle at bundlePath capturing every ref of
@@ -17,13 +18,13 @@ import (
 // Requires: the path of s is a repository. Nothing here checks it: git
 // does, and fails ("git bundle: ...: not a git repository") on a directory
 // that is not one, also when another repository encloses it, and whatever
-// GIT_DIR the environment exports (runGitIn).
+// GIT_DIR the environment exports (gitexec.Program.RunIn).
 // Guarantees: the parent directory of bundlePath is created (0755) when
 // missing; a relative bundlePath is resolved against the working directory
 // of this process, not the repository.
 // Errors: ctx.Err() itself; "resolve bundle path: <cause>"; "create bundle
 // dir: <cause>"; "git binary not available for bundle: <cause>", wrapping
-// exec.ErrNotFound; runGitIn's "git bundle: <cause>: <stderr>".
+// exec.ErrNotFound; gitexec.Program.RunIn's "git bundle: <cause>: <stderr>".
 // Concurrency: no lock and no handle: git reads the repository as another
 // process would, and refs move atomically, so a write that lands meanwhile
 // is in the bundle whole or not at all.
@@ -45,10 +46,10 @@ func (s *Store) Bundle(ctx context.Context, bundlePath string) error {
 	if err := os.MkdirAll(filepath.Dir(absBundle), 0o755); err != nil {
 		return fmt.Errorf("create bundle dir: %w", err)
 	}
-	if err := s.rt.git.look(); err != nil {
+	if err := s.rt.git.Look(); err != nil {
 		return fmt.Errorf("git binary not available for bundle: %w", err)
 	}
-	_, err = s.rt.runGitIn(ctx, s.repoPath, gitCall{label: "git bundle"}, "bundle", "create", absBundle, "--all")
+	_, err = s.rt.git.RunIn(ctx, s.repoPath, gitexec.Call{Label: "git bundle"}, "bundle", "create", absBundle, "--all")
 	return err
 }
 
@@ -61,15 +62,16 @@ func (s *Store) Bundle(ctx context.Context, bundlePath string) error {
 // dropped at the end: the directory now holds different data than any
 // handle opened before.
 //
-// Requires: nothing else uses repoPath meanwhile (the restore service checks
-// that it is absent or an empty directory); repoPath is spelled as the
-// stores that will open the restored repository spell it (the restore use
-// case passes the absolute target), or the handle dropped is another one.
+// Requires: nothing else uses repoPath meanwhile: the restore use case
+// passes the scratch path, next to its target, where it builds the
+// repository before it publishes it by rename, and it is that path whose
+// handle is dropped here; the handle of the target is the use case's to
+// drop (ForgetRepo), once the repository is there.
 // Guarantees: every ref of the bundle, under its own name; HEAD points at
 // refs/heads/main when git could set it, a failure there being ignored, since
 // LedgerDB reads main by name and HEAD only matters to plain git tools. git
 // works on repoPath alone, whatever GIT_DIR the environment exports
-// (runGitIn).
+// (gitexec.Program.RunIn).
 // Errors: ctx.Err() itself; "git binary not available for restore: <cause>",
 // wrapping exec.ErrNotFound; "resolve bundle path: <cause>"; "init restore
 // repo: <cause>", for any error of initRepo but an existing repository;
@@ -88,7 +90,7 @@ func (rt *Runtime) RestoreBundle(ctx context.Context, bundlePath, repoPath strin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := rt.git.look(); err != nil {
+	if err := rt.git.Look(); err != nil {
 		return fmt.Errorf("git binary not available for restore: %w", err)
 	}
 	absBundle, err := filepath.Abs(bundlePath)
@@ -99,12 +101,12 @@ func (rt *Runtime) RestoreBundle(ctx context.Context, bundlePath, repoPath strin
 		return fmt.Errorf("init restore repo: %w", err)
 	}
 
-	if _, err := rt.runGitIn(ctx, repoPath, gitCall{label: "verify bundle"}, "bundle", "verify", absBundle); err != nil {
+	if _, err := rt.git.RunIn(ctx, repoPath, gitexec.Call{Label: "verify bundle"}, "bundle", "verify", absBundle); err != nil {
 		return err
 	}
-	if _, err := rt.runGitIn(ctx, repoPath, gitCall{label: "fetch from bundle"}, "fetch", absBundle, "refs/*:refs/*"); err != nil {
+	if _, err := rt.git.RunIn(ctx, repoPath, gitexec.Call{Label: "fetch from bundle"}, "fetch", absBundle, "refs/*:refs/*"); err != nil {
 		return err
 	}
-	_, _ = rt.runGitIn(ctx, repoPath, gitCall{label: "set HEAD"}, "symbolic-ref", "HEAD", "refs/heads/main")
+	_, _ = rt.git.RunIn(ctx, repoPath, gitexec.Call{Label: "set HEAD"}, "symbolic-ref", "HEAD", "refs/heads/main")
 	return nil
 }

@@ -23,8 +23,8 @@ type Initializer interface {
 // its db.yaml and, with --remote, its origin (repoapp.InitService.Init). It
 // prints nothing.
 //
-// Errors: a usage error (exit 2) for a --layout or --history-mode that does
-// not exist, before anything is created; domain.ErrRepoPathRequired for an
+// Errors: a validation error (exit 2) for a --layout or --history-mode that
+// does not exist, before anything is created; domain.ErrRepoPathRequired for an
 // empty --repo, exit 2; the store's errors, exit 1 ("repository already
 // exists" among them, as the characterization pins).
 // Concurrency: see RootOptions.
@@ -60,11 +60,11 @@ origin is configured, and writes then fetch from it and push to it (see
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			layout, err := domain.ParseStreamLayout(f.layout)
 			if err != nil {
-				return usageError{err: err}
+				return validationError(err)
 			}
 			history, err := domain.ParseHistoryMode(f.historyMode)
 			if err != nil {
-				return usageError{err: err}
+				return validationError(err)
 			}
 			return opts.deps.Repo.InitService(opts.Config).Init(cmd.Context(), repoapp.InitOptions{
 				Name:         f.name,
@@ -122,7 +122,7 @@ LEDGERDB_GIT_TOKEN, GITHUB_TOKEN or GH_TOKEN. When the in-process client cannot
 authenticate (an SSH remote that needs your SSH configuration, or credentials
 only a git credential helper has), clone runs once more with the git command,
 which never prompts.`,
-		Args:              cobra.RangeArgs(1, 2),
+		Args:              oneOrTwoArgs,
 		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path := ""

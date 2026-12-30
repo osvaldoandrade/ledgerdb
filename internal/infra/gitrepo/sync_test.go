@@ -22,6 +22,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
@@ -269,10 +270,10 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 // the test.
 //
 // Time: O(r) | Space: O(1), where r is the size of packed-refs, read only
-// when the loose ref is missing or empty (see readRefValue).
+// when the loose ref is missing or empty (see objstore.ReadRef).
 func syncTestRef(tb testing.TB, repoPath, name string) plumbing.Hash {
 	tb.Helper()
-	value, err := readRefValue(resolveGitDir(repoPath), plumbing.ReferenceName(name))
+	value, err := objstore.ReadRef(objstore.ResolveGitDir(repoPath), plumbing.ReferenceName(name))
 	if err != nil {
 		tb.Fatalf("read %s: %v", name, err)
 	}
@@ -493,7 +494,7 @@ func TestFetchKeepsUnpublishedLocalCommits(t *testing.T) {
 	if got := charHead(t, a, "from-a"); got != localTx {
 		t.Fatalf("local document head = %q, want %q", got, localTx)
 	}
-	if got := syncTestRef(t, a.repoPath, remoteMainRefName); got != remoteTip {
+	if got := syncTestRef(t, a.repoPath, domain.RemoteMainRef); got != remoteTip {
 		t.Fatalf("refs/remotes/origin/main = %s, want remote tip %s", got, remoteTip)
 	}
 }
@@ -632,7 +633,7 @@ func TestSyncPublishesToEmptyRemote(t *testing.T) {
 	if !syncTestVerifyChains(t, remote).txs[txHash] {
 		t.Fatal("pushed tx missing on remote")
 	}
-	if got := syncTestRef(t, a.repoPath, remoteMainRefName); got != syncTestMain(t, a.repoPath) {
+	if got := syncTestRef(t, a.repoPath, domain.RemoteMainRef); got != syncTestMain(t, a.repoPath) {
 		t.Fatalf("tracking ref = %s after push, want %s", got, syncTestMain(t, a.repoPath))
 	}
 }
@@ -985,7 +986,7 @@ func TestSyncPushFirst(t *testing.T) {
 	if !result.Pushed || result.Fetched {
 		t.Fatalf("expected a direct push without fetch, got %+v", result)
 	}
-	if syncTestMain(t, remote) != syncTestMain(t, a.repoPath) || syncTestRef(t, a.repoPath, remoteMainRefName) != syncTestMain(t, a.repoPath) {
+	if syncTestMain(t, remote) != syncTestMain(t, a.repoPath) || syncTestRef(t, a.repoPath, domain.RemoteMainRef) != syncTestMain(t, a.repoPath) {
 		t.Fatal("remote or tracking ref not updated")
 	}
 
@@ -1116,12 +1117,13 @@ func syncTestEmptyTree(tb testing.TB, repo *git.Repository) plumbing.Hash {
 	return h
 }
 
-// TestApplyPathEditsRewritesTouchedTrees checks treeWriter.apply, with which
-// a sync rewrites trees: path edits add a nested file and remove a stream,
-// an untouched stream keeps its tree id, changedUnits reports exactly the
-// changed units (the top-level directory of a path outside documents/, the
-// stream of a document), and every object written is recorded for the flush
-// before main moves.
+// TestApplyPathEditsRewritesTouchedTrees checks the tree editor as a replay
+// uses it (treeEditor with the reader and the recorder of an integration),
+// with which a sync rewrites trees: path edits add a nested file and remove
+// a stream, an untouched stream keeps its tree id, changedUnits reports
+// exactly the changed units (the top-level directory of a path outside
+// documents/, the stream of a document), and every object written is
+// recorded for the flush before main moves.
 func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 	t.Parallel()
 	store := syncTestRepo(t, testRuntime, StoreOptions{}, "")
@@ -1136,17 +1138,17 @@ func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 		t.Fatal(err)
 	}
 	trees := newTreeReader(repo.Storer)
-	var written []plumbing.Hash
-	w := treeWriter{trees: trees, storer: repo.Storer, written: &written}
-	blob, err := w.storeBlob([]byte("hello"))
+	wrote := recorder{EncodedObjectStorer: repo.Storer}
+	w := treeEditor{objects: &wrote, trees: trees, keepFiles: true}
+	blob, err := objstore.WriteBlob(&wrote, []byte("hello"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	u1 := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
 	u2 := domain.StreamPath(domain.StreamLayoutSharded, "users", "u2")
-	tree, err := w.apply(commit.TreeHash, []pathEdit{
-		{path: "extra/a/b.txt", entry: &object.TreeEntry{Mode: filemode.Regular, Hash: blob}},
-		{path: u1},
+	tree, err := w.apply(commit.TreeHash, []treeEdit{
+		{Path: "extra/a/b.txt", Mode: filemode.Regular, Hash: blob},
+		{Path: u1},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1168,14 +1170,14 @@ func TestApplyPathEditsRewritesTouchedTrees(t *testing.T) {
 	}
 	var keys []string
 	for _, u := range units {
-		keys = append(keys, u.key)
+		keys = append(keys, u.Key)
 	}
 	sort.Strings(keys)
 	wantKey := strings.TrimPrefix(u1, domain.DocumentsRoot+"/")
 	if len(keys) != 2 || keys[0] != "extra" || keys[1] != wantKey {
 		t.Fatalf("changed units = %v, want [extra %s]", keys, wantKey)
 	}
-	if len(written) == 0 {
+	if len(wrote.written) == 0 {
 		t.Fatal("written objects are not tracked for fsync")
 	}
 }

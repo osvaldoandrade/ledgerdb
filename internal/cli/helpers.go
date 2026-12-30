@@ -7,7 +7,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/spf13/cobra"
 )
 
@@ -25,42 +24,11 @@ func writeKV(out io.Writer, ui renderer, key, value string) error {
 }
 
 // colorOp returns op, the operation of a transaction as doc log and inspect
-// blob print it, in the style of its kind: a put succeeds (ok), a patch
-// changes part of a document (warn), a merge joins two histories (accent), a
-// delete removes it (err); any other operation is dim.
+// blob print it, in the style of its kind (wordStyles): a put succeeds (ok),
+// a patch changes part of a document (warn), a merge joins two histories
+// (accent), a delete removes it (err); any other operation is dim.
 func colorOp(ui renderer, op string) string {
-	switch op {
-	case "put":
-		return ui.ok(op)
-	case "patch":
-		return ui.warn(op)
-	case "merge":
-		return ui.accent(op)
-	case "delete":
-		return ui.err(op)
-	default:
-		return ui.dim(op)
-	}
-}
-
-// configureLogger sets up logging from --log-level and --log-format, on the
-// stderr of cmd, and keeps the logger in opts for the commands that log
-// (serve). platform.ConfigureLogger also installs it as the default logger
-// of the process (see there why).
-//
-// Errors: a level or format platform.ConfigureLogger does not know, marked
-// as a usage error (exit 2) like any flag value that does not parse.
-// Concurrency: see RootOptions; the default logger is the process's, so the
-// command that configures it last wins.
-//
-// Time: O(1) | Space: O(1).
-func configureLogger(cmd *cobra.Command, opts *RootOptions) error {
-	logger, err := platform.ConfigureLogger(opts.LogLevel, opts.LogFormat, cmd.ErrOrStderr())
-	if err != nil {
-		return usageError{err: err}
-	}
-	opts.log = logger
-	return nil
+	return ui.styled(op, op, renderer.dim)
 }
 
 // groupArgs is the Args of a command that only groups subcommands. An
@@ -70,7 +38,7 @@ func configureLogger(cmd *cobra.Command, opts *RootOptions) error {
 // arguments.
 //
 // Errors: "unknown command <arg> for <command path>", with the suggestions
-// of cmd for arg when it has some.
+// of cmd for arg when it has some, marked as a usage error.
 // Concurrency: sets the suggestion distance of cmd when it has none, as cobra
 // does; a tree belongs to one goroutine.
 // Why: without it, `ledgerdb doc gte` printed the help of doc and exited 0,
@@ -93,7 +61,7 @@ func groupArgs(cmd *cobra.Command, args []string) error {
 	if suggestions := cmd.SuggestionsFor(arg); len(suggestions) > 0 {
 		msg += "\n\nDid you mean this?\n\t" + strings.Join(suggestions, "\n\t") + "\n"
 	}
-	return errors.New(msg)
+	return usageError{err: errors.New(msg)}
 }
 
 // noArgs is the Args of a command that takes no arguments. It rejects one
@@ -101,7 +69,7 @@ func groupArgs(cmd *cobra.Command, args []string) error {
 // ./data` fails instead of initializing --repo.
 //
 // Errors: "unknown command <arg> for <command path>" for the first argument
-// that is not empty.
+// that is not empty, marked as a usage error.
 // Why empty arguments pass: an empty argument is what a shell passes for an
 // empty variable or array, as "${flags[@]:-}" does in bash 3.2 (macOS's
 // /bin/bash) under set -u, and most commands accepted it before they checked
@@ -110,7 +78,7 @@ func groupArgs(cmd *cobra.Command, args []string) error {
 // Time: O(n) | Space: O(1) when args are empty, where n is len(args).
 func noArgs(cmd *cobra.Command, args []string) error {
 	if arg, ok := firstArg(args); ok {
-		return fmt.Errorf("unknown command %q for %q", arg, cmd.CommandPath())
+		return usageError{err: fmt.Errorf("unknown command %q for %q", arg, cmd.CommandPath())}
 	}
 	return nil
 }

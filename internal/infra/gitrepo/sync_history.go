@@ -1,8 +1,13 @@
 package gitrepo
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/go-git/go-git/v5"
@@ -27,7 +32,8 @@ const (
 // Invariants: base is local for relSame and relBehind, remote for relAhead,
 // the merge base for relDiverged and zero for relUnrelated. localChain, when
 // not nil, is local's first-parent chain, newest first, from local down to
-// at least base (to the root when base is zero).
+// at least base (to the root when base is zero). remoteChain, when not nil,
+// holds every commit of remote's first-parent chain.
 type relation struct {
 	kind historyRelation
 	// base is the merge base; zero when the histories are unrelated.
@@ -36,6 +42,11 @@ type relation struct {
 	// walk (newest first). Nil when the general algorithm ran, or when local
 	// and remote are the same commit.
 	localChain []*object.Commit
+	// remoteChain is the set of the commits of remote's first-parent chain,
+	// which the lockstep walk read whole when it found the histories
+	// unrelated; nil for every other relation, and after the general
+	// algorithm. integratedTree asks it which commits origin holds.
+	remoteChain map[plumbing.Hash]struct{}
 }
 
 // relateHistories classifies local against remote. LedgerDB history is
@@ -72,7 +83,7 @@ func relateHistories(ctx context.Context, repo *git.Repository, local, remote pl
 	case base == remote:
 		rel.kind = relAhead
 	case base.IsZero():
-		rel.kind = relUnrelated
+		rel.kind, rel.remoteChain = relUnrelated, sides[1].seen
 	default:
 		rel.kind = relDiverged
 	}
@@ -278,4 +289,159 @@ func firstParentChain(ctx context.Context, repo *git.Repository, from, stop plum
 		}
 	}
 	return chain, nil
+}
+
+// reflogScanLimit bounds the lines of the reflog of main that integratedTree
+// reads, newest first: the local writes since main last met origin. A clone
+// with more unpublished writes than that falls back to the tracking ref.
+const reflogScanLimit = 4096
+
+// integratedTree returns the tree of the last commit of origin that local
+// main was built on, as far as the repository records it, for the replay of
+// a local commit without parent, whose own history says nothing: in the
+// amend mode every write is a new root that holds the whole tree, so only
+// what main was before tells which documents the local side changed since.
+// The zero hash means it is not known.
+//
+// It is the newest commit the reflog of main names (a value main had, or an
+// ancestor of one by first parents: the commit a replay was made onto) that
+// origin's history holds; failing that, before, origin's main as the
+// tracking ref had it before the fetch of this pass, when origin's history
+// still holds it.
+//
+// Requires: rel relates local main to remote and is unrelated.
+// Guarantees: every line of the reflog newer than the one that gave the
+// commit is a local write on top of it, so the tree of main differs from the
+// one returned by local changes only.
+// Errors: none: a reflog that does not read, a commit that is gone (gc) or
+// an origin whose history was rewritten leave the tree unknown, and the
+// replay then reads the commit as it always did, against the empty tree.
+// Concurrency: the caller holds repo; the reflog is read without a lock: a
+// line a writer has not finished counts once it holds both hashes, and is
+// skipped before.
+//
+// Time: O(l + h) | Space: O(l + h), where l is the lines read, at most
+// reflogScanLimit, with the commits walked from them, and h the commits of
+// origin's first-parent chain, walked only when rel does not hold them.
+func integratedTree(ctx context.Context, repo *git.Repository, gitDir string, rel relation, remote, before plumbing.Hash) plumbing.Hash {
+	onOrigin := rel.remoteChain
+	if onOrigin == nil {
+		onOrigin = make(map[plumbing.Hash]struct{})
+		chain, _ := firstParentChain(ctx, repo, remote, plumbing.ZeroHash)
+		for _, commit := range chain {
+			onOrigin[commit.Hash] = struct{}{}
+		}
+	}
+	found := plumbing.ZeroHash
+	checked := make(map[plumbing.Hash]struct{})
+	eachReflogMove(gitDir, plumbing.ReferenceName(mainRefName), reflogScanLimit, func(old, next plumbing.Hash) bool {
+		for _, value := range [...]plumbing.Hash{next, old} {
+			if found = nearestOn(repo, onOrigin, checked, value); !found.IsZero() {
+				return false
+			}
+		}
+		return true
+	})
+	if _, ok := onOrigin[before]; found.IsZero() && ok {
+		found = before
+	}
+	if found.IsZero() {
+		return plumbing.ZeroHash
+	}
+	commit, err := repo.CommitObject(found)
+	if err != nil {
+		return plumbing.ZeroHash
+	}
+	return commit.TreeHash
+}
+
+// nearestOn returns the first commit of the first-parent chain of from that
+// onOrigin holds, or the zero hash when the chain ends, or cannot be read,
+// before it meets one. checked remembers the commits walked without
+// meeting one, so that no commit is read twice over several calls.
+//
+// Concurrency: the caller holds repo.
+//
+// Time: O(c) | Space: O(c), where c is the commits walked.
+func nearestOn(repo *git.Repository, onOrigin, checked map[plumbing.Hash]struct{}, from plumbing.Hash) plumbing.Hash {
+	for hash := from; !hash.IsZero(); {
+		if _, ok := onOrigin[hash]; ok {
+			return hash
+		}
+		if _, ok := checked[hash]; ok {
+			break
+		}
+		checked[hash] = struct{}{}
+		commit, err := repo.CommitObject(hash)
+		if err != nil || len(commit.ParentHashes) == 0 {
+			break
+		}
+		hash = commit.ParentHashes[0]
+	}
+	return plumbing.ZeroHash
+}
+
+// eachReflogMove calls visit with the old and the new value of the moves the
+// reflog of name records, newest first, until visit returns false, the log
+// ends or limit lines were read. A line that is not a move (too short, or
+// without two hashes) is skipped, and a reflog that is missing or does not
+// read gives no move at all.
+//
+// Concurrency: takes no lock; writers only append to the file.
+// Why from the end, in blocks: the log grows by a line with every write, and
+// the moves wanted are the last ones; reading it whole would cost the whole
+// history of a repository to find them.
+//
+// Time: O(b) | Space: O(1): one block of 32 KiB and the longest line, where
+// b is the bytes of the lines read.
+func eachReflogMove(gitDir string, name plumbing.ReferenceName, limit int, visit func(old, next plumbing.Hash) bool) {
+	f, err := os.Open(filepath.Join(gitDir, "logs", filepath.FromSlash(name.String())))
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return
+	}
+	const block = 32 << 10
+	var carry []byte // the start of a line whose head lies in an earlier block
+	for end > 0 && limit > 0 {
+		start := max(end-block, 0)
+		buf := make([]byte, end-start, int(end-start)+len(carry))
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return
+		}
+		buf = append(buf, carry...)
+		end = start
+		// The first line of the buffer is whole only at the start of the file.
+		first := 0
+		if start > 0 {
+			first = bytes.IndexByte(buf, '\n') + 1
+			if first == 0 {
+				carry = buf
+				continue
+			}
+		}
+		carry = buf[:first]
+		for lines := buf[first:]; len(lines) > 0 && limit > 0; limit-- {
+			lines = bytes.TrimSuffix(lines, []byte{'\n'})
+			at := bytes.LastIndexByte(lines, '\n') + 1
+			line := lines[at:]
+			lines = lines[:at]
+			var old, next plumbing.Hash
+			if len(line) < 81 || line[40] != ' ' {
+				continue
+			}
+			if _, err := hex.Decode(old[:], line[:40]); err != nil {
+				continue
+			}
+			if _, err := hex.Decode(next[:], line[41:81]); err != nil {
+				continue
+			}
+			if !visit(old, next) {
+				return
+			}
+		}
+	}
 }

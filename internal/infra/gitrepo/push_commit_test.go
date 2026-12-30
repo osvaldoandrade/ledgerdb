@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // TestSyncPushesTheCommitItIntegrated lands a local write between the
@@ -48,11 +49,11 @@ func TestSyncPushesTheCommitItIntegrated(t *testing.T) {
 	if published != integrated || result.RemoteHead != published.String() {
 		t.Fatalf("origin's main is at %s and the sync reports %s; want both at %s, the commit the sync integrated", published, result.RemoteHead, integrated)
 	}
-	if got := syncTestRef(t, a.repoPath, remoteMainRefName); got != published {
+	if got := syncTestRef(t, a.repoPath, domain.RemoteMainRef); got != published {
 		t.Fatalf("the tracking ref is at %s, want %s, what was pushed", got, published)
 	}
 	pushed := charRefMove{from: seed.String(), to: published.String(), message: "ledgerdb push: main published to origin"}
-	if got := charLastMove(t, a.repoPath, remoteMainRefName, started); got != pushed {
+	if got := charLastMove(t, a.repoPath, domain.RemoteMainRef, started); got != pushed {
 		t.Fatalf("the reflog of the tracking ref ends with %+v, want %+v", got, pushed)
 	}
 	if !syncTestVerifyChains(t, remote).txs[first] || syncTestVerifyChains(t, remote).txs[raced] {
@@ -89,8 +90,8 @@ func TestPushFallbackNamesTheCommit(t *testing.T) {
 	want := "args=-c gc.auto=0 -c maintenance.auto=false -C " + store.repoPath +
 		" push --porcelain origin " + local.String() + ":refs/heads/main\n"
 
-	outcome, err := rt.pushMain(ctx, store.repoPath, local, plumbing.ZeroHash)
-	if err != nil || !outcome.hasOrigin || outcome.upToDate || outcome.sent != local {
+	outcome, err := rt.origin.PushMain(ctx, store.repoPath, local, plumbing.ZeroHash)
+	if err != nil || !outcome.HasOrigin || outcome.UpToDate || outcome.Sent != local {
 		t.Fatalf("pushMain = %+v, %v", outcome, err)
 	}
 	got, err := os.ReadFile(record)
@@ -180,7 +181,7 @@ func TestSignedReplayKeepsWhoWroteTheCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("commitTree with an identity: %v", err)
 	}
-	if err := rt.updateRefCAS(a.repoPath, refUpdate{Name: plumbing.ReferenceName(mainRefName), Expected: written.Hash, Next: hash}); err != nil {
+	if err := objstore.UpdateRef(a.repoPath, objstore.RefUpdate{Name: plumbing.ReferenceName(mainRefName), Expected: written.Hash, Next: hash}, rt.durability); err != nil {
 		t.Fatal(err)
 	}
 	original, err := repo.CommitObject(hash)
