@@ -25,11 +25,8 @@ import (
 
 // gitDirOf returns the directory that holds refs/ and objects/ for repo.
 //
-// Errors: "ref update requires filesystem storage" (no sentinel) when repo
-// is not stored in the operating system's filesystem.
+// Errors: one without a sentinel when repo does not use filesystem storage.
 // Requires: the caller holds the handle of repo.
-//
-// Time: O(1) | Space: O(1).
 func gitDirOf(repo *git.Repository) (string, error) {
 	fsStorage, ok := fsStorageOf(repo)
 	if !ok {
@@ -41,10 +38,8 @@ func gitDirOf(repo *git.Repository) (string, error) {
 // repoHandle is a go-git repository bound to one path, shared by every
 // store, maintainer and inspector of a runtime bound to that path.
 //
-// go-git decodes every pack index (.idx) into memory the first time it reads a
-// packed object, which made every call pay O(total objects in the repository);
-// packed objects are therefore read by packread instead (see
-// reindexingStorage). Handles are still cached per path so long-lived processes
+// Packed objects are read by packread, not by go-git (reindexingStorage says
+// why). Handles are cached per path all the same, so long-lived processes
 // (the Go SDK, `index watch`, `serve`) keep decoded objects, open pack files
 // and the pack reader's sampled indexes across operations.
 //
@@ -54,7 +49,7 @@ func gitDirOf(repo *git.Repository) (string, error) {
 // cache; they open their own handle so they never hold the lock during network
 // I/O.
 //
-// Invariants: key and closeIdle never change once the handle is cached;
+// Invariants: closeIdle never changes once the handle is cached;
 // repo is nil until the first acquireRepo opens it and again after
 // invalidateRepo; storage is nil whenever repo is, and also when repo does
 // not use filesystem storage.
@@ -62,7 +57,6 @@ func gitDirOf(repo *git.Repository) (string, error) {
 // them.
 type repoHandle struct {
 	mu      sync.Mutex
-	key     string
 	repo    *git.Repository
 	storage *reindexingStorage
 	// closeIdle is the switch of the runtime that owns the handle
@@ -82,17 +76,21 @@ type repoHandle struct {
 // opened earlier reloads its pack indexes when the pack files changed since
 // its last operation (refreshPacks), and again, whatever the directory
 // says, when a lookup misses.
-// Errors: "open git repo: empty path" for a blank path; "open git repo: ..."
-// wrapping git.ErrRepositoryNotExists when repoPath holds no repository, and
-// the cause otherwise (see objstore.OpenStableRepo). On error nothing is held.
+// Errors: repoCacheKey's for a blank path; git.ErrRepositoryNotExists,
+// wrapped, when repoPath holds no repository, and the error of os or go-git,
+// wrapped, otherwise (see objstore.OpenStableRepo). On error nothing is held.
 // Concurrency: takes the cache lock of rt for a map lookup, then the
 // handle's mutex until release: the operations of one runtime on one path
 // run one at a time. With the uncached hook every call gets a handle of its
 // own and holds no lock.
 //
-// Time: O(1) | Space: O(1) while objects/pack is quiet: one stat; O(p) for
-// the p files of objects/pack when it changed lately, which refreshPacks
-// then lists; the first call on a path also opens the repository.
+// Time: O(1) | Space: O(1) while objects/pack is quiet: one stat. O(p·log p)
+// | O(p) when it changed lately, where p is the number of files in
+// objects/pack, which refreshPacks then lists and os.ReadDir sorts. The
+// first call on a path also opens the repository (objstore.OpenStableRepo)
+// and lists the same files once (installReindexingStorage). This is the
+// cost of taking the handle, which the operations that take it add to
+// their own and refer to here.
 func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error) {
 	key, err := repoCacheKey(repoPath)
 	if err != nil {
@@ -115,7 +113,7 @@ func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error)
 	rt.handles.Lock()
 	handle, ok := rt.handles.byPath[key]
 	if !ok {
-		handle = &repoHandle{key: key, closeIdle: &rt.closeIdle}
+		handle = &repoHandle{closeIdle: &rt.closeIdle}
 		rt.handles.byPath[key] = handle
 	}
 	rt.handles.Unlock()
@@ -142,8 +140,6 @@ func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error)
 		return handle.repo, release, nil
 	}
 
-	// A repack, gc or fetch from another process (or another handle) may have
-	// added or removed packfiles. Re-read the pack indexes when the set changed.
 	if handle.storage != nil {
 		handle.storage.refreshPacks(false)
 	}
@@ -164,8 +160,9 @@ func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error)
 // operating system's filesystem, and it knows whether alternates exist, so
 // that a miss in the local packs is final only without them.
 //
-// Time: O(1) | Space: O(1): two stat calls; the object cache it creates is
-// bounded by go-git's default size.
+// Time: O(p·log p) | Space: O(p), where p is the number of files in
+// objects/pack, which stampPacks lists; two stat calls besides. The object
+// cache it creates is bounded by go-git's default size.
 func (rt *Runtime) installReindexingStorage(repo *git.Repository) *reindexingStorage {
 	fsStorage, ok := repo.Storer.(*filesystem.Storage)
 	if !ok {
@@ -275,12 +272,12 @@ func closePackDescriptors(repo *git.Repository) {
 // Reads of packed objects bypass go-git: go-git decodes every pack index of
 // the repository, and builds an offset-to-hash map of every packed object, the
 // first time it reads or looks for one packed object, so a process that reads
-// one document paid time and memory proportional to the age of the database
-// (hundreds of milliseconds and of megabytes after a year of writes). The
-// packread reader binary searches the indexes on disk instead. Loose objects
-// are still read by go-git, and anything the direct reader does not handle
-// (alternates, unsupported or unreadable packs) falls back to go-git, which
-// stays the reference implementation.
+// one document would pay time and memory proportional to the age of the
+// database (hundreds of milliseconds and of megabytes after a year of
+// writes). The packread reader binary searches the indexes on disk instead.
+// Loose objects are still read by go-git, and anything the direct reader does
+// not handle (alternates, unsupported or unreadable packs) falls back to
+// go-git, which stays the reference implementation.
 //
 // go-git loads pack indexes once; when another process repacks (moving loose
 // objects into a new pack and deleting the loose copies) or compacts packs, an
@@ -357,9 +354,10 @@ func (s *reindexingStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 // the indexes were reloaded, and the goGitRetry hook called.
 // Requires: the handle's mutex.
 //
-// Time: O(l + f·p) | Space: O(p), where l is the cost of the lookup, f ≤
-// maxPackRefreshes the number of reloads and p the number of files in
-// objects/pack, listed before each one.
+// Time: O((f+1)·(l + p·log p)) | Space: O(p), where l is the cost of the
+// lookup, f ≤ maxPackRefreshes the number of reloads and p the number of
+// files in objects/pack, listed (refreshPacks) after each lookup that
+// failed the way a stale list explains.
 func (s *reindexingStorage) retryStale(lookup func() error) error {
 	err := lookup()
 	for refreshes := 0; refreshes < maxPackRefreshes && packsMayHaveChanged(err) && s.refreshPacks(true); refreshes++ {
@@ -436,8 +434,9 @@ func (s *reindexingStorage) directObject(h plumbing.Hash) (plumbing.EncodedObjec
 }
 
 // HasEncodedObject implements storer.EncodedObjectStorer. It never answers
-// from the object cache: writers use it to decide whether an object must be
-// written, so it must reflect what is on disk.
+// from the object cache: it says what is on disk. Only tests ask it: a write
+// knows what it staged (objstore.Batch), and
+// TestCharacterizationStorageFindsPackedAndLooseObjects pins the answers.
 //
 // Errors: plumbing.ErrObjectNotFound when no pack index and no loose file
 // lists h; go-git's error when the lookup fell back to it.
@@ -462,7 +461,7 @@ func (s *reindexingStorage) HasEncodedObject(h plumbing.Hash) error {
 	return s.retryStale(func() error { return s.Storage.HasEncodedObject(h) })
 }
 
-// EncodedObjectSize implements storer.EncodedObjectSizer. The direct reader
+// EncodedObjectSize implements storer.EncodedObjectStorer. The direct reader
 // answers it by reading the whole object, which then sits in the object
 // cache for the read that usually follows.
 //
@@ -516,9 +515,9 @@ func (s *reindexingStorage) isLoose(h plumbing.Hash) bool {
 // direct reader is dropped: its next lookup lists the directory again.
 // Requires: the handle's mutex.
 //
-// Time: O(1) for a quiet directory, else O(p) | Space: O(p), where p is the
-// number of files in objects/pack; a reload adds the direct reader's
-// listing.
+// Time: O(1) for a quiet directory, else O(p·log p) | Space: O(p), where p
+// is the number of files in objects/pack, which os.ReadDir sorts; a reload
+// adds the direct reader's listing (packread.Reader.Refresh).
 func (s *reindexingStorage) refreshPacks(certain bool) bool {
 	if !certain && s.stamp.quiet(s.packDir) {
 		return false
@@ -532,8 +531,6 @@ func (s *reindexingStorage) refreshPacks(certain bool) bool {
 	}
 	s.Reindex()
 	if s.packs != nil {
-		// Keeps unchanged packs open and catches an index rewritten in
-		// place under the same name.
 		_ = s.packs.Refresh()
 	}
 	return true
@@ -543,8 +540,6 @@ func (s *reindexingStorage) refreshPacks(certain bool) bool {
 // unwrapping the cache's reindexing wrapper.
 //
 // Guarantees: false for any other storage (an in-memory repository).
-//
-// Time: O(1) | Space: O(1).
 func fsStorageOf(repo *git.Repository) (*filesystem.Storage, bool) {
 	switch storage := repo.Storer.(type) {
 	case *reindexingStorage:
@@ -597,12 +592,12 @@ func (rt *Runtime) invalidateRepo(repoPath string) {
 // cleaned, so two spellings of one directory are two keys, and two handles.
 // The driver resolves the path once (filepath.Abs, which also cleans it, and
 // keeps symbolic links), so the stores of one repository are given one
-// spelling and share one key: the absolute, cleaned path, the key the cache
-// computed itself before the drivers did. A link and its target stay two
-// keys.
-// Errors: "open git repo: empty path" for a blank path (white space only, as
-// strings.TrimSpace defines it): no repository is opened there, whatever
-// the working directory holds.
+// spelling and share one key: the absolute, cleaned path. A link and its
+// target stay two keys.
+// Errors: one without a sentinel for a blank path (white space only, as
+// strings.TrimSpace defines it), its text pinned by
+// TestCharacterizationMissingRepositoryErrors: no repository is opened
+// there, whatever the working directory holds.
 // Why no resolution here: the adapter would otherwise ask for the working
 // directory on every operation; the driver does it once per command, request
 // or client.
@@ -686,12 +681,12 @@ func (p packStamp) quiet(packDir string) bool {
 // listing, only when previous was settled; a change between the two
 // readings then shows at the next check as a newer time.
 // Why a digest and not the listing itself: the stamp is compared on every
-// operation of a handle, and it used to be a string built with one
-// formatted piece per file, sorted and joined.
+// operation of a handle, and a digest is one integer where the listing would
+// be a string built with one formatted piece per file, sorted and joined.
 //
-// Time: O(p) | Space: O(p), where p is the number of files in packDir: one
-// directory read and one lstat per .pack and .idx; one stat more for a
-// directory nothing was written to lately.
+// Time: O(p·log p) | Space: O(p), where p is the number of files in packDir:
+// one directory read, which os.ReadDir sorts, and one lstat per .pack and
+// .idx; one stat more for a directory nothing was written to lately.
 func stampPacks(packDir string, previous packStamp, now time.Time) packStamp {
 	const offset, prime = 14695981039346656037, 1099511628211
 	stamp := packStamp{digest: offset, listed: now}
@@ -711,7 +706,6 @@ func stampPacks(packDir string, previous packStamp, now time.Time) packStamp {
 		}
 		info, err := entry.Info()
 		if err != nil {
-			// Removed while listing (repack): the next check sees the change.
 			continue
 		}
 		for i := 0; i < len(name); i++ {

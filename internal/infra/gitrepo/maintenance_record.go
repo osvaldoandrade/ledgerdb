@@ -26,7 +26,7 @@ func (m *Maintainer) ReadRecord(_ context.Context) (domain.MaintenanceRecord, bo
 //
 // Guarantees: those of maint.WriteRecord. The file is flushed before the
 // rename and the git directory after it, the second on a best-effort
-// basis, as always, at every durability (Runtime.persistFile).
+// basis, at every durability (Runtime.persistFile).
 // Errors: requireGitDir's; maint.WriteRecord's.
 // Concurrency: two writers race and the last rename wins, whole.
 //

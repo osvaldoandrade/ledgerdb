@@ -38,6 +38,8 @@ type OpenOptions struct {
 // Open opens the sidecar at path with the default, durable settings; see
 // OpenWithOptions. Only tests call it, in this package, in gitrepo and in
 // the SDK: production code chooses its settings through OpenWithOptions.
+//
+// Time: see OpenWithOptions.
 func Open(ctx context.Context, path string) (*Store, error) {
 	return OpenWithOptions(ctx, path, OpenOptions{})
 }
@@ -53,16 +55,17 @@ func Open(ctx context.Context, path string) (*Store, error) {
 // nothing.
 // Errors: ErrPathRequired, itself, for a blank path, and dataSourceName's
 // for a path with '?', exact; ErrSchemaTooNew, wrapped, for a sidecar of a
-// newer release; "invalid index schema version" and the quoted value for a
-// marker that is not a number. Other errors name the failed step ("open
-// sqlite index: " when the file cannot be read, or ctx ended before the
-// schema check) and wrap the cause, the error of ctx among them.
+// newer release; one that wraps nothing for a version marker that is not a
+// number. Other errors name the failed step and wrap the cause, the error
+// of ctx among them.
 // Concurrency: safe from any goroutine; each call opens a handle of its own.
 // The schema check and the migration run under ctx, and wait for the locks
 // of other connections up to the busy timeout.
 //
-// Time: O(c + i) | Space: O(u), as schemaCurrent, for an up-to-date sidecar;
-// a migration adds migrateSchema's cost.
+// Time: O(c + i) | Space: O(u) for an up-to-date sidecar, where c is the
+// number of collections, i the number of indexes of their tables and u the
+// number of legacy UNIQUE indexes (see schemaCurrent); a migration adds
+// migrateSchema's cost.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, ErrPathRequired
@@ -111,8 +114,8 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*Store
 //     between; busy_timeout cannot help there.
 //
 // A "file:" URI keeps its own parameters, and the settings follow them.
-// Errors: "sqlite path must not contain '?': <path>" for a plain path with a
-// '?', which the driver would cut there, silently opening another file.
+// Errors: one that names the path, and wraps nothing, for a plain path with
+// a '?', which the driver would cut there, silently opening another file.
 // Why not fileURI, which keeps a '?' in the name: the caller's path goes to
 // SQLite as it is, so a URI or ":memory:" keeps working, and a plain path,
 // which SQLite never reads as a URI, has no other character to escape; the

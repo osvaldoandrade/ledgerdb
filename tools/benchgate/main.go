@@ -223,8 +223,7 @@ func parseFlags(args []string, stderr io.Writer) (policy, options, bool) {
 // Concurrency: one goroutine; two processes appending to one file at once
 // may interleave their reports.
 //
-// Time: O(R) | Space: O(r), those of writeMarkdown, where R is the size of
-// the report and r the number of rows.
+// Time: see writeMarkdown, plus the open and the close of the file.
 func appendMarkdown(path string, rep report, pol policy, title, context string) error {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {

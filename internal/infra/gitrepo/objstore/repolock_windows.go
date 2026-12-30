@@ -18,8 +18,8 @@ const lockAllBytes = ^uint32(0)
 // is open (Go opens files without FILE_SHARE_DELETE): a lock held open could
 // not be taken over, however stale, while its writer lived, and a writer that
 // hung would block every other one. So a ref update closes its lock file once
-// it is written, as it always did here, and later knows the lock by what it
-// wrote into it (RefTxn.ownsLock).
+// it is written, and later knows the lock by what it wrote into it
+// (RefTxn.ownsLock).
 const keepsRefLockOpen = false
 
 // tryLockFile takes the lock of f, shared or exclusive, without waiting:

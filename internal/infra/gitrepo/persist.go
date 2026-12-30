@@ -38,8 +38,6 @@ import (
 // call that changes no file flushes nothing (platform.OverwriteFilesAtomic).
 // Concurrency: reads the primitives of rt, which never change while writes
 // run.
-//
-// Time: O(1) | Space: O(1).
 func (rt *Runtime) persistConfig(durability domain.Durability) platform.Persist {
 	switch durability {
 	case domain.DurabilityRelaxed:
@@ -50,18 +48,19 @@ func (rt *Runtime) persistConfig(durability domain.Durability) platform.Persist 
 	return platform.Persist{File: rt.durability.Writeout, Barrier: rt.durability.Barrier, Dir: rt.durability.FullDir}
 }
 
-// persistFile returns how the files that always were a new file renamed
-// into place are flushed: the file is flushed to the device before its
+// persistFile returns how the files platform.WriteFileAtomic writes as a
+// new file are flushed: the file is flushed to the device before its
 // rename (os.File.Sync, or what a test put in its place), so the name never
 // points at content that is not there. With dir the directory is flushed
 // after the rename as well, on a best-effort basis: the rename already
 // happened, and a flush that fails cannot undo it, so its error is dropped.
 //
-// The maintenance record and a repaired or cloned db.yaml flush both, the
-// policy of a collection below full durability the file only, each as its
-// writer always did, at every durability.
+// The maintenance record and a repaired or cloned db.yaml flush both, at
+// every durability; the policy of a collection, below full durability, the
+// file only.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1) to build. The returned functions: O(1) | O(1),
+// one flush of the device each.
 func (rt *Runtime) persistFile(dir bool) platform.Persist {
 	persist := platform.Persist{File: rt.flushFile}
 	if dir {

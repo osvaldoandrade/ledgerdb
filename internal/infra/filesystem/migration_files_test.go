@@ -120,11 +120,11 @@ func TestMigrationFilesRead(t *testing.T) {
 // it fails, use's error returned as it is; and the error when the file
 // cannot be created. A refactor that left the file behind or swallowed use's
 // error would litter the temporary directory or hide a failure of use. No
-// production code calls WithSchemaFile any more, since a migration hands
-// its schema to the collection applier as bytes (review item C31): the
-// method stays because this test pins it. The test points TMPDIR, TMP and
-// TEMP at a directory of its own with t.Setenv (so it cannot run in
-// parallel), and is skipped where os.TempDir ignores them.
+// production code calls WithSchemaFile, since a migration hands its schema
+// to the collection applier as bytes: the method stays because this test
+// pins it. The test points TMPDIR, TMP and TEMP at a directory of its own
+// with t.Setenv (so it cannot run in parallel), and is skipped where
+// os.TempDir ignores them.
 func TestMigrationFilesWithSchemaFile(t *testing.T) {
 	tmp := t.TempDir()
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {

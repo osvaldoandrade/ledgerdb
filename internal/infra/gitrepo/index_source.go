@@ -24,12 +24,13 @@ import (
 // Requires: sinceHash is empty or a full lowercase hexadecimal hash; it is
 // compared as text.
 // Errors: the context's error; indexapp.ErrCommitNotFound, bare, when
-// sinceHash is not in the history of main; "read main ref: ..." and "read
-// git log: ..." wrapping go-git's errors; those of opening the repository.
+// sinceHash is not in the history of main; those of opening the repository.
+// Other errors name the failed step.
 // Concurrency: holds the cached handle for the whole walk.
 //
 // Time: O(h) | Space: O(h), where h is the number of commits walked: those
-// after sinceHash, or the whole history when sinceHash is empty or missing.
+// after sinceHash, or the whole history when sinceHash is empty or missing;
+// plus the handle (acquireRepo).
 func (s *Store) ListCommitHashes(ctx context.Context, sinceHash string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -85,7 +86,7 @@ func (s *Store) ListCommitHashes(ctx context.Context, sinceHash string) ([]strin
 // Errors: those of commitTxsForRoot.
 // Concurrency: holds the cached handle while it reads.
 //
-// Time: O(c + b) | Space: O(c + b), with the variables of commitTxsForRoot.
+// Time: see commitTxsForRoot.
 func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]indexapp.CommitTx, error) {
 	return s.commitTxsForRoot(ctx, commitHash, domain.DocumentsRoot)
 }
@@ -100,7 +101,7 @@ func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]indexapp.Co
 // decoded directories of its path, so no batch descends from the root
 // again) and reads the blobs of the next batch. The repository handle is
 // released before fn runs, so neither the blob bytes of the whole state nor
-// the repository lock are held while the index applies a batch.
+// the handle are held while the index applies a batch.
 //
 // Guarantees: when main exists fn is called at least once, every call with
 // the same pinned head and state tree, and the last one has Last set; when
@@ -116,7 +117,8 @@ func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]indexapp.Co
 // directories whose hashes differ, which the walk visits once whatever the
 // number of batches, b the bytes of the changed transactions, w the entries
 // of the directories along one path, which the walker keeps between
-// batches, and B the bytes of one batch.
+// batches, and B the bytes of one batch; plus planStateDiff's, and the
+// handle (acquireRepo) once a batch.
 func (s *Store) StateTxsSince(ctx context.Context, state indexapp.State, limits indexapp.BatchLimits, fn indexapp.StateBatchFunc) (indexapp.StateTxsResult, error) {
 	if err := ctx.Err(); err != nil {
 		return indexapp.StateTxsResult{}, err
@@ -169,13 +171,13 @@ type stateDiffPlan struct {
 // last built from. found is false when main does not exist yet.
 //
 // Errors: indexapp.ErrStateUnavailable, bare, when the head of main has no
-// state tree; loadMain's "read main ref: ...", "read main commit: ..." and
-// "read main tree: ...", and "read state tree: ...", wrapping go-git's
-// errors; those of indexedStateTree and of opening the repository.
+// state tree; those of loadMain, but a missing main, of indexedStateTree and
+// of opening the repository. Other errors name the failed step.
 // Concurrency: holds the cached handle while it reads.
 //
 // Time: O(n) | Space: O(n), where n is the number of entries of the root and
-// state trees it decodes.
+// state trees it decodes; plus the handle (acquireRepo) and the read of the
+// ref (loadMain).
 func (rt *Runtime) planStateDiff(repoPath string, state indexapp.State) (stateDiffPlan, bool, error) {
 	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
@@ -211,8 +213,7 @@ func (rt *Runtime) planStateDiff(repoPath string, state indexapp.State) (stateDi
 // commit without state tree.
 //
 // Errors: indexapp.ErrCommitNotFound, bare, when the indexed commit is gone
-// too; "read state tree: ...", "read commit: ..." and "read commit tree:
-// ..." wrapping go-git's errors.
+// too. Other errors name the failed step.
 // Concurrency: the caller holds repo.
 //
 // Time: O(n) | Space: O(n), where n is the number of entries of the trees it
@@ -270,10 +271,9 @@ type stateBatch struct {
 // stream, and what the batch before it left for the others.
 // Guarantees: the first batch starts the walk, which the next ones go on
 // with: *walker stands at the first transaction this batch did not take.
-// Errors: "read state tree: ..." and "read indexed state tree: ..." wrapping
-// go-git's errors, for the first batch, which reads the two roots; "read tx
-// file <path>: ..." when a blob cannot be read; those of the walk
-// (changedTxWalker) and of opening the repository.
+// Errors: those of the walk (changedTxWalker) and of opening the
+// repository. Other errors name the failed step: the read of a root, which
+// only the first batch does, or of a tx file.
 // Concurrency: holds the cached handle for the whole batch, and leaves the
 // walker with nothing that belongs to it.
 // Why it stops before the first transaction that does not fit: that blob is
@@ -281,7 +281,7 @@ type stateBatch struct {
 //
 // Time: O(e + b) | Space: O(w + b), where e is the entries of the changed
 // directories the batch walks, b the bytes of its transactions and w the
-// entries of the directories along one path.
+// entries of the directories along one path; plus the handle (acquireRepo).
 func (rt *Runtime) readStateBatch(ctx context.Context, repoPath string, plan stateDiffPlan, walker **changedTxWalker, limits indexapp.BatchLimits) (stateBatch, error) {
 	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
@@ -346,13 +346,11 @@ func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 // a commit without parent; deleted files are left out.
 //
 // Errors: the context's error; indexapp.ErrMergeCommitUnsupported, bare, for
-// a commit with more than one parent; "read commit: ..." wrapping go-git's
-// error; those of commitTxFiles and of opening the repository.
+// a commit with more than one parent; those of commitTxFiles and of opening
+// the repository. Other errors name the failed step.
 // Concurrency: holds the cached handle while it reads.
 //
-// Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
-// trees the diff visits (of the whole tree for a commit without parent) and
-// b the bytes of the transactions returned.
+// Time: see commitTxFiles, plus the handle (acquireRepo).
 func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) ([]indexapp.CommitTx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -382,18 +380,18 @@ func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) (
 // for the statistics.
 //
 // Guarantees: deleted files are left out; nothing is decoded.
-// Errors: the context's error, checked before each file; "read commit tree:
-// ...", "read commit parent: ...", "read parent tree: ...", "diff trees:
-// ..." and "read change action: ..." wrapping go-git's errors; those of
-// readTreeFile for a changed file; "read tx file <path>: ..." for a file of
-// the whole tree, and the errors of walking it.
+// Errors: the context's error, checked before each file; those of
+// readTreeFile for a changed file; go-git's, as they are, from the walk of
+// the whole tree. Other errors name the failed step.
 // Concurrency: the caller holds the handle commit was read through.
 // Why the type of the index sync: it hands the slice on as it is, once per
 // commit of a history sync; the statistics decode each element.
 //
 // Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
 // trees the diff visits (of the whole tree without a single parent) and b
-// the bytes of the transactions returned.
+// the bytes of the transactions returned. Without a single parent the time
+// counts the bytes of every file of the tree, whatever root is: the walk
+// loads each blob it passes.
 func commitTxFiles(ctx context.Context, commit *object.Commit, root string) ([]indexapp.CommitTx, error) {
 	tree, err := commit.Tree()
 	if err != nil {

@@ -73,15 +73,15 @@ func (Files) Abs(path string) (string, error) {
 // behind.
 // Concurrency: safe; every call gets a directory of its own. ctx is not
 // consulted: creating one directory is not worth cancelling, and a canceled
-// operation stops in its next copy, as it always has.
+// operation stops in its next copy.
 // Why the walk upwards only for a directory that does not exist: a backup
 // creates the directories of its output, and a restore those of its target,
 // only once the work is done; until then the nearest directory that exists
 // is on the file system they will be on.
 //
-// Time: O(k), and O(n) for remove | Space: O(1), where k is the number of
-// directories above near that do not exist (none: one system call) and n the
-// number of entries under the directory when remove runs.
+// Time: O(k) | Space: O(1), where k is the number of directories above near
+// that do not exist (none: one system call). remove: O(n) | O(1), where n is
+// the number of entries under the directory when it runs.
 func (Files) Scratch(_ context.Context, near, prefix string) (string, func(), error) {
 	dir, err := os.MkdirTemp(near, prefix)
 	for near != "" && errors.Is(err, fs.ErrNotExist) {

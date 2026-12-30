@@ -3,13 +3,9 @@
 // (pkg/ledgerdbsdk). Each wires a use case the same way only because both
 // build it here.
 //
-// A Process holds what one process shares between its stores, maintainers,
-// inspectors, schema validators and use cases: the git runtime, the cache of
-// compiled schemas, and the codecs, the wall clock and the one id generator
-// every use case is built with. A Repo is a store of a process bound to one
-// repository, with the settings of one SDK client or one CLI invocation, and
-// builds the document use cases and the index sync on it, bound to the same
-// repository.
+// A Process holds what one process shares, and a Repo is a store of a
+// process bound to one repository, on which it builds the document use
+// cases, the index sync and the exchanges with origin (see each type).
 //
 // Invariants: everything is built on the git runtime of its Process, so two
 // clients or invocations of one process share repository handles,
@@ -56,15 +52,18 @@ import (
 // Invariants: NewProcess, or InitProcess in place, makes one per process
 // (the CLI per invocation it executes, shared by the requests of serve; the
 // SDK one for its whole process); every store of the process comes from
-// Repo, and every use case is built with Codecs, whose IDs is ids unless a
+// Git (through Repo, but for the one the CLI verifies a restored repository
+// with), and every use case is built with Codecs, whose IDs is ids unless a
 // test replaced it (wire.WithIDs). A Process is used through its pointer
 // only, and never copied: ids holds a lock, and Codecs.IDs points to it.
 // Concurrency: safe for use from any number of goroutines.
 type Process struct {
-	// Git is the git runtime of the process. Its owner calls its switches
-	// and its methods that build no use case: background compaction for a
-	// resident process, the manifest of a repository, and, in tests, the
-	// closing of pack files between operations.
+	// Git is the git runtime of the process. Its owner uses it for what
+	// this package does not build: background compaction for a resident
+	// process, the manifest and the object counts of a repository, the
+	// adapters of the use cases only the CLI builds (clone, restore, the
+	// manifest repair), and, in tests, the closing of pack files between
+	// operations.
 	Git *gitrepo.Runtime
 	// Codecs are the codecs, the wall clock and the id generator of every
 	// use case of the process: built once here, so that the roots do not
@@ -86,8 +85,6 @@ type Process struct {
 // the pack compactions that fail (logCompactionFailure), an empty schema
 // cache, and its codecs: canonical JSON, TxV3, JSON Patch, SHA-256, the wall
 // clock and its id generator.
-//
-// Time: O(1) | Space: O(1).
 func NewProcess() *Process {
 	p := new(Process)
 	InitProcess(p)
@@ -101,8 +98,6 @@ func NewProcess() *Process {
 // Requires: p points to a zero Process at the address it keeps for its
 // whole life, which nothing uses yet: Codecs.IDs points into it.
 // Concurrency: the caller's alone until it returns.
-//
-// Time: O(1) | Space: O(1).
 func InitProcess(p *Process) {
 	p.Git = gitrepo.NewRuntime(gitrepo.RuntimeOptions{CompactionFailed: logCompactionFailure})
 	p.schemas = schema.NewCache()
@@ -156,8 +151,6 @@ func logCompactionFailure(repoPath string, err error) {
 //
 // Requires: repoPath is the path the driver resolved, or a blank one, which
 // the run rejects with domain.ErrRepoPathRequired.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
 	return maintenanceapp.NewRunService(repoPath, maintenanceapp.RunPorts{Repo: p.Git.NewMaintainer(repoPath), Sidecar: sqliteindex.Sidecar{}, Clock: p.Codecs.Clock})
 }
@@ -168,8 +161,6 @@ func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
 // sqliteindex.Sidecar, which never creates one.
 //
 // Requires: as RunService.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) DoctorService(repoPath string) *doctorapp.Service {
 	return doctorapp.NewService(repoPath, doctorapp.Ports{Inspector: p.Git.NewInspector(repoPath), Sidecar: sqliteindex.Sidecar{}, Clock: p.Codecs.Clock})
 }

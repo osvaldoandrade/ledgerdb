@@ -18,7 +18,7 @@ import (
 // before the format.
 // Concurrency: builds a value of its own; safe from any goroutine.
 //
-// Time: O(1) | Space: O(1).
+// Time: see platform.NewLogHandler.
 func (*Process) LogHandler(level, format string, out io.Writer) (slog.Handler, error) {
 	return platform.NewLogHandler(level, format, out)
 }

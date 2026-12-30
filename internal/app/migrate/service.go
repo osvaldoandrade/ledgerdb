@@ -121,7 +121,9 @@ func NewService(repoPath string, ports Ports) *Service {
 }
 
 // Migration is a single migration file descriptor. Name, the file name
-// without ".json", is what the manifest records.
+// without ".json", is what the manifest records. No code reads Slug: it
+// stays because TestCharDiscoveryOrderAndIgnoredEntries compares whole
+// Migration values.
 type Migration struct {
 	Name     string // e.g. "0001_users"
 	Number   int    // the leading digits as a number: 1
@@ -146,7 +148,9 @@ type ApplyOptions struct {
 }
 
 // ApplyResult summarizes an Apply run. A list with nothing in it is nil, so
-// it encodes as null (the CLI prints its own [] instead).
+// it encodes as null (the CLI prints its own [] instead). Only tests encode
+// it and StatusResult by their JSON tags: TestCharApplyRunsEachMigration,
+// TestCharApplyPlan and TestCharStatus pin that form.
 type ApplyResult struct {
 	Applied []string `json:"applied"` // the migrations applied, in order
 	Pending []string `json:"pending"` // a dry run's plan; nil otherwise
@@ -175,10 +179,10 @@ type StatusResult struct {
 // Errors: those of load; ErrAppliedMissing with the first such name in the
 // manifest's order; ErrTargetNotFound with the target in at least four
 // digits, after the check of the applied names; all with the zero result.
-// Then "apply <name>: <cause>" with the cause of applyOne in the chain, or
-// "persist manifest after <name>: <cause>", with the result listing the
-// migrations applied so far; in the second case it lists <name> too,
-// although the manifest does not, so the next apply runs it again.
+// Then the error of applyOne or of the manifest's write, wrapped with the
+// step and the name of the migration, with the result listing the
+// migrations applied so far; after a failed write it lists that migration
+// too, although the manifest does not, so the next apply runs it again.
 // Concurrency: see the package comment.
 //
 // Time: O(n + m·log m + a) | Space: O(n + a), plus the ports' costs, where n
@@ -232,7 +236,8 @@ func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, er
 // Errors: those of load.
 // Concurrency: see the package comment.
 //
-// Time: O(n + m·log m + a) | Space: O(n + a), as Apply.
+// Time: O(n + m·log m + a) | Space: O(n + a), plus the ports' costs, with
+// n, m and a as in Apply.
 func (s *Service) Status(ctx context.Context) (StatusResult, error) {
 	manifest, migrations, err := s.load(ctx)
 	if err != nil {
@@ -258,8 +263,8 @@ func (s *Service) Status(ctx context.Context) (StatusResult, error) {
 // discoverMigrations.
 // Concurrency: see the package comment.
 //
-// Time: O(n + m·log m) | Space: O(n), plus the ports' costs, as
-// discoverMigrations.
+// Time: O(n + m·log m) | Space: O(n), plus the ports' costs, with n and m
+// as in discoverMigrations.
 func (s *Service) load(ctx context.Context) (domain.Manifest, []Migration, error) {
 	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return domain.Manifest{}, nil, err
@@ -282,10 +287,10 @@ func (s *Service) load(ctx context.Context) (domain.Manifest, []Migration, error
 // read only now, when its turn comes, so a broken file stops the apply there
 // and dry runs never notice it.
 //
-// Errors: "read migration: <cause>", "parse migration: <cause>", "migration
-// <name>: collection is required", "migration <name>: schema is required",
-// and the applier's error as it is. Apply prefixes them with the migration's
-// name.
+// Errors: the applier's error as it is. Other errors name the failed step
+// (the read, the parse) or the field the file lacks (collection, schema),
+// and carry no sentinel of this package. Apply prefixes them with the
+// migration's name.
 // Concurrency: see the package comment.
 //
 // Time: O(b + i) | Space: O(b + i), where b is the size of the migration file
@@ -323,10 +328,10 @@ func (s *Service) applyOne(ctx context.Context, m Migration) error {
 // after 9999 and 00002 equals 0002), then by name. Other files ending in
 // ".json", in that exact case, are errors; every other file is ignored.
 //
-// Errors: "read migrations dir: <cause>" when the directory cannot be
-// listed; ErrInvalidMigrationName, followed by the file name, for the first
-// bad name in the order of the file names; "parse migration number <file>:
-// <cause>" (without the sentinel) for a number too large for an int.
+// Errors: the error of List, wrapped, when the directory cannot be listed;
+// ErrInvalidMigrationName, followed by the file name, for the first bad
+// name in the order of the file names; an error that names the file,
+// without the sentinel, for a number too large for an int.
 // Concurrency: see the package comment.
 //
 // Time: O(m·log m + n) | Space: O(n), where n is the number of files listed

@@ -21,8 +21,7 @@ import (
 	"github.com/evanphx/json-patch/v5"
 )
 
-// Patcher implements the patcher ports of the use cases (doc.Patcher,
-// chain.Patcher, index.Patcher, integrity.Patcher, maintenance.Patcher).
+// Patcher implements chain.Patcher, the patcher port of the use cases.
 //
 // Concurrency: the zero value is ready and holds nothing, so one value may
 // serve any number of goroutines. The library reads only its arguments and
@@ -40,10 +39,10 @@ type Patcher struct{}
 // comes back as it is (nil stays nil) whatever the operations say, once
 // the patch decodes.
 // Errors: ctx.Err() as it is when ctx has already ended, before any work;
-// "decode patch: <cause>" when patch is not a JSON Patch, checked before
-// doc is looked at; "apply patch: <cause>" when doc is not a JSON object or
-// array, or an operation does not apply (a failed test, a missing path, an
-// index out of range). Both wrap the library's error, so its sentinels
+// the library's error when patch is not a JSON Patch, checked before doc is
+// looked at, and when doc is not a JSON object or array, or an operation
+// does not apply (a failed test, a missing path, an index out of range).
+// Both are wrapped behind the step that failed, so the library's sentinels
 // (ErrInvalid, ErrMissing, ErrTestFailed, ErrInvalidIndex,
 // ErrExpectedObject) still match; the result is nil with either.
 // Concurrency: no shared state; safe from any goroutine.

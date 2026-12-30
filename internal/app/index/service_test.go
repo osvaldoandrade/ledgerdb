@@ -953,7 +953,7 @@ func TestSyncServiceBatchesCommits(t *testing.T) {
 	}
 }
 
-// stubSpecReader is an IndexSpecReader that serves the specs of each
+// stubSpecReader is an SpecReader that serves the specs of each
 // collection from a map and counts the calls.
 type stubSpecReader struct {
 	specs map[string][]domain.IndexSpec

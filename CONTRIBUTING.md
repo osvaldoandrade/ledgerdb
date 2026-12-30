@@ -124,9 +124,14 @@ between releases.
 
 To add a benchmark to the gate, list it in `bench/gate.conf`. It must do the
 same work in every round and on both sides: build expensive fixtures once per
-process (see `sharedRepo` in `bench/bench_test.go`), pin the iteration count
-(for example `200x`) when an operation gets slower as writes accumulate, and
-report `p50-ms` (see `latency` in the same file) when it writes to disk.
+process (see `sharedRepo` in `bench/bench_test.go`, and `packedFixture`, which
+it is built on and which packs a fixture into the same packs on both sides),
+pin the iteration count (for example `200x`) when an operation gets slower as
+writes accumulate, and report `p50-ms` (see `latency` in the same file) when
+it writes to disk. The gate does not pass `-benchmem`: a benchmark that runs
+LedgerDB in its own process calls `b.ReportAllocs()`, so that its allocations
+are compared; one that starts `ledgerdb` as another process reports the peak
+memory of that process instead (`peak-rss-B/op`).
 
 Each side is built with the Go named by the `toolchain` line of its own
 `go.mod`, as its release binaries would be. A pull request that raises the

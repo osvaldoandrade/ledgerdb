@@ -30,14 +30,13 @@ type QueryExplainer interface {
 // run a query on the sidecar (queryapp.ExplainService.Explain, on a
 // query-only connection) as a tree (writeExplainResult).
 //
-// Errors: queryapp.ErrQueryRequired for a blank query, a validation error
-// (exit 2), before the sidecar is opened; domain.ErrInvalidSQL, wrapped, for
-// SQL SQLite rejects or more than one statement, exit 2; a sidecar that
-// cannot be read, exit 1.
+// Errors: queryapp.ErrQueryRequired for a blank query, before the sidecar is
+// opened; domain.ErrInvalidSQL, wrapped, for SQL SQLite rejects or more than
+// one statement; the explainer's for a sidecar that cannot be read.
 // Concurrency: see RootOptions.
 //
-// Time: O(s) | Space: O(s) for the command, where s is the number of steps
-// of the plan, plus SQLite's planning.
+// Time: O(1) | Space: O(1) to build. RunE: O(s·d) | O(s), where s is the
+// number of steps of the plan and d its depth, plus SQLite's planning.
 func newQueryExplainCmd(opts *RootOptions) *cobra.Command {
 	var dbPath string
 	cmd := &cobra.Command{

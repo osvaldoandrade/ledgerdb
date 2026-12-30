@@ -638,7 +638,7 @@ func (tr *charTranscript) attempt(fn func() bool) {
 // finish compares the transcript with its golden file (charCompareGolden).
 //
 // Time: O(n) | Space: O(n), where n is the size of the transcript, plus
-// charDiff's cost when it differs.
+// the cost of testutil.Diff when it differs.
 func (tr *charTranscript) finish() {
 	tr.t.Helper()
 	charCompareGolden(tr.t, tr.name+".golden", charTranscriptHeader+strings.Join(tr.steps, "\n"))

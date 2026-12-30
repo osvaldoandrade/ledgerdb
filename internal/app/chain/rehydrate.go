@@ -89,10 +89,10 @@ func Rehydrate(ctx context.Context, chain []Entry, patcher Patcher) (State, erro
 // Guarantees: the State of the head, its Doc taken as stored (snapshots) or
 // as the patcher returned it; the zero State with any error.
 // Errors: ErrNoTxs for an empty chain; the context's error, checked before
-// each entry; ErrPatcherRequired, ErrPatchAfterDelete and the "without base"
-// errors from State.apply; domain.ErrMissingPayload for a MERGE that carries
-// nothing and domain.ErrInvalidOp for an unknown operation, both named by
-// replayErr; the patcher's error, unwrapped.
+// each entry; ErrPatcherRequired, ErrPatchAfterDelete, ErrPatchWithoutBase
+// and ErrMergeWithoutBase from State.apply; domain.ErrMissingPayload for a
+// MERGE that carries nothing and domain.ErrInvalidOp for an unknown
+// operation, both named by replayErr; the patcher's error, unwrapped.
 // Concurrency: no shared state; safe from any goroutine, given a patcher
 // that is.
 //
@@ -166,8 +166,8 @@ func (s *State) apply(ctx context.Context, entry Entry, patcher Patcher, without
 	return nil
 }
 
-// replayErr keeps the historical messages ("patch without base document")
-// while naming the offending tx when it is known: "<err> (tx <hash>)", or err
+// replayErr names the offending tx when it is known, after the sentinel's
+// own text ("patch without base document"): "<err> (tx <hash>)", or err
 // itself for an entry without hash.
 //
 // Concurrency: pure; safe from any goroutine.

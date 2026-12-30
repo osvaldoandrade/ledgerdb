@@ -261,9 +261,9 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	return txHash, nil
 }
 
-// syncTestRef reads the ref name of repoPath from disk the way updateRefCAS
-// compares it (the loose ref, else packed-refs), and returns
-// plumbing.ZeroHash when the ref does not exist. It resolves the git
+// syncTestRef reads the ref name of repoPath from disk the way
+// objstore.UpdateRef compares it (the loose ref, else packed-refs), and
+// returns plumbing.ZeroHash when the ref does not exist. It resolves the git
 // directory from the path alone, without a handle of the runtime's cache, so
 // reading a ref does not change which handles are open. A read error fails
 // the test.

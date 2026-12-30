@@ -14,9 +14,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/backupfix"
@@ -82,9 +80,7 @@ func digest(data string) string {
 // TestTargetStatesAndScratchCleanup pins the state Target reports for each
 // kind of path and what is left there once a restore that worked next to it
 // cleaned up: nothing at a path that was absent, an empty directory where
-// one was, and everything that was there otherwise. It is the test of
-// Target's undo (TestTargetStatesAndUndo) moved to what replaced it: a
-// restore no longer writes at its target and undoes that, it writes in the
+// one was, and everything that was there otherwise. A restore writes in the
 // scratch directory Scratch makes near the target and removes that
 // directory, so its cleanup cannot delete what was at the target, nor what
 // another process put there meanwhile.
@@ -639,42 +635,4 @@ func TestPublishReportsAMoveThatFails(t *testing.T) {
 		t.Fatalf("Publish of a missing directory = %v, %v", state, err)
 	}
 	backupfix.AssertDir(t, base)
-}
-
-// TestHeldOpen pins which failures of a rename are tried again: the three
-// ways Windows refuses to move what another handle keeps open, also wrapped
-// as os.Rename wraps them, and nothing on any other system, where the same
-// numbers mean an I/O error or a broken pipe and waiting helps nothing.
-func TestHeldOpen(t *testing.T) {
-	wrapped := func(errno syscall.Errno) error {
-		return &os.LinkError{Op: "rename", Old: "a", New: "b", Err: errno}
-	}
-	for _, tc := range []struct {
-		goos string
-		err  error
-		want bool
-	}{
-		{"windows", wrapped(5), true},
-		{"windows", wrapped(32), true},
-		{"windows", wrapped(33), true},
-		{"windows", syscall.Errno(32), true},
-		{"windows", wrapped(2), false},
-		{"windows", wrapped(145), false}, // ERROR_DIR_NOT_EMPTY
-		{"windows", errors.New("rename a b: access is denied"), false},
-		{"windows", nil, false},
-		{"linux", wrapped(5), false},
-		{"darwin", wrapped(32), false},
-		{"linux", nil, false},
-	} {
-		if got := heldOpen(tc.goos, tc.err); got != tc.want {
-			t.Errorf("heldOpen(%s, %v) = %v, want %v", tc.goos, tc.err, got, tc.want)
-		}
-	}
-	var total time.Duration
-	for _, delay := range heldRetryDelays {
-		total += delay
-	}
-	if total != 631*time.Millisecond {
-		t.Errorf("the waits add up to %v, want 631ms, as the git adapter's", total)
-	}
 }

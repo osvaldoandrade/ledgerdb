@@ -1,9 +1,9 @@
 // Package memstore is a stream store in memory for the tests of the use
-// cases: it implements every stream port of internal/app/chain (StreamReader,
-// StreamWalker, and the read of a head and the write the document services
-// add to them) with the same shapes as the git store (HEAD names a file
-// "tx/<name>", a state stream holds tx/current.txpb), and counts its reads,
-// so that a test can assert that a lazy read stays bounded.
+// cases: it implements the ports that read one stream (chain.StreamReader
+// and chain.StreamWalker) and the read of a head and the write the document
+// services add to them, with the same shapes as the git store (HEAD names a
+// file "tx/<name>", a state stream holds tx/current.txpb), and counts its
+// reads, so that a test can assert that a lazy read stays bounded.
 //
 // It exists for tests only (see package testutil). It imports the chain
 // package, the domain and the two codecs it fills streams with, so the

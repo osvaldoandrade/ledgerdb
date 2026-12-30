@@ -156,7 +156,7 @@ type Workspace interface {
 // "input", "target"). The repository path never comes this way: the driver
 // resolved it before the service was built.
 //
-// Errors: "resolve <what> path: <cause>".
+// Errors: the error of Workspace.Abs, wrapped.
 //
 // Time: O(n) | Space: O(n), where n is the length of the result.
 func absPath(ws Workspace, what, path string) (string, error) {

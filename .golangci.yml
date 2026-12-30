@@ -7,15 +7,58 @@ run:
 linters:
   enable:
     - errcheck
+    - errorlint
+    - funlen
+    - gocognit
     - govet
     - ineffassign
+    - nolintlint
+    - revive
     - staticcheck
     - unused
+  settings:
+    # errorlint, funlen, gocognit and revive guard the code standard: a
+    # cause is wrapped with %w and matched with errors.Is and errors.As,
+    # functions stay short and flat, and every exported name and every
+    # package has a doc comment. nolintlint guards the exceptions: a
+    # `//nolint` names its linter and gives its reason on the same line.
+    #
+    # The limits of funlen and gocognit are the largest values the code
+    # that ships has, so that no function grows past the longest one there
+    # is (three functions of internal/testutil are above them, and say so
+    # on their line). Lower a limit when the function that sets it gets
+    # shorter; never raise one:
+    #   lines       74  newTree (internal/cli/root.go)
+    #   statements  51  copyPackEntries (internal/infra/gitrepo/objstore/packcompact.go)
+    #   complexity  36  parseManifestFields (internal/infra/gitrepo/manifest.go)
+    funlen:
+      lines: 74
+      statements: 51
+      ignore-comments: true
+    gocognit:
+      min-complexity: 36
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
   exclusions:
     paths:
       # Third-party code kept as close to upstream as possible (see the
       # README.md of each package).
       - internal/thirdparty/
+    rules:
+      # A test compares an error with == and asserts its concrete type on
+      # purpose: it pins that the code returns the sentinel itself, where
+      # errors.Is would also accept a wrapped one. And a test is as long as
+      # its table of cases.
+      - path: _test\.go$
+        linters:
+          - errorlint
+          - funlen
+          - gocognit
 
 formatters:
   enable:

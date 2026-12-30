@@ -19,9 +19,9 @@ import (
 // acknowledged write survives a power loss, the write must not be
 // acknowledged: PutTx returns an error that says the write is committed and
 // its durability unknown, which matches no error a caller retries, and the
-// document is there. The error used to be dropped, so the write was
-// acknowledged as durable. Ordered and relaxed durability promise no device
-// flush and are unchanged.
+// document is there. Were the error dropped, the write would be acknowledged
+// as durable. Ordered and relaxed durability promise no device flush, and
+// report none that failed.
 func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

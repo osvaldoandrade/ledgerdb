@@ -92,9 +92,6 @@ func (s *GetService) Get(ctx context.Context, collection, docID string) (GetResu
 			return GetResult{Payload: tx.Snapshot, TxHash: s.hasher.SumHex(blob.Bytes), TxID: tx.TxID, Op: tx.Op}, nil
 		}
 	}
-	// No usable state entry: rebuild from the stream. The lazy walk reads
-	// only the txs after the newest snapshot, so `maintenance snapshot`
-	// bounds this cost.
 	doc, head, err := rebuild(ctx, s.store, s.decoder, s.hasher, s.patcher, ref.stream(), "")
 	if err != nil {
 		return GetResult{}, err

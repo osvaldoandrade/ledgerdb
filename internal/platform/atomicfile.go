@@ -27,8 +27,8 @@ import (
 // device flushes, and a test counts the calls.
 
 // WriteStep names a step of WriteFileAtomic, in the order the steps run. A
-// caller words a failure by the step that failed, as its file's writer
-// always did ("sync collection policy: ...", "replace <name>: ...").
+// caller words a failure by the step that failed ("replace <name>: ...",
+// "sync collection policy: ...").
 type WriteStep int
 
 // The steps of WriteFileAtomic.
@@ -89,16 +89,15 @@ const linkDepth = 40
 
 // WriteFileAtomic replaces the file at path with data without ever exposing
 // a torn file: it writes data to a temporary file in the same directory and
-// renames it over path, flushing as persist says and in no other way. It is
-// the writer of the files that always were a new file renamed into place:
-// the file it leaves is a new one, with the mode asked for.
+// renames it over path, flushing as persist says and in no other way. The
+// file it leaves is a new one, with the mode asked for; OverwriteFilesAtomic
+// is the writer that keeps what the file there has.
 //
 // Requires: temp is the base name of the temporary file, in which "*"
 // stands for a random number, as os.CreateTemp reads a pattern. Each file
-// keeps the pattern its writer always had, since the name shows in the
-// errors of the file system. persist is what the writer of that file
-// flushes: a flush added there costs every write of the file a wait for the
-// device.
+// has a pattern of its own, since the name shows in the errors of the file
+// system. persist is what the writer of that file flushes: a flush added
+// there costs every write of the file a wait for the device.
 // Guarantees: path holds data, whole, or keeps the content it had; a reader
 // that opens path at any moment, in any process, reads one or the other. The
 // file gets the permission bits perm, less the umask of the process; the
@@ -164,10 +163,10 @@ type staged struct {
 
 // OverwriteFilesAtomic is os.WriteFile for each of files, and os.Remove for
 // the ones marked so, without the torn file and with the flushes of persist
-// shared by all of them: for the files that used to be written in place
-// (db.yaml, the schema and the indexes of a collection), it keeps everything
-// an in-place write gave them but the window in which a reader finds half a
-// file, and makes several of them durable for the price of one.
+// shared by all of them: for the files that keep what the file in their
+// place has (db.yaml, the schema and the indexes of a collection), it keeps
+// everything an in-place write gives them but the window in which a reader
+// finds half a file, and makes several of them durable for the price of one.
 //
 // Guarantees: a reader sees the old file or the new one, never a partial
 // one, and so does whoever reads after the process crashed at any step. As
@@ -193,7 +192,7 @@ type staged struct {
 // persist.Dir runs once for each directory in which something changed. So a
 // failure before the first rename leaves every file as it was, and the
 // device is flushed once for the whole call, not once for each file.
-// What an in-place write gave and this cannot: the directory of a file must
+// What an in-place write gives and this cannot: the directory of a file must
 // be writable, since the new content arrives as a new file; other hard
 // links to the old file keep the old content; and the new file belongs to
 // the user of this process, whoever owned the old one. The files of one
@@ -210,9 +209,11 @@ type staged struct {
 // Concurrency: as WriteFileAtomic. The check that a file is writable and its
 // rename are two steps: a mode changed in between is not seen.
 //
-// Time: O(n) | Space: O(n), where n is the total size of the data, plus one
-// lstat per link followed. The space is the copy of each file of the same
-// size as its data, read to be compared.
+// Time: O(n + f·log f) | Space: O(n + f), where n is the total size of the
+// data and f is len(files) (the directories that changed are sorted), plus
+// one lstat per link followed. The space is the copy of each file of the
+// same size as its data, read to be compared, and the list of what was
+// staged.
 func OverwriteFilesAtomic(files []Overwrite, persist Persist) (int, error) {
 	var ready []staged
 	discard := func() {
@@ -318,7 +319,7 @@ func probe(file Overwrite) (perm os.FileMode, keep, write bool, err error) {
 // cause of "sync <path>". The caller asked for path to be written: the
 // error names it.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(d) | Space: O(1), where d is the depth of err's chain.
 func named(err error, path string) error {
 	var failed *fs.PathError
 	if errors.As(err, &failed) {

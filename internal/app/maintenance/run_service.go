@@ -171,8 +171,8 @@ type RunService struct {
 // NewRunService builds a RunService bound to the repository at repoPath,
 // over ports whose repository port, which serves every step, is bound to the
 // same repository. A blank repoPath is kept as it is and refused by Run.
-// ports.Sidecar may be nil when RunOptions.DBPath is never set; Run fails
-// without ports.Repo or ports.Clock.
+// ports.Sidecar may be nil (see RunPorts); Run fails without ports.Repo or
+// ports.Clock.
 func NewRunService(repoPath string, ports RunPorts) *RunService {
 	repo := ports.Repo
 	return &RunService{
@@ -217,17 +217,16 @@ type Unlocker interface {
 // even after a failure or a cancellation (with a context that is not
 // cancelled: the record is how operators learn that maintenance was
 // interrupted).
-// Errors: domain.ErrRepoPathRequired for a blank bound path, then
-// "maintenance: missing dependencies" (no composition root builds a run
-// without its ports: the characterization tests pin this error), each with
-// a zero result; "lock
-// repository for maintenance: <cause>" (the cause wraps domain.ErrRepoBusy
-// on timeout) with only the path and start time, and no record; otherwise
-// the first failure among the git steps and the unlock, both when both
-// failed (see runLocked), the sidecar (see maintainSidecar) and the record
-// ("write maintenance record: <cause>"), each wrapping its cause. A record
-// that cannot be written after a clean run leaves the result's status "ok";
-// the characterization tests pin it.
+// Errors: domain.ErrRepoPathRequired for a blank bound path, then an error
+// for a service without its repository port or clock (no composition root
+// builds a run without its ports: the characterization tests pin this
+// error), each with a zero result; the locker's error, wrapped (it wraps
+// domain.ErrRepoBusy on timeout), with only the path and start time, and no
+// record; otherwise the first failure among the git steps (ErrFsckFailed
+// among them) and the unlock, both when both failed (see runLocked), the
+// sidecar (see maintainSidecar) and the record, each wrapping its cause and
+// naming the failed step. A record that cannot be written after a clean run
+// leaves the result's status "ok"; the characterization tests pin it.
 // Concurrency: see RunService.
 // Why the sidecar runs after the unlock: it is independent of git objects,
 // so writers are blocked only as long as git needs.
@@ -294,13 +293,12 @@ type ReflogExpirer interface {
 // panics (the panic goes on to the caller). result.Before and result.After
 // hold the counts that succeeded; result.Steps ends with the step that
 // failed, if one did.
-// Errors: "count objects: <cause>", "maintenance <step>: <cause>" or
-// ErrFsckFailed (see fsck), each wrapping its cause; "unlock repository:
-// <cause>" when the lock cannot be released. When a step failed and the
-// unlock failed too, both errors are returned, joined (errors.Join: the
-// step's text, a line break, the unlock's), and errors.Is matches either
-// cause: a lock left behind keeps every writer out, so its error is not
-// dropped for the step's.
+// Errors: ErrFsckFailed (see fsck); otherwise the error of a count, of a
+// step or of the unlock, each wrapping its cause and naming what failed.
+// When a step failed and the unlock failed too, both errors are returned,
+// joined (errors.Join: the step's text, a line break, the unlock's), and
+// errors.Is matches either cause: a lock left behind keeps every writer
+// out, so its error is not dropped for the step's.
 // Concurrency: called by Run only; the steps run under the lock.
 // Why the unlock is deferred: no return path, and no panic, can leave the
 // repository locked.
@@ -355,7 +353,7 @@ type ObjectCounter interface {
 // step's duration.
 //
 // Requires: the exclusive repository lock is held.
-// Errors: "count objects: <cause>", wrapping the port's error.
+// Errors: the port's error, wrapped.
 //
 // Time: O(1) here, plus the port's walk of the object directory | Space:
 // O(1).
@@ -425,7 +423,7 @@ type LoosePruner interface {
 //
 // Requires: the exclusive repository lock is held; result.After is the count
 // taken after the repack.
-// Errors: "maintenance prune: <cause>" or "count objects: <cause>".
+// Errors: those of step and of countObjects.
 // Why it may be skipped: `git prune` walks every reachable object, which is
 // wasted when the repack left nothing loose (the common case for geometric
 // repacks).
@@ -456,9 +454,9 @@ type ConnectivityChecker interface {
 // step whose detail is git's output.
 //
 // Requires: the exclusive repository lock is held.
-// Errors: "maintenance fsck: <cause>" when the check could not run;
-// ErrFsckFailed itself when it found problems and git printed nothing, else
-// ErrFsckFailed followed by git's output.
+// Errors: that of step when the check could not run; ErrFsckFailed itself
+// when it found problems and git printed nothing, else ErrFsckFailed
+// followed by git's output.
 //
 // Time: O(1) here, plus git's walk of every reachable object | Space: O(1).
 func (s *RunService) fsck(ctx context.Context, requested bool, result *RunResult) error {
@@ -491,12 +489,10 @@ func (s *RunService) fsck(ctx context.Context, requested bool, result *RunResult
 // empty.
 //
 // Requires: dbPath is trimmed and not blank.
-// Errors: "maintenance: sqlite maintainer not configured", and no step, when
-// the service has no maintainer (no composition root builds one without: the
-// characterization tests pin this error); "maintenance sqlite: <cause>"
-// otherwise. A
-// maintainer that answers "skipped" has its error dropped; the
-// characterization tests pin it.
+// Errors: an error of its own, and no step, when the service has no
+// maintainer (no composition root builds one without: the characterization
+// tests pin this error); that of step otherwise. A maintainer that reports
+// a skip has its error dropped; the characterization tests pin it.
 // Concurrency: Run calls it after releasing the repository lock; SQLite's
 // own locking orders it with an index sync.
 //
@@ -533,8 +529,8 @@ var errSkipped = errors.New("skipped")
 // duration is the clock's distance across fn, never negative, so a clock
 // that steps back reads as zero.
 //
-// Errors: fn's error wrapped as "maintenance <name>: <cause>"; nil when the
-// step is ok or skipped.
+// Errors: fn's error, wrapped with the name of the step; nil when the step
+// is ok or skipped.
 // Concurrency: runs on Run's goroutine; result belongs to that run alone.
 //
 // Time: O(1) amortized, plus fn | Space: O(1) amortized.
@@ -557,8 +553,6 @@ func (s *RunService) step(result *RunResult, name string, fn func() (string, err
 
 // skip appends a step that did not run, with reason as its detail and no
 // duration. Concurrency: as step.
-//
-// Time: O(1) amortized | Space: O(1) amortized.
 func (s *RunService) skip(result *RunResult, name, reason string) {
 	result.Steps = append(result.Steps, StepResult{Name: name, Status: StepSkipped, Detail: reason})
 }
@@ -577,7 +571,7 @@ type RecordStore interface {
 // runErr. After a failed run it reads the previous record to carry its last
 // success over; a previous record that cannot be read counts as none.
 //
-// Errors: "write maintenance record: <cause>", wrapping the port's error.
+// Errors: the error of RecordStore.WriteRecord, wrapped.
 // Concurrency: called by Run with a context that is not cancelled, after the
 // lock is released; the port replaces the file atomically, so a reader
 // (doctor) sees the old record or the new one.

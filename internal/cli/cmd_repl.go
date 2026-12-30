@@ -25,10 +25,10 @@ const (
 // line in its own process: the lines of the standard input of the process,
 // interactively, or those of --script.
 //
-// Errors: "open script: " with the cause when --script cannot be opened (an
-// internal error); those of runRepl.
+// Errors: the cause, wrapped, when --script cannot be opened (an internal
+// error that names the failed step); those of runRepl.
 // Why the process's standard input and not the command's: it is what the
-// interactive REPL always read, pinned by a characterization test; serve,
+// interactive REPL reads, pinned by a characterization test; serve,
 // whose command input carries its requests, refuses repl for that reason.
 //
 // Time: O(1) | Space: O(1) to build; see runRepl to run.
@@ -71,8 +71,9 @@ end.`,
 // Guarantees: a line that does not split is reported on stderr, a line
 // whose command fails renders its error as the CLI does (runReplLine), and
 // the REPL goes on.
-// Errors: the writer's for the banner or a prompt; "read input: " with the
-// cause when input fails, a line longer than 1 MiB included.
+// Errors: the writer's for the banner or a prompt, as it is; the cause,
+// wrapped, when input fails, a line longer than 1 MiB included, in an error
+// that names the failed step.
 // Concurrency: lines run one after the other, on the goroutine of the repl
 // command.
 //
@@ -148,10 +149,11 @@ lines:
 // the tree of the line resolves it in its own pre-run, and what derives from
 // the flag (the advice of a damaged db.yaml) quotes it as the user wrote it.
 // Why the standard input is left to cobra's default, the process's: it is
-// what a line has always had.
+// what the REPL itself reads (see newReplCmd).
 //
-// Time: O(c + n) | Space: O(c + n), plus the command, where c is the size of
-// the command tree and n is len(args) plus len(given).
+// Time: O(c + g·a) | Space: O(c + g + a), plus the command, where c is the
+// size of the command tree, g is len(given) and a is len(args): every flag
+// of given is looked for in args (lineSetsFlag).
 func runReplLine(parent *cobra.Command, deps Deps, given, args []string) {
 	line := make([]string, 0, len(given)+len(args))
 	for _, flag := range given {
@@ -187,7 +189,7 @@ func lineSetsFlag(args []string, name string) bool {
 // trailing one is dropped). Quotes join the word they touch, and an empty
 // pair is an empty word.
 //
-// Errors: "unterminated quoted string" when a quote is left open.
+// Errors: one that no sentinel matches, when a quote is left open.
 //
 // Time: O(n) | Space: O(n), where n is len(line).
 func splitReplLine(line string) ([]string, error) {

@@ -28,14 +28,14 @@ type GarbageCollector interface {
 // exclusive repository lock (maintenanceapp.GCService.GC) behind the spinner
 // and confirms it (writeGCResult).
 //
-// Errors: domain.ErrInvalidPrune for a --prune git does not read as a date,
-// exit 2; domain.ErrRepoBusy when writers keep the lock, exit 4 and
-// retryable; domain.ErrRepoPathRequired, exit 2; git's other failures,
-// exit 1.
+// Errors: domain.ErrInvalidPrune for a --prune git does not read as a date;
+// domain.ErrRepoBusy when writers keep the lock; domain.ErrRepoPathRequired;
+// git's other failures.
 // Concurrency: see RootOptions; the lock makes writers of every process wait
 // for the gc.
 //
-// Time: O(1) | Space: O(1) for the command, plus the gc.
+// Time: O(1) | Space: O(1) to build. RunE: O(p) | O(p), where p is the length
+// of --prune, plus the gc.
 func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
 	var f maintenanceapp.GCOptions
 	cmd := &cobra.Command{
@@ -80,13 +80,14 @@ type Snapshotter interface {
 // exchanges nothing with origin.
 //
 // Errors: maintenanceapp.ErrInvalidThreshold for a --threshold below 1 and
-// ErrInvalidMax for a negative --max, exit 2, before anything is fetched;
-// those of the lister and of the automatic fetch and sync. A stream that
-// cannot be snapshotted is an issue of the result, not an error.
+// ErrInvalidMax for a negative --max, before a stream is read but, under
+// auto-sync, after the fetch; those of the lister and of the automatic fetch
+// and sync. A stream that cannot be snapshotted is an issue of the result,
+// not an error.
 // Concurrency: see RootOptions.
 //
-// Time: O(i) | Space: O(i) for the command, where i is the number of issues,
-// plus the snapshots and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(i) | O(i), where i is the number
+// of issues, plus the snapshots and the sync.
 func newMaintenanceSnapshotCmd(opts *RootOptions) *cobra.Command {
 	var f maintenanceapp.SnapshotOptions
 	cmd := &cobra.Command{
@@ -154,8 +155,7 @@ type gcOutput struct {
 
 // writeSnapshotResult prints the tally of a snapshot run on the stdout of
 // cmd: snapshotOutput with asJSON, else a progress bar of the streams
-// examined, a summary line, the lines Dry Run and Truncated when they apply,
-// and one line per issue.
+// examined, the tally, and one line per issue.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
@@ -200,7 +200,7 @@ func writeSnapshotResult(cmd *cobra.Command, result maintenanceapp.SnapshotResul
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
-// Time: O(p) | Space: O(1), where p is the length of the --prune value.
+// Time: O(p) | Space: O(p), where p is the length of the --prune value.
 func writeGCResult(cmd *cobra.Command, prune string, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	prune = strings.TrimSpace(prune)

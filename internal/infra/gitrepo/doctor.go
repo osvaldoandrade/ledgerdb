@@ -27,7 +27,8 @@ const (
 	// doctorTrackingRef is the remote-tracking branch main is compared with.
 	doctorTrackingRef = plumbing.ReferenceName(doctorapp.RemoteTrackingRef)
 	// remoteCompareTimeout bounds the history walk of the ahead/behind
-	// comparison, which is O(history) on diverged refs.
+	// comparison, which reads both histories whole when one of them holds a
+	// merge commit (Store.AheadBehind).
 	remoteCompareTimeout = 30 * time.Second
 )
 
@@ -51,8 +52,6 @@ type Inspector struct {
 
 // NewInspector returns the doctor adapter of rt for the repository at
 // repoPath, used as given (see Store).
-//
-// Time: O(1) | Space: O(1).
 func (rt *Runtime) NewInspector(repoPath string) *Inspector {
 	return &Inspector{store: rt.NewStore(repoPath, StoreOptions{})}
 }
@@ -68,9 +67,11 @@ func (rt *Runtime) NewInspector(repoPath string) *Inspector {
 // findLockFiles'.
 // Concurrency: see Inspector.
 //
-// Time: O(n + f) | Space: O(d + f), where n is the number of entries below
-// objects/, d the number of entries of its largest directory and f the
-// number of entries below refs/.
+// Time: O(n·log d + f·log f) | Space: O(d + f), where n is the number of
+// entries below objects/, d the number of entries of its largest directory
+// and f the number of entries below refs/: each directory is listed sorted.
+// Plus inspectMainRef's, and the sizes of db.yaml, of the git config and of
+// the maintenance record, each read whole.
 func (i *Inspector) Inspect(ctx context.Context) (doctorapp.RepoFacts, error) {
 	if err := ctx.Err(); err != nil {
 		return doctorapp.RepoFacts{}, err
@@ -80,7 +81,7 @@ func (i *Inspector) Inspect(ctx context.Context) (doctorapp.RepoFacts, error) {
 	if err != nil {
 		return doctorapp.RepoFacts{}, err
 	}
-	facts := doctorapp.RepoFacts{GitDir: gitDir}
+	var facts doctorapp.RepoFacts
 	facts.Main = i.store.rt.inspectMainRef(repoPath, gitDir)
 	facts.Manifest = inspectManifest(repoPath)
 	if facts.Objects, err = maint.ObjectStats(ctx, gitDir); err != nil {
@@ -132,8 +133,9 @@ func (i *Inspector) DetectFormat(ctx context.Context) (doctorapp.FormatFacts, er
 // far.
 // Concurrency: the walk holds the handle of the repository.
 //
-// Time: O(h) | Space: O(h), where h is the number of commits reachable from
-// either ref; O(1) when the two are equal.
+// Time: see Store.AheadBehind, after the read of the tracking ref
+// (objstore.ReadRef), which is all there is when the two are equal or one
+// is missing.
 func (i *Inspector) Remote(ctx context.Context, mainHash string) (doctorapp.RemoteFacts, error) {
 	facts := doctorapp.RemoteFacts{TrackingRef: doctorapp.RemoteTrackingRef}
 	gitDir, err := requireGitDir(i.store.repoPath)
@@ -176,15 +178,14 @@ func (i *Inspector) Remote(ctx context.Context, mainHash string) (doctorapp.Remo
 // facts and no error; Found reports that the walk reached ancestor and
 // Truncated that limit stopped it first; a walk that ends at a root commit
 // sets neither.
-// Errors: "invalid head commit <head, quoted>" for a head that is not a
-// full hash; the handle cache's; "read sidecar commit: <cause>", but for an
-// ancestor that is not in the repository; "read head commit: <cause>";
-// "read parent of <hash>: <cause>"; ctx.Err() itself, checked before each
-// step. Each comes with the facts gathered so far.
+// Errors: one with no sentinel for a head that is not a full hash, checked
+// before ancestor is looked at; the handle cache's; ctx.Err() itself,
+// checked before each step. Other errors name the failed step. Each comes
+// with the facts gathered so far.
 // Concurrency: holds the handle of the repository for the whole walk.
 //
 // Time: O(min(k, limit)) | Space: O(1), where k is the distance from head to
-// ancestor along first parents.
+// ancestor along first parents; plus the handle (acquireRepo).
 func (i *Inspector) CommitsBehind(ctx context.Context, ancestor, head string, limit int) (doctorapp.LagFacts, error) {
 	var lag doctorapp.LagFacts
 	if !plumbing.IsHash(head) {
@@ -245,7 +246,7 @@ func (i *Inspector) CommitsBehind(ctx context.Context, ancestor, head string, li
 // Concurrency: holds the handle of repoPath while it reads the commit.
 //
 // Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
-// loose ref.
+// loose ref, and the handle (acquireRepo) when main exists.
 func (rt *Runtime) inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
 	// objstore.ReadRef treats an empty loose ref as absent, but for git an
 	// empty refs/heads/main is a broken ref: the symptom of a torn ref write.
@@ -308,9 +309,10 @@ func inspectManifest(repoPath string) doctorapp.ManifestFacts {
 // then those of refs/ in lexical order; each path is relative to gitDir,
 // with forward slashes. A missing refs/, and a lock removed while it is
 // listed, are passed over.
-// Errors: "scan ref locks: <cause>".
+// Errors: those of the walk of refs/, wrapped.
 //
-// Time: O(f) | Space: O(f), where f is the number of entries below refs/.
+// Time: O(f·log f) | Space: O(f), where f is the number of entries below
+// refs/: the walk lists each directory sorted.
 func findLockFiles(gitDir string) ([]doctorapp.LockFile, error) {
 	locks := make([]doctorapp.LockFile, 0)
 	for _, name := range rootLockFiles {

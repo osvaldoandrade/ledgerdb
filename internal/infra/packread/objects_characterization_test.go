@@ -414,7 +414,7 @@ func charGitTypedRepo(t *testing.T, config ...string) (dir, packBase string) {
 // delta chains, and every object must equal what git cat-file prints. It
 // also compares ReadIndexEntries with git show-index. This is the format
 // the database is stored in: the reader must keep reading what git writes,
-// whatever the refactor does to its parsing code.
+// however its parsing code is written.
 func TestCharGitPacksEveryTypeAndDeltaKind(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

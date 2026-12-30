@@ -125,10 +125,10 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 // head down to that self-contained transaction; for a tx id it answers with
 // the first transaction of the head chain that carries it, and reads no
 // further (see Revert for what that leaves unseen). Anything else goes
-// through the full read of the stream, which keeps the historical
-// semantics: a walk that cannot link the chain (chain.Follow.Linked: a
-// store that cannot walk among them), a target off the head chain (an
-// orphan transaction left by a merge), an unknown reference.
+// through the full read of the stream, which sees every transaction of it:
+// a walk that cannot link the chain (chain.Follow.Linked: a store that
+// cannot walk among them), a target off the head chain (an orphan
+// transaction left by a merge), an unknown reference.
 //
 // Errors: those of resolveLazy, then those of resolveFull.
 // Concurrency: as the read store.

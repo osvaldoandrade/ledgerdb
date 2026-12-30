@@ -32,8 +32,9 @@ func syncWriteout(f *os.File) error {
 // fcntl(2): "execute operations of phase one, then fsync(2) each FD and issue
 // a single barrier. Finally execute operations of phase two."). Phase one is
 // staging the objects, phase two is renaming them into place; durability
-// itself comes from the F_FULLFSYNC the ref update performs before moving the
-// ref. Filesystems without barrier support get a full flush instead.
+// itself comes from the F_FULLFSYNC the ref update performs once it has
+// moved the ref (RefTxn.Commit). Filesystems without barrier support get a
+// full flush instead.
 //
 // Errors: the error of opening path; the error of the full flush when the
 // barrier failed, as it is (an interrupted barrier is retried).

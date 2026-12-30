@@ -828,9 +828,9 @@ func TestSchemaEnforcementThroughTheClient(t *testing.T) {
 // objects: " from Maintain and "ping sqlite: " from OpenIndex, which leaves
 // the index closed.
 //
-// Every I/O function takes a context (docs/refactor/PLAN.md, section 5);
-// these are the places where the client stops on a canceled one, and where
-// the cause must stay reachable with errors.Is.
+// Every I/O function takes a context; these are the places where the client
+// stops on a canceled one, and where the cause must stay reachable with
+// errors.Is.
 func TestCanceledContextErrors(t *testing.T) {
 	client, _ := charOfflineClient(t, domain.StreamLayoutSharded, domain.HistoryModeAppend)
 	putFormatTestDocs(t, client, "users", "u1")

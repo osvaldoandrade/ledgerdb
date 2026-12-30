@@ -426,11 +426,6 @@ func TestConfigurationWritesRefuseADurabilityThatDoesNotExist(t *testing.T) {
 // else is flushed, so the command flushes the device twice, as it always
 // did, and the plan branch never names a commit a power loss took (see
 // Store.Truncate).
-//
-// It was TestTruncateFlushesItsTwoBranchesOnly while the plan commit was
-// not flushed at all, and pinned that: the owner of the project decided
-// that it is (2026-12-29), so the three writeouts are in the list and git
-// is asked to flush.
 func TestTruncateFlushesTheDeviceTwice(t *testing.T) {
 	t.Parallel()
 	testutil.RequireGitOnPath(t)

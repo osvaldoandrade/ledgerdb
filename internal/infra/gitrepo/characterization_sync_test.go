@@ -475,7 +475,8 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 
 // TestCharacterizationSyncConflictInAmendMode pins the conflict of a
 // repository in amend history mode: the error says so in its AmendMode field,
-// taken from the options of the sync (domain.SyncOptions.HistoryMode), and
+// taken from the history mode of the service that runs the sync (the Sync
+// helper of these tests builds it from domain.SyncOptions.HistoryMode), and
 // its text ends with the advice to use append mode.
 func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	rt := charRequireGitForSync(t)

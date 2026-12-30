@@ -43,9 +43,8 @@ const (
 // keeps small packs, and unreachable objects younger than the prune grace
 // period stay loose, so the count a run leaves is rarely zero; a count that
 // stays above Threshold would otherwise make every idle period run again.
-// Why it is not called yet outside its tests: `ledgerdb serve` still holds
-// these rules itself (maybeMaintain, internal/cli); the tests reproduce
-// each of its decisions, so that it can call the policy instead.
+// Its driver is `ledgerdb serve`: maybeMaintain (internal/cli) asks it in
+// every idle period and holds none of these rules itself.
 type DuePolicy struct {
 	// Enabled turns the policy on. When false no period is ever ready.
 	Enabled bool

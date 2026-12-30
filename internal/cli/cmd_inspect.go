@@ -29,11 +29,12 @@ type BlobInspector interface {
 // prints its fields (writeInspectResult).
 //
 // Errors: inspectapp.ErrHashRequired and ErrInvalidHash (not a full SHA-1
-// object id), exit 2; inspectapp.ErrBlobNotFound, exit 3; a blob that does
-// not decode ("decode tx: ..."), exit 1.
+// object id); inspectapp.ErrBlobNotFound; the decoder's, wrapped, for a blob
+// that does not decode.
 // Concurrency: see RootOptions.
 //
-// Time: O(b) | Space: O(b), where b is the size of the blob, plus the read.
+// Time: O(1) | Space: O(1) to build. RunE: O(b) | O(b), where b is the size
+// of the blob, plus the read.
 func newInspectBlobCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "blob <hash>",
@@ -71,9 +72,8 @@ type inspectOutput struct {
 }
 
 // writeInspectResult prints a decoded blob on the stdout of cmd:
-// inspectOutput with asJSON, else one "key: value" line per field, the
-// operation styled (colorOp), and Parent, Schema Version, Snapshot and Patch
-// only when the transaction has them.
+// inspectOutput with asJSON, else one "key: value" line per field the
+// transaction has, the operation styled (colorOp).
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
@@ -123,8 +123,8 @@ func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, asJSON
 }
 
 // rawJSON returns data, a JSON value, to embed in the JSON output as it is,
-// or nil, which encodes as null, when there is none (a delete carries no
-// payload).
+// or nil, which the "omitempty" of inspectOutput leaves out, when there is
+// none (a delete carries no payload).
 //
 // Requires: data is empty or valid JSON; encoding/json rejects anything else
 // when it encodes the output.

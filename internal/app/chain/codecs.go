@@ -55,10 +55,10 @@ type IDGenerator interface {
 // says what nil means for it.
 // Concurrency: every member is safe for concurrent use, so one value serves
 // any number of use cases and goroutines.
-// Why one struct for every use case: the same seven values used to be listed
-// at every constructor of the roots, and the codecs of a process must agree
-// (the encoder of the writes with the decoder of the reads, one id
-// generator), so they are built once.
+// Why one struct for every use case: the roots hand the same seven values to
+// every constructor, and the codecs of a process must agree (the encoder of
+// the writes with the decoder of the reads, one id generator), so they are
+// built once and passed as one value.
 type Codecs struct {
 	Canonicalizer Canonicalizer
 	Encoder       Encoder

@@ -27,8 +27,9 @@ import (
 // Concurrency: plain fields, set before the first command of the program
 // runs and only read after. The methods have value receivers and keep
 // nothing, so any number of commands may run at once.
-// Why exported fields: the runtime that owns a program is in another
-// package (gitrepo), and so are the tests that give theirs a fake git.
+// Why exported fields: production leaves them at zero; the tests that give
+// a runtime a git of its own set them from another package (newTestRuntime,
+// gitSetenv and fakeGit of the tests of gitrepo).
 type Program struct {
 	// Bin is the path or name of the binary; "" is "git".
 	Bin string
@@ -158,7 +159,7 @@ type Call struct {
 	// Cut, when not zero, is how many bytes of git's stderr an error
 	// keeps, the rest being marked as cut (TruncateOutput). Maintenance
 	// cuts: fsck of a damaged repository can name every broken object. The
-	// other commands quote git whole, as they always did.
+	// other commands quote git whole.
 	Cut int
 	// Found is what a caller that runs several commands on one repository
 	// found for the first one and hands to the others, which then do not
@@ -269,8 +270,9 @@ func envSet(env []string, name string) bool {
 // Concurrency: safe from any goroutine: g is a copy of the program, which
 // its owner does not change while commands run.
 //
-// Time: O(g) | Space: O(e), where g is the work of the git command and e the
-// size of its output.
+// Time: O(g + v) | Space: O(e + v), where g is the work of the git command,
+// e the size of its output and v the number of variables of the environment
+// it starts from (gitEnv).
 func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, error) {
 	if call.Label == "" {
 		call.Label = "git " + args[0]
@@ -289,8 +291,8 @@ func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, er
 		program = call.Found.Program
 	}
 	cmd := exec.CommandContext(ctx, program, append(argv, args...)...)
-	// git is started under the name it always had, whatever path a caller
-	// found it at.
+	// git is started under the name of the program (Name), whatever path a
+	// caller found it at.
 	cmd.Args[0] = g.Name()
 	cmd.Env = gitEnv(g.Environ(), call)
 	// A nil Stdin reads from the null device: git and its helpers can never
@@ -321,7 +323,7 @@ func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, er
 
 // RunIn is Run on exactly one repository, the one at repoPath: git is
 // started there (-C <repoPath, made absolute>) and finds the repository
-// itself, as it always did, but may look no further up than that directory
+// itself, but may look no further up than that directory
 // (GIT_CEILING_DIRECTORIES names its parent), so a repository that encloses
 // repoPath is never used in its place; and the environment cannot send git
 // elsewhere either (gitEnv).
@@ -329,12 +331,11 @@ func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, er
 // Requires: as Run. repoPath need not hold a repository: git then fails
 // with "not a git repository", and the callers that promise another error
 // check first (requireGitDir and requireRepository of package gitrepo).
-// Guarantees: the command line is what it was before the runner existed but
-// for the absolute path: git -C <path> <command>. Git discovers the
-// repository in its working directory and therefore decides everything
-// discovery decides: whether the repository is bare (one that is its own
-// git directory is, so gc writes the bitmap of its pack), where the work
-// tree of a checkout is, and whether the repository may be trusted. A
+// Guarantees: the command line is git -C <absolute path> <command>. Git
+// discovers the repository in its working directory and therefore decides
+// everything discovery decides: whether the repository is bare (one that is
+// its own git directory is, so gc writes the bitmap of its pack), where the
+// work tree of a checkout is, and whether the repository may be trusted. A
 // repository that another user owns is refused ("detected dubious
 // ownership", unless safe.directory lists it) before git reads its
 // configuration, which names programs git would run (gpg.program,
@@ -345,13 +346,12 @@ func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, er
 // needs cannot be named; those of Run.
 // Concurrency: as Run.
 // Why a ceiling and not --git-dir: a git directory given by name is one git
-// trusts without looking, so naming it, which this runner did for a while
-// and maintenance had always done, switched the ownership check off and
-// made git obey the configuration of a repository anyone might have
+// trusts without looking, so naming it would switch the ownership check off
+// and make git obey the configuration of a repository anyone might have
 // prepared. The ceiling keeps discovery, and with it the check, while
-// taking away the one thing discovery did wrong here, the climb.
+// taking away the one thing discovery does wrong here, the climb.
 //
-// Time: O(g) | Space: O(e), as for Run, plus the cost of Ceiling.
+// Time: see Run, plus the cost of Ceiling when call.Found gives none.
 func (g Program) RunIn(ctx context.Context, repoPath string, call Call, args ...string) (Output, error) {
 	if call.Label == "" {
 		call.Label = "git " + args[0]
@@ -375,15 +375,15 @@ func (g Program) RunIn(ctx context.Context, repoPath string, call Call, args ...
 // and gitNoAskpass, so that git starts no gc of its own and nothing
 // prompts.
 //
-// Guarantees: with an empty repoPath git runs in the working directory, as
-// it always did for these commands: a clone needs no repository, and a
-// store bound to the blank path had its repository opened there by go-git.
+// Guarantees: with an empty repoPath git runs in the working directory: a
+// clone needs no repository, and a store bound to the blank path has its
+// repository opened there by go-git.
 // Errors: ctx.Err() itself, before git starts, when ctx has ended by then;
 // those of Run and RunIn: "git <command>: <cause>: <stderr>", git's stderr
 // whole.
 // Concurrency: as Run.
 //
-// Time: O(g) | Space: O(e), as for Run.
+// Time: see Run and RunIn.
 func (g Program) RunRemote(ctx context.Context, repoPath string, args ...string) (Output, error) {
 	if err := ctx.Err(); err != nil {
 		return Output{}, err

@@ -52,24 +52,20 @@ const truncateLockTimeout = 2 * time.Minute
 // device whatever the durability of the store (their ref updates do not
 // read it).
 // Errors: ctx.Err() itself; for a directory that holds no repository, the
-// handle cache's ("open git repo: ..."), before any lock file is created;
-// LockRepoExclusive's (domain.ErrRepoBusy after truncateLockTimeout, "open
-// repository lock: <cause>", which a path that is no directory gets); "read
-// main ref: <cause>",
-// plumbing.ErrReferenceNotFound in a repository without commits; one
-// matching domain.ErrRefChanged, "reference has changed concurrently:
-// refs/heads/main is at <commit>, expected <base>", when main is not at
-// base; "write backup ref: <cause>" and "write truncated ref: <cause>",
-// whose cause matches domain.ErrRefChanged when the branch exists;
-// writeTruncatePlanCommit's; "sync plan commit: <cause>" when the commit
-// cannot be flushed.
+// handle cache's, before any lock file is created; LockRepoExclusive's
+// (domain.ErrRepoBusy after truncateLockTimeout, and its own error for a
+// path that is no directory); plumbing.ErrReferenceNotFound, wrapped, in a
+// repository without commits; one matching domain.ErrRefChanged when main
+// is not at base, and when a branch of the call exists already;
+// writeTruncatePlanCommit's. Other errors name the failed step.
 // Concurrency: holds the repository lock exclusively, and the runtime's
 // handle, for the whole call: it waits for the writes in flight and keeps
 // new writes and gc out, so main cannot move between the comparison with
 // base and the two branches.
 //
-// Time: O(s) | Space: O(1), plus one run of git and the wait for the lock,
-// where s is the number of streams in the plan, which the message totals.
+// Time: O(s) | Space: O(1), plus one run of git, the wait for the lock and
+// the handle (acquireRepo), taken twice, where s is the number of streams in
+// the plan, which the message totals.
 func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, base string) (truncateapp.TruncateExecution, error) {
 	if err := ctx.Err(); err != nil {
 		return truncateapp.TruncateExecution{}, err
@@ -78,7 +74,7 @@ func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, bas
 	// does for every read, and says so before the lock is taken: a directory
 	// that is not a repository gets no ledgerdb.lock. A path that is no
 	// directory at all goes on to the lock, which has nowhere to create its
-	// file and answers as it always did.
+	// file and says so.
 	if _, release, err := s.rt.acquireRepo(s.repoPath); err == nil {
 		release()
 	} else if info, statErr := os.Stat(filepath.Clean(s.repoPath)); statErr == nil && info.IsDir() {
@@ -115,14 +111,14 @@ func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, bas
 // truncateBase returns the commit main of repo points to, which is the
 // commit a plan computed on base is recorded on.
 //
-// Errors: "read main ref: <cause>", plumbing.ErrReferenceNotFound in a
-// repository without commits; one matching domain.ErrRefChanged, "reference
-// has changed concurrently: refs/heads/main is at <commit>, expected
-// <base>", when base is given and main is not at it.
+// Errors: plumbing.ErrReferenceNotFound, wrapped under the read of main, in
+// a repository without commits; one matching domain.ErrRefChanged, which
+// names the two commits, when base is given and main is not at it.
 // Concurrency: the caller holds the repository lock exclusively and the
 // handle of repo, so main stays where it is read until the branches exist.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(r) | Space: O(1), where r is the size of packed-refs, which go-git
+// reads when main is not a loose ref; one small file otherwise.
 func truncateBase(repo *git.Repository, base string) (plumbing.Hash, error) {
 	mainRef, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
 	if err != nil {
@@ -145,9 +141,8 @@ func truncateBase(repo *git.Repository, base string) (plumbing.Hash, error) {
 // no ref), so a second truncate within the same second fails instead of
 // moving the first one's; the plan commit is on stable storage before its
 // branch points at it.
-// Errors: "write backup ref: <cause>" and "write truncated ref: <cause>",
-// whose cause matches domain.ErrRefChanged when the branch exists;
-// writeTruncatePlanCommit's; "sync plan commit: <cause>".
+// Errors: one whose cause matches domain.ErrRefChanged when a branch exists
+// already; writeTruncatePlanCommit's. Other errors name the failed step.
 //
 // Time: O(s) | Space: O(1), plus one run of git, where s is the number of
 // streams in the plan, which the message totals.
@@ -156,8 +151,6 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 	backupName := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + now)
 	truncatedName := plumbing.ReferenceName("refs/heads/ledgerdb-truncated-" + now)
 
-	// Create-only updates: a second truncate within the same second fails
-	// instead of silently moving the first run's branches.
 	if err := objstore.UpdateRef(gitDir, objstore.RefUpdate{
 		Name:     backupName,
 		Expected: plumbing.ZeroHash,
@@ -178,7 +171,6 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 			return truncateapp.TruncateExecution{}, fmt.Errorf("sync plan commit: %w", err)
 		}
 	}
-	// Without git the plan branch simply points at main (no plan commit).
 	if err := objstore.UpdateRef(gitDir, objstore.RefUpdate{
 		Name:     truncatedName,
 		Expected: plumbing.ZeroHash,
@@ -209,9 +201,8 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 // repoPath whatever GIT_DIR the environment exports (gitexec.Program.RunIn),
 // and is asked to flush the object it writes (gitexec.FsyncObject), which is
 // what makes it durable where syncLooseObject cannot (Windows).
-// Errors: "read parent commit: <cause>"; gitexec.Program.RunIn's "git
-// commit-tree: <cause>: <stderr>"; "git commit-tree: unexpected output
-// <output, quoted>" when git prints no hash.
+// Errors: gitexec.Program.RunIn's; one with no sentinel, which quotes git's
+// output, when git prints no hash. Other errors name the failed step.
 //
 // Time: O(m) | Space: O(m), plus one run of git, where m is len(message).
 func (rt *Runtime) writeTruncatePlanCommit(ctx context.Context, repo *git.Repository, repoPath, message string, parent plumbing.Hash) (plumbing.Hash, error) {

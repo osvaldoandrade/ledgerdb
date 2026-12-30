@@ -64,7 +64,7 @@ type DiffOptions struct {
 // refB's (refA is an ancestor of refB, or the same commit: the usual diff,
 // from an older ref to a newer one); see collectState.
 // Collections are sorted by name and every list by document id.
-// Deliberate compatibility, kept as it is: the limit is applied while a map
+// What a caller must not rely on: the limit is applied while a map
 // is walked, before the lists are sorted, so a capped list holds an
 // arbitrary subset of its kind, which may differ from run to run; and when
 // refA has a commit refB lacks (refB is the older ref, or the two diverged),
@@ -145,8 +145,9 @@ type side struct {
 // keeping the records of each commit to fold them again would hold the
 // whole history in memory.
 //
-// Time: O(k + r) | Space: O(k + d + t), for this side, as in Diff, where r
-// counts the records of the commits read.
+// Time: O(k + r + d) | Space: O(k + d + t), with k, d and t as in Diff, for
+// this side, where r counts the records of the commits read; the d of the
+// time is the copy of base's state.
 func (s *DiffService) collectState(ctx context.Context, commit string, base side) (side, error) {
 	if commit == "" {
 		return side{state: map[docKey]TxRecord{}}, nil
@@ -284,8 +285,6 @@ func isTombstone(tx TxRecord) bool {
 
 // record counts one document of a kind in *total and lists it in *list
 // while the list is shorter than limit; a zero limit lists every document.
-//
-// Time: O(1) amortized | Space: O(1) amortized.
 func record(list *[]DiffEntry, total *int, entry DiffEntry, limit int) {
 	*total++
 	if limit == 0 || len(*list) < limit {

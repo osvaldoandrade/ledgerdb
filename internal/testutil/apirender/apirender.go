@@ -3,13 +3,12 @@
 // pkg/ledgerdbsdk (their api_characterization_test.go and
 // testdata/exported_api.golden).
 //
-// It exists for tests only: no production package imports it, which is why
-// internal/archtest leaves internal/testutil out of the layering.
+// It exists for tests only (see package testutil).
 //
 // Concurrency: Render and Check share no state; any goroutine may call them.
 // Why a package and not a _test.go file: Go shares no test helper between
-// the tests of two packages, and the two golden tests carried identical
-// copies of this renderer. Why syntax and not types: go/parser and go/ast
+// the tests of two packages, and the two golden tests need the same
+// renderer. Why syntax and not types: go/parser and go/ast
 // need no build of the package's dependencies, so the golden tests stay fast;
 // the price is that an exported variable declared without a type must get
 // its type from the caller (Render's varType).
@@ -62,11 +61,11 @@ type apiType struct {
 // cannot be read or written, and, with the golden path and the lines that
 // differ (testutil.Diff), when the API differs from the file.
 // Why one helper: the golden tests of pkg/ledgerdb and pkg/ledgerdbsdk
-// carried the same comparison, so a change to it (the line endings of a
-// Windows checkout, the failure text) had to be made twice.
+// make the same comparison, so a change to it (the line endings of a
+// Windows checkout, the failure text) is made once.
 //
-// Time: O(s + d·log d) | Space: O(s), as Render, plus the size of the golden
-// file.
+// Time: see Render, plus the size of the golden file and, when the API
+// differs, the cost of testutil.Diff.
 func Check(tb testing.TB, pkg, golden string, update bool, varType func(name string) (string, bool)) {
 	tb.Helper()
 	got, err := Render(".", varType)
@@ -93,15 +92,15 @@ func Check(tb testing.TB, pkg, golden string, update bool, varType func(name str
 // constants, variables and functions, each group after a blank line, then
 // every exported type in name order with its sorted methods; methods of a
 // type the package does not export are left out.
-// Errors: the error of reading dir or parsing a file; "no Go files in
-// <dir>"; "<file> declares package <p>, want <q>" for files of two
-// packages; and an error naming every exported variable whose type is
-// neither declared nor known to varType, so that a gap in the golden file
-// cannot go unnoticed.
+// Errors: the error of reading dir or of parsing a file, as it is; an error
+// when dir holds no Go file or the files of two packages; and one naming
+// every exported variable whose type is neither declared nor known to
+// varType, so that a gap in the golden file cannot go unnoticed.
 //
 // Time: O(s + d·log d) | Space: O(s), where s is the size of the package's
-// sources and d the number of exported declarations.
-func Render(dir string, varType func(name string) (string, bool)) (string, error) {
+// sources and d the number of exported declarations, plus the listing of
+// dir (see parse).
+func Render(dir string, varType func(name string) (string, bool)) (string, error) { //nolint:funlen,gocognit // test support: one pass over every declaration, a case per kind; the limits are those of the code that ships
 	files, pkgName, err := parse(dir)
 	if err != nil {
 		return "", err
@@ -188,12 +187,12 @@ func Render(dir string, varType func(name string) (string, bool)) (string, error
 // parse parses the non-test Go files of dir in name order and returns them
 // with the name of their package.
 //
-// Errors: the error of reading dir or parsing a file; "no Go files in
-// <dir>"; "<file> declares package <p>, want <q>" when the files declare
-// two packages.
+// Errors: the error of reading dir or of parsing a file, as it is; an error
+// that names dir when it holds no Go file, and one that names the file and
+// both packages when the files declare two.
 //
-// Time: O(s + f·log f) | Space: O(s), where s is the size of the files and
-// f their number.
+// Time: O(s + e·log e) | Space: O(s + e), where s is the size of the files
+// it parses and e the number of entries of dir, which os.ReadDir sorts.
 func parse(dir string) ([]*file, string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -520,7 +519,7 @@ func (f *file) fieldTypes(list *ast.FieldList) []string {
 //
 // Time: O(n·l) | Space: O(n·l), where n is the number of nodes of e and l
 // the length of its text: each level copies the text of the levels below.
-func (f *file) expr(e ast.Expr) string {
+func (f *file) expr(e ast.Expr) string { //nolint:funlen // test support: one case per kind of expression of go/ast
 	switch x := e.(type) {
 	case *ast.Ident:
 		return x.Name

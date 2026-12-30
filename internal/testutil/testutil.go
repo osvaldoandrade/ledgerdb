@@ -16,7 +16,7 @@
 // Concurrency: no helper keeps state of its own; each says what it does to
 // the process (environment variables) and therefore which tests may call it.
 // Why a package and not _test.go files: Go shares no test helper between the
-// tests of two packages, and each package had grown its own copy.
+// tests of two packages, so each package would carry its own copy.
 package testutil
 
 import (
@@ -58,9 +58,11 @@ func WaitFor(tb testing.TB, what string, done func() bool) {
 // WaitForValue polls probe until it returns a value and true, returns that
 // value, and fails tb, naming what, when none came within a minute.
 //
-// Guarantees, cost: as WaitFor, of which it is the form for a condition
-// that yields what the test goes on with (the address a server bound, the
-// line a watcher wrote).
+// Guarantees: as WaitFor, of which it is the form for a condition that
+// yields what the test goes on with (the address a server bound, the line a
+// watcher wrote).
+//
+// Time: see WaitFor, with probe in the place of done.
 func WaitForValue[T any](tb testing.TB, what string, probe func() (T, bool)) T {
 	tb.Helper()
 	deadline := time.Now().Add(waitLimit)
@@ -149,7 +151,7 @@ const diffLimit = 60
 // Time: O(n + a·b) | Space: O(n + a·b), where n is the number of lines of
 // want and got, and a and b those of each that lie between the prefix and
 // the suffix they share (the table of the longest common subsequence).
-func Diff(want, got string, heading func(line string) bool) string {
+func Diff(want, got string, heading func(line string) bool) string { //nolint:funlen // test support: the shared prefix, the LCS table and the walk back use the same indexes
 	pinned := strings.Split(want, "\n")
 	now := strings.Split(got, "\n")
 	// The lines both share at the start and at the end need no comparison.
@@ -337,7 +339,8 @@ func RequireGitOnPath(tb testing.TB) {
 // fsync settings, a credential helper) would otherwise decide what such a
 // test writes and how long it takes.
 //
-// Time: O(p) | Space: O(1), as RequireGitOnPath.
+// Time: O(p) | Space: O(1), where p is the number of directories on PATH
+// (see RequireGitOnPath).
 func RequireGit(tb testing.TB) {
 	tb.Helper()
 	RequireGitOnPath(tb)

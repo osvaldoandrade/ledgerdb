@@ -15,11 +15,9 @@ import (
 )
 
 // The tests of this file pin how a command tree resolves --repo, once, in its
-// pre-run (resolveRepoPath, bind). The resolution tests moved here, with the
-// resolution itself, from the removed internal/app/paths, whose
-// NormalizeRepoPath every use case called: a path resolves exactly as it did
-// there, and a blank path now comes back as it was given, for the use case
-// bound to it to reject (internal/domain pins that half: RequireRepoPath).
+// pre-run (resolveRepoPath, bind): a blank path comes back as it was given,
+// for the use case bound to it to reject (internal/domain pins that half:
+// RequireRepoPath).
 
 // TestResolveRepoPathKeepsBlank pins that an empty path, and one made only
 // of white space (Unicode spaces included, as strings.TrimSpace defines

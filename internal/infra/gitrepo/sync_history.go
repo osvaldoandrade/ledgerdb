@@ -56,8 +56,8 @@ type relation struct {
 // LedgerDB) fall back to go-git's exact ancestry algorithms (relateGeneral).
 //
 // Requires: both commits are readable through repo.
-// Errors: the context's error; "read commit <hash>: ..." for a commit that
-// cannot be read; those of relateGeneral, errAmbiguousMergeBase (matching
+// Errors: the context's error; chainWalk.step's for a commit that cannot be
+// read; those of relateGeneral, errAmbiguousMergeBase (matching
 // domain.ErrSyncConflict) among them.
 // Concurrency: the caller holds repo (acquireRepo).
 //
@@ -103,8 +103,6 @@ type chainWalk struct {
 }
 
 // newChainWalk returns a walk that starts at start.
-//
-// Time: O(1) | Space: O(1).
 func newChainWalk(start plumbing.Hash) chainWalk {
 	return chainWalk{next: start, seen: make(map[plumbing.Hash]struct{})}
 }
@@ -112,7 +110,7 @@ func newChainWalk(start plumbing.Hash) chainWalk {
 // step reads the next commit of the chain, records it and returns it.
 //
 // Requires: w.next is not zero.
-// Errors: "read commit <hash>: ..." wrapping go-git's error.
+// Errors: go-git's, wrapped with the hash of the commit.
 // Concurrency: the caller holds repo.
 //
 // Time: O(1) | Space: O(1) amortized: one object read, one map and one
@@ -174,10 +172,8 @@ func walkToCommonAncestor(ctx context.Context, repo *git.Repository, sides *[2]c
 // merge-base algorithms, which follow every parent: the fallback for
 // histories that hold merge commits.
 //
-// Errors: "read local commit: ...", "read remote commit: ...", "check
-// ancestry: ..." and "find merge base: ..." wrapping go-git's errors;
-// errAmbiguousMergeBase (matching domain.ErrSyncConflict) when there are
-// several merge bases.
+// Errors: errAmbiguousMergeBase (matching domain.ErrSyncConflict) when there
+// are several merge bases. Other errors name the failed step.
 // Concurrency: the caller holds repo.
 //
 // Time: O(h) | Space: O(h), where h is the number of commits of both
@@ -255,10 +251,10 @@ func localOnlyCommits(ctx context.Context, repo *git.Repository, rel relation, l
 // firstParentChain returns the first-parent chain from from down to stop,
 // stop excluded, newest first; down to the root when stop is zero.
 //
-// Errors: the context's error; "read commit <hash>: ..." wrapping go-git's
-// error; errNonLinearHistory when a commit of the chain is a merge, or when
-// stop is not the first parent of the chain's last commit (it is reachable
-// only through a merge's second parent).
+// Errors: the context's error; errNonLinearHistory when a commit of the
+// chain is a merge, or when stop is not the first parent of the chain's last
+// commit (it is reachable only through a merge's second parent). Other
+// errors name the failed step.
 // Concurrency: the caller holds repo.
 //
 // Time: O(r) | Space: O(r), where r is the length of the chain.
@@ -315,7 +311,7 @@ const reflogScanLimit = 4096
 // one returned by local changes only.
 // Errors: none: a reflog that does not read, a commit that is gone (gc) or
 // an origin whose history was rewritten leave the tree unknown, and the
-// replay then reads the commit as it always did, against the empty tree.
+// replay then reads the commit against the empty tree.
 // Concurrency: the caller holds repo; the reflog is read without a lock: a
 // line a writer has not finished counts once it holds both hashes, and is
 // skipped before.

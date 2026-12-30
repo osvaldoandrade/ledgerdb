@@ -44,7 +44,9 @@ func NewPatchService(repoPath string, ports Ports, codecs chain.Codecs, layout d
 // writes the result.
 //
 // Guarantees: the write is conditional on the head the patch was computed
-// from, in both history modes. In append mode one commit appends a PATCH
+// from, in both history modes: in amend mode, where a transaction names no
+// parent, that is what makes a concurrent patch fail instead of being lost.
+// In append mode one commit appends a PATCH
 // carrying the canonical patch, chained to that head, to the stream, and
 // makes a MERGE carrying the patched document in canonical form, with no
 // parent, the state entry; in amend mode that MERGE is both. When the
@@ -107,9 +109,6 @@ func (s *PatchService) Patch(ctx context.Context, collection, docID string, patc
 		return chain.PutResult{}, err
 	}
 	tx.Patch = canonicalPatch
-	// The write is conditional on head, the document the patch was computed
-	// from: in amend mode (no ParentHash) this is what makes a concurrent
-	// patch fail instead of being lost.
 	if s.mode == domain.HistoryModeAmend {
 		merge, err := s.merge(ctx, tx, patched)
 		if err != nil {

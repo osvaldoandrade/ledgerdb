@@ -6,10 +6,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// These tests pin how attachCommands builds the command tree from the table
-// of newRootCmd: an entry goes under the parent it names, and a parent that
-// is not a top-level command is a programming error caught when the tree is
-// built.
+// These tests pin what attachCommands does with a flat table whose entries
+// name their parent: an entry goes under the parent it names, and a parent
+// that is not a top-level command is a programming error that panics. The
+// command tree itself is built from the nested table of newTree
+// (addCommands), not by attachCommands.
 
 // TestCommandTableAttachesUnderParent checks that a subcommand of the
 // table is attached under its parent: maintenance run in the tree of
@@ -32,9 +33,9 @@ func TestCommandTableAttachesUnderParent(t *testing.T) {
 	}
 }
 
-// TestCommandTableUnknownParentPanics checks that an entry whose parent
-// is not a top-level command panics when the tree is built: a programming
-// error every test that builds the tree then catches.
+// TestCommandTableUnknownParentPanics checks that attachCommands panics for
+// an entry whose parent is not a top-level command of its table: a
+// programming error.
 func TestCommandTableUnknownParentPanics(t *testing.T) {
 	defer func() {
 		if recover() == nil {

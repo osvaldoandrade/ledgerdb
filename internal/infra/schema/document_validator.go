@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -40,9 +41,8 @@ type CollectionSource interface {
 
 // DocumentValidator implements docapp.SchemaValidator: collections whose
 // policy enables enforce_schema have every written document validated
-// against their JSON schema. The recorded schema version is
-// "sha256:<16 hex>" of the schema bytes, so each transaction says which
-// schema accepted it.
+// against their JSON schema, and each transaction records the version of
+// the schema that accepted it (see ValidateDocument).
 //
 // Invariants: built by NewDocumentValidator; it holds its source and its
 // cache and never changes them.
@@ -102,8 +102,8 @@ func NewCache() *Cache {
 //
 // Requires: document is one JSON value; the document services pass
 // canonical JSON. Only its first value is read and anything after it is
-// ignored, also a second document: kept for compatibility, as the
-// validator is exported.
+// ignored, also a second document: no production caller passes such input,
+// and TestCharDocumentsThatAreNotOneJSONValue pins what happens to it.
 // Guarantees: the policy is read first; a collection that does not enforce
 // its schema is done there, with "" and no error whatever the document, and
 // its schema is not read, so it needs none. Otherwise the schema is read on
@@ -112,14 +112,14 @@ func NewCache() *Cache {
 // written, without float64 rounding. The version is "sha256:" and the first
 // 16 hex digits of the SHA-256 of the schema bytes, and depends on nothing
 // else; stored transactions carry it, so its derivation never changes.
-// Errors: the policy's error, unchanged; "collection <name> enforces its
-// schema but it cannot be read: <cause>", the cause wrapped; "collection
-// <name> schema: <cause>" around compile's error; docapp.ErrSchemaViolation,
-// wrapped as "...: decode document: <cause>" for input that does not parse
-// and as "... (<name>): <causes>" for a document the schema refuses (see
-// condenseValidationError). Those two causes are text, not part of the
-// chain, so errors.Is matches ErrSchemaViolation and nothing under it. The
-// version is "" with any error.
+// Errors: the policy's error, unchanged; the error of reading the schema
+// and compile's, each wrapped behind the collection's name;
+// docapp.ErrSchemaViolation for input that does not parse and for a
+// document the schema refuses. The parser's error is wrapped beside the
+// sentinel; what the schema refuses is text only (condenseValidationError
+// words it, so no second %w could keep the text), and errors.Is then
+// matches ErrSchemaViolation and nothing under it. The version is "" with
+// any error.
 // Concurrency: safe from any goroutine when the source is.
 //
 // Time: O(s + v) | Space: O(s + d), where s is the size of the schema, d
@@ -148,7 +148,7 @@ func (v *DocumentValidator) ValidateDocument(ctx context.Context, collection str
 	decoder.UseNumber() // validate numbers without float64 rounding
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return "", fmt.Errorf("%w: decode document: %v", docapp.ErrSchemaViolation, err)
+		return "", fmt.Errorf("%w: decode document: %w", docapp.ErrSchemaViolation, err)
 	}
 	if err := compiled.Validate(value); err != nil {
 		return "", fmt.Errorf("%w (%s): %s", docapp.ErrSchemaViolation, collection, condenseValidationError(err))
@@ -189,8 +189,8 @@ func (c *Cache) schema(version string, raw []byte) (*jsonschema.Schema, error) {
 //
 // Time: O(e) | Space: O(e), where e is the number of nodes of the tree.
 func condenseValidationError(err error) string {
-	verr, ok := err.(*jsonschema.ValidationError)
-	if !ok {
+	var verr *jsonschema.ValidationError
+	if !errors.As(err, &verr) {
 		return err.Error()
 	}
 	var causes []string

@@ -56,7 +56,7 @@ func IsValidCollectionName(name string) bool {
 // Requires: name is already without the white space around it
 // (strings.TrimSpace), which each use case removes first.
 // Errors: blank itself for an empty name, so that each use case keeps the
-// sentinel and the text it always reported there (the document use cases
+// sentinel and the text it reports there (the document use cases
 // ErrCollectionRequired, the collection use cases their own);
 // ErrInvalidCollectionName itself for a name IsValidCollectionName refuses.
 // Concurrency: pure; safe from any goroutine.

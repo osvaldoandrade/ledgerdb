@@ -86,7 +86,7 @@ func (s *LogService) Log(ctx context.Context, collection, docID string) ([]LogEn
 // cursor names the tx file the previous page ended at and the page resumes
 // there, walking the stream, after checking that file still has the anchored
 // content hash. When the cursor names no file, or the walk cannot link the
-// chain, the page is cut from the full chain, as before.
+// chain, the page is cut from the full chain.
 //
 // Guarantees: at most the limit's entries, and a next cursor only when the
 // page is full and its last entry has a parent. A page cut from the walk
@@ -132,8 +132,8 @@ func (s *LogService) LogPaginated(ctx context.Context, collection, docID string,
 	streamPath := ref.stream()
 	anchor, err := decodeLogCursor(opts.Cursor)
 	if err != nil {
-		// The historical precedence: a missing document is reported before
-		// a malformed cursor.
+		// A missing document is reported before a malformed cursor, so the
+		// head is read first.
 		head, headErr := s.store.LoadStreamHead(ctx, streamPath)
 		switch {
 		case headErr != nil:

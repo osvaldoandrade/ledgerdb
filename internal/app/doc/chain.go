@@ -135,9 +135,10 @@ var chainErrors = [...]struct {
 	{domain.ErrInvalidOp, ErrPatchUnsupported, true},
 }
 
-// mapChainErr keeps the errors the doc services returned before the chain
-// logic moved to package chain, so CLI error kinds and exit codes are stable
-// (see chainErrors). Any other error, nil included, passes through as it is.
+// mapChainErr returns err as the doc use cases report it: an error that
+// chainErrors lists becomes the doc sentinel of its row, which the CLI's
+// error kinds and exit codes are tied to. Any other error, nil included,
+// passes through as it is.
 //
 // Concurrency: pure; safe from any goroutine.
 //
@@ -153,7 +154,7 @@ func mapChainErr(err error) error {
 			continue
 		}
 		if r.text {
-			return fmt.Errorf("%w: %v", r.as, err)
+			return fmt.Errorf("%w: %v", r.as, err) //nolint:errorlint // the cause stays text: wrapped, it would change the CLI's exit code (see chainErrors)
 		}
 		return r.as
 	}

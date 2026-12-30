@@ -30,12 +30,11 @@ const sqliteError = 1
 // else has open is left without -wal and -shm files. A plan without steps
 // is nil.
 // Errors: ErrPathRequired, itself, for a blank path; domain.ErrInvalidSQL,
-// wrapped in front of SQLite's message ("invalid SQL: SQL logic error: no
-// such table: x"), when SQLite rejects the query itself, and with "explain
-// takes one statement, and the query has more" when the query holds a second
+// wrapped in front of SQLite's message, when SQLite rejects the query
+// itself, and in front of a text of its own when the query holds a second
 // statement, whose rows would otherwise pass for a plan. Other errors name
-// the failed step ("open sqlite: ", "explain query plan: ") and wrap the
-// cause, a database that is missing or is not one among them.
+// the failed step and wrap the cause, a database that is missing or is not
+// one among them.
 // Concurrency: opens a connection of its own, so calls may run from any
 // goroutine; SQLite shares the file with its writers.
 // Why the statement check compares columns: SQLite explains only the first

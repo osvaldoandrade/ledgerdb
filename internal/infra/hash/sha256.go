@@ -13,8 +13,7 @@ package hash
 
 import "github.com/osvaldoandrade/ledgerdb/internal/domain"
 
-// SHA256 implements the hasher ports of the use cases (doc.Hasher,
-// chain.Hasher, index.Hasher and their kin).
+// SHA256 implements chain.Hasher, the hasher port of the use cases.
 //
 // Concurrency: the zero value is ready and holds nothing; every call hashes
 // from a fresh state, so one value may serve a whole run and any number of

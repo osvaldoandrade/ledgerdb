@@ -80,11 +80,10 @@ type IndexedDoc struct {
 // take mu, must answer meanwhile instead of waiting behind it. The price is
 // a second look under mu, and a handle opened for nothing when two calls
 // race.
-// Why an ended ctx reads as a failed ping: it always did (the opening
-// ignored ctx and the ping then failed on it), and callers match the text.
+// Why an ended ctx reads as a failed ping: callers match the text of that
+// failure.
 //
-// Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
-// schema costs what sqliteindex documents.
+// Time: see sqliteindex.OpenWithOptions, plus one ping of the sidecar.
 func (c *Client) OpenIndex(ctx context.Context) error {
 	c.mu.Lock()
 	open := c.indexStore != nil
@@ -195,7 +194,7 @@ const maxQueryPageLimit = math.MaxInt32
 //     DefaultQueryPageLimit.
 //
 // The cursor is opaque (base64-encoded JSON). Pass "" to read the first page;
-// when the returned nextCursor is empty there are no more rows.
+// when the returned cursor is empty there are no more rows.
 //
 // Rows are materialized into memory because pagination already implies bounded
 // page size. Use Query() for streaming reads when you do not need pagination.
@@ -308,8 +307,6 @@ func hasOrderBy(query string) bool {
 
 // encodeQueryCursor returns the cursor of the page that starts at offset:
 // the JSON of queryCursor in unpadded base64url.
-//
-// Time: O(1) | Space: O(1).
 func encodeQueryCursor(offset int) string {
 	raw, _ := json.Marshal(queryCursor{Version: QueryCursorVersion, Offset: offset}) // two ints always encode
 	return base64.RawURLEncoding.EncodeToString(raw)
@@ -327,11 +324,11 @@ func encodeQueryCursor(offset int) string {
 func decodeQueryCursor(token string) (queryCursor, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
-		return queryCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err)
+		return queryCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err) //nolint:errorlint // the cause stays text: ErrInvalidCursor is the one error a caller matches
 	}
 	var c queryCursor
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return queryCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err)
+		return queryCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err) //nolint:errorlint // the cause stays text: ErrInvalidCursor is the one error a caller matches
 	}
 	if c.Version != QueryCursorVersion {
 		return queryCursor{}, fmt.Errorf("%w: unsupported version %d", ErrInvalidCursor, c.Version)
@@ -390,7 +387,9 @@ func (c *Client) GetIndexed(ctx context.Context, collection, docID string) (Inde
 // Errors: GetIndexed's; the decoding error as it is.
 // Concurrency: see DB.
 //
-// Time: O(log r + p) | Space: O(p), as GetIndexed, plus the decoding.
+// Time: O(log c + log r + p) | Space: O(p), as GetIndexed, plus the
+// decoding, where c is the number of collections, r the number of rows of
+// the collection and p the size of the payload.
 func (c *Client) GetIndexedInto(ctx context.Context, collection, docID string, target any) (IndexedDoc, error) {
 	doc, err := c.GetIndexed(ctx, collection, docID)
 	if err != nil {
@@ -411,9 +410,7 @@ func (c *Client) GetIndexedInto(ctx context.Context, collection, docID string, t
 // Concurrency: safe from any goroutine; the sidecar runs one call at a
 // time on its single connection, so concurrent syncs take turns.
 //
-// Time: O(c + t·log k) | Space: O(c + k + n), as indexapp.SyncService.Sync
-// defines them: c commits listed, t transactions applied, k transactions
-// decoded at once and n collections met.
+// Time: see indexapp.SyncService.Sync.
 func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 	service, opts, err := c.indexSyncService()
 	if err != nil {
@@ -442,8 +439,6 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 // failing.
 // Why the options are not validated: New already made BatchCommits at
 // least one, the only rule indexapp.SyncOptions.Validate has.
-//
-// Time: O(1) | Space: O(1).
 func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions, error) {
 	c.mu.Lock()
 	store := c.indexStore
@@ -506,8 +501,6 @@ type watchState struct {
 }
 
 // newWatchState returns the state of a watch whose loop cancel stops.
-//
-// Time: O(1) | Space: O(1).
 func newWatchState(cancel context.CancelFunc) *watchState {
 	return &watchState{
 		cancel:  cancel,
@@ -569,7 +562,7 @@ func (w *watchState) run(ctx context.Context, loop indexapp.WatchLoop, emit, onl
 //
 // Errors, in this order: "index watch interval must be > 0" and "index
 // watch jitter must be >= 0" (the rules of indexapp.WatchLoop.Validate, in
-// the words this package always gave them); ErrWatchRunning while a watch
+// the words of this package); ErrWatchRunning while a watch
 // runs, one that StopIndexWatch or Close is still waiting for included;
 // those of indexSyncService.
 // Concurrency: safe from any goroutine: watchMu is held for the whole start,
@@ -580,7 +573,8 @@ func (w *watchState) run(ctx context.Context, loop indexapp.WatchLoop, emit, onl
 // wait for its end. It also ends by itself when ctx ends; the next start
 // then drops it.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1) to start the watch; see watchState.run for its
+// loop.
 func (c *Client) StartIndexWatch(ctx context.Context) error {
 	loop := indexapp.WatchLoop{Interval: c.cfg.Index.Interval, Jitter: c.cfg.Index.Jitter, MaxBackoff: watchMaxBackoff}
 	switch err := loop.Validate(); {

@@ -335,10 +335,8 @@ func (w charFailingWriter) Write([]byte) (int, error) { return 0, w.err }
 // record never reports it, because the record only goes to the buffer; Flush
 // and Close return the error of the destination as it is, for the records
 // they failed to write. Those records are dropped with the error, so a
-// second Close, with nothing left to write, returns nil. (It used to return
-// the first error again: the buffer kept the error and dropped every record
-// written after it, review C21.) A refactor must not turn the error into a
-// panic or a retry loop.
+// second Close, with nothing left to write, returns nil. A refactor must not
+// turn the error into a panic or a retry loop.
 func TestCharAuditWriteErrorsSurfaceOnFlushAndClose(t *testing.T) {
 	full := errors.New("no space left on device")
 	logger, err := NewAuditLogger(AuditOptions{Path: "-", Stdout: charFailingWriter{err: full}})

@@ -17,10 +17,11 @@ import (
 //
 // Guarantees: the result holds a HEAD file and an objects directory; it is
 // objstore.ResolveGitDir's, spelled as repoPath is.
-// Errors: "repository path is required" for a blank path (white space only,
-// as strings.TrimSpace defines it); "<repoPath> is not a git repository"
-// otherwise. Neither wraps a sentinel: unlike the handle cache's error, the
-// last one matches nothing (TestCharacterizationMissingRepositoryErrors).
+// Errors: one for a blank path (white space only, as strings.TrimSpace
+// defines it) and one, which names repoPath, for a path that holds no
+// repository. Neither wraps a sentinel: unlike the handle cache's error, the
+// last one matches nothing (TestCharacterizationMissingRepositoryErrors
+// pins both texts).
 //
 // Time: O(l) | Space: O(l), where l is len(repoPath): three stats.
 func requireGitDir(repoPath string) (string, error) {

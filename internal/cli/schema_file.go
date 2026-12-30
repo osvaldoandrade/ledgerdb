@@ -15,21 +15,20 @@ import (
 // path names the file from where the command runs; an absolute, clean path
 // is its own resolution. An empty path is read as it is.
 //
-// Errors, in this order: "resolve schema path: <cause>" when the working
-// directory cannot be named, which only a relative path needs; ctx.Err() as
-// it is when ctx has already ended, before the file is opened; "read schema:
-// <cause>" with the error of os.ReadFile wrapped, so errors.Is matches
-// fs.ErrNotExist for a missing file and errors.As finds the *fs.PathError
-// with the resolved path.
+// Errors, in this order: the failure to name the working directory, wrapped,
+// which only a relative path needs; ctx.Err() as it is when ctx has already
+// ended, before the file is opened; the error of os.ReadFile, wrapped, so
+// errors.Is matches fs.ErrNotExist for a missing file and errors.As finds
+// the *fs.PathError with the resolved path. The wrapped errors name the
+// failed step.
 // Concurrency: safe from any goroutine, as long as the process does not
 // change its working directory meanwhile.
 // Why the CLI reads the file: the schema is input of the command, as the
 // document of `doc put --file` is, and the collection use case takes the
 // schema itself, which a migration carries inline. The path is resolved
-// before the context is checked, the order the use case had when it read
-// the file through a port. Why an empty path is not resolved:
-// filepath.Abs("") is the working directory, which would report a missing
-// name as a directory.
+// before the context is checked: TestReadSchemaWithoutWorkingDirectory pins
+// that order. Why an empty path is not resolved: filepath.Abs("") is the
+// working directory, which would report a missing name as a directory.
 //
 // Time: O(b + n) | Space: O(b + n), where b is the size of the file and n
 // the length of the path and of the working directory.

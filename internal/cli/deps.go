@@ -29,7 +29,7 @@ import (
 // (bulk imports, tests).
 // Why a blank RepoPath is kept: the use case bound to it reports
 // domain.ErrRepoPathRequired at the point where it checks its arguments, so
-// a blank --repo fails as it always has.
+// a blank --repo fails there, with that sentinel.
 // Why Durability is not validated here: the store validates it when a
 // command writes, so an invalid value fails that command with
 // domain.ErrInvalidDurability before the repository is touched, and a
@@ -58,11 +58,13 @@ type Config struct {
 // is: one that returns a use case returns it bound to that repository and
 // configured with the rest of cfg, built without I/O, so a command asks for
 // one each time it runs.
-// Concurrency: a member is called from the goroutine of the command that
-// runs (the members of Index that take a callback call it from goroutines
-// of their own), and serve runs one request at a time; an implementation
-// shares its state (the git runtime, the schema cache) between the
-// invocations of its process.
+// Concurrency: a member, and the use case it returns, is called from the
+// goroutine of the command that runs or, behind a spinner, from the
+// goroutine of its step, which the command awaits (withSpinner): one
+// goroutine at a time (the members of Index that take a callback call it
+// from goroutines of their own), and serve runs one request at a time; an
+// implementation shares its state (the git runtime, the schema cache)
+// between the invocations of its process.
 // Why one interface per family: each is the port of the commands that use
 // it, small and named by the consumer, and a test fakes only the family it
 // needs.
@@ -91,8 +93,8 @@ type Logging interface {
 	// level and above to out, in format (text or json; a blank value is the
 	// default of each: info, text). It installs nothing: the invocation of
 	// the process makes its logger the default of the process itself (see
-	// RootOptions.logging). Errors: `invalid log level "<level>"` and
-	// `invalid log format "<format>"`, the level checked first.
+	// RootOptions.logging). Errors: for a level or a format it does not
+	// know, the level checked first.
 	// Why a handler and not the logger: the composition root implements
 	// every family on one type, and the linker keeps every exported method
 	// of a type that the signature of such a method names; slog.Handler is

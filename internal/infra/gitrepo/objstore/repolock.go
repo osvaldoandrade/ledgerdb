@@ -75,7 +75,7 @@ type RepoLock struct {
 // Concurrency: shared holders, in this process and in others, coexist; none
 // coexists with an exclusive holder.
 //
-// Time: O(a) | Space: O(1), as for lockRepo.
+// Time: see lockRepo.
 func LockRepoShared(ctx context.Context, repoPath string, timeout time.Duration) (*RepoLock, error) {
 	return lockRepo(ctx, repoPath, false, timeout)
 }
@@ -88,7 +88,7 @@ func LockRepoShared(ctx context.Context, repoPath string, timeout time.Duration)
 // Concurrency: an exclusive holder excludes every other holder, shared or
 // exclusive, in this process and in others.
 //
-// Time: O(a) | Space: O(1), as for lockRepo.
+// Time: see lockRepo.
 func LockRepoExclusive(ctx context.Context, repoPath string, timeout time.Duration) (*RepoLock, error) {
 	return lockRepo(ctx, repoPath, true, timeout)
 }
@@ -119,11 +119,11 @@ func (l *RepoLock) Unlock() error {
 // created empty when missing and never truncated; on error it is closed and
 // no lock is held. The lock belongs to the file, not to the spelling of its
 // path: two spellings of one repository exclude each other.
-// Errors: "open repository lock: ..." wrapping the error of the open
-// (os.ErrNotExist for a path that does not exist); "lock repository: ..."
-// wrapping a failure of the lock call itself; domain.ErrRepoBusy, bare, when
-// the lock is still taken once timeout has passed, at the first attempt when
-// timeout <= 0; ctx.Err() when ctx ends during a wait.
+// Errors: domain.ErrRepoBusy, bare, when the lock is still taken once
+// timeout has passed, at the first attempt when timeout <= 0; ctx.Err() when
+// ctx ends during a wait. Other errors name the failed step and wrap its
+// cause: the open (os.ErrNotExist for a path that does not exist) or the
+// lock call itself.
 // Concurrency: blocks the calling goroutine while it waits; safe from any
 // goroutine.
 // Why it polls: flock and LockFileEx cannot wait with a deadline or a

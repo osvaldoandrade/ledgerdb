@@ -90,7 +90,9 @@ type BackupOptions struct {
 	LedgerDBVersion string
 }
 
-// BackupResult summarises a completed backup.
+// BackupResult summarises a completed backup. No encoder reads its JSON
+// tags, nor those of RestoreResult and BackupVerifyResult (the CLI encodes
+// structs of its own): TestCharDataTypeShapes pins them.
 type BackupResult struct {
 	// OutputPath is the absolute path of the archive.
 	OutputPath string `json:"output_path"`

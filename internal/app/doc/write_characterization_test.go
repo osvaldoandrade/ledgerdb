@@ -632,8 +632,8 @@ func TestCharWritesRecordTheSchemaVersion(t *testing.T) {
 
 	store, schema := newStore(), &charSchema{version: "sha256:0123456789abcdef"}
 	put := NewPutService(repo, Ports{Write: store}, charPutCodecs(), "", "", Options{Schema: schema})
-	// What the removed WithSchemaValidator promised, the constructor keeps:
-	// the service holds the validator it was given.
+	// The constructor keeps the validator of its Options: the service holds
+	// the one it was given.
 	if put.schema != SchemaValidator(schema) {
 		t.Fatal("NewPutService must keep the validator of its Options")
 	}

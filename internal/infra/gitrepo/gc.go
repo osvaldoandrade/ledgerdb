@@ -57,15 +57,16 @@ func (rt *Runtime) checkPruneExpiry(ctx context.Context, prune string) error {
 // Requires: prune, once trimmed, is blank or an expiry git reads; it is
 // checked before anything else (checkPruneExpiry).
 // Errors: ctx.Err() itself; checkPruneExpiry's (domain.ErrInvalidPrune);
-// requireRepository's, before any lock file is created; LockRepoExclusive's,
-// domain.ErrRepoBusy itself among them; the handle cache's;
-// gitexec.Program.RunIn's "git gc: <cause>: <stderr>", or "git gc:
-// <ctx.Err()>" when ctx ended while git ran.
+// requireRepository's, before any lock file is created;
+// objstore.LockRepoExclusive's, domain.ErrRepoBusy itself among them; the
+// handle cache's; gitexec.Program.RunIn's, which wrap the error of running
+// git, or ctx.Err() when ctx ended while git ran.
 // Concurrency: while git gc runs, blocks every LedgerDB writer of the
 // repository, in every process, and every operation of the runtime on it.
 //
 // Time: O(o) | Space: O(o), in git, where o is the number of objects it
-// repacks; plus the wait for the lock.
+// repacks; plus the wait for the lock and the cost of taking the handle
+// (see acquireRepo).
 func (s *Store) RunGC(ctx context.Context, prune string) error {
 	if err := ctx.Err(); err != nil {
 		return err

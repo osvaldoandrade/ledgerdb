@@ -43,8 +43,8 @@ func (layout StreamLayout) IsValid() bool {
 // spaces included) is trimmed, and case is kept.
 //
 // Guarantees: a valid layout, or "" with an error, never the default.
-// Errors: "stream layout is required" for a blank value, otherwise
-// "invalid stream layout: <value>" (see settingError); no sentinel matches.
+// Errors: settingError's, for a blank value or one that is no layout; no
+// sentinel matches.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(1), O(n) on error, where n is len(value).
@@ -108,8 +108,8 @@ func (mode HistoryMode) IsValid() bool {
 // of ParseStreamLayout.
 //
 // Guarantees: a valid mode, or "" with an error, never the default.
-// Errors: "history mode is required" for a blank value, otherwise
-// "invalid history mode: <value>" (see settingError); no sentinel matches.
+// Errors: settingError's, for a blank value or one that is no mode; no
+// sentinel matches.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(1), O(n) on error, where n is len(value).

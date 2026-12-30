@@ -24,10 +24,10 @@ import (
 //
 // Guarantees: 0 without error when neither is a directory, a missing path
 // included; a file removed during the walk is not counted.
-// Errors: ctx.Err() itself; "stat <path>: <cause>"; dirSize's.
+// Errors: ctx.Err() itself; dirSize's. Other errors name the failed step.
 // Concurrency: no lock: a write running meanwhile may or may not be counted.
 //
-// Time: O(f) | Space: O(h), with f and h as in dirSize.
+// Time: see dirSize, plus two stat system calls at most.
 func (s *Store) RepoDiskBytes(ctx context.Context) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -49,12 +49,13 @@ func (s *Store) RepoDiskBytes(ctx context.Context) (int64, error) {
 // dirSize returns the total size of the files below root, directories not
 // counted.
 //
-// Errors: "walk <root>: <cause>", the cause being ctx.Err() when ctx ends
+// Errors: the walk's, wrapped, the cause being ctx.Err() when ctx ends
 // during the walk; a file removed during the walk is passed over.
 //
-// Time: O(f) | Space: O(h), where f is the number of entries below root and
-// h the number of entries of its largest directory, which the walk lists at
-// once.
+// Time: O(f·log h) | Space: O(d·h), where f is the number of entries below
+// root, h the number of entries of its largest directory, which the walk
+// lists at once and sorts, and d the depth below root: the listing of each
+// directory on the way down is held.
 func dirSize(ctx context.Context, root string) (int64, error) {
 	var size int64
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, walkErr error) error {
@@ -89,10 +90,9 @@ func dirSize(ctx context.Context, root string) (int64, error) {
 // Guarantees: SizeBytes is git's "size" (KiB) in bytes, SizePackKB git's
 // "size-pack" as git gives it, in KiB; a key git leaves out, or writes
 // without a number, reads as 0.
-// Errors: ctx.Err() itself; gitexec.Program.RunIn's "git count-objects:
-// <cause>: <stderr>", among them git's "not a git repository" for a path that
-// is not one, whatever encloses it; "parse count-objects: <cause>" for a line
-// too long to scan.
+// Errors: ctx.Err() itself; gitexec.Program.RunIn's, among them git's "not a
+// git repository" for a path that is not one, whatever encloses it; one that
+// names the parse and wraps the cause for a line too long to scan.
 // Concurrency: no lock: git reads the repository as another process would.
 // Why git and not maint.ObjectStats: the stats report git's own numbers, in its
 // units; its loose size is the disk space the objects take (the blocks in
@@ -150,16 +150,14 @@ func (s *Store) CountObjects(ctx context.Context) (statsapp.CountObjects, error)
 // history they do. A history with a merge commit, which only another tool
 // makes, is counted by walking both sides whole.
 //
-// Errors: ctx.Err() itself; the handle cache's; "resolve <ref>: <cause>",
-// but for a ref that does not exist; "read local commit: <cause>" and "read
-// remote commit: <cause>"; "walk from: <cause>" for a commit of the local
-// side that cannot be read, and "walk exclude: <cause>" for one of the
-// remote side, the cause being ctx's error when ctx ends during a walk.
+// Errors: ctx.Err() itself; the handle cache's. Other errors name the failed
+// step and wrap the cause, which is ctx's error when ctx ends during a walk.
 // Concurrency: holds the handle of the repository for the whole call.
 //
 // Time: O(a + b) | Space: O(a + b) for two lines, where a and b are the two
 // results, and one side walks at most as far as the other; O(|L| + |R|) for
-// histories with a merge.
+// histories with a merge. Before the walk, the handle (acquireRepo) and the
+// resolution of the two refs (see ResolveRefHash).
 func (s *Store) AheadBehind(ctx context.Context, localRef, remoteRef string) (int, int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -224,10 +222,9 @@ func (s *Store) AheadBehind(ctx context.Context, localRef, remoteRef string) (in
 // the other when the walk stops. A side whose next commit cannot be read
 // stops there, and that is an error only when the other side does not reach
 // a commit it has seen: the history below the join is nobody's count.
-// Errors: "walk from: <cause>" for the local side and "walk exclude:
-// <cause>" for the remote side, the labels of the walks this replaces: ctx's
-// error, looked at before each commit, or a parent that cannot be read; of
-// two sides that failed, the remote one's.
+// Errors: each names its side as AheadBehind's walk of that side does, and
+// wraps the cause: ctx's error, looked at before each commit, or a parent
+// that cannot be read; of two sides that failed, the remote one's.
 // Concurrency: the caller holds the handle the commits were read through.
 // Why the first meeting is the join: a commit of one side is looked up
 // among those the other side has reached so far. Say the lines join at the
@@ -290,8 +287,8 @@ func aheadBehindLinear(ctx context.Context, local, remote *object.Commit) (ahead
 // included, each once, in pre-order (newest first along each line of
 // parents).
 //
-// Errors: "<label>: <cause>", for ctx's end, checked before each commit, or
-// for a commit that cannot be read.
+// Errors: the cause, wrapped under label: ctx's end, checked before each
+// commit, or a commit that cannot be read.
 // Concurrency: the caller holds the handle tip was read through.
 //
 // Time: O(c) | Space: O(c), where c is the number of commits reachable from
@@ -322,13 +319,15 @@ func isMissingRef(err error) bool {
 // ResolveRefHash converts a user-supplied ref (HEAD, refs/heads/main, branch
 // name, sha or the start of one) into a commit hash of the repository of s.
 //
-// Errors: ctx.Err() itself; the handle cache's; "resolve <ref>: <cause>",
-// wrapping plumbing.ErrReferenceNotFound for a name that resolves to
-// nothing.
+// Errors: ctx.Err() itself; the handle cache's;
+// plumbing.ErrReferenceNotFound, wrapped with ref, for a name that resolves
+// to nothing. Other errors name the failed step.
 // Concurrency: holds the handle of the repository while it resolves.
 //
 // Time: O(r) | Space: O(1), where r is the number of refs go-git may look
-// through.
+// through; O(n) for both when ref is the start of a hash, or reads as one,
+// where n is the number of objects of the repository: go-git then loads
+// every pack index and searches it. Plus the handle (acquireRepo).
 func (s *Store) ResolveRefHash(ctx context.Context, ref string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -352,14 +351,13 @@ func (s *Store) ResolveRefHash(ctx context.Context, ref string) (string, error) 
 // Requires: from (when not empty) and to are commit hashes.
 // Guarantees: nil when the range is empty; each commit once, in the
 // pre-order of the walk from to.
-// Errors: ctx.Err() itself; the handle cache's; "read from commit: <cause>"
-// and "read to commit: <cause>", wrapping plumbing.ErrObjectNotFound for a
-// commit that is not in the repository; walkHistory's "walk from: <cause>"
-// and "walk to: <cause>".
+// Errors: ctx.Err() itself; the handle cache's; plumbing.ErrObjectNotFound,
+// wrapped, for a commit that is not in the repository; walkHistory's. Other
+// errors name the failed step.
 // Concurrency: holds the handle of the repository for the whole call.
 //
 // Time: O(f + t) | Space: O(f + t), where f and t are the numbers of commits
-// reachable from from and from to.
+// reachable from from and from to; plus the handle (acquireRepo).
 func (s *Store) CommitsInRange(ctx context.Context, from, to string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -398,8 +396,8 @@ func (s *Store) CommitsInRange(ctx context.Context, from, to string) ([]string, 
 }
 
 // CollectCommitTxs decodes every tx blob touched (added/modified) by
-// `commitHash` in the repository of s into a TxRecord, using the txv3 decoder
-// bundled in this package.
+// `commitHash` in the repository of s into a TxRecord, with the decoder of
+// package txv3.
 //
 // Guarantees: the records of the tx files the commit added or changed
 // against its parent, below documents/ and state/ alike, in the order of the
@@ -407,15 +405,13 @@ func (s *Store) CommitsInRange(ctx context.Context, from, to string) ([]string, 
 // another tool makes), the records of every tx file of its tree, in tree
 // order. Deleted files have no record.
 // Errors: ctx.Err() itself, checked before each change; the handle cache's;
-// "read commit: <cause>", wrapping plumbing.ErrObjectNotFound for a commit
-// that is not in the repository; commitTxFiles' ("read commit tree: ", "read
-// commit parent: ", "read parent tree: ", "diff trees: " and "read change
-// action: ", each with its cause, and those of reading a tx file);
-// decodeTxRecord's for a tx file.
+// plumbing.ErrObjectNotFound, wrapped, for a commit that is not in the
+// repository; commitTxFiles'; decodeTxRecord's for a tx file.
 // Concurrency: holds the handle of the repository for the whole call.
 //
 // Time: O(t + b) | Space: O(t + b), where t is the size of the trees the
-// diff compares and b the bytes of the tx files read.
+// diff compares and b the bytes of the tx files read; plus the handle
+// (acquireRepo).
 func (s *Store) CollectCommitTxs(ctx context.Context, commitHash string) ([]statsapp.TxRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -445,13 +441,13 @@ func (s *Store) CollectCommitTxs(ctx context.Context, commitHash string) ([]stat
 	return records, nil
 }
 
-// decodeTxRecord wraps the package-local txv3 decoder + sha256 hash so the
+// decodeTxRecord wraps the decoder of package txv3 + sha256 hash so the
 // stats layer doesn't need to know the on-disk format.
 //
 // Guarantees: the collection is the transaction's, or, when it names none,
 // the one of its path (collectionFromTxPath); TxHash is the hex SHA-256 of
 // data.
-// Errors: "decode tx <path>: <cause>".
+// Errors: the decoder's, wrapped with filePath.
 //
 // Time: O(b) | Space: O(b), where b is len(data).
 func decodeTxRecord(filePath string, data []byte) (statsapp.TxRecord, error) {

@@ -212,8 +212,8 @@ func TestCharDocumentValidationResults(t *testing.T) {
 // and the parser's message. But only the first value is read: anything
 // after it, even a second document that breaks the schema, is ignored and
 // the input is accepted. The document services only pass canonical JSON,
-// so this is not reachable through them; it is pinned because the validator
-// is exported and other callers could rely on it either way.
+// so this is not reachable through them, and no other production code calls
+// the validator: this test is what pins it.
 func TestCharDocumentsThatAreNotOneJSONValue(t *testing.T) {
 	validator := NewDocumentValidator(charEnforcing(charRichSchema), testCache)
 	for _, tc := range []struct {

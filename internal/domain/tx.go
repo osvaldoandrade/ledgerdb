@@ -17,7 +17,7 @@ type TxOp int
 // 6902 patch to the previous version; TxOpDelete leaves a tombstone;
 // TxOpMerge carries a whole document, as written for a patch to state/ (and
 // to the stream in the amend mode) and by `maintenance snapshot`, or a patch,
-// which readers still apply.
+// which readers apply and no writer of this module produces.
 const (
 	TxOpUnknown TxOp = iota
 	TxOpPut
@@ -45,8 +45,8 @@ var (
 )
 
 // Transaction is one write to one document, the unit LedgerDB stores and
-// chains: the git adapter encodes it as a TxV3 message, one file per
-// transaction.
+// chains: the TxV3 codec (internal/infra/txv3) encodes it as a TxV3 message,
+// and the git adapter stores one file per transaction.
 //
 // Invariants: Timestamp is in Unix nanoseconds. A transaction carries at
 // most one payload: Snapshot, the whole document as canonical JSON, or
@@ -158,8 +158,6 @@ func (t Transaction) Validate() error {
 // the clock of the use case, ports this package does not call, so that the
 // rule stays a pure function that every writer of a stream (the document
 // writes, the snapshots, the resolutions of a sync) shares.
-//
-// Time: O(1) | Space: O(1).
 func NextTx(tx Transaction, id string, now time.Time, head string, mode HistoryMode) Transaction {
 	tx.TxID, tx.Timestamp, tx.ParentHash = id, now.UnixNano(), head
 	if mode == HistoryModeAmend {

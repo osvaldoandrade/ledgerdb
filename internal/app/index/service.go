@@ -35,9 +35,9 @@ type SyncService struct {
 	decoder       chain.Decoder
 	patcher       chain.Patcher // nil: a patch fails with ErrPatchUnsupported
 	hasher        chain.Hasher
-	specReader    IndexSpecReader // nil: no indexes, no duplicate keys re-checked
-	observer      Observer        // nil: nothing is reported
-	clock         chain.Clock     // nil: the observer gets syncs of 0 seconds
+	specReader    SpecReader  // nil: no indexes, no duplicate keys re-checked
+	observer      Observer    // nil: nothing is reported
+	clock         chain.Clock // nil: the observer gets syncs of 0 seconds
 }
 
 // NewSyncService builds a SyncService over its ports, the codecs
@@ -74,26 +74,26 @@ func NewSyncService(ports Ports, codecs chain.Codecs, opts Options) *SyncService
 // fails, and the result counts it. The rows and the recorded state move in
 // one SQLite transaction, which fails when another sync moved the state
 // first (see syncAttempts), so the next sync, in either mode, continues from
-// what is recorded without applying anything twice: a commit names the rows
-// of a history sync and of a finished state sync; while a state sync that
-// spans several transactions is under way, or after it was interrupted, the
-// state names no commit, only the state tree its rows are at least at.
-// Errors: "missing dependencies" when a required port is nil, before any
+// what is recorded without applying anything twice; the package comment
+// says what is recorded while a state sync spans several transactions.
+// Errors: one that wraps no sentinel when a required port is nil, before any
 // port is called; ErrFetchUnavailable, or the fetcher's error as it is;
-// those of syncHistory and syncState; "count unique violations: <cause>",
-// with the full result of the sync that came before.
+// those of syncHistory and syncState; the store's error, wrapped, when the
+// duplicate keys cannot be counted, with the full result of the sync that
+// came before.
 // Concurrency: see SyncService; the observer is called from this goroutine.
 // Why the duration is clamped at zero: a scripted clock may go backwards;
 // the production one (platform.MonotonicClock) keeps the monotonic reading
 // of the time it returns, so its differences never are negative and do not
 // follow changes of the wall clock.
 //
-// Time: O(c + t·log k) | Space: O(c + k + n), plus the ports' costs, where c
+// Time: O(c + t·log u) | Space: O(c + u + n), plus the ports' costs, where c
 // is the number of commits a history sync lists, t the number of
-// transactions applied, k the most transactions decoded at once (a commit in
-// history mode, a batch in state mode) and n the number of collections met;
-// a sync that another one overlaps pays them again for each pass, at most
-// syncAttempts times.
+// transactions applied, u the most transactions of one SQLite transaction
+// (opts.BatchCommits commits in history mode, a batch in state mode), whose
+// events and document ids are kept until it commits, and n the number of
+// collections met; a sync that another one overlaps pays them again for each
+// pass, at most syncAttempts times.
 func (s *SyncService) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	if s.observer == nil {
 		return s.sync(ctx, opts)
@@ -123,7 +123,7 @@ func (s *SyncService) now() time.Time {
 // sync is Sync without the observer's callbacks; see Sync for its
 // guarantees and errors. Concurrency: see SyncService.
 //
-// Time: O(c + t·log k) | Space: O(c + k + n), as Sync.
+// Time: O(c + t·log u) | Space: O(c + u + n), with c, t, u and n as in Sync.
 func (s *SyncService) sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	if s.store == nil || s.source == nil || s.decoder == nil || s.canonicalizer == nil || s.hasher == nil {
 		return SyncResult{}, errors.New("missing dependencies")
@@ -160,7 +160,7 @@ func (s *SyncService) sync(ctx context.Context, opts SyncOptions) (SyncResult, e
 // sources in one sidecar; after a committed batch the error is returned.
 // Concurrency: see SyncService.
 //
-// Time: O(c + t·log k) | Space: O(c + k + n), as Sync.
+// Time: O(c + t·log u) | Space: O(c + u + n), with c, t, u and n as in Sync.
 func (s *SyncService) syncMode(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	reset := false
 	if NormalizeMode(opts.Mode) == ModeState {
@@ -254,7 +254,8 @@ func resettable(err error, allowed bool, batches int) bool {
 // it, when the last pass allowed lost its transaction too.
 // Concurrency: see SyncService.
 //
-// Time: O(c + t·log k) | Space: O(c + k + n), as Sync, per pass.
+// Time: O(c + t·log u) | Space: O(c + u + n) per pass, with c, t, u and n as
+// in Sync.
 func (s *SyncService) syncHistory(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	run := newSyncRun(opts.Fetch)
 	for attempt := 1; ; attempt++ {
@@ -289,7 +290,7 @@ func (s *SyncService) syncHistory(ctx context.Context, opts SyncOptions) (SyncRe
 // the ones before it committed, without the count of collections.
 // Concurrency: see SyncService.
 //
-// Time: O(c + t·log k) | Space: O(c + k + n), as Sync.
+// Time: O(c + t·log u) | Space: O(c + u + n), with c, t, u and n as in Sync.
 func (s *SyncService) replayHistory(ctx context.Context, opts SyncOptions, run *syncRun) (SyncResult, error) {
 	recorded, err := s.store.GetState(ctx)
 	if err != nil {
@@ -338,8 +339,10 @@ func (s *SyncService) replayHistory(ctx context.Context, opts SyncOptions, run *
 // kept then.
 // Concurrency: see SyncService.
 //
-// Time: O(u·log k) | Space: O(k), plus the ports' costs, where u is the
-// number of transactions of the commits and k the most of one commit.
+// Time: O(u·log u) | Space: O(u), plus the ports' costs, where u is the
+// number of transactions of the commits: those of each commit are sorted,
+// then the collections they touched, and the unit keeps an event and a
+// document id for each until it commits.
 func (s *SyncService) applyCommits(ctx context.Context, run *syncRun, commits []string) error {
 	last := commits[len(commits)-1]
 	err := s.withUnit(ctx, run, State{LastCommit: last}, func(unit *txUnit) error {
@@ -399,7 +402,7 @@ func (s *SyncService) applyCommit(ctx context.Context, run *syncRun, unit *txUni
 // when the last pass allowed lost its transaction too.
 // Concurrency: see SyncService.
 //
-// Time: O(t·log k) | Space: O(k + n), as Sync, per pass.
+// Time: O(t·log u) | Space: O(u + n) per pass, with t, u and n as in Sync.
 func (s *SyncService) syncState(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 	limits := BatchLimits{MaxTxs: opts.StateBatchSize}.Normalize()
 	run := newSyncRun(opts.Fetch)
@@ -442,7 +445,7 @@ func (s *SyncService) syncState(ctx context.Context, opts SyncOptions) (SyncResu
 // Concurrency: see SyncService; the source calls the batch function back in
 // this goroutine.
 //
-// Time: O(t·log k) | Space: O(k + n), as Sync.
+// Time: O(t·log u) | Space: O(u + n), with t, u and n as in Sync.
 func (s *SyncService) diffState(ctx context.Context, opts SyncOptions, limits BatchLimits, run *syncRun) (SyncResult, error) {
 	recorded, err := s.store.GetState(ctx)
 	if err != nil {
@@ -504,8 +507,9 @@ func (s *SyncService) diffState(ctx context.Context, opts SyncOptions, limits Ba
 // Why the batch is decoded before the transaction opens: the transaction,
 // and the write lock it takes, last less.
 //
-// Time: O(k·log k) | Space: O(k) per batch, plus the ports' costs, where k
-// is the number of transactions of the batch.
+// Time: O(1) | Space: O(1) to build. The returned function: O(k·log k) |
+// O(k) per batch, plus the ports' costs, where k is the number of
+// transactions of the batch.
 func (s *SyncService) stateBatchApplier(ctx context.Context, run *syncRun) StateBatchFunc {
 	return func(batch StateBatch) error {
 		next := State{LastStateTree: run.from.LastStateTree}
@@ -663,8 +667,8 @@ type txUnit struct {
 // Errors: Store.Begin's error as it is (there is nothing to roll back);
 // fill's and SetState's errors as they are, ErrStateChanged among them when
 // another sync committed since the run read the state; that of
-// refreshTouched; "commit index transaction: <cause>", without a rollback,
-// since a transaction whose commit failed is over.
+// refreshTouched; the commit's error, wrapped, without a rollback, since a
+// transaction whose commit failed is over.
 // Concurrency: see SyncService; the transaction holds what the store's
 // transaction holds (SQLite's write lock, once it writes) until it ends.
 // Why one function that takes the work: every transaction of both sync paths
@@ -716,8 +720,8 @@ func (s *SyncService) withUnit(ctx context.Context, run *syncRun, next State, fi
 //
 // Requires: every collection of unit.touched has unique specs in
 // run.collections (record tracks no other).
-// Errors: "refresh unique violations for <collection>: <cause>" for the
-// first collection whose re-check fails.
+// Errors: the store's error, wrapped with the name of the collection, for
+// the first collection whose re-check fails.
 // Concurrency: see SyncService.
 // Why sorted: a map has no order, and the store must be called in the same
 // order on every run.
@@ -835,11 +839,11 @@ func (s *SyncService) applyTxs(ctx context.Context, run *syncRun, unit *txUnit, 
 // Guarantees: the specs are read once per pass and collection; the
 // collection is remembered, and counted in the result, also without specs
 // or without a spec reader.
-// Errors: the spec reader's and the store's errors as they are; "scan unique
-// violations for <collection>: <cause>".
+// Errors: the spec reader's and the store's errors as they are, but that of
+// the full refresh, which is wrapped with the name of the collection.
 // Concurrency: see SyncService.
-// Why the specs are read at every sync: they are files beside the
-// repository that another process writes at any time (`collection apply`),
+// Why the specs are read at every sync: they are files in the repository's
+// directory that another process writes at any time (`collection apply`),
 // and no commit says that one changed; a sync that did not look would miss
 // an index declared since the last one. Why a full refresh is asked for at
 // every sync, even with no unique spec: only the store knows whether what
@@ -952,8 +956,6 @@ func (s *SyncService) payload(ctx context.Context, store StoreTx, tx *domain.Tra
 // observer). Nothing is reported before the unit commits.
 //
 // Concurrency: see txUnit.
-//
-// Time: O(1) amortized | Space: O(1) amortized.
 func (u *txUnit) record(tx *domain.Transaction, trackKey, observe bool) {
 	u.txs++
 	if tx.Op == domain.TxOpDelete {

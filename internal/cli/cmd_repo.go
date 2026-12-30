@@ -12,8 +12,7 @@ import (
 )
 
 // Initializer is what `init` calls on its use case, which is bound to the
-// repository to create. repoapp.InitService implements it; a test of the
-// command passes a fake.
+// repository to create. repoapp.InitService implements it.
 type Initializer interface {
 	// Init creates the repository and writes its db.yaml as opts says.
 	Init(ctx context.Context, opts repoapp.InitOptions) error
@@ -25,13 +24,13 @@ type Initializer interface {
 //
 // Errors: a validation error (exit 2) for a --layout or --history-mode that
 // does not exist, before anything is created; domain.ErrRepoPathRequired for an
-// empty --repo, exit 2; the store's errors, exit 1 ("repository already
-// exists" among them, as the characterization pins).
+// empty --repo; the store's errors, exit 1 (that of a repository that
+// already exists among them, as the characterization pins).
 // Concurrency: see RootOptions.
 // Why it has a pre-run of its own (bind, without the manifest load): it is
 // the command that writes the manifest.
 //
-// Time: O(1) | Space: O(1) for the command, plus the writes.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the writes.
 func newInitCmd(opts *RootOptions) *cobra.Command {
 	var f struct{ name, layout, historyMode, remote string }
 	cmd := &cobra.Command{
@@ -95,15 +94,16 @@ type Cloner interface {
 // (repoapp.CloneService.Clone). It prints nothing.
 //
 // Errors: repoapp.ErrRepoURLRequired for a blank URL and
-// ErrClonePathRequired when no directory follows from it, exit 2; the
-// cloner's errors, exit 1, among them the one asking for `repair manifest`
-// when the documents do not settle the format (the clone is kept).
+// ErrClonePathRequired when no directory follows from it; the cloner's
+// errors, among them one wrapping domain.ErrFormatAmbiguous, which asks for
+// `repair manifest`, when the documents do not settle the format (the clone
+// is kept).
 // Concurrency: see RootOptions.
 // Why it has a pre-run of its own (configure, which neither resolves --repo
 // nor loads a manifest): the repository it creates is at path, not at
 // --repo, and does not exist yet.
 //
-// Time: O(1) | Space: O(1) for the command, plus the clone.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the clone.
 func newCloneCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "clone <url> [path]",
@@ -146,11 +146,10 @@ type StatusReader interface {
 // (repoapp.StatusService.Status, writeStatus).
 //
 // Errors: those of loading the manifest in the root's pre-run (an empty
-// --repo fails there, exit 1, as the characterization pins); the store's,
-// exit 1.
+// --repo fails there, exit 1, as the characterization pins); the store's.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1) for the command, plus the read.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the read.
 func newStatusCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
@@ -173,13 +172,12 @@ missing when db.yaml does not exist.`,
 // newPushCmd builds `push`, which pushes local main to origin as a
 // fast-forward behind the spinner (autoPush). It prints nothing.
 //
-// Errors: domain.ErrSyncConflict when origin's main has moved, exit 4 and
-// not retryable as is (`ledgerdb sync` integrates both sides); the
-// transport's errors, exit 1. Without an origin there is nothing to do and
-// no error.
+// Errors: domain.ErrSyncConflict when origin's main has moved (`ledgerdb
+// sync` integrates both sides); the transport's errors. Without an origin
+// there is nothing to do and no error.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1) for the command, plus the push.
+// Time: O(1) | Space: O(1) to build; see autoPush to run.
 func newPushCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "push",
@@ -217,14 +215,12 @@ type manifestOutput struct {
 }
 
 // writeStatus prints status on the stdout of cmd: statusOutput with asJSON,
-// else one "key: value" line per fact, "(none)" for a head before the first
-// write, "(missing)" for an absent db.yaml, and each manifest field only
-// when it is set.
+// else one "key: value" line per fact, a manifest field only when it is set.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1), plus the writes.
 func writeStatus(cmd *cobra.Command, status domain.RepoStatus, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	manifest := status.Manifest

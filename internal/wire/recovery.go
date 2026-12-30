@@ -18,7 +18,7 @@ import (
 // files of that repository, the clock of the process and the version of this
 // build recorded in backup.json.
 //
-// Time: O(1) | Space: O(1).
+// Time: see buildinfo.ResolvedVersion; the rest only fills a struct.
 func (p *Process) BackupService(cfg cli.Config) cli.Backuper {
 	return drapp.NewBackupService(cfg.RepoPath, drapp.BackupPorts{
 		Bundler:     p.repo(cfg).Store,
@@ -34,8 +34,6 @@ func (p *Process) BackupService(cfg cli.Config) cli.Backuper {
 // it is moved or removed, and the target of a restore), and verify what they
 // built with a verify bound to that directory, on a store with the settings
 // of cfg. cfg.RepoPath plays no part: neither command works on --repo.
-//
-// Time: O(1) | Space: O(1): the restore, and the closure of its verify.
 func (p *Process) RestoreService(cfg cli.Config) cli.Restorer {
 	options := storeOptions(cfg)
 	verify := func(ctx context.Context, repoPath string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error) {
@@ -52,8 +50,6 @@ func (p *Process) RestoreService(cfg cli.Config) cli.Restorer {
 // TruncateService implements cli.Recovery: `ledgerdb truncate` of the
 // repository of cfg, on a store of cfg, which lists and reads the streams
 // and records the plan; the codecs of the process decode and link them.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) TruncateService(cfg cli.Config) cli.Truncater {
 	store := p.repo(cfg).Store
 	return truncateapp.NewService(cfg.RepoPath, truncateapp.Ports{Streams: store, Read: store, Executor: store}, p.Codecs)

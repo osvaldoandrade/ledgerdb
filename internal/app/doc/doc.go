@@ -34,8 +34,7 @@
 // to the same repository, and no method or port takes a repository path.
 //
 // Errors: the sentinels of errors.go and cursor.go, and those of the domain
-// that errors.go lists, can be matched with errors.Is. The CLI prints their
-// texts and maps them to exit codes, and the SDK re-exports some of them, so
+// that errors.go lists; errors.go says how the use cases return them and why
 // their texts never change.
 //
 // Concurrency: a service is complete once its constructor returns and only

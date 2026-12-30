@@ -14,18 +14,17 @@ import (
 // outcome (writeSyncResult).
 //
 // Errors: an error wrapping domain.ErrInvalidConflictPolicy for an
-// --on-conflict that does not exist, exit 2, before the repository is
-// touched; domain.ErrSyncConflict (a *domain.SyncConflictError with the
-// documents, in the error JSON's details) under the policy fail, exit 4;
-// domain.ErrRemoteChanged when origin kept moving, exit 4 and retryable;
-// the transport's errors, exit 1.
+// --on-conflict that does not exist, before the repository is touched;
+// domain.ErrSyncConflict (a *domain.SyncConflictError with the documents,
+// in the error JSON's details) under the policy fail;
+// domain.ErrRemoteChanged when origin kept moving; the transport's errors.
 // Concurrency: see RootOptions.
 // Why the label of its spinner is dim: a sync is an exchange with origin,
 // like the automatic fetch and sync around writes, whose labels are dim;
 // the step of a command itself gets an accent label (spin).
 //
-// Time: O(c) | Space: O(c) for the command, where c is the number of
-// conflicting documents, plus the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(c) | O(c), where c is the number
+// of conflicting documents, plus the sync.
 func newSyncCmd(opts *RootOptions) *cobra.Command {
 	var onConflict string
 	cmd := &cobra.Command{

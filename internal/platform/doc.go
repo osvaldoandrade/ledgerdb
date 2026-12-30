@@ -6,7 +6,9 @@
 // commands; and the file primitives the adapters that write files share
 // (atomicfile.go): WriteFileAtomic and OverwriteFilesAtomic, which replace a
 // file, or several, by rename, SyncDir, and Persist, which says at which
-// moments such a write flushes.
+// moments such a write flushes; and the retry of a file operation that
+// Windows refuses while another handle holds the file (sharing.go:
+// RetrySharing and the helpers over it).
 //
 // Invariants: the package keeps no state of its own. Its one effect on the
 // process is ConfigureLogger's: the logger it builds becomes log/slog's

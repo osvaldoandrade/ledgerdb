@@ -62,9 +62,9 @@ type Process struct {
 // applies its options without a call and an option costs no allocation. A
 // process that passes none, as the ledgerdb binary does, pays for them one
 // test of an empty list, and one call: with the loop, NewProcess is past
-// what the compiler inlines into its caller (224 bytes of code that were
-// inside pkg/ledgerdb.Execute before). The constructors of the options are
-// linked into no binary that does not call them.
+// what the compiler inlines into its caller, pkg/ledgerdb.Execute (224 bytes
+// of code it would hold without the loop). The constructors of the options
+// are linked into no binary that does not call them.
 type Option struct {
 	clock chain.Clock
 	ids   chain.IDGenerator
@@ -112,8 +112,6 @@ func NewProcess(opts ...Option) *Process {
 
 // Deps returns the dependencies of the commands, every family implemented by
 // p.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) Deps() cli.Deps {
 	return cli.Deps{
 		Repo:        p,
@@ -131,8 +129,6 @@ func (p *Process) Deps() cli.Deps {
 
 // repo returns a store of p bound to the repository of cfg, with the
 // settings of cfg (storeOptions).
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) repo(cfg cli.Config) core.Repo {
 	return p.Repo(cfg.RepoPath, storeOptions(cfg))
 }

@@ -32,8 +32,8 @@ import (
 // resolved it); nothing here resolves it.
 // Guarantees: repoPath is cleaned as text only (filepath.Clean, no system
 // call), so a relative path is opened relative to the working directory and
-// the empty path, which Fetch, Push and Sync pass on as the user gave it,
-// names the working directory itself ("."), the directory it always named.
+// the empty path, which a fetch and a push pass on as the user gave it,
+// names the working directory itself (".").
 // Errors: "open git repo: ..." wrapping git.ErrRepositoryNotExists when
 // repoPath does not exist, or else the error of os or go-git.
 // Concurrency: the handle belongs to the caller: go-git's storage is not
@@ -99,8 +99,8 @@ func (fs StableDirFS) Capabilities() billy.Capability {
 // it does not exist); that of reading an entry's metadata, unless the entry
 // vanished.
 //
-// Time: O(f) for a sorted listing | Space: O(f), where f is the number of
-// entries (see stableFileInfos).
+// Time: O(f·log f) | Space: O(f), where f is the number of entries:
+// os.ReadDir sorts them, which makes stableFileInfos linear.
 func (fs StableDirFS) ReadDir(dir string) ([]os.FileInfo, error) {
 	entries, err := os.ReadDir(filepath.Join(fs.Root(), filepath.FromSlash(dir)))
 	if err != nil {
@@ -118,8 +118,8 @@ func (fs StableDirFS) ReadDir(dir string) ([]os.FileInfo, error) {
 // removed the index but not the pack file: Windows refuses to delete a file
 // that another process has open. git and packread ignore such a pack. go-git
 // lists packs by their .pack file and loads the index of every pack it lists
-// before its first packed read, so one pack without an index made every
-// packed read through the handle fail with "packfile not found".
+// before its first packed read, so one pack without an index would make
+// every packed read through the handle fail with "packfile not found".
 //
 // os.ReadDir sorts entries by name, so a pack's .idx comes before its .pack,
 // with only files of the same pack in between: the check costs a string

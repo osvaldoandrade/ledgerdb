@@ -15,7 +15,7 @@ import (
 // format is versioned so callers stay compatible when the encoding evolves:
 //
 //   - v1 {v, ts, h}: anchors on the tx hash; resuming re-reads the chain from
-//     the head (O(history)). Still accepted.
+//     the head (O(history)). Accepted, never emitted.
 //   - v2 {v, ts, h, n}: adds the tx file name, so a page resumes at that file
 //     and reads only the next page (O(limit)).
 const LogCursorVersion = 2
@@ -84,11 +84,11 @@ func decodeLogCursor(token string) (logCursor, error) {
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
-		return logCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err)
+		return logCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err) //nolint:errorlint // the cause stays text: TestCharCursorDecodingErrors pins ErrInvalidCursor as all the error wraps
 	}
 	var c logCursor
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return logCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err)
+		return logCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err) //nolint:errorlint // the cause stays text: TestCharCursorDecodingErrors pins ErrInvalidCursor as all the error wraps
 	}
 	switch c.Version {
 	case 1:

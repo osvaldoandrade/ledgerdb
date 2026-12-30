@@ -32,15 +32,15 @@ type Migrator interface {
 // (writeMigrateApplyResult), without any exchange with origin.
 //
 // Errors: migrateapp.ErrAppliedMissing (db.yaml names a migration without
-// its file), ErrTargetNotFound and ErrInvalidMigrationName, exit 2, before
-// anything is applied; "apply <name>: <cause>" with the cause of the
-// collection apply in its chain, its exit code the cause's; the errors of
-// the automatic fetch and sync.
+// its file), ErrTargetNotFound and ErrInvalidMigrationName, before anything
+// is applied; the failure of a migration, which names it and keeps the cause
+// of its collection apply in the chain, so that the cause classifies it; the
+// errors of the automatic fetch and sync.
 // Concurrency: see RootOptions.
 // Why the flags write into migrateapp.ApplyOptions: they are its fields.
 //
-// Time: O(m) | Space: O(m) for the command, where m is the number of
-// migrations listed, plus the migrations and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(m) | O(m), where m is the number
+// of migrations listed, plus the migrations and the sync.
 func newMigrateApplyCmd(opts *RootOptions) *cobra.Command {
 	var f migrateapp.ApplyOptions
 	cmd := &cobra.Command{
@@ -81,12 +81,12 @@ run.`,
 // db.yaml records as applied and those still pending
 // (migrateapp.Service.Status, writeMigrateStatusResult). It writes nothing.
 //
-// Errors: those of reading the manifest and the migrations directory, exit
-// 1; migrateapp.ErrInvalidMigrationName, exit 2.
+// Errors: those of reading the manifest and the migrations directory;
+// migrateapp.ErrInvalidMigrationName.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(m), where m is the number of migrations, plus the
-// reads.
+// Time: O(1) | Space: O(1) to build. RunE: O(m) | O(m), where m is the number
+// of migrations, plus the reads.
 func newMigrateStatusCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
@@ -132,7 +132,8 @@ type migrateStatusOutput struct {
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(1), where m is the number of migrations listed.
+// Time: O(m) | Space: O(m) with asJSON, O(1) without, where m is the number
+// of migrations listed.
 func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
@@ -159,7 +160,8 @@ func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, 
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(1), where m is the number of migrations.
+// Time: O(m) | Space: O(m) with asJSON, O(1) without, where m is the number
+// of migrations.
 func writeMigrateStatusResult(cmd *cobra.Command, result migrateapp.StatusResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {

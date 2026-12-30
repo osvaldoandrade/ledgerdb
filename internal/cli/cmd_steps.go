@@ -24,10 +24,13 @@ import (
 //
 // Guarantees: a new command on every call, without flags of its own and
 // without Long, so its help shows short.
-// Errors: of the command it returns, called alone: the writer's.
+// Errors: of the command it returns, called alone: none; cobra reports a
+// failed write of the help on stderr and returns nil.
 // Concurrency: builds a value its caller owns.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1) to build. RunE: O(h + n·log n) | O(h), where h
+// is the size of the help it writes and n the number of subcommands and
+// flags the help lists, which cobra sorts.
 func groupCmd(use, short string) *cobra.Command {
 	return &cobra.Command{Use: use, Short: short, Args: groupArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return cmd.Help()
@@ -50,7 +53,7 @@ func groupCmd(use, short string) *cobra.Command {
 // alone. index watch calls withSpinner itself: --quiet also turns its
 // spinner off, and it draws one per sync of its loop.
 // Why a command keeps the result of its step in a variable of its own, and
-// no generic variant of spin returns it: one instance per result type put
+// no generic variant of spin returns it: one instance per result type puts
 // 36 KiB of types, dictionaries and tables into the binary, and every
 // process pays for the size of the binary when it starts.
 //
@@ -69,10 +72,9 @@ func spin(cmd *cobra.Command, asJSON bool, style func(renderer, string) string, 
 // first error of out, nil while every write succeeded.
 // Concurrency: not safe for concurrent use: one per report, on the
 // goroutine that prints it.
-// Why it does not buffer: a line is one write, as it always was, and a
-// report costs no allocation of its own; the reports that must reach their
-// stream in one piece hand it a buffer (writeStatsResult,
-// writeIndexSyncResult).
+// Why it does not buffer: a line is one write, and a report costs no
+// allocation of its own; a report that must reach its stream in fewer
+// writes hands it a buffered writer (writeStatsResult).
 type lineWriter struct {
 	out io.Writer
 	ui  renderer
@@ -108,7 +110,7 @@ func (w *lineWriter) line(text string) {
 
 // rows writes rows as "key: value" lines, the keys styled (writeRows).
 //
-// Time: O(r) | Space: O(1), where r is the length of the rows.
+// Time: see writeRows.
 func (w *lineWriter) rows(rows [][2]string) {
 	if w.err == nil {
 		w.err = writeRows(w.out, w.ui, rows)
@@ -137,7 +139,8 @@ func (w *lineWriter) end() error {
 // Errors: the first error of the writer; no row is written after it.
 // Concurrency: as safe as out; rows is only read.
 //
-// Time: O(r) | Space: O(1), where r is the length of the rows.
+// Time: O(r) | Space: O(m), where r is the total length of the rows and m
+// that of the longest, which writeKV builds as one string.
 func writeRows(out io.Writer, ui renderer, rows [][2]string) error {
 	for _, row := range rows {
 		if err := writeKV(out, ui, row[0], row[1]); err != nil {
@@ -196,7 +199,7 @@ func writeIssues(out io.Writer, ui renderer, issues []chain.Issue) error {
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(log size) | Space: O(1), where size is the argument; an int64
-// takes at most five divisions.
+// takes at most five turns of the loop.
 func humanBytes(size int64) string {
 	if size <= 0 {
 		return "0 B"

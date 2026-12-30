@@ -103,7 +103,7 @@ func openPackFile(path string, idx *packIndex) (_ *packFile, err error) {
 	}
 	var head [packHeaderLen]byte
 	if _, err := f.ReadAt(head[:], 0); err != nil {
-		return nil, fmt.Errorf("%w: read pack header: %v", errCorrupt, err)
+		return nil, fmt.Errorf("%w: read pack header: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	if string(head[:4]) != "PACK" {
 		return nil, fmt.Errorf("%w: bad pack signature", errCorrupt)
@@ -156,7 +156,7 @@ type entryHeader struct {
 // (its cause in the text, out of the chain: see errCorrupt), a truncated
 // header or a size that overflows 64 bits; ErrUnsupported for a size above
 // maxObjectSize; corruption for an unknown type, a truncated or overflowing
-// distance, a base before the pack header or after the entry, a truncated
+// distance, a base at the entry itself or before the first entry, a truncated
 // base id, or data that starts at the trailer.
 // Why every bound: the offset comes from an index or from another entry, so
 // a damaged pack can point anywhere, and nothing after this re-checks it.
@@ -170,7 +170,7 @@ func (p *packFile) header(offset int64) (entryHeader, error) {
 	var buf [maxHeaderLen]byte
 	n, err := p.f.ReadAt(buf[:], offset)
 	if n == 0 && err != nil {
-		return entryHeader{}, fmt.Errorf("%w: read object header: %v", errCorrupt, err)
+		return entryHeader{}, fmt.Errorf("%w: read object header: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	// ReadAt fails whenever it reads less than asked, so b holds a byte at
 	// least; the entry may end before the buffer does.
@@ -234,7 +234,7 @@ func (p *packFile) header(offset int64) (entryHeader, error) {
 // read, pays no call for it (a call cost about 4 ns an entry, half of the
 // decoding).
 //
-// Time: O(1) | Space: O(1): at most 11 bytes are read.
+// Time: O(1) | Space: O(1): at most 10 bytes are read.
 func entrySize(b []byte) (uint64, int, error) {
 	c, pos := b[0], 1
 	size := uint64(c & 0x0f)
@@ -259,11 +259,12 @@ func entrySize(b []byte) (uint64, int, error) {
 // distance and the position after it.
 //
 // Errors: errTruncatedHeader when b ends while the top bit is set,
-// errDistanceOverflows when the distance would pass 2^63 (on a ninth byte).
+// errDistanceOverflows when the distance would pass 2^63 (on a ninth or a
+// tenth byte).
 // Concurrency: pure; safe from any goroutine.
 // Why constant errors: as for entrySize, header inlines it.
 //
-// Time: O(1) | Space: O(1): at most 9 bytes are read.
+// Time: O(1) | Space: O(1): at most 10 bytes are read.
 func ofsDistance(b []byte, pos int) (uint64, int, error) {
 	var rel uint64
 	for i := pos; i < len(b); i++ {
@@ -291,7 +292,7 @@ func ofsDistance(b []byte, pos int) (uint64, int, error) {
 // Errors: corruption for a bad zlib header, a stream shorter or longer than
 // h.size, or a checksum mismatch; the cause stays in the text, out of the
 // chain (see errCorrupt). A checksum error that comes with the last bytes
-// is reported by the final probe, as "inflate: ...".
+// is reported by the final probe.
 // Why the readers are reused: a zlib reader holds a 32 KiB window and its
 // tables, so making one per entry would dominate the cost of small objects;
 // keeping the section reader and the probe byte in p spares two more heap
@@ -313,17 +314,17 @@ func (p *packFile) inflate(h entryHeader) ([]byte, error) {
 	if p.zr == nil {
 		zr, err := zlib.NewReader(p.br)
 		if err != nil {
-			return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err)
+			return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 		}
 		p.zr = zr
 	} else if err := p.zr.(zlib.Resetter).Reset(p.br, nil); err != nil {
-		return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err)
+		return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	var out []byte
 	if h.size <= exactAllocLimit {
 		out = make([]byte, h.size)
 		if _, err := io.ReadFull(p.zr, out); err != nil {
-			return nil, fmt.Errorf("%w: inflate %d bytes: %v", errCorrupt, h.size, err)
+			return nil, fmt.Errorf("%w: inflate %d bytes: %v", errCorrupt, h.size, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 		}
 	} else {
 		var err error
@@ -335,7 +336,7 @@ func (p *packFile) inflate(h entryHeader) ([]byte, error) {
 		if err == nil || errors.Is(err, io.EOF) {
 			err = errors.New("stream longer than declared size")
 		}
-		return nil, fmt.Errorf("%w: inflate: %v", errCorrupt, err)
+		return nil, fmt.Errorf("%w: inflate: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	return out, nil
 }
@@ -346,10 +347,10 @@ func (p *packFile) inflate(h entryHeader) ([]byte, error) {
 //
 // Requires: size > exactAllocLimit, and inflate positioned p.zr.
 // Guarantees: the result has length and capacity size.
-// Errors: corruption "inflate <n> of <size> bytes: ..." when the stream ends
-// (EOF) or fails before size bytes, with n the bytes inflated by then. An
-// error that comes with the last byte is left to inflate's probe, which
-// reads it again: zlib keeps its error.
+// Errors: corruption when the stream ends (EOF) or fails before size bytes;
+// its text gives the bytes inflated by then. An error that comes with the
+// last byte is left to inflate's probe, which reads it again: zlib keeps
+// its error.
 // Concurrency: as inflate, whose zlib reader it drains; the Reader's mutex
 // serializes it.
 // Why the buffer stops at size: a buffer that doubles past it would hold up
@@ -371,7 +372,7 @@ func (p *packFile) inflateLarge(size int64) ([]byte, error) {
 		m, err := p.zr.Read(out[n:])
 		n += m
 		if err != nil && int64(n) < size {
-			return nil, fmt.Errorf("%w: inflate %d of %d bytes: %v", errCorrupt, n, size, err)
+			return nil, fmt.Errorf("%w: inflate %d of %d bytes: %v", errCorrupt, n, size, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 		}
 	}
 	return out, nil
@@ -473,11 +474,10 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 // returns the target size and the position of the first instruction.
 //
 // Guarantees: the target size is at most maxObjectSize.
-// Errors: corruption "truncated delta header" when delta ends inside a
-// size, "delta size overflows" on a size's eleventh byte, "delta base size
-// <s>, have <len(base)>" for a base of another size, checked before the
-// target size is read; ErrUnsupported for a target above maxObjectSize,
-// refused before anything is allocated for it.
+// Errors: corruption when delta ends inside a size, on a size's eleventh
+// byte, and for a base of another size, checked before the target size is
+// read; ErrUnsupported for a target above maxObjectSize, refused before
+// anything is allocated for it.
 // Known gap, pinned by a test: a size's tenth byte shifts by 63 and loses
 // its bits above bit 63, so a base size of 2^64 or more passes for its low
 // bits.

@@ -68,8 +68,8 @@ type treeEditor struct {
 // directory is needed. Every touched tree is loaded and written exactly
 // once: edits are grouped by path prefix, so the stream and state updates
 // of a transaction share the rewrite of the root tree instead of rewriting
-// it once per file (which also left the intermediate trees behind as
-// garbage loose objects).
+// it once per file (which would also leave the intermediate trees behind
+// as garbage).
 //
 // Guarantees: entries the edits do not touch keep their mode and hash; the
 // result is the same whatever the order of edits, except that a later edit
@@ -90,10 +90,9 @@ func applyTreeEdits(s storer.EncodedObjectStorer, baseHash plumbing.Hash, edits 
 //
 // Guarantees: as applyTreeEdits; a removal of a path the base does not hold
 // changes nothing.
-// Errors: those of insert ("invalid tree path <path>"; two edits of which
-// one goes below the path of the other, "conflicting tree edits at <path>"
-// for a write and `conflicting edits below "<path>"` for a replay, the text
-// each reported before they shared the editor); those of write.
+// Errors: those of insert; one without a sentinel for two edits of which
+// one goes below the path of the other, worded for a write or, with the
+// reader of an integration, for a replay; those of write.
 //
 // Time: O(E·d + T·log e) | Space: O(E·d + T), with the variables of
 // applyTreeEdits.
@@ -158,8 +157,8 @@ func (n *editNode) insert(edit *treeEdit) (conflict string, err error) {
 // splitTreePath splits a slash-separated path into its names, ignoring
 // slashes at either end.
 //
-// Errors: "invalid tree path <p>" when a name is empty, ".", ".." or holds a
-// NUL byte.
+// Errors: one without a sentinel, which quotes p, when a name is empty, ".",
+// ".." or holds a NUL byte.
 //
 // Time: O(l) | Space: O(l), where l is len(p).
 func splitTreePath(p string) ([]string, error) {
@@ -175,8 +174,8 @@ func splitTreePath(p string) ([]string, error) {
 // load returns the base tree baseHash: from the reader of an integration
 // when the editor has one, from objects otherwise.
 //
-// Errors: the reader's "read tree <hash>: ..."; "load tree: ..." wrapping
-// go-git's error for a write.
+// Errors: those of treeReader.tree for an integration; go-git's error,
+// wrapped, for a write.
 //
 // Time: O(n) | Space: O(n), where n is the number of entries of the tree;
 // O(1) for a tree the reader holds.
@@ -201,10 +200,10 @@ func (e treeEditor) load(baseHash plumbing.Hash) (*object.Tree, error) {
 // that is a directory, and on an empty tree when it is a file the editor may
 // replace. The entries are sorted in git's order, so the map's random order
 // never changes the result.
-// Errors: those of load, and `tree path "<name>" is a file` for a file in
-// the way the editor keeps; for a write each directory on the way to the
-// failure prefixes its name ("<name>: "), for a replay the error comes up as
-// it is; the errors of objstore.WriteTree.
+// Errors: those of load, and one without a sentinel for a file in the way
+// that the editor keeps; for a write each directory on the way to the
+// failure prefixes its name, for a replay the error comes up as it is; the
+// errors of objstore.WriteTree.
 //
 // Time: O(T·log e) | Space: O(T), where T is the number of entries of the
 // trees below node and e the largest of them; recursion depth is the depth

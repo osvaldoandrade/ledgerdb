@@ -18,13 +18,14 @@ import (
 // Guarantees: an existing remote keeps everything but its URLs, which become
 // url alone; a new one gets go-git's default fetch refspec. The other
 // settings of the configuration stay as they are.
-// Errors: the context's error; those of opening the repository; "read git
-// config: ..." and "write git config: ..." wrapping go-git's errors.
+// Errors: the context's error; those of opening the repository. Other errors
+// name the failed step.
 // Concurrency: holds the cached handle of the repository while it reads and
 // writes the configuration, which serializes it with the other operations of
 // the runtime on that repository.
 //
-// Time: O(g) | Space: O(g), where g is the size of the git configuration.
+// Time: O(g) | Space: O(g), where g is the size of the git configuration;
+// plus the handle (acquireRepo).
 func (s *Store) SetRemote(ctx context.Context, name, url string) error {
 	if err := ctx.Err(); err != nil {
 		return err

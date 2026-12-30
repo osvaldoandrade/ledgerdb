@@ -77,11 +77,10 @@ func charAPIVariableType(name string) (string, bool) {
 // kind of declaration.
 //
 // Programs that embed LedgerDB compile against this surface, and the result
-// structs are marshalled to JSON by their field names. The refactor rebuilds
-// how the client is constructed and rewrites this package, so a signature, a
-// field, a constant value or a method set can change without any behaviour
-// test noticing. Any difference fails here; run the test with -update only
-// when the API change is intended.
+// structs are marshalled to JSON by their field names. A signature, a field,
+// a constant value or a method set can change without any behaviour test
+// noticing. Any difference fails here; run the test with -update only when
+// the API change is intended.
 func TestExportedAPIMatchesGolden(t *testing.T) {
 	apirender.Check(t, "pkg/ledgerdbsdk", charAPIGoldenPath, *updateAPIGolden, charAPIVariableType)
 }

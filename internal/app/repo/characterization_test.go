@@ -195,9 +195,10 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 // working directory); and which URLs have no usable last component.
 //
 // Two results look like bugs and are pinned as they are: a URL ending in
-// "/.." (or "/.") clones into the parent (or current) directory, and a URL
-// with two trailing slashes is rejected with the whole URL quoted as an
-// "invalid clone dir".
+// "/.." (or "/.") names the parent (or current) directory, which the git
+// adapter's cloner then refuses because it exists, and a URL with two
+// trailing slashes is rejected with the whole URL quoted as an "invalid
+// clone dir".
 func TestCharCloneDefaultDirectory(t *testing.T) {
 	cases := []struct {
 		url     string

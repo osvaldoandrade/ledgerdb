@@ -15,8 +15,8 @@ import (
 )
 
 // The errors of `schema scaffold` a caller can match with errors.Is. Both
-// are validation errors (exit 2, see errorClasses), returned wrapped with
-// what was refused; their texts never change.
+// are validation errors (see errorClasses), returned wrapped with what was
+// refused; their texts never change.
 var (
 	// ErrScaffoldFileExists: the target file exists and --force was not
 	// given.
@@ -37,11 +37,12 @@ func newSchemaCmd(*RootOptions) *cobra.Command {
 // --output, or to stdout with --output -. It touches no repository.
 //
 // Errors: ErrInvalidScaffoldName, wrapped with the name, for a blank or
-// invalid name, exit 2; those of writeScaffoldFile (ErrScaffoldFileExists,
-// exit 2); the writer's for stdout.
+// invalid name; those of writeScaffoldFile (ErrScaffoldFileExists); the
+// writer's for stdout.
 // Concurrency: see RootOptions.
 //
-// Time: O(n) | Space: O(n), where n is the length of the name.
+// Time: O(1) | Space: O(1) to build. RunE: O(n) | O(n), where n is the length
+// of the name, plus the file system calls of writeScaffoldFile.
 func newSchemaScaffoldCmd(_ *RootOptions) *cobra.Command {
 	var f struct {
 		output         string
@@ -92,14 +93,12 @@ collection apply --schema".`,
 // two scaffolds of one path exactly one writes it and the other is refused:
 // the file that exists is never overwritten, whenever it appeared.
 // Errors: ErrScaffoldFileExists, wrapped with the path and the remedy, when
-// the file exists without force; "stat output: <cause>",
-// "create output dir: <cause>" and "write schema: <cause>", each with the
-// error of the file system wrapped.
+// the file exists without force. Other errors name the failed step and wrap
+// the error of the file system.
 // Concurrency: no shared state; safe from any goroutine and any process.
 // Why the path is still looked at first: the look decides nothing (the
-// exclusive creation does), but it reports what it always reported, before
-// a directory is made: a file that is there, and a path that cannot be
-// read.
+// exclusive creation does), but it reports, before a directory is made, a
+// file that is there and a path that cannot be read.
 // Why ctx is not consulted: the file system calls take none, and checking it
 // between them would let a cancelled command leave a directory without its
 // file.

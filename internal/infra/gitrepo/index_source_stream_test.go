@@ -671,7 +671,7 @@ func (c *countingTx) Commit() error {
 // the wall clock, fetching, reading commits and state from a store of
 // testRuntime bound to repoPath and writing to store; specs, when not nil,
 // gives the index specs of the collections.
-func newIndexService(repoPath string, store indexapp.Store, specs indexapp.IndexSpecReader) *indexapp.SyncService {
+func newIndexService(repoPath string, store indexapp.Store, specs indexapp.SpecReader) *indexapp.SyncService {
 	source := NewStore(repoPath)
 	codecs := chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{},

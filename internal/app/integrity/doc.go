@@ -13,7 +13,8 @@
 // serves another document's history. A deep verify also replays every
 // patch, even those a later snapshot hides from readers, and compares the
 // document at the head with the stream's state/ entry. Restore
-// (internal/app/dr) runs a deep verify on every repository it creates.
+// (internal/app/dr) runs a deep verify on the repository it builds, unless
+// its caller skips it (dr.RestoreOptions.SkipVerify).
 //
 // An incremental verify reads only the streams whose subtree changed since
 // the commit recorded in refs/ledgerdb/verified (refs/ledgerdb/verified-deep
@@ -36,6 +37,5 @@
 // that decode, hash and replay streams while the scan reads the next ones;
 // the pool has ended when Verify returns, and a worker that panics ends the
 // call with an error (ErrWorkerPanic), not the process. Every function that
-// is not a method reads only its arguments and the package's read-only
-// table, so any goroutine may call it.
+// is not a method reads only its arguments, so any goroutine may call it.
 package integrity

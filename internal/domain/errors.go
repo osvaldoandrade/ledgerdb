@@ -144,8 +144,9 @@ type SyncConflictError struct {
 	LocalHead  string
 	RemoteHead string
 	// AmendMode reports a repository in the amend history mode. Its commits
-	// have no parent, so sync cannot tell which side changed a document, and
-	// every update of a document the remote already has is a conflict.
+	// have no parent, so a sync cannot tell whether origin changed a document
+	// the local side updated: every local update of a document the remote
+	// holds in another version is a conflict.
 	AmendMode bool
 }
 

@@ -46,8 +46,9 @@ var versionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]
 // or to the file -o names.
 //
 // Errors, in this order: the flag package's for a flag it does not know;
-// "unexpected arguments: <args>"; "-version must be a release version such
-// as v0.3.2"; render's; the error of the write, as it is.
+// one that lists the arguments left after the flags; one for a -version
+// that is not a release version (versionPattern); render's; the error of
+// the write, as it is.
 // Concurrency: see the package comment.
 //
 // Time: O(P) | Space: O(P), plus render's, where P is the size of the page.

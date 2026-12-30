@@ -51,10 +51,10 @@ func isRestorableRepoFile(rel string) bool {
 // Backup applies the same rule so it never writes an archive restore would
 // refuse.
 //
-// Errors: "unsafe entry name <name>" for a name the rule refuses on every
-// system; "entry name <name> is not a valid local path: <cause>" for one only
-// this system cannot represent. Neither wraps a sentinel: restore wraps them
-// in ErrInvalidBackup, backup reports them under the file they name.
+// Errors: one for a name the rule refuses on every system, another, which
+// wraps the cause, for a name only this system cannot represent; both quote
+// the name. Neither wraps a sentinel: restore wraps them in
+// ErrInvalidBackup, backup reports them under the file they name.
 //
 // Time: O(n) | Space: O(1), where n is the length of name.
 func checkEntryName(name string) error {

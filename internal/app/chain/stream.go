@@ -154,8 +154,6 @@ type StreamStore interface {
 //
 // Concurrency: the source keeps only its arguments, so it is as safe for
 // concurrent use as store.
-//
-// Time: O(1) | Space: O(1).
 func NewStreamSource(store StreamStore, streamPath string) Source {
 	return streamSource{store: store, streamPath: streamPath}
 }
@@ -172,8 +170,8 @@ type streamSource struct {
 // Errors: the walker's and visit's, as they are (domain.ErrDocNotFound for a
 // stream without HEAD).
 //
-// Time: O(b) | Space: O(1), plus what the store reads, where b is the bytes
-// of the blobs visited.
+// Time: O(b) | Space: O(b), where b is the bytes of the blobs visited: the
+// store reads each one, and visit may keep it (a Follow does).
 func (s streamSource) Walk(ctx context.Context, visit func(path string, data []byte) (bool, error)) error {
 	return s.store.WalkStreamTxs(ctx, s.streamPath, WalkOptions{}, func(blob TxBlob) (bool, error) {
 		return visit(blob.Path, blob.Bytes)

@@ -30,18 +30,17 @@ type Restorer interface {
 // Guarantees: with --skip-verify a warning goes to stderr before anything
 // else.
 // Errors: a usage error (exit 2) without --input (requireFlags);
-// drapp.ErrInvalidBackup for an archive that fails a check, exit 2, before
-// the target is touched;
-// drapp.ErrIntegrityFailed when the restored repository fails the deep
-// verify, exit 4; the other errors of the restore, exit 1. On a failure
-// after the checks the restore removes what it created.
+// drapp.ErrInvalidBackup for an archive that fails a check, before the
+// repository is built; drapp.ErrIntegrityFailed when the restored
+// repository fails the deep verify; the other errors of the restore. On a
+// failure after the checks the restore removes what it created.
 // Concurrency: see RootOptions.
 // Why it has a pre-run of its own (configure, which neither resolves --repo
 // nor loads a manifest): it creates the repository, at --target.
 // Why the flags write into drapp.RestoreOptions: they are its fields.
 //
-// Time: O(f) | Space: O(f) for the command, where f is the number of files
-// restored, plus the restore.
+// Time: O(1) | Space: O(1) to build. RunE: O(f) | O(f), where f is the number
+// of files restored, plus the restore.
 func newRestoreCmd(opts *RootOptions) *cobra.Command {
 	var f drapp.RestoreOptions
 	cmd := &cobra.Command{

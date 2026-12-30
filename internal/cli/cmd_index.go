@@ -65,12 +65,13 @@ func (f *indexSyncFlags) register(cmd *cobra.Command) {
 // (indexapp.ResetAllowed) or with --auto-rebuild.
 //
 // Errors, in this order: indexapp.SyncOptions.Validate's,
-// indexapp.ErrInvalidBatchCommits for --batch-commits below 1, exit 1 as
-// the characterization pins; a validation error for --batch-docs below 1,
-// which the use case would read as its default; a validation error with
-// indexapp.ParseMode's for a --mode that does not exist; both exit 2.
+// indexapp.ErrInvalidBatchCommits for --batch-commits below 1, which is no
+// validation error (see errorClasses); a validation error for --batch-docs
+// below 1, which the use case would read as its default; a validation error
+// with indexapp.ParseMode's for a --mode that does not exist; both exit 2.
 // Concurrency: see RootOptions.
-// Why the mode is parsed last: the errors keep the order they always had.
+// Why the mode is parsed last: the order in which the mistakes of the flags
+// are reported is pinned behaviour of the command.
 func (f *indexSyncFlags) syncOptions(opts *RootOptions) (indexapp.SyncOptions, error) {
 	syncOpts := indexapp.SyncOptions{
 		Fetch: f.fetch,
@@ -109,12 +110,13 @@ type IndexSyncer interface {
 //
 // Errors: those of syncOptions; those of opening the sidecar; those of the
 // sync: indexapp.ErrCommitNotFound when the last indexed commit vanished
-// without a reset allowed, indexapp.ErrMissingDocument, exit 4;
-// indexapp.ErrMergeCommitUnsupported and ErrPatchUnsupported, exit 2; the
-// fetch's and the sidecar's, exit 1.
+// without a reset allowed, indexapp.ErrMissingDocument,
+// indexapp.ErrMergeCommitUnsupported and ErrPatchUnsupported; the fetch's
+// and the sidecar's.
 // Concurrency: see RootOptions; the sidecar is closed when the command ends.
 //
-// Time: O(1) | Space: O(1) for the command, plus the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the opening of
+// the sidecar (Index.IndexSync) and the sync.
 func newIndexSyncCmd(opts *RootOptions) *cobra.Command {
 	var f indexSyncFlags
 	cmd := &cobra.Command{
@@ -260,8 +262,9 @@ func (w *watchStreams) reportMetrics() {
 // on goroutines of the telemetry adapter, owned by the context of the
 // command and stopped when it ends.
 //
-// Time: O(n) | Space: O(1) for the command, where n is the number of syncs
-// it runs, plus each sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(n) | O(1), where n is the number
+// of syncs it runs, plus the opening of the sidecar (Index.IndexSync) and of
+// the observers (openObservers) and each sync.
 func newIndexWatchCmd(opts *RootOptions) *cobra.Command {
 	var f indexWatchFlags
 	cmd := &cobra.Command{
@@ -339,8 +342,7 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 // Errors, in this order: indexapp.WatchLoop.Validate's
 // (indexapp.ErrInvalidInterval without --once and with an interval that is
 // not positive, indexapp.ErrInvalidJitter for a negative jitter), then a
-// validation error for a negative --exit-after-errors, all exit 2; those of
-// syncOptions.
+// validation error for a negative --exit-after-errors; those of syncOptions.
 // Concurrency: see RootOptions.
 func (f *indexWatchFlags) schedule(opts *RootOptions) (*indexapp.WatchLoop, indexapp.SyncOptions, error) {
 	loop := &indexapp.WatchLoop{
@@ -360,10 +362,10 @@ func (f *indexWatchFlags) schedule(opts *RootOptions) (*indexapp.WatchLoop, inde
 }
 
 // openObservers starts what --metrics-addr and --audit-log ask for and
-// returns the observer that feeds them (one that does nothing without
-// either) and the function that ends them: it closes the audit log, whose
-// error it prints on stderr ("audit log error: <cause>"), then stops the
-// metrics server.
+// returns the observer that feeds them (nil without either: the syncs then
+// report nothing) and the function that ends them: it closes the audit log,
+// whose error it prints on stderr ("audit log error: <cause>"), then stops
+// the metrics server.
 //
 // Guarantees: on an error nothing it started is left running. The observers
 // are added only once they exist: the Deps never hand back a typed nil,
@@ -376,7 +378,9 @@ func (f *indexWatchFlags) schedule(opts *RootOptions) (*indexapp.WatchLoop, inde
 // Concurrency: called before the loop starts; the function it returns is
 // called once, after the loop ended.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1), plus the start of the metrics server and the
+// opening of the audit log. The returned function: O(1) | O(1), plus the
+// last flush of the audit log and the stop of the metrics server.
 func (f *indexWatchFlags) openObservers(ctx context.Context, index Index, streams *watchStreams) (indexapp.Observer, func(), error) {
 	var observers []indexapp.Observer
 	stopMetrics := func() error { return nil }
@@ -421,7 +425,8 @@ func (f *indexWatchFlags) openObservers(ctx context.Context, index Index, stream
 // draws.
 // Errors: those of the loop (indexapp.WatchLoop.Run).
 // Concurrency: the callbacks run on the goroutine of the loop, one at a
-// time; the sync itself runs on the goroutine of the spinner.
+// time; while the spinner draws, the sync itself runs on a goroutine of its
+// own (withSpinner).
 //
 // Time: O(n) | Space: O(1), where n is the number of syncs, plus each sync.
 func (f *indexWatchFlags) run(ctx context.Context, loop *indexapp.WatchLoop, service IndexSyncer, syncOpts indexapp.SyncOptions, streams *watchStreams) error {
@@ -466,9 +471,7 @@ type indexSyncOutput struct {
 }
 
 // writeIndexSyncResult prints the outcome of one sync on out, styled by ui:
-// indexSyncOutput with asJSON, else one "key: value" line per count, Status
-// "applied" when commits or transactions were applied and "idle" otherwise,
-// Reset and Unique Violations only when they happened.
+// indexSyncOutput with asJSON, else one "key: value" line per fact.
 //
 // Guarantees: one write to out, so a result never interleaves with what
 // another goroutine writes to a stream both share (lockedWriter).
@@ -476,7 +479,7 @@ type indexSyncOutput struct {
 // Concurrency: as safe as out; index watch calls it from the goroutine of
 // its loop, one sync at a time.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1), plus the one write.
 func writeIndexSyncResult(out io.Writer, ui renderer, result indexapp.SyncResult, asJSON bool) error {
 	if asJSON {
 		return writeJSON(out, indexSyncOutput{

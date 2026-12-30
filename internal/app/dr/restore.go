@@ -90,21 +90,20 @@ func NewRestoreService(ports RestorePorts) *RestoreService {
 // before. The restorer forgets the target too, whatever it cached for that
 // path.
 // Errors: ErrInvalidBackup when the input path is blank or the archive fails
-// a check, before the repository is built; "resolve input path: <cause>";
-// the errors of openTarget; "create staging dir: <cause>" when no directory
-// can be made at the target's place; the errors of RestoreFiles as they are;
-// the restorer's error as it is; "verify restored repo: <cause>";
+// a check, before the repository is built; the errors of openTarget; the
+// errors of RestoreFiles as they are; the restorer's error as it is;
 // ErrIntegrityFailed when the verify reports issues, with the result (and its
-// issues) beside the error; the errors of publish. Every other error comes
-// with a zero result.
+// issues) beside the error; the errors of publish. Other errors name the
+// failed step. Every error but ErrIntegrityFailed comes with a zero result.
 // Concurrency: see RestoreService.
 // Why not in the system's temporary directory: the staged bundle and the
 // repository are as large as the data, and only a directory on the target's
 // file system can be renamed into place.
 //
-// Time: O(A + V) | Space: O(e + k), where A is the uncompressed size of the
-// archive, V the cost of the integrity verify, e the number of entries and k
-// the size of backup.json.
+// Time: O(A + e·log e + V) | Space: O(e + k), plus the verify's, where A is
+// the uncompressed size of the archive, V the cost of the integrity verify,
+// e the number of entries and k the size of backup.json. A target that is
+// refused costs openTarget alone.
 func (s *RestoreService) Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 	absInput, err := s.resolveInput(opts.InputPath)
 	if err != nil {
@@ -147,20 +146,20 @@ func (s *RestoreService) Restore(ctx context.Context, opts RestoreOptions) (Rest
 // Guarantees: the temporary directory, ledgerdb-backup-verify-<digits> in
 // the system's temporary directory, is removed, after the restorer forgot
 // the repository built in it, whatever happens.
-// Errors: ErrInvalidBackup, "resolve input path: <cause>", "create verify
-// dir: <cause>", and those of rebuild. When the rebuilt repository fails
-// verification the report (with its issues) is returned together with an
-// error wrapping ErrIntegrityFailed; any other error comes with a zero
-// report.
+// Errors: ErrInvalidBackup for a blank input path or an archive that fails
+// a check; those of rebuild; its own name the failed step. When the rebuilt
+// repository fails verification the report (with its issues) is returned
+// together with an error wrapping ErrIntegrityFailed; any other error comes
+// with a zero report.
 // Concurrency: see RestoreService.
-// Why still the system's temporary directory, which a restore and a backup
-// left: a verify has neither a target nor an output to work next to, and the
-// directory of the archive may be one it cannot or should not write
-// (backup media).
+// Why the system's temporary directory, where neither a restore nor a
+// backup stages by choice: a verify has neither a target nor an output to
+// work next to, and the directory of the archive may be one it cannot or
+// should not write (backup media).
 //
-// Time: O(A + V) | Space: O(e + k), as for Restore: A is the uncompressed
-// size of the archive, V the cost of the integrity verify, e the number of
-// entries and k the size of backup.json.
+// Time: O(A + e·log e + V) | Space: O(e + k), plus the verify's, as for
+// Restore: A is the uncompressed size of the archive, V the cost of the
+// integrity verify, e the number of entries and k the size of backup.json.
 func (s *RestoreService) VerifyBackup(ctx context.Context, inputPath string) (BackupVerifyResult, error) {
 	absInput, err := s.resolveInput(inputPath)
 	if err != nil {
@@ -199,8 +198,7 @@ func (s *RestoreService) VerifyBackup(ctx context.Context, inputPath string) (Ba
 
 // resolveInput returns the absolute path of the archive a caller names.
 //
-// Errors: ErrInvalidBackup, "input path required", for a blank path;
-// "resolve input path: <cause>".
+// Errors: ErrInvalidBackup for a blank path; otherwise that of absPath.
 //
 // Time: O(n) | Space: O(n), where n is the length of input.
 func (s *RestoreService) resolveInput(input string) (string, error) {
@@ -220,11 +218,12 @@ func (s *RestoreService) resolveInput(input string) (string, error) {
 //
 // Guarantees: the target is absent or an empty directory; nothing is written
 // to it.
-// Errors: "resolve target path: <cause>"; the error of RestoreFiles.Target as
-// it is; those of refusal. None wraps a sentinel of this package.
+// Errors: that of absPath; the error of RestoreFiles.Target as it is; those
+// of refusal. None wraps a sentinel of this package.
 //
-// Time: O(n + d) | Space: O(n + d), where n is the length of the path and d
-// the number of entries of a directory already there (Target lists them).
+// Time: O(n + d·log d) | Space: O(n + d), where n is the length of the path
+// and d the number of entries of a directory already there (Target lists
+// them, sorted).
 func (s *RestoreService) openTarget(ctx context.Context, target string) (absTarget, near string, err error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
@@ -251,8 +250,8 @@ func (s *RestoreService) openTarget(ctx context.Context, target string) (absTarg
 // Restore asks it twice: before anything is staged, and when the repository
 // is published, for a target that was taken meanwhile.
 //
-// Errors: "target <path> exists and is not a directory"; "target <path> is
-// not empty". Neither wraps a sentinel.
+// Errors: one for each of the two refused states, naming the target.
+// Neither wraps a sentinel.
 //
 // Time: O(n) | Space: O(n), where n is the length of target.
 func refusal(state TargetState, target string) error {
@@ -278,7 +277,8 @@ func refusal(state TargetState, target string) error {
 // Errors: those of extract; the restorer's error as it is; the error of
 // RestoreFiles.Install as it is; those of verify.
 //
-// Time: O(A + V) | Space: O(e + k), as for Restore.
+// Time: O(A + e·log e + V) | Space: O(e + k), plus the verify's, with A, V,
+// e and k as in Restore.
 func (s *RestoreService) rebuild(ctx context.Context, absInput, work, build string, skipVerify bool) (RestoreResult, error) {
 	archive, err := s.extract(ctx, absInput, work)
 	if err != nil {
@@ -312,9 +312,9 @@ func (s *RestoreService) rebuild(ctx context.Context, absInput, work, build stri
 // verify runs the deep integrity verify on the repository built at build and
 // returns result completed with its figures.
 //
-// Errors: "verify restored repo: <cause>", with a zero result;
-// ErrIntegrityFailed, "<n> issue(s) in <m> stream(s)", when the verify
-// reports issues, with the result that lists them.
+// Errors: the verifier's error, wrapped, with a zero result;
+// ErrIntegrityFailed, followed by the counts of issues and streams, when
+// the verify reports issues, with the result that lists them.
 //
 // Time: O(V) | Space: O(i), where V is the cost of the verify and i the
 // number of issues.
@@ -342,8 +342,9 @@ func (s *RestoreService) verify(ctx context.Context, build string, result Restor
 // Errors: the error of RestoreFiles.Publish as it is; those of refusal for a
 // target that came to hold something while the restore ran.
 //
-// Time: O(d) | Space: O(d), where d is the number of entries of the
-// repository directory (one rename when the target does not exist).
+// Time: O(d·log d) | Space: O(d), where d is the number of entries of the
+// repository directory, which Publish lists in name order (one rename when
+// the target does not exist).
 func (s *RestoreService) publish(ctx context.Context, build, target string) error {
 	s.restorer.ForgetRepo(build)
 	state, err := s.files.Publish(ctx, build, target)
@@ -399,20 +400,19 @@ type extraction struct {
 }
 
 // plan decides what happens to the entry name, of the given kind ("" for a
-// regular file), before any of its bytes is read, and records where it goes.
-// The checks run in this order: a safe name (checkEntryName), a name not seen
-// before, a regular file; then backup.json is kept in memory, repo.bundle and
-// the repository files (the v1 db.yaml, and repo/<path> for the files
-// isRestorableRepoFile accepts) are staged, and everything else, the sidecar
-// included, is only hashed: v1 readers skipped entries they did not know, and
-// v2 archives must list every entry, which finish enforces. The kinds of
-// entry stay a switch: each one is handled by different steps, not by
-// different data.
+// regular file), before any of its bytes is read, and records where it goes:
+// backup.json is kept in memory, repo.bundle and the repository files (the
+// v1 db.yaml, and repo/<path> for the files isRestorableRepoFile accepts)
+// are staged, and everything else, the sidecar included, is only hashed: v1
+// readers skipped entries they did not know, and v2 archives must list every
+// entry, which finish enforces. The kinds of entry stay a switch: each one
+// is handled by different steps, not by different data.
 //
-// Errors: ErrInvalidBackup, wrapped with the reason, for an unsafe or
-// duplicate name, an entry that is not a regular file (links in particular
-// could point the extraction outside the staging directory), and a repo/
-// entry that is not a restorable repository file or not a local path here.
+// Errors: ErrInvalidBackup, wrapped with the reason, for the first check
+// that fails, in this order: an unsafe name (checkEntryName), a name seen
+// before, an entry that is not a regular file (links in particular could
+// point the extraction outside the staging directory), and a repo/ entry
+// that is not a restorable repository file or not a local path here.
 //
 // Time: O(n) | Space: O(n), where n is the length of name.
 func (x *extraction) plan(name, kind string) (EntryPlan, error) {
@@ -455,8 +455,6 @@ func (x *extraction) plan(name, kind string) (EntryPlan, error) {
 
 // stageRepoFile records the repository file rel, staged at path, and returns
 // the plan that stages it there.
-//
-// Time: O(1) amortized | Space: O(1) amortized.
 func (x *extraction) stageRepoFile(rel, path string, legacy bool) EntryPlan {
 	x.repoFiles = append(x.repoFiles, stagedRepoFile{StagedFile: StagedFile{Rel: rel, Path: path}, legacy: legacy})
 	return EntryPlan{Stage: path}

@@ -33,14 +33,13 @@ func NewCloneService(cloner Cloner) *CloneService {
 // argument is rejected.
 // Errors: ErrRepoURLRequired, whatever the path; ErrClonePathRequired, bare
 // or wrapped, when no directory can be derived from url; the cloner's error
-// as it is (from the git adapter, "resolve repo path: <cause>" when the
-// working directory a relative path needs cannot be named).
+// as it is (see Cloner.Clone).
 // Concurrency: see CloneService.
 // Why the path is not resolved here: naming the working directory is I/O,
 // which the use cases leave to their ports.
 //
-// Time: O(u + p), plus the clone | Space: O(u + p), where u is the length of
-// url and p that of path.
+// Time: O(u + p), plus the clone | Space: O(u), where u is the length of url
+// and p that of path; only the error that quotes a rejected url allocates.
 func (s *CloneService) Clone(ctx context.Context, url, path string) error {
 	url = strings.TrimSpace(url)
 	if url == "" {
@@ -63,8 +62,8 @@ func (s *CloneService) Clone(ctx context.Context, url, path string) error {
 // Errors: ErrClonePathRequired when nothing is left; wrapped, with the
 // candidate quoted, when the candidate is not a single path element (a URL
 // with two trailing slashes). A URL ending in "/.." or "/." gives ".." or
-// ".", so the clone goes into the parent or the current directory; the
-// characterization tests pin both.
+// ".", the parent or the current directory, which the git adapter's cloner
+// refuses because it exists; TestCharCloneDefaultDirectory pins both.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(u) | Space: O(u), with u as in Clone.

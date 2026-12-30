@@ -72,7 +72,7 @@ type Issue struct {
 // stream, tested in order; message, when set, replaces the error's text. Two
 // errors mean "no HEAD": ErrStreamNotFound from a full load, and
 // domain.ErrDocNotFound from the store (a walk of a stream without HEAD
-// returns it); both read "HEAD not found", as they always have. A failure of
+// returns it); both read "HEAD not found". A failure of
 // no listed kind is IssueChain when IsStructural says so, and IssueTxRead
 // otherwise (see IssueOf). Read-only.
 var issueKinds = [...]struct {

@@ -17,9 +17,6 @@ import (
 // went blind: constants keep their value, variables their static type,
 // structs their fields, tags and field order, methods their receiver kind,
 // and unexported names stay out.
-//
-// It moved here from pkg/ledgerdbsdk with the renderer it tests; what it
-// asserts is unchanged.
 func TestExportedAPIRendererSeesEveryDeclarationKind(t *testing.T) {
 	dir := t.TempDir()
 	source := "package sample\n\n" +

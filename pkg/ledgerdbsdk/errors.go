@@ -34,10 +34,10 @@ var (
 	// without ORDER BY.
 	ErrMissingOrderBy = errors.New("ledgerdb-sdk: paginated query must include ORDER BY")
 	// ErrSyncConflict reports local and remote work that could not be
-	// integrated automatically: documents changed on both sides (see
-	// *SyncConflictError) or, in Sync and in the auto-sync of a write, a
-	// push rejected because the remote is ahead. Nothing local is lost;
-	// resolve with Sync and a ConflictPolicy.
+	// integrated automatically: documents changed on both sides, in Sync
+	// and in the auto-sync of a write (see *SyncConflictError), or, in
+	// Push, a push rejected because the remote is ahead. Nothing local is
+	// lost; resolve with Sync and a ConflictPolicy.
 	ErrSyncConflict = errors.New("ledgerdb-sdk: sync conflict")
 	// ErrRemoteChanged reports that the remote kept moving during a sync.
 	// Retrying is safe.
@@ -71,10 +71,10 @@ var (
 // SyncConflictError lists the documents changed both locally and remotely.
 // The local tip is preserved under Ref, so no local commit is lost.
 //
-// Invariants: mapSyncErr makes it, with the error of the git adapter as its
-// cause; errors.Is matches ErrSyncConflict, and through the cause the
-// conflict error of the git adapter. One a caller builds has no cause: it
-// still matches ErrSyncConflict, and reads as it.
+// Invariants: mapSyncErr makes it, with the error of the sync as its cause;
+// errors.Is matches ErrSyncConflict, and through the cause the conflict
+// error of the domain. One a caller builds has no cause: it still matches
+// ErrSyncConflict, and reads as it.
 type SyncConflictError struct {
 	Conflicts []SyncConflict
 	// Ref is where the local commits from before the sync are kept.
@@ -99,8 +99,8 @@ func (e *SyncConflictError) Is(target error) bool {
 	return target == ErrSyncConflict
 }
 
-// Unwrap returns the error of the git adapter the conflict came from; nil
-// without one.
+// Unwrap returns the error of the sync the conflict came from; nil without
+// one.
 func (e *SyncConflictError) Unwrap() error {
 	return e.cause
 }

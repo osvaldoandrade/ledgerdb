@@ -22,21 +22,10 @@ import (
 
 // Batch is the object store of one write. Reads go to the repository;
 // new objects are staged in memory and become visible together, as one pack,
-// on Publish (see packwrite.go). In synced durability the protocol is:
-//
-//  1. the ref lock of the write is created and its new value written out
-//     (BeginRefUpdate), before any object is published;
-//  2. Publish writes the pack and its index to temporary files and writes
-//     them out (fsync; on darwin a plain fsync, which skips the expensive
-//     drive-cache flush), then issues ONE write barrier (F_BARRIERFSYNC on
-//     darwin; elsewhere each fsync already flushed the device): the objects
-//     and the ref value are persisted before anything that follows, so a
-//     crash can never expose a torn pack or a ref pointing at missing data;
-//  3. the files are renamed into place and the pack directory written out;
-//  4. the ref lock is renamed over the ref and, in full durability, the ref
-//     directory gets the single full device flush of the write (F_FULLFSYNC
-//     on darwin), which makes the whole write durable before the write returns.
-//     Ordered durability writes the directory out instead (no device flush).
+// on Publish (see packwrite.go). Where Publish stands in the order a synced
+// write gives its flushes, after the ref lock is written out
+// (BeginRefUpdate) and before the ref moves (RefTxn.Commit), is in the
+// package comment, under Durability.
 //
 // Objects are written whole (no deltas) and are not looked up first: an
 // object that already exists elsewhere is simply stored again, which is
@@ -77,7 +66,8 @@ type Batch struct {
 	// barriers counts the barriers Publish issued, so the ref update knows
 	// whether its lock content is already ordered.
 	barriers int
-	// packs lists the pack base paths published by this batch.
+	// packs lists the pack base paths published by this batch. Only a
+	// test reads it: TestObjectBatchPublishesOnePack.
 	packs []string
 }
 
@@ -123,8 +113,6 @@ var PlatformOps = Ops{
 //
 // Requires: durability was parsed (domain.ParseDurability); any value but
 // relaxed syncs, and only full flushes the device.
-//
-// Time: O(1) | Space: O(1).
 func NewBatch(st storer.EncodedObjectStorer, gitDir string, durability domain.Durability, ops Ops) *Batch {
 	return &Batch{
 		EncodedObjectStorer: st,
@@ -199,8 +187,6 @@ func (o *stagedObject) Close() error { return nil }
 // NewEncodedObject returns an empty object of the batch for a writer to
 // fill and hand back to SetEncodedObject. It shadows the storer's, whose
 // objects the batch would have to copy and hash a second time.
-//
-// Time: O(1) | Space: O(1).
 func (b *Batch) NewEncodedObject() plumbing.EncodedObject { return new(stagedObject) }
 
 // SetEncodedObject stages obj and returns its hash. It is what WriteBlob,
@@ -214,9 +200,9 @@ func (b *Batch) NewEncodedObject() plumbing.EncodedObject { return new(stagedObj
 // buffer the batch keeps, which nothing writes to afterwards. An object
 // from elsewhere is copied, and its content checked against the id it
 // claims.
-// Errors: plumbing.ErrInvalidType for a delta object; "stage object <hash>:
-// ..." wrapping an error reading obj, or saying that its content does not
-// match its hash.
+// Errors: plumbing.ErrInvalidType for a delta object; an error reading obj,
+// wrapped, or one saying that its content does not match its hash, each
+// naming the object.
 // Concurrency: see Batch.
 //
 // Time: O(s) | Space: O(1) for an object of the batch's own, O(s) for
@@ -258,8 +244,8 @@ func (b *Batch) SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Hash, err
 // readObjectContent returns the whole content of obj, in a buffer sized
 // from the size obj declares.
 //
-// Errors: the reader's errors, as they are; "read <n> bytes, object declares
-// <size>" when the content and the declared size differ.
+// Errors: the reader's errors, as they are; one without a cause when the
+// content and the declared size differ.
 //
 // Time: O(s) | Space: O(s), where s is the size of obj.
 func readObjectContent(obj plumbing.EncodedObject) ([]byte, error) {
@@ -280,16 +266,17 @@ func readObjectContent(obj plumbing.EncodedObject) ([]byte, error) {
 }
 
 // Mark returns the staging position, for Rollback.
-//
-// Time: O(1) | Space: O(1).
 func (b *Batch) Mark() int { return len(b.pending) }
 
 // Rollback drops the objects staged after mark (a write attempt that lost the
 // compare-and-swap rebuilds its trees on the new base).
 //
-// Requires: mark came from b.Mark, with no Publish in between.
+// Requires: mark came from b.Mark, and nothing was staged after a Publish
+// that followed it.
 // Guarantees: the dropped objects are forgotten, so the next attempt stages
-// them again if it needs them.
+// them again if it needs them. A Publish since the mark left nothing staged,
+// and nothing is dropped then: what it published stays known, and the next
+// attempt does not store it again.
 //
 // Time: O(k) | Space: O(1), where k is the number of objects dropped.
 func (b *Batch) Rollback(mark int) {
@@ -304,8 +291,6 @@ func (b *Batch) Rollback(mark int) {
 
 // TrackExternal registers an object written by another process (git
 // commit-tree for signed commits) so Publish also makes it durable.
-//
-// Time: O(1) | Space: O(1), amortized.
 func (b *Batch) TrackExternal(hash plumbing.Hash) {
 	b.known[hash] = struct{}{}
 	b.external = append(b.external, hash)
@@ -313,8 +298,6 @@ func (b *Batch) TrackExternal(hash plumbing.Hash) {
 
 // loosePath returns where git stores hash as a loose object:
 // objects/<first two hex digits>/<the other 38>.
-//
-// Time: O(1) | Space: O(1).
 func (b *Batch) loosePath(hash plumbing.Hash) string {
 	hex := hash.String()
 	return filepath.Join(b.gitDir, "objects", hex[:2], hex[2:])
@@ -328,12 +311,14 @@ func (b *Batch) loosePath(hash plumbing.Hash) string {
 // nothing was staged) and, when synced, the pack's barrier is counted and
 // the tracked external objects and their directories are written out;
 // nothing is left to publish. On error the staged objects stay staged.
-// Errors: those of EncodePack and WritePackFiles; "sync object <hash>: ..."
-// or "sync object directory: ..." wrapping the error of a flush primitive.
+// Errors: those of EncodePack and WritePackFiles; the error of a flush
+// primitive, wrapped under the step that failed, the object or its
+// directory (pinned by TestBatchPublishReportsAnExternalObjectItCannotFlush).
 // Concurrency: see Batch.
 //
-// Time: O(S + e) | Space: O(S), where S is the total size of the staged
-// objects and e the number of external objects.
+// Time: O(S + n·log n + e) | Space: O(S + n + e), where S is the total size
+// of the staged objects, n their number, which the index of the pack sorts,
+// and e the number of external objects.
 func (b *Batch) Publish() error {
 	if len(b.pending) > 0 {
 		files, err := EncodePack(b.pending)
@@ -371,12 +356,10 @@ func (b *Batch) Publish() error {
 	return nil
 }
 
-// discard drops staged objects that were never published. No write calls
-// it any more: a write that fails drops its batch whole, and nothing else
-// holds the objects. It stays for TestObjectBatchDiscardAndRollback, which
-// pins that a discarded batch publishes nothing.
-//
-// Time: O(1) | Space: O(1).
+// discard drops staged objects that were never published. Only a test
+// calls it: TestObjectBatchDiscardAndRollback pins that a discarded batch
+// publishes nothing. A write that fails drops its batch whole, and nothing
+// else holds the objects.
 func (b *Batch) discard() {
 	b.pending = nil
 }
@@ -480,8 +463,9 @@ func objectID(t plumbing.ObjectType, content []byte) plumbing.Hash {
 // gone); "sync <name>: ..." wrapping the flush's error, which reads "sync
 // <name>: <cause>" whatever the primitive, as os.File.Sync words it; the
 // error of closing it.
-// Why the wrapping of a bare cause: the flush of a sync used to be
-// os.File.Sync at every durability, and a failed one keeps the text it had.
+// Why the wrapping of a bare cause: a primitive returns the cause alone or
+// as os.File.Sync words it, and a failed flush reads the same either way
+// (pinned by TestFlushPathKeepsTheTextOfAFailedFlush).
 //
 // Time: O(1) | Space: O(1): one open, one flush and one close.
 func FlushPath(name string, flush func(*os.File) error) error {
@@ -503,8 +487,8 @@ func FlushPath(name string, flush func(*os.File) error) error {
 
 // WriteBlob stores data as a blob through s and returns its id.
 //
-// Errors: "write blob: ..." wrapping an error of the object's writer; the
-// errors of s.SetEncodedObject, as they are.
+// Errors: an error of the object's writer, wrapped; the errors of
+// s.SetEncodedObject, as they are.
 //
 // Time: O(d) | Space: O(d), where d is len(data).
 func WriteBlob(s storer.EncodedObjectStorer, data []byte) (plumbing.Hash, error) {
@@ -527,7 +511,7 @@ func WriteBlob(s storer.EncodedObjectStorer, data []byte) (plumbing.Hash, error)
 // WriteTree stores tree through s and returns its id.
 //
 // Requires: tree's entries are sorted in git's order (object.TreeEntrySorter).
-// Errors: "encode tree: ..." wrapping go-git's error; the errors of
+// Errors: go-git's error of encoding the tree, wrapped; the errors of
 // s.SetEncodedObject, as they are.
 //
 // Time: O(e) | Space: O(e), where e is the number of entries.

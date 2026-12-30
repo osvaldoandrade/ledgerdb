@@ -85,18 +85,19 @@ func (o *Origin) lockFetch(ctx context.Context, repoPath string) (func(), error)
 // result has HasOrigin false, and nothing ran, when the repository has no
 // origin; a zero Tip when origin has no main.
 // Errors: the context's error, also when it ends while the fetch waits for
-// another one; "fetch git repo: ..." wrapping go-git's error (matching
-// domain.ErrRefChanged when go-git lost a race on the tracking ref), with
-// git's error appended as text when the fallback failed too; those of
-// opening the repository, of originAuth, of flushing the packs and of
-// reading the tracking ref.
+// another one; go-git's error, wrapped (matching domain.ErrRefChanged when
+// go-git lost a race on the tracking ref), and git's beside it, wrapped
+// too, when the fallback failed as well; those of opening the repository, of
+// originAuth, of flushing the packs and of reading the tracking ref.
 // Concurrency: holds the fetch lock of o for the repository (lockFetch)
 // during the transfer. It opens a repository of its own
 // (objstore.OpenStableRepo), not the runtime's handle, so the cached handle
 // is never locked during network I/O.
 //
-// Time: O(t) | Space: O(t), where t is the size of what origin sends, which
-// go-git writes to a pack and indexes.
+// Time: O(t + f·log f) | Space: O(t + f), where t is the size of what
+// origin sends, which go-git writes to a pack and indexes, and f the number
+// of files in objects/pack, listed before and after; plus the costs of
+// objstore.OpenStableRepo and of readTrackingRef.
 func (o *Origin) FetchMain(ctx context.Context, repoPath string, wantBefore bool, flush func(*os.File) error) (Fetched, error) {
 	if err := ctx.Err(); err != nil {
 		return Fetched{}, err
@@ -139,7 +140,7 @@ func (o *Origin) FetchMain(ctx context.Context, repoPath string, wantBefore bool
 		return Fetched{HasOrigin: true}, nil
 	case SystemGitMayRecover(err):
 		if fallbackErr := o.FetchWithSystemGit(ctx, repoPath); fallbackErr != nil {
-			return Fetched{}, fmt.Errorf("fetch git repo: %w (git fetch fallback: %v)", err, fallbackErr)
+			return Fetched{}, fmt.Errorf("fetch git repo: %w (git fetch fallback: %w)", err, fallbackErr)
 		}
 	default:
 		return Fetched{}, fmt.Errorf("fetch git repo: %w", objstore.RefChanged(err))
@@ -159,11 +160,8 @@ func (o *Origin) FetchMain(ctx context.Context, repoPath string, wantBefore bool
 // runtime's cache wrap their storage, and the runtime has a gitDirOf of its
 // own for them, which this package cannot reach.
 //
-// Errors: "ref update requires filesystem storage" (no sentinel) when repo
-// is not stored in the operating system's filesystem, which no repository
-// OpenStableRepo opened is.
-//
-// Time: O(1) | Space: O(1).
+// Errors: one without a sentinel when repo is not stored in the operating
+// system's filesystem, which no repository OpenStableRepo opened is.
 func gitDirOf(repo *git.Repository) (string, error) {
 	storage, ok := repo.Storer.(*filesystem.Storage)
 	if !ok {
@@ -196,7 +194,8 @@ func readTrackingRef(gitDir string) (plumbing.Hash, error) {
 // lists them before it transfers anything, so that flushNewPacks knows
 // what it added.
 //
-// Time: O(f) | Space: O(f), where f is the number of files in objects/pack.
+// Time: O(f·log f) | Space: O(f), where f is the number of files in
+// objects/pack, which os.ReadDir sorts.
 func listPackFiles(gitDir string) map[string]struct{} {
 	files := make(map[string]struct{})
 	entries, err := os.ReadDir(filepath.Join(gitDir, "objects", "pack"))
@@ -212,18 +211,19 @@ func listPackFiles(gitDir string) map[string]struct{} {
 // flushNewPacks flushes to the device, with flush, the pack, index and
 // reverse index files that appeared in objects/pack since before was
 // listed, then the directory, so that main can be fast-forwarded into what
-// a fetch brought. The packs a fetch wrote are flushed at every durability,
-// as they always were: they are no write of the store, and the tracking ref
-// go-git moves next to them names them at once.
+// a fetch brought. The packs a fetch wrote are flushed at every durability:
+// they are no write of the store, and the tracking ref go-git moves next to
+// them names them at once.
 //
-// Errors: "sync <path>: ..." when a file cannot be flushed; the error of
-// opening one, unless it vanished (a concurrent repack). The flush of the
+// Errors: those of objstore.FlushPath for a file that cannot be opened or
+// flushed, unless it vanished (a concurrent repack). The flush of the
 // directory is best effort, its error dropped.
 // Concurrency: no lock; the files are only read.
 // Why nothing on Windows: the files of a pack are read-only, and Windows
 // cannot flush a read-only handle; NTFS journals the metadata.
 //
-// Time: O(f) | Space: O(f), where f is the number of files in objects/pack.
+// Time: O(f·log f) | Space: O(f), where f is the number of files in
+// objects/pack (listPackFiles); one flush for each file that is new.
 func (o *Origin) flushNewPacks(gitDir string, before map[string]struct{}, flush func(*os.File) error) error {
 	if runtime.GOOS == "windows" {
 		return nil

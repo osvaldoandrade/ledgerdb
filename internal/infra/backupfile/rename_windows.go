@@ -5,6 +5,8 @@ package backupfile
 import (
 	"os"
 	"syscall"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // renameNew renames oldPath to newPath when nothing is at newPath, and fails
@@ -12,9 +14,12 @@ import (
 // target that did not exist needs. os.Rename is not that on Windows: it
 // moves with MOVEFILE_REPLACE_EXISTING, which replaces a file that exists at
 // the destination, also when what moves is a directory, so a file that
-// appeared at the target while the restore ran was deleted. MoveFile is the
-// same move without that flag. It is tried again like rename while another
-// handle keeps a file of the tree open (retryHeld).
+// appeared at the target while the restore ran would be deleted. MoveFile is
+// the same move without that flag. It is tried again while another handle
+// keeps a file of the tree open (platform.RetrySharing), as every rename of
+// a restore is: Windows refuses to rename a directory while a file below it
+// is open, and a virus scanner or an indexer reads what a restore has just
+// written.
 //
 // Errors: an *os.LinkError like that of os.Rename ("rename <old> <new>:
 // <cause>"), so the text of a failed publish reads as it does elsewhere; the
@@ -31,7 +36,7 @@ func renameNew(oldPath, newPath string) error {
 	if err == nil {
 		var to *uint16
 		if to, err = syscall.UTF16PtrFromString(newPath); err == nil {
-			err = retryHeld(func() error { return syscall.MoveFile(from, to) })
+			err = platform.RetrySharing(func() error { return syscall.MoveFile(from, to) })
 		}
 	}
 	if err != nil {

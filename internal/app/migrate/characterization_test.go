@@ -75,9 +75,8 @@ type charApply struct {
 // charApplier is a CollectionApplier that records every call, with a copy
 // of the schema it is given.
 //
-// Why it no longer needs t: the schema used to come in a temporary file,
-// which it read during the call and reported through t when it could not;
-// review item C31 removed that file, and the schema comes as bytes.
+// Why it needs no t: the schema comes as bytes, so the call reads nothing
+// and has no failure of its own to report.
 type charApplier struct {
 	calls []charApply
 	// err fails the call number errAt (1-based).
@@ -277,7 +276,7 @@ func TestCharMigrationsDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		// Windows answers a directory listing of a regular file with "path
 		// not found", which reads as fs.ErrNotExist: the file reads as a
-		// repository without migrations/, as it did before the refactor.
+		// repository without migrations/.
 		status, err := blockedService.Status(context.Background())
 		if err != nil || !reflect.DeepEqual(status, migrate.StatusResult{Applied: []string{}, Pending: []string{}}) {
 			t.Fatalf("Status with a file named migrations (Windows) = %+v, %v", status, err)
@@ -456,11 +455,8 @@ func TestCharApplyPlan(t *testing.T) {
 // that name appended to the applied list and every other field untouched,
 // so an interrupted apply resumes where it stopped.
 //
-// The schema used to reach the applier in a temporary file,
-// ledgerdb-migrate-*.json in the system's temporary directory, removed
-// before the next migration and gone at the end, and this test pinned that
-// file; review item C31 removed it on purpose, and the applier gets the
-// bytes, compared here as it compared the file's content.
+// The schema reaches the applier as bytes, not in a file: they are compared
+// here with the text of the migration.
 func TestCharApplyRunsEachMigration(t *testing.T) {
 	repo := charRepo(t, map[string]string{
 		"0001_users.json":  `{"collection":" users ","schema":{"type":"object","required":["email"]},"indexes":[" email ","", "  ", "org.id"]}`,
@@ -551,11 +547,8 @@ func TestCharApplyKeepsTheSchemaBytes(t *testing.T) {
 // and N is then already in the result's applied list although the manifest
 // does not hold it, so the next apply runs N again.
 //
-// The temporary schema file this test also pinned (removed on failure too,
-// and an apply that failed with "create temp schema: ..." when there was no
-// temporary directory) is gone with review item C31: an apply no longer
-// needs a temporary directory, which the sub-test "no temporary directory"
-// now pins.
+// An apply needs no temporary directory, since the schema reaches the
+// applier as bytes: the sub-test "no temporary directory" pins it.
 func TestCharApplyFailures(t *testing.T) {
 	boom := errors.New("boom")
 
@@ -617,9 +610,7 @@ func TestCharApplyFailures(t *testing.T) {
 	})
 
 	// Without a temporary directory an apply works: the schema reaches the
-	// applier as bytes (review item C31). Before, it failed with "apply
-	// 0001_a: create temp schema: <cause>", having applied and written
-	// nothing.
+	// applier as bytes.
 	t.Run("no temporary directory", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "missing")
 		for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {

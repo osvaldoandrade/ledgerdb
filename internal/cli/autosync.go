@@ -83,7 +83,7 @@ func runDocWrite(cmd *cobra.Command, opts *RootOptions, write func() (chain.PutR
 // for a write that handed over the result of its commit, as a
 // *remoteapp.UnpublishedError, which reads and matches as the sync's error
 // does (domain.ErrSyncConflict, domain.ErrRemoteChanged, ...), so
-// NormalizeError gives it the exit code and the kind it always had, never
+// NormalizeError gives it the exit code and the kind of that error, never
 // retryable: the write is committed, and running the command again would
 // apply it twice. For a write that handed over nothing the error of the
 // sync comes as it is.

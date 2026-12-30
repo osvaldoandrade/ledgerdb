@@ -36,8 +36,8 @@ type Sidecar struct{}
 // why; Optimized is set only when both steps succeeded. A sidecar deleted
 // after the existence check is not created either (OpenExisting opens with
 // mode=rw).
-// Errors: databaseExists' and openSidecar's; "sqlite wal checkpoint: " and
-// "sqlite optimize: " with the cause.
+// Errors: databaseExists' and openSidecar's. Other errors name the failed
+// step and wrap the cause.
 //
 // Time: O(w) | Space: O(1), where w is the size of the write-ahead log, which
 // the checkpoint copies into the database; plus what PRAGMA optimize decides
@@ -81,8 +81,9 @@ func (Sidecar) Maintain(ctx context.Context, dbPath string) (maintenanceapp.Side
 // never synced (no state row) and the commit trimmed of spaces otherwise.
 // Nothing is written, and a WAL sidecar nobody else has open is left
 // without -wal and -shm files (see OpenExisting).
-// Errors: databaseExists' and openSidecar's; "read ledger_index_state: " and
-// the cause, for a database that is not a sidecar among others.
+// Errors: databaseExists' and openSidecar's. Other errors name the failed
+// step and wrap the cause, for a database that is not a sidecar among
+// others.
 //
 // Time: O(1) | Space: O(1): one query.
 func (Sidecar) IndexHead(ctx context.Context, dbPath string) (doctorapp.SidecarHead, error) {
@@ -114,8 +115,8 @@ func (Sidecar) IndexHead(ctx context.Context, dbPath string) (doctorapp.SidecarH
 // at dbPath for Maintain and IndexHead, query-only when queryOnly. Nothing
 // is opened until the first query, and the file is never created.
 //
-// Errors: "sqlite path <path> must not contain '?'", quoted; "open sqlite: "
-// and the cause.
+// Errors: one that quotes the path, and wraps nothing, for a path with a
+// '?'; OpenExisting's, wrapped under the name of the step.
 // Why a '?' is refused although the open string would keep it: the Store
 // refuses such a path (OpenWithOptions), so no sync can ever write a sidecar
 // there, and maintenance and doctor say so in the same way;
@@ -139,9 +140,9 @@ func openSidecar(dbPath string, queryOnly bool) (*sql.DB, error) {
 // databaseExists reports whether a file is at dbPath, without creating
 // anything.
 //
-// Errors: ErrPathRequired, itself, for a blank path; "sqlite path <path> is
-// a directory"; "stat sqlite database: " and the cause, but for a missing
-// file, which is false.
+// Errors: ErrPathRequired, itself, for a blank path; one that names the
+// path, and wraps nothing, for a directory; the error of the stat, wrapped
+// under the name of the step, but for a missing file, which is false.
 //
 // Time: O(1) | Space: O(1): one stat.
 func databaseExists(dbPath string) (bool, error) {

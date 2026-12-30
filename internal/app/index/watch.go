@@ -94,15 +94,16 @@ func (w *WatchLoop) Validate() error {
 // outcome of the iteration that was running, so a signal never turns into
 // a failure; a failure is reported through OnError with the delay that is
 // then waited, exactly; a success resets the count of consecutive failures.
-// Errors: "index watch: sync function is required" when Sync is nil, before
-// anything runs; with Once, the iteration's error as it is; OnResult's
-// error as it is; "index watch gave up after <n> consecutive errors: <last
-// error>", with ErrWatchGaveUp and the last error both in its chain, at the
-// ExitAfterErrors-th consecutive failure, without reporting or waiting.
+// Errors: one that wraps no sentinel when Sync is nil, before anything
+// runs; with Once, the iteration's error as it is; OnResult's error as it
+// is; one that names the count, with ErrWatchGaveUp and the last error both
+// in its chain, at the ExitAfterErrors-th consecutive failure, without
+// reporting or waiting.
 // Concurrency: see WatchLoop.
 //
-// Time: O(i) | Space: O(1), besides what the callbacks cost, where i is the
-// number of iterations.
+// Time: O(i·log(L/B)) | Space: O(1), besides what the callbacks cost, where
+// i is the number of iterations and B and L the base delay and the cap of
+// backoff, which every failed iteration calls.
 func (w *WatchLoop) Run(ctx context.Context) error {
 	if w.Sync == nil {
 		return errors.New("index watch: sync function is required")
@@ -111,8 +112,6 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 		result, err := w.Sync(ctx)
 		switch {
 		case ctx.Err() != nil:
-			// Cancellation (signal, shutdown) is a clean exit, whatever the
-			// interrupted iteration returned.
 			return nil
 		case err != nil && w.Once:
 			return err
@@ -186,8 +185,6 @@ func (w *WatchLoop) jitter() time.Duration {
 //
 // Concurrency: blocks the calling goroutine; the timer is stopped on return,
 // whichever way the wait ends.
-//
-// Time: O(1) | Space: O(1), besides the wait itself.
 func (w *WatchLoop) wait(ctx context.Context, d time.Duration) bool {
 	if w.sleep != nil {
 		return w.sleep(ctx, d)

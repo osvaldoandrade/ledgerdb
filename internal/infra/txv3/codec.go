@@ -19,7 +19,7 @@
 // (protowire), in a fixed order; Decode parses with protobuf-go.
 //
 // Errors: Encode returns Validate's sentinels as they are; Decode wraps
-// protobuf's errors as "decode txv3: <cause>". See each function.
+// protobuf's errors. See each function.
 //
 // Concurrency: nothing in the package holds state; every function and value
 // is safe for concurrent use.
@@ -35,7 +35,7 @@ import (
 )
 
 // Encoder is Encode as a value, for the use cases that take the encoder as a
-// port (doc.Encoder, maintenance.Encoder).
+// port (chain.Encoder).
 //
 // Concurrency: the zero value is ready and holds nothing, so one value may
 // serve any number of goroutines.
@@ -45,18 +45,18 @@ type Encoder struct{}
 
 // Encode is the package function Encode, as a method of the port.
 //
-// Time: O(n) | Space: O(n), as Encode.
+// Time: see the function Encode.
 func (Encoder) Encode(tx domain.Transaction) ([]byte, error) { return Encode(tx) }
 
 // Decoder is Decode as a value, for the use cases that take the decoder as a
-// port (doc.Decoder, chain.Decoder, index.Decoder and their kin).
+// port (chain.Decoder).
 //
 // Concurrency: as Encoder, it holds nothing and is safe for concurrent use.
 type Decoder struct{}
 
 // Decode is the package function Decode, as a method of the port.
 //
-// Time: O(n) | Space: O(n), as Decode.
+// Time: see the function Decode.
 func (Decoder) Decode(data []byte) (domain.Transaction, error) { return Decode(data) }
 
 // Encode returns the TxV3 bytes of tx, the bytes LedgerDB stores and hashes.
@@ -73,11 +73,10 @@ func (Decoder) Decode(data []byte) (domain.Transaction, error) { return Decode(d
 // Errors: the sentinel Validate returns, unwrapped and with nil bytes
 // (domain.ErrTxIDRequired, ErrTimestampRequired, ErrCollectionRequired,
 // ErrDocIDRequired, ErrInvalidOp, ErrMissingPayload, ErrUnexpectedPayload,
-// ErrMultiplePayloads); "string field contains invalid UTF-8", protobuf-go's
-// text, unwrapped (it matches proto.Error and no domain sentinel), when a
-// string field is not UTF-8, which Validate does not check: the bytes up to
-// and including that field then come back with the error, as protobuf-go
-// returns them.
+// ErrMultiplePayloads); errInvalidUTF8, unwrapped too (it has protobuf-go's
+// text, and matches proto.Error and no domain sentinel), when a string field
+// is not UTF-8, which Validate does not check: the bytes up to and including
+// that field then come back with the error, as protobuf-go returns them.
 // Concurrency: no shared state; safe from any goroutine.
 // Why Validate's errors stay unwrapped: the CLI reports a sentinel of the
 // domain as the caller's mistake (exit 2) and prints its text, which a
@@ -166,8 +165,6 @@ func (w *writer) str(num protowire.Number, s string) {
 // proto3 field has no presence) or an earlier field failed. A negative int64
 // or enum value comes as its two's complement, ten bytes on the wire, as
 // protobuf-go writes it (int64 and enum, not zigzag).
-//
-// Time: O(1) | Space: O(1) beyond buf.
 func (w *writer) varint(num protowire.Number, v uint64) {
 	if w.err != nil || v == 0 {
 		return
@@ -209,16 +206,15 @@ func (errInvalidUTF8) Unwrap() error { return proto.Error }
 // might add, are skipped and lost; a payload field without bytes comes back
 // empty and not nil; of two payload fields the last one wins; the result
 // shares no memory with data, so the caller may reuse its buffer.
-// Errors: "decode txv3: <cause>", protobuf-go's error wrapped (it matches
-// proto.Error), for bytes that are not a TxV3 message; "invalid proto op:
-// <op>" for an operation that is missing (UNKNOWN; empty input is a valid,
-// empty message) or that tx.proto does not define (printed as its number).
-// The second wraps nothing and is not domain.ErrInvalidOp, which Encode
-// returns for the same mistake: the CLI reports that sentinel as the
-// caller's mistake (exit 2), so a stored transaction with an unknown
-// operation reports as an internal error (exit 1), and the
-// characterization tests pin that difference. With an error, the result is
-// the zero transaction.
+// Errors: protobuf-go's error, wrapped (it matches proto.Error), for bytes
+// that are not a TxV3 message; an error that names the operation, for one
+// that is missing (UNKNOWN; empty input is a valid, empty message) or that
+// tx.proto does not define (named by its number). The second wraps nothing
+// and is not domain.ErrInvalidOp, which Encode returns for the same mistake:
+// the CLI reports that sentinel as the caller's mistake (exit 2), so a
+// stored transaction with an unknown operation reports as an internal error
+// (exit 1), and the characterization tests pin that difference. With an
+// error, the result is the zero transaction.
 // Concurrency: no shared state; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(data).

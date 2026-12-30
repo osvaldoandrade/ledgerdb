@@ -37,9 +37,9 @@ import (
 // keeps the last millisecond, the last random part and a buffered reader of
 // crypto/rand and has no lock of its own.
 // Why one generator per process, behind a lock: each generator reads 4 KiB
-// from crypto/rand into a buffer of its own, so one per write cost a system
-// call and two allocations per write; an uncontended lock costs far less,
-// and the ids of a process then sort in the order they were made.
+// from crypto/rand into a buffer of its own, so one per write would cost a
+// system call and two allocations per write; an uncontended lock costs far
+// less, and the ids of a process then sort in the order they were made.
 // Why the entropy is made at the first NewID: a process that never writes
 // (a CLI read, a doctor run) allocates no buffer and reads no randomness.
 type ULIDGenerator struct {
@@ -48,27 +48,24 @@ type ULIDGenerator struct {
 }
 
 // NewULIDGenerator returns a new generator, with no entropy read yet (see
-// ULIDGenerator).
+// ULIDGenerator). Only tests call it (TestNewIDIsACanonicalULID and the
+// other tests of NewID among them): the composition root embeds the zero
+// value, which is ready to use.
 //
 // Concurrency: safe from any goroutine.
-//
-// Time: O(1) | Space: O(1).
 func NewULIDGenerator() *ULIDGenerator {
 	return &ULIDGenerator{}
 }
 
-// NewID returns a new ULID: the wall clock (UTC) in milliseconds, then 80
-// bits that are random for the first id of a millisecond and the previous
-// ones plus a random increment for the next.
+// NewID returns a new ULID: the wall clock (UTC) in milliseconds, then the
+// 80 bits ULIDGenerator describes.
 //
 // Guarantees: the id is greater, as text, than every id this generator
-// returned before, as long as the wall clock does not step back. The first
-// call makes the entropy source, reading crypto/rand.Reader through a 4 KiB
-// buffer.
-// Errors: "generate ulid: <cause>", with the cause wrapped: the error of
-// crypto/rand; ulid.ErrMonotonicOverflow when the increments of one
-// millisecond exhaust the 80 bits (practically never); ulid.ErrBigTime for
-// a clock past the year 10889. The id is then "".
+// returned before, as long as the wall clock does not step back.
+// Errors: the cause, wrapped: the error of crypto/rand;
+// ulid.ErrMonotonicOverflow when the increments of one millisecond exhaust
+// the 80 bits (practically never); ulid.ErrBigTime for a clock past the
+// year 10889. The id is then "".
 // Concurrency: safe from any goroutine; concurrent calls take turns on mu.
 //
 // Time: O(1) | Space: O(1), and the 4 KiB buffer at the first call.

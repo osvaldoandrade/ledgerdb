@@ -124,14 +124,14 @@ const getStateSQL = "SELECT last_commit, last_state_tree FROM ledger_index_state
 // GetState returns the last indexed commit and state tree. A sidecar whose
 // state row was removed reads as nothing indexed, the zero State.
 //
-// Errors: "read index state: " and the cause (context errors, sql: database
-// is closed, a missing table).
+// Errors: each names the failed step and wraps the cause (context errors,
+// sql: database is closed, a missing table).
 // Concurrency: waits for an open transaction of the Store (see Store).
 // Why a statement the Store keeps prepared: every sync starts here, and the
 // kept statement answers in half the time of its text (measured at the
 // store: 2.7 µs against 5.4 µs) for two allocations more. Why the text all
 // the same when the kept statement fails or is not there: the text reports
-// what is wrong in the words this read always had (a statement that Close
+// what is wrong in the words of this read (a statement that Close
 // closed under the read would say so, not that the database is closed), and
 // a failing read is no path to keep short.
 //
@@ -190,13 +190,13 @@ func (s *Store) stateStatement(ctx context.Context) *sql.Stmt {
 // Begin starts a transaction, holding the database's write lock from the
 // start (_txlock=immediate), and returns it as an indexapp.StoreTx.
 //
-// Errors: "begin index transaction: " and the cause: a context error, sql:
-// database is closed, or SQLITE_BUSY once another process has held the write
-// lock for the whole busy timeout.
+// Errors: each names the failed step and wraps the cause: a context error,
+// sql: database is closed, or SQLITE_BUSY once another process has held the
+// write lock for the whole busy timeout.
 // Concurrency: the transaction holds the Store's only connection until it
 // commits or rolls back; meanwhile every other call of the Store waits.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1): one BEGIN IMMEDIATE.
 func (s *Store) Begin(ctx context.Context) (indexapp.StoreTx, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -252,8 +252,9 @@ func (s *Store) rowSQL(table string) (upsert, get string) {
 // Concurrency: the caller holds syncMu, since before tx committed (see
 // storeTx.Commit).
 //
-// Time: O(c) | Space: O(c) the first time a collection is met, O(1) after,
-// where c is the number of collections tx used.
+// Time: O(c + v) | Space: O(c) the first time a collection is met, O(1)
+// after, where c is the number of collections tx used and v the number the
+// Store vouches for, cleared unless tx followed the state the Store left.
 func (s *Store) remember(tx *storeTx, committed bool) {
 	if !committed || !tx.checked {
 		s.vouched, s.stateArgs = false, [2]any{}
@@ -286,8 +287,6 @@ func (s *Store) remember(tx *storeTx, committed bool) {
 // Why kept: a string costs an allocation each time it becomes an argument,
 // and the state a transaction expects is the one the transaction before it
 // recorded, whose arguments were made then.
-//
-// Time: O(1) | Space: O(1); allocates when the Store did not leave expected.
 func (s *Store) expectedArgs(expected indexapp.State) [2]any {
 	s.syncMu.Lock()
 	args, kept := s.stateArgs, s.vouched && s.state == expected
@@ -304,8 +303,6 @@ func (s *Store) expectedArgs(expected indexapp.State) [2]any {
 // state or an earlier one it has followed since.
 //
 // Concurrency: takes syncMu.
-//
-// Time: O(1) | Space: O(1).
 func (s *Store) vouches(collection, unique string, recorded indexapp.State) bool {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
@@ -324,10 +321,9 @@ func (s *Store) vouches(collection, unique string, recorded indexapp.State) bool
 // Guarantees: a reset that fails changes nothing; a cancelled context does
 // nothing at all.
 // Errors: the context's error, bare, when ctx is done before the reset
-// begins. Other errors name the failed step ("begin reset transaction: ",
-// "list collections: ", "drop table <table>: ", "clear unique violations: ")
-// and wrap the cause; TestCharDamagedSidecarErrors and
-// TestCharStoreAfterCloseAndCancel pin their texts.
+// begins. Other errors name the failed step and wrap the cause;
+// TestCharDamagedSidecarErrors and TestCharStoreAfterCloseAndCancel pin
+// their texts.
 // Concurrency: waits for an open transaction of the Store.
 // Why the tables are listed before any is dropped: SQLite refuses to drop a
 // table while a query is open on the same connection ("database table is
@@ -398,14 +394,14 @@ func (s *Store) Reset(ctx context.Context) error {
 // (pkg/ledgerdbsdk) reads a document through it, so that no composition
 // root writes SQL against the schema of the sidecar.
 //
-// The table is the one the registry records for the collection, which since
-// collision-proof names (EnsureCollection) may carry a suffix; a collection
+// The table is the one the registry records for the collection, which may
+// carry the suffix of a collision-proof name (EnsureCollection); a collection
 // the registry does not know reads TableNameForCollection's table, the one
 // a sidecar written before the registry holds, when a table has exactly
 // that name and the registry gives it to no collection. The row is read
-// leniently, as the SDK always read it: a NULL schema_version, which GetDoc
-// refuses, reads as "", a NULL payload as nil and a TEXT payload as its
-// bytes, and only deleted = 1 marks a deleted document.
+// leniently, for the SDK, whose reads it serves: a NULL schema_version,
+// which GetDoc refuses, reads as "", a NULL payload as nil and a TEXT
+// payload as its bytes, and only deleted = 1 marks a deleted document.
 //
 // Guarantees: the row comes from the table the registry gives the
 // collection in the snapshot the row is read in: one statement (readDocSQL)
@@ -446,7 +442,9 @@ func (s *Store) Reset(ctx context.Context) error {
 // Time: O(log c + log r + p) | Space: O(p), where c is the number of
 // collections, r the number of rows of the table and p the size of the
 // payload; the first read of a collection also compiles its statement, and
-// one after a rebuild asks the registry and compiles another.
+// one after a rebuild asks the registry and compiles another. Each read of
+// a collection the registry does not know also scans sqlite_master for its
+// table, in O(m) for the m objects of the schema.
 func (s *Store) ReadDoc(ctx context.Context, collection, docID string) (indexapp.DocRecord, bool, error) {
 	// Every column of the document is NULL when its table has no such row:
 	// the statement has one row whatever it finds.

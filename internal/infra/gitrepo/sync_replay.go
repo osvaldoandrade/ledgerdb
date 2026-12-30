@@ -28,7 +28,7 @@ import (
 //
 // Time: O(r·s·log s) | Space: O(r·s), where r is the number of local-only
 // commits and s the entries of the directories along the paths one of them
-// changes.
+// changes; plus Relate's, and integratedTree's for a commit without parent.
 func (in *integration) Replay(ctx context.Context, take func(remoteapp.Change) bool) (int, error) {
 	if _, err := in.Relate(ctx); err != nil {
 		return 0, err
@@ -67,15 +67,15 @@ func (in *integration) Replay(ctx context.Context, take func(remoteapp.Change) b
 // main was built on, when the repository records one (integratedTree), so
 // that a document the local side did not touch since is no change of the
 // commit, and nothing it could conflict with or overwrite; a unit it does
-// change is still held against nothing, as a commit without parent always
-// was (Untouched means the tip has no such unit). Without a recorded tree
-// every unit the commit holds is a change, as before.
+// change is still held against nothing (Untouched means the tip has no such
+// unit). Without a recorded tree every unit the commit holds is a change.
 // Errors: the context's error; those of reading and writing trees and of
 // writing the commit.
 // Concurrency: as integration.
 //
 // Time: O(s·log s) | Space: O(s), where s is the entries of the directories
-// along the paths the commit changes, in the commit, its parent and the tip.
+// along the paths the commit changes, in the commit, its parent and the tip;
+// plus integratedTree's for a commit without parent.
 func (in *integration) replayCommit(ctx context.Context, commit, previous *object.Commit, take func(remoteapp.Change) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -140,7 +140,7 @@ func (in *integration) replayCommit(ctx context.Context, commit, previous *objec
 // tree. The parent is previous, the commit replayed before, for every
 // commit but the first, whose parent is read.
 //
-// Errors: "read commit <hash>: ..." wrapping go-git's error.
+// Errors: go-git's, wrapped with the hash of the parent.
 //
 // Time: O(1) | Space: O(1): one object read at most.
 func (in *integration) parentTree(commit, previous *object.Commit) (plumbing.Hash, error) {
@@ -184,8 +184,7 @@ func appendEdits(edits []treeEdit, paths [2]string, n int, version unitVersion) 
 // Errors: those of treeReader.headTx.
 // Concurrency: as integration.
 //
-// Time: O(s + x) | Space: O(x), where s is the entries of the directories
-// along the path and x the size of the transaction.
+// Time: see treeReader.headTx.
 func (in *integration) HeadTx(_ context.Context, side remoteapp.Side, dir string) (chain.TxBlob, bool, error) {
 	root := [...]plumbing.Hash{
 		remoteapp.Local:  in.localTree,
@@ -296,8 +295,7 @@ func (in *integration) signedCommit(ctx context.Context, tree plumbing.Hash, txI
 // storeCommit encodes commit, stores it and records it among the objects
 // written.
 //
-// Errors: "encode commit: ..." and "write commit: ..." wrapping go-git's
-// errors.
+// Errors: go-git's, each wrapped under the step that failed.
 //
 // Time: O(m) | Space: O(m), where m is the size of the encoded commit.
 func (in *integration) storeCommit(commit *object.Commit) (plumbing.Hash, error) {

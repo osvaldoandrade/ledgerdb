@@ -26,8 +26,8 @@ import (
 // opened, so that a failure to open it comes first, and a sync is complete
 // once built.
 //
-// Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
-// schema costs what sqliteindex documents.
+// Time: see sqliteindex.OpenWithOptions, to open the sidecar. The returned
+// function: O(1) | O(1), it only fills a struct.
 func (p *Process) IndexSync(ctx context.Context, cfg cli.Config, db string, fast bool) (func(indexapp.Observer) cli.IndexSyncer, io.Closer, error) {
 	sidecar, err := sqliteindex.OpenWithOptions(ctx, db, sqliteindex.OpenOptions{Fast: fast})
 	if err != nil {
@@ -50,7 +50,7 @@ func (p *Process) IndexSync(ctx context.Context, cfg cli.Config, db string, fast
 // Concurrency: the server runs on a goroutine of the metrics adapter, which
 // stop or the end of ctx shuts down (see RunServer).
 //
-// Time: O(1) | Space: O(1).
+// Time: see telemetry.Metrics.RunServer.
 func (*Process) ServeMetrics(ctx context.Context, addr string, allowPublic bool, onError func(error)) (indexapp.Observer, string, func() error, error) {
 	metrics := telemetry.NewMetrics()
 	bound, stop, err := metrics.RunServer(ctx, telemetry.ServerConfig{Addr: addr, AllowPublic: allowPublic}, onError)
@@ -73,7 +73,8 @@ func (*Process) ServeMetrics(ctx context.Context, addr string, allowPublic bool,
 // Start; telemetry.AuditOptions.FlushInterval is accepted and ignored, so it
 // stays unset.
 //
-// Time: O(1) | Space: O(1), the logger's buffer.
+// Time: O(1) | Space: O(1) to open the log (one file, the logger's buffer);
+// see telemetry.AuditLogger.Start for its flusher.
 func (*Process) OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration) (indexapp.Observer, io.Closer, error) {
 	audit, err := telemetry.NewAuditLogger(telemetry.AuditOptions{Path: path, Stdout: stdout})
 	if err != nil {
@@ -87,8 +88,6 @@ func (*Process) OpenAuditLog(ctx context.Context, path string, stdout io.Writer,
 // sidecar adapter (sqliteindex.Sidecar) for the plan of a query on the
 // sidecar the command names, on a query-only connection that creates and
 // writes nothing.
-//
-// Time: O(1) | Space: O(1).
 func (*Process) ExplainService() cli.QueryExplainer {
 	return queryapp.NewExplainService(sqliteindex.Sidecar{})
 }

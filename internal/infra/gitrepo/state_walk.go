@@ -18,16 +18,16 @@ type txVisitFunc func(relPath string, hash plumbing.Hash) (stop bool, err error)
 
 // changedTxWalker visits, in tree order, the tx files of a head tree that are
 // missing from or different in a base tree. Unchanged subtrees are skipped by
-// hash, so an incremental walk costs O(changes x depth). A nil base visits
-// every tx file.
+// hash, so an incremental walk costs the entries of the directories that
+// changed (see walk). A nil base visits every tx file.
 //
 // A walker keeps its place between two walks: the directories on the path
 // to the file it stopped at, each decoded once, with its base entries and
 // the entry to look at next. A caller that streams a large diff in batches
 // therefore releases the repository handle while each batch is processed
 // and goes on where it stopped, without descending from the root and
-// indexing the base directories again for every batch, which cost a flat
-// collection of N documents O(N²/B) entries for batches of B.
+// indexing the base directories again for every batch, which would cost a
+// flat collection of N documents O(N²/B) entries for batches of B.
 //
 // Invariants: stack holds the open directories, the root first; a level is
 // popped once every entry of it was looked at. The zero value is a walk
@@ -142,8 +142,8 @@ func (w *changedTxWalker) walk(ctx context.Context, repo *git.Repository, visit 
 // openSubtree opens the changed directory entry of head, at entryPath,
 // against prev, its counterpart in base when inBase.
 //
-// Errors: "read tree <path>: <cause>" and "read base tree <path>: <cause>"
-// for a tree that cannot be read.
+// Errors: one that names the path and the side and wraps the cause, for a
+// tree that cannot be read.
 //
 // Time: O(e) | Space: O(e), where e is the number of entries of the two
 // trees.

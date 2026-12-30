@@ -237,10 +237,10 @@ func (s *Service) keepOurs(ctx context.Context, in Integration, units []Unit) er
 // origin's head as its parent in the append mode, none in the amend mode),
 // and the transaction is later than both heads (laterThan), so the names of
 // the tx files stay in order.
-// Errors: "keep local version of <key>: ..." wrapping errStateUnavailable
-// when the local state needs patches replayed, or a read or decoding error;
-// "keep local version of <key>: local stream is missing"; those of the id
-// generator, of the encoder and of WriteTx, as they are.
+// Errors: errStateUnavailable when the local state needs patches replayed,
+// or a read or decoding error, wrapped with the key; an error that names
+// the key when local main has no such document; those of the id generator,
+// of the encoder and of WriteTx, as they are.
 // Concurrency: as Integration; the clock and the id generator are the
 // process's.
 // Why one encoding for both entries: readers ignore ParentHash in state/,
@@ -319,7 +319,8 @@ func laterThan(now time.Time, previous ...int64) time.Time {
 // was decoded from, which hash to the value the next transaction of the
 // stream names as its parent. ok is false when dir has no head on side.
 //
-// Errors: those of HeadTx; "decode <path>: ..." wrapping the decoder's.
+// Errors: those of HeadTx; the decoder's, wrapped with the path of the
+// transaction.
 //
 // Time: O(x) | Space: O(x), where x is the size of the transaction, plus
 // the read of the integration.
@@ -338,7 +339,7 @@ func (s *Service) head(ctx context.Context, in Integration, side Side, dir strin
 // anyHead decodes the state head, or else the stream head, of the document
 // at key on side, to name a conflict. Any failure counts as no head.
 //
-// Time: O(x) | Space: O(x), as head, twice at most.
+// Time: O(x) | Space: O(x), with x as in head, which it calls twice at most.
 func (s *Service) anyHead(ctx context.Context, in Integration, side Side, key string) (domain.Transaction, bool) {
 	for _, dir := range [...]string{domain.StateRoot + "/" + key, domain.DocumentsRoot + "/" + key} {
 		if tx, _, ok, err := s.head(ctx, in, side, dir); err == nil && ok {
@@ -380,7 +381,7 @@ func (d docState) sameContent(other docState) bool {
 // Errors: those of head; errStateUnavailable, wrapped (newDocState), when
 // the head found needs patches replayed.
 //
-// Time: O(x) | Space: O(x), as head, twice at most.
+// Time: O(x) | Space: O(x), with x as in head, which it calls twice at most.
 func (s *Service) finalState(ctx context.Context, in Integration, side Side, key string) (docState, error) {
 	for _, dir := range [...]string{domain.StateRoot + "/" + key, domain.DocumentsRoot + "/" + key} {
 		tx, _, ok, err := s.head(ctx, in, side, dir)
@@ -395,12 +396,11 @@ func (s *Service) finalState(ctx context.Context, in Integration, side Side, key
 }
 
 // newDocState returns the state a head transaction leaves: deleted for a
-// delete, its snapshot for a put or a merge that carries one.
+// delete, its snapshot, shared and not copied, for a put or a merge that
+// carries one.
 //
-// Errors: errStateUnavailable, wrapped with "<collection>/<doc id>", for a
-// patch, and for a put or a merge without snapshot.
-//
-// Time: O(1) | Space: O(1): the snapshot is shared, not copied.
+// Errors: errStateUnavailable, wrapped with the collection and the id of
+// the document, for a patch, and for a put or a merge without snapshot.
 func newDocState(tx domain.Transaction) (docState, error) {
 	switch tx.Op {
 	case domain.TxOpDelete:

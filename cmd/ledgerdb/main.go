@@ -13,6 +13,8 @@ import (
 )
 
 // main runs the invocation of the process arguments and exits with its code.
+//
+// Time: see ledgerdb.Execute.
 func main() {
 	os.Exit(ledgerdb.Execute())
 }

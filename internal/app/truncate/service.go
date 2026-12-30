@@ -34,12 +34,8 @@ var unixUnits = [...]struct {
 }
 
 // Service plans the truncation of the history older than a threshold and
-// has the plan recorded. Per stream, the plan keeps the transactions from
-// the oldest one at or after the threshold to the head, and at least the
-// head; it counts the older ones as dropped, and names the first kept one as
-// the new base when it carries the whole document. Nothing is removed: the
-// Executor records the plan beside main, on the commit it was computed on,
-// for an operator or a future history compaction to act on.
+// has the plan recorded; the package comment says what a plan keeps and
+// where it is recorded.
 //
 // Invariants: the ports are bound to repoPath too; the composition root
 // builds them from the path the driver resolved.
@@ -124,9 +120,9 @@ func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateR
 // executor, and in a repository without commits.
 // Errors: those of parseThreshold for opts.Before; the executor's, for the
 // head of main, and the lister's, each as it is; ErrInvalidThreshold,
-// "invalid collection name", for an invalid opts.Collection, checked only
-// after the listing, as it always has been; ctx.Err() when ctx ends, noticed
-// between two streams; the errors of planStream.
+// wrapped, for an invalid opts.Collection, checked only after the listing;
+// ctx.Err() when ctx ends, noticed between two streams; the errors of
+// planStream.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), with S, b, B and P as in
 // Truncate.
@@ -185,7 +181,7 @@ func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (plan Tru
 // document.
 // Errors: the store's errors as they are; a stream that does not decode or
 // link from HEAD (chain.ErrDecode, chain.ErrDuplicateHash, chain.ErrCycle,
-// chain.ErrMissingTx) as "<streamPath>: <cause>".
+// chain.ErrMissingTx), wrapped with the path of the stream.
 // Why it reads every transaction: a truncate reasons about the whole
 // history, and chain.IndexBlobs, the one assembly of an index from the files
 // of a stream, applies the same link checks (duplicate content, cycles,
@@ -237,15 +233,16 @@ func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs
 // transaction id, never both.
 //
 // Errors: ErrTruncateThresholdRequired for a blank value; ErrInvalidThreshold
-// as "<sentinel>: <quoted value> is out of range (after year 2262)" for a
-// Unix time whose nanoseconds overflow int64, and as "<sentinel>: <quoted
-// value>" for anything that is none of the three forms. An integer that is
-// zero or negative is not a Unix time and is read as the other forms.
+// wrapped with the quoted value, for a Unix time whose nanoseconds overflow
+// int64 (after year 2262) and for anything that is none of the three forms.
+// An integer that is zero or negative is not a Unix time and is read as the
+// other forms.
 // Pinned as is: a time before 1678 or after 2262 is not refused, and its
 // nanoseconds wrap around (time.Time.UnixNano): 3000-01-01 reads as a time
 // in 1830.
 //
-// Time: O(n) | Space: O(1), where n is the length of before.
+// Time: O(n) | Space: O(n), where n is the length of before, which a layout
+// that does not match and the error copy.
 func parseThreshold(before string) (int64, string, error) {
 	before = strings.TrimSpace(before)
 	if before == "" {
@@ -290,8 +287,7 @@ func unixToNanos(v int64) (nanos int64, ok bool) {
 
 // looksLikeULID reports whether value has the shape of a transaction id: 26
 // characters, each an ASCII digit or upper-case letter. It checks the shape
-// only, not the Crockford alphabet of a ULID: I, L, O and U pass, as they
-// always have.
+// only, not the Crockford alphabet of a ULID: I, L, O and U pass.
 //
 // Time: O(n) | Space: O(1), where n is len(value), at most 26 past the
 // length check.

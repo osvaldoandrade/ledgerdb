@@ -128,7 +128,7 @@ func TestSyncConcurrentIndependentProcessesKeepEveryAcknowledgedWrite(t *testing
 
 // requireLockfileRefProtocol skips the free-running cross-process stress
 // unless PutTx moves main with git's lockfile protocol, the one fetch and
-// sync use (updateRefCAS; PutTx goes through its first steps,
+// sync use (objstore.UpdateRef; PutTx goes through its first steps,
 // objstore.BeginRefUpdate). Independent processes exclude each other on main only
 // when all of them take that lock; otherwise a write can land inside the
 // instant in which another process replaces the ref file. The protocol also

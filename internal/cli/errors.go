@@ -124,7 +124,7 @@ type errorClass struct {
 // address is known when the program is linked, so the linker writes the
 // whole table into the binary and nothing runs for it at start-up. Values
 // would be copied by an init function that reads the sentinels of a dozen
-// packages on every run, failing or not, which raised the peak memory of
+// packages on every run, failing or not, which raises the peak memory of
 // one-shot commands. The values are read when an error is classified, after
 // every package has initialized its sentinels.
 var errorClasses = []errorClass{
@@ -216,10 +216,8 @@ var errorClasses = []errorClass{
 }
 
 // NormalizeError returns how the CLI reports err: the ExitError err is or
-// wraps (with a Code of 0 read as ExitInternal), else the class of the first
-// sentinel of errorClasses that err matches, else a validation error for an
-// invocation mistake (isUsageError), else an internal error. The zero
-// ExitError, with Code 0, stands for a nil err.
+// wraps (with a Code of 0 read as ExitInternal), else the class classify
+// gives it. The zero ExitError, with Code 0, stands for a nil err.
 //
 // An error of a write that is committed while the sync after it failed (a
 // *remoteapp.UnpublishedError) keeps the exit code and the kind of the
@@ -232,7 +230,7 @@ var errorClasses = []errorClass{
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(s·w) | Space: O(1), plus the details of a sync conflict, where s is
-// the number of sentinels of the table and w the depth of err's wrapping,
+// the number of sentinels of errorClasses and w the depth of err's wrapping,
 // which each errors.Is walks.
 func NormalizeError(err error) ExitError {
 	if err == nil {
@@ -262,7 +260,9 @@ func NormalizeError(err error) ExitError {
 // the error for its flags sets it on the result.
 // Concurrency: pure; safe from any goroutine.
 //
-// Time: O(s·w) | Space: O(1), as NormalizeError.
+// Time: O(s·w) | Space: O(1), plus the details of a sync conflict, where s
+// is the number of sentinels of errorClasses and w the depth of err's
+// wrapping, which each errors.Is walks.
 func classify(err error) ExitError {
 	for _, class := range errorClasses {
 		for _, sentinel := range class.sentinels {
@@ -297,9 +297,9 @@ func validationError(err error) ExitError {
 	return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 }
 
-// ExitCode returns the exit code the CLI ends with for err, 0 for nil. No
-// command calls it: it is exported for the tests, which pin it
-// (TestExitCode) and read the code of an error through it.
+// ExitCode returns the exit code the CLI ends with for err, 0 for nil. Only
+// tests call it: TestExitCode pins it, and they read the code of an error
+// through it.
 //
 // Concurrency: pure; safe from any goroutine.
 //

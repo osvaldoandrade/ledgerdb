@@ -115,9 +115,9 @@ func (mode Mode) IsValid() bool {
 // ParseMode turns the value of the `--mode` flag into a Mode: the value
 // trimmed, then spelled exactly as one of the modes.
 //
-// Errors: "index mode is required" for a blank value; "invalid index mode:
-// <value>", with the value as given, untrimmed, for any other. Neither wraps
-// a sentinel: the CLI reports both as usage errors.
+// Errors: one for a blank value; one that names the value as given,
+// untrimmed, for any other value that is not a mode. Neither wraps a
+// sentinel: the CLI reports both as validation errors (exit 2).
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(value) (only an error allocates).

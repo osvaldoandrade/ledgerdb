@@ -10,7 +10,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
-// fakeStatsStore is a StatsStore with scripted answers; it records nothing.
+// fakeStatsStore is a Store with scripted answers; it records nothing.
 // Only LoadStatus can fail (statusErr): the other failures of the store are
 // pinned by charStatsStore of the characterization tests, which can fail any
 // call. These tests check the figures of a result, so unlike charStatsStore

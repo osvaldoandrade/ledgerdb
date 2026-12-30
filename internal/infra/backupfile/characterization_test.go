@@ -1,10 +1,8 @@
 package backupfile
 
-// Characterization tests of the archive file (work package C5 of
-// docs/refactor/PLAN.md), moved here from
-// internal/app/dr/archive_characterization_test.go in S2 together with the
-// code they pin: every step of writing the archive file (create the temporary
-// file, write, flush, sync, close) and the size check of a copied source.
+// Characterization tests of the archive file: every step of writing it
+// (create the temporary file, write, flush, sync, close) and the size check
+// of a copied source.
 // They drive the backup use case through Files, with the failures injected
 // through its createTemp seam; the fixtures they share with the dr
 // characterization tests, which are in another package (the repository of
@@ -58,7 +56,7 @@ func charIncompressible(n int) []byte {
 // that each wraps its cause, leaves the previous archive alone and removes the
 // temporary file. The temporary file is created in the directory of the
 // destination and named <destination>.*.tmp. These steps are the "temp file
-// then rename" contract the archive port keeps since S2.
+// then rename" contract the archive port keeps.
 func TestCharBackupArchiveFileFailures(t *testing.T) {
 	clock := fakes.Clock{At: backupfix.ClockTime}
 	small := func(repoDir string, files Files) *dr.BackupService {

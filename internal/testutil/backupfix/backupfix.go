@@ -7,8 +7,7 @@
 //
 // Two test packages use it: the tests of the use case (package dr_test of
 // internal/app/dr), and those of the archive and file adapter (package
-// backupfile), which moved there with the code they pin and had kept a copy
-// of every helper, because Go shares no test helper between two packages.
+// backupfile); Go shares no test helper between two packages.
 //
 // It exists for tests only (see package testutil). It imports the use case
 // packages whose sentinels it lists and never internal/infra/backupfile,
@@ -188,11 +187,10 @@ func AssertDir(t *testing.T, dir string, want ...string) {
 func AssertErrIs(t *testing.T, err error, is ...error) {
 	t.Helper()
 	// Every error identity a caller can test with errors.Is on an error of
-	// a backup or a restore, and the sentinels of package truncate, which
-	// lived in package dr beside them until the truncate use case moved out:
-	// an error of a backup or a restore must still match none of them. The
-	// CLI maps them to exit codes, so which of them a failure matches is
-	// behaviour, not only its text.
+	// a backup or a restore, and the sentinels of package truncate, none of
+	// which an error of a backup or a restore may match. The CLI maps them
+	// to exit codes, so which of them a failure matches is behaviour, not
+	// only its text.
 	sentinels := []struct {
 		name string
 		err  error

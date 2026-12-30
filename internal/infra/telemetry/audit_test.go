@@ -16,10 +16,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
-// Tests of how the audit log survives a destination that fails (review
-// C21): the errors reach a caller or OnError, the records written after a
-// failure reach the destination as whole lines, and Close always closes the
-// file.
+// Tests of how the audit log survives a destination that fails: the errors
+// reach a caller or OnError, the records written after a failure reach the
+// destination as whole lines, and Close always closes the file.
 
 // flakyWriter is a destination that lets its first ok writes through, then
 // fails the next fail writes, each after accepting at most accept bytes,

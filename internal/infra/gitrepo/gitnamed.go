@@ -10,11 +10,10 @@ import (
 )
 
 // asNamedGitDir returns the options that make a git which discovers the
-// repository at repoPath treat it as git treated it when it was handed the
-// git directory by name (--git-dir), which is how maintenance started git
-// until it needed git's ownership check: "--work-tree=." when that git gave
-// the repository its working directory, repoPath, as work tree, and nothing
-// when it took the repository for what discovery takes it for.
+// repository at repoPath treat it as a git handed the git directory by name
+// (--git-dir) treats it: "--work-tree=." when such a git gives the
+// repository its working directory, repoPath, as work tree, and nothing
+// when it takes the repository for what discovery takes it for.
 //
 // Requires: gitDir is the git directory requireGitDir found for repoPath
 // (repoPath itself, or its .git), and git is started in repoPath; env is
@@ -25,8 +24,8 @@ import (
 //     repository is a checkout whose work tree is repoPath (or bare, when
 //     its configuration says so).
 //   - env sets GIT_IMPLICIT_WORK_TREE to false, as git does for the hooks
-//     of a bare repository: nothing. The named directory had no work tree,
-//     and discovery gives none.
+//     of a bare repository: nothing. A named directory has no work tree
+//     then, and discovery gives none.
 //   - the configuration declares a format version
 //     (core.repositoryformatversion) and says core.bare: nothing when the
 //     repository is bare, or names its work tree itself (core.worktree),
@@ -38,21 +37,22 @@ import (
 // Errors: none: a configuration that cannot be read or parsed counts as one
 // that declares nothing, and git reports what is wrong with it.
 // Why it matters: go-git writes a configuration without a format version,
-// so every repository `ledgerdb init`, a clone or a restore created was a
-// checkout of its own directory to the git of maintenance, never a bare
-// repository. Git's discovery concludes bare for the same directory, and a
-// bare repository gets other defaults: a full repack writes a bitmap of its
-// pack. The option keeps what maintenance leaves on disk, and what it
-// costs, as they were. A repository the git program created (a clone that
-// fell back to it, `git init --bare`) declares its version, was bare to
-// maintenance and stays so.
+// so every repository `ledgerdb init`, a clone or a restore created is a
+// checkout of its own directory to a git that is handed its git directory,
+// never a bare repository. Git's discovery concludes bare for the same
+// directory, and a bare repository gets other defaults: a full repack
+// writes a bitmap of its pack. The option keeps what maintenance leaves on
+// disk, and what it costs, the same as under the releases whose
+// maintenance names the git directory. A repository the git program
+// created (a clone that fell back to it, `git init --bare`) declares its
+// version and is bare either way.
 // What it does not read: config.worktree (extensions.worktreeConfig), and
 // the difference between a key with an empty value, which git reads as
 // false, and a key with no value at all, which it reads as true: both count
 // as false (see gitBool).
 //
-// Time: O(c) | Space: O(c), where c is the size of the configuration: one
-// file read.
+// Time: O(v + c) | Space: O(c), where v is len(env) and c the size of the
+// configuration: one file read.
 func asNamedGitDir(repoPath, gitDir string, env []string) []string {
 	if gitDir != repoPath || !gitEnvBool(env, "GIT_IMPLICIT_WORK_TREE", true) {
 		return nil

@@ -71,7 +71,7 @@
 // Nothing here is shared between calls but the files themselves, and the
 // protocols above are what orders the processes that write them: the
 // repository lock (shared by writers and compaction, exclusive for
-// maintenance, restore, truncate and gc), the compaction lock, the lock
+// maintenance, truncate and gc), the compaction lock, the lock
 // file of each ref and the lock that puts the takeovers of stale ref locks
 // in line. A Batch and a RefTxn belong to the one write that made them. On
 // Windows, where an open file cannot be renamed or deleted, the file

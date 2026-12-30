@@ -21,8 +21,8 @@ const migrationsDir = "migrations"
 // RepoPath names it.
 //
 // None of its methods consults ctx: each one is a short system call or two on
-// a small file, and the migration use case has always noticed cancellation
-// in the collection applier and the manifest store, not here.
+// a small file, and the migration use case notices cancellation in the
+// collection applier and the manifest store, not here.
 // Concurrency: RepoPath is set before the value is used and never changes,
 // so one value may serve any number of goroutines.
 type MigrationFiles struct {
@@ -84,9 +84,9 @@ func (MigrationFiles) Read(_ context.Context, path string) ([]byte, error) {
 // Requires: use is done with the path when it returns.
 // Guarantees: use sees schema byte for byte; it is not called when the file
 // cannot be written; no file is left behind, unless removing it fails.
-// Errors: "create temp schema: <cause>", "write temp schema: <cause>",
-// "close temp schema: <cause>", each with its cause wrapped; use's error as
-// it is. A failure to remove the file is ignored.
+// Errors: use's error as it is. Other errors name the failed step (creating,
+// writing or closing the file) and wrap the operating system's error. A
+// failure to remove the file is ignored.
 // Concurrency: safe from any goroutine; every call has a file of its own.
 //
 // Time: O(b) | Space: O(1), where b is the size of schema, plus what use

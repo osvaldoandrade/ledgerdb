@@ -1,12 +1,11 @@
 package dr_test
 
-// Characterization tests of the backup archive (work package C5 of
-// docs/refactor/PLAN.md). They pin what BackupService writes, byte for byte
-// wherever the bytes are deterministic. Since S2 the tar, gzip and file
-// handling live behind ports in internal/infra/backupfile, so these tests
-// build the services with that adapter, as the CLI does; the tests that need
-// the adapter's own seams (the steps of writing the archive file, the size
-// check of a copy) moved there with it.
+// Characterization tests of the backup archive. They pin what BackupService
+// writes, byte for byte wherever the bytes are deterministic. The tar, gzip
+// and file handling live behind ports in internal/infra/backupfile, so these
+// tests build the services with that adapter, as the CLI does; the tests
+// that need the adapter's own seams (the steps of writing the archive file,
+// the size check of a copy) are in that package.
 //
 // Every identifier of the characterization files starts with "char" so they
 // merge without duplicate declarations with any other test file of the
@@ -507,8 +506,8 @@ func TestCharDataTypeShapes(t *testing.T) {
 // files of collections/ and migrations/ in directory walk order, the sidecar,
 // backup.json last), every byte of backup.json, the tar header of every entry,
 // the whole uncompressed tar stream, the gzip framing, the result and what the
-// ports were asked to do. Since S2 the adapter writes all of this: an archive
-// it writes must not differ from one written before.
+// ports were asked to do. The adapter writes all of this: a change there
+// must not change an archive.
 func TestCharBackupArchiveLayout(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1009,7 +1008,7 @@ func TestCharBackupValidationErrors(t *testing.T) {
 // "snapshot sidecar: "), that a bundle the port did not produce as a regular
 // file fails the backup, that a canceled context stops the copy, and that in
 // every case the previous archive survives with nothing left beside it. With
-// the archive behind a port since S2 these are the guarantees of the use case.
+// the archive behind a port these are the guarantees of the use case.
 func TestCharBackupPortFailures(t *testing.T) {
 	clock := fakes.Clock{At: backupfix.ClockTime}
 
@@ -1217,7 +1216,7 @@ func TestCharBackupOutputPathFailures(t *testing.T) {
 // db.yaml, collections/ and migrations/ does with anything but a regular
 // file: a link to a regular file is archived by content under the name of the
 // link, every other case fails the backup with the error pinned here instead
-// of being left out. The walk is file handling, the adapter's since S2.
+// of being left out. The walk is file handling, the adapter's.
 func TestCharBackupRepositoryFilesThatCannotBeArchived(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symbolic links needs a privilege on Windows, and a backslash is a path separator there")

@@ -165,7 +165,6 @@ func newTree(deps Deps, process bool, marks serveMarks) *cobra.Command {
 		{build: newSyncCmd},
 		{build: newVersionCmd},
 	})
-	// Flag errors of every subcommand become validation errors (exit 2).
 	cmd.SetFlagErrorFunc(markUsageError)
 	return cmd
 }
@@ -180,8 +179,9 @@ func newTree(deps Deps, process bool, marks serveMarks) *cobra.Command {
 // Why it never calls Commands: cobra sorts the children of a parent in place
 // when they are listed, and the insertion order must survive (newTree).
 //
-// Time: O(n) | Space: O(d), where n is the number of commands of nodes and
-// below, and d the depth of the table, which the recursion follows.
+// Time: O(n) | Space: O(n), where n is the number of commands of nodes and
+// below, with their flags, which it builds; the recursion is as deep as the
+// table.
 func addCommands(parent *cobra.Command, opts *RootOptions, nodes []commandNode) {
 	for i := range nodes {
 		cmd := nodes[i].build(opts)
@@ -200,11 +200,10 @@ type commandEntry struct {
 
 // attachCommands builds every command of table on opts and adds it below
 // root: under root when its parent is "", else under the top-level command
-// of that name. The command tree is no longer built with it: newTree nests
-// its table (addCommands), where a command cannot name a parent that does
-// not exist. It stays because TestCommandTableAttachesUnderParent and
+// of that name. Only tests call it: TestCommandTableAttachesUnderParent and
 // TestCommandTableUnknownParentPanics pin what it does with a parent given
-// by name.
+// by name. newTree builds the command tree from a nested table
+// (addCommands), where a command cannot name a parent that does not exist.
 //
 // Requires: the top-level commands come first in table, then the
 // subcommands, a run of entries per parent.
@@ -355,8 +354,6 @@ func (o *RootOptions) configure(cmd *cobra.Command, args []string) error {
 // validation error (exit 2), like any flag value a command refuses.
 // Concurrency: see RootOptions; the default logger is the process's, and
 // only the one invocation of the process writes it.
-//
-// Time: O(1) | Space: O(1).
 func (o *RootOptions) logging(cmd *cobra.Command, _ []string) error {
 	handler, err := o.deps.Logging.LogHandler(o.LogLevel, o.LogFormat, cmd.ErrOrStderr())
 	if err != nil {
@@ -379,14 +376,16 @@ func (o *RootOptions) logging(cmd *cobra.Command, _ []string) error {
 // path need not exist, and a symbolic link is kept, not resolved: the result
 // is used as text further on (the git adapter keys its repository handles
 // and its locks on it), so two spellings of one path reach it as one string.
-// Errors: "resolve repo path: <cause>", wrapping the failure to name the
-// working directory, which only a relative path needs; the path is then "".
+// Errors: the failure to name the working directory, wrapped, which only a
+// relative path needs; the path is then "". The error names the failed
+// step.
 // Concurrency: safe from any goroutine, as long as the process does not
 // change its working directory meanwhile.
 // Why a blank flag is not resolved: filepath.Abs("") is the working
-// directory, and a blank --repo must fail as it always has: the use case
-// bound to it returns domain.ErrRepoPathRequired (init, exit 2), and the
-// load of the manifest fails on the empty path (status, exit 1).
+// directory, and a blank --repo must fail as the characterization of the
+// CLI pins it: the use case bound to it returns domain.ErrRepoPathRequired
+// (init, exit 2), and the load of the manifest fails on the empty path
+// (status, exit 1).
 // Why no context: the only I/O is naming the working directory for a
 // relative path, a short local system call that a context could not
 // interrupt.

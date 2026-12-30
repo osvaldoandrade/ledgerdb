@@ -42,8 +42,8 @@ import (
 // The names and bounds of a sync.
 const (
 	// conflictRefPrefix is the namespace of the refs that keep the local tip
-	// of a sync that met conflicts (saveConflictRef). Under refs/ledgerdb/
-	// they are no branch, and gc keeps the commits they name.
+	// of a sync that met conflicts (integration.SaveLocal). Under
+	// refs/ledgerdb/ they are no branch, and gc keeps the commits they name.
 	conflictRefPrefix = "refs/ledgerdb/conflicts/"
 	// syncLockTimeout bounds how long an integration or a fast-forward waits
 	// for the repository lock, which maintenance holds exclusively.
@@ -74,7 +74,8 @@ var (
 //
 // Errors and concurrency: as MainHead.
 //
-// Time: O(p) | Space: O(1), as MainHead.
+// Time: O(p) | Space: O(1), where p is the size of packed-refs, read when
+// the tracking ref is not a loose file.
 func (s *Store) TrackedMain(context.Context) (string, error) {
 	hash, err := objstore.ReadRef(objstore.ResolveGitDir(s.repoPath), plumbing.ReferenceName(domain.RemoteMainRef))
 	return hashString(hash), err
@@ -158,7 +159,7 @@ func (s *Store) Integrate(ctx context.Context, fetched remoteapp.Fetched, fn fun
 // remote; the others of Integrate.
 // Concurrency: holds the handle until it returns.
 //
-// Time: O(f) | Space: O(f), as Integrate.
+// Time: see Integrate.
 func (s *Store) integrateOn(remote, before plumbing.Hash, fn func(remoteapp.Integration) error) error {
 	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
@@ -197,8 +198,6 @@ func (s *Store) integrateOn(remote, before plumbing.Hash, fn func(remoteapp.Inte
 // hashString formats h as the use cases name commits: the empty string for
 // the zero hash (a branch that does not exist), the full hexadecimal hash
 // otherwise.
-//
-// Time: O(1) | Space: O(1): one 40-byte string.
 func hashString(h plumbing.Hash) string {
 	if h.IsZero() {
 		return ""

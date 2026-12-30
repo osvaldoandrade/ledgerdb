@@ -29,11 +29,11 @@ type StatsReader interface {
 // collection its documents and sampled chain depths, and how far main is
 // from origin's (writeStatsResult).
 //
-// Errors: domain.ErrRepoPathRequired, exit 2; the store's errors, exit 1.
+// Errors: domain.ErrRepoPathRequired; the store's errors.
 // Concurrency: see RootOptions.
 //
-// Time: O(c) | Space: O(c) for the command, where c is the number of
-// collections, plus the reads.
+// Time: O(1) | Space: O(1) to build. RunE: O(c) | O(c), where c is the number
+// of collections, plus the reads.
 func newStatsCmd(opts *RootOptions) *cobra.Command {
 	f := statsapp.Options{SampleStreams: statsSampleStreams}
 	cmd := &cobra.Command{
@@ -74,7 +74,8 @@ type statsCollectionOutput struct {
 }
 
 // statsCountObjectsOutput is git's object counts in the JSON of `stats`, the
-// loose size in bytes and the pack size in KiB, as git reports them.
+// loose size in bytes and the pack size in KiB, the units of
+// statsapp.CountObjects.
 //
 // Invariants: converted from statsapp.CountObjects, whose fields it has in
 // their order.
@@ -143,8 +144,8 @@ func toStatsOutput(result statsapp.Result) statsOutput {
 }
 
 // writeStatsResult prints the summary on the stdout of cmd: statsOutput with
-// asJSON, else four sections, Repo, Storage, Collections (a table) and
-// Replication, each a title and its lines indented by two spaces.
+// asJSON, else its sections, each a title and its lines indented by two
+// spaces.
 //
 // Guarantees: the text is buffered, so it reaches the stream in one write
 // per 4096 bytes, not one per line, however many collections it lists.

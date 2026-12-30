@@ -25,18 +25,18 @@ type MaintenanceRunner interface {
 // the sidecar of --db (maintenanceapp.RunService.Run), behind the spinner,
 // and prints the outcome of every step (writeMaintenanceRunResult).
 //
-// Errors: maintenanceapp.ErrFsckFailed, a conflict (exit 4), after the
-// result is printed; domain.ErrRepoBusy in the chain when writers held the
-// lock past --lock-timeout, exit 4 and retryable; domain.ErrRepoPathRequired
-// for a blank --repo, exit 2; the first failure of a step, wrapped, exit 1.
+// Errors: maintenanceapp.ErrFsckFailed, after the result is printed;
+// domain.ErrRepoBusy in the chain when writers held the lock past
+// --lock-timeout; domain.ErrRepoPathRequired for a blank --repo; the first
+// failure of a step, wrapped.
 // Concurrency: see RootOptions; the lock makes writers of every process wait
 // for the git steps.
 // Why its own pre-run (bind): maintenance must run on a repository whose
 // db.yaml is damaged or missing, so it resolves --repo but does not load the
 // manifest.
 //
-// Time: O(s) | Space: O(s) for the command, where s is the number of steps,
-// plus the git commands.
+// Time: O(1) | Space: O(1) to build. RunE: O(s) | O(s), where s is the number
+// of steps, plus the run.
 func newMaintenanceRunCmd(opts *RootOptions) *cobra.Command {
 	var f maintenanceapp.RunOptions
 	cmd := &cobra.Command{
@@ -213,8 +213,7 @@ func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResu
 
 // maintenanceRun adds the text report of a maintenance run: a status line,
 // the loose objects and packs before and after, and one line per step, its
-// status styled (wordStyles: ok, skipped dim, failed as an error) and its
-// detail.
+// status styled (wordStyles) and its detail.
 //
 // Guarantees: the status of a step is padded to its column before it is
 // styled, so the escape sequences of a terminal do not count as its width

@@ -16,8 +16,6 @@ import (
 //
 // Requires: mode is the history mode the document writes of r are built
 // with.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) RemoteService(mode domain.HistoryMode) *remoteapp.Service {
 	return remoteapp.NewService(r.Store, r.p.Codecs, mode)
 }

@@ -213,6 +213,8 @@ the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
 //
 // Errors: the text of the broken rule, as its own error; the caller makes it
 // a validation error.
+//
+// Time: O(r) | Space: O(1), where r is the number of rules, three.
 func (so serveOptions) validate() error {
 	for _, rule := range [...]struct {
 		broken bool
@@ -344,8 +346,8 @@ type server struct {
 // reach it only when idle maintenance is due. Every request gets the serve
 // repository and so.passOn, but for its --repo, which the absolute path
 // replaces.
-// Errors: "resolve repository path: " and "resolve index path: " with the
-// cause, when a path cannot be made absolute.
+// Errors: the cause, wrapped, when a path cannot be made absolute; the
+// error names the failed step.
 // Why serve resolves its --repo itself, and even a blank one (the working
 // directory): its pre-run is configure, not bind, and the absolute path is
 // what it passes to every request and compares with theirs.
@@ -411,6 +413,8 @@ func newServer(repoFlag string, cfg Config, so serveOptions, logger *slog.Logger
 // streams, so a request cannot reach the protocol stream, and swapping
 // os.Stdout and os.Stdin for the time of the loop would change them for the
 // whole process, whatever else runs in it.
+//
+// Time: see run.
 func (s *server) serveStdio(cmd *cobra.Command) error {
 	in := cmd.InOrStdin()
 	var stop <-chan os.Signal
@@ -428,14 +432,15 @@ func (s *server) serveStdio(cmd *cobra.Command) error {
 // until the end of in (nil), a stop signal or a cancelled ctx (nil), or an
 // error.
 //
-// Errors: "read request: " with the cause when in fails; "write response: "
-// with the cause when out does.
+// Errors: the failure of in or of out, wrapped; the error names the failed
+// step.
 // Concurrency: run owns the goroutine that reads in (readRequestLines). At
 // the end of in it awaits its end; when it returns for another reason it
 // ends it first where the read can be interrupted (stopReader).
 //
-// Time: O(r) | Space: O(l), plus the requests, where r is the number of
-// requests and l the size of the longest line.
+// Time: O(r + i) | Space: O(l), plus the requests and the idle maintenance
+// (maybeMaintain), where r is the number of requests, i the number of idle
+// periods and l the size of the longest line.
 func (s *server) run(ctx context.Context, in io.Reader, out io.Writer, stop <-chan os.Signal) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -544,8 +549,9 @@ func readRequestLines(ctx context.Context, in io.Reader, limit int, lines chan<-
 // line longer than limit bytes is read to its end and dropped: it comes
 // back as oversized, without data.
 //
-// Guarantees: a line that fits costs one allocation of its size, as
-// bufio.Reader.ReadBytes does; the bytes are the caller's.
+// Guarantees: a line that fits the buffer of r costs one allocation of its
+// size, as bufio.Reader.ReadBytes does, and a longer one those of append as
+// it grows; the bytes are the caller's.
 // Errors: those of r, with what was read before them: io.EOF with the last
 // line when it has no newline.
 //
@@ -632,8 +638,9 @@ func readsProcessStdin(args []string) (string, bool) {
 // counts); the "stdin" of the request is the standard input of its command,
 // and a request without one reads an empty input.
 //
-// Time: O(a + o) | Space: O(a + o), plus the command, where a is the size of
-// the arguments and o that of the output.
+// Time: O(a + o) | Space: O(a + o), plus the command and the write-through
+// (writeThrough), where a is the size of the arguments and o that of the
+// output.
 func (s *server) execute(ctx context.Context, req serveRequest) serveResponse {
 	stdin := ""
 	if req.Stdin != nil {
@@ -692,8 +699,10 @@ func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, std
 // Why the pre-run too: the rejection must come before the root's pre-run,
 // which would resolve --repo and load its manifest first.
 //
-// Time: O(a + d) | Space: O(a), where a is len(args) and d the depth of the
-// command.
+// Time: O(d·(a + n)) | Space: O(d·(a + n)), where a is len(args), d the
+// depth of the command and n the largest number of subcommands and of flags
+// of a command on the way to it: at each level cobra merges the inherited
+// flags, strips the flags from the arguments and scans the subcommands.
 func refuseUnsupported(root *cobra.Command, args []string) {
 	cmd, _, err := root.Find(args)
 	if err != nil || cmd.Annotations[serveAnnotation] != serveRoles[roleUnsupported] {
@@ -818,7 +827,8 @@ func (s *server) syncIndex(ctx context.Context) (out *serveIndexSync) {
 // Why the manifest is loaded for every sync: a request may have written it
 // (init, repair manifest) since the last one.
 //
-// Time: O(m) | Space: O(m), plus the sync, where m is the size of db.yaml.
+// Time: O(1) | Space: O(1), plus the load of the manifest
+// (Repository.LoadManifest), the opening of the sidecar and the sync.
 func (s *server) runIndexSync(ctx context.Context) (indexapp.SyncResult, error) {
 	cfg := s.cfg
 	manifest, err := s.deps.Repo.LoadManifest(ctx, cfg, cfg.RepoPath)

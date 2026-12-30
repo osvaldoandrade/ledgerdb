@@ -40,25 +40,23 @@ const archiveWriteBuffer = 1 << 20
 // and nothing of the repository is read again when the archive is written,
 // however long the caller takes until then. The copy holds room bytes at
 // most: a file that does not fit in what the files before it left stays a
-// source on disk (it keeps its Path), read when the archive is written, as
-// every file used to be. A link to a regular file is read by content under
-// the name of the link; anything else that is not a regular file fails the
-// call instead of being left out.
-// Errors: "stat <root path>: <cause>" when a root cannot be examined; for a
-// failure inside a root, "collect <root>: " followed by the walk's own error
-// (a directory that cannot be read), "stat <file>: <cause>", "cannot archive
-// <file>: not a regular file", "relative path of <file>: <cause>", or
-// "cannot archive <file>: " and name's error; then, for a file that cannot
-// be read, those of hold. A failed listing reads nothing.
+// source on disk (it keeps its Path), read when the archive is written. A
+// link to a regular file is read by content under the name of the link;
+// anything else that is not a regular file fails the call instead of being
+// left out.
+// Errors: no sentinel of its own. The cause is wrapped (the operating
+// system's error, or name's for a file it refuses), behind the root and the
+// file it is about. Other errors name the failed step. A failed listing
+// reads nothing.
 // Concurrency: safe; nothing is written. ctx is not consulted: the roots are
 // a few small directories, and a canceled backup stops in the copy that
-// follows, as it always has.
+// follows.
 // Why in memory: the files are the configuration of a repository (db.yaml,
 // schemas, index lists, migrations), kilobytes in all; a copy on disk would
-// cost a file created and written for each, and reading them when the
-// archive is written, as this used to, archives a db.yaml newer than the
-// listing (see dr.BackupService). Why bounded all the same: the roots are
-// directories of the user, where a file of any size may lie.
+// cost a file created and written for each, and reading them only when the
+// archive is written would archive a db.yaml newer than the listing (see
+// dr.BackupService). Why bounded all the same: the roots are directories of
+// the user, where a file of any size may lie.
 //
 // Time: O(f·log f + c) | Space: O(f + min(c, room)), where f is the number
 // of files and directories under the roots (each directory is read and
@@ -103,12 +101,15 @@ func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string
 // walk of RepoFiles: the file's own bytes (os.Stat follows a link), under the
 // entry name that name gives its path relative to repoPath. The checks run in
 // this order, and the first that fails ends the walk: the file can be
-// examined, it is a regular file, it lies below repoPath, name accepts it.
+// examined, it is a regular file, its path can be made relative to repoPath
+// (filepath.Rel; that it lies below repoPath is not checked), name accepts
+// it.
 //
-// Errors: see RepoFiles, without the "collect <root>: " prefix.
+// Errors: see RepoFiles, which puts the root in front.
 // Concurrency: as RepoFiles; it only reads.
 //
-// Time: O(n) | Space: O(n), where n is the length of filePath.
+// Time: O(n) | Space: O(n), where n is the length of filePath, plus one stat
+// system call and what name costs.
 func repoFileSource(repoPath, filePath string, name func(rel string) (string, error)) (dr.ArchiveSource, error) {
 	info, err := os.Stat(filePath)
 	if err != nil {
@@ -131,8 +132,10 @@ func repoFileSource(repoPath, filePath string, name func(rel string) (string, er
 // openSource opens the file of source for reading and returns it with its
 // size, once it is known to be a regular file. The caller closes it.
 //
-// Errors: "open <path>: <cause>", "stat <path>: <cause>", "cannot archive
-// <path>: not a regular file"; the file is closed then.
+// Errors: the operating system's error, wrapped, when the file cannot be
+// opened or examined, and an error that wraps nothing for a file that is
+// not regular; each names the failed step and the path. The file is closed
+// then.
 // Why the open file is examined: a source may have changed since it was
 // listed, and what is archived must describe the file actually opened.
 //
@@ -163,8 +166,8 @@ func openSource(source dr.ArchiveSource) (*os.File, int64, error) {
 // it had when it was opened; a file that shrank meanwhile gives what was
 // left of it. The files a repository changes are replaced by a rename
 // (db.yaml, schema.json, indexes.json), so a pass never sees half of one.
-// Errors: those of openSource; "archive <name>: <cause>" when the file cannot
-// be read, as the copy of a file into the archive words it.
+// Errors: those of openSource; the cause, wrapped, when the file cannot be
+// read, worded as copyEntry words a failed copy.
 // Concurrency: it only reads; the file is opened and closed here.
 //
 // Time: O(b) | Space: O(b), where b is the size of the file: one buffer of
@@ -199,20 +202,19 @@ func hold(source *dr.ArchiveSource, room *int64) error {
 // Guarantees: outputPath holds the complete archive or what it held before:
 // the old file is replaced by the rename, never opened for writing, so even a
 // hard link to it keeps the old bytes. Any failure removes the temporary file.
-// Errors: "create output directory: <cause>", "create backup temp file:
-// <cause>", the errors of writeArchive, "sync backup archive: <cause>",
-// "close backup archive: <cause>", "move backup archive into place:
-// <cause>", each with its cause wrapped. A failure to flush the directory
-// after the rename is ignored: the archive is complete at its path by then,
-// and a directory that cannot be flushed leaves only the durability of the
-// rename to the file system (platform.SyncDir, the flush the module shares,
-// does nothing on Windows).
+// Errors: those of writeArchive, as they are. Other errors name the failed
+// step and wrap the operating system's error. A failure to flush the
+// directory after the rename is ignored: the archive is complete at its path
+// by then, and a directory that cannot be flushed leaves only the durability
+// of the rename to the file system (platform.SyncDir, the flush the module
+// shares, does nothing on Windows).
 // Concurrency: safe for distinct output paths.
 // Why fsync before the rename: without it a crash after the rename could
 // expose a complete looking archive whose data never reached the disk.
 //
-// Time: O(B) | Space: O(1), where B is the number of bytes archived (copies
-// stream through fixed buffers).
+// Time: O(B) | Space: O(s + t), where B is the number of bytes archived, s
+// the number of sources and t the size of the trailer's entry (see
+// writeArchive; the copies stream through fixed buffers).
 func (f Files) WriteArchive(ctx context.Context, outputPath string, sources []dr.ArchiveSource, modTime time.Time, trailer func([]dr.BackupFile) (string, []byte, error)) (err error) {
 	dir := filepath.Dir(outputPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -260,13 +262,12 @@ func (f Files) WriteArchive(ctx context.Context, outputPath string, sources []dr
 // archived and no file is read twice. The tar writer, the gzip writer and the
 // buffer are closed or flushed in that order and their errors returned: they
 // write the final blocks and the gzip footer, and ignoring a failure there
-// used to report a truncated archive as a successful backup.
+// would report a truncated archive as a successful backup.
 //
-// Errors: those of addEntry; trailer's error as it is; "write tar header
-// <name>: <cause>" and "write tar body <name>: <cause>" for the trailer's
-// entry; "finish tar stream: <cause>", "finish gzip stream: <cause>", "write
-// backup archive: <cause>". A failure of w can surface in any of these, since
-// the buffer reaches w only when it is full or flushed.
+// Errors: those of addEntry; trailer's error as it is. Other errors name the
+// failed step and wrap its cause: the trailer's entry, and the end of the tar
+// stream, of the gzip stream and of the buffer. A failure of w can surface in
+// any of these, since the buffer reaches w only when it is full or flushed.
 // Concurrency: the call owns w and its writers; trailer runs on the calling
 // goroutine, once, after the last source.
 //
@@ -339,10 +340,9 @@ func addEntry(ctx context.Context, tw *tar.Writer, source dr.ArchiveSource, modT
 //
 // Guarantees: on success, the name, size and sha256 of the bytes archived; on
 // error, a zero BackupFile.
-// Errors: "write tar header <name>: <cause>"; "archive <name>: <cause>" for
-// a failed copy, ctx.Err() among the causes; "archive <name>: source shrank
-// while being archived (<n> of <size> bytes)"; "archive <name>: source grew
-// while being archived".
+// Errors: writeHeader's; the cause of a failed copy, wrapped, ctx.Err() among
+// the causes; an error that wraps nothing for a source that shrank or grew
+// while being archived. Each names the entry.
 // Concurrency: the call owns tw and r.
 //
 // Time: O(size) | Space: O(1).
@@ -369,7 +369,7 @@ func copyEntry(ctx context.Context, tw *tar.Writer, name string, r io.Reader, si
 // an archive has, a regular file with mode 0644 and modTime, the sources and
 // the trailer alike. The header is the backup format.
 //
-// Errors: "write tar header <name>: <cause>".
+// Errors: the tar writer's error, wrapped, behind the step and the name.
 // Concurrency: the call owns tw.
 //
 // Time: O(n) | Space: O(n), where n is the length of name.

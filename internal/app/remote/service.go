@@ -49,8 +49,6 @@ type Service struct {
 // resolutions follow mode, the history mode the document writes of the
 // repository are built with; a mode that is not valid falls back to append
 // (domain.NormalizeHistoryMode).
-//
-// Time: O(1) | Space: O(1).
 func NewService(repo Repository, codecs chain.Codecs, mode domain.HistoryMode) *Service {
 	return &Service{
 		repo:    repo,
@@ -109,11 +107,11 @@ func (s *Service) Push(ctx context.Context) error {
 // before the repository is touched; under ConflictFail, a
 // *domain.SyncConflictError (matching domain.ErrSyncConflict) when units
 // changed on both sides; for histories no replay can integrate, an error
-// wrapping domain.ErrSyncConflict; "remote changed during sync; retry (gave
-// up after <n> attempts): ..." matching domain.ErrRemoteChanged when origin
-// moved before every push; "sync gave up after <n> attempts: ..." wrapping
-// the last loss, which matches domain.ErrRefChanged, when local writers, or
-// racing fetches, won every pass; the other errors of the ports as they are.
+// wrapping domain.ErrSyncConflict; when every pass lost a race, an error
+// that names the number of passes and goes by the last loss: it matches
+// domain.ErrRemoteChanged when origin moved before the push, and wraps the
+// loss, which matches domain.ErrRefChanged, when a local writer, or a
+// racing fetch, won; the other errors of the ports as they are.
 // Concurrency: safe from any goroutine and any process (see Repository).
 // Why passes rather than a lock: origin offers no lock to hold across fetch
 // and push; compare-and-swap on both sides makes every race harmless, and a
@@ -166,8 +164,9 @@ func (s *Service) Sync(ctx context.Context, opts domain.SyncOptions) (domain.Syn
 		last = err
 	}
 	if errors.Is(last, ErrPushRejected) {
-		// The rejection stays text: the error matches ErrRemoteChanged only.
-		return result, fmt.Errorf("%w (gave up after %d attempts): %v", domain.ErrRemoteChanged, attempts, last)
+		// The rejection stays text: the error matches ErrRemoteChanged only,
+		// which TestSyncPasses pins.
+		return result, fmt.Errorf("%w (gave up after %d attempts): %v", domain.ErrRemoteChanged, attempts, last) //nolint:errorlint // TestSyncPasses pins that it does not match ErrPushRejected
 	}
 	return result, fmt.Errorf("sync gave up after %d attempts: %w", attempts, last)
 }
@@ -270,8 +269,6 @@ func (s *Service) pass(ctx context.Context, policy domain.ConflictPolicy, result
 // Why a cap: MaxAttempts is the caller's to choose, and an uncapped
 // doubling turns the twentieth pass into a wait of hours, and overflows
 // past the thirty-eighth.
-//
-// Time: O(1), a wait of limit at most | Space: O(1).
 func (s *Service) backoff(ctx context.Context, attempt int) error {
 	limit := int64(backoffBase) << min(attempt-2, backoffDoublings)
 	random := s.randInt64N

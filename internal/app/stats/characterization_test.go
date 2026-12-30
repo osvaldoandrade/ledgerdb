@@ -19,7 +19,7 @@ import (
 // the numbers each one computes from what the store returns, the calls it
 // makes, and the exact errors, so that a rewrite reports the same figures.
 
-// charStatsStore is a StatsStore that logs every call and can fail any of
+// charStatsStore is a Store that logs every call and can fail any of
 // them by name: the characterization tests pin the calls and their order,
 // which fakeStatsStore of service_test.go does not record. Like the git
 // adapter's, it stands for a store bound to the repository of the service,
@@ -352,7 +352,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(result.Collections, tc.want) {
 			t.Errorf("%s: collections = %+v, %v; want %+v", tc.name, result.Collections, err, tc.want)
 		}
-		// StatsStore no longer declares LoadStreamHead and charStatsStore no
+		// Store no longer declares LoadStreamHead and charStatsStore no
 		// longer logs it, so this check can fire only if the port regains the
 		// method and the fake logs it again. It stays as it was written: it
 		// pins that stats reads no stream head.

@@ -52,14 +52,15 @@ var orphanKinds = map[string]struct {
 // is anything that is not a regular file; a counterpart renamed into place
 // after the listing is seen (each candidate is checked again just before it
 // is deleted).
-// Errors: "read pack directory: <cause>"; a missing directory deletes
+// Errors: that of listing packDir, wrapped; a missing directory deletes
 // nothing and is not an error, nor is a file that cannot be deleted: it is
 // left for the next run.
 // Concurrency: runs under the exclusive repository lock, like every deletion
 // of maintenance; the age floor protects the writers that take no lock.
 //
-// Time: O(n) | Space: O(n), where n is the number of entries in packDir: one
-// listing, a set of the names, and two stats per candidate.
+// Time: O(n·log n) | Space: O(n), where n is the number of entries in
+// packDir: one sorted listing, a set of the names, and two stats per
+// candidate.
 func RemoveOrphanPacks(packDir string, cutoff time.Time, remove func(path string) error) (int, error) {
 	entries, err := os.ReadDir(packDir)
 	if err != nil {

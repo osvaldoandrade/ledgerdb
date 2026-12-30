@@ -12,8 +12,6 @@ import (
 // RunService implements cli.Maintenance: `maintenance run` of the
 // repository of cfg, as the SDK builds it (core.Process.RunService, which
 // this method hides: the CLI names a repository by its Config).
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) RunService(cfg cli.Config) cli.MaintenanceRunner {
 	return p.Process.RunService(cfg.RepoPath)
 }
@@ -21,16 +19,12 @@ func (p *Process) RunService(cfg cli.Config) cli.MaintenanceRunner {
 // DoctorService implements cli.Maintenance: `ledgerdb doctor` of the
 // repository of cfg, as the SDK builds it (core.Process.DoctorService, which
 // this method hides, as RunService does).
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) DoctorService(cfg cli.Config) cli.Diagnoser {
 	return p.Process.DoctorService(cfg.RepoPath)
 }
 
 // GCService implements cli.Maintenance: `maintenance gc` of the repository
 // of cfg, on a store of cfg.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) GCService(cfg cli.Config) cli.GarbageCollector {
 	return maintenanceapp.NewGCService(cfg.RepoPath, p.repo(cfg).Store)
 }
@@ -40,8 +34,6 @@ func (p *Process) GCService(cfg cli.Config) cli.GarbageCollector {
 // and writes the snapshots; a snapshot is a transaction like any write, so
 // it is encoded, hashed, stamped and identified with the codecs of the
 // process, and follows the history mode of cfg.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) SnapshotService(cfg cli.Config) cli.Snapshotter {
 	store := p.repo(cfg).Store
 	ports := maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}
@@ -56,8 +48,7 @@ func (p *Process) SnapshotService(cfg cli.Config) cli.Snapshotter {
 // Concurrency: takes no lock and no handle; a ref being moved reads as its
 // old or its new value.
 //
-// Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
-// loose ref.
+// Time: see gitrepo.ReadMainHead.
 func (*Process) MainHead(_ context.Context, cfg cli.Config) (string, error) {
 	return gitrepo.ReadMainHead(cfg.RepoPath)
 }
@@ -67,8 +58,7 @@ func (*Process) MainHead(_ context.Context, cfg cli.Config) (string, error) {
 //
 // Errors: those of gitrepo.Maintainer.ObjectStats, as they are.
 //
-// Time: O(n) | Space: O(d), where n is the number of entries below objects/
-// and d the number of entries of its largest directory.
+// Time: see gitrepo.Maintainer.ObjectStats.
 func (p *Process) ObjectStats(ctx context.Context, cfg cli.Config) (domain.ObjectStats, error) {
 	return p.Git.NewMaintainer(cfg.RepoPath).ObjectStats(ctx)
 }
@@ -87,6 +77,8 @@ func (p *Process) CompactInBackground() {
 //
 // Concurrency: safe from any goroutine; a compaction scheduled while it
 // waits is waited for too.
+//
+// Time: see gitrepo.Runtime.WaitBackgroundCompaction.
 func (p *Process) WaitCompaction() {
 	p.Git.WaitBackgroundCompaction()
 }

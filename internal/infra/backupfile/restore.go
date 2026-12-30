@@ -12,11 +12,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
-	"syscall"
-	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // Target reports what is at path, where a restore is about to publish:
@@ -26,16 +24,16 @@ import (
 // own until it publishes (Publish), so nothing it cleans up can be what was
 // at its target.
 //
-// Errors: "stat target: <cause>" when path cannot be examined for another
-// reason than not existing (it lies below a file, say), "read target dir:
-// <cause>" when the directory cannot be listed; the state is then
+// Errors: the operating system's error, wrapped behind the failed step,
+// when path cannot be examined for another reason than not existing (it lies
+// below a file, say) or the directory cannot be listed; the state is then
 // TargetAbsent.
 // Concurrency: safe; nothing stops another process from writing at path
 // after the probe, which is why Publish looks again. ctx is not consulted:
 // two system calls.
 //
-// Time: O(e) | Space: O(e), where e is the number of entries of the directory
-// at path (os.ReadDir reads them all).
+// Time: O(e·log e) | Space: O(e), where e is the number of entries of the
+// directory at path (os.ReadDir reads and sorts them all).
 func (Files) Target(_ context.Context, path string) (dr.TargetState, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -81,9 +79,10 @@ func (Files) Target(_ context.Context, path string) (dr.TargetState, error) {
 // nil error, and build is as it was. Only an empty directory that appeared
 // where nothing was is not kept, where the operating system lets a rename
 // replace one: it holds nothing, and is what a restore accepts as a target.
-// Errors: "move restored repository into place: <cause>", for a directory
-// above the target that cannot be created, a rename that fails for another
-// reason than a target that was taken, or a directory that cannot be listed.
+// Errors: the operating system's error, wrapped behind what was being done,
+// for a directory above the target that cannot be created, a rename that
+// fails for another reason than a target that was taken, or a directory that
+// cannot be listed.
 // Concurrency: safe for distinct targets. The check and the renames into a
 // directory are not one step: an entry created there in between, under a
 // name of the repository, fails the rename (a directory) or is replaced (a
@@ -92,8 +91,8 @@ func (Files) Target(_ context.Context, path string) (dr.TargetState, error) {
 // directory that cannot be written, where no sibling could take its place;
 // and no rename replaces a directory on Windows.
 //
-// Time: O(d) | Space: O(d), where d is the number of entries of build: one
-// rename for a target that did not exist.
+// Time: see moveInto, for a target that is a directory, and renameTo, for
+// one that did not exist: one rename.
 func (f Files) Publish(ctx context.Context, build, target string) (dr.TargetState, error) {
 	var state dr.TargetState
 	var err error
@@ -116,7 +115,7 @@ func (f Files) Publish(ctx context.Context, build, target string) (dr.TargetStat
 // or a directory with entries, is no error: the state says which.
 // Errors: the operating system's, unwrapped: Publish says what was being
 // done.
-// Why renameNew and not rename: on Windows a rename replaces a file that
+// Why renameNew and not os.Rename: on Windows a rename replaces a file that
 // exists at its destination, also when what moves is a directory, and what
 // appeared at the target must stay.
 // Why the rename first and the directories after: they are missing only for
@@ -124,7 +123,7 @@ func (f Files) Publish(ctx context.Context, build, target string) (dr.TargetStat
 // pays one system call.
 //
 // Time: O(1) | Space: O(1), plus one lstat and one mkdir for each directory
-// that was missing.
+// that was missing; a rename that fails also pays the probe of Target.
 func (f Files) renameTo(ctx context.Context, build, target string) (dr.TargetState, error) {
 	err := renameNew(build, target)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -152,7 +151,9 @@ func (f Files) renameTo(ctx context.Context, build, target string) (dr.TargetSta
 // Errors: the operating system's, unwrapped: Publish says what was being
 // done.
 //
-// Time: O(d) | Space: O(d), where d is the number of entries of build.
+// Time: O(d·log d + h·log h) | Space: O(d + h), where d is the number of
+// entries of build and h that of target, one unless something appeared
+// there (os.ReadDir sorts both listings).
 func moveInto(build, scratch, target string) (dr.TargetState, error) {
 	held, err := os.ReadDir(target)
 	if err != nil {
@@ -167,77 +168,14 @@ func moveInto(build, scratch, target string) (dr.TargetState, error) {
 	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		name := entries[i].Name()
-		if err := rename(filepath.Join(build, name), filepath.Join(target, name)); err != nil {
+		if err := platform.RenameShared(filepath.Join(build, name), filepath.Join(target, name)); err != nil {
 			for _, moved := range entries[i+1:] {
-				_ = rename(filepath.Join(target, moved.Name()), filepath.Join(build, moved.Name()))
+				_ = platform.RenameShared(filepath.Join(target, moved.Name()), filepath.Join(build, moved.Name()))
 			}
 			return dr.TargetEmpty, err
 		}
 	}
 	return dr.TargetEmpty, nil
-}
-
-// heldRetryDelays are the waits before each new attempt of a rename Windows
-// refused because another handle has a file open: a virus scanner or an
-// indexer reading what the restore has just written, in a directory that is
-// no longer the system's temporary one. They are the waits the git adapter
-// gives its own renames (sharingRetryDelays): 631 ms in all. Read-only.
-var heldRetryDelays = [...]time.Duration{
-	0, time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond,
-	40 * time.Millisecond, 80 * time.Millisecond, 160 * time.Millisecond, 320 * time.Millisecond,
-}
-
-// rename is os.Rename, tried again while Windows refuses it because another
-// handle keeps a file of the tree open (retryHeld). It replaces a file that
-// exists at newPath, as os.Rename does.
-//
-// Errors: the last error of os.Rename, as it is.
-// Concurrency: the calling goroutine sleeps between attempts.
-//
-// Time: O(1) | Space: O(1): one system call; on Windows at most nine, and
-// 631 ms of waits.
-func rename(oldPath, newPath string) error {
-	return retryHeld(func() error { return os.Rename(oldPath, newPath) })
-}
-
-// retryHeld runs move, and again after each of heldRetryDelays while Windows
-// refuses it because another handle keeps a file of the tree open. Elsewhere
-// a move is refused for no such reason, and runs once.
-//
-// Errors: the last error of move, as it is.
-// Concurrency: the calling goroutine sleeps between attempts.
-// Why here: a directory cannot be renamed on Windows while a file below it
-// is open, and the publish of a restore is the first rename of a directory
-// LedgerDB has just filled.
-//
-// Time: O(1) | Space: O(1): one call of move; on Windows at most nine, and
-// 631 ms of waits.
-func retryHeld(move func() error) error {
-	err := move()
-	for _, delay := range heldRetryDelays {
-		if !heldOpen(runtime.GOOS, err) {
-			break
-		}
-		time.Sleep(delay)
-		err = move()
-	}
-	return err
-}
-
-// heldOpen reports whether err is how the operating system goos refuses to
-// move a file or a directory that another handle keeps open: on Windows,
-// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32) and
-// ERROR_LOCK_VIOLATION (33); never elsewhere, where these numbers mean
-// something else and an open file blocks no rename.
-//
-// Why access denied counts: Windows answers the rename of a directory with an
-// open file below it that way; a rename that is really not permitted, or onto
-// a directory that exists, fails the same way after the last attempt.
-//
-// Time: O(d) | Space: O(1), where d is the depth of err's chain.
-func heldOpen(goos string, err error) bool {
-	var errno syscall.Errno
-	return goos == "windows" && errors.As(err, &errno) && (errno == 5 || errno == 32 || errno == 33)
 }
 
 // Extract reads the gzip-compressed tar at archivePath from start to end
@@ -251,16 +189,13 @@ func heldOpen(goos string, err error) bool {
 // and sha256 of its bytes (only the size for a kept entry, whose bytes are in
 // Data); a staged file holds exactly those bytes. On error, the files staged
 // so far stay where plan put them: the use case owns that directory.
-// Errors: "open backup: <cause>"; plan's error as it is; ctx.Err() when ctx
-// ends during a copy; dr.ErrInvalidBackup, wrapped with the reason, for a
-// file that is not a gzip stream ("not a gzip stream"), a tar stream that
-// cannot be read ("read tar"), an entry that ends early ("read <name>"), a
-// kept entry above its limit ("<name> is larger than <limit> bytes"), a
-// staged file that already exists ("entry <name> collides with another
-// entry": two names for one file on a case-insensitive file system) and a
-// damaged footer ("corrupt gzip stream"); "create staging dir for <name>:
-// <cause>", "stage <name>: <cause>" and "extract <name>: <cause>" when a
-// staged file cannot be written.
+// Errors: plan's error as it is; ctx.Err() when ctx ends during a copy;
+// dr.ErrInvalidBackup, wrapped with the reason, for a file that is not a
+// gzip stream, a tar stream that cannot be read, an entry that ends early, a
+// kept entry above its limit, a staged file that already exists (two names
+// for one file on a case-insensitive file system) and a damaged footer.
+// Other errors name the failed step and wrap its cause: an archive that
+// cannot be opened, a staged file that cannot be written.
 // Concurrency: safe for distinct archives and staging files; plan is called
 // on the calling goroutine, one entry at a time.
 //
@@ -343,11 +278,11 @@ func extractEntry(ctx context.Context, name string, r io.Reader, p dr.EntryPlan)
 // O_EXCL makes two names that map to the same file (case-insensitive file
 // systems) fail loudly instead of one silently replacing the other.
 //
-// Errors: "create staging dir for <name>: <cause>"; dr.ErrInvalidBackup,
-// "entry <name> collides with another entry", when dst exists; "stage <name>:
-// <cause>" when dst cannot be created or closed; those of hashCopy. A copy
-// error wins over a close error; dst stays behind either way, in the
-// staging directory the use case owns.
+// Errors: dr.ErrInvalidBackup when dst exists; those of hashCopy. Other
+// errors name the failed step and wrap its cause: a directory or dst that
+// cannot be created, dst that cannot be closed. A copy error wins over a
+// close error; dst stays behind either way, in the staging directory the use
+// case owns.
 // Concurrency: safe for distinct dst; O_EXCL refuses a second writer of the
 // same one.
 //
@@ -377,9 +312,9 @@ func stage(ctx context.Context, name string, r io.Reader, dst string) (dr.Backup
 // readKept reads the bytes of the entry name from r into memory, refusing
 // more than limit of them.
 //
-// Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup, "read <name>:
-// <cause>", when the entry cannot be read to its end, and "<name> is larger
-// than <limit> bytes".
+// Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup when the entry cannot
+// be read to its end (the cause is text, not in the chain) and when it has
+// more than limit bytes.
 // Concurrency: the call owns r.
 // Why limit+1 bytes: reading one byte past the limit is how an entry that is
 // too large is told apart from one exactly at it, without trusting the size
@@ -404,8 +339,9 @@ func readKept(ctx context.Context, name string, r io.Reader, limit int64) ([]byt
 // Read failures mean the archive itself is damaged (dr.ErrInvalidBackup);
 // write failures are local I/O errors.
 //
-// Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup, "read <name>:
-// <cause>"; "extract <name>: <cause>" when w fails.
+// Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup for a failed read
+// (the cause is text, not in the chain); w's error, wrapped, behind the step
+// and the name.
 // Concurrency: the call owns w and r.
 //
 // Time: O(b) | Space: O(1), where b is the size of the entry.
@@ -457,10 +393,10 @@ func (r *readErrRecorder) Read(p []byte) (int, error) {
 //
 // Requires: every Rel was accepted by filepath.Localize when it was staged;
 // the check is repeated here.
-// Errors: dr.ErrInvalidBackup, "entry <rel>: <cause>", for a Rel this system
-// cannot represent; "restore <rel>: <cause>" when a directory or the file
-// cannot be written. The files copied before a failure stay: the use case
-// then removes the whole directory.
+// Errors: dr.ErrInvalidBackup for a Rel this system cannot represent; the
+// operating system's error, wrapped behind the Rel, when a directory or the
+// file cannot be written. The files copied before a failure stay: the use
+// case then removes the whole directory.
 // Concurrency: safe for distinct targets. ctx is not consulted: the files
 // are small (db.yaml, schemas, migrations), and the integrity verify that
 // follows notices a canceled context.

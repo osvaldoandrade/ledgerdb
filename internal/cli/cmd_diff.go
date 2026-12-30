@@ -22,13 +22,14 @@ type Differ interface {
 // changed and removed (writeDiffResult).
 //
 // Errors: statsapp.ErrRefRequired for a blank ref and
-// statsapp.ErrInvalidLimit for a negative --limit, exit 2; a ref that does
-// not resolve, exit 1; the other errors of the diff, exit 1.
+// statsapp.ErrInvalidLimit for a negative --limit; the other errors of the
+// diff, that of a ref that does not resolve among them.
 // Concurrency: see RootOptions.
 // Why the flags write into statsapp.DiffOptions: they are its fields.
 //
-// Time: O(c + e) | Space: O(c + e) for the command, where c is the number of
-// collections and e the number of documents listed, plus the diff.
+// Time: O(1) | Space: O(1) to build. RunE: O(c + e) | O(c + e), where c is
+// the number of collections and e the number of documents listed, plus the
+// diff.
 func newDiffCmd(opts *RootOptions) *cobra.Command {
 	var f statsapp.DiffOptions
 	cmd := &cobra.Command{

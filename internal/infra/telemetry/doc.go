@@ -8,10 +8,8 @@
 // The metrics are its own: the series (metrics.go), the negotiation of a
 // scrape (scrape.go) and the exposition formats (format.go: the text format
 // 0.0.4, the delimited protobuf format written with protowire, and the
-// protobuf text formats), with no Prometheus library linked. Go runs the
-// init of every package a binary links, so linking client_golang cost every
-// CLI process its init, although only `index watch --metrics` serves
-// metrics.
+// protobuf text formats), with no Prometheus library linked (see Metrics
+// for why).
 //
 // Why an adapter: the collectors, the HTTP server and the log file are a
 // framework and I/O, which the use case layer must not hold. The observer

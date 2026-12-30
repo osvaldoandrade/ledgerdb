@@ -112,7 +112,7 @@ func openPackIndex(path string) (_ *packIndex, err error) {
 	}
 	head := make([]byte, idxNamesStart)
 	if _, err := f.ReadAt(head, 0); err != nil {
-		return nil, fmt.Errorf("%w: read index header: %v", errCorrupt, err)
+		return nil, fmt.Errorf("%w: read index header: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	if string(head[:4]) != idxMagic || binary.BigEndian.Uint32(head[4:8]) != 2 {
 		return nil, ErrUnsupported
@@ -180,7 +180,7 @@ func (x *packIndex) largeCount() int64 {
 // Time: O(len(p)) | Space: O(1): one positioned read.
 func (x *packIndex) readAt(p []byte, off int64, what string) error {
 	if _, err := x.f.ReadAt(p, off); err != nil {
-		return fmt.Errorf("%w: read index %s: %v", errCorrupt, what, err)
+		return fmt.Errorf("%w: read index %s: %v", errCorrupt, what, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	return nil
 }
@@ -220,8 +220,7 @@ func (x *packIndex) offsetAt(pos uint32) (int64, error) {
 // to read the one entry from the file (a lookup).
 //
 // Requires: large is nil or holds the largeCount() entries of the table.
-// Errors: corruption "large offset entry <i> out of range" for a position
-// beyond the table, "large offset <v> out of range" for an offset of
+// Errors: corruption for a position beyond the table and for an offset of
 // maxLargeOffset or more; readAt's when the entry is read from the file.
 // Concurrency: it reads only fields fixed at open, into a buffer of its
 // own, so it adds nothing to the index's rule (see packIndex).

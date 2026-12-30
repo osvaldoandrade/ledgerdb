@@ -451,8 +451,8 @@ func TestNoisySlowdownJustPastTheLimitIsOnlySuspect(t *testing.T) {
 // and cas_retries go unjudged, a result with too few samples, a benchmark on
 // each side only, and a geometric mean past its limit. The text goes to the
 // job log and the Markdown to the summary of pull requests, so they are the
-// tool's contract; the expected texts are what the tool printed before its
-// flags were validated (review C35), with the default flags.
+// tool's contract; the expected texts are what the tool prints with the
+// default flags.
 func TestRunReportsArePinned(t *testing.T) {
 	dir := t.TempDir()
 	base := writeInput(t, dir, "base.txt", bench("Get", series(1000, 8), "\t 64 B/op\t 2 allocs/op")+
@@ -526,14 +526,14 @@ func TestRunReportsArePinned(t *testing.T) {
 	}
 }
 
-// TestRunRefusesFlagsOutOfRange checks the ranges of the numeric flags
-// (review C35): -alpha above 0 and below 1, -time, -alloc and -geomean
+// TestRunRefusesFlagsOutOfRange checks the ranges of the numeric flags:
+// -alpha above 0 and below 1, -time, -alloc and -geomean
 // finite percents of 0 or more, -min-samples 1 or more. A value outside
 // ends run with status 2, nothing on stdout, and on stderr the flag
 // package's form of a bad value, then the usage. The flag package checks
-// only that a number is one: -alpha 5 called every difference significant,
-// a negative threshold failed results that did not move, and -min-samples 0
-// judged results of one value. The ends of each range pass.
+// only that a number is one: -alpha 5 would call every difference
+// significant, a negative threshold fail results that did not move, and
+// -min-samples 0 judge results of one value. The ends of each range pass.
 func TestRunRefusesFlagsOutOfRange(t *testing.T) {
 	base := writeInput(t, t.TempDir(), "base.txt", bench("Get", series(1000, 8), ""))
 	for _, tc := range []struct {
@@ -567,10 +567,10 @@ func TestRunRefusesFlagsOutOfRange(t *testing.T) {
 }
 
 // TestIgnoredMedianLeavesTheTimeToTheMean checks that a benchmark reporting
-// p50-ms is judged on its mean when -ignore lists p50-ms (review C35): its
-// sec/op row is back, a slowdown in it is a regression, and the geometric
-// mean counts it. timedByMedian used to drop the sec/op row although the
-// p50-ms row it gave way to was ignored, which left the benchmark with no
+// p50-ms is judged on its mean when -ignore lists p50-ms: it has its
+// sec/op row, a slowdown in it is a regression, and the geometric
+// mean counts it. Were timedByMedian to drop the sec/op row although the
+// p50-ms row it gives way to is ignored, the benchmark would have no
 // time row at all, so no slowdown of it could fail the gate.
 func TestIgnoredMedianLeavesTheTimeToTheMean(t *testing.T) {
 	base := mustLoad(t, map[string]string{"m/bench": bench("Put", series(1000, 8), "\t 1.00 p50-ms")})

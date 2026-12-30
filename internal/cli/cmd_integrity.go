@@ -40,14 +40,13 @@ type integrityFlags struct {
 //
 // Errors: those of integrityFlags.check, before the repository is touched;
 // integrityapp.ErrBaseCommitNotFound, wrapped, for a --since commit that
-// does not resolve, exit 2; those of integrityFlags.verdict, after the
-// report is printed; the other errors of the verify, exit 1. Issues alone
-// are no error.
+// does not resolve; those of integrityFlags.verdict, after the report is
+// printed; the other errors of the verify. Issues alone are no error.
 // Concurrency: see RootOptions; the verify runs its own workers, which have
 // ended when it returns.
 //
-// Time: O(i) | Space: O(i) for the command, where i is the number of issues,
-// plus the verify.
+// Time: O(1) | Space: O(1) to build. RunE: O(i) | O(i), where i is the number
+// of issues, plus the verify.
 func newIntegrityVerifyCmd(opts *RootOptions) *cobra.Command {
 	var f integrityFlags
 	cmd := &cobra.Command{
@@ -134,7 +133,8 @@ func (f *integrityFlags) verdict(result integrityapp.VerifyResult) error {
 //
 // Invariants: Issues is absent when there is none; the scope fields are set
 // only by --incremental and --since, and the ref fields only by
-// --incremental, so the default (full) output keeps its historical shape.
+// --incremental, so the default (full) output is the counts and the issues
+// alone, the shape its clients read.
 type integrityOutput struct {
 	Streams     int           `json:"streams"`
 	Valid       int           `json:"valid"`
@@ -200,6 +200,8 @@ func toIntegrityOutput(result integrityapp.VerifyResult) integrityOutput {
 // --since, the line Mode with the commit the changes were computed from (all
 // streams on a first incremental run), and for --incremental the line
 // Verified with the ref and whether it advanced. A full verify adds nothing.
+//
+// Time: O(1) | Space: O(1), plus at most two writes.
 func (w *lineWriter) integrityScope(result integrityapp.VerifyResult) {
 	if result.Mode != integrityapp.ModeIncremental && result.Mode != integrityapp.ModeSince {
 		return

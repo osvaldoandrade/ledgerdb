@@ -510,9 +510,9 @@ func TestNewWithAnUnusableManifest(t *testing.T) {
 // exist" (go-git's ErrRepositoryNotExists) for documents, sync, fetch, push
 // and index sync, and "... is not a git repository" for Doctor and Maintain.
 //
-// Callers see these texts. Errors are classified by the layer that owns them
-// (docs/refactor/PLAN.md, section 4), so an adapter error may come to match
-// a domain error too: the text and the errors.Is identity must stay.
+// Callers see these texts. Errors are classified by the layer that owns
+// them, so an adapter error may come to match a domain error too: the text
+// and the errors.Is identity must stay.
 func TestClientOnAPathThatIsNotARepository(t *testing.T) {
 	ctx := context.Background()
 	missing := filepath.Join(t.TempDir(), "nothing")

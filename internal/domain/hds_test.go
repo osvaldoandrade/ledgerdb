@@ -26,7 +26,7 @@ func TestHDSHashMatchesSpecSeparator(t *testing.T) {
 
 // TestHDSPathBuildsExpectedLayout checks that HDSPath is the flat stream
 // path, documents/<collection>/DOC_<hash>, whatever the repository's layout.
-// No production code calls it, but it is exported, so its result stays.
+// No production code calls it: only tests do, and they pin its result.
 func TestHDSPathBuildsExpectedLayout(t *testing.T) {
 	collection := "users"
 	key := "user_123"

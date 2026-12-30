@@ -49,10 +49,11 @@ type CommitSource interface {
 	StateTxsSince(ctx context.Context, state State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error)
 }
 
-// IndexSpecReader loads the materialization specs for a collection from
-// the working tree of the repository it is bound to. Implementations should
-// return (nil, nil) when no spec is declared.
-type IndexSpecReader interface {
+// SpecReader loads the materialization specs for a collection from
+// the directory of the repository it is bound to, where they are files that
+// no commit holds. Implementations should return (nil, nil) when no spec is
+// declared.
+type SpecReader interface {
 	ReadCollectionIndexes(ctx context.Context, collection string) ([]domain.IndexSpec, error)
 }
 
@@ -157,5 +158,5 @@ type Options struct {
 	// IndexSpecs reads the secondary indexes a collection declares, which
 	// the sync materializes and whose duplicate keys it re-checks; nil
 	// emits no index and re-checks nothing.
-	IndexSpecs IndexSpecReader
+	IndexSpecs SpecReader
 }

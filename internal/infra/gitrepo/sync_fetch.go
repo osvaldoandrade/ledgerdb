@@ -17,14 +17,14 @@ import (
 // requireCommit reads the commit hash, which a fetch has just stored,
 // through repo.
 //
-// Errors: errStaleRepoView, with the read error as text, when it cannot.
+// Errors: errStaleRepoView, wrapping the read error, when it cannot.
 // Concurrency: the caller holds repo (acquireRepo).
 //
 // Time: O(1) | Space: O(1): one object read.
 func requireCommit(repo *git.Repository, hash plumbing.Hash) (*object.Commit, error) {
 	commit, err := repo.CommitObject(hash)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read fetched commit %s: %v", errStaleRepoView, hash, err)
+		return nil, fmt.Errorf("%w: read fetched commit %s: %w", errStaleRepoView, hash, err)
 	}
 	return commit, nil
 }
@@ -60,9 +60,8 @@ func readIntactMain(gitDir string) (plumbing.Hash, error) {
 // Guarantees: a collection of that kind local main already holds is no
 // reason to refuse: nothing would be brought in, and the repository keeps
 // syncing as it did.
-// Errors: "origin's main holds the collection <name>, which git takes for
-// its own directory: ..." wrapping domain.ErrInvalidCollectionName; those
-// of the reader.
+// Errors: domain.ErrInvalidCollectionName, wrapped, with the name of the
+// collection; those of the reader.
 // Concurrency: as trees, which belongs to the caller.
 //
 // Time: O(c) | Space: O(c), where c is the number of collections of
@@ -117,7 +116,9 @@ func refuseGitDirCollections(trees *treeReader, incoming, held plumbing.Hash) er
 // Why main is read before the lock: a fetch that brought nothing new leaves
 // main at tip, and then needs neither the lock nor the handle.
 //
-// Time: O(d) | Space: O(d), where d is the commits relateHistories walks.
+// Time: O(d + c) | Space: O(d + c), where d is the commits relateHistories
+// walks and c the collections of tip, which refuseGitDirCollections reads;
+// plus the wait for the lock and the handle (acquireRepo).
 func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plumbing.Hash) (bool, error) {
 	if current, err := readMain(objstore.ResolveGitDir(repoPath)); err == nil && current == tip {
 		return false, nil
@@ -176,7 +177,7 @@ func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plu
 // origin's: from the chain the lockstep walk read when it read one, from the
 // commit otherwise.
 //
-// Errors: "read local commit: ..." wrapping go-git's error.
+// Errors: go-git's, wrapped, when the commit has to be read and cannot be.
 // Concurrency: the caller holds repo.
 //
 // Time: O(1) | Space: O(1): one object read at most.

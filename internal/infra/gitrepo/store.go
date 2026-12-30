@@ -39,7 +39,7 @@ type Store struct {
 	options  StoreOptions
 	// durabilityErr is the error of domain.ParseDurability for the
 	// durability the root chose, when it is not one: every write of the
-	// store returns it, as each used to find it out for itself.
+	// store returns it.
 	durabilityErr error
 }
 
@@ -47,9 +47,9 @@ type Store struct {
 // store; reads ignore them.
 //
 // Why no history mode: a write carries the mode of the use case that built
-// it (chain.TxWrite.HistoryMode), and a sync the mode of its options
-// (domain.SyncOptions.HistoryMode), so a root cannot configure the store and
-// the use cases differently.
+// it (chain.TxWrite.HistoryMode), and the commits of a sync follow the mode
+// of the service that runs it (remote.NewService), so a root cannot
+// configure the store and the use cases differently.
 type StoreOptions struct {
 	// SignCommits makes every write create its commit with
 	// `git commit-tree -S`, signed with SignKey, or with the key git
@@ -69,15 +69,13 @@ type StoreOptions struct {
 // get a cache of its own.
 //
 // Requires: repoPath is the path the driver resolved (absolute and clean)
-// or, to let an operation fail as it always did, the blank path the user
-// gave; nothing here resolves or checks it.
+// or, to let an operation refuse it, the blank path the user gave; nothing
+// here resolves or checks it.
 // Guarantees: the durability is read once, here (domain.ParseDurability),
 // and the store keeps the level it names, DurabilityFull for the empty one.
 // A durability that does not exist is not refused here: the store keeps
 // the value as given, and its writes fail with the parser's error.
 // Concurrency: safe from any goroutine; it reads nothing of rt.
-//
-// Time: O(1) | Space: O(1).
 func (rt *Runtime) NewStore(repoPath string, options StoreOptions) *Store {
 	s := &Store{rt: rt, repoPath: repoPath, options: options}
 	if durability, err := domain.ParseDurability(string(options.Durability)); err != nil {
@@ -115,11 +113,10 @@ func (s *Store) Init(ctx context.Context) error {
 // Runtime.RestoreBundle share it, so that a restored repository is
 // configured as one `ledgerdb init` created.
 //
-// Errors: ctx.Err() before anything is created; "create repo dir: ..." when
-// a directory cannot be made; "repository already exists: ..." wrapping
-// git.ErrRepositoryAlreadyExists, which callers match, when repoPath already
-// holds a repository; "init git repo: ...", "set HEAD: ..." and the errors
-// of applyRepoDefaults otherwise, each wrapping its cause.
+// Errors: ctx.Err() before anything is created;
+// git.ErrRepositoryAlreadyExists, wrapped, which callers match, when
+// repoPath already holds a repository. Other errors name the failed step
+// and wrap its cause.
 // Concurrency: takes no lock, since no other operation can use a repository
 // that does not exist yet; two inits of one path race in go-git, and one of
 // them reports the repository as existing.
@@ -162,8 +159,7 @@ func initRepo(ctx context.Context, repoPath string) error {
 //     main can be audited and recovered.
 //
 // Guarantees: the keys already set are kept; go-git rewrites the whole file.
-// Errors: "read git config: ..." or "write git config: ...", wrapping
-// go-git's error.
+// Errors: go-git's error reading or writing the configuration, wrapped.
 // Concurrency: the caller makes sure no other process rewrites the
 // configuration at the same time: initRepo and Runtime.Clone run it on a
 // repository they have just created.
@@ -207,10 +203,10 @@ func (s *Store) LoadManifest(ctx context.Context) (domain.Manifest, error) {
 // Guarantees: db.yaml holds the bytes renderManifest gives, or keeps its old
 // content: a crash of the process during `init` or `migrate apply` cannot
 // tear the manifest of the repository, and a reader in another process
-// never reads half of it. Everything else is as the plain write it used to
-// be left it: a new file gets mode 0644, a file that exists keeps its mode,
-// and a symbolic link at db.yaml stays, the file it names being the one
-// written. A db.yaml that already holds these bytes is not written at all,
+// never reads half of it. Everything else is as a plain write leaves it: a
+// new file gets mode 0644, a file that exists keeps its mode, and a
+// symbolic link at db.yaml stays, the file it names being the one written.
+// A db.yaml that already holds these bytes is not written at all,
 // at any durability, and keeps its modification time, which nothing reads.
 // Durability (Runtime.persistConfig; the empty level is full):
 //   - full: once WriteManifest returns nil the manifest survives a power
@@ -223,15 +219,14 @@ func (s *Store) LoadManifest(ctx context.Context) (domain.Manifest, error) {
 //
 // What it does not cover: the repository `init` created just before (HEAD,
 // the git configuration, the directory itself) is written by go-git, which
-// flushes nothing, as before.
+// flushes nothing.
 // Errors: ctx.Err() before anything is written; the error of
 // domain.ParseDurability, wrapping domain.ErrInvalidDurability, for a
 // durability that does not exist, with nothing written, as a document write
-// answers it; "write manifest: ..." wrapping the error of the file system,
-// which names db.yaml ("write manifest: open <path>: permission denied" for
-// a file the process may not write, with nothing written) or, when the
-// directory could not be flushed under full durability, the directory: the
-// file is in place then, and its durability unknown.
+// answers it; the error of the file system, wrapped, which names db.yaml (a
+// file the process may not write is refused with nothing written) or, when
+// the directory could not be flushed under full durability, the directory:
+// the file is in place then, and its durability unknown.
 // Concurrency: takes no lock; writers race and the last rename wins, whole.
 //
 // Time: O(m) | Space: O(m), where m is the size of the manifest.

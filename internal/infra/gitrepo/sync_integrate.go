@@ -20,7 +20,8 @@ import (
 // origin's main: remoteapp.Integration, made by Store.Integrate. It rewrites
 // local commits on top of the remote tip, keeping their tree edits (tx
 // blobs and stream subtrees are reused by hash, so tx bytes and
-// per-document hash chains are unchanged), their author and their message.
+// per-document hash chains are unchanged), their author and their message;
+// commitReplayed says what a signed rewrite does not keep.
 //
 // Invariants: local is local main as read under the repository lock, and
 // only MoveMain moves it; tip is the last commit written (remote before the
@@ -55,8 +56,6 @@ type integration struct {
 
 // Local implements remoteapp.Integration: local main as the integration
 // read it, "" when the branch does not exist.
-//
-// Time: O(1) | Space: O(1): one 40-byte string.
 func (in *integration) Local() string { return hashString(in.local) }
 
 // Relate implements remoteapp.Integration: how local main stands to
@@ -74,7 +73,9 @@ func (in *integration) Local() string { return hashString(in.local) }
 // domain.ErrInvalidCollectionName, wrapped.
 // Concurrency: as integration.
 //
-// Time: O(d) | Space: O(d), where d is the commits relateHistories walks.
+// Time: O(d + c) | Space: O(d + c), where d is the commits relateHistories
+// walks and c the collections of origin's main, which
+// refuseGitDirCollections reads when that main is about to enter local main.
 func (in *integration) Relate(ctx context.Context) (remoteapp.Relation, error) {
 	if !in.related {
 		if err := in.relate(ctx); err != nil {
@@ -96,7 +97,7 @@ func (in *integration) Relate(ctx context.Context) (remoteapp.Relation, error) {
 //
 // Errors: as Relate.
 //
-// Time: O(d) | Space: O(d), as Relate.
+// Time: see Relate.
 func (in *integration) relate(ctx context.Context) error {
 	held := plumbing.ZeroHash
 	switch {
@@ -145,12 +146,11 @@ func (in *integration) relate(ctx context.Context) error {
 // store says: the pack a fetch brought is on the device already (the
 // fetch of package remote flushed it), so the ref that names it is made as
 // durable; what a replay wrote follows the durability of the write it is.
-// A durability that does not parse counts as full, which is how every sync
-// flushed before it read the durability at all.
+// A durability that does not parse counts as full.
 //
 // Time: O(o + p) | Space: O(o), where o is the objects the replay wrote and
 // p the size of packed-refs, which the swap reads when main is not a loose
-// file.
+// file; plus Relate's.
 func (in *integration) MoveMain(ctx context.Context) (string, error) {
 	if _, err := in.Relate(ctx); err != nil {
 		return "", err
@@ -209,8 +209,8 @@ func (rt *Runtime) moveMain(gitDir string, move objstore.RefUpdate) error {
 // repeated failing syncs do not pile up refs; a name another sync took in
 // the same nanosecond gets a suffix, -1 to -99. It does not consult ctx.
 //
-// Errors: "save conflicts ref: ..." wrapping the ref update's error; "save
-// conflicts ref: no free ref name" when all hundred names are taken.
+// Errors: the ref update's, wrapped; one with no sentinel when all hundred
+// names are taken.
 // Concurrency: each name is created by a create-only compare-and-swap, so
 // two syncs never share one.
 //

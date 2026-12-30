@@ -40,15 +40,14 @@ type ManifestRepairer interface {
 // (writeRepairManifestResult).
 //
 // Errors: a validation error (exit 2) for a --layout or --history-mode that
-// does not exist, before the repository is read; repoapp.ErrRepairNeedsFormat,
-// exit 2, and repoapp.ErrRepairNeedsForce, exit 4, each with the flags that
-// would resolve it appended to the message (repairManifestError);
-// domain.ErrRepoPathRequired for a blank --repo, exit 2; the store's
-// errors, exit 1.
+// does not exist, before the repository is read; repoapp.ErrRepairNeedsFormat
+// and repoapp.ErrRepairNeedsForce, each with the flags that would resolve it
+// appended to the message (repairManifestError); domain.ErrRepoPathRequired
+// for a blank --repo; the store's errors.
 // Concurrency: see RootOptions.
 //
-// Time: O(w) | Space: O(w) for the command, where w is the number of
-// warnings, plus the repair.
+// Time: O(1) | Space: O(1) to build. RunE: O(w) | O(w), where w is the number
+// of warnings, plus the repair.
 func newRepairManifestCmd(opts *RootOptions) *cobra.Command {
 	var f struct {
 		layout, historyMode string
@@ -95,10 +94,10 @@ written with --force; when collections disagree on the format, pass both
 }
 
 // repairManifestError adds the flags that resolve them to the two refusals
-// of the repair, which errorClasses classifies: repoapp.ErrRepairNeedsFormat,
-// a validation error (exit 2), asks for --layout and --history-mode (plus
-// --force), and repoapp.ErrRepairNeedsForce, a conflict (exit 4), for
-// --force. Any other error is returned as it is.
+// of the repair, which errorClasses classifies: repoapp.ErrRepairNeedsFormat
+// asks for --layout and --history-mode (plus --force), and
+// repoapp.ErrRepairNeedsForce for --force. Any other error is returned as it
+// is.
 //
 // Guarantees: the message is err's text followed by the remedy, and the
 // ExitError keeps err as its cause.
@@ -174,9 +173,8 @@ func toRepairManifestFields(manifest domain.Manifest) repairManifestFields {
 }
 
 // writeRepairManifestResult prints the outcome of a repair on the stdout of
-// cmd: repairManifestOutput with asJSON, else the lines Manifest (the action
-// and the path), Stream Layout, History Mode and Detected, then one Warning
-// line per contradiction accepted.
+// cmd: repairManifestOutput with asJSON, else one "key: value" line per fact,
+// then one Warning line per contradiction accepted.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.

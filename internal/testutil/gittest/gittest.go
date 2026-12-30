@@ -5,9 +5,6 @@
 // of the flush primitives of a write, and the shell scripts that stand for
 // the git binary.
 //
-// The adapter was one package, and when it was split into five each kept a
-// copy of the helpers its tests needed. They live here once.
-//
 // It exists for tests only (see package testutil). It imports go-git, the
 // standard library and nothing of the adapter: the tests of those packages
 // live inside them, so a helper that named one of their types (the flush
@@ -59,8 +56,8 @@ func HashOf(n int) plumbing.Hash {
 // whose names match pattern, a filepath.Match pattern such as "pack-*.pack"
 // or "tmp_*". It fails tb on a malformed pattern.
 //
-// Time: O(e) | Space: O(m), where e is the number of entries in objects/pack
-// and m the number that match.
+// Time: O(e·log e) | Space: O(e), where e is the number of entries in
+// objects/pack, whose names filepath.Glob reads and sorts.
 func PackFilesIn(tb testing.TB, gitDir, pattern string) []string {
 	tb.Helper()
 	matches, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", pattern))
@@ -75,8 +72,9 @@ func PackFilesIn(tb testing.TB, gitDir, pattern string) []string {
 // temporary pack files (objects/pack/tmp_*). A write that ended, well or
 // not, leaves none.
 //
-// Time: O(e) | Space: O(m), where e is the number of entries of objects/ and
-// its subdirectories and m the number of temporary files.
+// Time: O(e·log e) | Space: O(e), where e is the number of entries of
+// objects/ and its subdirectories, whose names filepath.Glob reads and
+// sorts.
 func StagedTempFiles(tb testing.TB, gitDir string) []string {
 	tb.Helper()
 	loose, err := filepath.Glob(filepath.Join(gitDir, "objects", "*", "tmp_obj_*"))
@@ -128,8 +126,9 @@ func (c *SyncCounter) Writeout(*os.File) error { c.Writeouts.Add(1); return nil 
 // Barrier counts one barrier and records what it finds on disk: a published
 // pack in PackDir, a 40-hex value in LockPath.
 //
-// Time: O(e) | Space: O(e), where e is the number of entries of PackDir;
-// O(1) when neither path is set.
+// Time: O(e·log e) | Space: O(e), where e is the number of entries of
+// PackDir, whose names filepath.Glob reads and sorts; O(1) when neither path
+// is set.
 func (c *SyncCounter) Barrier(string) error {
 	c.Barriers.Add(1)
 	if c.PackDir != "" {
@@ -153,6 +152,8 @@ func (c *SyncCounter) External(string) error { c.Externals.Add(1); return nil }
 
 // FullDir counts one full flush and records whether LockPath was gone, that
 // is, whether the ref had already moved.
+//
+// Time: O(1), plus one stat system call when LockPath is set | Space: O(1).
 func (c *SyncCounter) FullDir(string) error {
 	c.FullDirs.Add(1)
 	if c.LockPath != "" {
@@ -206,7 +207,8 @@ func FakeGit(tb testing.TB, body string) (bin, record string) {
 // under test turns prompts off and what it handed git. It skips tb on
 // Windows.
 //
-// Time: O(1) | Space: O(1): one script written.
+// Time: O(n) | Space: O(n), where n is the length of stdout and stderr: one
+// script written.
 func ReplyingGit(tb testing.TB, stdout, stderr string, exitCode int) (bin, record string) {
 	tb.Helper()
 	return fakeGitScript(tb, "record", func(record string) string {

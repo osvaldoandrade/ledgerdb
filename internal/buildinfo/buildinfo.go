@@ -43,13 +43,13 @@ var (
 // Info is the resolved build metadata.
 //
 // Invariants: Version is never empty once Get returned it; Commit and Date
-// may be. The JSON tags name the keys `ledgerdb version --json` prints,
-// though the CLI encodes a value of its own.
+// may be. It has no JSON form of its own: `ledgerdb version --json` encodes
+// the CLI's struct, converted from it.
 // Concurrency: a plain value; every copy is independent.
 type Info struct {
-	Version string `json:"version"`
-	Commit  string `json:"commit,omitempty"`
-	Date    string `json:"date,omitempty"`
+	Version string
+	Commit  string
+	Date    string
 }
 
 // Get returns the best known build metadata, field by field: the value the
@@ -118,7 +118,7 @@ var toolchain = sync.OnceValue(func() Info {
 //
 // Concurrency: safe from any goroutine.
 //
-// Time: O(1), and O(s) on the first call | Space: O(1), as Get.
+// Time: see Get.
 func ResolvedVersion() string {
 	return Get().Version
 }

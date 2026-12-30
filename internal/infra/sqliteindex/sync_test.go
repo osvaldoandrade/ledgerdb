@@ -199,7 +199,7 @@ func (l *testLedger) StateTxsSince(_ context.Context, state indexapp.State, limi
 	}
 }
 
-// ReadCollectionIndexes implements indexapp.IndexSpecReader.
+// ReadCollectionIndexes implements indexapp.SpecReader.
 func (l *testLedger) ReadCollectionIndexes(_ context.Context, collection string) ([]domain.IndexSpec, error) {
 	return l.specs[collection], nil
 }

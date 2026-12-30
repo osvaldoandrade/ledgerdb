@@ -17,19 +17,19 @@ type docRef struct {
 	layout     domain.StreamLayout
 }
 
-// locate checks the arguments that name a document, in this order: the
-// collection (trimmed, then domain.CheckCollectionName, the name rule the
-// collection use cases share: required, then a valid name), the document id
-// (trimmed; required), check, then repoPath, the repository path the
-// service is bound to. check is the use case's own check, already evaluated: a
-// missing payload or tx reference, nil when there is none. It returns the
-// document.
+// locate checks the arguments that name a document and returns the
+// document: the collection and the document id, trimmed; check, the use
+// case's own check, already evaluated (a missing payload or tx reference,
+// nil when there is none); and repoPath, the repository path the service is
+// bound to.
 //
 // Guarantees: no port is called, so a call with a mistake never reaches the
 // store.
-// Errors: domain.ErrCollectionRequired, domain.ErrInvalidCollectionName,
-// domain.ErrDocIDRequired, check itself, then domain.ErrRepoPathRequired for
-// a blank repoPath; the first that applies wins.
+// Errors, in this order, the first that applies winning:
+// domain.ErrCollectionRequired and domain.ErrInvalidCollectionName
+// (domain.CheckCollectionName, the name rule the collection use cases
+// share), domain.ErrDocIDRequired, check itself, then
+// domain.ErrRepoPathRequired for a blank repoPath.
 // Concurrency: no shared state; safe from any goroutine.
 // Why this order, and why check is a value: the order decides which error a
 // caller with several mistakes sees, and the characterization tests pin it
@@ -71,7 +71,8 @@ func (r docRef) stream() string { return domain.StreamPath(r.layout, r.collectio
 
 // state is the tree path of the document's state entry.
 //
-// Time: O(n) | Space: O(n), as stream.
+// Time: O(n) | Space: O(n), where n is the length of the collection and the
+// document id, as for stream.
 func (r docRef) state() string { return domain.StatePath(r.layout, r.collection, r.docID) }
 
 // required is the check of locate for the use cases that take a payload: a
@@ -265,7 +266,7 @@ func NewPutService(repoPath string, ports Ports, codecs chain.Codecs, layout dom
 // write that needs no document to be there, so it is the one that could
 // store a document under ".git"; the store then cannot read the document
 // back (see domain.IsGitDirName), and a get, a log, a patch, a delete and a
-// revert of it answer domain.ErrDocNotFound, as they always did.
+// revert of it answer domain.ErrDocNotFound.
 //
 // Time: O(n log n) | Space: O(n), plus the store's two calls and the
 // validator, where n is the size of the arguments, the payload's dominating

@@ -248,7 +248,7 @@ func (r report) regressions() []row {
 // failed reports whether the comparison fails the gate: a regression, or a
 // geometric mean grown past its limit.
 //
-// Time: O(r) | Space: O(g), those of regressions.
+// Time: see regressions.
 func (r report) failed() bool {
 	return r.geoRegressed || len(r.regressions()) > 0
 }
@@ -309,7 +309,7 @@ func timedByMedian(base, head *results, ignore map[string]bool) map[key]bool {
 // Guarantees: neither input is modified, and the report keeps their order.
 // Concurrency: only reads base and head; safe to call concurrently.
 //
-// Time: O(k·j + k² + k_b²) | Space: O(k + s), where k and k_b are the
+// Time: O(k·j + k² + k_b²) | Space: O(k + k_b + s), where k and k_b are the
 // numbers of keys of the head and of the base, s the most values a key has
 // on one side and j the cost of judge for s values; the squares are
 // appendOneSided's scans, over the few entries measured on one side only.

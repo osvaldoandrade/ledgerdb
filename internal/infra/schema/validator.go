@@ -10,9 +10,8 @@ import (
 
 // resourceName is the name every schema is compiled under. The library
 // resolves it against the working directory of the process into a file URL,
-// file://<working directory>/schema.json, which is the base of a relative
-// "$ref" and the location a compile error names, though no such file
-// exists. Kept for compatibility (see the package comment).
+// file://<working directory>/schema.json, though no such file exists; the
+// package comment says what follows from it, and why it stays.
 const resourceName = "schema.json"
 
 // JSONSchemaValidator implements collection.SchemaValidator: it checks that
@@ -31,11 +30,10 @@ type JSONSchemaValidator struct{}
 // can compile.
 //
 // Errors: ctx.Err() as it is when ctx has already ended, before anything is
-// compiled; otherwise compile's errors, "load schema: ..." or "compile
-// schema: ...".
+// compiled; otherwise compile's errors.
 // Concurrency: safe from any goroutine.
 //
-// Time: O(n) | Space: O(n), as compile.
+// Time: see compile.
 func (JSONSchemaValidator) Validate(ctx context.Context, schema []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -49,11 +47,11 @@ func (JSONSchemaValidator) Validate(ctx context.Context, schema []byte) error {
 // validators compile through it, so a schema `collection apply` accepts is
 // one document validation can use.
 //
-// Errors: "load schema: <cause>" when raw is not exactly one JSON value;
-// "compile schema: <cause>" when it is not a schema the library accepts or
-// a reference cannot be loaded. The library's error is wrapped (a
-// *jsonschema.SchemaError for a compile error, with the cause of a failed
-// load, fs.ErrNotExist or a jsonschema.LoaderNotFoundError, in its chain).
+// Errors: the library's error, wrapped behind the step that failed: loading,
+// when raw is not exactly one JSON value; compiling, when it is not a schema
+// the library accepts or a reference cannot be loaded (a
+// *jsonschema.SchemaError, with the cause of a failed load, fs.ErrNotExist
+// or a jsonschema.LoaderNotFoundError, in its chain).
 // Concurrency: safe from any goroutine; every call has a compiler of its
 // own.
 // Why no context: the library's compiler takes none and cannot be

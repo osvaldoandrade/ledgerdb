@@ -82,6 +82,9 @@ type printer struct {
 }
 
 // printf writes to p.w as fmt.Fprintf does, unless a write already failed.
+//
+// Time: O(n) | Space: O(n), where n is the size of the formatted text: one
+// write to p.w.
 func (p *printer) printf(format string, args ...any) {
 	if p.err == nil {
 		_, p.err = fmt.Fprintf(p.w, format, args...)
@@ -138,8 +141,9 @@ func writeText(w io.Writer, rep report, pol policy) error {
 // Errors: the first error of a write, as it is.
 // Concurrency: one goroutine.
 //
-// Time: O(R) | Space: O(r), where R is the size of the report and r the
-// number of rows, for the list of the significant ones.
+// Time: O(R) | Space: O(r + l), where R is the size of the report, r the
+// number of rows, for the list of the significant ones, and l the length of
+// the longer of the two lists joinKeys builds.
 func writeMarkdown(w io.Writer, rep report, pol policy, title, context string) error {
 	p := &printer{w: w}
 	status := "✅"

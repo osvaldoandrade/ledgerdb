@@ -14,8 +14,7 @@ const ManifestVersion = 2
 // Invariants: a manifest read from disk holds only the fields the file has;
 // WithDefaults completes it, and only then are its layout and history mode
 // the ones the repository uses. The git adapter renders db.yaml field by
-// field; no code encodes a Manifest as JSON, so the one json tag is
-// historical.
+// field; no code encodes a Manifest as JSON.
 // Concurrency: a plain value; copies share AppliedMigrations, which no
 // reader modifies.
 type Manifest struct {
@@ -24,7 +23,7 @@ type Manifest struct {
 	CreatedAt         time.Time
 	StreamLayout      StreamLayout
 	HistoryMode       HistoryMode
-	AppliedMigrations []string `json:"applied_migrations,omitempty"`
+	AppliedMigrations []string
 }
 
 // NewManifest returns the manifest `ledgerdb init` writes for a new

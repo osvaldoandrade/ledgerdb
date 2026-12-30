@@ -21,8 +21,8 @@ import (
 // maxCachedTreeEntries bounds the decoded trees a treeReader keeps, counted
 // in entries: about 8 MiB of trees. A replay of many commits over a flat
 // collection reads a new version of the collection's directory for every
-// commit, each as large as the collection; without a bound the cache held
-// all of them until the integration ended.
+// commit, each as large as the collection; without a bound the cache would
+// hold all of them until the integration ends.
 const maxCachedTreeEntries = 1 << 16
 
 // treeReader reads the trees, entries and files of the commits a replay
@@ -46,8 +46,6 @@ type treeReader struct {
 }
 
 // newTreeReader returns a reader of the objects of s with an empty cache.
-//
-// Time: O(1) | Space: O(1).
 func newTreeReader(s storer.EncodedObjectStorer) *treeReader {
 	return &treeReader{storer: s, trees: make(map[plumbing.Hash]*object.Tree)}
 }
@@ -56,7 +54,7 @@ func newTreeReader(s storer.EncodedObjectStorer) *treeReader {
 // is an empty tree: the parent tree of a commit without parent, and a
 // directory one side lacks.
 //
-// Errors: "read tree <hash>: ..." wrapping go-git's error.
+// Errors: go-git's, wrapped with the hash of the tree.
 //
 // Time: O(n) on the first read of a tree, O(1) while it is cached | Space:
 // O(n), where n is the number of entries of the tree.
@@ -128,8 +126,8 @@ func findEntry(tree *object.Tree, name string) (object.TreeEntry, bool) {
 //
 // Errors: those of tree.
 //
-// Time: O(s) | Space: O(1), where s is the entries of the directories along
-// p.
+// Time: O(s) | Space: O(s), where s is the entries of the directories along
+// p: the ones not cached yet are decoded, and kept (tree).
 func (r *treeReader) entry(root plumbing.Hash, p string) (object.TreeEntry, bool, error) {
 	for current := root; ; {
 		name, rest, more := strings.Cut(p, "/")
@@ -179,8 +177,8 @@ type versionEntry struct {
 // Requires: paths and n are unitPaths' for one unit.
 // Errors: those of entry.
 //
-// Time: O(s) | Space: O(1), where s is the entries of the directories along
-// the paths.
+// Time: O(s) | Space: O(s), where s is the entries of the directories along
+// the paths (see entry).
 func (r *treeReader) version(root plumbing.Hash, paths [2]string, n int) (unitVersion, error) {
 	var version unitVersion
 	for i, p := range paths[:n] {
@@ -198,12 +196,12 @@ func (r *treeReader) version(root plumbing.Hash, paths [2]string, n int) (unitVe
 // file returns the content of the blob at the path p below root. ok is false
 // when there is no file there: nothing, or a directory.
 //
-// Errors: those of entry; "read <path>: ..." wrapping go-git's error when
-// the blob cannot be read, or holds fewer bytes than it declares
-// (blobBytes, the one read of a blob's content).
+// Errors: those of entry; go-git's, wrapped with p, when the blob cannot be
+// read, or holds fewer bytes than it declares (blobBytes, the one read of a
+// blob's content).
 //
-// Time: O(s + b) | Space: O(b), where s is the entries of the directories
-// along p and b the size of the blob.
+// Time: O(s + b) | Space: O(s + b), where s is the entries of the
+// directories along p (see entry) and b the size of the blob.
 func (r *treeReader) file(root plumbing.Hash, p string) ([]byte, bool, error) {
 	entry, ok, err := r.entry(root, p)
 	if err != nil || !ok || entry.Mode == filemode.Dir {
@@ -224,11 +222,11 @@ func (r *treeReader) file(root plumbing.Hash, p string) ([]byte, bool, error) {
 // or of a state entry below root: its tree path and its bytes, undecoded.
 // ok is false when there is no HEAD, or an empty one.
 //
-// Errors: those of file; "stream tx missing at <path>" when HEAD names a
-// file that does not exist.
+// Errors: those of file; one with no sentinel, which names the path, when
+// HEAD names a file that does not exist.
 //
-// Time: O(s + x) | Space: O(x), where s is the entries of the directories
-// along the path and x the size of the transaction.
+// Time: O(s + x) | Space: O(s + x), where s is the entries of the
+// directories along the path (see entry) and x the size of the transaction.
 func (r *treeReader) headTx(root plumbing.Hash, dir string) (chain.TxBlob, bool, error) {
 	head, ok, err := r.file(root, dir+"/"+domain.StreamHeadFile)
 	if err != nil || !ok {
@@ -274,8 +272,6 @@ type unitCollector struct {
 }
 
 // add records unit unless a unit with its key is already there.
-//
-// Time: O(1) | Space: O(1) amortized.
 func (c *unitCollector) add(unit remoteapp.Unit) {
 	if _, ok := c.seen[unit.Key]; ok {
 		return
@@ -402,7 +398,7 @@ type recorder struct {
 
 // SetEncodedObject stores obj and records its hash.
 //
-// Errors: "write object: ..." wrapping go-git's error.
+// Errors: go-git's, wrapped.
 //
 // Time: O(b) | Space: O(1) amortized, where b is the size of the object,
 // which go-git compresses into a loose object file.

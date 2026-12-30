@@ -3,6 +3,7 @@ package platform
 import (
 	"errors"
 	"os"
+	"syscall"
 	"time"
 )
 
@@ -47,6 +48,30 @@ var sharingRetryDelays = []time.Duration{
 // Windows only.
 func RetrySharing(op func() error) error {
 	return retryWhile(op, IsSharingViolation, sharingRetryDelays)
+}
+
+// heldOpen reports whether err is how the operating system goos refuses an
+// operation on a file that another handle keeps open (opened without
+// FILE_SHARE_DELETE, being renamed, or pending deletion): on Windows,
+// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32) and
+// ERROR_LOCK_VIOLATION (33), also wrapped as os.Rename wraps them; never
+// elsewhere, where these numbers mean something else and an open file
+// blocks no rename. It is the one statement of what RetrySharing tries
+// again: IsSharingViolation is heldOpen for Windows there, and false
+// everywhere else.
+//
+// Why access denied counts: Windows reports that way a file pending
+// deletion, a rename onto a file another handle has open, and the rename of
+// a directory with an open file below it; an operation that is really not
+// permitted fails the same way after the last attempt.
+// Why goos is an argument and the errors are numbers: the rule is then
+// compiled, and tested (TestHeldOpen), on every system, not only on the one
+// it is for.
+//
+// Time: O(d) | Space: O(1), where d is the depth of err's chain.
+func heldOpen(goos string, err error) bool {
+	var errno syscall.Errno
+	return goos == "windows" && errors.As(err, &errno) && (errno == 5 || errno == 32 || errno == 33)
 }
 
 // retryWhile runs op, and again after each of delays, in order, while op

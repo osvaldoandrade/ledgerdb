@@ -110,8 +110,7 @@ func TestApplySchemaArgumentChecks(t *testing.T) {
 }
 
 // TestApplySchemaRequiresSchemaPath checks that a blank schema path is
-// collectionapp.ErrSchemaPathRequired. It is TestServiceRequiresSchemaPath
-// of internal/app/collection, moved here with the check.
+// collectionapp.ErrSchemaPathRequired.
 func TestApplySchemaRequiresSchemaPath(t *testing.T) {
 	t.Parallel()
 	service := collectionapp.NewService("repo", &applyStore{}, collectionapp.Options{Validator: &applyValidator{}})

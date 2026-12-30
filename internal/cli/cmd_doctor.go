@@ -12,8 +12,8 @@ import (
 
 // The exit codes of a doctor report. They overlap the generic error codes on
 // purpose (the contract is "0 healthy, 1 warn, 2 critical"); a doctor that
-// cannot inspect the repository at all prints an error JSON on stderr
-// instead of a report.
+// cannot inspect the repository at all prints an error on stderr (JSON with
+// --json) instead of a report.
 const (
 	doctorExitWarn     = 1
 	doctorExitCritical = 2
@@ -35,7 +35,7 @@ type Diagnoser interface {
 // once the report is printed, which the executor turns into the exit code
 // without printing anything else; those of Diagnose when the repository
 // cannot be inspected at all (domain.ErrRepoPathRequired for a blank
-// --repo, exit 2; the inspector's, exit 1), with no report.
+// --repo; the inspector's), with no report.
 // Concurrency: see RootOptions.
 // Why its own pre-run (bind): doctor diagnoses a db.yaml that is damaged or
 // missing, so it resolves --repo but must not load the manifest as the
@@ -43,8 +43,8 @@ type Diagnoser interface {
 // Why the help text is built at run time: it prints the thresholds of the
 // doctor package, so they cannot drift apart.
 //
-// Time: O(k) | Space: O(k) for the command, where k is the number of checks
-// and lock files reported, plus the diagnosis.
+// Time: O(1) | Space: O(1) to build. RunE: O(k) | O(k), where k is the number
+// of checks and lock files reported, plus the diagnosis.
 func newDoctorCmd(opts *RootOptions) *cobra.Command {
 	var f doctorapp.Options
 	cmd := &cobra.Command{
@@ -259,9 +259,8 @@ func toDoctorOutput(report doctorapp.Report) doctorOutput {
 
 // writeDoctorReport prints report on the stdout of cmd: doctorOutput with
 // asJSON, else a status line with the repository and one line per check,
-// each status padded to eight columns and styled by its grade (wordStyles),
-// each message as the use case worded it, the hint of its remedy included
-// (doctorapp.Check.Remedy).
+// each status styled by its grade (wordStyles), each message as the use case
+// worded it, the hint of its remedy included (doctorapp.Check.Remedy).
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.

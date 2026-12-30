@@ -39,9 +39,9 @@ const (
 // reader, the schema validator of every write among them, and a crash of
 // the process find the old content or the new, never part of each, while a
 // file that exists keeps its mode and a symbolic link in its place stays,
-// as the plain write they used to be left them. The two files are not
-// replaced together: a crash between their renames leaves the new schema
-// with the old index list.
+// as a plain write leaves them. The two files are not replaced together: a
+// crash between their renames leaves the new schema with the old index
+// list.
 // A file that already holds the bytes to write is not written, at any
 // durability: applying the collection an application already has, as
 // clients do at every start, writes and flushes nothing, and when only one
@@ -60,12 +60,11 @@ const (
 //
 // Errors: ctx.Err() itself, before anything is touched; the error of
 // domain.ParseDurability, wrapping domain.ErrInvalidDurability, for a
-// durability that does not exist, as a document write answers it; "create
-// collection dir: ", "encode indexes: ", "write schema: ", "write indexes: "
-// and "remove indexes: ", each with its cause; "sync collection dir: " when
-// the directory could not be flushed under full durability: the files are
-// in place then, and their durability unknown. A file that cannot be
-// written fails the call before any of the two is replaced.
+// durability that does not exist, as a document write answers it. Other
+// errors name the failed step and wrap its cause; the step is the flush of
+// the collection's directory when that failed under full durability: the
+// files are in place then, and their durability unknown. A file that cannot
+// be written fails the call before any of the two is replaced.
 // Concurrency: no lock: writers of one collection race and, for each file,
 // the last rename wins, whole.
 //
@@ -148,8 +147,8 @@ func makeCollectionDir(dir string) ([]string, error) {
 // as a single-column index) and the current rich form ({name, fields[],
 // unique?}). Returns (nil, nil) if no indexes are defined.
 //
-// Errors: ctx.Err() itself; "read indexes: <cause>"; DecodeIndexesJSON's
-// ("decode indexes: <cause>", "index[<i>]: <cause>").
+// Errors: ctx.Err() itself; the error of reading the file, wrapped; those of
+// collection.DecodeIndexesJSON.
 //
 // Time: O(x) | Space: O(x), where x is the size of indexes.json.
 func (s *Store) ReadCollectionIndexes(ctx context.Context, collection string) ([]domain.IndexSpec, error) {
@@ -166,9 +165,8 @@ func (s *Store) ReadCollectionIndexes(ctx context.Context, collection string) ([
 	return collectionapp.DecodeIndexesJSON(data)
 }
 
-// policyWriteVerbs words a failed step of the policy's write as its writer
-// always did, by platform.WriteStep: "<verb> collection policy: <cause>".
-// Read-only.
+// policyWriteVerbs words a failed step of the policy's write, by
+// platform.WriteStep: "<verb> collection policy: <cause>". Read-only.
 var policyWriteVerbs = [...]string{
 	platform.WriteCreate: "write",
 	platform.WriteData:   "write",
@@ -192,22 +190,21 @@ var policyWriteVerbs = [...]string{
 //     power loss, as the schema and the indexes of the same `collection
 //     apply` do: the file is written out and ordered before its rename, and
 //     the device is flushed once, through the directory, after it
-//     (Runtime.persistConfig). One flush of the device, as before, when it
-//     was the file that was flushed and the rename that was not.
-//   - ordered and relaxed: as always at every level, the file is flushed to
-//     the device before the rename and the directory is not
-//     (Runtime.persistFile): after a power loss policy.json is the old
-//     policy or the new one, whole.
+//     (Runtime.persistConfig). One flush of the device, as at the other
+//     levels, where it is the file that is flushed and the rename that is
+//     not.
+//   - ordered and relaxed: the file is flushed to the device before the
+//     rename and the directory is not (Runtime.persistFile): after a power
+//     loss policy.json is the old policy or the new one, whole.
 //
 // Unlike the schema, a policy that does not change is written and flushed
-// again, as it always was.
+// again.
 // Errors: ctx.Err() itself, before anything is touched; the error of
 // domain.ParseDurability, wrapping domain.ErrInvalidDurability, for a
-// durability that does not exist; "create collection dir: ", "encode
-// collection policy: ", "write collection policy: ", "sync collection
-// policy: " (which under full durability may name the directory: the file
-// is in place then, and its durability unknown), "close collection policy: "
-// and "commit collection policy: ", each with its cause.
+// durability that does not exist. Other errors name the failed step
+// (policyWriteVerbs for those of the file) and wrap its cause; a failed
+// flush may, under full durability, name the directory: the file is in
+// place then, and its durability unknown.
 // Concurrency: no lock: writers race and the last rename wins, whole.
 //
 // Time: O(1) | Space: O(1): a policy has a bounded size.
@@ -243,8 +240,8 @@ func (s *Store) WriteCollectionPolicy(ctx context.Context, collection string, po
 // enforcement).
 //
 // Guarantees: unknown members of the file are ignored.
-// Errors: ctx.Err() itself; "read collection policy: <cause>"; "decode
-// collection policy <collection>: <cause>".
+// Errors: ctx.Err() itself. Other errors name the failed step and wrap its
+// cause.
 //
 // Time: O(p) | Space: O(p), where p is the size of policy.json.
 func (s *Store) ReadCollectionPolicy(ctx context.Context, collection string) (domain.CollectionPolicy, error) {
@@ -268,7 +265,7 @@ func (s *Store) ReadCollectionPolicy(ctx context.Context, collection string) (do
 // ReadCollectionSchema returns the JSON schema bytes of a collection of the
 // repository of s.
 //
-// Errors: ctx.Err() itself; "read collection schema: <cause>", wrapping
+// Errors: ctx.Err() itself; the error of reading the file, wrapped:
 // os.ErrNotExist for a collection without schema.json.
 //
 // Time: O(s) | Space: O(s), where s is the size of schema.json.

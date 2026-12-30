@@ -45,8 +45,8 @@ func NewService(repoPath string, reader BlobReader, codecs chain.Codecs) *Servic
 // abbreviated and SHA-256 ids are refused.
 // Errors: ErrHashRequired, ErrInvalidHash, then domain.ErrRepoPathRequired
 // for a blank bound path; the reader's error unchanged (ErrBlobNotFound
-// keeps its identity); a decoder error wrapped as "decode tx: <cause>". The
-// result is the zero value with any error.
+// keeps its identity); the decoder's error, wrapped, which names the failed
+// step. The result is the zero value with any error.
 // Concurrency: as safe as the ports; it keeps no state.
 //
 // Time: O(b) | Space: O(b), where b is the size of the blob.

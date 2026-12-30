@@ -94,8 +94,8 @@ func (s *Store) LoadHeadTx(ctx context.Context, streamPath string) (chain.TxBlob
 //
 // Errors: those of withMainTree (domain.ErrDocNotFound without main);
 // ctx.Err(), checked between files; domain.ErrDocNotFound, bare, when the
-// stream or its tx/ directory does not exist; "read stream tree: ..." or
-// "read tx tree: ..." wrapping go-git's error; the errors of readBlob.
+// stream or its tx/ directory does not exist. Other errors name the failed
+// step and wrap go-git's error.
 // Concurrency: holds the handle of the repository for the whole read.
 //
 // Time: O(p + T + X) | Space: O(T + X), where p is the cost of taking the
@@ -156,15 +156,14 @@ func (s *Store) LoadStreamTxs(ctx context.Context, streamPath string) ([]chain.T
 // blobs. The visiting order is documented on chain.StreamWalker; fn must not
 // call back into the store.
 //
-// Errors: ctx.Err(), checked before the read and before each blob; "invalid
-// walk start ..." for an opts.From that could leave tx/; the errors of
+// Errors: ctx.Err(), checked before the read and before each blob; one
+// without a sentinel for an opts.From that could leave tx/; the errors of
 // withMainTree (domain.ErrDocNotFound without main);
 // domain.ErrDocNotFound, bare, when the stream does not exist or, without
-// opts.From, its HEAD file is missing or blank; "read stream tree: ..." or
-// "read tx tree: ..." wrapping go-git's error; "stream tx missing at
-// <path>" when HEAD names a file that does not exist; the errors of readBlob;
-// fn's errors, as they are. A From that names no file visits nothing and
-// returns nil.
+// opts.From, its HEAD file is missing or blank; one without a sentinel when
+// HEAD names a file that does not exist; fn's errors, as they are. Other
+// errors name the failed step and wrap go-git's error. A From that names no
+// file visits nothing and returns nil.
 // Concurrency: holds the handle of the repository for the whole walk, fn's
 // calls included.
 //
@@ -245,8 +244,9 @@ func (s *Store) WalkStreamTxs(ctx context.Context, streamPath string, opts chain
 // come back as they are; a HEAD naming a file outside tx/ is read from the
 // stream's tree, and its name comes back empty.
 // Errors: domain.ErrDocNotFound, bare, when the HEAD file is missing or blank;
-// "stream tx missing at <path>" when the file it names does not exist; the
-// errors of resolveHead, readTreeFile and readBlob; fn's error, as it is.
+// one without a sentinel, which names the path, when the file it names does
+// not exist; the errors of resolveHead, readTreeFile and readBlob; fn's
+// error, as it is.
 // Requires: files is listTxFiles(streamTree); the caller holds the handle.
 //
 // Time: O(n + T + x) | Space: O(T + x), where n is len(files), T the size of
@@ -314,8 +314,6 @@ func txFileOf(name string) txFile {
 //
 // Guarantees: a strict weak order, so sort.Slice and sort.Search agree on
 // it.
-//
-// Time: O(l) | Space: O(1), where l is the length of the shorter name.
 func newerTxFile(a, b txFile) bool {
 	if a.numeric != b.numeric {
 		return a.numeric
@@ -329,7 +327,7 @@ func newerTxFile(a, b txFile) bool {
 // listTxFiles returns the stream's tx/ tree and its tx files, newest first.
 // A stream without tx/ yields a nil tree and no files.
 //
-// Errors: "read tx tree: ..." wrapping go-git's error.
+// Errors: go-git's error reading the tx/ tree, wrapped.
 // Requires: the caller holds the handle the tree was read through.
 //
 // Time: O(t + n·log n) | Space: O(n), where t is the size of the tx/ tree and
@@ -385,9 +383,8 @@ func isPlainTxName(name string) bool {
 // caller must hold the repository handle (acquireRepo) while it reads
 // through them.
 //
-// Errors: domain.ErrDocNotFound, bare, when main does not exist; "read main
-// ref: ...", "read main commit: ..." or "read main tree: ..." wrapping
-// go-git's error.
+// Errors: domain.ErrDocNotFound, bare, when main does not exist. Other
+// errors name the failed step and wrap go-git's error.
 //
 // Time: O(r + t) | Space: O(t), where r is the size of packed-refs, which
 // go-git reads when the loose ref is missing, and t the size of the root
@@ -413,7 +410,7 @@ func loadMain(repo *git.Repository) (*object.Commit, *object.Tree, error) {
 
 // readBlob returns the content of the blob entry names in tree.
 //
-// Errors: "read blob: ..." wrapping go-git's error.
+// Errors: go-git's error opening or reading the blob, wrapped.
 // Requires: the caller holds the handle the tree was read through.
 //
 // Time: O(x) | Space: O(x), where x is the size of the blob.

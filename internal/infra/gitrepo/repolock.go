@@ -8,9 +8,10 @@ import (
 )
 
 // LockRepoShared takes the repository lock of repoPath shared, as a writer
-// does: it is objstore.LockRepoShared, kept importable from this package
-// under its name for the code outside the adapter that takes the writers' lock
-// (the tests of the CLI hold it to keep maintenance waiting). The adapter
+// does: it is objstore.LockRepoShared under the name of this package. Only
+// tests call it: those of the CLI hold the writers' lock with it to keep
+// maintenance waiting (TestCharacterizationBusyRepository,
+// TestMaintenanceRunIgnoresBrokenManifestAndReportsBusy). The adapter
 // itself calls objstore.
 //
 // Errors, concurrency and cost: those of objstore.LockRepoShared.

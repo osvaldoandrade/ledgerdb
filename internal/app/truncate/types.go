@@ -4,7 +4,7 @@ import "errors"
 
 // The errors of the package a caller can match with errors.Is. The CLI maps
 // each one to an exit code (invalid input) and prints its text, so both are
-// behaviour; their names stay those they had in package dr.
+// behaviour.
 var (
 	// ErrTruncateThresholdRequired is returned when --before is empty.
 	ErrTruncateThresholdRequired = errors.New("truncate threshold is required (--before)")
@@ -13,13 +13,14 @@ var (
 	// --yes and outside of dry-run mode.
 	ErrTruncateConfirmation = errors.New("truncate records a plan and safety branches (no data is removed); pass --yes to confirm or --dry-run to preview")
 
-	// ErrInvalidThreshold is returned when --before cannot be parsed, and,
-	// as it always has been, for an invalid collection name.
+	// ErrInvalidThreshold is returned when --before cannot be parsed, and
+	// also for an invalid collection name
+	// (TestTruncatePlansOneCollectionInPathOrder pins it).
 	ErrInvalidThreshold = errors.New("invalid truncate threshold")
 )
 
 // TruncateOptions controls history truncation.
-type TruncateOptions struct {
+type TruncateOptions struct { //nolint:revive // the name repeats the package's, and TestCharTruncateDataTypeShapes pins it
 	// Before is the threshold (--before): a Unix time in seconds,
 	// milliseconds, microseconds or nanoseconds, told apart by magnitude, an
 	// RFC 3339 time or date, or a transaction id.
@@ -35,7 +36,7 @@ type TruncateOptions struct {
 // TruncatePlan describes what a history truncation would do. Truncate
 // records its threshold, its collection and its totals (see
 // TruncateExecution); no transaction is removed.
-type TruncatePlan struct {
+type TruncatePlan struct { //nolint:revive // the name repeats the package's, and TestCharTruncateDataTypeShapes pins it
 	// ThresholdTimestamp is the threshold in Unix nanoseconds, zero when it
 	// is a transaction id.
 	ThresholdTimestamp int64
@@ -48,7 +49,7 @@ type TruncatePlan struct {
 }
 
 // TruncateStreamPlan describes the action for a single stream.
-type TruncateStreamPlan struct {
+type TruncateStreamPlan struct { //nolint:revive // the name repeats the package's, and TestCharTruncateDataTypeShapes pins it
 	// StreamPath is the path of the stream.
 	StreamPath string
 	// KeptTx counts the transactions kept: from the oldest one at or after
@@ -70,7 +71,7 @@ type TruncateStreamPlan struct {
 // themselves are not listed there: an operator or a future compaction that
 // acts on the plan computes them again from the parent of the commit and
 // the threshold.
-type TruncateExecution struct {
+type TruncateExecution struct { //nolint:revive // the name repeats the package's, and TestCharTruncateDataTypeShapes pins it
 	// BackupBranch is the full name of the safety branch, e.g.
 	// refs/heads/ledgerdb-backup-pretruncate-<utc>.
 	BackupBranch string
@@ -82,8 +83,10 @@ type TruncateExecution struct {
 	PlanCommit string
 }
 
-// TruncateResult is what Service.Truncate returns to the CLI.
-type TruncateResult struct {
+// TruncateResult is what Service.Truncate returns to the CLI. No encoder
+// reads its JSON tags (the CLI encodes a struct of its own):
+// TestCharTruncateDataTypeShapes pins them.
+type TruncateResult struct { //nolint:revive // the name repeats the package's, and TestCharTruncateDataTypeShapes pins it
 	// Plan is the plan, recorded unless DryRun.
 	Plan TruncatePlan `json:"plan"`
 	// Execution says where the plan was recorded; nil in a dry run.

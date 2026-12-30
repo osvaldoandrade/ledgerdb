@@ -8,9 +8,7 @@
 //
 // Invariants: it reads the plan and nothing else; the query is never run,
 // and the sidecar is neither created nor written (the port guarantees it).
-// Errors: ErrQueryRequired for a blank query; the explainer's errors as they
-// are, among them domain.ErrInvalidSQL, wrapped, for SQL the sidecar cannot
-// run.
+// Errors: those of ExplainService.Explain, the Explainer's among them.
 // Concurrency: an ExplainService holds only its port; it is safe for
 // concurrent use when the port is.
 package query
@@ -22,8 +20,8 @@ import (
 )
 
 // ErrQueryRequired reports a blank query. Explain returns it, itself, before
-// the sidecar is opened; the CLI reports it as a usage error, and prints its
-// text.
+// the sidecar is opened; the CLI reports it as invalid input (exit 2), and
+// prints its text.
 var ErrQueryRequired = errors.New("sql query is required")
 
 // PlanRow is one step of the plan SQLite chose for a query: the step's id,

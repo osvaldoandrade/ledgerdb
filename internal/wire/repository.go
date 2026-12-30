@@ -28,8 +28,6 @@ func (p *Process) LoadManifest(ctx context.Context, cfg cli.Config, given string
 // InitService implements cli.Repository: `ledgerdb init` of the repository
 // of cfg, on a store of cfg, which stamps db.yaml with the time of the clock
 // of the process.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) InitService(cfg cli.Config) cli.Initializer {
 	return repoapp.NewInitService(cfg.RepoPath, repoapp.InitPorts{Store: p.repo(cfg).Store, Clock: p.Codecs.Clock})
 }
@@ -37,16 +35,12 @@ func (p *Process) InitService(cfg cli.Config) cli.Initializer {
 // CloneService implements cli.Repository: `ledgerdb clone`, through the git
 // runtime of p, which clones into the path the command is given and resolves
 // it; the clone has no repository of cfg to work on.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) CloneService(cli.Config) cli.Cloner {
 	return repoapp.NewCloneService(p.Git)
 }
 
 // StatusService implements cli.Repository: `ledgerdb status` of the
 // repository of cfg, on a store of cfg.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) StatusService(cfg cli.Config) cli.StatusReader {
 	return repoapp.NewStatusService(cfg.RepoPath, p.repo(cfg).Store)
 }
@@ -55,8 +49,6 @@ func (p *Process) StatusService(cfg cli.Config) cli.StatusReader {
 // manifest` of the repository of cfg, on the manifest repair adapter of the
 // runtime of p (gitrepo.ManifestRepair), which samples its documents and
 // reads and replaces its db.yaml.
-//
-// Time: O(1) | Space: O(1): the repair and its store.
 func (p *Process) RepairManifestService(cfg cli.Config) cli.ManifestRepairer {
 	return repoapp.NewRepairManifestService(cfg.RepoPath, p.Git.NewManifestRepair(cfg.RepoPath))
 }

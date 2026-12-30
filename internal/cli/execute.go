@@ -4,7 +4,7 @@
 // command prints and the exit code it ends with.
 //
 // An invocation (Execute) builds a fresh command tree on the Deps it is
-// given, from the table of commands of newRootCmd. The pre-run of the root
+// given, from the table of commands of newTree. The pre-run of the root
 // configures logging, resolves --repo once into the Config of the tree and
 // loads the manifest of that repository into it; the command asks Deps for
 // its use case, bound to that repository and configured with that Config,
@@ -29,7 +29,7 @@
 // ExitConflict), the kinds, and the texts and JSON of every error.
 //
 // Concurrency: one Execute at a time per process: the invocation it runs
-// installs the default logger of the process, once (RootOptions.configure).
+// installs the default logger of the process, once (RootOptions.logging).
 // The invocations a command runs inside it (the requests of serve, the lines
 // of a REPL) get their logger and their streams explicitly, and touch
 // neither the default logger nor the standard streams of the process. A
@@ -101,12 +101,14 @@ type invocation struct {
 }
 
 // invocationResult describes how an invocation ended: its exit code and,
-// for serve, which decides from them whether the sidecar may be behind, the
-// command that ran and its repository.
+// for serve, which decides from them whether the sidecar may be behind,
+// whether the command that ran changes what an index reads, and its
+// repository.
 type invocationResult struct {
 	Code int // the exit code of the invocation
 	// Command is the path of the command that ran without the root name
-	// ("doc put"); empty when no subcommand was resolved.
+	// ("doc put"); empty when no subcommand was resolved. Only tests read
+	// it: TestRunInvocationReportsCommandAndRepo pins it.
 	Command string
 	// RepoFlag is the effective --repo value, as given (the last one), not
 	// resolved: serve compares it with its own repository (sameDir).

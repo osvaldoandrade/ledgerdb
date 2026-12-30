@@ -99,7 +99,7 @@ func TestStateTxsSinceATreeWithoutACommit(t *testing.T) {
 // BenchmarkStateTxsSinceFlat reads the whole state of a flat collection of
 // 4,000 documents in batches of 64, the read of a first index sync. It
 // times what the batches cost besides the transactions themselves: the walk
-// to where each one starts. Not in bench/gate.conf.
+// to where each one starts. bench/gate.conf runs it (10x).
 func BenchmarkStateTxsSinceFlat(b *testing.B) {
 	repo := newSynthRepo(b, domain.StreamLayoutFlat)
 	repo.commit(usersState(4000, func(i int) string { return fmt.Sprintf(`{"n":%d}`, i) }))

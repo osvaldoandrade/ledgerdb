@@ -22,8 +22,6 @@ type refChangedError struct{ err error }
 func (e refChangedError) Error() string { return e.err.Error() }
 
 // Unwrap exposes both causes to errors.Is and errors.As.
-//
-// Time: O(1) | Space: O(1): a slice of two.
 func (e refChangedError) Unwrap() []error { return []error{e.err, domain.ErrRefChanged} }
 
 // ErrRefChanged is the cause this package gives to the CAS failures it

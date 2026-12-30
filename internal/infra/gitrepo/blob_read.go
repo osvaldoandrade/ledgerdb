@@ -16,12 +16,11 @@ import (
 // Errors: ctx.Err() before anything is read; inspect.ErrInvalidHash when
 // objectHash is not 40 hex digits; the errors of acquireRepo;
 // inspect.ErrBlobNotFound when no blob of that id is stored (an object of
-// another type included); "read blob: ..." wrapping any other error.
+// another type included); any other error, wrapped.
 // Concurrency: holds the handle of the repository for the read.
 //
 // Time: O(p + b) | Space: O(b), where p is the cost of taking the handle
-// (see acquireRepo: one stat while objects/pack is quiet, its files listed
-// otherwise) and b the size of the blob.
+// (see acquireRepo) and b the size of the blob.
 func (s *Store) ReadBlob(ctx context.Context, objectHash string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

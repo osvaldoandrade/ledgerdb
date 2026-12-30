@@ -181,9 +181,8 @@ func parseManifest(data []byte) (domain.Manifest, error) {
 // ResolveManifest returns the manifest of the repository at repoPath and
 // where it came from. db.yaml is authoritative when present. When it is
 // missing (db.yaml is not versioned, so every git clone lacks it) the layout
-// and history mode are detected from the documents instead of assuming the
-// legacy flat layout, which used to hide every document of a sharded
-// repository.
+// and history mode are detected from the documents: assuming the flat
+// layout would hide every document of a sharded repository.
 //
 // It keeps apart the two spellings of the repository: repoPath, the path
 // the driver resolved, which format detection opens (through the handle of
@@ -199,9 +198,9 @@ func parseManifest(data []byte) (domain.Manifest, error) {
 // Requires: given names the directory repoPath names (repoPath is given
 // resolved), or is repoPath itself.
 // Errors: ReadManifestFile's; the first problem of a db.yaml that does not
-// read, followed by " (fix db.yaml or rewrite it with `ledgerdb --repo
-// <given> repair manifest`)"; inferManifest's. Each comes with a zero
-// manifest and no source.
+// read, wrapped, followed by the advice to fix the file or to rewrite it
+// with `ledgerdb repair manifest`, which quotes given; inferManifest's.
+// Each comes with a zero manifest and no source.
 // Concurrency: db.yaml is read without a lock; detection holds the handle of
 // repoPath.
 //
@@ -230,9 +229,9 @@ func (rt *Runtime) ResolveManifest(ctx context.Context, repoPath, given string) 
 // Requires: repoPath and given as in ResolveManifest.
 // Errors: one that wraps domain.ErrFormatAmbiguous, names given and says how
 // to write db.yaml with `ledgerdb --repo <given> repair manifest`, when
-// collections disagree; "detect stream format: <cause>" for any other
-// failure (the blank path among them: "open git repo: empty path"). A path
-// that is not a repository is not an error.
+// collections disagree; any other failure of the detection, wrapped (that
+// of the blank path among them). A path that is not a repository is not an
+// error.
 //
 // Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
 func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, error) {
@@ -289,8 +288,6 @@ type ManifestRepair struct {
 // NewManifestRepair returns the manifest repair adapter of rt for the
 // repository at repoPath, which shares the handle of the stores of rt bound
 // to the same path.
-//
-// Time: O(1) | Space: O(1).
 func (rt *Runtime) NewManifestRepair(repoPath string) *ManifestRepair {
 	return &ManifestRepair{rt: rt, repoPath: repoPath}
 }
@@ -365,8 +362,8 @@ func (m *ManifestRepair) ReplaceManifest(ctx context.Context, manifest domain.Ma
 // ReadManifestFile reads db.yaml leniently. A missing file is not an error
 // (Exists is false); only I/O failures are.
 //
-// Errors: "read manifest: <cause>", among them a db.yaml that is a
-// directory.
+// Errors: the error of reading the file, wrapped, that of a db.yaml that is
+// a directory among them.
 //
 // Time: O(m) | Space: O(m), where m is the size of db.yaml.
 func ReadManifestFile(path string) (ManifestFile, error) {
@@ -383,22 +380,22 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 
 // WriteManifestFile writes db.yaml atomically (temp file, fsync, rename), so
 // concurrent readers never observe a torn manifest. With replace false it
-// refuses to touch an existing db.yaml (the error wraps os.ErrExist). It is
-// the writer of the clone and of the repair, which put a new file in place;
-// init and the migrations write through Store.WriteManifest, which keeps
-// what the file there has.
+// refuses to touch an existing db.yaml (the error wraps os.ErrExist). Only
+// tests call it (TestCharacterizationManifestBytes pins its bytes): the
+// clone and the repair, which put a new file in place, call
+// writeManifestFile with the flushes of their runtime; init and the
+// migrations write through Store.WriteManifest, which keeps what the file
+// there has.
 //
 // Guarantees: db.yaml holds renderManifest's bytes, with mode 0644, or keeps
 // its old content; the temp file (db.yaml.tmp-<random>) never stays behind;
 // the directory is not created, and its absence is an error wrapping
 // os.ErrNotExist; the file is flushed before the rename and the rename on a
-// best-effort basis after it, as always and at every durability, with the
-// primitives of the platform (platform.WriteFileAtomic). The check of
-// replace false is not atomic with the rename: a db.yaml created in between
-// is replaced.
-// Errors: "write manifest: <path of db.yaml>: file already exists", wrapping
-// os.ErrExist, when replace is false; "write manifest: <cause>" for every
-// other failure.
+// best-effort basis after it, at every durability, with the primitives of
+// the platform (platform.WriteFileAtomic). The check of replace false is
+// not atomic with the rename: a db.yaml created in between is replaced.
+// Errors: one that wraps os.ErrExist and names the path of db.yaml when
+// replace is false and the file exists; every other failure, wrapped.
 // Concurrency: no lock: writers race and the last rename wins, whole.
 //
 // Time: O(n) | Space: O(n), where n is the size of the manifest.

@@ -35,16 +35,16 @@ type DocPutter interface {
 // and prints the commit (writePutResult).
 //
 // Errors: a validation error (exit 2) for both or neither of --payload and
-// --file; the error of reading --file (exit 1); those of
-// docapp.PutService.Put: the validation sentinels of the collection, the id
-// and the payload (docapp.ErrInvalidJSON, docapp.ErrSchemaViolation), exit 2,
-// and domain.ErrHeadChanged (another writer moved the document first) or
-// domain.ErrRefChanged (main kept moving under the compare-and-swap), exit 4
-// and retryable; those of the automatic fetch and sync (runDocWrite).
+// --file; the error of reading --file; those of docapp.PutService.Put: the
+// validation sentinels of the collection, the id and the payload
+// (docapp.ErrInvalidJSON, docapp.ErrSchemaViolation), and
+// domain.ErrHeadChanged (another writer moved the document first) or
+// domain.ErrRefChanged (main kept moving under the compare-and-swap); those
+// of the automatic fetch and sync (runDocWrite).
 // Concurrency: see RootOptions.
 //
-// Time: O(d) | Space: O(d) for the command, where d is the size of the
-// document, plus the write and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(d) | O(d), where d is the size
+// of the document, plus the write and the sync.
 func newDocPutCmd(opts *RootOptions) *cobra.Command {
 	var f struct{ payload, file string }
 	cmd := &cobra.Command{
@@ -88,13 +88,13 @@ type DocGetter interface {
 // newDocGetCmd builds `doc get`, which prints the current version of a
 // document (writeGetResult).
 //
-// Errors: domain.ErrDocNotFound and docapp.ErrDocDeleted, exit 3; the
-// validation sentinels of the collection and the id, exit 2; the other
-// errors of docapp.GetService.Get, exit 1.
+// Errors: domain.ErrDocNotFound and docapp.ErrDocDeleted; the validation
+// sentinels of the collection and the id; the other errors of
+// docapp.GetService.Get.
 // Concurrency: see RootOptions.
 //
-// Time: O(s) | Space: O(s) for the command, where s is the size of the
-// document, plus the read.
+// Time: O(1) | Space: O(1) to build. RunE: O(s) | O(s), where s is the size
+// of the document, plus the read.
 func newDocGetCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <collection> <doc_id>",
@@ -126,16 +126,15 @@ type DocPatcher interface {
 // and prints the commit (writePutResult).
 //
 // Errors: a validation error (exit 2) for both or neither of --ops and --file;
-// the error of reading --file (exit 1); those of
-// docapp.PatchService.Patch: domain.ErrDocNotFound and docapp.ErrDocDeleted,
-// exit 3, before anything about the patch; docapp.ErrInvalidJSON,
-// docapp.ErrInvalidPatch and docapp.ErrSchemaViolation, exit 2;
-// domain.ErrHeadChanged or domain.ErrRefChanged, exit 4 and retryable;
+// the error of reading --file; those of docapp.PatchService.Patch:
+// domain.ErrDocNotFound and docapp.ErrDocDeleted, before anything about the
+// patch; docapp.ErrInvalidJSON, docapp.ErrInvalidPatch and
+// docapp.ErrSchemaViolation; domain.ErrHeadChanged or domain.ErrRefChanged;
 // those of the automatic fetch and sync.
 // Concurrency: see RootOptions.
 //
-// Time: O(p) | Space: O(p) for the command, where p is the size of the
-// patch, plus the write and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(p) | O(p), where p is the size
+// of the patch, plus the write and the sync.
 func newDocPatchCmd(opts *RootOptions) *cobra.Command {
 	var f struct{ ops, file string }
 	cmd := &cobra.Command{
@@ -177,13 +176,13 @@ type DocDeleter interface {
 // for a document, under auto-sync, and prints the commit (writePutResult).
 //
 // Errors: those of docapp.DeleteService.Delete: domain.ErrDocNotFound and
-// docapp.ErrDocDeleted (already deleted), exit 3; the validation sentinels
-// of the collection and the id, exit 2; domain.ErrHeadChanged or
-// domain.ErrRefChanged, exit 4 and retryable; those of the automatic fetch
-// and sync.
+// docapp.ErrDocDeleted (already deleted); the validation sentinels of the
+// collection and the id; domain.ErrHeadChanged or domain.ErrRefChanged;
+// those of the automatic fetch and sync.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1) for the command, plus the write and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the write and
+// the sync.
 func newDocDeleteCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "delete <collection> <doc_id>",
@@ -218,15 +217,16 @@ type DocReverter interface {
 //
 // Errors: those of docapp.RevertService.Revert: docapp.ErrTxReferenceRequired
 // and docapp.ErrTxReferenceAmbiguous (neither or both flags, or a tx id two
-// transactions carry), exit 2; domain.ErrDocNotFound, docapp.ErrTxNotFound
-// and docapp.ErrDocDeleted (a deleted document reverted to a tombstone),
-// exit 3; domain.ErrHeadChanged or domain.ErrRefChanged, exit 4 and
-// retryable; those of the automatic fetch and sync.
+// transactions carry); domain.ErrDocNotFound, docapp.ErrTxNotFound and
+// docapp.ErrDocDeleted (a deleted document reverted to a tombstone);
+// domain.ErrHeadChanged or domain.ErrRefChanged; those of the automatic
+// fetch and sync.
 // Concurrency: see RootOptions.
 // Why the flags write into docapp.RevertOptions: they are its fields, so
 // the command hands the options over as the flags left them.
 //
-// Time: O(1) | Space: O(1) for the command, plus the revert and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the revert and
+// the sync.
 func newDocRevertCmd(opts *RootOptions) *cobra.Command {
 	var f docapp.RevertOptions
 	cmd := &cobra.Command{
@@ -263,16 +263,16 @@ type DocLogger interface {
 // newDocLogCmd builds `doc log`, which prints one page of the transactions
 // of a document, newest first (writeLogPage).
 //
-// Errors: domain.ErrDocNotFound, exit 3; the validation sentinels of the
-// collection and the id, exit 2; a --cursor that is not one
-// (docapp.ErrInvalidCursor) exits 1, as the characterization pins; the other
-// errors of docapp.LogService.LogPaginated, exit 1.
+// Errors: domain.ErrDocNotFound; the validation sentinels of the collection
+// and the id; docapp.ErrInvalidCursor for a --cursor that is not one, which
+// is no validation error (see errorClasses); the other errors of
+// docapp.LogService.LogPaginated.
 // Concurrency: see RootOptions.
 // Why the flags write into docapp.LogOptions: as in newDocRevertCmd; a
 // --limit of zero or less asks for the default page size.
 //
-// Time: O(e) | Space: O(e) for the command, where e is the number of entries
-// of the page, plus the read.
+// Time: O(1) | Space: O(1) to build. RunE: O(e) | O(e), where e is the number
+// of entries of the page, plus the read.
 func newDocLogCmd(opts *RootOptions) *cobra.Command {
 	var f docapp.LogOptions
 	cmd := &cobra.Command{
@@ -334,12 +334,12 @@ type logEntryOutput struct {
 }
 
 // writePutResult prints the outcome of a write of a document on the stdout
-// of cmd: putOutput with asJSON, else the lines Commit, Tx Hash and Tx ID.
+// of cmd: putOutput with asJSON, else one "key: value" line per field.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1), plus the writes.
 func writePutResult(cmd *cobra.Command, result chain.PutResult, asJSON bool) error {
 	out := cmd.OutOrStdout()
 	if asJSON {
@@ -380,9 +380,8 @@ func writeGetResult(cmd *cobra.Command, result docapp.GetResult, asJSON bool) er
 }
 
 // writeLogPage prints a page of `doc log` on the stdout of cmd: logOutput
-// with asJSON, else one line per entry, "<tx_hash> <tx_id> <parent_hash>
-// <timestamp> <op>" with the operation styled (colorOp), and a last line
-// "next-cursor: <cursor>" when the history goes on.
+// with asJSON, else one line per entry, the operation styled (colorOp), and
+// a last line with the next cursor when the history goes on.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
@@ -417,8 +416,8 @@ func writeLogPage(cmd *cobra.Command, page docapp.LogPage, asJSON bool) error {
 // Guarantees: the input is returned as given, unparsed; the use case checks
 // that it is JSON.
 // Errors: a validation error (exit 2), like a missing required flag, when
-// both or neither are given; "read <label> file: " with the cause when
-// --file, or the standard input, cannot be read.
+// both or neither are given; the cause, wrapped, when --file, or the
+// standard input, cannot be read.
 // Why no context: the read of a local file cannot be cancelled (the os
 // package takes no context), so one would change nothing.
 //

@@ -18,7 +18,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
-// TestUpdateRefCASCreateOnlyAndCompare checks the two modes of updateRefCAS:
+// TestUpdateRefCASCreateOnlyAndCompare checks the two modes of UpdateRef:
 // with a zero expected value it creates the ref, and fails with
 // storage.ErrReferenceHasChanged once the ref exists; with an expected value
 // it fails when the ref holds another one and moves it when it matches. The
@@ -58,7 +58,7 @@ func TestUpdateRefCASCreateOnlyAndCompare(t *testing.T) {
 	}
 }
 
-// TestUpdateRefCASHonoursGitLockAndPackedRefs checks updateRefCAS beside
+// TestUpdateRefCASHonoursGitLockAndPackedRefs checks UpdateRef beside
 // git: a ref only packed-refs knows (after `git pack-refs --prune`) is
 // compared and moved; a ref lock another process holds fails the update with
 // ErrRefLocked, which writers retry, instead of being broken; and a lock
@@ -125,7 +125,7 @@ func TestUpdateRefCASConcurrentWritersExactlyOneWins(t *testing.T) {
 	}
 }
 
-// TestUpdateRefCASInteroperatesWithGitCLI checks that a ref updateRefCAS
+// TestUpdateRefCASInteroperatesWithGitCLI checks that a ref UpdateRef
 // writes is what git reads (rev-parse), and that ReadRef still finds it
 // in packed-refs once git packed and pruned the loose ref. A ledger is a
 // plain git repository: git's tools and LedgerDB must agree on every ref.

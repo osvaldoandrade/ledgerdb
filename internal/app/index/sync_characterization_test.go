@@ -275,7 +275,7 @@ func charCommits(hashes ...string) func(string) ([]string, error) {
 	return func(string) ([]string, error) { return hashes, nil }
 }
 
-// charSpecs is an IndexSpecReader that serves the specs of each collection
+// charSpecs is an SpecReader that serves the specs of each collection
 // from a map and logs every call; err, when set, comes with them.
 type charSpecs struct {
 	log   *charLog
@@ -435,10 +435,10 @@ func newCharFixture(t *testing.T) *charFixture {
 }
 
 // build replaces f.service with a service on the fakes of the fixture,
-// every port, the codecs and the clock, and the optional ports of opts. It
-// stands for the mutators SetObserver and WithIndexSpecReader, which are
-// gone: the options of a service are given at construction, and the fakes,
-// which hold all the state, are shared by the old service and the new one.
+// every port, the codecs and the clock, and the optional ports of opts. A
+// test that changes the options builds again: the options of a service are
+// given at construction, and the fakes, which hold all the state, are
+// shared by the old service and the new one.
 func (f *charFixture) build(opts Options) {
 	f.service = NewSyncService(
 		Ports{Fetcher: f.fetcher, Commits: f.source, Store: f.store},

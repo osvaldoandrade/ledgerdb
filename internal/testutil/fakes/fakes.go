@@ -1,9 +1,9 @@
 // Package fakes holds the test doubles of the ports every use case is built
 // with (chain.Codecs): clocks, id generators, hashers and the transaction
-// codecs. Each test package used to declare its own, and they had drifted;
-// a fake lives here when two packages need the same behaviour, and stays in
-// its package, with a comment that says why, when it behaves differently on
-// purpose (an error text a test pins, a recorder of its calls).
+// codecs. A fake lives here when two packages need the same behaviour, and
+// stays in its package, with a comment that says why, when it behaves
+// differently on purpose (an error text a test pins, a recorder of its
+// calls).
 //
 // It exists for tests only (see package testutil). It imports the domain
 // and nothing else of the module, so the tests of every package but the
@@ -64,13 +64,6 @@ func (c *ManualClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
-}
-
-// Set moves the clock to now.
-func (c *ManualClock) Set(now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = now
 }
 
 // TickClock is a clock that moves Step forward on every reading: the n-th
@@ -216,8 +209,8 @@ type MapDecoder struct {
 
 // Decode returns the transaction scripted for data.
 //
-// Errors: Err, when it is set, on every call; else the error "missing tx"
-// for bytes it does not know.
+// Errors: Err, when it is set, on every call; else errMissingTx for bytes it
+// does not know.
 func (d MapDecoder) Decode(data []byte) (domain.Transaction, error) {
 	if d.Err != nil {
 		return domain.Transaction{}, d.Err

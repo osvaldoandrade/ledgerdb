@@ -11,10 +11,8 @@ import (
 )
 
 // ParseIndexSpecs accepts either a comma-separated list of single-column
-// index fields (legacy) or a JSON array. The JSON form may contain bare
-// strings (treated as single-column indexes named after the field) or
-// objects with {name, fields[], unique?}. It is the parser of the
-// `--indexes` flag.
+// index fields (legacy) or a JSON array, which DecodeIndexesJSON describes.
+// It is the parser of the `--indexes` flag.
 //
 // Guarantees: blank text gives nil; text that starts with "[" once trimmed
 // is decoded by DecodeIndexesJSON; any other text is split at its commas,
@@ -54,9 +52,10 @@ func ParseIndexSpecs(value string) ([]domain.IndexSpec, error) {
 // null); a string is trimmed, an object is taken as it is (unknown keys
 // ignored, nothing trimmed or checked), and a null element is the zero spec,
 // which NormalizeIndexSpecs refuses.
-// Errors: "decode indexes: <cause>" when data is neither a JSON array nor
-// null; "index[<i>]: <cause>" for the first element, at position i, that is
-// a blank string or does not decode into an IndexSpec.
+// Errors: the JSON decoder's error, wrapped, when data is neither a JSON
+// array nor null; decodeIndexItem's, wrapped with the position, for the
+// first element that is a blank string or does not decode into an
+// IndexSpec. No sentinel matches; the errors name the failed step.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(data).
@@ -80,8 +79,8 @@ func DecodeIndexesJSON(data []byte) ([]domain.IndexSpec, error) {
 // DecodeIndexesJSON: a string is a single-field spec named after its field,
 // trimmed; anything else must decode into an IndexSpec.
 //
-// Errors: "empty entry" for blank input, which an element of a decoded
-// array never is; "empty field" for a blank string; the JSON decoder's error
+// Errors: a plain error for blank input, which an element of a decoded
+// array never is, and another for a blank string; the JSON decoder's error
 // as it is for anything else that does not decode.
 // Concurrency: pure; safe from any goroutine.
 //
@@ -108,22 +107,22 @@ func decodeIndexItem(item json.RawMessage) (domain.IndexSpec, error) {
 	return spec, nil
 }
 
-// NormalizeIndexSpecs trims fields, derives names when omitted, dedups by
-// name, validates each spec, and returns the result sorted by name. It is
-// safe to call with nil/empty input.
+// NormalizeIndexSpecs brings index specs, as a caller typed or decoded
+// them, to the one form Service.Apply stores.
 //
 // Guarantees: a non-nil list (empty for no specs), sorted by name in byte
 // order, without two specs of one name: of those the first wins and the
 // others are dropped without a word, also when the names only meet once
 // derived. Each spec is normalized by normalizeIndexSpec. The input is not
 // changed.
-// Errors: "index[<i>]: at least one field is required" for the first spec,
-// at position i of the input, without a non-blank field; it is checked
-// before a spec is dropped as a duplicate.
+// Errors: normalizeIndexSpec's, wrapped with the position, for the first
+// spec of the input without a non-blank field; it is checked before a spec
+// is dropped as a duplicate.
 // Concurrency: pure; safe from any goroutine.
 //
-// Time: O(f + x·log x) | Space: O(f), where x is len(specs) and f the total
-// number of their fields.
+// Time: O(f + x·log x) | Space: O(f + x), where x is len(specs), which the
+// set of names and the result are sized for, and f the total size of their
+// fields.
 func NormalizeIndexSpecs(specs []domain.IndexSpec) ([]domain.IndexSpec, error) {
 	seen := make(map[string]struct{}, len(specs))
 	out := make([]domain.IndexSpec, 0, len(specs))
@@ -146,7 +145,7 @@ func NormalizeIndexSpecs(specs []domain.IndexSpec) ([]domain.IndexSpec, error) {
 // dropped (repeats stay), its name trimmed or, when blank, the fields joined
 // with "_", and its Unique flag. Names and fields are not checked further.
 //
-// Errors: "at least one field is required" when no field is left.
+// Errors: a plain error, which no sentinel matches, when no field is left.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(f) | Space: O(f), where f is the size of the spec's fields.

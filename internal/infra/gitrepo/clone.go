@@ -43,14 +43,12 @@ import (
 // no flush to either, so a power loss soon after a clone may leave it torn
 // or incomplete, to be cloned again. Only db.yaml is flushed, by its
 // writer.
-// Errors: the context's error; "resolve repo path: <cause>" when the working
-// directory a relative path needs cannot be named; "clone path already exists"
-// and "clone path is a file", wrapping os.ErrExist, and the other errors of
-// ensureClonePath; those of the credentials (remote.AuthForURL); "clone git
-// repo: ..." wrapping go-git's error, with git's error appended as text when
-// the fallback failed too; "open cloned repo: ..."; those of
-// applyRepoDefaults; "repository cloned to <path>, but ..." wrapping
-// domain.ErrFormatAmbiguous; those of reading and writing db.yaml.
+// Errors: the context's error; os.ErrExist, wrapped, when something is at
+// path, and the other errors of ensureClonePath; those of the credentials
+// (remote.AuthForURL); go-git's, wrapped, and git's beside it, wrapped too,
+// when the fallback failed as well; those of applyRepoDefaults;
+// domain.ErrFormatAmbiguous, wrapped (writeClonedManifest); those of reading
+// and writing db.yaml. Other errors name the failed step.
 // Concurrency: safe from any goroutine for distinct paths. It drops the
 // handle rt may cache for the absolute path, so that a long-lived process
 // (SDK, serve) that knew a repository deleted before the clone reads the new
@@ -82,13 +80,11 @@ func (rt *Runtime) Clone(ctx context.Context, url, path string) error {
 			return fmt.Errorf("clone git repo: %w", err)
 		}
 		if fallbackErr := rt.origin.CloneWithSystemGit(ctx, url, path); fallbackErr != nil {
-			return fmt.Errorf("clone git repo: %w (git clone fallback: %v)", err, fallbackErr)
+			return fmt.Errorf("clone git repo: %w (git clone fallback: %w)", err, fallbackErr)
 		}
 	}
 	rt.invalidateRepo(path)
 
-	// Same git configuration as `ledgerdb init` (no automatic gc racing
-	// writers, reflogs for every ref move).
 	repo, err := git.PlainOpen(path)
 	if err != nil {
 		return fmt.Errorf("open cloned repo: %w", err)
@@ -104,7 +100,7 @@ func (rt *Runtime) Clone(ctx context.Context, url, path string) error {
 // branch, or nothing at all: a repository created by `ledgerdb init` keeps
 // go-git's HEAD -> refs/heads/master, which never exists, and cloning that
 // HEAD fails with "reference not found". Remotes without main fall back to
-// their HEAD as before. The goGitClone hook of rt, when set, runs instead.
+// their HEAD. The goGitClone hook of rt, when set, runs instead.
 //
 // Errors: go-git's, as they are (transport errors, ErrReferenceNotFound
 // when the remote has neither main nor a HEAD that names a branch).
@@ -132,15 +128,15 @@ func (rt *Runtime) cloneMain(ctx context.Context, url, path string, auth transpo
 // writeClonedManifest stores the manifest inferManifest infers for the fresh
 // clone at path (detected format, or defaults when there are no documents
 // yet), so the repository no longer depends on detection. A db.yaml already
-// there is kept: WriteManifestFile refuses to replace it (os.ErrExist,
+// there is kept: writeManifestFile refuses to replace it (os.ErrExist,
 // ignored here).
 //
 // Requires: path is absolute (Clone resolved it); it is both the repository
 // and the path the errors quote.
-// Errors: those of ReadManifestFile and WriteManifestFile; "repository
-// cloned to <path>, but ..." wrapping domain.ErrFormatAmbiguous when the
-// documents do not share one format; the other errors of inferManifest.
-// Concurrency: db.yaml appears atomically (WriteManifestFile writes a
+// Errors: those of ReadManifestFile and writeManifestFile;
+// domain.ErrFormatAmbiguous, wrapped with path, when the documents do not
+// share one format; the other errors of inferManifest.
+// Concurrency: db.yaml appears atomically (writeManifestFile writes a
 // temporary file and renames it), so no reader sees it torn.
 //
 // Time: O(m) | Space: O(m), where m is the cost of inferManifest, which
@@ -169,9 +165,8 @@ func (rt *Runtime) writeClonedManifest(ctx context.Context, path string) error {
 // ensureClonePath checks that nothing exists at path and creates its parent
 // directories, so that a clone neither merges into nor replaces anything.
 //
-// Errors: "clone path already exists" or "clone path is a file", wrapping
-// os.ErrExist; "check clone path: ..." and "create parent directory: ..."
-// wrapping the error of os.
+// Errors: os.ErrExist, wrapped, when a directory or a file is at path. Other
+// errors name the failed step.
 // Concurrency: a check, not a reservation: two clones to one path may both
 // pass it.
 //

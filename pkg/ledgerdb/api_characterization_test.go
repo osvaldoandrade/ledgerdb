@@ -32,11 +32,11 @@ func charAPIVariableType(string) (string, bool) {
 // with pkg/ledgerdbsdk (internal/testutil/apirender), whose own test checks
 // that it sees every kind of declaration.
 //
-// cmd/ledgerdb and any program that embeds the CLI compile against it. The
-// refactor makes this package the composition root that hands internal/wire
-// to the CLI, so Execute is rewritten: its signature must stay, and nothing
-// that belongs to the wiring may become exported by accident. Any difference
-// fails here; run the test with -update only when the API change is intended.
+// cmd/ledgerdb and any program that embeds the CLI compile against it. This
+// package is the composition root that hands internal/wire to the CLI: the
+// signature of Execute must stay, and nothing that belongs to the wiring may
+// become exported by accident. Any difference fails here; run the test with
+// -update only when the API change is intended.
 func TestExportedAPIMatchesGolden(t *testing.T) {
 	apirender.Check(t, "pkg/ledgerdb", charAPIGoldenPath, *updateAPIGolden, charAPIVariableType)
 }

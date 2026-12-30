@@ -29,9 +29,9 @@ const OriginName = "origin"
 // push sends when it was given no commit and main does not exist, so that
 // the push still reaches origin and reports what origin says. It is never
 // forced: a push may only fast-forward the remote, so it cannot discard
-// remote work. Exported for the tests of package gitrepo that push through
-// git themselves (PushWithSystemGit); PushMain is its one user in
-// production.
+// remote work. PushMain is its one user in production; it is exported for
+// the two tests of package gitrepo that push through git themselves (see
+// PushWithSystemGit).
 const MainPushRefSpec = config.RefSpec(domain.MainRef + ":" + domain.MainRef)
 
 // Origin is the remote side of one runtime of the adapter: what pushes to
@@ -91,14 +91,14 @@ type Pushed struct {
 // found origin's main at the commit already while the tracking ref said
 // otherwise. A repository without origin gives the zero outcome and no
 // error.
-// Errors: the context's error; remoteapp.ErrPushRejected, with go-git's or
-// git's error as text, when origin refused because its main moved; "push git
-// repo: ..." wrapping go-git's error (matching domain.ErrRefChanged when
-// go-git lost a race on a ref), with git's error appended as text when the
-// fallback failed too; those of opening the repository, of originRemote and
-// of AuthForURL. A local main that does not read (a torn or symbolic ref)
-// is no error here: the push then names the branch, and fails, or not, as
-// go-git reads the ref.
+// Errors: the context's error; remoteapp.ErrPushRejected, wrapping go-git's
+// or git's error, when origin refused because its main moved; go-git's
+// error, wrapped (matching domain.ErrRefChanged when go-git lost a race on
+// a ref), and git's beside it, wrapped too, when the fallback failed as well;
+// those of opening the repository, of originRemote and of AuthForURL. A
+// local main that does not read (a torn or symbolic ref) is no error here:
+// the push then names the branch, and fails, or not, as go-git reads the
+// ref.
 // Concurrency: it opens a repository of its own (objstore.OpenStableRepo),
 // not the runtime's handle, so the cached handle is never locked during
 // network I/O.
@@ -107,7 +107,9 @@ type Pushed struct {
 // rewriting the file in place, without a lock and without a reflog entry,
 // under the fetches and the compare-and-swaps that move the same ref.
 //
-// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
+// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks;
+// plus the costs of objstore.OpenStableRepo and of reading and moving the
+// refs (objstore.ReadRef, trackPush).
 func (o *Origin) PushMain(ctx context.Context, repoPath string, local, expected plumbing.Hash) (Pushed, error) {
 	if err := ctx.Err(); err != nil {
 		return Pushed{}, err
@@ -153,7 +155,7 @@ func (o *Origin) PushMain(ctx context.Context, repoPath string, local, expected 
 	case errors.Is(err, git.NoErrAlreadyUpToDate):
 		outcome.UpToDate = true
 	case isPushRejection(err):
-		return Pushed{HasOrigin: true}, fmt.Errorf("%w: %v", remoteapp.ErrPushRejected, err)
+		return Pushed{HasOrigin: true}, fmt.Errorf("%w: %w", remoteapp.ErrPushRejected, err)
 	case SystemGitMayRecover(err):
 		// git records the push in the tracking ref itself when the remote is
 		// configured to track main; trackPush, below, finds it moved then.
@@ -162,7 +164,7 @@ func (o *Origin) PushMain(ctx context.Context, repoPath string, local, expected 
 			return Pushed{HasOrigin: true}, fallbackErr
 		}
 		if fallbackErr != nil {
-			return Pushed{}, fmt.Errorf("push git repo: %w (git push fallback: %v)", err, fallbackErr)
+			return Pushed{}, fmt.Errorf("push git repo: %w (git push fallback: %w)", err, fallbackErr)
 		}
 	default:
 		return Pushed{}, fmt.Errorf("push git repo: %w", objstore.RefChanged(err))
@@ -228,7 +230,7 @@ func retryTornRefRead(ctx context.Context, op func() error) error {
 // originRemote returns the configuration of the origin remote of repo; found
 // is false when the repository has none (a local-only database).
 //
-// Errors: "read git remote: ..." wrapping go-git's error.
+// Errors: go-git's error, wrapped.
 // Concurrency: reads the configuration through repo, which the caller owns.
 //
 // Time: O(g) | Space: O(g), where g is the size of the git configuration,
@@ -379,9 +381,10 @@ func SystemGitMayRecover(err error) bool {
 // systemGitRecoverableMarkers are the lowercased texts of the failures
 // SystemGitMayRecover matches although no typed error carries them.
 var systemGitRecoverableMarkers = []string{
-	// The texts this check matched before it knew the types above. go-git
-	// passes most server messages on as text, "unknown error: <first stderr
-	// line>", such as "unknown error: remote: Repository not found".
+	// The texts of the failures the types above stand for, when they come
+	// without the type: go-git passes most server messages on as text,
+	// "unknown error: <first stderr line>", such as "unknown error: remote:
+	// Repository not found".
 	"authentication required",
 	"authorization failed",
 	"repository not found",
@@ -409,13 +412,14 @@ var systemGitRecoverableMarkers = []string{
 // stdout for its protocol, and a prompt would hang a background writer
 // forever.
 //
-// Errors: remoteapp.ErrPushRejected, with git's error as text, when origin
+// Errors: remoteapp.ErrPushRejected, wrapping git's error, when origin
 // refused main because it moved (porcelainRejected, isPushRejection); the
 // other errors of gitexec.Program.RunRemote.
 // Concurrency: as RunRemote.
-// Why exported: PushMain is its only caller in production; the tests of
-// the adapter that run it against a store and a real git are in package
-// gitrepo, where the stores are.
+// Why exported: PushMain is its only caller in production; outside this
+// package only two tests of package gitrepo call it, on the origin of a
+// runtime: TestGitRefusesARepositoryAnotherUserOwns pins git's ownership
+// check on it and TestGitErrorsKeepTheWordsOfEachCall its error text.
 //
 // Time: O(t) | Space: O(o), where t is the size of the objects origin lacks
 // and o the size of git's output.
@@ -425,7 +429,7 @@ func (o *Origin) PushWithSystemGit(ctx context.Context, repoPath string, spec co
 		return nil
 	}
 	if porcelainRejected(out.Stdout) || isPushRejection(err) {
-		return fmt.Errorf("%w: %v", remoteapp.ErrPushRejected, err)
+		return fmt.Errorf("%w: %w", remoteapp.ErrPushRejected, err)
 	}
 	return err
 }

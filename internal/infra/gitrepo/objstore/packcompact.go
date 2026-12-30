@@ -91,8 +91,10 @@ type Pack struct {
 // while it is listed is left out.
 // Errors: the error reading packDir, as it is.
 // Why exported, with MergePacks: MergeDuePacks is their one caller in
-// production; the tests of the runtime's compaction (package gitrepo) list
-// and merge the packs of a store themselves.
+// production; outside this package only tests of the runtime's compaction
+// (package gitrepo) call them, to list and merge the packs of a store
+// themselves: TestMergePacksResolvesDeltaEntries and
+// TestMergePacksRejectsCorruptEntries among them.
 //
 // Time: O(e·log e) | Space: O(e), where e is the number of files in packDir.
 func ListPacks(packDir string) ([]Pack, error) {
@@ -127,7 +129,8 @@ func ListPacks(packDir string) ([]Pack, error) {
 // CountPackFiles counts pack-*.pack names without stat calls (the per-write
 // trigger check). An unreadable directory counts as empty.
 //
-// Time: O(e) | Space: O(e), where e is the number of files in packDir.
+// Time: O(e·log e) | Space: O(e), where e is the number of files in packDir,
+// which os.ReadDir sorts.
 func CountPackFiles(packDir string) int {
 	entries, err := os.ReadDir(packDir)
 	if err != nil {
@@ -209,8 +212,10 @@ func selectGeometricRollup(packs []Pack) []Pack {
 // nothing of a process, and deleting does (the handle a pack must be
 // closed under on Windows, and the hook a test fails a deletion with).
 //
-// Time: O(e·log e + M) | Space: O(e + m), where e is the number of files in
-// objects/pack, M the bytes of the packs merged and m their objects.
+// Time: O(e·log e + M + D + m·log m) | Space: O(e + m + L), where e is the
+// number of files in objects/pack, M the bytes of the packs merged, m their
+// objects, D the size of the objects their deltas resolve to and L that of
+// the largest entry or resolved object (see MergePacks).
 func MergeDuePacks(ctx context.Context, gitDir string, lock LockFile, sync bool, ops Ops) ([]Pack, error) {
 	packs, err := ListPacks(filepath.Join(gitDir, "objects", "pack"))
 	if err != nil {
@@ -332,8 +337,8 @@ func writeFailedNote(lock LockFile, note []byte) {
 //
 // Guarantees: (zero, false, nil) when another compaction holds it; the file
 // is created empty when missing.
-// Errors: "open compaction lock: ..." wrapping the error of the open; the
-// error of the lock call, as it is.
+// Errors: the error of the open, wrapped; the error of the lock call, as it
+// is.
 //
 // Time: O(1) | Space: O(1): two or three system calls.
 func TryCompactionLock(gitDir string) (LockFile, bool, error) {
@@ -385,21 +390,21 @@ type mergeSource struct {
 // Errors: ctx.Err() itself, looked at once per source pack and every
 // compactCheckEntries entries; those of readMergeSources and
 // writeMergedPack, which are mergeSourceError when a source explains them;
-// "merged pack would hold too many objects"; "create pack file: ...", "sync
-// pack file: ...", "close pack file: ...", "protect pack file: ...", "flush
-// pack: ..." wrapping their cause; those of writeTempPackFile and
-// publishPack.
+// those of writeTempPackFile and publishPack. Other errors name the failed
+// step.
 // Concurrency: see MergeDuePacks, whose caller holds the locks it needs.
 //
-// Time: O(M + m·log m) | Space: O(m), where M is the total size of the
-// packs and m the number of their objects.
+// Time: O(M + D + m·log m) | Space: O(m + L), where M is the total size of
+// the packs, m the number of their objects, D the size of the objects their
+// deltas resolve to and L that of the largest entry or resolved object (see
+// copyPackEntries).
 func MergePacks(ctx context.Context, gitDir string, packs []Pack, sync bool, ops Ops) (string, error) {
 	packDir := filepath.Join(gitDir, "objects", "pack")
 	sources, objects, err := readMergeSources(ctx, packs)
 	if err != nil {
 		return "", err
 	}
-	if objects > 1<<32-1 {
+	if int64(objects) > 1<<32-1 {
 		return "", errors.New("merged pack would hold too many objects")
 	}
 
@@ -452,9 +457,9 @@ func MergePacks(ctx context.Context, gitDir string, packs []Pack, sync bool, ops
 // readMergeSources reads the index of every pack, checks that each pack is
 // the one its index describes, and counts the distinct objects of them all.
 //
-// Errors: ctx.Err() itself, looked at before each pack; "read <pack>: ..."
-// wrapping an error reading an index, and the errors of checkPackTrailer,
-// both as mergeSourceError.
+// Errors: ctx.Err() itself, looked at before each pack; an error reading an
+// index, wrapped, and the errors of checkPackTrailer, both as
+// mergeSourceError.
 //
 // Time: O(m·log m) | Space: O(m), where m is the number of objects of the
 // packs.
@@ -487,12 +492,14 @@ func readMergeSources(ctx context.Context, packs []Pack) ([]mergeSource, int, er
 //
 // Requires: objects is the number of distinct objects of sources
 // (readMergeSources).
-// Errors: ctx.Err() itself, looked at before each source; "merged <n>
-// objects, expected <objects>" when the copies do not add up; "write pack
-// file: ..." wrapping a write error; the errors of copyPackEntries.
+// Errors: ctx.Err() itself, looked at before each source; the errors of
+// copyPackEntries. Other errors name the failed step: copies that do not
+// add up to objects, a write that fails.
 //
-// Time: O(M) | Space: O(m), where M is the total size of the sources and m
-// the number of objects; writes go through a 256 KiB buffer.
+// Time: O(M + D) | Space: O(m + L), where M is the total size of the
+// sources, m the number of objects, D the size of the objects their deltas
+// resolve to and L that of the largest entry or resolved object (see
+// copyPackEntries); writes go through a 256 KiB buffer.
 func writeMergedPack(ctx context.Context, tmp *os.File, objectsDir string, sources []mergeSource, objects int) (plumbing.Hash, []mergeEntry, error) {
 	sum := sha1.New() //nolint:gosec // pack trailer
 	buf := bufio.NewWriterSize(io.MultiWriter(tmp, sum), 256<<10)
@@ -536,12 +543,11 @@ func writeMergedPack(ctx context.Context, tmp *os.File, objectsDir string, sourc
 // Guarantees: each object is written once across calls (written records
 // them) and gets its entry in merged.
 // Errors: ctx.Err() itself, looked at every compactCheckEntries entries;
-// what the source explains, as mergeSourceError: "pack <name>: entry <hash>
-// at <offset> does not follow <pos>" when the index does not tile the pack,
-// "pack <name>: object <hash> fails its CRC check", "read pack <name>: ..."
-// and "resolve <hash>: ..." wrapping their cause, and the errors of opening
-// the pack and of its stat as they are; write and compression errors as
-// they are, unmarked.
+// what the source explains, as mergeSourceError: an index that does not
+// tile the pack, an object that fails its CRC check, a read of the pack or
+// a delta that does not resolve, each naming the pack or the object, and
+// the errors of opening the pack and of its stat as they are; write and
+// compression errors as they are, unmarked.
 //
 // Time: O(B + D) | Space: O(L), where B is the size of src, D the size of
 // the objects its deltas resolve to, and L the size of its largest entry or
@@ -619,9 +625,9 @@ func copyPackEntries(ctx context.Context, out *countingWriter, src Pack, entries
 // checkPackTrailer verifies that the pack at path ends with checksum (the
 // value its index records), so an index is never paired with another pack.
 //
-// Errors: "pack <name> is truncated" below the 32 bytes of a header and a
-// trailer; "pack <name> does not match its index"; open, stat and read
-// errors as they are.
+// Errors: one that names the pack when it is below the 32 bytes of a header
+// and a trailer, or ends with another checksum; open, stat and read errors
+// as they are.
 //
 // Time: O(1) | Space: O(1): an open, a stat and one read of 20 bytes.
 func checkPackTrailer(path string, checksum plumbing.Hash) error {

@@ -57,7 +57,8 @@ type LogEntry struct {
 	// epoch.
 	Timestamp int64
 	// Op is "put", "patch" or "delete", or "merge" for a snapshot that
-	// `ledgerdb maintenance snapshot` wrote.
+	// `ledgerdb maintenance snapshot` wrote and for a patch written in
+	// amend mode, which stores the whole document.
 	Op string
 }
 
@@ -111,7 +112,8 @@ func (c *Client) Get(ctx context.Context, collection, docID string) (Doc, error)
 //
 // Errors: Get's, with target untouched; the decoding error as it is.
 //
-// Time: O(s) | Space: O(s), as Get, plus the decoding.
+// Time: O(s) | Space: O(s), as Get, plus the decoding, where s is the size
+// of the document.
 func (c *Client) GetInto(ctx context.Context, collection, docID string, target any) (DocMeta, error) {
 	doc, err := c.Get(ctx, collection, docID)
 	if err != nil {
@@ -135,8 +137,9 @@ func (c *Client) GetInto(ctx context.Context, collection, docID string, target a
 // those of withAutoSync. A call that fails with one of the errors before
 // ErrHeadChanged writes nothing.
 //
-// Time: O(p) | Space: O(p), where p is the size of the payload, plus the
-// commit (see docapp.PutService.Put) and, with AutoSync, the sync.
+// Time: O(p·log p) | Space: O(p), where p is the size of the payload (its
+// canonical form sorts the members of every object), plus the commit (see
+// docapp.PutService.Put) and, with AutoSync, the sync.
 func (c *Client) Put(ctx context.Context, collection, docID string, payload []byte) (PutResult, error) {
 	service := c.repo.PutService(c.layout, c.historyMode)
 	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
@@ -148,7 +151,8 @@ func (c *Client) Put(ctx context.Context, collection, docID string, payload []by
 //
 // Errors: the encoding error as it is; Put's.
 //
-// Time: O(p) | Space: O(p), as Put.
+// Time: O(p·log p) | Space: O(p), as Put, where p is the size of the
+// encoded value.
 func (c *Client) PutJSON(ctx context.Context, collection, docID string, value any) (PutResult, error) {
 	payload, err := json.Marshal(value)
 	if err != nil {
@@ -166,8 +170,11 @@ func (c *Client) PutJSON(ctx context.Context, collection, docID string, value an
 // wrapped, for ops that are not JSON, not a patch, or do not apply; Put's
 // other errors.
 //
-// Time: O(s + p) | Space: O(s + p), where s is the size of the document and
-// p that of ops, plus the commit and, with AutoSync, the sync.
+// Time: O((s + p)·log(s + p)) | Space: O(s + p), where s is the size of the
+// document and p that of ops (the canonical form of the result sorts the
+// members of every object), plus the rebuild of the document when its state
+// entry cannot answer (see docapp.PatchService.Patch), the commit and, with
+// AutoSync, the sync.
 func (c *Client) Patch(ctx context.Context, collection, docID string, ops []byte) (PutResult, error) {
 	service := c.repo.PatchService(c.layout, c.historyMode)
 	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
@@ -179,7 +186,8 @@ func (c *Client) Patch(ctx context.Context, collection, docID string, ops []byte
 //
 // Errors: the encoding error as it is; Patch's.
 //
-// Time: O(s + p) | Space: O(s + p), as Patch.
+// Time: O((s + p)·log(s + p)) | Space: O(s + p), as Patch, where s is the
+// size of the document and p that of the encoded ops.
 func (c *Client) PatchJSON(ctx context.Context, collection, docID string, ops any) (PutResult, error) {
 	payload, err := json.Marshal(ops)
 	if err != nil {
@@ -194,7 +202,9 @@ func (c *Client) PatchJSON(ctx context.Context, collection, docID string, ops an
 // Errors: Get's argument errors; ErrNotFound for a document that never
 // existed; "document deleted" for one already deleted; Put's other errors.
 //
-// Time: O(1) | Space: O(1), plus the commit and, with AutoSync, the sync.
+// Time: O(h) | Space: O(h), where h is the size of the head transaction of
+// the document, read to tell whether it is deleted already, plus the commit
+// and, with AutoSync, the sync.
 func (c *Client) Delete(ctx context.Context, collection, docID string) (PutResult, error) {
 	service := c.repo.DeleteService(c.layout, c.historyMode)
 	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
@@ -211,8 +221,10 @@ func (c *Client) Delete(ctx context.Context, collection, docID string) (PutResul
 // read; ErrNotFound for a document that never existed; "transaction not
 // found" for a transaction that is not in its history; Put's other errors.
 //
-// Time: O(h) | Space: O(h), where h is the size of the history read to find
-// the transaction, plus the commit and, with AutoSync, the sync.
+// Time: O(b + k·d) | Space: O(b + d), where b is the size of the history
+// read to find the transaction, k the number of transactions replayed to
+// rebuild the document as it was and d its size, plus the write, a Put of
+// that document or a Delete, and, with AutoSync, the sync.
 func (c *Client) Revert(ctx context.Context, collection, docID string, opts RevertOptions) (PutResult, error) {
 	service := c.repo.RevertService(c.layout, c.historyMode)
 	return c.withAutoSync(ctx, func() (chain.PutResult, error) {
@@ -282,7 +294,7 @@ func (c *Client) Fetch(ctx context.Context) error {
 //
 // Errors: "remote ahead; sync required" when origin's main moved: run Sync
 // to integrate it first. The error matches ErrSyncConflict, as the conflict
-// of a Sync does, and reads as it always did (pushConflict). The git
+// of a Sync does, and keeps its text (pushConflict). The git
 // adapter's others (see gitrepo.Store.PushMain).
 //
 // Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
@@ -296,9 +308,8 @@ func (c *Client) Push(ctx context.Context) error {
 
 // pushConflict is the error of a push origin refused because it is ahead:
 // the error of the use case, which keeps its text ("remote ahead; sync
-// required", what a caller could only match by its text so far) and what it
-// matched, and matches the ErrSyncConflict of the SDK too, as the same
-// refusal does when Sync reports it.
+// required", which a caller may match) and what it matched, and matches the
+// ErrSyncConflict of the SDK too, as the conflict of a Sync does.
 //
 // Invariants: err is not nil and matches domain.ErrSyncConflict.
 // Concurrency: an immutable value; safe to share.
@@ -309,8 +320,6 @@ func (e pushConflict) Error() string { return e.err.Error() }
 
 // Unwrap exposes the sentinel of the SDK and the refusal itself to
 // errors.Is and errors.As.
-//
-// Time: O(1) | Space: O(1): a slice of two.
 func (e pushConflict) Unwrap() []error { return []error{ErrSyncConflict, e.err} }
 
 // withAutoSync runs write, one write of the client, as the CLI runs every
@@ -329,8 +338,8 @@ func (e pushConflict) Unwrap() []error { return []error{ErrSyncConflict, e.err} 
 // mapSyncErr; each one mapped by mapDocErr, as every document call's.
 // Concurrency: as safe as write.
 //
-// Time: O(w) | Space: O(w), where w is the cost of write, plus a fetch and a
-// push with AutoSync.
+// Time: O(w) | Space: O(w), where w is the cost of write, plus, with
+// AutoSync, a fetch and a sync (see remoteapp.Service.WriteThenSync).
 func (c *Client) withAutoSync(ctx context.Context, write func() (chain.PutResult, error)) (PutResult, error) {
 	if !c.cfg.AutoSync {
 		result, err := write()

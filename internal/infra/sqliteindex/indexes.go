@@ -17,15 +17,16 @@ import (
 // indexes was created or rebuilt is marked, so that the next full refresh
 // of its duplicates scans every key instead of trusting what is recorded.
 //
-// Errors: "collection not initialized: <collection>" when EnsureCollection
-// did not register it; table's; "index name is required" for a blank spec
-// name and indexExpressions' errors, both exact; "create index <spec>: " and
-// the cause. No spec is no work, and no error.
+// Errors: one that names the collection, and wraps nothing, when
+// EnsureCollection did not register it; table's; one that wraps nothing for
+// a blank spec name, and indexExpressions' errors, as they are;
+// ensureIndex's, wrapped with the spec's name. No spec is no work, and no
+// error.
 //
-// Time: O(s·(m + r log r)) | Space: O(s), where s is the number of specs, m
-// the number of objects of the schema, which each name check reads, and r
-// the rows of the table, which building an index sorts; s checks when every
-// index is up to date.
+// Time: O(s·(m + r log r)) | Space: O(n), where s is the number of specs, m
+// the number of objects of the schema, which each name check reads, r the
+// rows of the table, which building an index sorts, and n the length of the
+// longest index statement; s checks when every index is up to date.
 func (s *storeTx) EnsureIndexes(ctx context.Context, collection string, specs []domain.IndexSpec) error {
 	if len(specs) == 0 {
 		return nil
@@ -74,7 +75,7 @@ func (s *storeTx) EnsureIndexes(ctx context.Context, collection string, specs []
 // the index was created or rebuilt, false for one that was up to date.
 // Errors: the driver's, unwrapped; EnsureIndexes names the spec.
 // Why a taken name is not an error: sidecars written before this rule hold
-// such pairs, and both collections sync today; now each keeps its index
+// such pairs, and both collections must keep syncing; each keeps its index
 // instead of rebuilding it over the other's at every sync.
 //
 // Time: O(m) when unchanged; O(m + r log r) to build, where m is the number
@@ -118,8 +119,8 @@ func (s *storeTx) ensureIndex(ctx context.Context, table, spec, exprs string) (b
 // reaches into a nested object. SQLite stores the index's text in
 // sqlite_master, so it is part of the sidecar's format.
 //
-// Errors: "index <spec> has no fields"; "index <spec> has empty field" for a
-// blank field.
+// Errors: one that names the spec, and wraps nothing, for a spec without
+// fields or with a blank one.
 //
 // Time: O(n) | Space: O(n), where n is the total length of the fields.
 func indexExpressions(alias string, spec domain.IndexSpec) ([]string, error) {

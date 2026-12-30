@@ -44,15 +44,14 @@ type SchemaEnforcer interface {
 // written; a usage error (exit 2) without --schema (requireFlags); those of
 // applySchema: collectionapp.ErrCollectionRequired,
 // domain.ErrInvalidCollectionName, collectionapp.ErrSchemaPathRequired and
-// collectionapp.ErrSchemaInvalidJSON, exit 2, and the error of reading the
-// schema file, exit 1; those of the enforcement switch and of the automatic
-// fetch and sync.
+// collectionapp.ErrSchemaInvalidJSON, and the error of reading the schema
+// file; those of the enforcement switch and of the automatic fetch and sync.
 // Concurrency: see RootOptions.
 // Why only an explicit flag changes enforcement: callers that apply their
 // schemas again at every session keep the policy someone else set.
 //
-// Time: O(x) | Space: O(x) for the command, where x is the length of
-// --indexes, plus the apply and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(x) | O(x), where x is the length
+// of --indexes, plus the apply and the sync.
 func newCollectionApplyCmd(opts *RootOptions) *cobra.Command {
 	var f struct {
 		schema, indexes string
@@ -105,14 +104,14 @@ outside the git history: backups include it, but clones do not.`,
 
 // applySchema is the apply of `collection apply`: it checks the collection
 // and the schema path, reads the schema file (readSchema) and has service
-// store it with indexes, in the order the checks have always run: the
-// collection (trimmed; required, then a valid name), the schema path
-// (trimmed; required), the reading of the file, then the checks of the use
-// case on the schema itself.
+// store it with indexes.
 //
-// Errors: those of collectionapp.CheckName;
-// collectionapp.ErrSchemaPathRequired; those of readSchema; those of
-// service.Apply.
+// Errors, in this order (TestApplySchemaArgumentChecks and
+// TestApplySchemaReadErrorComesFirst pin it): those of
+// collectionapp.CheckName for the collection (trimmed; required, then a
+// valid name); collectionapp.ErrSchemaPathRequired for a blank schema path;
+// those of readSchema; those of service.Apply, which checks the schema
+// itself.
 // Concurrency: as service.
 // Why the repository path is not checked here: the pre-run refuses a blank
 // --repo before any command that loads the manifest runs, so it never

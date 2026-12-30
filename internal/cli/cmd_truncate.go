@@ -24,13 +24,13 @@ type Truncater interface {
 // Errors: truncateapp.ErrTruncateThresholdRequired without --before and
 // truncateapp.ErrTruncateConfirmation without --yes outside --dry-run,
 // before the repository is read; truncateapp.ErrInvalidThreshold, wrapped,
-// for a --before that does not parse or an invalid --collection; all exit 2.
-// The store's and the executor's errors, exit 1.
+// for a --before that does not parse or an invalid --collection; the
+// store's and the executor's errors.
 // Concurrency: see RootOptions.
 // Why the flags write into truncateapp.TruncateOptions: they are its fields.
 //
-// Time: O(p) | Space: O(p) for the command, where p is the number of streams
-// in the plan, plus the planning.
+// Time: O(1) | Space: O(1) to build. RunE: O(p) | O(p), where p is the number
+// of streams in the plan, plus the planning and, with --yes, the recording.
 func newTruncateCmd(opts *RootOptions) *cobra.Command {
 	var f truncateapp.TruncateOptions
 	cmd := &cobra.Command{
@@ -139,9 +139,8 @@ func truncateStatus(result truncateapp.TruncateResult) string {
 }
 
 // writeTruncateResult prints a truncation plan on the stdout of cmd:
-// truncateOutput with asJSON, else the number of streams, the transactions
-// kept and those a compaction would drop, the status and, when the plan was
-// recorded, its branches and commit.
+// truncateOutput with asJSON, else one "key: value" line per fact, the
+// transactions summed over the streams of the plan.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.

@@ -29,7 +29,7 @@ var ErrSchemaTooNew = errors.New("index database was created by a newer ledgerdb
 // The CREATE statements of the sidecar. SQLite stores each one verbatim in
 // sqlite_master (without IF NOT EXISTS), so their text, line breaks and
 // indentation included, is part of every sidecar file: they keep, byte for
-// byte, the indentation they had inside the functions that run them, and
+// byte, the indentation of the sidecars already written, and
 // TestCharFreshSidecarSchema compares what SQLite stored with a golden text.
 const (
 	// stateTableDDL holds the one row, id 1, of the last indexed commit and
@@ -104,7 +104,9 @@ type queryer interface {
 // sharing the sidecar may have created UNIQUE indexes again since the last
 // migration.
 //
-// Time: O(c + i) | Space: O(u), as legacyUniqueIndexes.
+// Time: O(c + i) | Space: O(u), where c is the number of collections, i the
+// number of indexes of their tables and u the number of legacy indexes (see
+// legacyUniqueIndexes).
 func (s *Store) schemaCurrent(ctx context.Context) (bool, error) {
 	version, found, err := readSchemaVersion(ctx, s.db)
 	if err != nil {
@@ -134,13 +136,15 @@ func (s *Store) schemaCurrent(ctx context.Context) (bool, error) {
 // connection).
 // Errors: newerSchemaError when another process recorded a newer version
 // first (the version is read again under the write lock); readSchemaVersion's.
-// Other errors name the failed step ("create meta table: ", "commit index
-// schema migration: ") and wrap the cause.
+// Other errors name the failed step and wrap the cause.
 // Why the order is fixed: SQLite lists the tables in sqlite_master in the
 // order they were created, which is part of the file (see the package
 // comment).
 //
-// Time: O(c + i + u·r log r) | Space: O(u), as relaxLegacyUniqueIndexes.
+// Time: O(c + i + u·r log r) | Space: O(u), where c is the number of
+// collections, i the number of indexes of their tables, u the number of
+// legacy indexes and r the rows of the largest table (see
+// relaxLegacyUniqueIndexes).
 func (s *Store) migrateSchema(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -203,13 +207,14 @@ func newerSchemaError(version int) error {
 // when it records none (no meta table, or no marker row): a sidecar of a
 // release before version 2, or a new file.
 //
-// Errors: "invalid index schema version " and the quoted value for a marker
-// that is not an integer (spaces around it are allowed); "open sqlite
-// index: " and the cause when sqlite_master cannot be read (the file is not
-// a database, or its directory is missing); "read index schema version: "
-// and the cause.
+// Errors: one that wraps nothing for a marker that is not an integer (spaces
+// around it are allowed). Other errors name the failed step and wrap the
+// cause; its first query is where a file that is not a database, or whose
+// directory is missing, fails to open.
 //
-// Time: O(1) | Space: O(1): two queries.
+// Time: O(c + i) | Space: O(1), where c is the number of collections and i
+// the number of their indexes: the first of its two queries scans
+// sqlite_master, which holds a row for each.
 func readSchemaVersion(ctx context.Context, q queryer) (int, bool, error) {
 	var tables int
 	if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ledger_index_meta'").Scan(&tables); err != nil {
@@ -237,8 +242,7 @@ func readSchemaVersion(ctx context.Context, q queryer) (int, bool, error) {
 // created before state mode existed, with an empty default, so the rows of
 // older releases read as having no state tree.
 //
-// Errors: "read state table info: " and "add state tree column: " with the
-// cause.
+// Errors: each names the failed step and wraps the cause.
 //
 // Time: O(1) | Space: O(1): the table has two or three columns.
 func ensureStateColumns(ctx context.Context, tx *sql.Tx) error {
@@ -307,15 +311,15 @@ var createUniqueIndexPrefix = regexp.MustCompile(`(?i)^\s*CREATE\s+UNIQUE\s+INDE
 // relaxLegacyUniqueIndexes recreates legacy UNIQUE indexes as plain indexes.
 // A UNIQUE index made SQLite reject a duplicate key, which failed every sync
 // until the conflicting documents were fixed in the ledger; duplicates are
-// now recorded in ledger_index_violations instead. The old index guaranteed
+// recorded in ledger_index_violations instead. The old index guaranteed
 // there were no duplicates, so no violation exists at migration time.
 //
 // Requires: tx holds the write lock (the migration's transaction).
 // Guarantees: a recreated index keeps the stored statement but for the
 // UNIQUE keyword. A statement the prefix does not match leaves its index
 // dropped; the next sync that reads the collection's specs recreates it.
-// Errors: legacyUniqueIndexes'; "drop unique index <name>: " and "recreate
-// index <name>: " with the cause.
+// Errors: legacyUniqueIndexes'. Other errors name the failed step and the
+// index, and wrap the cause.
 //
 // Time: O(c + i + u·r log r) | Space: O(u), where c is the number of
 // collections, i the number of indexes of their tables, u the number of

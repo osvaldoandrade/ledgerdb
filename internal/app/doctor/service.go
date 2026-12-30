@@ -40,12 +40,20 @@ const (
 	StatusCritical Status = "critical"
 )
 
-// statusRank orders the statuses from best to worst; a status missing from
-// it ranks as ok. Read-only.
-var statusRank = map[Status]int{StatusOK: 0, StatusWarn: 1, StatusCritical: 2}
-
-// rank is the position of s from best to worst (see statusRank).
-func (s Status) rank() int { return statusRank[s] }
+// rank is the position of s from best to worst: ok, warn, critical. A status
+// that is none of the three ranks as ok.
+//
+// Why a switch and not a table: a map would be built when the process
+// starts, in every command, for the one that reads it.
+func (s Status) rank() int {
+	switch s {
+	case StatusWarn:
+		return 1
+	case StatusCritical:
+		return 2
+	}
+	return 0
+}
 
 // Check names. They are part of the stable JSON output.
 const (
@@ -329,9 +337,8 @@ type Service struct {
 
 // NewService builds a Service bound to the repository at repoPath, over
 // ports whose inspector is bound to the same repository. A blank repoPath is
-// kept as it is and refused by Diagnose. ports.Sidecar may be nil when
-// Options.DBPath is never set (the sidecar check then warns that no probe is
-// configured); Diagnose fails without ports.Inspector or ports.Clock.
+// kept as it is and refused by Diagnose. ports.Sidecar may be nil (see
+// Ports); Diagnose fails without ports.Inspector or ports.Clock.
 func NewService(repoPath string, ports Ports) *Service {
 	return &Service{repoPath: repoPath, inspector: ports.Inspector, sidecar: ports.Sidecar, clock: ports.Clock}
 }
@@ -344,15 +351,15 @@ func NewService(repoPath string, ports Ports) *Service {
 // Guarantees: every problem of the repository becomes a check, including a
 // DetectFormat or Remote port that fails (its message is kept in the facts);
 // the report's status is the worst status of its checks.
-// Errors: domain.ErrRepoPathRequired for a blank bound path, then "doctor:
-// missing dependencies" (no composition root builds a service without its
-// ports: the characterization tests pin this error), then "inspect
-// repository: <cause>" wrapping the
-// inspector's error when the repository cannot be inspected at all (also
-// when a cancellation is why: the cause stays matchable); then ctx.Err()
-// itself when ctx has ended by the time a port call returned, after an
-// inspection that succeeded and after any later port, whatever it returned.
-// Each comes with a zero report and no later port called.
+// Errors: domain.ErrRepoPathRequired for a blank bound path, then an error
+// for a service without its inspector or clock (no composition root builds
+// a service without its ports: the characterization tests pin this error),
+// then the inspector's error, wrapped, when the repository cannot be
+// inspected at all (also when a cancellation is why: the cause stays
+// matchable); then ctx.Err() itself when ctx has ended by the time a port
+// call returned, after an inspection that succeeded and after any later
+// port, whatever it returned. Each comes with a zero report and no later
+// port called.
 // Concurrency: see Service. The ports only read, so a diagnosis may run
 // while another process writes the repository.
 // Why an ended context is an error and not a check: a port cut short by a
@@ -413,9 +420,9 @@ func (s *Service) Diagnose(ctx context.Context, opts Options) (Report, error) {
 // Guarantees: the report names the bound path; a failing DetectFormat or
 // Remote port leaves only its message in the facts; the remote facts always
 // name a tracking ref.
-// Errors: "inspect repository: <cause>", wrapping the inspector's error;
-// ctx.Err() itself when ctx has ended after a port call (see Diagnose), and
-// then the ports after it are not called.
+// Errors: the inspector's error, wrapped; ctx.Err() itself when ctx has
+// ended after a port call (see Diagnose), and then the ports after it are
+// not called.
 //
 // Time: O(L·log L), plus the ports' reads | Space: O(L), with L as in
 // Diagnose.

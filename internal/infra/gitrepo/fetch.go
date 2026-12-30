@@ -32,8 +32,8 @@ import (
 // Why a second try: the cached handle may have indexed a pack while another
 // fetch was writing it; a fresh handle reads the pack as it is now.
 //
-// Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
-// transfers and d the commits relateHistories walks.
+// Time: O(t) | Space: O(t), where t is the size of what the fetch transfers;
+// plus fastForwardMain's, twice when the first handle is stale.
 func (s *Store) Fetch(ctx context.Context) error {
 	fetched, err := s.rt.origin.FetchMain(ctx, s.repoPath, false, s.rt.flushFile)
 	if err != nil || !fetched.HasOrigin || fetched.Tip.IsZero() {

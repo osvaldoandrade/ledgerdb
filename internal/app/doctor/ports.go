@@ -57,7 +57,6 @@ type Ports struct {
 
 // RepoFacts are the local facts returned by RepoInspector.Inspect.
 type RepoFacts struct {
-	GitDir   string
 	Main     MainFacts
 	Manifest ManifestFacts
 	Objects  domain.ObjectStats

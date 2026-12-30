@@ -89,7 +89,7 @@ func Load(ctx context.Context, src Source, decoder Decoder, hasher Hasher, opts 
 // report a read that fails late before a blob that does not decode.
 //
 // Time: O(n·b) | Space: O(n·b), where n is the number of transactions of the
-// stream and b their size.
+// stream and b their size, with an Until of constant cost.
 func loadAll(ctx context.Context, src Source, decoder Decoder, hasher Hasher, opts LoadOptions) ([]Entry, error) {
 	head := opts.Head
 	if head == "" {

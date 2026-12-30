@@ -80,8 +80,9 @@ type AuditOptions struct {
 	// FlushInterval is accepted and ignored: the flusher runs at the
 	// interval given to Start (one second when that is zero), and a logger
 	// that is never started flushes only on Flush, Close and a full buffer.
-	// No caller of this module sets it; it stays because the type is
-	// exported and a characterization test pins that the field is not read.
+	// No production code sets it; only one test does,
+	// TestCharAuditFlushIntervalComesOnlyFromStart, which pins that the
+	// field is not read.
 	FlushInterval time.Duration
 	// OnError, when not nil, receives the errors of writing the log that no
 	// caller receives otherwise: those of the flusher's ticks and those of
@@ -103,12 +104,13 @@ type AuditOptions struct {
 // 0644 (less the umask) when missing, so it exists from this call on; its
 // directory is not created. The stream of "-", opts.Stdout or else
 // os.Stdout as it is at this call, is never closed by the logger.
-// Errors: "audit log path is empty" for an empty Path (Stdout does not make
-// it valid); "open audit log \"<path>\": <cause>" with the error of
-// os.OpenFile wrapped.
+// Errors: a plain error, which matches no sentinel, for an empty Path
+// (Stdout does not make it valid); the error of os.OpenFile, wrapped, behind
+// the step and the path.
 // Concurrency: safe from any goroutine.
 //
-// Time: O(1) | Space: O(1), the 4096-byte buffer.
+// Time: O(1) | Space: O(1): one open system call for a file, and the
+// 4096-byte buffer.
 func NewAuditLogger(opts AuditOptions) (*AuditLogger, error) {
 	var writer io.Writer
 	var closer io.Closer
@@ -156,8 +158,8 @@ func NewAuditLogger(opts AuditOptions) (*AuditLogger, error) {
 // Why the default: time.NewTicker panics on an interval that is not
 // positive, and `--audit-flush-interval 0` passes zero.
 //
-// Time: O(1), and O(b) per tick | Space: O(1), where b is the number of
-// buffered bytes a tick flushes.
+// Time: O(1) | Space: O(1) to launch. The flusher: O(b) | O(1) per tick,
+// where b is the number of buffered bytes the tick flushes (see Flush).
 func (a *AuditLogger) Start(ctx context.Context, flushInterval time.Duration) {
 	a.startOnce.Do(func() {
 		a.started.Store(true)

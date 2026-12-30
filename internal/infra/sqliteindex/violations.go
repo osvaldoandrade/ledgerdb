@@ -15,7 +15,7 @@ import (
 // UniqueViolationCount returns how many duplicate keys are recorded for
 // unique index specs.
 //
-// Errors: "count unique violations: " and the cause.
+// Errors: each names the failed step and wraps the cause.
 // Concurrency: waits for an open transaction of the Store.
 //
 // Time: O(v) | Space: O(1), where v is the number of recorded violations.
@@ -44,8 +44,8 @@ func (s *Store) UniqueViolationCount(ctx context.Context) (int, error) {
 // Guarantees: after a full refresh, scanned or vouched for, the recorded
 // duplicates are those a scan of every key finds; the transaction books the
 // refresh (settled), so the Store can vouch for the next one.
-// Errors: pruneViolations'; table's; "detect duplicates for index <spec>: "
-// and the cause, indexExpressions' errors among them; replaceViolations'.
+// Errors: pruneViolations'; table's; duplicateKeys', wrapped with the spec's
+// name, indexExpressions' errors among them; replaceViolations'.
 // Why detected_at is read here: one refresh stamps every key it finds with
 // one time, and keys that keep colliding keep the time they were first seen.
 //
@@ -138,8 +138,6 @@ func fingerprint(specs []domain.IndexSpec) string {
 // started from the same state (it keeps the duplicates exact itself) and a
 // tool that edits the file; a new process scans, since the Store of one
 // remembers nothing of another.
-//
-// Time: O(1) | Space: O(1).
 func (s *storeTx) vouchedFor(collection, unique string, recorded indexapp.State) bool {
 	t, ok := s.tables[collection]
 	return ok && !t.rebuilt && !t.dirty && recorded != (indexapp.State{}) && s.store.vouches(collection, unique, recorded)
@@ -150,8 +148,6 @@ func (s *storeTx) vouchedFor(collection, unique string, recorded indexapp.State)
 // recorded duplicates are exact for the unique specs of fingerprint unique.
 // A collection the transaction did not look up is not booked: the Store
 // then vouches for nothing about it.
-//
-// Time: O(1) | Space: O(1).
 func (s *storeTx) settled(collection string, full bool, unique string) {
 	t, ok := s.tables[collection]
 	if !ok {
@@ -167,7 +163,7 @@ func (s *storeTx) settled(collection string, full bool, unique string) {
 // pruneViolations drops the violations of index names that are no longer
 // unique specs of the collection.
 //
-// Errors: "prune unique violations: " and the cause.
+// Errors: each names the failed step and wraps the cause.
 //
 // Time: O(s + q·log t) | Space: O(s), where s is the number of specs, q the
 // number of violations of the collection and t the rows of the violations
@@ -305,8 +301,7 @@ func duplicateKeysQuery(collection, tableName string, spec domain.IndexSpec, sco
 // keeping the stamp of a key already recorded, then deletes the keys not
 // found.
 //
-// Errors: "record unique violation: " and "clear resolved unique
-// violations: " with the cause.
+// Errors: each names the failed step and wraps the cause.
 //
 // Time: O((v + w)·log t) | Space: O(v), where v is the number of keys found,
 // w the number recorded before and t the rows of the violations table.

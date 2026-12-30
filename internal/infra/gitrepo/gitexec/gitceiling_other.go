@@ -7,8 +7,9 @@ import "path/filepath"
 // PhysicalCeiling goes before a ceiling that physicalDir named. Nothing
 // here: git resolves the entry itself, as it does any ceiling, which costs
 // it one walk of the path and asks nothing of how this package spells one.
-// Exported for the tests of package gitrepo that run git through a store
-// and say which ceiling they expect; Ceiling is its one user in production.
+// Ceiling is its one user in production; it is exported for a test of
+// package gitrepo, TestGitLooksForItsRepositoryNoFurtherUp, which pins the
+// ceiling of the root of a file system.
 const PhysicalCeiling = ""
 
 // physicalDir returns dir with its symbolic links resolved, the directory a

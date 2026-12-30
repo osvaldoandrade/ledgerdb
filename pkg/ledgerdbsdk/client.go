@@ -201,7 +201,8 @@ func New(cfg Config) (*Client, error) {
 // Errors: those of New, OpenIndex and StartIndexWatch, in this order.
 // Concurrency: safe from any goroutine.
 //
-// Time: O(m) | Space: O(m), as New, plus opening the sidecar.
+// Time: O(m) | Space: O(m), as New, where m is the size of db.yaml, plus
+// opening the sidecar (see OpenIndex).
 func Open(ctx context.Context, cfg Config) (*Client, error) {
 	client, err := New(cfg)
 	if err != nil {

@@ -22,38 +22,40 @@ import (
 // cannot delete stays, whole, for a later compaction (see removePacks). The
 // packs of a merge that failed because of what it read are noted in the
 // compaction lock file, and while every one of them is still there,
-// unchanged, nothing is merged and nothing fails again: (0, nil).
+// unchanged, nothing is merged and nothing fails again: no error.
 // Errors: the errors of objstore.TryCompactionLock and
 // objstore.MergeDuePacks, ctx.Err() among them when ctx ended during the
 // merge; a repository lock it cannot take, busy or not, and a busy
-// compaction lock are (0, nil).
+// compaction lock are no error.
 // Concurrency: holds the repository lock shared and the compaction lock
 // exclusively, both without waiting, so it runs beside writers and readers
 // but never beside maintenance or another compaction; on Windows it also
 // takes the handle of repoPath to close its files before deleting.
 //
-// Time: O(e·log e + M) | Space: O(e + m), where e is the number of files in
-// objects/pack, M the bytes of the packs merged and m their objects; below
-// the trigger it costs one directory read.
-func (rt *Runtime) compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool) (int, error) {
+// Time: O(e·log e + n) | Space: O(e), plus the merge, which costs what
+// objstore.MergeDuePacks says, where e is the number of files in
+// objects/pack, listed sorted to count the packs, and n the number of packs
+// the merge replaced, deleted here; below the trigger it costs that one
+// listing.
+func (rt *Runtime) compactPacksIfDue(ctx context.Context, repoPath, gitDir string, sync bool) error {
 	packDir := filepath.Join(gitDir, "objects", "pack")
 	if objstore.CountPackFiles(packDir) < objstore.CompactTriggerPacks {
-		return 0, nil
+		return nil
 	}
 	lock, err := objstore.LockRepoShared(ctx, repoPath, 0)
 	if err != nil {
-		return 0, nil
+		return nil
 	}
 	defer func() { _ = lock.Unlock() }()
 	compactLock, ok, err := objstore.TryCompactionLock(gitDir)
 	if err != nil || !ok {
-		return 0, err
+		return err
 	}
 	defer func() { _ = compactLock.Release() }()
 
 	rollup, err := objstore.MergeDuePacks(ctx, gitDir, compactLock, sync, rt.durability)
 	if err != nil || len(rollup) == 0 {
-		return 0, err
+		return err
 	}
 	if runtime.GOOS == "windows" {
 		// Windows cannot delete files this process still has open: close
@@ -63,12 +65,13 @@ func (rt *Runtime) compactPacksIfDue(ctx context.Context, repoPath, gitDir strin
 		// refresh drops them.
 		if repo, release, err := rt.acquireRepo(repoPath); err == nil {
 			closePackDescriptors(repo)
-			removed := rt.removePacks(rollup)
+			rt.removePacks(rollup)
 			release()
-			return removed, nil
+			return nil
 		}
 	}
-	return rt.removePacks(rollup), nil
+	rt.removePacks(rollup)
+	return nil
 }
 
 // compact runs one compaction of the repository at repoPath, when one is
@@ -80,9 +83,9 @@ func (rt *Runtime) compactPacksIfDue(ctx context.Context, repoPath, gitDir strin
 // reported: it left every pack in place, and the next write tries again.
 // Concurrency: as compactPacksIfDue; the hook runs on this goroutine.
 //
-// Time: O(e·log e + M) | Space: O(e + m), as compactPacksIfDue.
+// Time: see compactPacksIfDue.
 func (rt *Runtime) compact(ctx context.Context, repoPath, gitDir string, sync bool) {
-	_, err := rt.compactPacksIfDue(ctx, repoPath, gitDir, sync)
+	err := rt.compactPacksIfDue(ctx, repoPath, gitDir, sync)
 	if report := rt.options.CompactionFailed; err != nil && ctx.Err() == nil && report != nil {
 		report(repoPath, err)
 	}
@@ -150,10 +153,12 @@ func (s *Store) WaitCompaction() {
 // Concurrency: holds the registry's lock but while it sleeps on the
 // registry's condition, which every goroutine signals as it ends; it looks
 // again each time it wakes, so a goroutine that started meanwhile keeps it
-// waiting. The sync.WaitGroup this replaces could not be waited on while
-// writes kept adding to it from zero.
+// waiting.
+// Why a condition and not a sync.WaitGroup: a WaitGroup must not be waited
+// on while writes keep adding to it from zero.
 //
-// Time: O(1) | Space: O(1) per wake-up.
+// Time: O(w) | Space: O(1), where w is the number of wake-ups: one for each
+// compaction goroutine that ends while it waits.
 func (rt *Runtime) waitCompactions(key string) {
 	c := &rt.compactions
 	c.Lock()
@@ -172,9 +177,9 @@ func (rt *Runtime) waitCompactions(key string) {
 // the runtime compacts again afterwards.
 //
 // Guarantees: a merge in flight stops at its next look at the context
-// (once per source pack and every compactCheckEntries entries) and leaves
-// every pack in place; a round a write asks for while this waits runs under
-// the new context, to its end, and is waited for too.
+// (objstore looks once per source pack and every compactCheckEntries
+// entries) and leaves every pack in place; a round a write asks for while
+// this waits runs under the new context, to its end, and is waited for too.
 // Concurrency: as waitCompactions; Close calls it.
 //
 // Time: O(1) | Space: O(1), besides the wait.
@@ -194,8 +199,6 @@ func (rt *Runtime) stopCompactions() {
 // after Close cancelled the one before.
 //
 // Requires: the registry's lock.
-//
-// Time: O(1) | Space: O(1).
 func (rt *Runtime) compactionContext() context.Context {
 	c := &rt.compactions
 	if c.ctx == nil {
@@ -280,10 +283,10 @@ func (rt *Runtime) compactInBackground(ctx context.Context, key, repoPath, gitDi
 // another process has open), removePack returns that error and deletes
 // nothing else: the pack stays complete, so compaction keeps listing it and
 // a later one merges it again and deletes it then. Deleting its index anyway
-// left a pack file that no reader opens and no compaction lists, on disk for
-// good. Once the .pack is gone the pack counts as removed: an index another
-// process keeps open stays behind, unused by any reader, until maintenance
-// deletes it (see maint.RemoveOrphanPacks).
+// would leave a pack file that no reader opens and no compaction lists, on
+// disk for good. Once the .pack is gone the pack counts as removed: an index
+// another process keeps open stays behind, unused by any reader, until
+// maintenance deletes it (see maint.RemoveOrphanPacks).
 //
 // Errors: the error deleting the .pack, as it is; a .pack already gone is
 // not one, and errors on the companions are dropped.
