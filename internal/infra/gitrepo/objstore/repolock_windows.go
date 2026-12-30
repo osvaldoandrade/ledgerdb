@@ -22,6 +22,11 @@ const lockAllBytes = ^uint32(0)
 // (RefTxn.ownsLock).
 const keepsRefLockOpen = false
 
+// lockIsLinked reports whether the file lock has open still has a name.
+// Here it always has: Windows removes no file that is open, which is why a
+// ref update holds no lock open (keepsRefLockOpen) and never asks.
+func lockIsLinked(*os.File) bool { return true }
+
 // tryLockFile takes the lock of f, shared or exclusive, without waiting:
 // LockFileEx with LOCKFILE_FAIL_IMMEDIATELY over the whole file.
 //

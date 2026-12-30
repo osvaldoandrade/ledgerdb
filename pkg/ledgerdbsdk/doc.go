@@ -133,9 +133,19 @@ func (c *Client) GetInto(ctx context.Context, collection, docID string, target a
 // Errors: Get's argument errors; "payload is required" for an empty
 // payload; ErrInvalidJSON, wrapped, for one that is not JSON;
 // ErrSchemaViolation, wrapped, when the collection enforces its schema and
-// the document breaks it; ErrHeadChanged when other writers kept winning;
-// those of withAutoSync. A call that fails with one of the errors before
-// ErrHeadChanged writes nothing.
+// the document breaks it; ErrHeadChanged when other writers kept winning,
+// or when the document holds a put stamped in the same nanosecond (a clock
+// that did not move between two puts): nothing was written, and the call
+// can be made again; those of withAutoSync. A call that fails with one of
+// the errors before ErrHeadChanged writes nothing.
+//
+// One error comes with a result that is not zero, for every write of a
+// document (Put, Patch, Delete, Revert): "write committed, durability
+// unknown: ...", wrapped behind the step that failed. The write is
+// committed, the result names its commit and its transaction, and the call
+// must not be made again; only the flush that makes the commit survive a
+// power loss failed. No sentinel of the SDK matches it: a caller tells it
+// by the result.
 //
 // Time: O(p·log p) | Space: O(p), where p is the size of the payload (its
 // canonical form sorts the members of every object), plus the commit (see
@@ -333,7 +343,9 @@ func (e pushConflict) Unwrap() []error { return []error{ErrSyncConflict, e.err} 
 // result is returned with the error of the sync, so the caller knows what
 // was committed and must not write it again; on a sync conflict it is kept
 // under the ref the *SyncConflictError names. A write that failed, or did
-// not run because the fetch failed, returns the zero result.
+// not run because the fetch failed, returns the zero result; but a write
+// that is committed while its last flush failed returns its result with
+// that error, with AutoSync and without, and is not synced.
 // Errors: the fetch's, before write runs; write's; the sync's, mapped by
 // mapSyncErr; each one mapped by mapDocErr, as every document call's.
 // Concurrency: as safe as write.
@@ -342,11 +354,10 @@ func (e pushConflict) Unwrap() []error { return []error{ErrSyncConflict, e.err} 
 // AutoSync, a fetch and a sync (see remoteapp.Service.WriteThenSync).
 func (c *Client) withAutoSync(ctx context.Context, write func() (chain.PutResult, error)) (PutResult, error) {
 	if !c.cfg.AutoSync {
+		// The result is zero beside every error but that of a write that is
+		// committed (docapp's writer.commit): it goes out as it came.
 		result, err := write()
-		if err != nil {
-			return PutResult{}, mapDocErr(err)
-		}
-		return PutResult(result), nil
+		return PutResult(result), mapDocErr(err)
 	}
 	result, err := c.repo.RemoteService(c.historyMode).WriteThenSync(ctx, write, nil)
 	if err == nil {

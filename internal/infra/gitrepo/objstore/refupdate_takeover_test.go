@@ -53,7 +53,7 @@ func TestStaleRefLockIsTakenOverByOneWriter(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				errs[i] = UpdateRef(dir, RefUpdate{Name: name, Expected: current, Next: next(round, i), NoSync: true}, PlatformOps)
+				errs[i] = UpdateRef(dir, RefUpdate{Name: name, Expected: current, Next: next(round, i), NoSync: true}, PlatformOps())
 			}()
 		}
 		close(start)
@@ -124,7 +124,7 @@ func TestStaleRefLockTakeoverIsExclusive(t *testing.T) {
 	if taken, err := tryLockFile(other, true); err != nil || !taken {
 		t.Fatalf("take the takeover lock: %v, %v", taken, err)
 	}
-	if err := UpdateRef(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps); !errors.Is(err, ErrRefLocked) {
+	if err := UpdateRef(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps()); !errors.Is(err, ErrRefLocked) {
 		t.Fatalf("update while another writer takes the stale lock over: %v; want errRefLocked", err)
 	}
 	if now, err := os.Stat(lockPath); err != nil || !os.SameFile(stale, now) {
@@ -136,10 +136,10 @@ func TestStaleRefLockTakeoverIsExclusive(t *testing.T) {
 
 	// The takeover is free again: one writer takes the stale lock over and
 	// moves the ref, and the next one holds a lock of its own.
-	if err := UpdateRef(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps); err != nil {
+	if err := UpdateRef(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps()); err != nil {
 		t.Fatalf("update over a stale lock: %v", err)
 	}
-	live, err := BeginRefUpdate(dir, RefUpdate{Name: name, Expected: gittest.HashOf(1), Next: gittest.HashOf(2), NoSync: true}, PlatformOps, nil)
+	live, err := BeginRefUpdate(dir, RefUpdate{Name: name, Expected: gittest.HashOf(1), Next: gittest.HashOf(2), NoSync: true}, PlatformOps(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestRefUpdateLeavesALockThatIsNoLongerItsOwn(t *testing.T) {
 			t.Parallel()
 			dir := gittest.NewBareRepo(t)
 			lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
-			slow, err := BeginRefUpdate(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps, nil)
+			slow, err := BeginRefUpdate(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -184,10 +184,10 @@ func TestRefUpdateLeavesALockThatIsNoLongerItsOwn(t *testing.T) {
 			}
 			slow.begun = stalled.UnixNano()
 
-			if err := UpdateRef(dir, RefUpdate{Name: name, Next: gittest.HashOf(2), NoSync: true}, PlatformOps); err != nil {
+			if err := UpdateRef(dir, RefUpdate{Name: name, Next: gittest.HashOf(2), NoSync: true}, PlatformOps()); err != nil {
 				t.Fatalf("the writer that takes the stale lock over: %v", err)
 			}
-			live, err := BeginRefUpdate(dir, RefUpdate{Name: name, Expected: gittest.HashOf(2), Next: gittest.HashOf(3), NoSync: true}, PlatformOps, nil)
+			live, err := BeginRefUpdate(dir, RefUpdate{Name: name, Expected: gittest.HashOf(2), Next: gittest.HashOf(3), NoSync: true}, PlatformOps(), nil)
 			if err != nil {
 				t.Fatalf("the writer that holds the ref now: %v", err)
 			}
@@ -225,7 +225,7 @@ func TestRefUpdateKnowsAClosedLockByItsContent(t *testing.T) {
 	dir := gittest.NewBareRepo(t)
 	name := plumbing.ReferenceName(domain.MainRef)
 	lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
-	txn, err := BeginRefUpdate(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps, nil)
+	txn, err := BeginRefUpdate(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestRefUpdateWithAnOldLockOfItsOwnStillCommits(t *testing.T) {
 	t.Parallel()
 	dir := gittest.NewBareRepo(t)
 	name := plumbing.ReferenceName(domain.MainRef)
-	txn, err := BeginRefUpdate(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps, nil)
+	txn, err := BeginRefUpdate(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoSync: true}, PlatformOps(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,5 +270,73 @@ func TestRefUpdateWithAnOldLockOfItsOwnStillCommits(t *testing.T) {
 	}
 	if got, err := ReadRef(dir, name); err != nil || got != gittest.HashOf(1) {
 		t.Fatalf("main holds %s (%v), want %s", got, err, gittest.HashOf(1))
+	}
+}
+
+// TestRefUpdateAsksForItsLockRightBeforeTheRename stalls a writer inside
+// Commit, in the barrier that orders its lock before the rename, for longer
+// than a lock may be held: meanwhile its lock is taken over as stale, the
+// ref moves, and a third writer holds a lock of its own at the same path.
+// When the barrier returns, the stalled writer must find that the lock at
+// the path is no longer its own, and neither rename it over the ref nor
+// remove it.
+//
+// The check used to be made when Commit began, and only for an update that
+// was already old then: a writer that aged inside Commit (a flush that
+// hangs, a process that was stopped) renamed the third writer's lock over
+// the ref, published a value nobody had compared, and reported success.
+// The stall is a barrier that does not return, the flush primitive every
+// synced update calls between its check and its rename; the minute it
+// lasts is the file's time set back, and the update's own start with it,
+// which is what the update goes by where it cannot hold its lock open
+// (keepsRefLockOpen).
+func TestRefUpdateAsksForItsLockRightBeforeTheRename(t *testing.T) {
+	t.Parallel()
+	dir := gittest.NewBareRepo(t)
+	name := plumbing.ReferenceName(domain.MainRef)
+	lockPath := filepath.Join(dir, "refs", "heads", "main.lock")
+
+	var slow, live *RefTxn
+	stalling := syncOps(&gittest.SyncCounter{})
+	stalling.Barrier = func(string) error {
+		stalled := time.Now().Add(-time.Minute)
+		if err := os.Chtimes(lockPath, stalled, stalled); err != nil {
+			t.Error(err)
+		}
+		slow.begun = stalled.UnixNano()
+		if err := UpdateRef(dir, RefUpdate{Name: name, Next: gittest.HashOf(2), NoSync: true}, PlatformOps()); err != nil {
+			t.Errorf("the writer that takes the stale lock over: %v", err)
+		}
+		var err error
+		if live, err = BeginRefUpdate(dir, RefUpdate{Name: name, Expected: gittest.HashOf(2), Next: gittest.HashOf(3), NoSync: true}, PlatformOps(), nil); err != nil {
+			t.Errorf("the writer that holds the ref now: %v", err)
+		}
+		return nil
+	}
+	slow, err := BeginRefUpdate(dir, RefUpdate{Name: name, Next: gittest.HashOf(1), NoFullFlush: true}, stalling, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Abort()
+
+	err = slow.Commit()
+	if live == nil {
+		t.Fatalf("the barrier of the commit did not run: %v", err)
+	}
+	if !errors.Is(err, errRefLockLost) || !errors.Is(err, ErrRefChanged) {
+		t.Fatalf("commit of the writer whose lock was taken over while it stalled: %v; want errRefLockLost, which a writer retries", err)
+	}
+	slow.Abort()
+	if got, err := ReadRef(dir, name); err != nil || got != gittest.HashOf(2) {
+		t.Fatalf("main holds %s (%v) after the stalled writer ended, want %s, the value of the writer that took its lock over", got, err, gittest.HashOf(2))
+	}
+	if got, err := os.ReadFile(lockPath); err != nil || string(got) != gittest.HashOf(3).String()+"\n" {
+		t.Fatalf("the lock of the writer that holds the ref: %q, %v; want it untouched", got, err)
+	}
+	if err := live.Commit(); err != nil {
+		t.Fatalf("commit of the writer that holds the ref: %v", err)
+	}
+	if got, err := ReadRef(dir, name); err != nil || got != gittest.HashOf(3) {
+		t.Fatalf("main holds %s (%v), want %s", got, err, gittest.HashOf(3))
 	}
 }

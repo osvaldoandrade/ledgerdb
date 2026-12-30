@@ -18,12 +18,15 @@ import (
 // syncOps returns the flush primitives of counter as the table a batch or a
 // compaction takes: each counts its calls into counter instead of flushing
 // (see gittest.SyncCounter, which cannot name Ops itself: these tests are
-// inside the package it would have to import). Package gitrepo has the same
-// five lines for its runtime.
+// inside the package it would have to import). The table is the platform's
+// with its primitives replaced, so it has deflate states of its own, as
+// every table has. Package gitrepo has the same lines for its runtime.
 //
 // Time: O(1) | Space: O(1).
 func syncOps(counter *gittest.SyncCounter) Ops {
-	return Ops{Writeout: counter.Writeout, Barrier: counter.Barrier, Dir: counter.Dir, External: counter.External, FullDir: counter.FullDir}
+	ops := PlatformOps()
+	ops.Writeout, ops.Barrier, ops.Dir, ops.External, ops.FullDir = counter.Writeout, counter.Barrier, counter.Dir, counter.External, counter.FullDir
+	return ops
 }
 
 // requireGit skips tests that shell out to the git CLI and returns the

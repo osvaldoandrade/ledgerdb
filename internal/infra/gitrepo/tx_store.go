@@ -97,7 +97,7 @@ func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, 
 // background compaction is on. A compaction never fails or undoes the
 // write: its failure goes to the owner of the runtime
 // (RuntimeOptions.CompactionFailed), and an inline one stops when ctx ends.
-// The result is zero with every error but objstore.ErrDurabilityUnknown,
+// The result is zero with every error but domain.ErrDurabilityUnknown,
 // which comes with the result of the write it is about: that write is
 // committed (main names its commit), and is compacted like any other.
 // Errors: those of putTx.
@@ -113,7 +113,7 @@ func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, 
 // that is due adds its own cost (see compactPacksIfDue).
 func (s *Store) PutTx(ctx context.Context, write chain.TxWrite) (chain.PutResult, error) {
 	out, err := s.putTx(ctx, write)
-	if err != nil && !errors.Is(err, objstore.ErrDurabilityUnknown) {
+	if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 		return chain.PutResult{}, err
 	}
 	if s.rt.background.Load() {
@@ -149,25 +149,30 @@ type pendingTx struct {
 // tries attemptTx until main stays still long enough.
 //
 // Guarantees: on error main is unmoved by this write and the outcome is
-// zero, but for objstore.ErrDurabilityUnknown: main moved and the write is
+// zero, but for domain.ErrDurabilityUnknown: main moved and the write is
 // committed, only the flush of the device that ends a write of full
 // durability failed (TestRefFlushFailureIsReportedAsCommittedNotLost), and
 // the outcome is that of the committed write. The objects it published
 // before it failed (an attempt that failed after publish, or a signed
 // commit, whose trees are published before the compare-and-swap) stay
-// unreferenced until gc prunes them.
+// unreferenced until gc prunes them. No transaction file of the stream is
+// ever replaced in the append mode: a write whose file is already there
+// fails as a write on a stream that moved does (see writeTxBlobs).
 // Errors: ctx.Err(); the error of domain.ParseDurability, wrapping
 // domain.ErrInvalidDurability, for a store whose durability does not exist;
 // git.ErrRepositoryNotExists, wrapped, when the path holds no repository;
 // domain.ErrRepoBusy when maintenance holds the repository lock past the
 // write timeout; domain.ErrHeadChanged, bare, when the stream's head is not
-// the expected one; after casMaxRetries lost compare-and-swaps,
-// domain.ErrHeadChanged wrapping the last ref error, which also matches
-// domain.ErrRefChanged; objstore.ErrDurabilityUnknown, wrapped (see
-// Guarantees); the other errors of the steps, as they are.
+// the expected one, or holds the file of the transaction already; after
+// casMaxRetries lost compare-and-swaps, domain.ErrHeadChanged wrapping the
+// last ref error, which also matches domain.ErrRefChanged;
+// domain.ErrDurabilityUnknown, wrapped (see Guarantees); the other errors
+// of the steps, as they are.
 // Concurrency: takes the repository lock shared for the whole write, and
 // the handle for each attempt only: while it waits between two attempts the
 // other operations of the process on the repository run, reads included.
+// Why the lock takes the directory requireRepository resolved: resolving it
+// a second time cost every write a stat (objstore.LockGitDirShared).
 //
 // Time: O(W + c·(p + T + x)) | Space: O(W + T + x), as for PutTx.
 func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, error) {
@@ -177,13 +182,14 @@ func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, err
 	if s.durabilityErr != nil {
 		return putOutcome{}, s.durabilityErr
 	}
-	if _, err := requireRepository(s.repoPath); err != nil {
+	gitDir, err := requireRepository(s.repoPath)
+	if err != nil {
 		return putOutcome{}, err
 	}
 
 	// Lock order: the cross-process repository lock is always taken before the
 	// in-process handle, so in-process maintenance cannot deadlock writers.
-	lock, err := objstore.LockRepoShared(ctx, s.repoPath, s.rt.writeLockTimeout)
+	lock, err := objstore.LockGitDirShared(ctx, gitDir, s.rt.writeLockTimeout)
 	if err != nil {
 		return putOutcome{}, err
 	}
@@ -199,7 +205,7 @@ func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, err
 		if err == nil || !errors.Is(err, storage.ErrReferenceHasChanged) {
 			// The write is over: committed, also when its last flush
 			// failed, or failed for a reason no other attempt changes.
-			if err != nil && !errors.Is(err, objstore.ErrDurabilityUnknown) {
+			if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 				return putOutcome{}, err
 			}
 			result := chain.PutResult{CommitHash: commitHash.String(), TxHash: write.TxHash, TxID: write.Tx.TxID}
@@ -228,7 +234,7 @@ func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, err
 // After a failed attempt the trees and the commit it staged are dropped, so
 // that the next one builds them again on the new main; the blobs stay. The
 // hash is that of the commit main was moved to, zero when it was not: it
-// comes with objstore.ErrDurabilityUnknown too (see commitTx), an attempt
+// comes with domain.ErrDurabilityUnknown too (see commitTx), an attempt
 // that staged nothing it could drop, since it published everything.
 // Errors: those of acquireRepo, gitDirOf, writeTxBlobs and commitTx.
 // Concurrency: holds the handle of the repository from its first line to
@@ -274,8 +280,18 @@ func (s *Store) attemptTx(ctx context.Context, write chain.TxWrite, pending *pen
 // Guarantees: the stream gets tx/<name> (txFileName in the append mode,
 // current.txpb in the amend mode, as write.HistoryMode says) and a HEAD
 // naming it; the state entry, when the write has one, gets tx/current.txpb
-// and its HEAD.
+// and its HEAD. In the append mode the edit of the transaction file only
+// adds (treeEdit.Add): applied to a tree that holds a file of that name
+// already, it fails with domain.ErrHeadChanged and replaces nothing.
 // Errors: those of objstore.WriteBlob.
+// Why the file of an append-mode transaction must be new: its name is the
+// timestamp and the operation of the transaction, so two transactions of
+// one document stamped in the same nanosecond (a coarse clock, a clock set
+// back) have one name, and the second would take the place of the first,
+// which the chain of the stream still names as a parent. The writers stamp
+// later than the head they read where they hold it; this refusal is what
+// holds for the rest, a writer that holds no head and a file that is not
+// the head.
 // Concurrency: it reads nothing but its arguments; objects belongs to the
 // write (or the integration) that calls.
 //
@@ -297,10 +313,11 @@ func writeTxBlobs(objects storer.EncodedObjectStorer, write chain.TxWrite) ([]tr
 	if err != nil {
 		return nil, err
 	}
-	edits := []treeEdit{
-		{Path: path.Join(streamPath, relTxPath), Hash: txBlobHash, Mode: filemode.Regular},
-		{Path: path.Join(streamPath, domain.StreamHeadFile), Hash: headBlobHash, Mode: filemode.Regular},
-	}
+	// Room for the two files of the state entry too, which nearly every
+	// write has: one allocation, where growing the slice made two.
+	edits := make([]treeEdit, 2, 4)
+	edits[0] = treeEdit{Path: path.Join(streamPath, relTxPath), Hash: txBlobHash, Mode: filemode.Regular, Add: write.HistoryMode != domain.HistoryModeAmend}
+	edits[1] = treeEdit{Path: path.Join(streamPath, domain.StreamHeadFile), Hash: headBlobHash, Mode: filemode.Regular}
 	if write.StatePath == "" || len(write.StateTxBytes) == 0 {
 		return edits, nil
 	}
@@ -332,16 +349,23 @@ func writeTxBlobs(objects storer.EncodedObjectStorer, write chain.TxWrite) ([]tr
 // Requires: the caller holds the repository lock and the handle, and rolls
 // objects back to its mark when the attempt fails.
 // Guarantees: the commit has main as its parent, or none in the amend mode
-// (write.HistoryMode) or for the first write. The hash returned is that of
-// the commit main holds through this attempt: the zero hash with every
-// error but objstore.ErrDurabilityUnknown, which is returned after main
-// moved.
+// (write.HistoryMode) or for the first write, and is dated as its
+// transaction is: write.Tx.Timestamp, which the use case read from its
+// clock port (the epoch for a timestamp before it, which git cannot
+// write). The hash returned is that of the commit main holds through this
+// attempt: the zero hash with every error but domain.ErrDurabilityUnknown,
+// which is returned after main moved.
+// Why the time of the transaction and not the wall clock: the adapter has
+// no clock of its own to ask, and the commit of a transaction then says
+// when the transaction was made, whatever the retries and the signing
+// between the two took.
 // Errors: the errors of loadWriteBase and loadStreamHeadHash;
-// domain.ErrHeadChanged from checkStreamHead; those of applyTreeEdits and
-// writeTxCommit; wrapped, the errors of objstore.BeginRefUpdate (a lost
-// compare-and-swap among them) and of objstore.RefTxn.Commit
-// (objstore.ErrDurabilityUnknown among them, with main moved); those of
-// objstore.Batch.Publish.
+// domain.ErrHeadChanged, bare, from checkStreamHead and for an append-mode
+// write whose transaction file the stream already holds; the other errors
+// of applyTreeEdits and those of writeTxCommit; wrapped, the errors of
+// objstore.BeginRefUpdate (a lost compare-and-swap among them) and of
+// objstore.RefTxn.Commit (domain.ErrDurabilityUnknown among them, with main
+// moved); those of objstore.Batch.Publish.
 //
 // Time: O(T + x + w) | Space: O(T + x + w), where T is the size of the
 // trees on the edited paths, x the size of the transaction at the head of
@@ -362,13 +386,19 @@ func (s *Store) commitTx(ctx context.Context, repo *git.Repository, gitDir strin
 
 	treeHash, err := applyTreeEdits(objects, base.treeHash, edits)
 	if err != nil {
+		if errors.Is(err, domain.ErrHeadChanged) {
+			// The file of the transaction is in the stream already: the
+			// conflict of the stream, as checkStreamHead words it, without
+			// the path the editor put in front.
+			err = domain.ErrHeadChanged
+		}
 		return plumbing.ZeroHash, err
 	}
 	parent := base.ref
 	if write.HistoryMode == domain.HistoryModeAmend {
 		parent = nil // every commit of the amend mode is a new root
 	}
-	commitHash, err := s.writeTxCommit(ctx, objects, treeHash, parent, write.Tx.TxID)
+	commitHash, err := s.writeTxCommit(ctx, objects, treeHash, parent, write.Tx.TxID, time.Unix(0, max(write.Tx.Timestamp, 0)))
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -395,7 +425,7 @@ func (s *Store) commitTx(ctx context.Context, repo *git.Repository, gitDir strin
 		hook()
 	}
 	if err := txn.Commit(); err != nil {
-		if !errors.Is(err, objstore.ErrDurabilityUnknown) {
+		if !errors.Is(err, domain.ErrDurabilityUnknown) {
 			commitHash = plumbing.ZeroHash // main did not move
 		}
 		return commitHash, fmt.Errorf("update main ref: %w", err)
@@ -442,20 +472,25 @@ type writeBase struct {
 // it (loose ref, then packed-refs), so the CAS expectation is exactly what the
 // commit was built on.
 //
-// Errors: errMainRefEmpty for a torn main (ensureMainRefIntact). Other
-// errors name the failed step.
+// Guarantees: main is read once: the read that returns its value is the one
+// that refuses a torn ref (objstore.ReadIntactRef). The update of the ref
+// reads it once more, under its lock, to compare.
+// Errors: errMainRefEmpty for a torn main, a zero-length loose ref:
+// reading past it would take main for absent, or for a stale value of
+// packed-refs, and history would be lost either way. Other errors name the
+// failed step.
 // Requires: the caller holds the handle of repo.
 //
 // Time: O(r + t) | Space: O(t), where r is the size of packed-refs, read
 // only when the loose ref is missing, and t the size of the root tree.
 func loadWriteBase(repo *git.Repository, gitDir string) (writeBase, error) {
 	name := plumbing.ReferenceName(mainRefName)
-	if err := ensureMainRefIntact(gitDir); err != nil {
-		return writeBase{}, err
-	}
-	hash, err := objstore.ReadRef(gitDir, name)
+	hash, torn, err := objstore.ReadIntactRef(gitDir, name)
 	if err != nil {
 		return writeBase{}, fmt.Errorf("read main ref: %w", err)
+	}
+	if torn {
+		return writeBase{}, errMainRefEmpty
 	}
 	if hash.IsZero() {
 		return writeBase{}, nil
@@ -478,7 +513,10 @@ func loadWriteBase(repo *git.Repository, gitDir string) (writeBase, error) {
 
 // ensureMainRefIntact rejects a zero-length loose main ref (see
 // errMainRefEmpty). objstore.ReadRef would treat it as absent, or fall back to
-// a stale packed-refs value; either way history would be lost.
+// a stale packed-refs value; either way history would be lost. It is the
+// check of the readers of main that read it with objstore.ReadRef (the
+// integration of a sync, the fast-forward of a fetch); a write makes the
+// check with the read itself (loadWriteBase).
 //
 // Errors: errMainRefEmpty (no sentinel outside the package) when the loose
 // ref holds only blanks.
@@ -694,20 +732,25 @@ func blobBytes(blob *object.Blob) ([]byte, error) {
 	return data, nil
 }
 
-// writeTxCommit writes the commit of a transaction. Signed commits are created
-// by `git commit-tree`, which reads the tree from disk, so the staged objects
-// are published first; the commit object git writes is then tracked for the
-// durability flush.
+// writeTxCommit writes the commit of the transaction txID, dated when.
+// Signed commits are created by `git commit-tree`, which reads the tree
+// from disk, so the staged objects are published first; the commit object
+// git writes is then tracked for the durability flush.
 //
-// Guarantees: the commit has parentRef as its parent, none when it is nil.
+// Guarantees: the commit has parentRef as its parent, none when it is nil;
+// its author and its committer are LedgerDB's, at when, to the second, in
+// UTC.
 // Errors: those of writeUnsignedCommit; for a signed commit, those of
 // objstore.Batch.Publish and commitTree.
+// Concurrency: the caller holds the handle of the repository, a signed
+// commit included: git, and the program that signs for it, run while the
+// other operations of the process on the repository wait.
 //
 // Time: O(1) | Space: O(1) for an unsigned commit; a signed one publishes
 // the staged objects first (see objstore.Batch.Publish) and runs git.
-func (s *Store) writeTxCommit(ctx context.Context, objects *objstore.Batch, treeHash plumbing.Hash, parentRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
+func (s *Store) writeTxCommit(ctx context.Context, objects *objstore.Batch, treeHash plumbing.Hash, parentRef *plumbing.Reference, txID string, when time.Time) (plumbing.Hash, error) {
 	if !s.options.SignCommits {
-		return writeUnsignedCommit(objects, treeHash, parentRef, txID)
+		return writeUnsignedCommit(objects, treeHash, parentRef, txID, when)
 	}
 	if err := objects.Publish(); err != nil {
 		return plumbing.ZeroHash, err
@@ -719,7 +762,7 @@ func (s *Store) writeTxCommit(ctx context.Context, objects *objstore.Batch, tree
 		// writeout done by publish).
 		extras = gitexec.FsyncObject
 	}
-	commitHash, err := s.commitTree(ctx, treeHash, parentRef, txID, ledgerCommit(time.Now()), extras)
+	commitHash, err := s.commitTree(ctx, treeHash, parentRef, txID, ledgerCommit(when), extras)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -728,16 +771,18 @@ func (s *Store) writeTxCommit(ctx context.Context, objects *objstore.Batch, tree
 }
 
 // writeUnsignedCommit stores the commit of a transaction through s: author
-// and committer "ledgerdb <ledgerdb@local>" at the current UTC time, the
-// message "ledgerdb tx <txID>", and baseRef as the parent when there is one.
+// and committer "ledgerdb <ledgerdb@local>" at when, in UTC, the message
+// "ledgerdb tx <txID>", and baseRef as the parent when there is one.
 //
 // Errors: go-git's error encoding the commit, wrapped; the errors of
 // s.SetEncodedObject, as they are.
-func writeUnsignedCommit(s storer.EncodedObjectStorer, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string) (plumbing.Hash, error) {
+//
+// Time: O(1) | Space: O(1): one commit object of a fixed shape.
+func writeUnsignedCommit(s storer.EncodedObjectStorer, treeHash plumbing.Hash, baseRef *plumbing.Reference, txID string, when time.Time) (plumbing.Hash, error) {
 	author := object.Signature{
 		Name:  "ledgerdb",
 		Email: "ledgerdb@local",
-		When:  time.Now().UTC(),
+		When:  when.UTC(),
 	}
 
 	commit := &object.Commit{

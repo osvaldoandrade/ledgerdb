@@ -152,7 +152,8 @@ func TestPutTxWhoseFlushFailsBeforeMainMovesIsNotCommitted(t *testing.T) {
 		rt := newTestRuntime(t)
 		store, _ := charRepoWithDocs(t, rt, "a")
 		refuse := func(string) error { return failed }
-		rt.durability = objstore.Ops{Writeout: func(*os.File) error { return failed }, Barrier: refuse, Dir: refuse, External: refuse, FullDir: refuse}
+		rt.durability.Writeout = func(*os.File) error { return failed }
+		rt.durability.Barrier, rt.durability.Dir, rt.durability.External, rt.durability.FullDir = refuse, refuse, refuse, refuse
 		if got := charPut(t, store, "b", 2); charHead(t, store, "b") != got {
 			t.Fatalf("head of the document a relaxed write wrote = %q, want %q", charHead(t, store, "b"), got)
 		}

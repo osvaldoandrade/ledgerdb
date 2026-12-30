@@ -405,7 +405,7 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 //
 // Time: O(n) | Space: O(n), where n is the size of the manifest.
 func WriteManifestFile(path string, manifest domain.Manifest, replace bool) error {
-	return writeManifestFile((&Runtime{durability: objstore.PlatformOps}).persistFile(true), path, manifest, replace)
+	return writeManifestFile((&Runtime{durability: objstore.PlatformOps()}).persistFile(true), path, manifest, replace)
 }
 
 // writeManifestFile is WriteManifestFile with the two flushes as persist

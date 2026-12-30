@@ -2,6 +2,7 @@ package objstore
 
 import (
 	"bytes"
+	"compress/zlib"
 	"crypto/sha1"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -49,13 +51,19 @@ type Batch struct {
 
 	gitDir string
 	// Sync orders objects and the ref value before the ref moves (full and
-	// ordered); Full also flushes the device once the ref moved; Ops are
-	// the flush primitives of the batch. NewBatch sets the three and
-	// nothing changes them: the write that owns the batch reads them, to
-	// move its ref as durably as it stored its objects.
+	// ordered); Full also flushes the device once the ref moved; Ops is
+	// the table of the runtime the batch flushes and compresses with.
+	// NewBatch sets the three and nothing changes them: the write that
+	// owns the batch reads them, to move its ref as durably as it stored
+	// its objects.
 	Sync bool
 	Full bool
-	Ops  Ops
+	// barriers counts the barriers Publish issued, so the ref update knows
+	// whether its lock content is already ordered. It shares a word with
+	// the two flags, so the table, which grew by the deflate states, left
+	// the batch in the size class it had.
+	barriers int32
+	Ops      Ops
 
 	known    map[plumbing.Hash]struct{}
 	pending  []PackObject
@@ -63,25 +71,26 @@ type Batch struct {
 	// hasher names the objects the batch stages, with one SHA-1 state for
 	// them all.
 	hasher objectHasher
-	// barriers counts the barriers Publish issued, so the ref update knows
-	// whether its lock content is already ordered.
-	barriers int
 	// packs lists the pack base paths published by this batch. Only a
 	// test reads it: TestObjectBatchPublishesOnePack.
 	packs []string
 }
 
-// Ops are the flush primitives of the object store (platform specific):
-// what a batch, a ref update and a pack merge flush with. This package
-// keeps none: the runtime of the adapter (gitrepo.Runtime) holds the table
-// its writes use and passes it to every call that flushes, which is where
-// tests replace it to observe the protocol.
+// Ops is what the object store needs of the process that owns it, which
+// this package keeps none of: the flush primitives of the platform, which
+// a batch, a ref update and a pack merge flush with, and the deflate
+// states the packs written with the table share. The runtime of the
+// adapter (gitrepo.Runtime) holds the table its writes use and passes it to
+// every call that flushes or writes a pack, which is where tests replace a
+// primitive to observe the protocol.
 //
-// Invariants: every field is set; PlatformOps is the production table, and
-// a test table counts the calls of the protocol.
-// Concurrency: plain function values, read by every write of the runtime
-// that holds the table; replaced only before the writes that use them
-// start.
+// Invariants: every field is set: a table comes from PlatformOps, and a
+// test changes the primitives of one. A copy of a table shares the deflate
+// states of the table it was copied from.
+// Concurrency: the primitives are plain function values, read by every
+// write of the runtime that holds the table and replaced only before the
+// writes that use them start; the deflate states are pooled, for any
+// number of writes at once.
 type Ops struct {
 	// Writeout pushes a file's data and metadata to the device, without
 	// flushing the device's cache where the platform can tell the two apart.
@@ -95,17 +104,45 @@ type Ops struct {
 	External func(path string) error
 	// FullDir makes a directory entry durable, device cache included.
 	FullDir func(path string) error
+	// deflaters pools the deflate states (*zlib.Writer, see newDeflater) of
+	// the packs written with the table: one per pack being encoded, so the
+	// writes of a runtime make as many states as run at once, and the
+	// states live and die with the runtime that holds the table.
+	deflaters *sync.Pool
 }
 
-// PlatformOps are the flush primitives of this platform: what
-// gitrepo.NewRuntime gives a runtime. The full flush of a directory is the
-// one the whole module shares (platform.SyncDir). Never assigned.
-var PlatformOps = Ops{
-	Writeout: syncWriteout,
-	Barrier:  syncBarrier,
-	Dir:      syncDirWriteout,
-	External: syncExternalObject,
-	FullDir:  platform.SyncDir,
+// PlatformOps returns the table of this platform, with deflate states of
+// its own: what gitrepo.NewRuntime gives a runtime. The full flush of a
+// directory is the one the whole module shares (platform.SyncDir).
+//
+// Guarantees: two tables it returned share nothing, so two runtimes pool
+// their deflate states apart.
+// Why a function and not a variable: an exported variable can be assigned
+// from anywhere in the module, and the deflate states must belong to the
+// one runtime that asked for the table.
+//
+// Time: O(1) | Space: O(1): the empty pool.
+func PlatformOps() Ops {
+	return Ops{
+		Writeout:  syncWriteout,
+		Barrier:   syncBarrier,
+		Dir:       syncDirWriteout,
+		External:  syncExternalObject,
+		FullDir:   platform.SyncDir,
+		deflaters: &sync.Pool{New: newDeflater},
+	}
+}
+
+// newDeflater makes a deflate state for the pool of a table. Level 1 (best
+// speed) is git's default for loose objects (core.looseCompression);
+// maintenance recompresses.
+//
+// Why pooled: a state holds the tables and the window of the compressor,
+// hundreds of kilobytes that zlib allocates on first use: one per pack
+// would dominate the allocations of a write.
+func newDeflater() any {
+	zw, _ := zlib.NewWriterLevel(nil, zlib.BestSpeed) // the level is valid: no error
+	return zw
 }
 
 // NewBatch returns the object store of one write over st, flushing at
@@ -310,7 +347,11 @@ func (b *Batch) loosePath(hash plumbing.Hash) string {
 // Guarantees: on success the staged objects are in one new pack (none when
 // nothing was staged) and, when synced, the pack's barrier is counted and
 // the tracked external objects and their directories are written out;
-// nothing is left to publish. On error the staged objects stay staged.
+// nothing is left to publish. When the pack fails the staged objects stay
+// staged (a pack whose directory could not be written out is in place all
+// the same, and publishing again writes the same files under the same
+// name); a failed flush of an external object comes after the staged
+// objects were published.
 // Errors: those of EncodePack and WritePackFiles; the error of a flush
 // primitive, wrapped under the step that failed, the object or its
 // directory (pinned by TestBatchPublishReportsAnExternalObjectItCannotFlush).
@@ -321,7 +362,7 @@ func (b *Batch) loosePath(hash plumbing.Hash) string {
 // and e the number of external objects.
 func (b *Batch) Publish() error {
 	if len(b.pending) > 0 {
-		files, err := EncodePack(b.pending)
+		files, err := EncodePack(b.pending, b.Ops)
 		if err != nil {
 			return err
 		}

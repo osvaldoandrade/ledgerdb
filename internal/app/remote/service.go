@@ -344,8 +344,13 @@ func (e *UnpublishedError) Unwrap() error { return e.Err }
 // Guarantees: write runs only after a successful fetch, and the sync only
 // after a successful write. Once write returned without error its result is
 // returned, whatever the sync did: the write is committed. On a sync
-// conflict the write is kept under refs/ledgerdb/conflicts/.
-// Errors: the fetch's and write's, as they are, with the zero result; the
+// conflict the write is kept under refs/ledgerdb/conflicts/. A write that
+// is committed while its last flush failed (domain.ErrDurabilityUnknown)
+// keeps its result too, and is not synced: its error says that the device
+// did not take the commit, and a later sync publishes it.
+// Errors: the fetch's and write's, as they are, with the zero result, but
+// for a write that failed with domain.ErrDurabilityUnknown, whose result
+// comes back beside its error; the
 // sync's as an *UnpublishedError that carries the commit and the transaction
 // id of the write and reads and matches as the sync's error does. A write
 // that returns the zero result named nothing it committed (the CLI's writes
@@ -375,7 +380,10 @@ func (s *Service) WriteThenSync(ctx context.Context, write func() (chain.PutResu
 	}
 	written, err := write()
 	if err != nil {
-		return chain.PutResult{}, err
+		if !errors.Is(err, domain.ErrDurabilityUnknown) {
+			written = chain.PutResult{}
+		}
+		return written, err
 	}
 	if progress == nil {
 		_, err = s.Sync(ctx, domain.SyncOptions{PushFirst: true})

@@ -45,8 +45,10 @@ func NewRevertService(repoPath string, ports Ports, codecs chain.Codecs, layout 
 // Guarantees: every transaction stays in the stream; the restore is a new
 // transaction on top of the current head, written by PutService.Put (the
 // document as of the target; a patch target is replayed up to it) or by
-// DeleteService.Delete (a tombstone target), with their guarantees. The
-// target may be the head itself. A content hash names one transaction, and
+// DeleteService.Delete (a tombstone target), with their guarantees, and
+// stamped later than the head the revert read (see writer.newTx): a put
+// that restores a PUT of the same nanosecond would otherwise take its file.
+// The target may be the head itself. A content hash names one transaction, and
 // whether the walk or the full read finds it, the same document is
 // restored.
 // Not guaranteed: that a tx id names its target only when no other
@@ -96,7 +98,7 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 	if err != nil {
 		return chain.PutResult{}, err
 	}
-	target, history, err := s.resolve(ctx, ref.stream(), want)
+	target, history, after, err := s.resolve(ctx, ref.stream(), want)
 	if err != nil {
 		return chain.PutResult{}, err
 	}
@@ -111,7 +113,7 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 	if err != nil {
 		return chain.PutResult{}, err
 	}
-	put := PutService{writer: s.writer, canonicalizer: s.canonicalizer, schema: s.schema}
+	put := PutService{writer: s.writer, canonicalizer: s.canonicalizer, schema: s.schema, after: after}
 	return put.Put(ctx, ref.collection, ref.docID, doc)
 }
 
@@ -119,7 +121,8 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 // the history the document as of it is replayed from: the chain from the
 // target (its first entry) down to the newest self-contained transaction at
 // or below it. The history of a tombstone target may be nil: nothing is
-// replayed for it.
+// replayed for it. With them comes the timestamp of the head of the stream
+// as the revert read it, which its write is stamped later than.
 //
 // The lazy walk answers for a target on the head chain, reading from the
 // head down to that self-contained transaction; for a tx id it answers with
@@ -136,16 +139,22 @@ func (s *RevertService) Revert(ctx context.Context, collection, docID string, op
 // Time: O(b) | Space: O(b), where b is the bytes read: from the head to the
 // target's history when the walk answers, the whole stream (and what the
 // walk read) otherwise.
-func (s *RevertService) resolve(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, error) {
-	if target, history, found, err := s.resolveLazy(ctx, streamPath, want); err != nil || found {
-		return target, history, err
+func (s *RevertService) resolve(ctx context.Context, streamPath string, want txRef) (target chain.Entry, history []chain.Entry, after int64, err error) {
+	entries, at, err := s.resolveLazy(ctx, streamPath, want)
+	switch {
+	case err != nil:
+		return chain.Entry{}, nil, 0, err
+	case at >= 0:
+		return entries[at], entries[at:], entries[0].Tx.Timestamp, nil
 	}
 	return s.resolveFull(ctx, streamPath, want)
 }
 
-// resolveLazy is resolve over a walk of the stream from its head. found
-// reports that the walk linked the target; when it is false and err is nil
-// the caller must read the whole stream.
+// resolveLazy is resolve over a walk of the stream from its head: the chain
+// the walk linked, newest first, so that its first entry is the head, and
+// the position of the target in it. A position of -1 without an error says
+// that the walk did not link the target: the caller must read the whole
+// stream.
 //
 // Errors: the walker's and the chain's, through mapChainErr (a failing walk
 // is not retried through the full read); ErrTxReferenceAmbiguous for a tx id
@@ -155,7 +164,7 @@ func (s *RevertService) resolve(ctx context.Context, streamPath string, want txR
 // Time: O(b + k·c) | Space: O(b), where b is the bytes of the blobs the walk
 // visits, k the number of entries linked and c the number of them that are
 // self-contained (the stop condition scans the entries at each of those).
-func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, bool, error) {
+func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want txRef) ([]chain.Entry, int, error) {
 	// Stop once the target is linked and the walk reached a tx replay can
 	// start from (the target itself when it is a snapshot or a tombstone).
 	until := func(entries []chain.Entry) bool {
@@ -172,14 +181,11 @@ func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want
 	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Until: until})
 	linked, err := walkChain(ctx, s.readStore, streamPath, chain.WalkOptions{}, f)
 	if err != nil || !linked {
-		return chain.Entry{}, nil, false, mapChainErr(err)
+		return nil, -1, mapChainErr(err)
 	}
 	entries := f.Entries()
 	at, err := want.find(entries)
-	if err != nil || at < 0 {
-		return chain.Entry{}, nil, false, err
-	}
-	return entries[at], entries[at:], true, nil
+	return entries, at, err
 }
 
 // resolveFull is resolve over every transaction of the stream, those off the
@@ -193,23 +199,24 @@ func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want
 //
 // Time: O(b + n) | Space: O(b + n), where b is the bytes of the stream's
 // transactions and n their number.
-func (s *RevertService) resolveFull(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, error) {
-	index, _, err := loadStream(ctx, s.readStore, s.decoder, s.hasher, streamPath)
+func (s *RevertService) resolveFull(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, int64, error) {
+	index, head, err := loadStream(ctx, s.readStore, s.decoder, s.hasher, streamPath)
 	if err != nil {
-		return chain.Entry{}, nil, err
+		return chain.Entry{}, nil, 0, err
 	}
 	target, err := want.lookup(index)
 	if err != nil {
-		return chain.Entry{}, nil, err
+		return chain.Entry{}, nil, 0, err
 	}
+	at, _ := index.Get(head) // the zero entry, stamped 0, for a head the index lacks
 	if target.Tx.Op == domain.TxOpDelete {
-		return target, nil, nil
+		return target, nil, at.Tx.Timestamp, nil
 	}
 	history, err := index.Chain(target.Hash)
 	if err != nil {
-		return chain.Entry{}, nil, err
+		return chain.Entry{}, nil, 0, err
 	}
-	return target, history, nil
+	return target, history, at.Tx.Timestamp, nil
 }
 
 // txRef names the target of a revert: key is its content hash when byHash is

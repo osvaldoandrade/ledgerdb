@@ -124,7 +124,7 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := objstore.MergePacks(ctx, repoDir, packs, false, objstore.PlatformOps); err != nil {
+		if _, err := objstore.MergePacks(ctx, repoDir, packs, false, objstore.PlatformOps()); err != nil {
 			t.Fatal(err)
 		}
 		if removed := rt.removePacks(packs); removed != len(packs) {
@@ -208,11 +208,11 @@ func TestRemovePacksKeepsPackWhosePackFileStays(t *testing.T) {
 	var packs []objstore.Pack
 	for i := 0; i < 3; i++ {
 		data := []byte(fmt.Sprintf("blob %d", i))
-		files, err := objstore.EncodePack([]objstore.PackObject{{Hash: plumbing.ComputeHash(plumbing.BlobObject, data), Type: plumbing.BlobObject, Data: data}})
+		files, err := objstore.EncodePack([]objstore.PackObject{{Hash: plumbing.ComputeHash(plumbing.BlobObject, data), Type: plumbing.BlobObject, Data: data}}, objstore.PlatformOps())
 		if err != nil {
 			t.Fatal(err)
 		}
-		base, err := objstore.WritePackFiles(gitDir, files, false, objstore.PlatformOps)
+		base, err := objstore.WritePackFiles(gitDir, files, false, objstore.PlatformOps())
 		if err != nil {
 			t.Fatal(err)
 		}

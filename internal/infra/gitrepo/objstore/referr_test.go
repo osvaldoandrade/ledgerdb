@@ -72,11 +72,11 @@ func TestUpdateRefCASMismatchMatchesTheDomain(t *testing.T) {
 	gitDir := t.TempDir()
 	name := plumbing.ReferenceName("refs/heads/main")
 	first := plumbing.NewHash("1111111111111111111111111111111111111111")
-	if err := UpdateRef(gitDir, RefUpdate{Name: name, Expected: plumbing.ZeroHash, Next: first, Message: "test"}, PlatformOps); err != nil {
+	if err := UpdateRef(gitDir, RefUpdate{Name: name, Expected: plumbing.ZeroHash, Next: first, Message: "test"}, PlatformOps()); err != nil {
 		t.Fatalf("create ref: %v", err)
 	}
 	stale := plumbing.NewHash("2222222222222222222222222222222222222222")
-	err := UpdateRef(gitDir, RefUpdate{Name: name, Expected: stale, Next: stale, Message: "test"}, PlatformOps)
+	err := UpdateRef(gitDir, RefUpdate{Name: name, Expected: stale, Next: stale, Message: "test"}, PlatformOps())
 	if !errors.Is(err, domain.ErrRefChanged) || !errors.Is(err, storage.ErrReferenceHasChanged) {
 		t.Fatalf("mismatch error %v: want both domain.ErrRefChanged and storage.ErrReferenceHasChanged", err)
 	}

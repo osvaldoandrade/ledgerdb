@@ -154,8 +154,8 @@ func (o *Object) Bytes() []byte { return o.data }
 // run, so the lookups of one Reader are serialized.
 // Why one mutex: a lookup takes microseconds, and almost every lookup
 // changes the state it reads (the recency order, the open files, the
-// caches, the scratch buffers of the indexes and the zlib reader of each
-// pack).
+// caches, the scratch buffers of the indexes and the zlib state the packs
+// share).
 // Why no context: go-git's object storer interface, which the git adapter
 // implements with this reader, passes none; the bounds on objects and
 // delta chains bound a lookup instead.
@@ -169,6 +169,7 @@ type Reader struct {
 	open    int        // packs whose index is open
 	tick    uint64     // use counter; openIndex stamps a pack's lastUse with it
 	bases   *baseCache // inflated delta bases, shared by every pack
+	zlib    inflater   // the zlib state every entry of every pack is inflated through
 
 	// The pack directory's modification time at the last listing, and when
 	// that listing ran: an unchanged directory is not listed again (see
@@ -284,9 +285,9 @@ func (r *Reader) Has(h plumbing.Hash) (bool, error) {
 	return err == nil, err
 }
 
-// Close closes every open file and forgets the listing and the cached bases.
-// The reader stays usable: the next lookup lists the directory again and
-// reopens what it needs.
+// Close closes every open file and forgets the listing, the cached bases
+// and the zlib state. The reader stays usable: the next lookup lists the
+// directory again, reopens what it needs and makes a zlib state again.
 //
 // Errors: the first error closing a file; every file is closed regardless.
 // Concurrency: holds r.mu, so it waits for a lookup in progress.
@@ -306,6 +307,7 @@ func (r *Reader) Close() error {
 	r.stamp = ""
 	r.dirModTime = time.Time{}
 	r.bases.clear()
+	r.zlib = inflater{}
 	return first
 }
 
@@ -723,7 +725,7 @@ func (r *Reader) descend(p *pack, offset int64, chain []link) ([]link, int, []by
 			return nil, 0, nil, err
 		}
 		if h.typ != objOfsDelta && h.typ != objRefDelta {
-			data, err := p.data.inflate(h)
+			data, err := p.data.inflate(&r.zlib, h)
 			if err != nil {
 				return nil, 0, nil, err
 			}
@@ -766,7 +768,7 @@ func (r *Reader) ascend(chain []link, typ int, data []byte) ([]byte, error) {
 		if err := r.openData(l.pack); err != nil {
 			return nil, err
 		}
-		delta, err := l.pack.data.inflate(l.header)
+		delta, err := l.pack.data.inflate(&r.zlib, l.header)
 		if err != nil {
 			return nil, err
 		}

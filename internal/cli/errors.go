@@ -115,6 +115,15 @@ type errorClass struct {
 // for the same reason: index specs that do not parse, a repository that
 // already exists, a metrics address that is not loopback.
 //
+// The first class is the write that is committed although it failed: its
+// last flush to the device did not succeed. It reports as a fault, exit 1
+// and kind internal, as it did before it had a class, and is never
+// retryable: running the command again would apply the write a second
+// time. Its details say that it is committed, and carry the commit and the
+// transaction id when the error brings them (committedDetails). It is
+// listed first so that whatever the flush failed with, no other class
+// reports the write as something a second run can settle.
+//
 // Invariants: never written.
 // Why only sentinels: the adapters wrap their failures so that errors.Is
 // matches a domain error (a lost compare-and-swap on a ref matches
@@ -128,6 +137,9 @@ type errorClass struct {
 // one-shot commands. The values are read when an error is classified, after
 // every package has initialized its sentinels.
 var errorClasses = []errorClass{
+	{code: ExitInternal, kind: KindInternal, details: committedDetails, sentinels: []*error{
+		&domain.ErrDurabilityUnknown,
+	}},
 	{code: ExitNotFound, kind: KindNotFound, sentinels: []*error{
 		&domain.ErrDocNotFound,
 		&docapp.ErrDocDeleted,
@@ -409,8 +421,9 @@ func syncConflictDetails(err error) any {
 }
 
 // unpublishedDetailsOutput is the "details" of the error JSON of a write
-// that is committed locally while the sync after it failed: that it is
-// committed, the commit, the id of its transaction, and, when the sync
+// that is committed locally although its command failed: the sync after it
+// failed, or its own last flush to the device did. It says that the write
+// is committed, the commit, the id of its transaction, and, when the sync
 // stopped on a conflict, the fields of that conflict as the error of `sync`
 // reports them.
 type unpublishedDetailsOutput struct {
@@ -418,6 +431,23 @@ type unpublishedDetailsOutput struct {
 	Commit    string `json:"commit,omitempty"`
 	TxID      string `json:"tx_id,omitempty"`
 	*syncConflictDetailsOutput
+}
+
+// committedDetails returns the "details" of err, the error of a write that
+// is committed while its last flush to the device failed
+// (domain.ErrDurabilityUnknown): {"committed": true}, with "commit" and
+// "tx_id" when the error carries the result of the write (*committedError:
+// the write of one document), in the fields a write that is committed and
+// not published reports them in (unpublishedDetailsOutput).
+//
+// Time: O(w) | Space: O(1), where w is the depth of err's wrapping.
+func committedDetails(err error) any {
+	out := unpublishedDetailsOutput{Committed: true}
+	var committed *committedError
+	if errors.As(err, &committed) {
+		out.Commit, out.TxID = committed.result.CommitHash, committed.result.TxID
+	}
+	return out
 }
 
 // unpublishedDetails returns the "details" of err, the error of a write

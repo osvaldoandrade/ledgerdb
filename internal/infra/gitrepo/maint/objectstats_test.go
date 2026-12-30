@@ -77,11 +77,11 @@ func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 		return objects
 	}
 	for _, objects := range [][]objstore.PackObject{blobs("big", 50), blobs("small", 7), blobs("tiny", 3)} {
-		files, err := objstore.EncodePack(objects)
+		files, err := objstore.EncodePack(objects, objstore.PlatformOps())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := objstore.WritePackFiles(gitDir, files, false, objstore.PlatformOps); err != nil {
+		if _, err := objstore.WritePackFiles(gitDir, files, false, objstore.PlatformOps()); err != nil {
 			t.Fatal(err)
 		}
 	}

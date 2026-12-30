@@ -30,15 +30,19 @@ func NewDeleteService(repoPath string, ports Ports, codecs chain.Codecs, layout 
 // repository the service is bound to.
 //
 // Guarantees: one commit appends the DELETE to the stream (chained, in
-// append mode, to the head transaction it read) and makes that same
-// transaction the state entry; the write is conditional on that head.
+// append mode, to the head transaction it read, and stamped later than it:
+// see writer.newTx) and makes that same transaction the state entry; the
+// write is conditional on that head.
 // Errors, in this order: those of locate; the store's when the head
 // transaction cannot be read (domain.ErrDocNotFound for a document without
 // a stream, as the store returns it); domain.ErrDocNotFound for an empty
 // head; the
 // decoder's; ErrDocDeleted when the head is a tombstone already; the id
-// generator's; the encoder's; the store's write (domain.ErrHeadChanged).
-// Nothing is written after an error.
+// generator's; the encoder's; the store's write (domain.ErrHeadChanged;
+// domain.ErrDurabilityUnknown, wrapped).
+// Nothing is written after an error, but for domain.ErrDurabilityUnknown,
+// which comes with the result of the write: the tombstone is committed, and
+// only the flush that makes the commit durable failed.
 // Concurrency: see the package comment.
 // Why the head transaction is read, not only its hash: its operation tells
 // whether the document is deleted already.
@@ -66,7 +70,7 @@ func (s *DeleteService) Delete(ctx context.Context, collection, docID string) (c
 		return chain.PutResult{}, ErrDocDeleted
 	}
 	head := s.hasher.SumHex(blob.Bytes)
-	tx, err := s.newTx(ref, domain.TxOpDelete, head, "")
+	tx, err := s.newTx(ref, domain.TxOpDelete, head, headTx.Timestamp, "")
 	if err != nil {
 		return chain.PutResult{}, err
 	}

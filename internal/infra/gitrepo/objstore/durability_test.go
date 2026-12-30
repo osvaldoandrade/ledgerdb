@@ -32,7 +32,7 @@ func newTestBatch(t *testing.T, durability domain.Durability) (*Batch, *git.Repo
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewBatch(repo.Storer, dir, durability, PlatformOps), repo, dir
+	return NewBatch(repo.Storer, dir, durability, PlatformOps()), repo, dir
 }
 
 // TestObjectBatchPublishesOnePack checks the publish protocol of a batch in
@@ -141,7 +141,7 @@ func TestEncodePackIndexMatchesGitIndexPack(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		add(plumbing.BlobObject, fmt.Sprintf("blob number %d", i))
 	}
-	files, err := EncodePack(objects)
+	files, err := EncodePack(objects, PlatformOps())
 	if err != nil {
 		t.Fatal(err)
 	}

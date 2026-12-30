@@ -55,11 +55,14 @@ func TestParseDurability(t *testing.T) {
 // flushing (see gittest.SyncCounter, which cannot name objstore.Ops itself:
 // the tests of objstore import it). The primitives read the fields of
 // counter when they run, so fields set after the table was installed still
-// apply.
+// apply. The table is the platform's with its primitives replaced, so it
+// has deflate states of its own, as every table has.
 //
 // Time: O(1) | Space: O(1).
 func syncOps(counter *gittest.SyncCounter) objstore.Ops {
-	return objstore.Ops{Writeout: counter.Writeout, Barrier: counter.Barrier, Dir: counter.Dir, External: counter.External, FullDir: counter.FullDir}
+	ops := objstore.PlatformOps()
+	ops.Writeout, ops.Barrier, ops.Dir, ops.External, ops.FullDir = counter.Writeout, counter.Barrier, counter.Dir, counter.External, counter.FullDir
+	return ops
 }
 
 // installSyncCounter makes every batch created by PutTx (through a store of

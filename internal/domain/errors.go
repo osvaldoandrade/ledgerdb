@@ -22,8 +22,12 @@ var ErrInvalidCollectionName = errors.New("invalid collection name")
 // ErrHeadChanged reports a write that lost a race with another writer: the
 // document's stream HEAD is no longer the one the write chained to or
 // expected (optimistic concurrency), or refs/heads/main kept moving through
-// every attempt. Nothing was written and retrying can succeed; the CLI maps
-// it to a retryable conflict and the SDK exports it as is.
+// every attempt. It is also what an append-mode write gets whose
+// transaction would take the file of one the stream already holds (two
+// transactions of one operation stamped in the same nanosecond): the write
+// must be built again, on the stream as it is and with a later stamp.
+// Nothing was written and retrying can succeed; the CLI maps it to a
+// retryable conflict and the SDK exports it as is.
 var ErrHeadChanged = errors.New("stream head changed")
 
 // ErrSyncConflict reports that local and remote history cannot be integrated
@@ -49,6 +53,20 @@ var ErrRemoteChanged = errors.New("remote changed during sync; retry")
 // keep the text of the error they return, so callers see what they always
 // saw.
 var ErrRefChanged = errors.New("reference has changed concurrently")
+
+// ErrDurabilityUnknown reports a write that is committed, so that every
+// reader sees it, but whose last flush to the device failed: the ref moved,
+// and after a power loss it may read as it did before. It is not a failed
+// write: whoever returns it returns what the write committed beside it (the
+// commit, the transaction), and a caller that got it must not run the write
+// again, which would apply it a second time. It matches neither
+// ErrRefChanged nor any error a caller retries.
+//
+// The git adapter returns it wrapped, behind the step that failed and in
+// front of its cause; the CLI reports it as a fault (exit 1) that is not
+// retryable, with the commit in the details of the error, and its text
+// never changes.
+var ErrDurabilityUnknown = errors.New("write committed, durability unknown: the ref moved but its flush to disk failed")
 
 // ErrInvalidConflictPolicy rejects an unknown --on-conflict value.
 // ParseConflictPolicy returns it wrapped, with the value.

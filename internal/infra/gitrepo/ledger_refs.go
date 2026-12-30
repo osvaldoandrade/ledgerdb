@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/storage"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
@@ -65,7 +66,7 @@ func (s *Store) ReadLedgerRef(ctx context.Context, name string) (string, error) 
 // without a sentinel when next, or an expected that is not empty, is not a
 // full hash; the errors of gitDirForPath; those of objstore.UpdateRef but a
 // lost compare-and-swap, which is (false, nil). Each comes with false, but
-// objstore.ErrDurabilityUnknown, which comes with true: the ref moved, and
+// domain.ErrDurabilityUnknown, which comes with true: the ref moved, and
 // only the flush of the device that makes the move durable failed.
 // Concurrency: the compare-and-swap orders it with every other writer of the
 // ref, in any process; it takes no repository lock and no handle.
@@ -102,7 +103,7 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, name, expected, next string
 	switch {
 	case errors.Is(err, storage.ErrReferenceHasChanged):
 		return false, nil
-	case err != nil && !errors.Is(err, objstore.ErrDurabilityUnknown):
+	case err != nil && !errors.Is(err, domain.ErrDurabilityUnknown):
 		return false, err
 	}
 	return true, err

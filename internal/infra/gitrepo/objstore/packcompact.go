@@ -3,6 +3,8 @@ package objstore
 import (
 	"bufio"
 	"bytes"
+	"cmp"
+	"compress/zlib"
 	"context"
 	"crypto/sha1" //nolint:gosec // git pack and index trailers are SHA-1 checksums
 	"encoding/binary"
@@ -12,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,10 +33,12 @@ import (
 //
 // Write packs hold whole objects, so merging them copies the compressed
 // entries as they are (no inflate, no deflate), checking each entry against
-// the CRC32 its index records. Entries stored as deltas (packs from fetch)
-// are resolved and stored whole. Delta compression of the history is left to
-// maintenance (git repack), which also merges the packs compaction leaves
-// alone (compactMaxPackBytes and above).
+// the CRC32 its index records, in an index that was first checked against
+// its own checksum. Entries stored as deltas (packs from fetch) are
+// resolved, checked against the id they are stored under, and stored whole.
+// Delta compression of the history is left to maintenance (git repack),
+// which also merges the packs compaction leaves alone (compactMaxPackBytes
+// and above).
 //
 // Compaction only adds a pack and then deletes packs whose objects it holds,
 // so it needs no exclusive lock: writers and readers keep running (a reader
@@ -89,7 +94,7 @@ type Pack struct {
 //
 // Guarantees: nil and no error when packDir does not exist; a pack removed
 // while it is listed is left out.
-// Errors: the error reading packDir, as it is.
+// Errors: the error reading packDir, wrapped.
 // Why exported, with MergePacks: MergeDuePacks is their one caller in
 // production; outside this package only tests of the runtime's compaction
 // (package gitrepo) call them, to list and merge the packs of a store
@@ -103,7 +108,7 @@ func ListPacks(packDir string) ([]Pack, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, fmt.Errorf("list packs: %w", err)
 	}
 	names := make(map[string]bool, len(entries))
 	for _, entry := range entries {
@@ -337,8 +342,8 @@ func writeFailedNote(lock LockFile, note []byte) {
 //
 // Guarantees: (zero, false, nil) when another compaction holds it; the file
 // is created empty when missing.
-// Errors: the error of the open, wrapped; the error of the lock call, as it
-// is.
+// Errors: the error of the open and the error of the lock call, each
+// wrapped under its step.
 //
 // Time: O(1) | Space: O(1): two or three system calls.
 func TryCompactionLock(gitDir string) (LockFile, bool, error) {
@@ -349,6 +354,9 @@ func TryCompactionLock(gitDir string) (LockFile, bool, error) {
 	acquired, err := tryLockFile(lock.file, true)
 	if err != nil || !acquired {
 		_ = lock.file.Close()
+		if err != nil {
+			err = fmt.Errorf("lock compaction: %w", err)
+		}
 		return LockFile{}, false, err
 	}
 	return lock, true, nil
@@ -356,11 +364,13 @@ func TryCompactionLock(gitDir string) (LockFile, bool, error) {
 
 // mergeSourceError marks the failure of a merge that one of the packs it
 // read explains: an index or a pack that cannot be read, that do not belong
-// together, an entry that fails its checksum or does not resolve. The text
-// is the cause's. MergeDuePacks notes the packs of such a merge, since
-// merging them again would fail again; a failure of the pack being written
-// (no space, a flush that fails) or a cancelled context is not marked, and
-// the next write simply tries again.
+// together, an index that does not match its own checksum or does not tile
+// its pack, an entry that fails its checksum, does not resolve or resolves
+// to another object than the index names. The text is the cause's.
+// MergeDuePacks notes the packs of such a merge, since merging them again
+// would fail again; a failure of the pack being written (no space, a flush
+// that fails) or a cancelled context is not marked, and the next write
+// simply tries again.
 type mergeSourceError struct{ error }
 
 // Unwrap exposes the cause to errors.Is and errors.As.
@@ -385,8 +395,13 @@ type mergeSource struct {
 // merged pack is in place (in synced durability it is persisted, and its
 // renames ordered, before MergePacks returns).
 //
-// Guarantees: a failure before the pack is in place removes the temporary
-// files (see publishPack); a failed flush comes after both renames.
+// Guarantees: what the merged pack holds was verified on the way: the
+// index of every source against its own checksum and against its pack
+// (readMergeSources), every entry copied against the CRC-32 its index
+// records, and every object a delta resolved to against the id it is stored
+// under (merger.copyEntry). A failure before the pack is in place removes
+// the temporary files (see publishPack); a failed flush comes after both
+// renames.
 // Errors: ctx.Err() itself, looked at once per source pack and every
 // compactCheckEntries entries; those of readMergeSources and
 // writeMergedPack, which are mergeSourceError when a source explains them;
@@ -394,10 +409,10 @@ type mergeSource struct {
 // step.
 // Concurrency: see MergeDuePacks, whose caller holds the locks it needs.
 //
-// Time: O(M + D + m·log m) | Space: O(m + L), where M is the total size of
-// the packs, m the number of their objects, D the size of the objects their
-// deltas resolve to and L that of the largest entry or resolved object (see
-// copyPackEntries).
+// Time: O(M + D + m·log m) | Space: O(m + L + R), where M is the total size
+// of the packs, m the number of their objects, D the size of the objects
+// their deltas resolve to, L that of the largest entry or resolved object
+// and R the buffers of the merge, 512 KiB at most (see writeMergedPack).
 func MergePacks(ctx context.Context, gitDir string, packs []Pack, sync bool, ops Ops) (string, error) {
 	packDir := filepath.Join(gitDir, "objects", "pack")
 	sources, objects, err := readMergeSources(ctx, packs)
@@ -420,7 +435,7 @@ func MergePacks(ctx context.Context, gitDir string, packs []Pack, sync bool, ops
 			removeReadOnly(tmpPath)
 		}
 	}()
-	checksum, merged, err := writeMergedPack(ctx, tmp, filepath.Join(gitDir, "objects"), sources, objects)
+	checksum, merged, err := writeMergedPack(ctx, tmp, filepath.Join(gitDir, "objects"), sources, objects, ops)
 	if err != nil {
 		return "", err
 	}
@@ -454,12 +469,18 @@ func MergePacks(ctx context.Context, gitDir string, packs []Pack, sync bool, ops
 	return base, nil
 }
 
-// readMergeSources reads the index of every pack, checks that each pack is
-// the one its index describes, and counts the distinct objects of them all.
+// readMergeSources reads the index of every pack, checks that each index is
+// whole and that each pack is the one its index describes, and counts the
+// distinct objects of them all.
 //
 // Errors: ctx.Err() itself, looked at before each pack; an error reading an
-// index, wrapped, and the errors of checkPackTrailer, both as
-// mergeSourceError.
+// index, wrapped (an index that does not match its own checksum among
+// them: packread.ReadIndexEntries), and the errors of checkPackTrailer, both
+// as mergeSourceError.
+// Why slices.SortFunc for the order of the entries in their pack: the sort
+// is most of what an index of many objects costs here, and the one that
+// swaps through reflection took twice as long, more than the checksum of
+// the index that this merge now verifies.
 //
 // Time: O(m·log m) | Space: O(m), where m is the number of objects of the
 // packs.
@@ -477,13 +498,39 @@ func readMergeSources(ctx context.Context, packs []Pack) ([]mergeSource, int, er
 		if err := checkPackTrailer(p.Base+".pack", checksum); err != nil {
 			return nil, 0, mergeSourceError{err}
 		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Offset < entries[j].Offset })
+		slices.SortFunc(entries, func(a, b packread.IndexEntry) int { return cmp.Compare(a.Offset, b.Offset) })
 		for _, e := range entries {
 			unique[e.Hash] = struct{}{}
 		}
 		sources = append(sources, mergeSource{pack: p, entries: entries})
 	}
 	return sources, len(unique), nil
+}
+
+// mergeBufferBytes bounds each of the two buffers of a merge, the one the
+// sources are read through and the one the merged pack is written through.
+const mergeBufferBytes = 256 << 10
+
+// merger is the state of one merge: the pack being written and what every
+// source is read with, kept between the sources so that none of it is made
+// once per pack.
+//
+// Invariants: out.n is the offset of the next entry of the merged pack;
+// written holds the id of every object in merged, each once; zw is nil
+// until the first delta entry, and then a deflate state of ops the merger
+// gives back when it ends.
+// Concurrency: owned by the one goroutine that merges.
+type merger struct {
+	out     countingWriter
+	in      *bufio.Reader    // reads the entries of the source being copied
+	raw     []byte           // the entry being copied, as it is in its pack
+	deltas  *packread.Reader // resolves the entries stored as deltas
+	hasher  objectHasher     // names the objects the deltas resolve to
+	entry   bytes.Buffer     // a resolved object, encoded as a whole entry
+	zw      *zlib.Writer     // compresses the resolved objects
+	ops     Ops
+	written map[plumbing.Hash]struct{}
+	merged  []mergeEntry
 }
 
 // writeMergedPack streams to tmp a version 2 pack that holds every object of
@@ -493,36 +540,50 @@ func readMergeSources(ctx context.Context, packs []Pack) ([]mergeSource, int, er
 // Requires: objects is the number of distinct objects of sources
 // (readMergeSources).
 // Errors: ctx.Err() itself, looked at before each source; the errors of
-// copyPackEntries. Other errors name the failed step: copies that do not
+// merger.copyPack. Other errors name the failed step: copies that do not
 // add up to objects, a write that fails.
+// Why the buffers are sized by the sources: a merge of the packs of two
+// dozen small writes is a few dozen kilobytes, and a buffer of 256 KiB for
+// each source, which this once made, was most of what the merge, and four
+// tenths of what a write, allocated. One reader serves every source, as
+// large as the largest of them and never above mergeBufferBytes; the
+// writer is as large as all of them together, with the same bound.
 //
-// Time: O(M + D) | Space: O(m + L), where M is the total size of the
+// Time: O(M + D) | Space: O(m + L + R), where M is the total size of the
 // sources, m the number of objects, D the size of the objects their deltas
-// resolve to and L that of the largest entry or resolved object (see
-// copyPackEntries); writes go through a 256 KiB buffer.
-func writeMergedPack(ctx context.Context, tmp *os.File, objectsDir string, sources []mergeSource, objects int) (plumbing.Hash, []mergeEntry, error) {
-	sum := sha1.New() //nolint:gosec // pack trailer
-	buf := bufio.NewWriterSize(io.MultiWriter(tmp, sum), 256<<10)
-	out := &countingWriter{w: buf}
-	header := packHeader(uint32(objects))
-	if _, err := out.Write(header[:]); err != nil {
-		return plumbing.ZeroHash, nil, err
+// resolve to, L that of the largest entry or resolved object (see
+// merger.copyEntry) and R = min(256 KiB, the largest source) + min(256 KiB,
+// M), the read and the write buffer.
+func writeMergedPack(ctx context.Context, tmp *os.File, objectsDir string, sources []mergeSource, objects int, ops Ops) (plumbing.Hash, []mergeEntry, error) {
+	var largest, total int64
+	for _, src := range sources {
+		largest, total = max(largest, src.pack.Size), total+src.pack.Size
 	}
-
-	reader := packread.NewReader(objectsDir)
-	defer func() { _ = reader.Close() }()
-	written := make(map[plumbing.Hash]struct{}, objects)
-	merged := make([]mergeEntry, 0, objects)
+	sum := sha1.New() //nolint:gosec // pack trailer
+	buf := bufio.NewWriterSize(io.MultiWriter(tmp, sum), int(min(total, mergeBufferBytes)))
+	m := merger{
+		out:     countingWriter{w: buf},
+		in:      bufio.NewReaderSize(nil, int(min(largest, mergeBufferBytes))),
+		deltas:  packread.NewReader(objectsDir),
+		ops:     ops,
+		written: make(map[plumbing.Hash]struct{}, objects),
+		merged:  make([]mergeEntry, 0, objects),
+	}
+	defer m.close()
+	header := packHeader(uint32(objects))
+	if _, err := m.out.Write(header[:]); err != nil {
+		return plumbing.ZeroHash, nil, fmt.Errorf("write pack file: %w", err)
+	}
 	for _, src := range sources {
 		if err := ctx.Err(); err != nil {
 			return plumbing.ZeroHash, nil, err
 		}
-		if err := copyPackEntries(ctx, out, src.pack, src.entries, reader, written, &merged); err != nil {
+		if err := m.copyPack(ctx, src); err != nil {
 			return plumbing.ZeroHash, nil, err
 		}
 	}
-	if len(merged) != objects {
-		return plumbing.ZeroHash, nil, fmt.Errorf("merged %d objects, expected %d", len(merged), objects)
+	if len(m.merged) != objects {
+		return plumbing.ZeroHash, nil, fmt.Errorf("merged %d objects, expected %d", len(m.merged), objects)
 	}
 	if err := buf.Flush(); err != nil {
 		return plumbing.ZeroHash, nil, fmt.Errorf("write pack file: %w", err)
@@ -532,93 +593,129 @@ func writeMergedPack(ctx context.Context, tmp *os.File, objectsDir string, sourc
 	if _, err := tmp.Write(checksum[:]); err != nil {
 		return plumbing.ZeroHash, nil, fmt.Errorf("write pack file: %w", err)
 	}
-	return checksum, merged, nil
+	return checksum, m.merged, nil
 }
 
-// copyPackEntries appends the objects of one source pack that are not merged
-// yet. Whole-object entries are copied byte for byte (after checking their
-// CRC32); delta entries are resolved through reader and stored whole.
+// close releases what the merge held besides its buffers: the files of the
+// reader that resolved deltas, and the deflate state, back to its table.
+func (m *merger) close() {
+	_ = m.deltas.Close()
+	if m.zw != nil {
+		m.ops.deflaters.Put(m.zw)
+	}
+}
+
+// copyPack appends the objects of one source pack that are not merged yet
+// (merger.copyEntry), reading its entries in the order they lie in it.
 //
-// Requires: entries are the index entries of src, sorted by offset.
-// Guarantees: each object is written once across calls (written records
-// them) and gets its entry in merged.
+// Requires: src.entries are the index entries of the pack, sorted by
+// offset.
+// Guarantees: nothing is allocated for an entry before its bounds are
+// known to lie inside the pack.
 // Errors: ctx.Err() itself, looked at every compactCheckEntries entries;
-// what the source explains, as mergeSourceError: an index that does not
-// tile the pack, an object that fails its CRC check, a read of the pack or
-// a delta that does not resolve, each naming the pack or the object, and
-// the errors of opening the pack and of its stat as they are; write and
-// compression errors as they are, unmarked.
+// what the source explains, as mergeSourceError, each naming the pack: a
+// pack that cannot be opened or read, an index that does not tile it (an
+// entry that does not follow the one before, or ends beyond the pack);
+// those of copyEntry.
 //
-// Time: O(B + D) | Space: O(L), where B is the size of src, D the size of
-// the objects its deltas resolve to, and L the size of its largest entry or
-// resolved object.
-func copyPackEntries(ctx context.Context, out *countingWriter, src Pack, entries []packread.IndexEntry, reader *packread.Reader,
-	written map[plumbing.Hash]struct{}, merged *[]mergeEntry) error {
-	f, err := os.Open(src.Base + ".pack")
+// Time: O(B + D) | Space: O(L), where B is the size of the pack, D the
+// size of the objects its deltas resolve to, and L the size of its largest
+// entry or resolved object, in buffers the merger keeps for the next pack.
+func (m *merger) copyPack(ctx context.Context, src mergeSource) error {
+	name := filepath.Base(src.pack.Base)
+	f, err := os.Open(src.pack.Base + ".pack")
 	if err != nil {
-		return mergeSourceError{err}
+		return mergeSourceError{fmt.Errorf("read pack %s: %w", name, err)}
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return mergeSourceError{err}
+		return mergeSourceError{fmt.Errorf("read pack %s: %w", name, err)}
 	}
 	dataEnd := info.Size() - 20
-	in := bufio.NewReaderSize(io.NewSectionReader(f, 12, dataEnd-12), 256<<10)
+	m.in.Reset(io.NewSectionReader(f, 12, dataEnd-12))
 	pos := int64(12)
-	var raw []byte
-	for i, e := range entries {
+	for i, e := range src.entries {
 		if i%compactCheckEntries == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
 		end := dataEnd
-		if i+1 < len(entries) {
-			end = entries[i+1].Offset
+		if i+1 < len(src.entries) {
+			end = src.entries[i+1].Offset
 		}
-		if e.Offset != pos || end <= e.Offset {
-			return mergeSourceError{fmt.Errorf("pack %s: entry %s at %d does not follow %d", filepath.Base(src.Base), e.Hash, e.Offset, pos)}
+		switch {
+		case e.Offset != pos || end <= e.Offset:
+			return mergeSourceError{fmt.Errorf("pack %s: entry %s at %d does not follow %d", name, e.Hash, e.Offset, pos)}
+		case end > dataEnd:
+			return mergeSourceError{fmt.Errorf("pack %s: entry %s at %d ends beyond the pack", name, e.Hash, e.Offset)}
 		}
-		size := int(end - e.Offset)
-		if cap(raw) < size {
-			raw = make([]byte, size)
+		if size := int(end - e.Offset); cap(m.raw) < size {
+			m.raw = make([]byte, size)
+		} else {
+			m.raw = m.raw[:size]
 		}
-		raw = raw[:size]
-		if _, err := io.ReadFull(in, raw); err != nil {
-			return mergeSourceError{fmt.Errorf("read pack %s: %w", filepath.Base(src.Base), err)}
+		if _, err := io.ReadFull(m.in, m.raw); err != nil {
+			return mergeSourceError{fmt.Errorf("read pack %s: %w", name, err)}
 		}
 		pos = end
-		if _, dup := written[e.Hash]; dup {
-			continue
+		if err := m.copyEntry(name, e); err != nil {
+			return err
 		}
-		if crc32.ChecksumIEEE(raw) != e.CRC {
-			return mergeSourceError{fmt.Errorf("pack %s: object %s fails its CRC check", filepath.Base(src.Base), e.Hash)}
-		}
-		offset := out.n
-		crc := e.CRC
-		switch typ := raw[0] >> 4 & 7; typ {
-		case 1, 2, 3, 4:
-			if _, err := out.Write(raw); err != nil {
-				return err
-			}
-		default:
-			obj, err := reader.Object(e.Hash)
-			if err != nil {
-				return mergeSourceError{fmt.Errorf("resolve %s: %w", e.Hash, err)}
-			}
-			var entry bytes.Buffer
-			crc, err = appendPackEntry(&entry, PackObject{Hash: e.Hash, Type: obj.Type(), Data: obj.Bytes()})
-			if err != nil {
-				return err
-			}
-			if _, err := out.Write(entry.Bytes()); err != nil {
-				return err
-			}
-		}
-		written[e.Hash] = struct{}{}
-		*merged = append(*merged, mergeEntry{hash: e.Hash, offset: offset, crc: crc})
 	}
+	return nil
+}
+
+// copyEntry appends the object of e, whose entry is m.raw, to the merged
+// pack, unless an earlier source already gave it. A whole-object entry is
+// copied byte for byte; a delta entry is resolved and stored whole.
+//
+// Guarantees: the object gets its entry in m.merged, once across the
+// sources, under an id its content was checked against: a whole entry by
+// the CRC-32 the index records for it, an index whose own checksum
+// readMergeSources verified; a resolved object by its hash, since the
+// reader that resolves it looks the id up and trusts the index it finds it
+// in.
+// Errors: what the source explains, as mergeSourceError: an entry that
+// fails its CRC check, a delta that does not resolve, a resolved object
+// that does not hash to its id, each naming the pack or the object; write
+// and compression errors wrapped under their step, unmarked.
+//
+// Time: O(s + d) | Space: O(d), where s is the size of the entry and d that
+// of the object a delta resolves to: one CRC-32 of the entry, and for a
+// delta one SHA-1 and one deflate of the object.
+func (m *merger) copyEntry(pack string, e packread.IndexEntry) error {
+	if _, dup := m.written[e.Hash]; dup {
+		return nil
+	}
+	if crc32.ChecksumIEEE(m.raw) != e.CRC {
+		return mergeSourceError{fmt.Errorf("pack %s: object %s fails its CRC check", pack, e.Hash)}
+	}
+	entry, crc := m.raw, e.CRC
+	if typ := m.raw[0] >> 4 & 7; typ < 1 || typ > 4 {
+		obj, err := m.deltas.Object(e.Hash)
+		if err != nil {
+			return mergeSourceError{fmt.Errorf("resolve %s: %w", e.Hash, err)}
+		}
+		if m.hasher.id(obj.Type(), obj.Bytes()) != e.Hash {
+			return mergeSourceError{fmt.Errorf("pack %s: object %s does not hash to its id", pack, e.Hash)}
+		}
+		if m.zw == nil {
+			m.zw = m.ops.deflaters.Get().(*zlib.Writer)
+		}
+		m.entry.Reset()
+		if crc, err = appendPackEntry(&m.entry, PackObject{Hash: e.Hash, Type: obj.Type(), Data: obj.Bytes()}, m.zw); err != nil {
+			return fmt.Errorf("pack object %s: %w", e.Hash, err)
+		}
+		entry = m.entry.Bytes()
+	}
+	offset := m.out.n
+	if _, err := m.out.Write(entry); err != nil {
+		return fmt.Errorf("write pack file: %w", err)
+	}
+	m.written[e.Hash] = struct{}{}
+	m.merged = append(m.merged, mergeEntry{hash: e.Hash, offset: offset, crc: crc})
 	return nil
 }
 
@@ -627,25 +724,25 @@ func copyPackEntries(ctx context.Context, out *countingWriter, src Pack, entries
 //
 // Errors: one that names the pack when it is below the 32 bytes of a header
 // and a trailer, or ends with another checksum; open, stat and read errors
-// as they are.
+// wrapped under the read of the pack.
 //
 // Time: O(1) | Space: O(1): an open, a stat and one read of 20 bytes.
 func checkPackTrailer(path string, checksum plumbing.Hash) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("read pack %s: %w", filepath.Base(path), err)
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return fmt.Errorf("read pack %s: %w", filepath.Base(path), err)
 	}
 	var trailer plumbing.Hash
 	if info.Size() < 32 {
 		return fmt.Errorf("pack %s is truncated", filepath.Base(path))
 	}
 	if _, err := f.ReadAt(trailer[:], info.Size()-20); err != nil {
-		return err
+		return fmt.Errorf("read pack %s: %w", filepath.Base(path), err)
 	}
 	if trailer != checksum {
 		return fmt.Errorf("pack %s does not match its index", filepath.Base(path))
@@ -685,11 +782,13 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 // number is big endian.
 // Why one buffer: its size is known up front (offsets of 2 GiB and more,
 // rare, grow it once), so the index costs one allocation besides the copy.
+// Why slices.SortFunc: every write encodes an index, and the sort that
+// swaps through reflection allocated for each one.
 //
 // Time: O(n·log n) | Space: O(n), where n is len(entries).
 func encodePackIndex(entries []mergeEntry, checksum plumbing.Hash) []byte {
 	sorted := append([]mergeEntry(nil), entries...)
-	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i].hash[:], sorted[j].hash[:]) < 0 })
+	slices.SortFunc(sorted, func(a, b mergeEntry) int { return bytes.Compare(a.hash[:], b.hash[:]) })
 	var fanout [256]uint32
 	for _, e := range sorted {
 		fanout[e.hash[0]]++

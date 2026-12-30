@@ -2,7 +2,9 @@ package doc
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -128,19 +130,36 @@ func newWriter(repoPath string, ports Ports, codecs chain.Codecs, layout domain.
 // newTx starts the transaction a write appends to ref's stream after head:
 // the document's collection and id, op and schemaVersion, completed by
 // domain.NextTx with a new id, the clock's time and, in append mode, head as
-// its parent.
+// its parent. after is the timestamp of the transaction at head when the
+// writer holds it (or its copy in the state entry), 0 when it holds none.
 //
+// Guarantees: in append mode the transaction is stamped later than after:
+// the clock's time, or one nanosecond past after when the clock has not
+// passed it (a clock coarser than a write, a clock set back, a head
+// another replica stamped ahead of this one). In amend mode, and with
+// after 0, the stamp is the clock's time as it is.
 // Errors: the id generator's, as it is; the clock is not read then.
 // Concurrency: as the clock and the id generator.
+// Why later than the head: the file of an append-mode transaction is named
+// after its timestamp and its operation, so a transaction stamped as its
+// head is would take the head's place in the stream, and one stamped
+// earlier would sort before it. The store refuses a write that would
+// replace a file (domain.ErrHeadChanged); a writer that knows the head's
+// time does not ask it to. It is the rule of the sync writer
+// (remote.laterThan), for the one head a document write reads.
 //
 // Time: O(1) | Space: O(1), plus the id generator's and the clock's.
-func (w *writer) newTx(ref docRef, op domain.TxOp, head, schemaVersion string) (domain.Transaction, error) {
+func (w *writer) newTx(ref docRef, op domain.TxOp, head string, after int64, schemaVersion string) (domain.Transaction, error) {
 	id, err := w.ids.NewID()
 	if err != nil {
 		return domain.Transaction{}, err
 	}
+	now := w.clock.Now()
+	if after != 0 && w.mode != domain.HistoryModeAmend && now.UnixNano() <= after {
+		now = time.Unix(0, after+1)
+	}
 	tx := domain.Transaction{Collection: ref.collection, DocID: ref.docID, Op: op, SchemaVersion: schemaVersion}
-	return domain.NextTx(tx, id, w.clock.Now(), head, w.mode), nil
+	return domain.NextTx(tx, id, now, head, w.mode), nil
 }
 
 // sealed is a transaction with its encoded bytes and their hash: what the
@@ -180,9 +199,14 @@ func (w *writer) seal(tx *domain.Transaction) (sealed, error) {
 // (chain.ExpectNoStream when the stream did not exist).
 // Guarantees: the result is the store's, its commit hash always, with only
 // an empty tx hash or tx id filled in from stream: a store that does not
-// report them still tells the caller what it wrote.
+// report them still tells the caller what it wrote. It is zero with every
+// error but domain.ErrDurabilityUnknown, which comes with the result of the
+// write it is about: that write is committed, and its caller must be able
+// to say so.
 // Errors: the store's, as it is: domain.ErrHeadChanged when the stream moved
-// since head was read.
+// since head was read, or holds a transaction file of the name this one
+// would get; domain.ErrDurabilityUnknown, wrapped, when the write is
+// committed and its last flush failed.
 // Concurrency: as the store; the conditional write is what keeps concurrent
 // writers of one document from losing an update.
 // Why pointers and loose arguments: the TxWrite is built once, as the
@@ -209,7 +233,7 @@ func (w *writer) commit(ctx context.Context, streamPath, statePath, head string,
 		StateTxHash:        state.hash,
 		StateTx:            state.tx,
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 		return chain.PutResult{}, err
 	}
 	if result.TxHash == "" {
@@ -218,7 +242,7 @@ func (w *writer) commit(ctx context.Context, streamPath, statePath, head string,
 	if result.TxID == "" {
 		result.TxID = stream.tx.TxID
 	}
-	return result, nil
+	return result, err
 }
 
 // PutService writes a whole document: it creates the document, or replaces
@@ -230,6 +254,11 @@ type PutService struct {
 	writer
 	canonicalizer chain.Canonicalizer
 	schema        SchemaValidator // nil: documents are not validated
+	// after is the timestamp of the head transaction when whoever built the
+	// service holds it: a revert, which read the head on its way to its
+	// target. A put by itself reads only the hash of the head, and leaves
+	// it 0 (see writer.newTx).
+	after int64
 }
 
 // NewPutService builds a PutService bound to the repository at repoPath,
@@ -256,8 +285,14 @@ func NewPutService(repoPath string, ports Ports, codecs chain.Codecs, layout dom
 // names its own directory (domain.IsGitDirName); the store's head read;
 // ErrInvalidJSON wrapped with the canonicalizer's error (a cancelled context
 // comes back as it is); the validator's (ErrSchemaViolation); the id
-// generator's; the encoder's; the store's write (domain.ErrHeadChanged).
-// Nothing is written after an error.
+// generator's; the encoder's; the store's write: domain.ErrHeadChanged when
+// the stream moved since its head was read, and when, in append mode, the
+// stream holds a PUT stamped in the same nanosecond (a put holds no head
+// transaction to stamp later than, so the store refuses it: see
+// writer.newTx); domain.ErrDurabilityUnknown, wrapped.
+// Nothing is written after an error, but for domain.ErrDurabilityUnknown,
+// which comes with the result of the write: the document is written and
+// committed, and only the flush that makes the commit durable failed.
 // Concurrency: see the package comment.
 // Why the head is read in amend mode too: append chains the transaction to
 // it, and both modes ask PutTx to check that it did not move (no lost
@@ -294,7 +329,7 @@ func (s *PutService) Put(ctx context.Context, collection, docID string, payload 
 	if err != nil {
 		return chain.PutResult{}, err
 	}
-	tx, err := s.newTx(ref, domain.TxOpPut, head, version)
+	tx, err := s.newTx(ref, domain.TxOpPut, head, s.after, version)
 	if err != nil {
 		return chain.PutResult{}, err
 	}

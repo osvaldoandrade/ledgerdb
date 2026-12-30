@@ -197,7 +197,7 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := objstore.MergePacks(ctx, repoDir, packs, false, objstore.PlatformOps); err == nil || !strings.Contains(err.Error(), "CRC") {
+	if _, err := objstore.MergePacks(ctx, repoDir, packs, false, objstore.PlatformOps()); err == nil || !strings.Contains(err.Error(), "CRC") {
 		t.Fatalf("mergePacks error = %v, want a CRC failure", err)
 	}
 	if left := gittest.StagedTempFiles(t, repoDir); len(left) != 0 {

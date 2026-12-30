@@ -38,6 +38,7 @@ const (
 // one pack, about 35 KiB.
 func writeMergeBenchPacks(tb testing.TB, gitDir string) []Pack {
 	tb.Helper()
+	ops := PlatformOps()
 	for p := 0; p < mergeBenchPacks; p++ {
 		rng := rand.New(rand.NewSource(int64(p)))
 		objects := make([]PackObject, mergeBenchObjects)
@@ -46,11 +47,11 @@ func writeMergeBenchPacks(tb testing.TB, gitDir string) []Pack {
 			rng.Read(data)
 			objects[j] = PackObject{Hash: plumbing.ComputeHash(plumbing.BlobObject, data), Type: plumbing.BlobObject, Data: data}
 		}
-		files, err := EncodePack(objects)
+		files, err := EncodePack(objects, ops)
 		if err != nil {
 			tb.Fatalf("encode pack %d: %v", p, err)
 		}
-		if _, err := WritePackFiles(gitDir, files, false, PlatformOps); err != nil {
+		if _, err := WritePackFiles(gitDir, files, false, ops); err != nil {
 			tb.Fatalf("write pack %d: %v", p, err)
 		}
 	}
@@ -92,12 +93,13 @@ func BenchmarkMergePacks(b *testing.B) {
 			ctx := context.Background()
 			gitDir := b.TempDir()
 			packs := writeMergeBenchPacks(b, gitDir)
+			ops := PlatformOps() // one table for every merge, as a runtime holds one
 			latencies := make([]time.Duration, b.N)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := range latencies {
 				start := time.Now()
-				base, err := MergePacks(ctx, gitDir, packs, mode.sync, PlatformOps)
+				base, err := MergePacks(ctx, gitDir, packs, mode.sync, ops)
 				latencies[i] = time.Since(start)
 				b.StopTimer()
 				if err != nil {

@@ -442,6 +442,17 @@ func TestWriteThenSync(t *testing.T) {
 			wantLog:    []string{"fetch"},
 		},
 		{
+			name:       "a write committed while its last flush failed: its result comes back, and nothing is synced",
+			repo:       fakeRepo{},
+			write:      written,
+			writeErr:   fmt.Errorf("update main ref: %w: flush refs/heads: %w", domain.ErrDurabilityUnknown, broken),
+			want:       written,
+			wantErr:    "update main ref: write committed, durability unknown: the ref moved but its flush to disk failed: flush refs/heads: connection reset",
+			wantIs:     domain.ErrDurabilityUnknown,
+			wantWrites: 1,
+			wantLog:    []string{"fetch"},
+		},
+		{
 			name: "origin keeps moving: the write is committed and not published",
 			repo: fakeRepo{main: "commit-1", tracked: "seen", fetches: []fakeFetch{origin},
 				integrations: []*fakeIntegration{{local: "commit-1", relation: Ahead}}, pushes: []fakePush{{err: errRejected}}},

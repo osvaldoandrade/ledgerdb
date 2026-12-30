@@ -83,7 +83,7 @@ type testOrigin struct {
 func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) (*testOrigin, string) {
 	t.Helper()
 	bin, record := gittest.ReplyingGit(t, stdout, stderr, exitCode)
-	rt := &testOrigin{ops: objstore.PlatformOps}
+	rt := &testOrigin{ops: objstore.PlatformOps()}
 	rt.git = gitexec.Program{Bin: bin, Env: func() []string { return append(os.Environ(), "GIT_TERMINAL_PROMPT=1") }}
 	rt.origin.Git, rt.origin.Ops = &rt.git, &rt.ops
 	return rt, record

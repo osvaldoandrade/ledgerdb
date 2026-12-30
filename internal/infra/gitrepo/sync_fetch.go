@@ -109,7 +109,9 @@ func refuseGitDirCollections(trees *treeReader, incoming, held plumbing.Hash) er
 // main that has nothing in common with tip (a commit without parent: the
 // amend mode) stays, and what it was built on is kept when the reflog
 // tells it (keepBuiltOn): the tracking ref, which the fetch has just moved
-// past that commit, no longer says.
+// past that commit, no longer says. The result is true beside
+// domain.ErrDurabilityUnknown too: main moved, and only the flush that
+// makes the move durable failed.
 // Errors: domain.ErrRepoBusy when maintenance holds the repository past
 // syncLockTimeout; errStaleRepoView when the cached handle cannot read tip;
 // errMainRefEmpty; domain.ErrInvalidCollectionName, wrapped; those of
@@ -182,7 +184,7 @@ func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plu
 		// integrates the remote work on top of it.
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil || errors.Is(err, domain.ErrDurabilityUnknown), err
 }
 
 // localTree returns the tree of local, the local main rel relates to

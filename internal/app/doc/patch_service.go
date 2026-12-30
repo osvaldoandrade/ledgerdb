@@ -47,9 +47,10 @@ func NewPatchService(repoPath string, ports Ports, codecs chain.Codecs, layout d
 // from, in both history modes: in amend mode, where a transaction names no
 // parent, that is what makes a concurrent patch fail instead of being lost.
 // In append mode one commit appends a PATCH
-// carrying the canonical patch, chained to that head, to the stream, and
-// makes a MERGE carrying the patched document in canonical form, with no
-// parent, the state entry; in amend mode that MERGE is both. When the
+// carrying the canonical patch, chained to that head and stamped later than
+// the transaction the document was read from (see writer.newTx), to the
+// stream, and makes a MERGE carrying the patched document in canonical
+// form, with no parent, the state entry; in amend mode that MERGE is both. When the
 // collection enforces a schema, the version that accepted the patched
 // document is recorded.
 // Errors, in this order: those of locate, with domain.ErrMissingPayload as
@@ -61,10 +62,13 @@ func NewPatchService(repoPath string, ports Ports, codecs chain.Codecs, layout d
 // patcher's error; the
 // validator's; the id generator's; then, in the order the write builds its
 // transactions, the encoder's and the canonicalizer's (for the patched
-// document), as they are; the store's write (domain.ErrHeadChanged). So a
-// missing document is reported before anything about the patch, even a
-// patch that is not JSON. A cancelled context is never wrapped. Nothing is
-// written after an error.
+// document), as they are; the store's write (domain.ErrHeadChanged;
+// domain.ErrDurabilityUnknown, wrapped). So a missing document is reported
+// before anything about the patch, even a patch that is not JSON. A
+// cancelled context is never wrapped. Nothing is written after an error,
+// but for domain.ErrDurabilityUnknown, which comes with the result of the
+// write: the patch is committed, and only the flush that makes the commit
+// durable failed.
 // Concurrency: see the package comment.
 //
 // Time: O(r + m log m) | Space: O(r + m), plus the store's calls, the
@@ -85,7 +89,7 @@ func (s *PatchService) Patch(ctx context.Context, collection, docID string, patc
 		return chain.PutResult{}, domain.ErrDocNotFound
 	}
 	statePath := ref.state()
-	doc, err := s.currentDoc(ctx, streamPath, statePath, head)
+	doc, after, err := s.currentDoc(ctx, streamPath, statePath, head)
 	if err != nil {
 		return chain.PutResult{}, err
 	}
@@ -104,7 +108,7 @@ func (s *PatchService) Patch(ctx context.Context, collection, docID string, patc
 	if err != nil {
 		return chain.PutResult{}, err
 	}
-	tx, err := s.newTx(ref, domain.TxOpPatch, head, version)
+	tx, err := s.newTx(ref, domain.TxOpPatch, head, after, version)
 	if err != nil {
 		return chain.PutResult{}, err
 	}
@@ -128,7 +132,11 @@ func (s *PatchService) Patch(ctx context.Context, collection, docID string, patc
 }
 
 // currentDoc returns the document the patch applies to: the snapshot the
-// state entry carries, or else the replay of the stream up to head.
+// state entry carries, or else the replay of the stream up to head. With it
+// comes the timestamp of the transaction it was read from, which the patch
+// is stamped later than: the state entry's, a copy of the head's (a put and
+// a delete store one transaction as both, and the MERGE of a patch keeps
+// the timestamp of its PATCH), or the head's own after a replay.
 //
 // Requires: head is the hash of the stream's head, read just before.
 // Errors: the store's when the state entry cannot be read
@@ -142,10 +150,10 @@ func (s *PatchService) Patch(ctx context.Context, collection, docID string, patc
 //
 // Time: O(s) | Space: O(s) when the state entry answers, where s is its
 // size; rebuild's otherwise.
-func (s *PatchService) currentDoc(ctx context.Context, streamPath, statePath, head string) ([]byte, error) {
+func (s *PatchService) currentDoc(ctx context.Context, streamPath, statePath, head string) ([]byte, int64, error) {
 	blob, err := s.readStore.LoadHeadTx(ctx, statePath)
 	if err != nil && !errors.Is(err, domain.ErrDocNotFound) {
-		return nil, err
+		return nil, 0, err
 	}
 	if err == nil && len(blob.Bytes) > 0 {
 		tx, err := s.decoder.Decode(blob.Bytes)
@@ -153,13 +161,13 @@ func (s *PatchService) currentDoc(ctx context.Context, streamPath, statePath, he
 		case err != nil:
 			// Skipped: the stream answers below.
 		case tx.Op == domain.TxOpDelete:
-			return nil, ErrDocDeleted
+			return nil, 0, ErrDocDeleted
 		case carriesDoc(tx):
-			return tx.Snapshot, nil
+			return tx.Snapshot, tx.Timestamp, nil
 		}
 	}
-	doc, _, err := rebuild(ctx, s.readStore, s.decoder, s.hasher, s.patcher, streamPath, head)
-	return doc, err
+	doc, at, err := rebuild(ctx, s.readStore, s.decoder, s.hasher, s.patcher, streamPath, head)
+	return doc, at.Tx.Timestamp, err
 }
 
 // merge seals the MERGE snapshot of a patch from tx, the patch's

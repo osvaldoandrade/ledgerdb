@@ -146,7 +146,10 @@ func (in *integration) relate(ctx context.Context) error {
 // fast-forward to origin/main" or "ledgerdb sync: replay <n> local
 // commit(s) onto <origin's main>", n being the commits Replay rewrote. The
 // objects a replay wrote are ordered before the ref under full and ordered
-// durability, and durable with it under full.
+// durability, and durable with it under full. The result is the commit
+// main holds through this call: "" with every error but
+// domain.ErrDurabilityUnknown, which comes with the tip main was moved to,
+// since only the flush that makes the move durable failed.
 // Errors: remoteapp.ErrMainMoved, joined to the lost swap, when a local
 // writer moved main first; for a replay through a store whose durability
 // does not exist, the error of domain.ParseDurability, wrapping
@@ -189,10 +192,11 @@ func (in *integration) MoveMain(ctx context.Context) (string, error) {
 		}
 		move.Message = fmt.Sprintf("ledgerdb sync: replay %d local commit(s) onto %s", in.replayed, in.remote)
 	}
-	if err := in.store.rt.moveMain(in.gitDir, move); err != nil {
+	err := in.store.rt.moveMain(in.gitDir, move)
+	if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 		return "", err
 	}
-	return in.tip.String(), nil
+	return in.tip.String(), err
 }
 
 // moveMain is the only way sync and fetch move local main: the
@@ -248,7 +252,10 @@ const saveLocalMessage = "ledgerdb sync: preserve local main before conflict res
 // Guarantees: every commit the ref kept stays reachable from it: it only
 // moves to a commit whose first-parent chain holds the one it had. A
 // commit without parent (the amend mode) has no such chain, so there each
-// new local main gets a ref of its own.
+// new local main gets a ref of its own. The name comes with every ref that
+// was made or moved: beside nil, and beside domain.ErrDurabilityUnknown,
+// wrapped, when the ref holds local main and only the flush that makes it
+// durable failed.
 // Errors: the ref update's, wrapped; one with no sentinel when all hundred
 // names are taken.
 // Concurrency: each name is created, and each ref moved, by a
@@ -291,6 +298,9 @@ func (in *integration) SaveLocal(context.Context) (string, error) {
 		}, in.store.rt.durability)
 		if err == nil {
 			return name, nil
+		}
+		if errors.Is(err, domain.ErrDurabilityUnknown) {
+			return name, fmt.Errorf("save conflicts ref: %w", err)
 		}
 		if !errors.Is(err, storage.ErrReferenceHasChanged) {
 			return "", fmt.Errorf("save conflicts ref: %w", err)

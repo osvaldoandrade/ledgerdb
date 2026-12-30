@@ -5,13 +5,13 @@ import (
 	"compress/zlib"
 	"crypto/sha1" //nolint:gosec // git pack and index trailers are SHA-1 checksums
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -75,7 +75,8 @@ func packHeader(n uint32) [12]byte {
 }
 
 // EncodePack builds a version 2 pack holding objects (whole objects, no
-// deltas) and its version 2 index. Objects must have distinct hashes.
+// deltas) and its version 2 index, with a deflate state of ops. Objects
+// must have distinct hashes.
 //
 // Guarantees: the entries follow the order of objects, each compressed at
 // zlib's best speed; the same objects in the same order give the same
@@ -83,6 +84,8 @@ func packHeader(n uint32) [12]byte {
 // Errors: plumbing.ErrInvalidType, wrapped, for a type that has no pack
 // code; a compression error, wrapped; one without a cause for an object
 // that appears twice. Each names the object.
+// Concurrency: safe from any goroutine, any number at once on one table:
+// each call takes a deflate state of its own for as long as it runs.
 // Why exported, with WritePackFiles and PackObject: Batch.Publish is their
 // one caller in production; outside this package only tests call them, to
 // build packs of their own: TestRemovePacksKeepsPackWhosePackFileStays
@@ -91,11 +94,13 @@ func packHeader(n uint32) [12]byte {
 //
 // Time: O(S + n·log n) | Space: O(S + n), where S is the total size of the
 // objects and n their number.
-func EncodePack(objects []PackObject) (PackFiles, error) {
+func EncodePack(objects []PackObject, ops Ops) (PackFiles, error) {
 	var pack bytes.Buffer
 	header := packHeader(uint32(len(objects)))
 	pack.Write(header[:])
 
+	zw := ops.deflaters.Get().(*zlib.Writer)
+	defer ops.deflaters.Put(zw)
 	entries := make([]mergeEntry, 0, len(objects))
 	seen := make(map[plumbing.Hash]struct{}, len(objects))
 	for _, obj := range objects {
@@ -104,7 +109,7 @@ func EncodePack(objects []PackObject) (PackFiles, error) {
 		}
 		seen[obj.Hash] = struct{}{}
 		offset := int64(pack.Len())
-		crc, err := appendPackEntry(&pack, obj)
+		crc, err := appendPackEntry(&pack, obj, zw)
 		if err != nil {
 			return PackFiles{}, fmt.Errorf("pack object %s: %w", obj.Hash, err)
 		}
@@ -116,25 +121,17 @@ func EncodePack(objects []PackObject) (PackFiles, error) {
 	return PackFiles{pack: pack.Bytes(), idx: encodePackIndex(entries, checksum), checksum: checksum}, nil
 }
 
-// packZlib pools deflate states: allocating one per object would dominate
-// the allocations of a write. Level 1 (best speed) is git's default for
-// loose objects (core.looseCompression); maintenance recompresses.
-//
-// Concurrency: a sync.Pool, safe for concurrent use; a writer taken from it
-// belongs to one goroutine until it is put back.
-var packZlib = sync.Pool{New: func() any {
-	zw, _ := zlib.NewWriterLevel(nil, zlib.BestSpeed)
-	return zw
-}}
-
 // appendPackEntry appends the header and compressed content of one whole
-// object entry to buf and returns the CRC32 of what it appended.
+// object entry to buf, compressed through zw, and returns the CRC32 of what
+// it appended.
 //
+// Requires: zw is a deflate state of the caller's table (Ops), which
+// nothing else uses meanwhile; it is reset onto buf.
 // Errors: plumbing.ErrInvalidType for a type that has no pack code; a
 // compression error, as it is. buf may then hold part of the entry.
 //
 // Time: O(s) | Space: O(s), where s is the size of obj's content.
-func appendPackEntry(buf *bytes.Buffer, obj PackObject) (uint32, error) {
+func appendPackEntry(buf *bytes.Buffer, obj PackObject, zw *zlib.Writer) (uint32, error) {
 	code, err := packTypeCode(obj.Type)
 	if err != nil {
 		return 0, err
@@ -142,8 +139,6 @@ func appendPackEntry(buf *bytes.Buffer, obj PackObject) (uint32, error) {
 	start := buf.Len()
 	var header [16]byte
 	buf.Write(header[:encodeEntryHeader(header[:], code, uint64(len(obj.Data)))])
-	zw := packZlib.Get().(*zlib.Writer)
-	defer packZlib.Put(zw)
 	zw.Reset(buf)
 	if _, err := zw.Write(obj.Data); err != nil {
 		return 0, err
@@ -196,23 +191,33 @@ func encodeEntryHeader(buf []byte, code byte, size uint64) int {
 //
 // Guarantees: it returns the base path objects/pack/pack-<checksum>, whose
 // files are read only, as git makes them. A failure leaves no temporary
-// file behind (see publishPack).
+// file behind (see publishPack). The pack directory is created when it is
+// missing.
 // Errors: the error of creating the pack directory, wrapped; those of
 // writeTempPackFile and publishPack.
 // Concurrency: two writers of one repository write distinct temporary files;
 // two packs with the same checksum hold the same bytes, so either rename
 // wins (see renameIntoPlace).
+// Why the directory is looked at only after a file failed: every write but
+// the first of a repository finds it there, and asking first cost each of
+// them a stat. A failure asks, so that a directory that cannot be made is
+// still reported as that.
 //
 // Time: O(P) | Space: O(1), where P is the size of the pack and the index:
 // two files written, a fixed number of system calls.
 func WritePackFiles(gitDir string, files PackFiles, sync bool, ops Ops) (string, error) {
 	packDir := filepath.Join(gitDir, "objects", "pack")
-	if err := os.MkdirAll(packDir, 0o755); err != nil {
-		return "", fmt.Errorf("create pack directory: %w", err)
-	}
 	tmpPack, err := writeTempPackFile(packDir, "tmp_pack_", files.pack, sync, ops)
 	if err != nil {
-		return "", err
+		if mkErr := os.MkdirAll(packDir, 0o755); mkErr != nil {
+			return "", fmt.Errorf("create pack directory: %w", mkErr)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if tmpPack, err = writeTempPackFile(packDir, "tmp_pack_", files.pack, sync, ops); err != nil {
+			return "", err
+		}
 	}
 	tmpIdx, err := writeTempPackFile(packDir, "tmp_idx_", files.idx, sync, ops)
 	if err != nil {

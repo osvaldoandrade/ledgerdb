@@ -237,7 +237,7 @@ func NewRuntime(options ...RuntimeOptions) *Runtime {
 	rt := &Runtime{
 		writeLockTimeout: defaultWriteLockTimeout,
 		gcLockTimeout:    defaultGCLockTimeout,
-		durability:       objstore.PlatformOps,
+		durability:       objstore.PlatformOps(),
 	}
 	if len(options) > 0 {
 		rt.options = options[0]

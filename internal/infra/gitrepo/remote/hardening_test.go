@@ -152,7 +152,7 @@ func TestPushMainGivesTheFallbackItsLease(t *testing.T) {
 	local, expected := main[2], main[1]
 	push := func(git string, local, expected plumbing.Hash) (Pushed, error) {
 		t.Helper()
-		ops := objstore.PlatformOps
+		ops := objstore.PlatformOps()
 		program := gitexec.Program{Bin: git, Env: os.Environ}
 		o := &Origin{Git: &program, Ops: &ops}
 		return o.PushMain(context.Background(), h.dir, local, expected)
@@ -246,7 +246,7 @@ func TestFetchLockOfTheDirectoryHoldsBetweenOrigins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ops := objstore.PlatformOps
+	ops := objstore.PlatformOps()
 	o := &Origin{Ops: &ops}
 	waiting, cancel = context.WithTimeout(ctx, 30*time.Millisecond)
 	defer cancel()
@@ -291,7 +291,7 @@ func TestFlushNewPacksReportsADirectoryItCannotFlush(t *testing.T) {
 	before := listPackFiles(gitDir)
 	broken := errors.New("device gone")
 	var dirs []string
-	ops := objstore.PlatformOps
+	ops := objstore.PlatformOps()
 	ops.FullDir = func(dir string) error {
 		dirs = append(dirs, dir)
 		return broken
@@ -334,7 +334,7 @@ func TestCloneWithSystemGitSaysWhatItCouldNotRemove(t *testing.T) {
 	// parent that takes no change any more.
 	bin, _ := gittest.FakeGit(t, "mkdir -p '"+dst+"/objects' && chmod 555 '"+parent+"'\necho 'fatal: the remote end hung up unexpectedly' >&2\nexit 128")
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
-	ops := objstore.PlatformOps
+	ops := objstore.PlatformOps()
 	program := gitexec.Program{Bin: bin, Env: os.Environ}
 	o := &Origin{Git: &program, Ops: &ops}
 

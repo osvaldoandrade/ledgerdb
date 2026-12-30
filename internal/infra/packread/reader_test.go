@@ -758,7 +758,7 @@ func FuzzPackHeader(f *testing.F) {
 			return
 		}
 		if h.typ >= objCommit && h.typ <= objTag {
-			_, _ = pf.inflate(h)
+			_, _ = pf.inflate(new(inflater), h)
 		}
 	})
 }

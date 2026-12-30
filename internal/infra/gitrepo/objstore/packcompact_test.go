@@ -61,7 +61,7 @@ func TestSelectGeometricRollup(t *testing.T) {
 func TestEncodePackRejectsDuplicates(t *testing.T) {
 	t.Parallel()
 	obj := PackObject{Hash: plumbing.ComputeHash(plumbing.BlobObject, []byte("x")), Type: plumbing.BlobObject, Data: []byte("x")}
-	if _, err := EncodePack([]PackObject{obj, obj}); err == nil {
+	if _, err := EncodePack([]PackObject{obj, obj}, PlatformOps()); err == nil {
 		t.Fatal("encodePack accepted the same object twice")
 	}
 }
@@ -121,7 +121,7 @@ func TestPublishPackRemovesItsTemporaryFilesWhenItFails(t *testing.T) {
 	pack := func(content string) PackFiles {
 		t.Helper()
 		data := []byte(content)
-		files, err := EncodePack([]PackObject{{Hash: plumbing.ComputeHash(plumbing.BlobObject, data), Type: plumbing.BlobObject, Data: data}})
+		files, err := EncodePack([]PackObject{{Hash: plumbing.ComputeHash(plumbing.BlobObject, data), Type: plumbing.BlobObject, Data: data}}, PlatformOps())
 		if err != nil {
 			t.Fatal(err)
 		}

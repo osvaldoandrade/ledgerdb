@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -221,6 +222,81 @@ func TestAWriteWhoseSyncFailsIsReportedAsCommittedAndNotRetryable(t *testing.T) 
 				t.Errorf("error JSON = %+v\n      want %+v", got, want)
 			}
 		})
+	}
+}
+
+// TestAWriteCommittedWithUnknownDurabilityIsReportedAsCommitted is the
+// contract of a document write with a client that reads the error JSON,
+// for the write that is committed while its last flush to the device
+// failed: the use case answers with the result of the write beside an
+// error that matches domain.ErrDurabilityUnknown. The command must print
+// the result, as for any committed write, and report the error as a fault
+// (exit 1, kind internal, the text it always had) that is not retryable
+// and says in its details that the write is committed, with its commit and
+// its transaction id; and no sync follows a write that returned an error.
+// It used to print nothing and report a plain internal error, which a
+// client had no way to tell from a write that never happened: run again, a
+// patch applied twice.
+func TestAWriteCommittedWithUnknownDurabilityIsReportedAsCommitted(t *testing.T) {
+	isolateCLIEnv(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	written := chain.PutResult{CommitHash: "commit-1", TxHash: "hash-1", TxID: "tx-1"}
+	unknown := fmt.Errorf("update main ref: %w: flush refs/heads: %w", domain.ErrDurabilityUnknown, errors.New("input/output error"))
+	const message = "update main ref: write committed, durability unknown: the ref moved but its flush to disk failed: flush refs/heads: input/output error"
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantLog []string // the calls of the sync around the write
+	}{
+		{name: "with the sync around the write", wantLog: []string{"fetch"}},
+		{name: "without it", args: []string{"--sync=false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var remote syncFakeRemote
+			docs := &syncFakeDocs{result: written, err: unknown}
+			deps := Deps{Repo: portsRepo{}, Docs: docs, Remote: &remote, Logging: plainLogging{}}
+			args := append([]string{"--repo", repo}, tc.args...)
+			args = append(args, "doc", "put", "users", "u1", "--payload", `{"a":1}`)
+
+			var stdout, stderr bytes.Buffer
+			code := runInvocation(context.Background(), invocation{Args: append([]string{"--json"}, args...), Stdout: &stdout, Stderr: &stderr, Deps: deps}).Code
+			if code != ExitInternal || docs.puts != 1 || !slices.Equal(remote.log, tc.wantLog) {
+				t.Fatalf("exit %d after %d write(s) and the calls %q; want %d after 1 and %q; stderr %s", code, docs.puts, remote.log, ExitInternal, tc.wantLog, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), `"commit": "commit-1"`) || !strings.Contains(stdout.String(), `"tx_id": "tx-1"`) {
+				t.Errorf("stdout %q; want the result of the write, which is committed", stdout.String())
+			}
+			var got syncErrorJSON
+			if err := json.Unmarshal(stderr.Bytes(), &got); err != nil {
+				t.Fatalf("error JSON %q: %v", stderr.String(), err)
+			}
+			want := syncErrorJSON{Code: ExitInternal, Kind: string(KindInternal), Message: message,
+				Details: map[string]any{"committed": true, "commit": "commit-1", "tx_id": "tx-1"}}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("error JSON = %+v\n      want %+v", got, want)
+			}
+
+			// In text: the same class, the same message.
+			stdout.Reset()
+			stderr.Reset()
+			code = runInvocation(context.Background(), invocation{Args: args, Stdout: &stdout, Stderr: &stderr, Deps: deps}).Code
+			if code != ExitInternal || stderr.String() != "Error (internal): "+message+"\n" || !strings.Contains(stdout.String(), "tx-1") {
+				t.Errorf("text: exit %d, stdout %q, stderr %q; want exit %d, the result printed and the error as an internal one", code, stdout.String(), stderr.String(), ExitInternal)
+			}
+		})
+	}
+
+	// The class does not depend on what carries the error: a ref that moved
+	// outside a document write is committed too, and names no transaction.
+	bare := NormalizeError(unknown)
+	if bare.Code != ExitInternal || bare.Kind != KindInternal || bare.Retryable || !reflect.DeepEqual(bare.Details, unpublishedDetailsOutput{Committed: true}) {
+		t.Errorf("NormalizeError of the bare error = %+v; want an internal error that is committed and not retryable", bare)
+	}
+	// And it wins over a class the cause of the failed flush would have: the
+	// write is committed whatever the flush failed with.
+	busy := NormalizeError(fmt.Errorf("update main ref: %w: flush refs/heads: %w", domain.ErrDurabilityUnknown, domain.ErrRepoBusy))
+	if busy.Code != ExitInternal || busy.Retryable {
+		t.Errorf("NormalizeError of a committed write whose flush failed with a retryable cause = %+v; want it not retryable", busy)
 	}
 }
 

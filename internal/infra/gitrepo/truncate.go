@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -52,7 +53,11 @@ const truncateLockTimeout = 2 * time.Minute
 // of a write are before main moves, so a crash never leaves the branch
 // naming an object that was lost; the two branches are flushed to the
 // device whatever the durability of the store (their ref updates do not
-// read it). A truncate that fails leaves neither branch (recordTruncate).
+// read it). A truncate that fails leaves neither branch (recordTruncate),
+// but for one failure: the execution names every branch that exists through
+// this call, and is zero with every error but domain.ErrDurabilityUnknown,
+// which comes with the branches made so far, since the branch whose flush
+// failed is there.
 // Errors: ctx.Err() itself; for a directory that holds no repository, the
 // handle cache's, before any lock file is created; LockRepoExclusive's
 // (domain.ErrRepoBusy after truncateLockTimeout, and its own error for a
@@ -165,9 +170,12 @@ func truncateBase(repo *git.Repository, base string) (plumbing.Hash, error) {
 // pinned, and a call that is killed between its two branches leaves the
 // first in any order.
 // Errors: one whose cause matches domain.ErrRefChanged when a branch exists
-// already; writeTruncatePlanCommit's. Other errors name the failed step;
-// when the safety branch could not be removed either, its error is joined
-// to them (errors.Join).
+// already; writeTruncatePlanCommit's. Other errors name the failed step:
+// domain.ErrDurabilityUnknown among them, wrapped, for a branch that was
+// made and whose flush failed, with the branches made so far in the
+// execution; the safety branch's ends the truncate there. When the safety
+// branch could not be removed either, its error is joined to them
+// (errors.Join).
 //
 // Time: O(s) | Space: O(1), plus one run of git, where s is the number of
 // streams in the plan, which the message totals.
@@ -194,7 +202,11 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 		Next:     main,
 		Message:  "ledgerdb truncate: safety branch",
 	}, s.rt.durability); err != nil {
-		return truncateapp.TruncateExecution{}, fmt.Errorf("write backup ref: %w", err)
+		made := truncateapp.TruncateExecution{}
+		if errors.Is(err, domain.ErrDurabilityUnknown) {
+			made.BackupBranch = backupName.String()
+		}
+		return made, fmt.Errorf("write backup ref: %w", err)
 	}
 
 	backedUp = true
@@ -209,13 +221,17 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 			return truncateapp.TruncateExecution{}, fmt.Errorf("sync plan commit: %w", err)
 		}
 	}
-	if err := objstore.UpdateRef(gitDir, objstore.RefUpdate{
+	err = objstore.UpdateRef(gitDir, objstore.RefUpdate{
 		Name:     truncatedName,
 		Expected: plumbing.ZeroHash,
 		Next:     planCommit,
 		Message:  "ledgerdb truncate: plan recorded (no data removed)",
-	}, s.rt.durability); err != nil {
-		return truncateapp.TruncateExecution{}, fmt.Errorf("write truncated ref: %w", err)
+	}, s.rt.durability)
+	if err != nil {
+		if !errors.Is(err, domain.ErrDurabilityUnknown) {
+			return truncateapp.TruncateExecution{}, fmt.Errorf("write truncated ref: %w", err)
+		}
+		err = fmt.Errorf("write truncated ref: %w", err)
 	}
 
 	execution := truncateapp.TruncateExecution{
@@ -225,7 +241,7 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 	if planCommit != main {
 		execution.PlanCommit = planCommit.String()
 	}
-	return execution, nil
+	return execution, err
 }
 
 // dropUnrecordedTruncate removes what a truncate that failed left of its two
