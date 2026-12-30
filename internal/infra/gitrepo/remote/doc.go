@@ -5,7 +5,8 @@
 //   - push.go publishes a commit as origin's main, without force, and
 //     records it in the remote-tracking ref;
 //   - fetch.go brings origin's main into the remote-tracking ref, one fetch
-//     of a repository at a time, and flushes the packs it wrote;
+//     of a repository at a time (within a process and, where a directory
+//     can be locked, between processes), and flushes the packs it wrote;
 //   - clone.go clones with the git program, and gives that clone the refs
 //     and configuration of a go-git clone;
 //   - auth.go decides which token, if any, goes to which host.
@@ -38,8 +39,10 @@
 // # Concurrency
 //
 // An Origin is safe for concurrent use. Fetches of one repository run one
-// at a time and wait for each other, a wait their context ends; pushes and
-// clones take no lock here. The refs they move are moved by compare-and-swap
+// at a time and wait for each other, a wait their context ends: those of
+// one process on a lock of the origin (lockFetch), those of several on the
+// advisory lock of the directory of the packs (lockPackDir), which Windows
+// does not have. Pushes and clones take no lock here. The refs they move are moved by compare-and-swap
 // (objstore.UpdateRef) or by go-git, whose in-place rewrite of the tracking
 // ref the readers of that ref retry.
 package remote

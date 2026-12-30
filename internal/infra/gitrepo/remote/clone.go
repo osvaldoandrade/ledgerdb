@@ -18,7 +18,8 @@ import (
 // rules of the fetch and push fallbacks (gitexec.Program.RunRemote: no
 // prompts, stdin closed, output captured into the error), then gives the
 // clone the layout of a go-git clone. When it fails, nothing is left at
-// path. The clone of the adapter (gitrepo.Runtime.Clone) calls it when
+// path, or the error says what could not be removed. The clone of the
+// adapter (gitrepo.Runtime.Clone) calls it when
 // go-git's own clone failed in a way git may recover (SystemGitMayRecover).
 //
 // path did not exist when the clone started, so whatever is there now was
@@ -26,7 +27,9 @@ import (
 // clone into a directory that is not empty.
 //
 // Errors: the error of removing what the go-git attempt left, wrapped;
-// those of RunRemote and adoptGoGitCloneLayout.
+// those of RunRemote and adoptGoGitCloneLayout, with the error of removing
+// the clone that failed joined to them ("... (remove failed clone: ...)")
+// when it could not be removed: path then still holds what is left of it.
 // Concurrency: as RunRemote.
 //
 // Time: O(t) | Space: O(o), where t is the size of the repository
@@ -43,12 +46,14 @@ func (o *Origin) CloneWithSystemGit(ctx context.Context, url, path string) error
 	if err == nil {
 		err = adoptGoGitCloneLayout(path)
 	}
-	if err != nil {
-		// git removes a clone that fails, but not one it is killed in.
-		_ = platform.RetrySharing(func() error { return os.RemoveAll(path) })
-		return err
+	if err == nil {
+		return nil
 	}
-	return nil
+	// git removes a clone that fails, but not one it is killed in.
+	if removeErr := platform.RetrySharing(func() error { return os.RemoveAll(path) }); removeErr != nil {
+		return fmt.Errorf("%w (remove failed clone: %w)", err, removeErr)
+	}
+	return err
 }
 
 // adoptGoGitCloneLayout gives a repository cloned by `git clone --bare` the

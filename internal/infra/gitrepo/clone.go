@@ -45,7 +45,8 @@ import (
 // Guarantees: the clone has the git configuration of `ledgerdb init`
 // (applyRepoDefaults) and, unless the format is ambiguous, a db.yaml. When
 // the copy itself fails, or is refused for what its main holds, nothing is
-// left at path. Clone flushes nothing of the copy, at any durability: go-git
+// left at path, or the error says what could not be removed. Clone flushes
+// nothing of the copy, at any durability: go-git
 // flushes nothing it writes, the git program of the fallback only what its
 // own core.fsync says, and Clone adds no flush to either, so a power loss
 // soon after a clone may leave it torn or incomplete, to be cloned again.
@@ -55,7 +56,10 @@ import (
 // (remote.AuthForURL); go-git's, wrapped, and git's beside it, wrapped too,
 // when the fallback failed as well; domain.ErrInvalidCollectionName,
 // wrapped, with the text a fetch gives it, for a main that holds a
-// collection git takes for its own directory; those of applyRepoDefaults;
+// collection git takes for its own directory, and the error of removing
+// the refused copy joined to it ("... (remove refused clone: ...)") when
+// the copy could not be removed, so that the caller learns that path still
+// holds it; those of applyRepoDefaults;
 // domain.ErrFormatAmbiguous, wrapped (writeClonedManifest); those of reading
 // and writing db.yaml. Other errors name the failed step.
 // Concurrency: safe from any goroutine for distinct paths. It drops the
@@ -107,7 +111,9 @@ func (rt *Runtime) Clone(ctx context.Context, url, path string) error {
 		// is left at path. The handle goes first: Windows removes no file
 		// that is open.
 		rt.invalidateRepo(path)
-		_ = platform.RetrySharing(func() error { return os.RemoveAll(path) })
+		if removeErr := platform.RetrySharing(func() error { return os.RemoveAll(path) }); removeErr != nil {
+			return fmt.Errorf("%w (remove refused clone: %w)", err, removeErr)
+		}
 	}
 	return err
 }

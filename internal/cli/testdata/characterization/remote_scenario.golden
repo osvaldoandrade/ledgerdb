@@ -257,7 +257,7 @@ stdout:
   Tx Hash: <sha256:9>$
   Tx ID: <ulid:9>$
 stderr:
-  Error (conflict): sync conflict: 1 document(s) changed both locally and remotely (users/seed); local commits preserved at refs/ledgerdb/conflicts/<stamp-nano:2>; resolve with `ledgerdb sync --on-conflict theirs|ours`$
+  Error (conflict): sync conflict: 1 document(s) changed both locally and remotely (users/seed); local commits preserved at refs/ledgerdb/conflicts/<stamp-nano:1>; resolve with `ledgerdb sync --on-conflict theirs|ours`$
 
 == doc get of the document that put wrote
 $ ledgerdb --repo <a> --sync=false doc get users frank
@@ -295,7 +295,7 @@ stdout:
   Replayed: 1 commit(s)$
   Pushed: true$
   Head: <sha1:11>$
-  Conflicts: 1 resolved with theirs (local commits kept at refs/ledgerdb/conflicts/<stamp-nano:2>)$
+  Conflicts: 1 resolved with theirs (local commits kept at refs/ledgerdb/conflicts/<stamp-nano:1>)$
     - users/seed$
 
 == doc get after theirs
@@ -314,7 +314,7 @@ stdout:
   Replayed: 0 commit(s)$
   Pushed: true$
   Head: <sha1:14>$
-  Conflicts: 1 resolved with ours (local commits kept at refs/ledgerdb/conflicts/<stamp-nano:3>)$
+  Conflicts: 1 resolved with ours (local commits kept at refs/ledgerdb/conflicts/<stamp-nano:2>)$
     - users/seed$
 
 == doc get after ours
@@ -346,7 +346,7 @@ stdout:
         "stream": "users/be/55/DOC_be55374ba23a975a16855823efbf8320217c20bb5290057b7b8d6590c1479da3"$
       }$
     ],$
-    "conflicts_ref": "refs/ledgerdb/conflicts/<stamp-nano:4>"$
+    "conflicts_ref": "refs/ledgerdb/conflicts/<stamp-nano:3>"$
   }$
 
 == stats in sync with origin

@@ -60,10 +60,13 @@ func (s *Service) integrate(ctx context.Context, in Integration, remote string, 
 // moves local main to the result.
 //
 // Guarantees: a unit only the local side changed is replayed and one both
-// sides changed is a conflict; under ConflictFail main does not move.
-// result gets the number of commits replayed, when there are any, then the
-// conflicts, their ref and their resolution, in that order, so a failure
-// leaves in it what was done.
+// sides changed is a conflict; under ConflictFail main does not move, and
+// what the replay built is dropped with the integration, which writes it
+// only when main moves (Integration.MoveMain): a sync refused for its
+// conflicts leaves the ref of settle and nothing else. result gets the
+// number of commits replayed, when there are any, then the conflicts, their
+// ref and their resolution, in that order, so a failure leaves in it what
+// was done.
 // Errors: those of Replay, settle and MoveMain; ErrMainMoved among them,
 // which Sync answers with another pass.
 // Concurrency: as Integration.
@@ -161,7 +164,9 @@ func (s *Service) take(ctx context.Context, in Integration, met *conflicts, chan
 // Guarantees: result records the conflicts, then their ref, then the
 // resolution, in that order, each replacing what an earlier pass left. The
 // ref is saved before main can move, so every local commit stays reachable
-// whatever the resolution.
+// whatever the resolution. It is one ref for a local main that keeps
+// growing under a conflict nobody settles (Integration.SaveLocal), not one
+// for each sync that is refused.
 // Errors: under ConflictFail, the *domain.SyncConflictError (matching
 // domain.ErrSyncConflict) that names the conflicts, the ref and both heads,
 // and says whether the repository is in the amend mode; those of SaveLocal

@@ -105,7 +105,11 @@ func refuseGitDirCollections(trees *treeReader, incoming, held plumbing.Hash) er
 // repository lock (moveMain); when a local writer moves it first, main keeps
 // that write and the result is false, without error. A torn main is refused,
 // not replaced (readIntactMain), and so is a tip that would bring in a
-// collection git takes for its own directory (refuseGitDirCollections).
+// collection git takes for its own directory (refuseGitDirCollections). A
+// main that has nothing in common with tip (a commit without parent: the
+// amend mode) stays, and what it was built on is kept when the reflog
+// tells it (keepBuiltOn): the tracking ref, which the fetch has just moved
+// past that commit, no longer says.
 // Errors: domain.ErrRepoBusy when maintenance holds the repository past
 // syncLockTimeout; errStaleRepoView when the cached handle cannot read tip;
 // errMainRefEmpty; domain.ErrInvalidCollectionName, wrapped; those of
@@ -152,6 +156,14 @@ func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plu
 		rel, err := relateHistories(ctx, repo, local, tip)
 		if err != nil {
 			return false, err
+		}
+		if rel.kind == relUnrelated {
+			// A commit without parent on local main, which this fetch left
+			// the tracking ref ahead of: what it was built on is kept now,
+			// while the reflog of main still tells.
+			if found, told, _ := builtOn(ctx, repo, gitDir, rel, tip); told {
+				keepBuiltOn(gitDir, found)
+			}
 		}
 		if rel.kind != relBehind {
 			return false, nil

@@ -58,7 +58,9 @@ type Origin struct {
 	// directory of the packs a fetch wrote is flushed with.
 	Ops *objstore.Ops
 	// fetchLocks maps a repository path, as given, to the channel of one
-	// that puts its fetches in line (lockFetch). The zero value is ready.
+	// that puts the fetches of this process in line (lockFetch; those of
+	// other processes wait on the repository itself, lockPackDir). The zero
+	// value is ready.
 	fetchLocks sync.Map
 }
 
@@ -81,7 +83,9 @@ type Pushed struct {
 // starts. When expected is not zero the push also requires origin's main to
 // still be at that commit, so a remote that moved since the last fetch is
 // rejected up front instead of after go-git walks the local history looking
-// for the new remote tip.
+// for the new remote tip. The push git makes when go-git could not requires
+// the same, whenever git can be asked without being told to force
+// (pushLease).
 //
 // Guarantees: origin's main moves only by fast-forward, and only to the
 // commit the outcome names (Sent): the push names the commit, not the
@@ -159,7 +163,7 @@ func (o *Origin) PushMain(ctx context.Context, repoPath string, local, expected 
 	case SystemGitMayRecover(err):
 		// git records the push in the tracking ref itself when the remote is
 		// configured to track main; trackPush, below, finds it moved then.
-		fallbackErr := o.PushWithSystemGit(ctx, repoPath, spec)
+		fallbackErr := o.gitPush(ctx, repoPath, spec, pushLease(repo, local, expected))
 		if errors.Is(fallbackErr, remoteapp.ErrPushRejected) {
 			return Pushed{HasOrigin: true}, fallbackErr
 		}
@@ -404,27 +408,42 @@ var systemGitRecoverableMarkers = []string{
 	"unable to find any valid known_hosts file",
 }
 
-// PushWithSystemGit retries a push go-git could not complete (see
+// PushWithSystemGit is gitPush without a lease: the push of the git CLI as
+// the two tests of package gitrepo that call it, on the origin of a
+// runtime, start it (TestGitRefusesARepositoryAnotherUserOwns pins git's
+// ownership check on it and TestGitErrorsKeepTheWordsOfEachCall its error
+// text). Production pushes through PushMain, which gives gitPush the lease
+// of its expected commit.
+//
+// Errors, concurrency and cost: those of gitPush.
+func (o *Origin) PushWithSystemGit(ctx context.Context, repoPath string, spec config.RefSpec) error {
+	return o.gitPush(ctx, repoPath, spec, "")
+}
+
+// gitPush retries a push go-git could not complete (see
 // SystemGitMayRecover) with the git CLI, so the user's credential helpers,
-// SSH configuration and agent apply: `git push --porcelain origin <spec>`,
-// where spec names the commit PushMain chose. It never prompts and never
-// touches the process's stdio: a resident `serve --stdio` process owns
-// stdout for its protocol, and a prompt would hang a background writer
-// forever.
+// SSH configuration and agent apply: `git push --porcelain [<lease>] origin
+// <spec>`, where spec names the commit PushMain chose and lease, when not
+// empty, is the option of pushLease that makes git require origin's main to
+// be where PushMain expects it. It never prompts and never touches the
+// process's stdio: a resident `serve --stdio` process owns stdout for its
+// protocol, and a prompt would hang a background writer forever.
 //
 // Errors: remoteapp.ErrPushRejected, wrapping git's error, when origin
-// refused main because it moved (porcelainRejected, isPushRejection); the
-// other errors of gitexec.Program.RunRemote.
+// refused main because it moved, a lease that no longer holds ("stale
+// info") included (porcelainRejected, isPushRejection); the other errors of
+// gitexec.Program.RunRemote.
 // Concurrency: as RunRemote.
-// Why exported: PushMain is its only caller in production; outside this
-// package only two tests of package gitrepo call it, on the origin of a
-// runtime: TestGitRefusesARepositoryAnotherUserOwns pins git's ownership
-// check on it and TestGitErrorsKeepTheWordsOfEachCall its error text.
 //
 // Time: O(t) | Space: O(o), where t is the size of the objects origin lacks
 // and o the size of git's output.
-func (o *Origin) PushWithSystemGit(ctx context.Context, repoPath string, spec config.RefSpec) error {
-	out, err := o.Git.RunRemote(ctx, repoPath, "push", "--porcelain", OriginName, string(spec))
+func (o *Origin) gitPush(ctx context.Context, repoPath string, spec config.RefSpec, lease string) error {
+	args := make([]string, 0, 5)
+	args = append(args, "push", "--porcelain")
+	if lease != "" {
+		args = append(args, lease)
+	}
+	out, err := o.Git.RunRemote(ctx, repoPath, append(args, OriginName, string(spec))...)
 	if err == nil {
 		return nil
 	}
@@ -432,6 +451,79 @@ func (o *Origin) PushWithSystemGit(ctx context.Context, repoPath string, spec co
 		return fmt.Errorf("%w: %w", remoteapp.ErrPushRejected, err)
 	}
 	return err
+}
+
+// pushLease returns the option that makes `git push` require origin's main
+// to be at expected, as the push of go-git requires it
+// (PushOptions.RequireRemoteRefs): --force-with-lease=refs/heads/main:
+// <expected>. It returns "" when the push must go without one: nothing is
+// expected, the push names the branch and no commit, or local does not
+// descend from expected.
+//
+// Why only for a descendant: git knows no lease that is not also a licence
+// to force. With the option, git moves origin's main from expected to any
+// commit, an unrelated one included; a commit that descends from expected
+// is one git would move it to anyway, as a fast-forward, so there the
+// option adds the requirement and nothing else. Without it git refuses
+// what go-git refuses for the other commits whenever origin's main is at
+// expected (not a fast-forward); only a main that moved to another
+// ancestor of local, which go-git refuses and the next pass of a sync
+// pushes to, is taken at once.
+//
+// Time: O(d) | Space: O(d), where d is the commits descends walks.
+func pushLease(repo *git.Repository, local, expected plumbing.Hash) string {
+	if local.IsZero() || expected.IsZero() || !descends(repo, local, expected) {
+		return ""
+	}
+	return "--force-with-lease=" + domain.MainRef + ":" + expected.String()
+}
+
+// descends reports whether the commit old is tip or one of its ancestors by
+// first parents: whether a move of a branch from old to tip is a
+// fast-forward of LedgerDB's linear history. The two first-parent chains
+// are walked in lockstep, tip's first, and the walk ends where tip's chain
+// reaches old (true), where the chains meet below old, at the root of
+// tip's chain, or at a commit that does not read (false).
+//
+// Guarantees: false is the answer that costs nothing but the lease: a
+// history that reaches old only through a second parent (a merge made
+// outside LedgerDB) is pushed without one.
+// Concurrency: reads through repo, which the caller owns.
+// Why lockstep: a tip that parted from old is told after as many commits as
+// the two sides made since, not after the whole history of the repository,
+// which a walk of tip's chain alone would read to its root.
+//
+// Time: O(d) | Space: O(d), where d is the commits read: up to twice the
+// longer distance from tip and from old to where their chains meet.
+func descends(repo *git.Repository, tip, old plumbing.Hash) bool {
+	below := make(map[plumbing.Hash]struct{}) // old's chain, old excluded
+	above := make(map[plumbing.Hash]struct{}) // tip's chain
+	parent := func(hash plumbing.Hash) plumbing.Hash {
+		commit, err := repo.CommitObject(hash)
+		if err != nil || len(commit.ParentHashes) == 0 {
+			return plumbing.ZeroHash
+		}
+		return commit.ParentHashes[0]
+	}
+	for under := old; !tip.IsZero(); tip = parent(tip) {
+		if tip == old {
+			return true
+		}
+		if _, met := below[tip]; met {
+			return false
+		}
+		above[tip] = struct{}{}
+		if under.IsZero() {
+			continue
+		}
+		if under = parent(under); !under.IsZero() {
+			if _, met := above[under]; met {
+				return false
+			}
+			below[under] = struct{}{}
+		}
+	}
+	return false
 }
 
 // FetchWithSystemGit mirrors PushWithSystemGit for fetches: origin's main

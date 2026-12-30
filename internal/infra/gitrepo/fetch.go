@@ -27,8 +27,9 @@ import (
 // commit either.
 // Concurrency: safe from any goroutine and any process: the fetches of one
 // repository are serialized within the runtime (the fetch lock of its
-// remote.Origin), and main moves only by compare-and-swap, under the
-// repository lock held shared.
+// remote.Origin) and, where the platform locks a directory, between
+// processes (remote.Origin.FetchMain), and main moves only by
+// compare-and-swap, under the repository lock held shared.
 // Why a second try: the cached handle may have indexed a pack while another
 // fetch was writing it; a fresh handle reads the pack as it is now.
 //

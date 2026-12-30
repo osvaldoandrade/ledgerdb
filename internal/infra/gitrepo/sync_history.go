@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // historyRelation is how local main relates to origin's main.
@@ -287,9 +288,9 @@ func firstParentChain(ctx context.Context, repo *git.Repository, from, stop plum
 	return chain, nil
 }
 
-// reflogScanLimit bounds the lines of the reflog of main that integratedTree
-// reads, newest first: the local writes since main last met origin. A clone
-// with more unpublished writes than that falls back to the tracking ref.
+// reflogScanLimit bounds the lines of the reflog of main that builtOn reads,
+// newest first: the local writes since main last met origin. A clone with
+// more unpublished writes than that reads the record instead (builtOnFile).
 const reflogScanLimit = 4096
 
 // integratedTree returns the tree of the last commit of origin that local
@@ -299,19 +300,63 @@ const reflogScanLimit = 4096
 // what main was before tells which documents the local side changed since.
 // The zero hash means it is not known.
 //
-// It is the newest commit the reflog of main names (a value main had, or an
-// ancestor of one by first parents: the commit a replay was made onto) that
-// origin's history holds; failing that, before, origin's main as the
-// tracking ref had it before the fetch of this pass, when origin's history
-// still holds it.
+// It is the commit builtOn finds; failing that, before, origin's main as
+// the tracking ref had it before the fetch of this pass, when origin's
+// history still holds it. That last word is right as long as no fetch
+// moved the tracking ref without main following, and it is only asked of a
+// repository that records nothing else: a fetch that could not
+// fast-forward, or a sync that was refused, moves the tracking ref past
+// what main was built on, and a replay read against that commit takes
+// every document origin changed in between for a local change. That is
+// why both keep the commit when the reflog tells it (keepBuiltOn).
 //
 // Requires: rel relates local main to remote and is unrelated.
+// Guarantees: when the commit comes from builtOn, the tree of main differs
+// from the one returned by local changes only; told is true when it comes
+// from the reflog, with the commit, which the caller keeps if main does
+// not move.
+// Errors: none: a commit that is gone (gc) or an origin whose history was
+// rewritten leave the tree unknown, and the replay then reads the commit
+// against the empty tree.
+// Concurrency: as builtOn.
+//
+// Time: see builtOn | Space: as builtOn.
+func integratedTree(ctx context.Context, repo *git.Repository, gitDir string, rel relation, remote, before plumbing.Hash) (tree, told plumbing.Hash) {
+	found, fromReflog, onOrigin := builtOn(ctx, repo, gitDir, rel, remote)
+	if fromReflog {
+		told = found
+	}
+	if _, ok := onOrigin[before]; found.IsZero() && ok {
+		found = before
+	}
+	if found.IsZero() {
+		return plumbing.ZeroHash, told
+	}
+	commit, err := repo.CommitObject(found)
+	if err != nil {
+		return plumbing.ZeroHash, told
+	}
+	return commit.TreeHash, told
+}
+
+// builtOn returns the last commit of origin that local main was built on,
+// as the repository records it, zero when it does not, and whether the
+// reflog told it, with the commits of origin's first-parent chain. Two
+// records are read, the exact one first:
+//
+//   - the reflog of main: the newest commit it names (a value main had, or
+//     an ancestor of one by first parents: the commit a replay was made
+//     onto) that origin's history holds;
+//   - builtOnFile, which holds what the reflog told an earlier fetch or
+//     sync that left main where it was, for a reflog that does not reach
+//     back that far any more (cut by maintenance, or longer than
+//     reflogScanLimit).
+//
 // Guarantees: every line of the reflog newer than the one that gave the
-// commit is a local write on top of it, so the tree of main differs from the
-// one returned by local changes only.
+// commit is a local write on top of it. The file is believed only for a
+// commit origin's history holds.
 // Errors: none: a reflog that does not read, a commit that is gone (gc) or
-// an origin whose history was rewritten leave the tree unknown, and the
-// replay then reads the commit against the empty tree.
+// an origin whose history was rewritten leave the commit unknown.
 // Concurrency: the caller holds repo; the reflog is read without a lock: a
 // line a writer has not finished counts once it holds both hashes, and is
 // skipped before.
@@ -319,8 +364,8 @@ const reflogScanLimit = 4096
 // Time: O(l + h) | Space: O(l + h), where l is the lines read, at most
 // reflogScanLimit, with the commits walked from them, and h the commits of
 // origin's first-parent chain, walked only when rel does not hold them.
-func integratedTree(ctx context.Context, repo *git.Repository, gitDir string, rel relation, remote, before plumbing.Hash) plumbing.Hash {
-	onOrigin := rel.remoteChain
+func builtOn(ctx context.Context, repo *git.Repository, gitDir string, rel relation, remote plumbing.Hash) (found plumbing.Hash, fromReflog bool, onOrigin map[plumbing.Hash]struct{}) {
+	onOrigin = rel.remoteChain
 	if onOrigin == nil {
 		onOrigin = make(map[plumbing.Hash]struct{})
 		chain, _ := firstParentChain(ctx, repo, remote, plumbing.ZeroHash)
@@ -328,7 +373,6 @@ func integratedTree(ctx context.Context, repo *git.Repository, gitDir string, re
 			onOrigin[commit.Hash] = struct{}{}
 		}
 	}
-	found := plumbing.ZeroHash
 	checked := make(map[plumbing.Hash]struct{})
 	eachReflogMove(gitDir, plumbing.ReferenceName(mainRefName), reflogScanLimit, func(old, next plumbing.Hash) bool {
 		for _, value := range [...]plumbing.Hash{next, old} {
@@ -338,17 +382,53 @@ func integratedTree(ctx context.Context, repo *git.Repository, gitDir string, re
 		}
 		return true
 	})
-	if _, ok := onOrigin[before]; found.IsZero() && ok {
-		found = before
+	if !found.IsZero() {
+		return found, true, onOrigin
 	}
-	if found.IsZero() {
+	if kept := recordedBuiltOn(gitDir); !kept.IsZero() {
+		if _, ok := onOrigin[kept]; ok {
+			found = kept
+		}
+	}
+	return found, false, onOrigin
+}
+
+// recordedBuiltOn returns the commit builtOnFile holds in gitDir, zero when
+// the file is missing or does not hold a commit hash (a write that was cut
+// short reads as no record).
+//
+// Concurrency: no lock; the file is 41 bytes, written in one call.
+//
+// Time: O(1) | Space: O(1): one small file read, or one failed open.
+func recordedBuiltOn(gitDir string) plumbing.Hash {
+	data, err := platform.ReadFileShared(filepath.Join(gitDir, builtOnFile))
+	if err != nil || len(data) < 40 || !plumbing.IsHash(string(data[:40])) {
 		return plumbing.ZeroHash
 	}
-	commit, err := repo.CommitObject(found)
-	if err != nil {
-		return plumbing.ZeroHash
+	return plumbing.NewHash(string(data[:40]))
+}
+
+// keepBuiltOn writes commit to builtOnFile in gitDir, unless the file holds
+// it already: the commit of origin a local main without parent was built
+// on, as the reflog of main told a fetch or a sync that is leaving main
+// where it is.
+//
+// Guarantees: best effort, and not flushed: a record that is lost leaves
+// the next sync with the reflog, which told this one, or with what it had
+// before there was a record.
+// Concurrency: the last writer wins; two that write at once write what one
+// reflog told both.
+// Why only when main stays: a main that moves gets parents that tell, and
+// moveMain removes the record. A sync of the amend mode that goes through,
+// which is every write of a program that publishes its writes, so pays one
+// failed open for the record, and writes nothing.
+//
+// Time: O(1) | Space: O(1): one small file read, and written when it
+// differs.
+func keepBuiltOn(gitDir string, commit plumbing.Hash) {
+	if recordedBuiltOn(gitDir) != commit {
+		_ = os.WriteFile(filepath.Join(gitDir, builtOnFile), []byte(commit.String()+"\n"), 0o644)
 	}
-	return commit.TreeHash
 }
 
 // nearestOn returns the first commit of the first-parent chain of from that

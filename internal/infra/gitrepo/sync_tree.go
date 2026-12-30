@@ -25,6 +25,15 @@ import (
 // hold all of them until the integration ends.
 const maxCachedTreeEntries = 1 << 16
 
+// scanLimit is where a cached tree stops being searched entry by entry: a
+// tree of more than scanLimit entries gets an index of its names once
+// scanLimit lookups have scanned it (treeReader.find). Below it a scan is
+// the cheaper lookup, and an index costs about as much as that many scans
+// of the tree it is made for, so a tree looked up a few times never pays
+// for one and a tree looked up for every document it holds pays for it
+// once.
+const scanLimit = 16
+
 // treeReader reads the trees, entries and files of the commits a replay
 // compares, and decodes each tree once while it stays in its cache: a
 // replay reads the same directories for every commit and every conflict
@@ -32,22 +41,41 @@ const maxCachedTreeEntries = 1 << 16
 //
 // Invariants: trees maps a tree hash to its decoded tree, and entries is the
 // sum of their entry counts, at most maxCachedTreeEntries unless one tree
-// alone is larger; a decoded tree is never modified.
+// alone is larger; a decoded tree is never modified. The cache is emptied
+// whole when it would pass the bound (keep), so the trees a caller reads in
+// turn are decoded once only while they fit it together: two directories
+// that are larger than the bound together are each decoded again whenever
+// the reads move from one to the other.
 // Concurrency: not safe for concurrent use; owned by one integration, which
 // holds the handle the storer belongs to.
 // Why no context: each call reads a few objects of the local repository; the
 // replay checks the context between commits.
 type treeReader struct {
 	storer  storer.EncodedObjectStorer
-	trees   map[plumbing.Hash]*object.Tree
+	trees   map[plumbing.Hash]cachedTree
 	entries int
 	// none is the tree the zero hash stands for, shared by every read of it.
 	none object.Tree
 }
 
+// cachedTree is a decoded tree as a treeReader keeps it: the tree, and the
+// index of its names once it has one.
+//
+// Invariants: names, when not nil, maps every name of tree to the position
+// of the first entry that has it; scans counts the lookups that searched
+// the entries of a tree of more than scanLimit entries one by one, up to
+// scanLimit.
+// Why a value in the map, and no record of its own: a reader then costs a
+// replay of one document no allocation it did not have.
+type cachedTree struct {
+	tree  *object.Tree
+	names map[string]int
+	scans int
+}
+
 // newTreeReader returns a reader of the objects of s with an empty cache.
 func newTreeReader(s storer.EncodedObjectStorer) *treeReader {
-	return &treeReader{storer: s, trees: make(map[plumbing.Hash]*object.Tree)}
+	return &treeReader{storer: s, trees: make(map[plumbing.Hash]cachedTree)}
 }
 
 // tree returns the tree named hash, decoded on its first read. The zero hash
@@ -62,8 +90,8 @@ func (r *treeReader) tree(hash plumbing.Hash) (*object.Tree, error) {
 	if hash.IsZero() {
 		return &r.none, nil
 	}
-	if tree, ok := r.trees[hash]; ok {
-		return tree, nil
+	if cached, ok := r.trees[hash]; ok {
+		return cached.tree, nil
 	}
 	tree, err := object.GetTree(r.storer, hash)
 	if err != nil {
@@ -92,7 +120,7 @@ func (r *treeReader) keep(hash plumbing.Hash, tree *object.Tree) {
 		clear(r.trees)
 		r.entries = 0
 	}
-	r.trees[hash] = tree
+	r.trees[hash] = cachedTree{tree: tree}
 	r.entries += len(tree.Entries)
 }
 
@@ -120,6 +148,61 @@ func findEntry(tree *object.Tree, name string) (object.TreeEntry, bool) {
 	return object.TreeEntry{}, false
 }
 
+// find returns the first entry called name of the tree named dir, as
+// findEntry does, through the index of the tree's names once it has one.
+// The index is built by the lookup that follows scanLimit scans of a tree
+// of more than scanLimit entries, and lives as long as the tree stays in
+// the cache.
+//
+// Guarantees: the answer of findEntry, whatever the order of the entries
+// and whichever names the tree holds twice.
+// Errors: those of tree.
+// Why an index at all: a commit that changes many documents of one
+// directory (a first sync of a flat collection changes all of them) looks
+// each of them up in that directory, in three trees; by scans alone that
+// is the square of the directory.
+//
+// Time: O(n) for a scan and for the lookup that builds the index, O(1)
+// after it; O(n) more on the first read of the tree | Space: O(n) for the
+// index, where n is the number of entries of the tree.
+func (r *treeReader) find(dir plumbing.Hash, name string) (object.TreeEntry, bool, error) {
+	cached, ok := r.trees[dir]
+	if !ok {
+		tree, err := r.tree(dir)
+		if err != nil {
+			return object.TreeEntry{}, false, err
+		}
+		// Read back from the cache, and not kept from tree: the empty tree
+		// of the zero hash lives in the reader, and a record made of it
+		// here would move every reader to the heap.
+		if cached, ok = r.trees[dir]; !ok {
+			entry, found := findEntry(tree, name)
+			return entry, found, nil
+		}
+	}
+	entries := cached.tree.Entries
+	if cached.names == nil {
+		if len(entries) <= scanLimit || cached.scans < scanLimit {
+			if len(entries) > scanLimit {
+				cached.scans++
+				r.trees[dir] = cached
+			}
+			entry, ok := findEntry(cached.tree, name)
+			return entry, ok, nil
+		}
+		cached.names = make(map[string]int, len(entries))
+		for i := len(entries) - 1; i >= 0; i-- { // backwards: the first entry of a name stays
+			cached.names[entries[i].Name] = i
+		}
+		r.trees[dir] = cached
+	}
+	i, ok := cached.names[name]
+	if !ok {
+		return object.TreeEntry{}, false, nil
+	}
+	return entries[i], true, nil
+}
+
 // entry returns the entry at the slash-separated path p below the tree root.
 // ok is false when a component is missing, or one before the last is not a
 // directory.
@@ -127,17 +210,15 @@ func findEntry(tree *object.Tree, name string) (object.TreeEntry, bool) {
 // Errors: those of tree.
 //
 // Time: O(s) | Space: O(s), where s is the entries of the directories along
-// p: the ones not cached yet are decoded, and kept (tree).
+// p: the ones not cached yet are decoded, and kept (tree), and each is
+// searched for one name (find: a scan, or O(1) once the directory has its
+// index, so that l lookups in cached directories cost O(s + l) together).
 func (r *treeReader) entry(root plumbing.Hash, p string) (object.TreeEntry, bool, error) {
 	for current := root; ; {
 		name, rest, more := strings.Cut(p, "/")
-		tree, err := r.tree(current)
-		if err != nil {
-			return object.TreeEntry{}, false, err
-		}
-		entry, ok := findEntry(tree, name)
-		if !ok || !more {
-			return entry, ok, nil
+		entry, ok, err := r.find(current, name)
+		if err != nil || !ok || !more {
+			return entry, ok, err
 		}
 		if entry.Mode != filemode.Dir {
 			return object.TreeEntry{}, false, nil
@@ -384,29 +465,112 @@ func pairEntries(from, to *object.Tree) []entryPair {
 // ---------------------------------------------------------------------------
 // Tree writing
 
-// recorder is the object storer of an integration: it stores through the
-// storer of the repository and records the hash of every object it stored,
-// in order, so the integration can put them on disk before main names them
-// (flushReplayed). The tree editor and the blobs of a resolution write
-// through it.
+// maxHeldBytes bounds the objects a recorder holds in memory, by the size
+// of their content: 8 MiB. Past it everything held is written to the
+// repository at once. The trees of a replay along sharded paths are a few
+// kilobytes for each commit, so that a replay of thousands of commits stays
+// below it; a flat collection of a hundred thousand documents rewrites
+// megabytes of tree for each commit, and those go to disk as they come.
+const maxHeldBytes = 8 << 20
+
+// recorder is the object storer of an integration. What is stored through
+// it is held in memory and written to the repository only when the
+// integration is known to end with a move of main (flush, from
+// integration.MoveMain), so that an integration that ends otherwise (a
+// conflict under the fail policy, a resolution that cannot be written, a
+// context that ended) leaves no object behind. It records the hash of every
+// object stored, in order, so the integration can put them on disk before
+// main names them (flushReplayed). The tree editor, the blobs of a
+// resolution and the commits of a replay are stored through it, and the
+// reader of the integration reads through it, so that what is held reads
+// like what is written.
 //
+// Invariants: written lists the hash of every object stored, each time it
+// was, whether it is in the repository yet or not; held maps the hash of
+// each object stored and not written yet to the object, order lists those
+// hashes as they came, and size is the sum of their sizes, at most
+// maxHeldBytes between two calls.
+// Guarantees: an object is written at the latest when flush is called. It
+// is written before, with everything else held, when size passes
+// maxHeldBytes, or when a commit has to be signed, which git does from the
+// repository (integration.signedCommit): those objects stay in the
+// repository whatever becomes of the integration, named by no ref, until
+// gc prunes them.
 // Concurrency: not safe for concurrent use; owned by one integration.
+// Why hold at all: a sync refused for its conflicts is asked again, by a
+// person or by every write of a program that publishes its writes, and
+// each time it wrote the whole replayed chain again, under new hashes (a
+// commit carries the time it was rewritten at).
 type recorder struct {
 	storer.EncodedObjectStorer
+	held    map[plumbing.Hash]plumbing.EncodedObject
+	order   []plumbing.Hash
+	size    int64
 	written []plumbing.Hash
 }
 
-// SetEncodedObject stores obj and records its hash.
+// SetEncodedObject holds obj for a later write, records its hash and
+// returns it. An object already held is held once.
 //
-// Errors: go-git's, wrapped.
+// Requires: obj is not written to afterwards, and can be read more than
+// once (go-git's in-memory object, which the storers of this package hand
+// out).
+// Errors: those of flush, when obj takes what is held past maxHeldBytes.
 //
-// Time: O(b) | Space: O(1) amortized, where b is the size of the object,
-// which go-git compresses into a loose object file.
+// Time: O(1) amortized, O(b) for the hash of an object that was never asked
+// for it | Space: O(1) beyond the object, where b is the size of the
+// object; plus flush's when it runs.
 func (r *recorder) SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Hash, error) {
-	hash, err := r.EncodedObjectStorer.SetEncodedObject(obj)
-	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("write object: %w", err)
-	}
+	hash := obj.Hash()
 	r.written = append(r.written, hash)
+	if _, ok := r.held[hash]; ok {
+		return hash, nil
+	}
+	if r.held == nil {
+		r.held = make(map[plumbing.Hash]plumbing.EncodedObject)
+	}
+	r.held[hash] = obj
+	r.order = append(r.order, hash)
+	if r.size += obj.Size(); r.size > maxHeldBytes {
+		return hash, r.flush()
+	}
 	return hash, nil
+}
+
+// EncodedObject returns the object named hash: the one held when it is, of
+// type t or of any type when t is plumbing.AnyObject, the repository's
+// otherwise.
+//
+// Errors: those of the storer of the repository.
+//
+// Time: O(1) for an object held, the storer's otherwise | Space: O(1).
+func (r *recorder) EncodedObject(t plumbing.ObjectType, hash plumbing.Hash) (plumbing.EncodedObject, error) {
+	if obj, ok := r.held[hash]; ok && (t == plumbing.AnyObject || t == obj.Type()) {
+		return obj, nil
+	}
+	return r.EncodedObjectStorer.EncodedObject(t, hash)
+}
+
+// flush writes every object held to the repository, in the order they were
+// stored, and holds nothing afterwards.
+//
+// Errors: go-git's, wrapped as the write of a commit ("write commit: ...")
+// or of another object ("write object: ..."); the objects written before
+// the failure stay written.
+//
+// Time: O(b) | Space: O(1) amortized, where b is the size of the objects
+// held, which go-git compresses into loose object files.
+func (r *recorder) flush() error {
+	for _, hash := range r.order {
+		obj := r.held[hash]
+		if _, err := r.EncodedObjectStorer.SetEncodedObject(obj); err != nil {
+			if obj.Type() == plumbing.CommitObject {
+				return fmt.Errorf("write commit: %w", err)
+			}
+			return fmt.Errorf("write object: %w", err)
+		}
+	}
+	clear(r.held)
+	r.order, r.size = r.order[:0], 0
+	return nil
 }

@@ -154,7 +154,10 @@ const (
 //
 // Invariants: the tip starts at origin's main; Replay, WriteTx and KeepLocal
 // move it, each by one commit at most per unit of work, and only MoveMain
-// moves local main.
+// moves local main. What they build belongs to the integration until
+// MoveMain: an integration that ends without it (a conflict under the fail
+// policy, an error) leaves the repository as it found it, but for the ref
+// SaveLocal made or moved.
 // Concurrency: owned by the goroutine Integrate called fn on; not safe for
 // concurrent use.
 type Integration interface {
@@ -181,7 +184,9 @@ type Integration interface {
 	// SaveLocal keeps local main, as the integration found it, under a ref
 	// of its own and returns the ref's name, so every local commit stays
 	// reachable whatever is done next. A ref that already keeps that commit
-	// is reused.
+	// is reused, and one that keeps a commit local main was built on since
+	// is moved up to it, so that a sync refused again after another local
+	// write adds no ref.
 	SaveLocal(ctx context.Context) (string, error)
 	// WriteTx makes write.TxBytes the head of the stream at
 	// write.StreamPath and write.StateTxBytes its state entry, as
@@ -192,8 +197,8 @@ type Integration interface {
 	// top of the tip; nothing is written when the tip already has it.
 	KeepLocal(ctx context.Context, unit Unit) error
 	// MoveMain moves local main to the tip by compare-and-swap from Local,
-	// once everything the integration wrote is on disk as the durability of
-	// the repository asks, and returns the new main. For a relation that
+	// once everything the integration built is written, and on disk as the
+	// durability of the repository asks, and returns the new main. For a relation that
 	// moves nothing (Same, Ahead) it returns Local. ErrMainMoved, joined to
 	// the lost swap, when a local writer moved main first.
 	MoveMain(ctx context.Context) (string, error)
