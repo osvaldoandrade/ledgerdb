@@ -116,6 +116,9 @@ func (f Files) Publish(ctx context.Context, build, target string) (dr.TargetStat
 // or a directory with entries, is no error: the state says which.
 // Errors: the operating system's, unwrapped: Publish says what was being
 // done.
+// Why renameNew and not rename: on Windows a rename replaces a file that
+// exists at its destination, also when what moves is a directory, and what
+// appeared at the target must stay.
 // Why the rename first and the directories after: they are missing only for
 // a target several levels below what exists, and the common restore then
 // pays one system call.
@@ -123,10 +126,10 @@ func (f Files) Publish(ctx context.Context, build, target string) (dr.TargetStat
 // Time: O(1) | Space: O(1), plus one lstat and one mkdir for each directory
 // that was missing.
 func (f Files) renameTo(ctx context.Context, build, target string) (dr.TargetState, error) {
-	err := rename(build, target)
+	err := renameNew(build, target)
 	if errors.Is(err, fs.ErrNotExist) {
 		if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
-			err = rename(build, target)
+			err = renameNew(build, target)
 		}
 	}
 	if err == nil {
@@ -184,26 +187,39 @@ var heldRetryDelays = [...]time.Duration{
 	40 * time.Millisecond, 80 * time.Millisecond, 160 * time.Millisecond, 320 * time.Millisecond,
 }
 
-// rename is os.Rename, tried again after each of heldRetryDelays while
-// Windows refuses it because another handle keeps a file of the tree open.
-// Elsewhere a rename is refused for no such reason, and runs once.
+// rename is os.Rename, tried again while Windows refuses it because another
+// handle keeps a file of the tree open (retryHeld). It replaces a file that
+// exists at newPath, as os.Rename does.
 //
 // Errors: the last error of os.Rename, as it is.
+// Concurrency: the calling goroutine sleeps between attempts.
+//
+// Time: O(1) | Space: O(1): one system call; on Windows at most nine, and
+// 631 ms of waits.
+func rename(oldPath, newPath string) error {
+	return retryHeld(func() error { return os.Rename(oldPath, newPath) })
+}
+
+// retryHeld runs move, and again after each of heldRetryDelays while Windows
+// refuses it because another handle keeps a file of the tree open. Elsewhere
+// a move is refused for no such reason, and runs once.
+//
+// Errors: the last error of move, as it is.
 // Concurrency: the calling goroutine sleeps between attempts.
 // Why here: a directory cannot be renamed on Windows while a file below it
 // is open, and the publish of a restore is the first rename of a directory
 // LedgerDB has just filled.
 //
-// Time: O(1) | Space: O(1): one system call; on Windows at most nine, and
+// Time: O(1) | Space: O(1): one call of move; on Windows at most nine, and
 // 631 ms of waits.
-func rename(oldPath, newPath string) error {
-	err := os.Rename(oldPath, newPath)
+func retryHeld(move func() error) error {
+	err := move()
 	for _, delay := range heldRetryDelays {
 		if !heldOpen(runtime.GOOS, err) {
 			break
 		}
 		time.Sleep(delay)
-		err = os.Rename(oldPath, newPath)
+		err = move()
 	}
 	return err
 }
