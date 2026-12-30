@@ -296,6 +296,10 @@ document store and puts what needs neither a repository handle nor a document
 in four packages below it, none of which imports it: `gitexec` (the git
 program), `objstore` (objects, packs, refs and the repository lock), `remote`
 (tokens, push, fetch, clone) and `maint` (the file work of maintenance).
+R2-12 runs as two halves on disjoint files: the suites (every `*_test.go`
+outside `bench` and `tools`, `internal/testutil`) and the benchmarks with
+their gate (`bench`, `tools`, new benchmark files). R2-13 runs alone after
+both, because its sweeps may touch every file.
 
 Items that span packages are split by file. The due policy of A14, the
 doctor verdict of B7 and the remedies of A16 are added by R2-10 and adopted
