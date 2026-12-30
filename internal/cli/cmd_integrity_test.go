@@ -14,7 +14,7 @@ import (
 // commit that does not exist are validation errors (exit 2).
 func TestIntegrityVerifyCLI(t *testing.T) {
 	repo := filepath.Join(t.TempDir(), "repo")
-	if _, err := runCLI(t, "--repo", repo, "init", "--name", "t", "--layout", "sharded", "--history-mode", "append"); err != nil {
+	if _, err := runCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "t", "--layout", "sharded", "--history-mode", "append"); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	if _, err := runCLI(t, "--repo", repo, "--sync=false", "doc", "put", "items", "a", "--payload", `{"v":1.50}`); err != nil {

@@ -25,7 +25,7 @@ type MaintenanceRunner interface {
 // the sidecar of --db (maintenanceapp.RunService.Run), behind the spinner,
 // and prints the outcome of every step (writeMaintenanceRunResult).
 //
-// Errors: maintenanceapp.ErrFsckFailed becomes a conflict (exit 4) after the
+// Errors: maintenanceapp.ErrFsckFailed, a conflict (exit 4), after the
 // result is printed; domain.ErrRepoBusy in the chain when writers held the
 // lock past --lock-timeout, exit 4 and retryable; domain.ErrRepoPathRequired
 // for a blank --repo, exit 2; the first failure of a step, wrapped, exit 1.
@@ -69,18 +69,16 @@ A failing fsck exits with code 4 after printing the result.`,
 				result, err = service.Run(cmd.Context(), f)
 				return err
 			})
-			// The result explains what fsck found; the exit code flags it like
-			// other integrity failures.
+			// The result explains what fsck found; its error then sets the
+			// exit code, that of a conflict (errorClasses), like other
+			// integrity failures.
 			if err != nil && !errors.Is(err, maintenanceapp.ErrFsckFailed) {
 				return err
 			}
 			if writeErr := writeMaintenanceRunResult(cmd, result, opts.JSONOutput); writeErr != nil {
 				return writeErr
 			}
-			if err != nil {
-				return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err}
-			}
-			return nil
+			return err
 		},
 	}
 	flags := cmd.Flags()
@@ -195,9 +193,8 @@ func toMaintenanceRunOutput(result maintenanceapp.RunResult) maintenanceRunOutpu
 }
 
 // writeMaintenanceRunResult prints the outcome of a maintenance run on the
-// stdout of cmd: maintenanceRunOutput with asJSON, else a status line, the
-// loose objects and packs before and after, and one line per step, its
-// status styled (ok, skipped dim, failed as an error) and its detail.
+// stdout of cmd: maintenanceRunOutput with asJSON, else its text report
+// (lineWriter.maintenanceRun).
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
@@ -209,41 +206,34 @@ func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResu
 	if asJSON {
 		return writeJSON(out, toMaintenanceRunOutput(result))
 	}
+	w := newLineWriter(out)
+	w.maintenanceRun(result)
+	return w.end()
+}
 
-	ui := newRenderer(out, false)
-	status := ui.ok(result.Status)
-	if result.Status != domain.MaintenanceOK {
-		status = ui.err(result.Status)
-	}
-	if _, err := fmt.Fprintf(out, "%s %s (%s) in %s\n", ui.key("Maintenance"), status, result.Strategy,
-		result.Duration().Round(time.Millisecond)); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(out, "Loose objects: %d -> %d (%s -> %s)\n", result.Before.LooseObjects, result.After.LooseObjects,
-		humanBytes(result.Before.LooseBytes), humanBytes(result.After.LooseBytes)); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(out, "Packs: %d -> %d (pack indexes %s -> %s)\n", result.Before.Packs, result.After.Packs,
-		humanBytes(result.Before.IdxBytes), humanBytes(result.After.IdxBytes)); err != nil {
-		return err
-	}
+// maintenanceRun adds the text report of a maintenance run: a status line,
+// the loose objects and packs before and after, and one line per step, its
+// status styled (wordStyles: ok, skipped dim, failed as an error) and its
+// detail.
+//
+// Guarantees: the status of a step is padded to its column before it is
+// styled, so the escape sequences of a terminal do not count as its width
+// and the durations stay aligned.
+//
+// Time: O(s) | Space: O(1), where s is the number of steps.
+func (w *lineWriter) maintenanceRun(result maintenanceapp.RunResult) {
+	w.printf("%s %s (%s) in %s\n", w.ui.key("Maintenance"), w.ui.styled(result.Status, result.Status, renderer.err), result.Strategy,
+		result.Duration().Round(time.Millisecond))
+	w.printf("Loose objects: %d -> %d (%s -> %s)\n", result.Before.LooseObjects, result.After.LooseObjects,
+		humanBytes(result.Before.LooseBytes), humanBytes(result.After.LooseBytes))
+	w.printf("Packs: %d -> %d (pack indexes %s -> %s)\n", result.Before.Packs, result.After.Packs,
+		humanBytes(result.Before.IdxBytes), humanBytes(result.After.IdxBytes))
 	for _, step := range result.Steps {
-		var stepStatus string
-		switch step.Status {
-		case maintenanceapp.StepSkipped:
-			stepStatus = ui.dim(step.Status)
-		case maintenanceapp.StepFailed:
-			stepStatus = ui.err(step.Status)
-		default:
-			stepStatus = ui.ok(step.Status)
-		}
-		line := fmt.Sprintf("  %-14s %-8s %s", step.Name, stepStatus, step.Duration.Round(time.Millisecond))
+		status := w.ui.styled(step.Status, fmt.Sprintf("%-8s", step.Status), renderer.ok)
+		w.printf("  %-14s %s %s", step.Name, status, step.Duration.Round(time.Millisecond))
 		if step.Detail != "" {
-			line += "  " + step.Detail
+			w.printf("  %s", step.Detail)
 		}
-		if _, err := fmt.Fprintln(out, line); err != nil {
-			return err
-		}
+		w.line("")
 	}
-	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -115,15 +116,17 @@ func mustRunCLI(t *testing.T, args ...string) string {
 // executeArgs runs one CLI invocation in-process the way the ledgerdb binary
 // does (pkg/ledgerdb.Execute), on a process of its own that it closes when the
 // invocation ends, so that a test that runs several keeps no file open in
-// between, which Windows needs to delete a repository. Nil streams keep
-// cobra's defaults, the process stdin, stdout and stderr.
+// between, which Windows needs to delete a repository. Like Execute, it
+// runs the invocation as the one of its process, whose logger becomes the
+// default logger. Nil streams keep cobra's defaults, the process stdin,
+// stdout and stderr.
 //
 // Time: O(c) | Space: O(o), where c is the cost of the command and o the
 // size of its output.
 func executeArgs(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	deps, closeProcess := newTestDeps(false)
 	defer closeProcess()
-	return runInvocation(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Deps: deps}).Code
+	return runInvocation(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Deps: deps, Process: true}).Code
 }
 
 // cliInvokeForTest runs one invocation through the executor (runInvocation)
@@ -150,7 +153,7 @@ func cliInvokeForTest(t *testing.T, args ...string) (int, string, string) {
 func cliInitRepoForTest(t *testing.T) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "repo")
-	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "init", "--name", "test", "--layout", "sharded", "--history-mode", "append"); code != 0 {
+	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "test", "--layout", "sharded", "--history-mode", "append"); code != 0 {
 		t.Fatalf("init failed (%d): %s", code, stderr)
 	}
 	return repo
@@ -177,6 +180,17 @@ func cliPutDocForTest(t *testing.T, repo, collection, id, payload string) string
 		t.Fatalf("unexpected put output %q: %v", stdout, err)
 	}
 	return out.Commit
+}
+
+// plainLogging is the Logging family of the tests that run commands on fake
+// families: a text handler on the stream it is given, whatever the level and
+// the format asked for, and no error. The tests of --log-level and
+// --log-format run on the real family (testDeps).
+type plainLogging struct{}
+
+// LogHandler returns a text handler at the default level on out.
+func (plainLogging) LogHandler(_, _ string, out io.Writer) (slog.Handler, error) {
+	return slog.NewTextHandler(out, nil), nil
 }
 
 // requireGitForCLITest skips the test when no git binary is on PATH: the
@@ -277,7 +291,7 @@ func TestRunInvocationReportsCommandAndRepo(t *testing.T) {
 // after it printed its report (exit 1 for warn, 2 for critical): the
 // executor exits with its code and prints nothing more, while outside the
 // executor it still reads as an error (NormalizeError gives it a non-zero
-// code, which the REPL prints) and errors.As finds it.
+// code, which a test that runs the bare tree reads) and errors.As finds it.
 func TestExitStatusErrorSetsCodeWithoutOutput(t *testing.T) {
 	var stderr bytes.Buffer
 	result := runInvocation(context.Background(), invocation{
@@ -285,7 +299,7 @@ func TestExitStatusErrorSetsCodeWithoutOutput(t *testing.T) {
 		Stdout: &bytes.Buffer{},
 		Stderr: &stderr,
 		Deps:   ownTestDeps(),
-		Prepare: func(root *cobra.Command) {
+		Prepare: func(root *cobra.Command, _ []string) {
 			root.AddCommand(&cobra.Command{Use: "probe", RunE: func(*cobra.Command, []string) error {
 				return exitStatusError{code: 7, reason: "probe"}
 			}})

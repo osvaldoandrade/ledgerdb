@@ -11,7 +11,6 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
-	"github.com/spf13/cobra"
 )
 
 // indexTestRun runs one invocation on a fresh command tree of a process of
@@ -42,7 +41,7 @@ func indexTestRepo(t *testing.T) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "repo")
 	remote := filepath.Join(t.TempDir(), "missing-remote.git")
-	if _, stderr, err := indexTestRun(context.Background(), "--repo", repo, "init", "--name", "t", "--layout", "sharded", "--history-mode", "append", "--remote", remote); err != nil {
+	if _, stderr, err := indexTestRun(context.Background(), "--repo", repo, "--durability", "relaxed", "init", "--name", "t", "--layout", "sharded", "--history-mode", "append", "--remote", remote); err != nil {
 		t.Fatalf("init: %v (%s)", err, stderr)
 	}
 	return repo
@@ -155,10 +154,8 @@ func TestIndexCommandsValidateNewFlags(t *testing.T) {
 // sync reports the documents that broke a unique index: unique_violations
 // in the JSON, a "Unique Violations" line in the text.
 func TestIndexSyncResultReportsUniqueViolations(t *testing.T) {
-	cmd := &cobra.Command{}
 	var out bytes.Buffer
-	cmd.SetOut(&out)
-	if err := writeIndexSyncResult(cmd, indexapp.SyncResult{UniqueViolations: 2, LastCommit: "abc"}, true); err != nil {
+	if err := writeIndexSyncResult(&out, renderer{}, indexapp.SyncResult{UniqueViolations: 2, LastCommit: "abc"}, true); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	var payload map[string]any
@@ -170,7 +167,7 @@ func TestIndexSyncResultReportsUniqueViolations(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := writeIndexSyncResult(cmd, indexapp.SyncResult{UniqueViolations: 2}, false); err != nil {
+	if err := writeIndexSyncResult(&out, renderer{}, indexapp.SyncResult{UniqueViolations: 2}, false); err != nil {
 		t.Fatalf("write text: %v", err)
 	}
 	if !strings.Contains(out.String(), "Unique Violations: 2") {

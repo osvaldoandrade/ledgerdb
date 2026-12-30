@@ -190,7 +190,7 @@ func TestAWriteWhoseSyncFailsIsReportedAsCommittedAndNotRetryable(t *testing.T) 
 			var stdout, stderr bytes.Buffer
 			code := runInvocation(context.Background(), invocation{
 				Args:   []string{"--repo", repo, "--json", "doc", "put", "users", "u1", "--payload", `{"a":1}`},
-				Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs, Remote: &remote},
+				Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs, Remote: &remote, Logging: plainLogging{}},
 			}).Code
 			if code != tc.wantCode || docs.puts != tc.wantPuts {
 				t.Fatalf("exit %d after %d write(s), want %d after %d; stderr %s", code, docs.puts, tc.wantCode, tc.wantPuts, stderr.String())

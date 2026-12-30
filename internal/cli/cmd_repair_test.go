@@ -55,7 +55,7 @@ func mustRunRepairTestCLI(t *testing.T, args ...string) string {
 func initRepairTestRepo(t *testing.T, layout string, collections ...string) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "src")
-	mustRunRepairTestCLI(t, "--repo", repo, "init", "--name", "src", "--layout", layout, "--history-mode", "append")
+	mustRunRepairTestCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "src", "--layout", layout, "--history-mode", "append")
 	for _, collection := range collections {
 		mustRunRepairTestCLI(t, "--repo", repo, "doc", "put", collection, "d1", "--payload", `{"n":9007199254740993}`)
 	}

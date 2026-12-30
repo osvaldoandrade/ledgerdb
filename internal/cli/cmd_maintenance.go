@@ -76,7 +76,8 @@ type Snapshotter interface {
 // snapshot transaction at the head of every document whose read replays
 // more than --threshold transactions (maintenanceapp.SnapshotService.Snapshot),
 // under auto-sync and behind the spinner, and prints the tally
-// (writeSnapshotResult).
+// (writeSnapshotResult). With --dry-run it only lists the candidates, and
+// exchanges nothing with origin.
 //
 // Errors: maintenanceapp.ErrInvalidThreshold for a --threshold below 1 and
 // ErrInvalidMax for a negative --max, exit 2, before anything is fetched;
@@ -99,10 +100,11 @@ and --dry-run only lists the candidates.
 
 Snapshots are ordinary writes: by default they fetch origin first and sync
 afterwards (see --sync).`,
-		Args: noArgs,
+		Args:        noArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Maintenance.SnapshotService(opts.Config)
-			return runWithAutoSync(cmd, opts, func() error {
+			snapshot := func() error {
 				var result maintenanceapp.SnapshotResult
 				err := spin(cmd, opts.JSONOutput, renderer.accent, "Creating snapshots", func() (err error) {
 					result, err = service.Snapshot(cmd.Context(), f)
@@ -112,7 +114,13 @@ afterwards (see --sync).`,
 					return err
 				}
 				return writeSnapshotResult(cmd, result, opts.JSONOutput)
-			})
+			}
+			if f.DryRun {
+				// A dry run writes nothing, so it has nothing to fetch for
+				// and nothing to publish.
+				return snapshot()
+			}
+			return runWithAutoSync(cmd, opts, snapshot)
 		},
 	}
 	flags := cmd.Flags()
@@ -169,28 +177,21 @@ func writeSnapshotResult(cmd *cobra.Command, result maintenanceapp.SnapshotResul
 		})
 	}
 
-	ui := newRenderer(out, false)
+	w := newLineWriter(out)
 	if result.Streams > 0 {
 		ratio := float64(result.Processed) / float64(result.Streams)
-		if _, err := fmt.Fprintf(out, "%s %s %d/%d\n", ui.key("Progress"), ui.bar(24, ratio), result.Processed, result.Streams); err != nil {
-			return err
-		}
+		w.printf("%s %s %d/%d\n", w.ui.key("Progress"), w.ui.bar(24, ratio), result.Processed, result.Streams)
 	}
-	if _, err := fmt.Fprintf(out, "Streams: %d, Processed: %d, Snapshotted: %d, Planned: %d, Skipped: %d, Issues: %d\n",
-		result.Streams, result.Processed, result.Snapshotted, result.Planned, result.Skipped, len(result.Issues)); err != nil {
-		return err
-	}
+	w.printf("Streams: %d, Processed: %d, Snapshotted: %d, Planned: %d, Skipped: %d, Issues: %d\n",
+		result.Streams, result.Processed, result.Snapshotted, result.Planned, result.Skipped, len(result.Issues))
 	if result.DryRun {
-		if _, err := fmt.Fprintln(out, "Dry Run: true"); err != nil {
-			return err
-		}
+		w.line("Dry Run: true")
 	}
 	if result.Truncated {
-		if _, err := fmt.Fprintln(out, "Truncated: true"); err != nil {
-			return err
-		}
+		w.line("Truncated: true")
 	}
-	return writeIssues(out, ui, result.Issues)
+	w.issues(w.ui, result.Issues)
+	return w.end()
 }
 
 // writeGCResult confirms a gc on the stdout of cmd: gcOutput with asJSON,

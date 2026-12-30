@@ -95,24 +95,27 @@ written with --force; when collections disagree on the format, pass both
 }
 
 // repairManifestError adds the flags that resolve them to the two refusals
-// of the repair: ErrRepairNeedsFormat becomes a validation error (exit 2)
-// asking for --layout and --history-mode (plus --force), ErrRepairNeedsForce
-// a conflict (exit 4) asking for --force. Any other error is returned as it
-// is.
+// of the repair, which errorClasses classifies: repoapp.ErrRepairNeedsFormat,
+// a validation error (exit 2), asks for --layout and --history-mode (plus
+// --force), and repoapp.ErrRepairNeedsForce, a conflict (exit 4), for
+// --force. Any other error is returned as it is.
 //
 // Guarantees: the message is err's text followed by the remedy, and the
 // ExitError keeps err as its cause.
 // Concurrency: pure; safe from any goroutine.
 func repairManifestError(err error) error {
+	remedy := ""
 	switch {
 	case errors.Is(err, repoapp.ErrRepairNeedsFormat):
-		return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err,
-			Message: err.Error() + " with --layout and --history-mode (plus --force)"}
+		remedy = " with --layout and --history-mode (plus --force)"
 	case errors.Is(err, repoapp.ErrRepairNeedsForce):
-		return ExitError{Code: ExitConflict, Kind: KindConflict, Err: err,
-			Message: err.Error() + "; rerun with --force to write it anyway"}
+		remedy = "; rerun with --force to write it anyway"
+	default:
+		return err
 	}
-	return err
+	refusal := classify(err)
+	refusal.Message = err.Error() + remedy
+	return refusal
 }
 
 // repairManifestOutput is the JSON of `repair manifest`: where db.yaml is,
@@ -206,22 +209,17 @@ func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifest
 		return writeJSON(out, output)
 	}
 
-	ui := newRenderer(out, false)
-	err := writeRows(out, ui, [][2]string{
+	w := newLineWriter(out)
+	w.rows([][2]string{
 		{"Manifest", fmt.Sprintf("%s %s", result.Action, manifestPath)},
 		{"Stream Layout", string(result.Manifest.StreamLayout)},
 		{"History Mode", string(result.Manifest.HistoryMode)},
 		{"Detected", describeDetectedFormat(result.Detected)},
 	})
-	if err != nil {
-		return err
-	}
 	for _, warning := range result.Warnings {
-		if err := writeKV(out, ui, "Warning", ui.warn(warning)); err != nil {
-			return err
-		}
+		w.rows([][2]string{{"Warning", w.ui.warn(warning)}})
 	}
-	return nil
+	return w.end()
 }
 
 // describeDetectedFormat returns the Detected line of the text output: the

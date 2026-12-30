@@ -14,25 +14,29 @@
 //
 // Two commands run other commands in their own process: serve answers
 // requests sent as JSON Lines on stdin, and repl runs one line of commands at
-// a time. Each request or line gets a fresh command tree on the Deps of the
-// process, so all of them share its repository handles, compaction and
-// schema cache.
+// a time. Each request or line is an invocation of its own (runInvocation):
+// a fresh command tree on the Deps of the process, so all of them share its
+// repository handles, compaction and schema cache, and every root flag the
+// process was started with applies to each of them unless it sets its own.
 //
 // Layering: the package names no driven adapter. It imports the domain, the
-// use cases, platform (the logger), buildinfo, cobra and pflag; the
-// composition root, internal/wire, implements Deps, and pkg/ledgerdb hands it
-// to Execute. internal/archtest enforces the rule.
+// use cases, buildinfo, cobra and pflag; the composition root, internal/wire,
+// implements Deps, and pkg/ledgerdb hands it to Execute. internal/archtest
+// enforces the rule.
 //
 // Errors: what a caller sees is pinned by the characterization tests and the
 // CLI reference: the exit codes (ExitInternal, ExitInvalid, ExitNotFound,
 // ExitConflict), the kinds, and the texts and JSON of every error.
 //
-// Concurrency: one invocation at a time per process: a command installs the
-// default logger of the process, and serve swaps the process's standard
-// streams. A command tree belongs to the goroutine that runs it, and so does
-// every function that takes one of its commands or its RootOptions; a
-// function that takes neither shares no state, unless its comment says what
-// it shares.
+// Concurrency: one Execute at a time per process: the invocation it runs
+// installs the default logger of the process, once (RootOptions.configure).
+// The invocations a command runs inside it (the requests of serve, the lines
+// of a REPL) get their logger and their streams explicitly, and touch
+// neither the default logger nor the standard streams of the process. A
+// command tree belongs to the goroutine that runs it, and so does every
+// function that takes one of its commands or its RootOptions; a function
+// that takes neither shares no state, unless its comment says what it
+// shares.
 package cli
 
 import (
@@ -51,12 +55,22 @@ import (
 //
 // Requires: deps implements every family (pkg/ledgerdb passes those of
 // internal/wire); the caller owns what deps holds and closes it afterwards.
+// Guarantees: the logger of the invocation becomes the default logger of
+// the process (invocation.Process).
 // Concurrency: one invocation at a time per process (see the package
 // comment).
+// Why the context of the invocation never ends on SIGINT or SIGTERM: to be
+// told of a signal, a Go process starts the runtime's signal thread and a
+// goroutine, which every invocation would pay at start-up (about 1.5% of
+// the instructions of `ledgerdb version`, and 0.3 MiB of its memory),
+// whether or not a signal ever comes. A signal therefore ends a one-shot
+// command as the operating system ends it, and what the command was writing
+// is left as a crash leaves it, which every write is built to survive;
+// serve and index watch, which outlive many operations, handle their own.
 //
 // Time: see runInvocation.
 func Execute(deps Deps) int {
-	return runInvocation(context.Background(), invocation{Args: os.Args[1:], Deps: deps}).Code
+	return runInvocation(context.Background(), invocation{Args: os.Args[1:], Deps: deps, Process: true}).Code
 }
 
 // invocation is one in-process CLI run: its arguments, its streams (nil keeps
@@ -67,13 +81,23 @@ type invocation struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
-	// Prepare may adjust the fresh command tree before it runs; serve uses it
-	// to disable commands that cannot run inside the resident process.
-	Prepare func(root *cobra.Command)
+	// Prepare may adjust the fresh command tree before it runs args; serve
+	// uses it to refuse the commands that cannot run inside the resident
+	// process.
+	Prepare func(root *cobra.Command, args []string)
 	// Deps is what the commands of the invocation share with the rest of
 	// the process: serve gives each request its own, so that they share
 	// repository handles, compaction and the schema cache.
 	Deps Deps
+	// Process marks the invocation a process was started for (Execute): its
+	// logger becomes the default logger of the process. The invocations a
+	// command runs (a request of serve, a line of the REPL) leave it false
+	// and never replace that default.
+	Process bool
+	// Marks are the annotations the commands of the tree get that serve
+	// treats apart; serve gives its requests its own, and every other
+	// invocation has none (see serveMarks).
+	Marks serveMarks
 }
 
 // invocationResult describes how an invocation ended: its exit code and,
@@ -87,19 +111,24 @@ type invocationResult struct {
 	// RepoFlag is the effective --repo value, as given (the last one), not
 	// resolved: serve compares it with its own repository (sameDir).
 	RepoFlag string
+	// Mutating reports that the command that ran is marked as one that
+	// changes what an index reads (roleMutating).
+	Mutating bool
 }
 
 // runInvocation runs inv on a fresh command tree built on inv.Deps, renders
 // its error like the CLI does, and reports how it ended.
 //
 // Guarantees: a nil inv.Args runs the root without arguments, never with the
-// arguments of the process.
+// arguments of the process. An error cobra raised itself before the command
+// ran is a usage error (refusedByCobra), like the ones the CLI marks where
+// they arise.
 // Concurrency: see Execute.
 //
 // Time: O(c + a) | Space: O(c + a), plus what the command does, where c is
 // the size of the command tree and a that of the arguments.
 func runInvocation(ctx context.Context, inv invocation) invocationResult {
-	root := newRootCmd(inv.Deps)
+	root := newTree(inv.Deps, inv.Process, inv.Marks)
 	root.SetIn(inv.Stdin)
 	root.SetOut(inv.Stdout)
 	root.SetErr(inv.Stderr)
@@ -110,14 +139,18 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	}
 	root.SetArgs(args)
 	if inv.Prepare != nil {
-		inv.Prepare(root)
+		inv.Prepare(root, args)
 	}
 
 	cmd, err := root.ExecuteContextC(ctx)
+	if err != nil && refusedByCobra(cmd, err) {
+		err = usageError{err: err}
+	}
 	result := invocationResult{
 		Code: exitCodeFor(root, cmd, args, err),
-		// newRootCmd defines --repo, so the flag is always there.
+		// newTree defines --repo, so the flag is always there.
 		RepoFlag: root.PersistentFlags().Lookup("repo").Value.String(),
+		Mutating: cmd.Annotations[serveAnnotation] == serveRoles[roleMutating],
 	}
 	if cmd != root {
 		result.Command = strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
@@ -164,9 +197,8 @@ type exitStatusError struct {
 	reason string
 }
 
-// Error returns the reason of the exit status, for callers outside the
-// executor, which still see an error (the REPL prints it as an internal
-// error).
+// Error returns the reason of the exit status, for a caller that runs a
+// command tree without the executor, which still sees an error.
 func (e exitStatusError) Error() string {
 	return e.reason
 }

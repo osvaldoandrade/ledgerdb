@@ -400,8 +400,8 @@ func TestServePassesStdinAndEncodesBinaryOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.prepare = func(root *cobra.Command) {
-		disableUnsupportedCommands(root)
+	srv.prepare = func(root *cobra.Command, args []string) {
+		refuseUnsupported(root, args)
 		root.AddCommand(echo(), explode())
 	}
 	h.start(func(in io.Reader, out io.Writer) int {
@@ -539,7 +539,8 @@ func TestServeRequiresStdio(t *testing.T) {
 }
 
 // TestServeMaintenanceScheduling checks when idle maintenance runs, on a
-// server whose clock, object count and maintenance are fakes: not below the
+// server whose clock (that of its due policy), object count and maintenance
+// are fakes: not below the
 // threshold, once at it, not again until the pending count grows by a
 // threshold over what the last run left; after a failure it backs off,
 // doubling up to a cap, and a success resets the backoff; a lower count
@@ -552,11 +553,11 @@ func TestServeMaintenanceScheduling(t *testing.T) {
 	fail := errors.New("repository is busy")
 	var nextErr error
 	s := &server{
-		autoMaintain:   true,
-		looseThreshold: 100,
-		log:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		now:            func() time.Time { return now },
-		pendingObjects: func(context.Context) (int64, error) { return loose, nil },
+		due: maintenanceapp.DuePolicy{Enabled: true, Threshold: 100, Clock: serveTestClock(func() time.Time { return now })},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		objectStats: func(context.Context) (domain.ObjectStats, error) {
+			return domain.ObjectStats{PendingObjects: loose}, nil
+		},
 		maintain: func(context.Context) (maintenanceapp.RunResult, error) {
 			runs++
 			if nextErr != nil {
@@ -587,37 +588,37 @@ func TestServeMaintenanceScheduling(t *testing.T) {
 	loose = 160
 	nextErr = fail
 	s.maybeMaintain(ctx)
-	if runs != 2 || !s.nextAttempt.Equal(now.Add(autoMaintenanceMinBackoff)) {
-		t.Fatalf("a failure must back off, runs=%d next=%v", runs, s.nextAttempt)
+	if runs != 2 || !s.due.NotBefore.Equal(now.Add(maintenanceapp.DueMinBackoff)) {
+		t.Fatalf("a failure must back off, runs=%d next=%v", runs, s.due.NotBefore)
 	}
 	s.maybeMaintain(ctx)
 	if runs != 2 {
 		t.Fatal("no attempt during the backoff")
 	}
-	now = now.Add(autoMaintenanceMinBackoff)
+	now = now.Add(maintenanceapp.DueMinBackoff)
 	s.maybeMaintain(ctx)
-	if runs != 3 || !s.nextAttempt.Equal(now.Add(2*autoMaintenanceMinBackoff)) {
-		t.Fatalf("the backoff must double, runs=%d next=%v", runs, s.nextAttempt)
+	if runs != 3 || !s.due.NotBefore.Equal(now.Add(2*maintenanceapp.DueMinBackoff)) {
+		t.Fatalf("the backoff must double, runs=%d next=%v", runs, s.due.NotBefore)
 	}
 	for i := 0; i < 10; i++ {
-		now = s.nextAttempt
+		now = s.due.NotBefore
 		s.maybeMaintain(ctx)
 	}
-	if got := s.nextAttempt.Sub(now); got != autoMaintenanceMaxBackoff {
+	if got := s.due.NotBefore.Sub(now); got != maintenanceapp.DueMaxBackoff {
 		t.Fatalf("the backoff must be capped, got %v", got)
 	}
-	now = s.nextAttempt
+	now = s.due.NotBefore
 	nextErr = nil
 	s.maybeMaintain(ctx)
-	if s.failures != 0 || !s.nextAttempt.IsZero() || s.pendingAfterLastRun != 60 {
-		t.Fatalf("success must reset the backoff: %+v", s)
+	if s.due.Failures != 0 || !s.due.NotBefore.IsZero() || s.due.Baseline != 60 {
+		t.Fatalf("success must reset the backoff: %+v", s.due)
 	}
 	loose = 10
 	s.maybeMaintain(ctx)
-	if s.pendingAfterLastRun != 10 {
+	if s.due.Baseline != 10 {
 		t.Fatal("an external repack must lower the baseline")
 	}
-	s.autoMaintain = false
+	s.due.Enabled = false
 	loose = 1000
 	runsBefore := runs
 	s.maybeMaintain(ctx)
@@ -625,3 +626,10 @@ func TestServeMaintenanceScheduling(t *testing.T) {
 		t.Fatal("--auto-maintenance=false must disable maintenance")
 	}
 }
+
+// serveTestClock is a clock a test moves: the chain.Clock of a server whose
+// backoffs the test times.
+type serveTestClock func() time.Time
+
+// Now returns the time the test set.
+func (c serveTestClock) Now() time.Time { return c() }

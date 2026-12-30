@@ -44,7 +44,7 @@ func syncCLIEnv(t *testing.T) string {
 func syncCLIPair(t *testing.T, remote string) (string, string) {
 	t.Helper()
 	a := filepath.Join(t.TempDir(), "a")
-	mustRunCLI(t, "--repo", a, "init", "--name", "team", "--layout", "sharded", "--history-mode", "append", "--remote", remote)
+	mustRunCLI(t, "--repo", a, "--durability", "relaxed", "init", "--name", "team", "--layout", "sharded", "--history-mode", "append", "--remote", remote)
 	mustRunCLI(t, "--repo", a, "doc", "put", "users", "seed", "--payload", `{"v":0}`)
 
 	b := filepath.Join(t.TempDir(), "b")
@@ -228,7 +228,7 @@ func TestPushCommandStillPublishesAndRejectsStale(t *testing.T) {
 func TestSyncCommandValidationAndNoRemote(t *testing.T) {
 	requireGitForCLITest(t)
 	repo := filepath.Join(t.TempDir(), "solo")
-	mustRunCLI(t, "--repo", repo, "init", "--name", "solo")
+	mustRunCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "solo")
 
 	_, err := runCLI(t, "--repo", repo, "sync", "--on-conflict", "mine")
 	if exitErr := NormalizeError(err); exitErr.Code != ExitInvalid || exitErr.Kind != KindValidation {
@@ -248,7 +248,7 @@ func TestSyncCommandValidationAndNoRemote(t *testing.T) {
 func TestAmendModeWithARemoteExplainsItself(t *testing.T) {
 	remote := syncCLIEnv(t)
 	a := filepath.Join(t.TempDir(), "a")
-	mustRunCLI(t, "--repo", a, "init", "--name", "team", "--layout", "sharded", "--history-mode", "amend", "--remote", remote)
+	mustRunCLI(t, "--repo", a, "--durability", "relaxed", "init", "--name", "team", "--layout", "sharded", "--history-mode", "amend", "--remote", remote)
 	mustRunCLI(t, "--repo", a, "doc", "put", "users", "u1", "--payload", `{"v":1}`)
 
 	_, out, _ := runDoctorForTest(t, a)

@@ -10,10 +10,10 @@ import (
 
 // This file holds the steps that several commands share: how a command that
 // only groups others is built, how a long step runs behind the spinner, and
-// how results are printed ("key: value" rows, per-stream issues, sizes and
-// hashes; JSON goes through writeJSON). A change to a step shows in every
-// command that runs it, which is the point: clients expect the commands to
-// print alike.
+// how results are printed (the lines of a text report, "key: value" rows,
+// per-stream issues and sizes; JSON goes through writeJSON). A change to a
+// step shows in every command that runs it, which is the point: clients
+// expect the commands to print alike.
 //
 // The output types of the commands (the *Output structs) are plain values
 // that one call builds and encodes; none is shared between goroutines.
@@ -49,11 +49,86 @@ func groupCmd(use, short string) *cobra.Command {
 // Why asJSON and not the options: the spinner depends on the output mode
 // alone. index watch calls withSpinner itself: --quiet also turns its
 // spinner off, and it draws one per sync of its loop.
+// Why a command keeps the result of its step in a variable of its own, and
+// no generic variant of spin returns it: one instance per result type put
+// 36 KiB of types, dictionaries and tables into the binary, and every
+// process pays for the size of the binary when it starts.
 //
 // Time: O(1) | Space: O(1), plus step's and two stat system calls of stderr.
 func spin(cmd *cobra.Command, asJSON bool, style func(renderer, string) string, label string, step func() error) error {
 	stderr := cmd.ErrOrStderr()
 	return withSpinner(stderr, spinnerEnabled(stderr, asJSON), style(newRenderer(stderr, asJSON), label), step)
+}
+
+// lineWriter writes the text report of a command line by line and keeps the
+// first error of its stream: once a write failed, the calls after it write
+// nothing, so a command prints its lines without checking each one and
+// returns end once.
+//
+// Invariants: ui is the renderer of the stream the lines go to; err is the
+// first error of out, nil while every write succeeded.
+// Concurrency: not safe for concurrent use: one per report, on the
+// goroutine that prints it.
+// Why it does not buffer: a line is one write, as it always was, and a
+// report costs no allocation of its own; the reports that must reach their
+// stream in one piece hand it a buffer (writeStatsResult,
+// writeIndexSyncResult).
+type lineWriter struct {
+	out io.Writer
+	ui  renderer
+	err error
+}
+
+// newLineWriter returns the lineWriter of a report on out, styled as out
+// is: in colour on a terminal (newRenderer).
+//
+// Time: O(1) | Space: O(1), plus one stat system call when out is a file.
+func newLineWriter(out io.Writer) *lineWriter {
+	return &lineWriter{out: out, ui: newRenderer(out, false)}
+}
+
+// printf writes the text format and args make (fmt.Fprintf), newlines
+// included, in one write.
+//
+// Time: O(n) | Space: O(1), where n is the length of the text.
+func (w *lineWriter) printf(format string, args ...any) {
+	if w.err == nil {
+		_, w.err = fmt.Fprintf(w.out, format, args...)
+	}
+}
+
+// line writes text and a newline, in one write.
+//
+// Time: O(n) | Space: O(1), where n is len(text).
+func (w *lineWriter) line(text string) {
+	if w.err == nil {
+		_, w.err = fmt.Fprintln(w.out, text)
+	}
+}
+
+// rows writes rows as "key: value" lines, the keys styled (writeRows).
+//
+// Time: O(r) | Space: O(1), where r is the length of the rows.
+func (w *lineWriter) rows(rows [][2]string) {
+	if w.err == nil {
+		w.err = writeRows(w.out, w.ui, rows)
+	}
+}
+
+// issues writes one line per issue, the codes styled by ui (writeIssues),
+// which is the renderer of the report or renderer{} for plain codes.
+//
+// Time: O(n) | Space: O(1), where n is the length of the issues.
+func (w *lineWriter) issues(ui renderer, issues []chain.Issue) {
+	if w.err == nil {
+		w.err = writeIssues(w.out, ui, issues)
+	}
+}
+
+// end returns the first error of the stream, nil when every line was
+// written.
+func (w *lineWriter) end() error {
+	return w.err
 }
 
 // writeRows writes rows, pairs of key and value, as "key: value" lines in
@@ -113,18 +188,6 @@ func writeIssues(out io.Writer, ui renderer, issues []chain.Issue) error {
 		}
 	}
 	return nil
-}
-
-// shortHash returns the first 12 characters of hash, the abbreviation the
-// text output prints for commits and transaction hashes, or hash itself
-// when it is shorter ("" stays "").
-//
-// Concurrency: pure; safe from any goroutine.
-func shortHash(hash string) string {
-	if len(hash) > 12 {
-		return hash[:12]
-	}
-	return hash
 }
 
 // humanBytes returns size in binary units with one decimal ("15.5 KiB"),

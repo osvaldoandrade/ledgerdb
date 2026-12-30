@@ -74,7 +74,7 @@ func TestACommandRunsOnAFakeUseCase(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := runInvocation(context.Background(), invocation{
 			Args:   []string{"--repo", repo, "--json", "doc", "get", "users", "u1"},
-			Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs},
+			Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs, Logging: plainLogging{}},
 		}).Code
 		return code, stdout.String(), stderr.String()
 	}
@@ -131,7 +131,7 @@ func TestIndexWatchEndsCleanlyWhenItsContextEndsWhileTheSidecarOpens(t *testing.
 	args := []string{"--repo", repo, "index", "watch", "--db", filepath.Join(t.TempDir(), "index.db"), "--interval", "1ms"}
 	run := func(ctx context.Context, index Index) (int, string) {
 		var stderr bytes.Buffer
-		code := runInvocation(ctx, invocation{Args: args, Stdout: io.Discard, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Index: index}}).Code
+		code := runInvocation(ctx, invocation{Args: args, Stdout: io.Discard, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}}}).Code
 		return code, stderr.String()
 	}
 

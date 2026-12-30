@@ -43,7 +43,8 @@ unchanged. A document changed on both sides is a conflict:
 
 Before any resolution the local tip is saved under refs/ledgerdb/conflicts/,
 so local commits are never lost.`,
-		Args: noArgs,
+		Args:        noArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			policy, err := domain.ParseConflictPolicy(onConflict)
 			if err != nil {
@@ -116,9 +117,10 @@ func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain
 		})
 	}
 
-	ui := newRenderer(out, false)
+	w := newLineWriter(out)
 	if !result.Remote {
-		return writeKV(out, ui, "Remote", ui.dim("(no origin configured)"))
+		w.rows([][2]string{{"Remote", w.ui.dim("(no origin configured)")}})
+		return w.end()
 	}
 	rows := make([][2]string, 0, 7)
 	rows = append(rows,
@@ -132,15 +134,11 @@ func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain
 	}
 	if len(result.Conflicts) > 0 {
 		summary := fmt.Sprintf("%d resolved with %s (local commits kept at %s)", len(result.Conflicts), result.Resolution, result.ConflictsRef)
-		rows = append(rows, [2]string{"Conflicts", ui.warn(summary)})
+		rows = append(rows, [2]string{"Conflicts", w.ui.warn(summary)})
 	}
-	if err := writeRows(out, ui, rows); err != nil {
-		return err
-	}
+	w.rows(rows)
 	for _, conflict := range result.Conflicts {
-		if _, err := fmt.Fprintf(out, "  - %s\n", conflict.Label()); err != nil {
-			return err
-		}
+		w.printf("  - %s\n", conflict.Label())
 	}
-	return nil
+	return w.end()
 }

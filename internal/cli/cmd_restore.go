@@ -29,8 +29,9 @@ type Restorer interface {
 //
 // Guarantees: with --skip-verify a warning goes to stderr before anything
 // else.
-// Errors: a usage error (exit 2) without --input; drapp.ErrInvalidBackup for
-// an archive that fails a check, exit 2, before the target is touched;
+// Errors: a usage error (exit 2) without --input (requireFlags);
+// drapp.ErrInvalidBackup for an archive that fails a check, exit 2, before
+// the target is touched;
 // drapp.ErrIntegrityFailed when the restored repository fails the deep
 // verify, exit 4; the other errors of the restore, exit 1. On a failure
 // after the checks the restore removes what it created.
@@ -56,7 +57,9 @@ new --target directory and "integrity verify --deep" runs on the result unless
 The SQLite sidecar is never restored, even when the archive contains one:
 rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 		Args:              noArgs,
+		Annotations:       opts.marks[roleMutating],
 		PersistentPreRunE: opts.configure,
+		PreRunE:           requireFlags,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Recovery.RestoreService(opts.Config)
 			if f.SkipVerify {
@@ -147,26 +150,21 @@ func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON b
 		})
 	}
 
-	ui := newRenderer(out, false)
+	w := newLineWriter(out)
 	integrity := fmt.Sprintf("%d/%d valid", result.IntegrityValid, result.Streams)
 	if result.IntegritySkipped {
-		integrity = ui.warn("skipped")
+		integrity = w.ui.warn("skipped")
 	}
-	err := writeRows(out, ui, [][2]string{
+	w.rows([][2]string{
 		{"Target", result.TargetPath},
 		{"Bundle Hash", result.BundleHash},
 		{"Format", fmt.Sprintf("v%d (%d files hashed)", result.FormatVersion, result.VerifiedFiles)},
 		{"Restored Files", strconv.Itoa(len(result.RestoredFiles))},
 		{"Integrity", integrity},
-		{"Sidecar", ui.warn("not restored")},
+		{"Sidecar", w.ui.warn("not restored")},
 	})
-	if err != nil {
-		return err
-	}
 	for _, note := range restoreNotes(result) {
-		if _, err := fmt.Fprintf(out, "%s %s\n", ui.dim("note:"), note); err != nil {
-			return err
-		}
+		w.printf("%s %s\n", w.ui.dim("note:"), note)
 	}
-	return nil
+	return w.end()
 }

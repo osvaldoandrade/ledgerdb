@@ -31,7 +31,7 @@ func initCLIRepo(t *testing.T) string {
 	t.Setenv("LEDGERDB_DURABILITY", "")
 	t.Setenv("LEDGERDB_AUTO_SYNC", "false")
 	repo := filepath.Join(t.TempDir(), "repo")
-	if _, err := runCLI(t, "--repo", repo, "init", "--layout", "sharded", "--history-mode", "append"); err != nil {
+	if _, err := runCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--layout", "sharded", "--history-mode", "append"); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	return repo
@@ -84,7 +84,7 @@ func (*probeDeps) WaitCompaction() {}
 func TestCommandsRunInTheProcessOfTheirInvocation(t *testing.T) {
 	dir := t.TempDir()
 	probe := &probeDeps{}
-	deps := Deps{Repo: probe, Resident: probe}
+	deps := Deps{Repo: probe, Resident: probe, Logging: plainLogging{}}
 	run := func(stdin string, args ...string) (int, string, string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer

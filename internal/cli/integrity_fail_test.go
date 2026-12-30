@@ -16,7 +16,7 @@ import (
 func TestIntegrityVerifyFailOnIssues(t *testing.T) {
 	requireGitForCLITest(t)
 	repo := filepath.Join(t.TempDir(), "repo")
-	if _, err := runCLI(t, "--repo", repo, "init", "--name", "t"); err != nil {
+	if _, err := runCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "t"); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	if _, err := runCLI(t, "--repo", repo, "--sync=false", "doc", "put", "c", "d1", "--payload", `{"a":1}`); err != nil {

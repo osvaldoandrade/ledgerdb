@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -33,7 +34,7 @@ type DocPutter interface {
 // --payload or --file as a new transaction of its stream, under auto-sync,
 // and prints the commit (writePutResult).
 //
-// Errors: a usage error (exit 2) for both or neither of --payload and
+// Errors: a validation error (exit 2) for both or neither of --payload and
 // --file; the error of reading --file (exit 1); those of
 // docapp.PutService.Put: the validation sentinels of the collection, the id
 // and the payload (docapp.ErrInvalidJSON, docapp.ErrSchemaViolation), exit 2,
@@ -60,9 +61,10 @@ its schema rejects a document that does not validate (exit 2).
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args: cobra.ExactArgs(2),
+		Args:        twoArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, args []string) error {
-			data, err := readJSONInput("payload", f.payload, f.file)
+			data, err := readJSONInput(cmd, "payload", f.payload, f.file)
 			if err != nil {
 				return err
 			}
@@ -101,7 +103,7 @@ func newDocGetCmd(opts *RootOptions) *cobra.Command {
 from the state/ tree, or rebuilt from the transaction stream when the
 document has no state entry. A deleted or unknown document exits 3 (not
 found). With --json it prints {"doc", "tx_hash", "tx_id", "op"}.`,
-		Args: cobra.ExactArgs(2),
+		Args: twoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			result, err := opts.deps.Docs.GetService(opts.Config).Get(cmd.Context(), args[0], args[1])
 			if err != nil {
@@ -123,7 +125,7 @@ type DocPatcher interface {
 // or --file to the current document as a new transaction, under auto-sync,
 // and prints the commit (writePutResult).
 //
-// Errors: a usage error (exit 2) for both or neither of --ops and --file;
+// Errors: a validation error (exit 2) for both or neither of --ops and --file;
 // the error of reading --file (exit 1); those of
 // docapp.PatchService.Patch: domain.ErrDocNotFound and docapp.ErrDocDeleted,
 // exit 3, before anything about the patch; docapp.ErrInvalidJSON,
@@ -147,9 +149,10 @@ that does not validate (exit 2).
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args: cobra.ExactArgs(2),
+		Args:        twoArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, args []string) error {
-			data, err := readJSONInput("ops", f.ops, f.file)
+			data, err := readJSONInput(cmd, "ops", f.ops, f.file)
 			if err != nil {
 				return err
 			}
@@ -191,7 +194,8 @@ can bring the document back. "ledgerdb doc get" then exits 3 (not found).
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args: cobra.ExactArgs(2),
+		Args:        twoArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.DeleteService(opts.Config)
 			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
@@ -235,7 +239,8 @@ again, and reverting to any other transaction writes it in full.
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args: cobra.ExactArgs(2),
+		Args:        twoArgs,
+		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.RevertService(opts.Config)
 			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
@@ -278,7 +283,7 @@ parent_hash, timestamp (Unix nanoseconds) and op of each. A page holds at
 most --limit entries; when the history goes on, the output carries a
 next_cursor to pass as --cursor for the next page. With --json it prints
 {"entries": [...], "next_cursor"}.`,
-		Args: cobra.ExactArgs(2),
+		Args: twoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			page, err := opts.deps.Docs.LogService(opts.Config).LogPaginated(cmd.Context(), args[0], args[1], f)
 			if err != nil {
@@ -393,45 +398,50 @@ func writeLogPage(cmd *cobra.Command, page docapp.LogPage, asJSON bool) error {
 		}
 		return writeJSON(out, logOutput{Entries: entries, NextCursor: page.NextCursor})
 	}
-	ui := newRenderer(out, false)
+	w := newLineWriter(out)
 	for _, entry := range page.Entries {
-		if _, err := fmt.Fprintf(out, "%s %s %s %d %s\n", entry.TxHash, entry.TxID, entry.ParentHash, entry.Timestamp, colorOp(ui, entry.Op.String())); err != nil {
-			return err
-		}
+		w.printf("%s %s %s %d %s\n", entry.TxHash, entry.TxID, entry.ParentHash, entry.Timestamp, colorOp(w.ui, entry.Op.String()))
 	}
-	if page.NextCursor == "" {
-		return nil
+	if page.NextCursor != "" {
+		w.printf("%s %s\n", w.ui.dim("next-cursor:"), page.NextCursor)
 	}
-	_, err := fmt.Fprintf(out, "%s %s\n", ui.dim("next-cursor:"), page.NextCursor)
-	return err
+	return w.end()
 }
 
-// readJSONInput returns the JSON input of a command, given inline (--payload,
+// readJSONInput returns the JSON input of cmd, given inline (--payload,
 // --ops: label names the flag) or in --file. Both values are trimmed first,
-// and a blank one counts as not given.
+// and a blank one counts as not given. A --file of "-" is the standard
+// input of the command: the terminal or the pipe of a process, the "stdin"
+// of a request of serve.
 //
 // Guarantees: the input is returned as given, unparsed; the use case checks
 // that it is JSON.
-// Errors: a usage error (exit 2), like a missing required flag, when both or
-// neither are given; "read <label> file: " with the cause when --file cannot
-// be read.
+// Errors: a validation error (exit 2), like a missing required flag, when
+// both or neither are given; "read <label> file: " with the cause when
+// --file, or the standard input, cannot be read.
 // Why no context: the read of a local file cannot be cancelled (the os
 // package takes no context), so one would change nothing.
 //
 // Time: O(f) | Space: O(f), where f is the size of the input.
-func readJSONInput(label, inline, filePath string) ([]byte, error) {
+func readJSONInput(cmd *cobra.Command, label, inline, filePath string) ([]byte, error) {
 	inline = strings.TrimSpace(inline)
 	filePath = strings.TrimSpace(filePath)
 	if inline != "" && filePath != "" {
-		return nil, usageError{err: fmt.Errorf("use either --%s or --file, not both", label)}
+		return nil, validationError(fmt.Errorf("use either --%s or --file, not both", label))
 	}
 	if inline == "" && filePath == "" {
-		return nil, usageError{err: fmt.Errorf("%s is required (use --%s or --file)", label, label)}
+		return nil, validationError(fmt.Errorf("%s is required (use --%s or --file)", label, label))
 	}
 	if inline != "" {
 		return []byte(inline), nil
 	}
-	data, err := os.ReadFile(filePath)
+	var data []byte
+	var err error
+	if filePath == "-" {
+		data, err = io.ReadAll(cmd.InOrStdin())
+	} else {
+		data, err = os.ReadFile(filePath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read %s file: %w", label, err)
 	}

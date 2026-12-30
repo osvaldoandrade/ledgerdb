@@ -2,12 +2,11 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 	"path/filepath"
 	"strings"
 
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 	"github.com/spf13/cobra"
 )
 
@@ -31,7 +30,7 @@ type QueryExplainer interface {
 // run a query on the sidecar (queryapp.ExplainService.Explain, on a
 // query-only connection) as a tree (writeExplainResult).
 //
-// Errors: queryapp.ErrQueryRequired for a blank query, as a usage error
+// Errors: queryapp.ErrQueryRequired for a blank query, a validation error
 // (exit 2), before the sidecar is opened; domain.ErrInvalidSQL, wrapped, for
 // SQL SQLite rejects or more than one statement, exit 2; a sidecar that
 // cannot be read, exit 1.
@@ -48,12 +47,9 @@ func newQueryExplainCmd(opts *RootOptions) *cobra.Command {
 QUERY PLAN, on a read-only connection, and the plan is printed as a tree.
 Use it to check that a query uses the indexes declared with "ledgerdb
 collection apply".`,
-		Args: cobra.ExactArgs(1),
+		Args: oneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			plan, err := opts.deps.Index.ExplainService().Explain(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoFlag), args[0])
-			if errors.Is(err, queryapp.ErrQueryRequired) {
-				return usageError{err: err}
-			}
 			if err != nil {
 				return err
 			}
@@ -101,17 +97,13 @@ func writeExplainResult(cmd *cobra.Command, plan []queryapp.PlanRow, asJSON bool
 		_, err := fmt.Fprintln(out, "(empty plan)")
 		return err
 	}
-	ui := newRenderer(out, false)
+	w := newLineWriter(out)
 	depths := planDepths(plan)
-	if _, err := fmt.Fprintf(out, "%s\n", ui.key("QUERY PLAN")); err != nil {
-		return err
-	}
+	w.printf("%s\n", w.ui.key("QUERY PLAN"))
 	for _, row := range plan {
-		if _, err := fmt.Fprintf(out, "%s- %s\n", strings.Repeat("  ", depths[row.ID]), row.Detail); err != nil {
-			return err
-		}
+		w.printf("%s- %s\n", strings.Repeat("  ", depths[row.ID]), row.Detail)
 	}
-	return nil
+	return w.end()
 }
 
 // planDepths returns the depth of every step of plan by its id: 0 for a
