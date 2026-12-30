@@ -30,6 +30,7 @@ type watchIndex struct {
 	closeErr error         // what closing the audit log returns
 	onSync   func(n int)   // called by every sync with its number, from 1
 	metrics  func(error)   // the error callback the metrics server was given
+	audit    func(error)   // the error callback the audit log was given
 	syncs    int           // the syncs run so far
 	stop     chan struct{} // closed to end the audit writer
 	wg       sync.WaitGroup
@@ -56,9 +57,11 @@ func (w *watchIndex) ServeMetrics(_ context.Context, addr string, _ bool, onErro
 	return indexapp.NewCombinedObserver(), addr, func() error { return nil }, nil
 }
 
-// OpenAuditLog starts a goroutine that writes one record after the other to
-// stdout until the log is closed, as the flusher of the audit log does.
-func (w *watchIndex) OpenAuditLog(_ context.Context, _ string, stdout io.Writer, _ time.Duration) (indexapp.Observer, io.Closer, error) {
+// OpenAuditLog keeps the error callback and starts a goroutine that writes
+// one record after the other to stdout until the log is closed, as the
+// flusher of the audit log does.
+func (w *watchIndex) OpenAuditLog(_ context.Context, _ string, stdout io.Writer, _ time.Duration, onError func(error)) (indexapp.Observer, io.Closer, error) {
+	w.audit = onError
 	w.stop = make(chan struct{})
 	w.wg.Add(1)
 	go func() {
@@ -164,5 +167,56 @@ func TestIndexWatchReportsAMetricsFailureFromItsLoop(t *testing.T) {
 	}
 	if want := "metrics server error: accept tcp 127.0.0.1:9090: use of closed network connection\n"; code != 0 || stderr.String() != want {
 		t.Fatalf("index watch whose metrics server failed: exit %d, stderr %q; want exit 0 and %q", code, stderr.String(), want)
+	}
+}
+
+// TestIndexWatchReportsAFailedAuditFlushFromItsLoop checks how a flush of
+// the audit log that fails while the watch runs reaches the user. The log
+// reports it from the goroutine that flushed, a tick of its flusher or a
+// sync, at any time; the watch prints it from the goroutine of its loop, as
+// "audit log error: <cause>", the line the error of closing the log gets,
+// and prints a failure that repeats once: a destination that stays full
+// fails every tick the same way. A failure that reads otherwise is
+// reported, and so is the error of the close, whatever was said before.
+// Before, the log was given no callback: a flush that failed on a tick lost
+// its records and nothing was printed.
+func TestIndexWatchReportsAFailedAuditFlushFromItsLoop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	full := errors.New("write audit.jsonl: no space left on device")
+	index := &watchIndex{closeErr: full}
+	var during string
+	stderrSoFar := func() string { return "" }
+	index.onSync = func(n int) {
+		switch n {
+		case 1:
+			index.audit(full)
+			index.audit(errors.New("a second failure before the loop looks, which is dropped"))
+			during = stderrSoFar()
+		case 2, 3:
+			index.audit(full) // the same failure, a tick later
+		case 4:
+			index.audit(errors.New("write audit.jsonl: input/output error"))
+		case 5:
+			index.audit(full) // after another one: reported again
+			cancel()
+		}
+	}
+	isolateCLIEnv(t)
+	stderr := &serveLogBuffer{}
+	stderrSoFar = stderr.String
+	code := runInvocation(ctx, invocation{
+		Args:   []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--interval", "1ms", "--quiet", "--audit-log", "audit.jsonl"},
+		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}},
+	}).Code
+	if during != "" {
+		t.Errorf("the callback of the audit log wrote %q to stderr itself; want it to leave the report to the loop", during)
+	}
+	want := "audit log error: write audit.jsonl: no space left on device\n" + // sync 1, said before sync 2
+		"audit log error: write audit.jsonl: input/output error\n" + // sync 4
+		"audit log error: write audit.jsonl: no space left on device\n" + // sync 5, said when the loop ended
+		"audit log error: write audit.jsonl: no space left on device\n" // the close
+	if code != 0 || stderr.String() != want {
+		t.Fatalf("index watch whose audit log failed to flush: exit %d, stderr %q; want exit 0 and %q", code, stderr.String(), want)
 	}
 }

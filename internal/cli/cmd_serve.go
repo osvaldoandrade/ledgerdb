@@ -796,14 +796,16 @@ func sameDir(a, b string) bool {
 // it, and returns the outcome for the response.
 //
 // Guarantees: a failure is logged as a warning and reported with the text
-// of its error; a panic of the sync is logged with its stack and reported
-// as "internal error: <value>", like the panic of a request.
+// of its error; a panic of the sync is logged with its stack, under a
+// message of its own ("serve: index write-through panicked": the request
+// it follows did not panic, and may have succeeded), and reported as
+// "internal error: <value>", like the panic of a request.
 //
 // Time: O(1) | Space: O(1), plus the index sync.
 func (s *server) syncIndex(ctx context.Context) (out *serveIndexSync) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			s.log.Error("serve: request panicked", "panic", recovered, "stack", string(debug.Stack()))
+			s.log.Error("serve: index write-through panicked", "panic", recovered, "stack", string(debug.Stack()))
 			out = &serveIndexSync{Error: fmt.Sprintf("internal error: %v", recovered)}
 		}
 		if !out.OK {

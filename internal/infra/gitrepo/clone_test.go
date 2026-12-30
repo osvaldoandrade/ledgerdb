@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -62,6 +63,55 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	}
 	if gotHead != wantHead {
 		t.Fatalf("document not readable through the clone's manifest: head %q, want %q", gotHead, wantHead)
+	}
+}
+
+// TestCloneRefusesACollectionGitTakesForItsDirectory checks that a clone
+// refuses what a fetch and a sync refuse to bring into a repository
+// (TestSyncRefusesACollectionGitTakesForItsDirectory): an origin whose main
+// holds, under documents/ or under state/, a collection named as git names
+// its own directory, whose documents can never be read back and which
+// breaks `integrity verify` and `stats` for the whole repository. The clone
+// fails with the error of the fetch, and leaves nothing at its path, as a
+// clone whose copy fails does. Before, the clone copied such a main without
+// a look: the one way left to get the collection into a repository.
+func TestCloneRefusesACollectionGitTakesForItsDirectory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct{ path, name string }{
+		{"documents/.GIT/DOC_x/HEAD", ".GIT"},
+		{"state/.git/DOC_x/HEAD", ".git"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			t.Parallel()
+			src := initFormatTestRepo(t)
+			putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
+			repo, err := git.PlainOpen(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncTestCommitTree(t, src, []treeEdit{{Path: tc.path, Hash: blobFor(t, repo.Storer, "tx/current.txpb\n"), Mode: filemode.Regular}})
+
+			dst := filepath.Join(t.TempDir(), "clone")
+			err = testRuntime.Clone(ctx, src, dst)
+			want := fmt.Sprintf("origin's main holds the collection %q, which git takes for its own directory: invalid collection name", tc.name)
+			if !errors.Is(err, domain.ErrInvalidCollectionName) || err.Error() != want {
+				t.Fatalf("Clone of an origin with the collection: %v; want %q", err, want)
+			}
+			if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the refused clone left something at %s (%v)", dst, err)
+			}
+
+			// Nothing is in the way of a clone to the same path.
+			plain := initFormatTestRepo(t)
+			putFormatTestDoc(t, plain, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
+			if err := testRuntime.Clone(ctx, plain, dst); err != nil {
+				t.Fatalf("Clone of an origin without the collection, to the same path: %v", err)
+			}
+			if file, err := ReadManifestFile(dst); err != nil || !file.Exists {
+				t.Fatalf("db.yaml of the clone that followed: %+v, %v", file, err)
+			}
+		})
 	}
 }
 

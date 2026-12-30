@@ -138,15 +138,20 @@ func (in *integration) relate(ctx context.Context) error {
 // objects a replay wrote are ordered before the ref under full and ordered
 // durability, and durable with it under full.
 // Errors: remoteapp.ErrMainMoved, joined to the lost swap, when a local
-// writer moved main first; those of Relate, of flushReplayed and of the
-// ref update.
+// writer moved main first; for a replay through a store whose durability
+// does not exist, the error of domain.ParseDurability, wrapping
+// domain.ErrInvalidDurability, as the other writes of that store answer
+// it, with nothing flushed and main unmoved (what the replay wrote stays
+// unreferenced until gc prunes it); those of Relate, of flushReplayed and
+// of the ref update.
 // Concurrency: as integration; the ref's lockfile makes the swap atomic
 // against any writer.
 // Why a fast-forward is flushed at every durability, and a replay as its
 // store says: the pack a fetch brought is on the device already (the
 // fetch of package remote flushed it), so the ref that names it is made as
-// durable; what a replay wrote follows the durability of the write it is.
-// A durability that does not parse counts as full.
+// durable; what a replay wrote follows the durability of the write it is,
+// the level the store parsed when it was made (Runtime.NewStore), which
+// nothing here reads a second way.
 //
 // Time: O(o + p) | Space: O(o), where o is the objects the replay wrote and
 // p the size of packed-refs, which the swap reads when main is not a loose
@@ -162,10 +167,10 @@ func (in *integration) MoveMain(ctx context.Context) (string, error) {
 	case relBehind:
 		move.Message = "ledgerdb sync: fast-forward to origin/main"
 	default:
-		durability, err := domain.ParseDurability(string(in.store.options.Durability))
-		if err != nil {
-			durability = domain.DurabilityFull
+		if err := in.store.durabilityErr; err != nil {
+			return "", err
 		}
+		durability := in.store.options.Durability
 		move.NoSync, move.NoFullFlush = durability == domain.DurabilityRelaxed, durability != domain.DurabilityFull
 		if err := in.store.rt.flushReplayed(in.gitDir, in.wrote.written, !move.NoSync); err != nil {
 			return "", err

@@ -184,8 +184,11 @@ type Index interface {
 	// from several goroutines) and flushes it every flush until ctx ends.
 	// It returns the observer that writes the records, and the log, to
 	// close once the watch is done; the error of closing it is the one of
-	// its last flush.
-	OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration) (indexapp.Observer, io.Closer, error)
+	// its last flush. onError gets the error of every other flush that
+	// fails, a tick of the flusher or a full buffer written out during a
+	// sync, from the goroutine that flushed, which may be two at once: the
+	// records that flush held are lost, and nobody else is told.
+	OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration, onError func(error)) (indexapp.Observer, io.Closer, error)
 	// ExplainService returns `query explain`, which reads the plan of a
 	// query on the sidecar the command names, on a query-only connection.
 	// It takes no Config: it works on no repository.
@@ -251,7 +254,10 @@ type Resident interface {
 	// consult ctx.
 	MainHead(ctx context.Context, cfg Config) (string, error)
 	// ObjectStats counts the objects of the repository of cfg that
-	// maintenance would consolidate.
+	// maintenance would consolidate. It only reads and takes no lock, so
+	// serve calls it between requests while other processes write: the
+	// counts are then approximate, which the due policy they feed allows
+	// for (a threshold, not an equality).
 	ObjectStats(ctx context.Context, cfg Config) (domain.ObjectStats, error)
 	// CompactInBackground makes every write of the process merge its packs
 	// on a goroutine of its own instead of inside the write.

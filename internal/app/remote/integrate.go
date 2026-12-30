@@ -236,15 +236,23 @@ func (s *Service) keepOurs(ctx context.Context, in Integration, units []Unit) er
 // Guarantees: the stream keeps a valid hash chain (the transaction names
 // origin's head as its parent in the append mode, none in the amend mode),
 // and the transaction is later than both heads (laterThan), so the names of
-// the tx files stay in order.
+// the tx files stay in order. Nothing is written after an error but
+// WriteTx's own: a side that cannot be read stops the resolution before it.
 // Errors: errStateUnavailable when the local state needs patches replayed,
-// or a read or decoding error, wrapped with the key; an error that names
-// the key when local main has no such document; those of the id generator,
-// of the encoder and of WriteTx, as they are.
+// or a read or decoding error of either side, wrapped with the key; an
+// error that names the key when local main has no such document; those of
+// the id generator, of the encoder and of WriteTx, as they are.
 // Concurrency: as Integration; the clock and the id generator are the
 // process's.
 // Why one encoding for both entries: readers ignore ParentHash in state/,
 // so the state entry reuses the stream's bytes and git stores them once.
+// Why a tip whose state needs patches replayed is no error, where the same
+// state of local main is: the local state is what the transaction carries,
+// the tip's is only compared with it, to save a transaction that would
+// change nothing. A tip that cannot be compared is written on like one
+// that differs, which costs at most that transaction. A tip that cannot be
+// read is another matter: a resolution written over it would stand on a
+// document nobody looked at.
 //
 // Time: O(x) | Space: O(x), where x is the size of the document, plus the
 // reads and the write of the integration.
@@ -261,7 +269,11 @@ func (s *Service) keepDoc(ctx context.Context, in Integration, key string) error
 	if err != nil {
 		return fmt.Errorf("keep local version of %s: %w", key, err)
 	}
-	if remote, err := s.finalState(ctx, in, Tip, key); err == nil && local.sameContent(remote) {
+	switch remote, err := s.finalState(ctx, in, Tip, key); {
+	case errors.Is(err, errStateUnavailable):
+	case err != nil:
+		return fmt.Errorf("keep local version of %s: %w", key, err)
+	case local.sameContent(remote):
 		return nil
 	}
 

@@ -62,21 +62,25 @@ func (*Process) ServeMetrics(ctx context.Context, addr string, allowPublic bool,
 
 // OpenAuditLog implements cli.Index: it opens the audit log of the index
 // sync at path and starts its flusher, which flushes every flush (see
-// telemetry.AuditLogger) until ctx ends or the log is closed.
+// telemetry.AuditLogger) until ctx ends or the log is closed. onError gets
+// the errors of writing the log that Close does not return
+// (telemetry.AuditOptions.OnError): without it a flush that failed on a
+// tick lost its records and told nobody.
 //
 // Guarantees: on an error nothing is open and the observer is nil, never a
 // typed nil.
 // Errors: those of telemetry.NewAuditLogger.
 // Concurrency: the flusher is a goroutine of the logger; Close stops it and
-// waits for it.
+// waits for it. onError is called from the flusher and from the goroutine
+// of a sync, possibly both at once.
 // Why the interval goes to Start only: the flusher takes its interval from
 // Start; telemetry.AuditOptions.FlushInterval is accepted and ignored, so it
 // stays unset.
 //
 // Time: O(1) | Space: O(1) to open the log (one file, the logger's buffer);
 // see telemetry.AuditLogger.Start for its flusher.
-func (*Process) OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration) (indexapp.Observer, io.Closer, error) {
-	audit, err := telemetry.NewAuditLogger(telemetry.AuditOptions{Path: path, Stdout: stdout})
+func (*Process) OpenAuditLog(ctx context.Context, path string, stdout io.Writer, flush time.Duration, onError func(error)) (indexapp.Observer, io.Closer, error) {
+	audit, err := telemetry.NewAuditLogger(telemetry.AuditOptions{Path: path, Stdout: stdout, OnError: onError})
 	if err != nil {
 		return nil, nil, err
 	}

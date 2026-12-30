@@ -83,6 +83,34 @@ func (c collectionFormat) label() string {
 // group trees up to its first stream, and the stream's tx/ tree. Plus the
 // handle (acquireRepo).
 func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (StreamFormat, error) {
+	return rt.sampleStreamFormat(ctx, repoPath, false)
+}
+
+// sampleStreamFormat is the sampling behind DetectStreamFormat, whose
+// comment says what is sampled and what is returned. For a repository just
+// cloned (cloned) it first looks at the tree it samples as a fetch looks at
+// origin's main before it lets it into a repository that has none: a tree
+// that holds, right under documents/ or state/, a collection git takes for
+// its own directory is refused (refuseGitDirCollections), and nothing is
+// sampled.
+//
+// Errors: those of DetectStreamFormat; with cloned,
+// domain.ErrInvalidCollectionName, wrapped, with the name of the
+// collection. A directory the look cannot read is not its error to
+// report: the sample reads documents/ next and fails as it always did,
+// with its own words, and state/ is read by nothing else here.
+// Concurrency: as DetectStreamFormat.
+// Why the look of a clone is here, and not a step of its own in
+// Runtime.Clone: it reads the root of main and its documents/ directory,
+// which the sample reads in the same acquisition of the handle, so a clone
+// pays the state/ directory and a scan of the names, a few microseconds;
+// as a step of its own it took the handle a second time and read the ref,
+// the commit and both trees again (measured: 50 µs and 92 allocations of a
+// clone, 0.3% of its instructions).
+//
+// Time: O(c·w) | Space: O(w), as DetectStreamFormat; with cloned, the
+// state/ directory is read as well, and the names of both scanned.
+func (rt *Runtime) sampleStreamFormat(ctx context.Context, repoPath string, cloned bool) (StreamFormat, error) {
 	if err := ctx.Err(); err != nil {
 		return StreamFormat{}, err
 	}
@@ -95,6 +123,13 @@ func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (Str
 	ref, root, err := formatSampleTree(repo)
 	if err != nil || root == nil {
 		return StreamFormat{}, err
+	}
+	if cloned {
+		trees := newTreeReader(repo.Storer)
+		trees.keep(root.Hash, root)
+		if err := refuseGitDirCollections(trees, root.Hash, plumbing.ZeroHash); errors.Is(err, domain.ErrInvalidCollectionName) {
+			return StreamFormat{}, err
+		}
 	}
 	result := StreamFormat{Ref: ref.String()}
 	docsEntry := childEntry(root, domain.DocumentsRoot)

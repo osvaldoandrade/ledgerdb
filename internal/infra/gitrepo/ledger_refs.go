@@ -57,14 +57,16 @@ func (s *Store) ReadLedgerRef(ctx context.Context, name string) (string, error) 
 // protocol (objstore.UpdateRef). It returns
 // false without error when another writer moved or locked the ref first.
 //
-// Guarantees: the move is logged in the reflog as "ledgerdb: integrity
-// verified" and flushed with the full protocol of objstore.UpdateRef, whatever
-// the durability of the store.
+// Guarantees: the result says whether the ref holds next through this
+// call, also beside an error. The move is logged in the reflog as
+// "ledgerdb: integrity verified" and flushed with the full protocol of
+// objstore.UpdateRef, whatever the durability of the store.
 // Errors: ctx.Err() before anything is done; checkLedgerRefName's; one
 // without a sentinel when next, or an expected that is not empty, is not a
 // full hash; the errors of gitDirForPath; those of objstore.UpdateRef but a
-// lost compare-and-swap, which is (false, nil): objstore.ErrDurabilityUnknown
-// among them, which comes with false although the ref moved.
+// lost compare-and-swap, which is (false, nil). Each comes with false, but
+// objstore.ErrDurabilityUnknown, which comes with true: the ref moved, and
+// only the flush of the device that makes the move durable failed.
 // Concurrency: the compare-and-swap orders it with every other writer of the
 // ref, in any process; it takes no repository lock and no handle.
 //
@@ -97,13 +99,13 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, name, expected, next string
 		Next:     plumbing.NewHash(next),
 		Message:  "ledgerdb: integrity verified",
 	}, s.rt.durability)
-	if errors.Is(err, storage.ErrReferenceHasChanged) {
+	switch {
+	case errors.Is(err, storage.ErrReferenceHasChanged):
 		return false, nil
-	}
-	if err != nil {
+	case err != nil && !errors.Is(err, objstore.ErrDurabilityUnknown):
 		return false, err
 	}
-	return true, nil
+	return true, err
 }
 
 // checkLedgerRefName accepts the full names of refs under ledgerRefPrefix

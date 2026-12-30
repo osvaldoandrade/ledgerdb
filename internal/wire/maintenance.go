@@ -57,6 +57,9 @@ func (*Process) MainHead(_ context.Context, cfg cli.Config) (string, error) {
 // of cfg, from a maintainer of the runtime of p bound to it.
 //
 // Errors: those of gitrepo.Maintainer.ObjectStats, as they are.
+// Concurrency: no lock is taken, and the count needs none (see
+// gitrepo.Maintainer.ObjectStats): it is the one method of a maintainer
+// serve calls outside a maintenance run.
 //
 // Time: see gitrepo.Maintainer.ObjectStats.
 func (p *Process) ObjectStats(ctx context.Context, cfg cli.Config) (domain.ObjectStats, error) {

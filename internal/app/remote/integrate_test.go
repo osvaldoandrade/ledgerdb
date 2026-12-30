@@ -395,6 +395,94 @@ func TestKeepDocBuildsTheNextTransaction(t *testing.T) {
 	}
 }
 
+// TestKeepDocStopsOnATipItCannotRead checks the "ours" resolution of a
+// document whose final state on the tip cannot be read, where the local
+// one can: the state entry of the tip does not read, or does not decode.
+// The resolution fails with that error, worded as the failures of the local
+// side are, and writes nothing; a whole sync under the policy ours then
+// fails with it too, the local tip saved and main where it was. Before, the
+// error was dropped and the resolution written over a document nobody had
+// read.
+//
+// A tip whose state only cannot be compared (no state entry, and a stream
+// head that is a patch) is no such failure: the resolution is written, as
+// on a tip that differs, which is what it always did.
+func TestKeepDocStopsOnATipItCannotRead(t *testing.T) {
+	t.Parallel()
+	const key = "users/DOC_a"
+	const state, stream = "state/" + key, "documents/" + key
+	const ref = "refs/ledgerdb/conflicts/20260101T000000.000000000Z"
+	now := fakeNow.UnixNano()
+	local := domain.Transaction{TxID: "l9", Timestamp: now - 10, Collection: "users", DocID: "alice", Op: domain.TxOpPut, Snapshot: []byte(`{"v":"local"}`)}
+	theirs := domain.Transaction{TxID: "r7", Timestamp: now - 20, Collection: "users", DocID: "alice", Op: domain.TxOpPut, Snapshot: []byte(`{"v":"remote"}`)}
+	theirsPatch := domain.Transaction{TxID: "r8", Timestamp: now - 20, Collection: "users", DocID: "alice", Op: domain.TxOpPatch, Patch: []byte(`[]`)}
+	readFail := errors.New("read tree: gone")
+	localHeads := map[string]chain.TxBlob{state: headOf(state+"/tx/current.txpb", local)}
+
+	cases := []struct {
+		name    string
+		tip     map[string]chain.TxBlob
+		tipErr  map[string]error
+		wantErr string // the whole text; "" when the resolution is written
+		wantIs  error
+	}{
+		{
+			name:    "the state entry of the tip does not read",
+			tip:     map[string]chain.TxBlob{stream: headOf(stream+"/tx/1_put.txpb", theirs)},
+			tipErr:  map[string]error{state: readFail},
+			wantErr: "keep local version of users/DOC_a: read tree: gone",
+			wantIs:  readFail,
+		},
+		{
+			name:    "the state entry of the tip does not decode",
+			tip:     map[string]chain.TxBlob{stream: headOf(stream+"/tx/1_put.txpb", theirs), state: {Path: state + "/tx/current.txpb", Bytes: []byte("garbage")}},
+			wantErr: "keep local version of users/DOC_a: decode state/users/DOC_a/tx/current.txpb: not a fake transaction",
+		},
+		{
+			name: "the state of the tip needs patches replayed: written on, as a tip that differs",
+			tip:  map[string]chain.TxBlob{stream: headOf(stream+"/tx/1_patch.txpb", theirsPatch)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := fakeIntegration{
+				local: "local", relation: Diverged, moved: "replayed", saved: ref,
+				changes: []Change{{Unit: Unit{Key: key}}},
+				heads:   map[Side]map[string]chain.TxBlob{Commit: localHeads, Local: localHeads, Tip: tc.tip},
+				tipErr:  tc.tipErr,
+			}
+
+			in := script
+			err := newTestService(&fakeRepo{}, "").keepDoc(context.Background(), &in, key)
+			if (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
+				t.Fatalf("keepDoc: error = %v, want %q", err, tc.wantErr)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("keepDoc: error %v does not match %v", err, tc.wantIs)
+			}
+			if wrote := len(in.writes) == 1; wrote != (tc.wantErr == "") {
+				t.Errorf("keepDoc wrote %+v; the resolution is written exactly when the tip was read", in.writes)
+			}
+
+			// The same through a whole integration under the policy ours.
+			in = script
+			var result domain.SyncResult
+			push, err := newTestService(&fakeRepo{}, "").integrate(context.Background(), &in, "remote", domain.ConflictOurs, &result)
+			wantLog, wantHead := []string{"replay", "save", "write " + stream, "move"}, "replayed"
+			if tc.wantErr != "" {
+				wantLog, wantHead = []string{"replay", "save"}, "local"
+			}
+			if (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
+				t.Errorf("integrate: error = %v, want %q", err, tc.wantErr)
+			}
+			if !slices.Equal(in.log, wantLog) || result.LocalHead != wantHead || result.ConflictsRef != ref || (err == nil) != (push == "replayed") {
+				t.Errorf("integrate: calls %q, main %q, conflicts ref %q, push %q; want calls %q and main %q, the local tip saved", in.log, result.LocalHead, result.ConflictsRef, push, wantLog, wantHead)
+			}
+		})
+	}
+}
+
 // TestLaterThan pins the time of a resolution: the clock's, unless a head is
 // not before it, and then one nanosecond past the latest of them.
 func TestLaterThan(t *testing.T) {

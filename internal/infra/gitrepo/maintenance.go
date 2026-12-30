@@ -50,10 +50,14 @@ const maxFsckOutput = 8 << 10
 // every composition root makes one for each `maintenance run`.
 // Concurrency: a Maintainer never changes after NewMaintainer, but for
 // start, which its first git command fills, once (sync.Once), and its
-// methods may be called from any goroutine. As the port requires, every
-// method but LockExclusive, ReadRecord and WriteRecord runs while its
-// caller holds the lock LockExclusive returned: repack and prune delete
-// files that concurrent writers and readers could still use.
+// methods may be called from any goroutine. As the port requires, the
+// methods of the steps of a run (PackRefs, ExpireReflogs, Repack,
+// RemoveOrphanPacks, PruneLoose, CheckConnectivity) run while their caller
+// holds the lock LockExclusive returned: repack and prune delete files
+// that concurrent writers and readers could still use. ReadRecord,
+// WriteRecord and ObjectStats need no lock: the record is replaced whole,
+// and the count only reads (serve asks it between requests, without the
+// lock, whether maintenance is due).
 type Maintainer struct {
 	// rt holds the handles LockExclusive takes, the git version Repack
 	// reads and the hooks the deletions honor.
@@ -147,6 +151,13 @@ func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (
 // m on disk, without git; see maint.ObjectStats.
 //
 // Errors: requireGitDir's; maint.ObjectStats'.
+// Concurrency: takes no lock and no handle, and needs neither: it lists
+// directories and reads twelve bytes of each pack index, and passes over a
+// file that goes away meanwhile. Under the exclusive lock (a maintenance
+// run) the counts are exact; without it (serve's check of whether
+// maintenance is due) a write or a repack under way makes them
+// approximate, which is all those callers need (doctor counts the same
+// way, through maint.ObjectStats).
 //
 // Time: see maint.ObjectStats; requireGitDir adds three stat calls.
 func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error) {

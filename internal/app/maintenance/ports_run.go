@@ -13,10 +13,16 @@ import (
 // adapter shells out to the git CLI, since go-git can neither repack nor
 // prune.
 //
-// Requires: every method but LockExclusive, ReadRecord and WriteRecord is
-// called only while the exclusive lock is held, because repacking and
-// pruning delete files that concurrent writers could otherwise still
-// reference.
+// Requires: the methods of the steps (those of RefPacker, ReflogExpirer,
+// Repacker, LoosePruner and ConnectivityChecker) are called only while the
+// exclusive lock is held, because repacking and pruning delete files that
+// concurrent writers could otherwise still reference. LockExclusive takes
+// that lock; ReadRecord and WriteRecord need none (the record is replaced
+// whole); and ObjectStats only reads, so it may be called without the lock
+// too: a run counts under it, and its counts are exact, while a caller
+// that only asks whether maintenance is due (serve, between two requests)
+// counts beside the writers and gets counts that a write or a repack under
+// way makes approximate, never an error (see ObjectCounter).
 type RepoMaintainer interface {
 	RepoLocker
 	ObjectCounter

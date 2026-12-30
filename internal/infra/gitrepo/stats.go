@@ -426,7 +426,7 @@ func (s *Store) CollectCommitTxs(ctx context.Context, commitHash string) ([]stat
 	if err != nil {
 		return nil, fmt.Errorf("read commit: %w", err)
 	}
-	files, err := commitTxFiles(ctx, commit, "")
+	files, err := commitTxFiles(ctx, repo, commit, "")
 	if err != nil {
 		return nil, err
 	}

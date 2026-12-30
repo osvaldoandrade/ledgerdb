@@ -27,9 +27,14 @@ var ErrInvalidCollectionName = errors.New("invalid collection name")
 var ErrHeadChanged = errors.New("stream head changed")
 
 // ErrSyncConflict reports that local and remote history cannot be integrated
-// automatically: a push was rejected because the remote is ahead, or a sync
-// found documents changed on both sides. It is not retryable as is; the
-// caller must run a sync or choose a conflict resolution.
+// automatically: a push was rejected because the remote is ahead, a sync
+// found documents changed on both sides (a *SyncConflictError), or a sync
+// met histories it cannot replay: local merge commits, or a local and a
+// remote main with several merge bases, both made outside LedgerDB (the
+// git adapter wraps this sentinel with the reason). It is not retryable as
+// is: the caller must run a sync, choose a conflict resolution or, for a
+// history that cannot be replayed, make it linear first; no conflict
+// policy resolves that last case.
 var ErrSyncConflict = errors.New("remote ahead; sync required")
 
 // ErrRemoteChanged reports that the remote main kept moving while a sync was

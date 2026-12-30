@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -385,6 +386,43 @@ func TestRepoFilesReportsAFileItCannotRead(t *testing.T) {
 	_, err = Files{RepoPath: repoDir}.RepoFiles(context.Background(), roots, name, 1<<20)
 	if !errors.As(err, &pathErr) || pathErr.Op != "stat" || err.Error() != "collect migrations: stat "+link+": "+pathErr.Error() {
 		t.Fatalf("RepoFiles with a dangling link = %v", err)
+	}
+}
+
+// TestRepoFilesRefusesAFileOutsideTheRepository checks that a backup
+// archives only what lies below its repository: a root that climbs out of
+// it ("../other") is refused at the first file it would archive, by the
+// path of that file, before anything is read. Before, the path of such a
+// file relative to the repository ("../other/secret.json") went to the rule
+// of entry names, which joins it to the prefix of the repository's entries:
+// the clean name it gives, "other/secret.json", is a valid entry, outside
+// the repository's part of the archive, and the file was archived under it.
+// A directory whose name only starts with two dots is below the repository,
+// and archived.
+func TestRepoFilesRefusesAFileOutsideTheRepository(t *testing.T) {
+	base := t.TempDir()
+	repoDir := filepath.Join(base, "repo")
+	backupfix.WriteFile(t, filepath.Join(repoDir, "db.yaml"), "version: 2\n")
+	backupfix.WriteFile(t, filepath.Join(repoDir, "..data", "kept.json"), "{}")
+	secret := filepath.Join(base, "other", "secret.json")
+	backupfix.WriteFile(t, secret, `{"not":"of this repository"}`)
+	// The rule of the backup use case: repo/<rel>, cleaned.
+	name := func(rel string) (string, error) { return path.Join("repo", rel), nil }
+
+	for _, roots := range [][]string{{"db.yaml", "../other"}, {"db.yaml", "collections/../../other/secret.json"}, {".."}} {
+		sources, err := Files{RepoPath: repoDir}.RepoFiles(context.Background(), roots, name, 1<<20)
+		if err == nil || sources != nil || !strings.HasSuffix(err.Error(), ": not below the repository") {
+			t.Fatalf("RepoFiles(%q) = %+v, %v; want the refusal of a file that is not below the repository, and no source", roots, sources, err)
+		}
+	}
+	_, err := Files{RepoPath: repoDir}.RepoFiles(context.Background(), []string{"db.yaml", "../other"}, name, 1<<20)
+	if want := "collect ../other: cannot archive " + secret + ": not below the repository"; err == nil || err.Error() != want {
+		t.Fatalf("RepoFiles with a root outside the repository = %v, want %q", err, want)
+	}
+
+	sources, err := Files{RepoPath: repoDir}.RepoFiles(context.Background(), []string{"db.yaml", "..data"}, name, 1<<20)
+	if err != nil || len(sources) != 2 || sources[1].Name != "repo/..data/kept.json" {
+		t.Fatalf("RepoFiles with a directory whose name starts with two dots = %+v, %v; want it archived", sources, err)
 	}
 }
 

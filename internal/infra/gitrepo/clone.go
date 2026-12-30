@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/remote"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // Clone makes a bare copy of a LedgerDB repository at path and writes the
@@ -31,22 +32,30 @@ import (
 // db.yaml is written and the returned error (wrapping ErrFormatAmbiguous)
 // explains how to choose one with `ledgerdb repair manifest`.
 //
+// A main that holds a collection git takes for its own directory is not
+// cloned: it is what a fetch and a sync refuse to bring into a repository
+// (refuseGitDirCollections), and a clone is the fetch of a repository that
+// has nothing yet. The copy is looked at where its format is sampled for
+// db.yaml (writeClonedManifest), and removed when it is refused.
+//
 // Requires: nothing exists at path; its parent directories are created. The
 // clone use case trims path and derives it from url when it is blank, so it
 // is never empty here (the empty path would resolve to the working
 // directory, which exists).
 // Guarantees: the clone has the git configuration of `ledgerdb init`
 // (applyRepoDefaults) and, unless the format is ambiguous, a db.yaml. When
-// the copy itself fails, nothing is left at path. Clone flushes nothing of
-// the copy, at any durability: go-git flushes nothing it writes, the git
-// program of the fallback only what its own core.fsync says, and Clone adds
-// no flush to either, so a power loss soon after a clone may leave it torn
-// or incomplete, to be cloned again. Only db.yaml is flushed, by its
-// writer.
+// the copy itself fails, or is refused for what its main holds, nothing is
+// left at path. Clone flushes nothing of the copy, at any durability: go-git
+// flushes nothing it writes, the git program of the fallback only what its
+// own core.fsync says, and Clone adds no flush to either, so a power loss
+// soon after a clone may leave it torn or incomplete, to be cloned again.
+// Only db.yaml is flushed, by its writer.
 // Errors: the context's error; os.ErrExist, wrapped, when something is at
 // path, and the other errors of ensureClonePath; those of the credentials
 // (remote.AuthForURL); go-git's, wrapped, and git's beside it, wrapped too,
-// when the fallback failed as well; those of applyRepoDefaults;
+// when the fallback failed as well; domain.ErrInvalidCollectionName,
+// wrapped, with the text a fetch gives it, for a main that holds a
+// collection git takes for its own directory; those of applyRepoDefaults;
 // domain.ErrFormatAmbiguous, wrapped (writeClonedManifest); those of reading
 // and writing db.yaml. Other errors name the failed step.
 // Concurrency: safe from any goroutine for distinct paths. It drops the
@@ -92,7 +101,15 @@ func (rt *Runtime) Clone(ctx context.Context, url, path string) error {
 	if err := applyRepoDefaults(repo); err != nil {
 		return err
 	}
-	return rt.writeClonedManifest(ctx, path)
+	err = rt.writeClonedManifest(ctx, path)
+	if errors.Is(err, domain.ErrInvalidCollectionName) {
+		// A main no fetch would bring in: as when the copy fails, nothing
+		// is left at path. The handle goes first: Windows removes no file
+		// that is open.
+		rt.invalidateRepo(path)
+		_ = platform.RetrySharing(func() error { return os.RemoveAll(path) })
+	}
+	return err
 }
 
 // cloneMain clones with refs/heads/main as the branch to set up locally.
@@ -129,13 +146,16 @@ func (rt *Runtime) cloneMain(ctx context.Context, url, path string, auth transpo
 // clone at path (detected format, or defaults when there are no documents
 // yet), so the repository no longer depends on detection. A db.yaml already
 // there is kept: writeManifestFile refuses to replace it (os.ErrExist,
-// ignored here).
+// ignored here). The inference is also where a clone is refused for what
+// its main holds (inferManifest with cloned): nothing is written then.
 //
 // Requires: path is absolute (Clone resolved it); it is both the repository
 // and the path the errors quote.
 // Errors: those of ReadManifestFile and writeManifestFile;
 // domain.ErrFormatAmbiguous, wrapped with path, when the documents do not
-// share one format; the other errors of inferManifest.
+// share one format; domain.ErrInvalidCollectionName, wrapped, for a main
+// that holds a collection git takes for its own directory; the other
+// errors of inferManifest.
 // Concurrency: db.yaml appears atomically (writeManifestFile writes a
 // temporary file and renames it), so no reader sees it torn.
 //
@@ -149,7 +169,7 @@ func (rt *Runtime) writeClonedManifest(ctx context.Context, path string) error {
 	if file.Exists {
 		return nil
 	}
-	manifest, _, err := rt.inferManifest(ctx, path, path)
+	manifest, _, err := rt.inferManifest(ctx, path, path, true)
 	if err != nil {
 		if errors.Is(err, domain.ErrFormatAmbiguous) {
 			return fmt.Errorf("repository cloned to %s, but %w", path, err)

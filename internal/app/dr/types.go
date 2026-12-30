@@ -166,7 +166,10 @@ type RestoreOptions struct {
 
 // RestoreResult summarises a restore.
 type RestoreResult struct {
-	// TargetPath is the absolute path of the restored repository.
+	// TargetPath is the absolute path of the restored repository: where
+	// the restore published it. It is empty in the result that comes
+	// beside ErrIntegrityFailed, which reports a repository that was built
+	// and verified but never published.
 	TargetPath string `json:"target_path"`
 	// Streams is the number of streams the integrity verify checked.
 	Streams int `json:"streams"`

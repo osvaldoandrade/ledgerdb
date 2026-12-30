@@ -136,6 +136,7 @@ type fakeIntegration struct {
 	replayErr error
 	heads     map[Side]map[string]chain.TxBlob // HeadTx, by side and directory
 	headErr   map[string]error                 // HeadTx fails for these directories
+	tipErr    map[string]error                 // HeadTx fails for these directories of the tip
 	saved     string                           // SaveLocal
 	saveErr   error
 	writeErr  error // WriteTx
@@ -177,6 +178,9 @@ func (in *fakeIntegration) Replay(_ context.Context, take func(Change) bool) (in
 // HeadTx returns the blob the script holds for dir on side.
 func (in *fakeIntegration) HeadTx(_ context.Context, side Side, dir string) (chain.TxBlob, bool, error) {
 	if err := in.headErr[dir]; err != nil {
+		return chain.TxBlob{}, false, err
+	}
+	if err := in.tipErr[dir]; err != nil && side == Tip {
 		return chain.TxBlob{}, false, err
 	}
 	blob, ok := in.heads[side][dir]

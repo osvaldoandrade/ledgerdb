@@ -56,7 +56,12 @@ snapshot or the patch.`,
 
 // inspectOutput is the JSON of `inspect blob`: the object and transaction
 // hashes and every field of the transaction, the snapshot and the patch
-// embedded as the JSON they hold, each absent when the transaction has none.
+// embedded as the JSON they hold, each absent when the transaction has none
+// (a delete carries no payload): "omitempty" leaves out a raw message of no
+// bytes, nil or not, so the bytes of the transaction go in as they are.
+//
+// Requires: Snapshot and Patch are empty or valid JSON; encoding/json
+// rejects anything else when it encodes the output.
 type inspectOutput struct {
 	ObjectHash    string          `json:"object_hash"`
 	TxHash        string          `json:"tx_hash"`
@@ -93,8 +98,8 @@ func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, asJSON
 			Op:            tx.Op.String(),
 			ParentHash:    tx.ParentHash,
 			SchemaVersion: tx.SchemaVersion,
-			Snapshot:      rawJSON(tx.Snapshot),
-			Patch:         rawJSON(tx.Patch),
+			Snapshot:      tx.Snapshot,
+			Patch:         tx.Patch,
 		})
 	}
 
@@ -120,17 +125,4 @@ func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, asJSON
 		}
 	}
 	return writeRows(out, ui, rows)
-}
-
-// rawJSON returns data, a JSON value, to embed in the JSON output as it is,
-// or nil, which the "omitempty" of inspectOutput leaves out, when there is
-// none (a delete carries no payload).
-//
-// Requires: data is empty or valid JSON; encoding/json rejects anything else
-// when it encodes the output.
-func rawJSON(data []byte) json.RawMessage {
-	if len(data) == 0 {
-		return nil
-	}
-	return json.RawMessage(data)
 }

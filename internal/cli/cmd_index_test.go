@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -168,5 +169,49 @@ func TestIndexSyncResultReportsUniqueViolations(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Unique Violations: 2") {
 		t.Fatalf("expected the text summary to mention violations, got %q", out.String())
+	}
+}
+
+// goneWriter is a stream every write to which fails with err: a standard
+// output whose reader went away.
+type goneWriter struct{ err error }
+
+// Write writes nothing and returns the error of w.
+func (w goneWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// TestIndexWatchPrintsAnAuditFlushThatFailsWhileItRuns runs the real command
+// on a repository with documents, its audit log on a standard output every
+// write to which fails: the records of the first sync are lost when the
+// flusher of the log flushes them, a millisecond later, and the watch says
+// so on stderr, "audit log error: <cause>", while it goes on running.
+// Before, the composition root gave the log no error callback: the flush
+// failed in silence, nothing was left for the close to flush, and a watch
+// that lost every record of its audit log printed nothing at all.
+func TestIndexWatchPrintsAnAuditFlushThatFailsWhileItRuns(t *testing.T) {
+	isolateCLIEnv(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	mustInvokeOwn(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "t")
+	for _, id := range []string{"a", "b", "c"} {
+		mustInvokeOwn(t, "--repo", repo, "--durability", "relaxed", "--sync=false", "doc", "put", "users", id, "--payload", `{"id":"`+id+`"}`)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stderr := &serveLogBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- runInvocation(ctx, invocation{
+			Args: []string{"--repo", repo, "index", "watch", "--db", filepath.Join(t.TempDir(), "index.db"), "--fetch=false",
+				"--interval", "5ms", "--quiet", "--audit-log", "-", "--audit-flush-interval", "1ms"},
+			Stdin: strings.NewReader(""), Stdout: goneWriter{err: io.ErrClosedPipe}, Stderr: stderr, Deps: ownTestDeps(),
+		}).Code
+	}()
+	const want = "audit log error: io: read/write on closed pipe\n"
+	for deadline := time.Now().Add(20 * time.Second); !strings.Contains(stderr.String(), want) && time.Now().Before(deadline); {
+		time.Sleep(2 * time.Millisecond)
+	}
+	cancel()
+	if code := <-done; code != 0 || stderr.String() != want {
+		t.Fatalf("index watch whose audit log cannot be flushed: exit %d, stderr %q; want exit 0 and %q, once", code, stderr.String(), want)
 	}
 }

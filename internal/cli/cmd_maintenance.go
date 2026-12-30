@@ -80,11 +80,15 @@ type Snapshotter interface {
 // exchanges nothing with origin.
 //
 // Errors: maintenanceapp.ErrInvalidThreshold for a --threshold below 1 and
-// ErrInvalidMax for a negative --max, before a stream is read but, under
-// auto-sync, after the fetch; those of the lister and of the automatic fetch
-// and sync. A stream that cannot be snapshotted is an issue of the result,
-// not an error.
+// ErrInvalidMax for a negative --max, in that order, before a stream is
+// read and before anything is exchanged with origin; those of the lister
+// and of the automatic fetch and sync. A stream that cannot be snapshotted
+// is an issue of the result, not an error.
 // Concurrency: see RootOptions.
+// Why the command checks the two flags the use case checks again: under
+// auto-sync the use case runs between the fetch and the sync, and a mistake
+// in a flag would be reported only once origin had been fetched; the two
+// comparisons cost a run without a mistake nothing a measurement shows.
 //
 // Time: O(1) | Space: O(1) to build. RunE: O(i) | O(i), where i is the number
 // of issues, plus the snapshots and the sync.
@@ -104,6 +108,12 @@ afterwards (see --sync).`,
 		Args:        noArgs,
 		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			switch {
+			case f.Threshold <= 0:
+				return maintenanceapp.ErrInvalidThreshold
+			case f.Max < 0:
+				return maintenanceapp.ErrInvalidMax
+			}
 			service := opts.deps.Maintenance.SnapshotService(opts.Config)
 			snapshot := func() error {
 				var result maintenanceapp.SnapshotResult

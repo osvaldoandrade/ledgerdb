@@ -94,7 +94,10 @@ func NewRestoreService(ports RestorePorts) *RestoreService {
 // errors of RestoreFiles as they are; the restorer's error as it is;
 // ErrIntegrityFailed when the verify reports issues, with the result (and its
 // issues) beside the error; the errors of publish. Other errors name the
-// failed step. Every error but ErrIntegrityFailed comes with a zero result.
+// failed step. Every error but ErrIntegrityFailed comes with a zero result,
+// and the result beside ErrIntegrityFailed names no TargetPath: the
+// repository that failed the verify was not published, so there is no
+// restored repository at the target to name.
 // Concurrency: see RestoreService.
 // Why not in the system's temporary directory: the staged bundle and the
 // repository are as large as the data, and only a directory on the target's
@@ -128,14 +131,15 @@ func (s *RestoreService) Restore(ctx context.Context, opts RestoreOptions) (Rest
 	}()
 
 	result, err := s.rebuild(ctx, absInput, work, build, opts.SkipVerify)
-	if err == nil {
-		err = s.publish(ctx, build, absTarget)
+	if err != nil {
+		// Zero, but beside ErrIntegrityFailed, where it lists the issues.
+		return result, err
 	}
-	if err != nil && !errors.Is(err, ErrIntegrityFailed) {
+	if err := s.publish(ctx, build, absTarget); err != nil {
 		return RestoreResult{}, err
 	}
 	result.TargetPath = absTarget
-	return result, err
+	return result, nil
 }
 
 // VerifyBackup proves that the archive at inputPath can be restored: it

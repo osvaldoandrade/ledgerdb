@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/utils/merkletrie"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -368,59 +369,37 @@ func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) (
 	if commit.NumParents() > 1 {
 		return nil, indexapp.ErrMergeCommitUnsupported
 	}
-	return commitTxFiles(ctx, commit, root)
+	return commitTxFiles(ctx, repo, commit, root)
 }
 
 // commitTxFiles returns the transaction files commit added or changed, with
 // their content: those its tree holds and the tree of its parent does not
 // hold the same way, or, for a commit that has no parent or several, every
-// one of its tree, in tree order. root limits them to the files below one
-// root directory (documents or state); the empty root takes both. It is
-// the one listing of the transactions of a commit, for the index sync and
-// for the statistics.
+// one of its tree, in tree order (treeTxFiles). root limits them to the
+// files below one root directory (documents or state); the empty root
+// takes both. It is the one listing of the transactions of a commit, for
+// the index sync and for the statistics.
 //
-// Guarantees: deleted files are left out; nothing is decoded.
+// Requires: commit was read through repo, whose handle the caller holds.
+// Guarantees: deleted files are left out; nothing is decoded; only the
+// transactions returned are read.
 // Errors: the context's error, checked before each file; those of
-// readTreeFile for a changed file; go-git's, as they are, from the walk of
-// the whole tree. Other errors name the failed step.
-// Concurrency: the caller holds the handle commit was read through.
+// readTreeFile for a changed file; those of treeTxFiles. Other errors name
+// the failed step.
+// Concurrency: as the handle of repo, which the caller holds.
 // Why the type of the index sync: it hands the slice on as it is, once per
 // commit of a history sync; the statistics decode each element.
 //
 // Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
 // trees the diff visits (of the whole tree without a single parent) and b
-// the bytes of the transactions returned. Without a single parent the time
-// counts the bytes of every file of the tree, whatever root is: the walk
-// loads each blob it passes.
-func commitTxFiles(ctx context.Context, commit *object.Commit, root string) ([]indexapp.CommitTx, error) {
+// the bytes of the transactions returned.
+func commitTxFiles(ctx context.Context, repo *git.Repository, commit *object.Commit, root string) ([]indexapp.CommitTx, error) {
 	tree, err := commit.Tree()
 	if err != nil {
 		return nil, fmt.Errorf("read commit tree: %w", err)
 	}
-	var txs []indexapp.CommitTx
 	if commit.NumParents() != 1 {
-		files := tree.Files()
-		defer files.Close()
-		for {
-			file, err := files.Next()
-			if errors.Is(err, io.EOF) {
-				return txs, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if !isTxPathForRoot(file.Name, root) {
-				continue
-			}
-			data, err := blobBytes(&file.Blob)
-			if err != nil {
-				return nil, fmt.Errorf("read tx file %s: %w", file.Name, err)
-			}
-			txs = append(txs, indexapp.CommitTx{Path: file.Name, Bytes: data})
-		}
+		return treeTxFiles(ctx, repo, tree, root)
 	}
 
 	parent, err := commit.Parent(0)
@@ -435,6 +414,7 @@ func commitTxFiles(ctx context.Context, commit *object.Commit, root string) ([]i
 	if err != nil {
 		return nil, fmt.Errorf("diff trees: %w", err)
 	}
+	var txs []indexapp.CommitTx
 	for _, change := range changes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -453,6 +433,64 @@ func commitTxFiles(ctx context.Context, commit *object.Commit, root string) ([]i
 		txs = append(txs, indexapp.CommitTx{Path: change.To.Name, Bytes: txBytes})
 	}
 	return txs, nil
+}
+
+// treeTxFiles returns every transaction file of tree below root (both
+// roots for the empty one), with its content, in tree order: what a commit
+// without a single parent "changed", having no tree to be compared with.
+// Every commit of the amend mode is one.
+//
+// Requires: tree was read through repo, whose handle the caller holds.
+// Guarantees: only the transactions returned are read: the other files of
+// the tree (those of the other root, every HEAD) are passed by their names,
+// and their blobs never looked up.
+// Errors: the context's error, checked before each file; go-git's, as they
+// are, from the walk of the tree and from the lookup of a transaction it
+// returns; the error of reading one, wrapped with its path.
+// Concurrency: as the handle of repo, which the caller holds.
+// Why the tree is walked and not its files (object.Tree.Files): that
+// iterator looks up the blob of every file it passes before its caller can
+// tell by the name whether it wants it, so a history sync of an amend-mode
+// repository looked up every file of the repository, four for each
+// document, to return one. (The object cache answered the lookups of a
+// blob it had, a document's two HEAD files and the second copy of its
+// transaction, so what is saved is a lookup and two values for each of
+// them, not three reads of the pack.)
+//
+// Time: O(c + b) | Space: O(c + b), where c is the number of entries of
+// tree, all of which the walk visits, and b the bytes of the transactions
+// returned.
+func treeTxFiles(ctx context.Context, repo *git.Repository, tree *object.Tree, root string) ([]indexapp.CommitTx, error) {
+	var txs []indexapp.CommitTx
+	walker := object.NewTreeWalker(tree, true, nil)
+	defer walker.Close()
+	for {
+		name, entry, err := walker.Next()
+		if errors.Is(err, io.EOF) {
+			return txs, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if entry.Mode == filemode.Dir || entry.Mode == filemode.Submodule {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !isTxPathForRoot(name, root) {
+			continue
+		}
+		blob, err := repo.BlobObject(entry.Hash)
+		if err != nil {
+			return nil, err
+		}
+		data, err := blobBytes(blob)
+		if err != nil {
+			return nil, fmt.Errorf("read tx file %s: %w", name, err)
+		}
+		txs = append(txs, indexapp.CommitTx{Path: name, Bytes: data})
+	}
 }
 
 // isTxPath reports whether filePath names a transaction file: a .txpb file

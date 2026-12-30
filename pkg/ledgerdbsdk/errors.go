@@ -35,9 +35,13 @@ var (
 	ErrMissingOrderBy = errors.New("ledgerdb-sdk: paginated query must include ORDER BY")
 	// ErrSyncConflict reports local and remote work that could not be
 	// integrated automatically: documents changed on both sides, in Sync
-	// and in the auto-sync of a write (see *SyncConflictError), or, in
-	// Push, a push rejected because the remote is ahead. Nothing local is
-	// lost; resolve with Sync and a ConflictPolicy.
+	// and in the auto-sync of a write (see *SyncConflictError); in Push, a
+	// push rejected because the remote is ahead; or, in Sync, histories it
+	// cannot replay (local merge commits, or several merge bases with the
+	// remote). Nothing local is lost. Documents changed on both sides are
+	// resolved with Sync and a ConflictPolicy, and a rejected push with
+	// Sync; no policy replays a history Sync cannot replay, which has to
+	// be made linear with git first.
 	ErrSyncConflict = errors.New("ledgerdb-sdk: sync conflict")
 	// ErrRemoteChanged reports that the remote kept moving during a sync.
 	// Retrying is safe.

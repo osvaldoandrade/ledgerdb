@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
+	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -318,5 +320,125 @@ func TestRunWithAutoSyncWrapsAWriteThatIsNotOneTransaction(t *testing.T) {
 		case autoSync && !slices.Equal(remote.log, []string{"fetch", "push commit-1"}):
 			t.Errorf("calls = %q", remote.log)
 		}
+	}
+}
+
+// syncFakeUseCases is the Maintenance and the Collections of the commands
+// that write something other than one transaction, each on its real use
+// case over a port that records what reached it: `maintenance snapshot` on
+// a repository without streams, `collection apply` on a store that keeps
+// what it is given.
+//
+// Invariants: the embedded families are nil, so any other command panics.
+// Concurrency: one command at a time.
+type syncFakeUseCases struct {
+	Maintenance // nil: only SnapshotService is called
+	Collections // nil: only CollectionService is called
+
+	listed int        // the times the snapshot use case listed the streams
+	store  applyStore // what the collection use case wrote
+}
+
+// ListDocStreams counts the call and lists no stream.
+func (u *syncFakeUseCases) ListDocStreams(context.Context) ([]string, error) {
+	u.listed++
+	return nil, nil
+}
+
+// SnapshotService returns the snapshot use case over u, which lists no
+// stream.
+func (u *syncFakeUseCases) SnapshotService(cfg Config) Snapshotter {
+	return maintenanceapp.NewSnapshotService(cfg.RepoPath, maintenanceapp.SnapshotPorts{Streams: u}, chain.Codecs{}, cfg.HistoryMode)
+}
+
+// CollectionService returns the collection use case over the store of u.
+func (u *syncFakeUseCases) CollectionService(cfg Config) CollectionApplier {
+	return collectionapp.NewService(cfg.RepoPath, &u.store, collectionapp.Options{})
+}
+
+// TestAMistakeInTheArgumentsIsReportedBeforeAnythingIsFetched checks the
+// commands that write under auto-sync and can tell from their arguments
+// alone that they will not run: `maintenance snapshot` with a --threshold
+// or a --max out of range, `collection apply` with a collection or a schema
+// path that is not one, or a schema file that does not read. Each fails as
+// it always did, with the same text and exit code, and now before anything
+// is exchanged with origin: the remote sees no call, and the use case
+// writes nothing. Before, each of them fetched origin first, and reported
+// the mistake after it.
+//
+// The same commands without a mistake still run between the fetch and the
+// sync.
+func TestAMistakeInTheArgumentsIsReportedBeforeAnythingIsFetched(t *testing.T) {
+	isolateCLIEnv(t)
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	schema := filepath.Join(dir, "users.json")
+	charWriteFile(t, schema, `{"type": "object"}`)
+	missing := filepath.Join(dir, "missing.json")
+	cases := []struct {
+		name        string
+		args        []string
+		wantCode    int
+		wantMessage string // of the error JSON; how it starts when this ends in "..."
+		wantLog     []string
+		wantListed  int
+		wantWrites  int
+	}{
+		{name: "snapshot --threshold 0", args: []string{"maintenance", "snapshot", "--threshold", "0"},
+			wantCode: ExitInvalid, wantMessage: "threshold must be greater than zero"},
+		{name: "snapshot --max -1", args: []string{"maintenance", "snapshot", "--max=-1"},
+			wantCode: ExitInvalid, wantMessage: "max must be zero or greater"},
+		{name: "snapshot, both out of range: the threshold first", args: []string{"maintenance", "snapshot", "--threshold", "-3", "--max=-1"},
+			wantCode: ExitInvalid, wantMessage: "threshold must be greater than zero"},
+		{name: "snapshot without a mistake", args: []string{"maintenance", "snapshot"},
+			wantLog: []string{"fetch", "push commit-1"}, wantListed: 1},
+		{name: "collection apply of a blank name", args: []string{"collection", "apply", " ", "--schema", schema},
+			wantCode: ExitInvalid, wantMessage: "collection name is required"},
+		{name: "collection apply of a name that is not one", args: []string{"collection", "apply", "a/b", "--schema", schema},
+			wantCode: ExitInvalid, wantMessage: "invalid collection name"},
+		{name: "collection apply with a blank --schema", args: []string{"collection", "apply", "users", "--schema", " "},
+			wantCode: ExitInvalid, wantMessage: "schema path is required"},
+		{name: "collection apply with a schema file that is not there", args: []string{"collection", "apply", "users", "--schema", missing},
+			wantCode: ExitInternal, wantMessage: "read schema: open " + missing + ": ..."},
+		{name: "collection apply without a mistake", args: []string{"collection", "apply", "users", "--schema", schema},
+			wantLog: []string{"fetch", "push commit-1"}, wantWrites: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, useCases := &syncFakeRemote{}, &syncFakeUseCases{}
+			var stdout, stderr bytes.Buffer
+			code := runInvocation(context.Background(), invocation{
+				Args:   append([]string{"--repo", repo, "--json"}, tc.args...),
+				Stdout: &stdout, Stderr: &stderr,
+				Deps: Deps{Repo: portsRepo{}, Maintenance: useCases, Collections: useCases, Remote: remote, Logging: plainLogging{}},
+			}).Code
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d; stderr %s", code, tc.wantCode, stderr.String())
+			}
+			if !slices.Equal(remote.log, tc.wantLog) {
+				t.Errorf("calls to the remote = %q, want %q: a mistake in the arguments is found before origin is asked anything", remote.log, tc.wantLog)
+			}
+			if useCases.listed != tc.wantListed || len(useCases.store.writes) != tc.wantWrites {
+				t.Errorf("the use cases listed the streams %d time(s) and wrote %d schema(s); want %d and %d", useCases.listed, len(useCases.store.writes), tc.wantListed, tc.wantWrites)
+			}
+			if tc.wantCode == 0 {
+				if stderr.Len() != 0 {
+					t.Errorf("stderr of a command without a mistake: %s", stderr.String())
+				}
+				return
+			}
+			var got syncErrorJSON
+			if err := json.Unmarshal(stderr.Bytes(), &got); err != nil {
+				t.Fatalf("error JSON %q: %v", stderr.String(), err)
+			}
+			wantKind := KindValidation
+			if tc.wantCode == ExitInternal {
+				wantKind = KindInternal
+			}
+			start, isStart := strings.CutSuffix(tc.wantMessage, "...")
+			if got.Code != tc.wantCode || got.Kind != string(wantKind) || got.Retryable || (isStart && !strings.HasPrefix(got.Message, start)) || (!isStart && got.Message != start) {
+				t.Errorf("error JSON = %+v; want code %d, kind %s and the message %q", got, tc.wantCode, wantKind, tc.wantMessage)
+			}
+		})
 	}
 }

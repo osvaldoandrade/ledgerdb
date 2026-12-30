@@ -97,12 +97,17 @@ func ReadRecord(gitDir string) (domain.MaintenanceRecord, bool, error) {
 // recordWriteTexts words a failed step of the record's write, by
 // platform.WriteStep; TestAtomicWritersKeepTheirTemporaryNames pins the
 // words of a failed create. Read-only.
+//
+// Invariants: every step platform.WriteFileAtomic can fail at has its
+// words (TestWriteRecordWordsEveryStep): a step without them would index
+// past the table, and a write that failed would panic instead of saying so.
 var recordWriteTexts = [...]string{
 	platform.WriteCreate: "create temp file",
 	platform.WriteData:   "write " + domain.MaintenanceRecordFile,
 	platform.WriteSync:   "sync " + domain.MaintenanceRecordFile,
 	platform.WriteClose:  "close " + domain.MaintenanceRecordFile,
 	platform.WriteRename: "replace " + domain.MaintenanceRecordFile,
+	platform.WriteDir:    "sync directory of " + domain.MaintenanceRecordFile,
 }
 
 // WriteRecord replaces the maintenance record of the git directory gitDir
@@ -115,7 +120,9 @@ var recordWriteTexts = [...]string{
 // record or the new one, and no temporary file (".<name>.<random>.tmp")
 // stays behind.
 // Errors: each names the failed step and wraps its cause: the encoding,
-// which no record fails, or a step of the write (recordWriteTexts).
+// which no record fails, or a step of the write (recordWriteTexts). Only
+// the last step, the flush of the directory persist asks for, fails with
+// the new record already in place.
 // Concurrency: two writers race and the last rename wins, whole.
 //
 // Time: O(1) | Space: O(1): the record has a bounded size.

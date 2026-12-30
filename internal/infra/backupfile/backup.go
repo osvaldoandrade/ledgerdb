@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
@@ -43,7 +44,9 @@ const archiveWriteBuffer = 1 << 20
 // source on disk (it keeps its Path), read when the archive is written. A
 // link to a regular file is read by content under the name of the link;
 // anything else that is not a regular file fails the call instead of being
-// left out.
+// left out, and so does a file that does not lie below f.RepoPath (a root
+// that climbs out of it with ".."): its path relative to the repository
+// would name an entry outside the repository's part of the archive.
 // Errors: no sentinel of its own. The cause is wrapped (the operating
 // system's error, or name's for a file it refuses), behind the root and the
 // file it is about. Other errors name the failed step. A failed listing
@@ -102,11 +105,16 @@ func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string
 // entry name that name gives its path relative to repoPath. The checks run in
 // this order, and the first that fails ends the walk: the file can be
 // examined, it is a regular file, its path can be made relative to repoPath
-// (filepath.Rel; that it lies below repoPath is not checked), name accepts
-// it.
+// (filepath.Rel), that path stays below repoPath, name accepts it.
 //
 // Errors: see RepoFiles, which puts the root in front.
 // Concurrency: as RepoFiles; it only reads.
+// Why the relative path is checked, where name checks the entry: a path
+// that climbs out of the repository ("../other/file") joins the prefix of
+// the repository's entries into a clean name outside it ("other/file"),
+// which no rule about entry names refuses. It is refused here, by where
+// the file is. The check reads the path alone: a link inside the
+// repository still names the file it leads to, wherever that is.
 //
 // Time: O(n) | Space: O(n), where n is the length of filePath, plus one stat
 // system call and what name costs.
@@ -121,6 +129,9 @@ func repoFileSource(repoPath, filePath string, name func(rel string) (string, er
 	rel, err := filepath.Rel(repoPath, filePath)
 	if err != nil {
 		return dr.ArchiveSource{}, fmt.Errorf("relative path of %s: %w", filePath, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return dr.ArchiveSource{}, fmt.Errorf("cannot archive %s: not below the repository", filePath)
 	}
 	entry, err := name(filepath.ToSlash(rel))
 	if err != nil {

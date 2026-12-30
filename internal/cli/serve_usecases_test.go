@@ -185,6 +185,53 @@ func TestServeWriteThroughBacksOffAfterAFailure(t *testing.T) {
 	}
 }
 
+// explodingIndex is an Index whose sidecar panics when it is opened.
+//
+// Invariants: the embedded Index is nil, so anything else panics too.
+type explodingIndex struct {
+	Index // nil: only IndexSync is called
+}
+
+// IndexSync panics.
+func (explodingIndex) IndexSync(context.Context, Config, string, bool) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
+	panic("the sidecar exploded")
+}
+
+// TestServeLogsAPanicOfItsWriteThroughUnderItsOwnMessage checks what serve
+// logs when the write-through of its sidecar panics after a request that
+// ran well: an error "serve: index write-through panicked" with the value
+// of the panic and the stack, then the warning every failed write-through
+// gets, and nothing that says a request panicked. The request is answered
+// with its own exit code and the failure of the write-through beside it.
+// Before, the panic was logged as "serve: request panicked", the message of
+// a command that panicked, for a command that had succeeded.
+func TestServeLogsAPanicOfItsWriteThroughUnderItsOwnMessage(t *testing.T) {
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	srv, docs, _, resident := throughServer(t, &now)
+	resident.head = "c1"
+	var logs bytes.Buffer
+	srv.log = slog.New(slog.NewTextHandler(&logs, nil))
+	srv.deps.Index = explodingIndex{}
+
+	response := throughRequest(srv, "doc", "put", "users", "u1", "--payload", "{}")
+	if response.ExitCode != 0 || len(docs.payloads) != 1 || response.IndexSync == nil || response.IndexSync.OK || response.IndexSync.Error != "internal error: the sidecar exploded" {
+		t.Fatalf("a write whose write-through panics: %+v after %d put(s), with index_sync %+v; want the write answered and the panic reported beside it", response, len(docs.payloads), response.IndexSync)
+	}
+	text := logs.String()
+	for _, want := range []string{
+		`level=ERROR msg="serve: index write-through panicked" panic="the sidecar exploded" stack=`,
+		`level=WARN msg="serve: index write-through failed" db=`,
+		` error="internal error: the sidecar exploded"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the log lacks %s:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "request panicked") {
+		t.Errorf("the log says a request panicked, and none did:\n%s", text)
+	}
+}
+
 // TestServeMarksOnTheCommandsThemselves pins which commands their
 // constructors mark for serve, now that serve reads the marks instead of two
 // lists of names: the commands after which the sidecar is refreshed, and

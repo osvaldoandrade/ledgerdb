@@ -627,6 +627,41 @@ func TestRestoreFailsOnIntegrityIssueAndCleansUp(t *testing.T) {
 	}
 }
 
+// TestRestoreThatFailsTheVerifyNamesNoTarget checks the result that comes
+// beside ErrIntegrityFailed: it reports the archive and the issues of the
+// repository that was built, and names no TargetPath, since that repository
+// was never published and nothing is at the target. Before, the result
+// named the target as the path of the restored repository, which a caller
+// that reads TargetPath (the CLI builds the command to rebuild the sidecar
+// from it) would take for a repository that is there. The same restore
+// without issues names the target it published to.
+func TestRestoreThatFailsTheVerifyNamesNoTarget(t *testing.T) {
+	archive, _ := backupFixture(t)
+	target := filepath.Join(t.TempDir(), "restored")
+
+	rs, _, verifier := newTestRestoreService()
+	verifier.result = restoreIssues()
+	result, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target})
+	if !errors.Is(err, dr.ErrIntegrityFailed) {
+		t.Fatalf("error = %v, want ErrIntegrityFailed", err)
+	}
+	if result.TargetPath != "" {
+		t.Errorf("the result of a restore that published nothing names the target %q", result.TargetPath)
+	}
+	if len(result.Issues) != 1 || result.Streams != 1 || result.BundleHash == "" || result.FormatVersion != dr.BackupFormatVersion {
+		t.Errorf("the result beside the error = %+v; want the archive and the issues of the verify", result)
+	}
+	if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("something is at the target of a restore that failed the verify: %v", statErr)
+	}
+
+	rs, _, _ = newTestRestoreService()
+	result, err = rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target})
+	if err != nil || result.TargetPath != target {
+		t.Fatalf("the restore that followed = %+v, %v; want the repository published at %s", result, err, target)
+	}
+}
+
 // TestRestoreCleansUpWhenBundleImportFails checks that a failed bundle
 // import removes the partial repository the restorer created.
 func TestRestoreCleansUpWhenBundleImportFails(t *testing.T) {

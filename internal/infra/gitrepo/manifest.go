@@ -218,23 +218,26 @@ func (rt *Runtime) ResolveManifest(ctx context.Context, repoPath, given string) 
 		}
 		return file.Manifest, ManifestSourceFile, nil
 	}
-	return rt.inferManifest(ctx, repoPath, given)
+	return rt.inferManifest(ctx, repoPath, given, false)
 }
 
 // inferManifest builds the manifest of a repository without db.yaml: the
 // current version, the base name of repoPath as name, and the format
 // DetectStreamFormat finds in repoPath, or the current defaults (sharded,
-// append) when there is nothing to detect.
+// append) when there is nothing to detect. cloned says that the repository
+// was cloned just now, by Runtime.Clone: the sample then first refuses a
+// main no fetch would have brought in (sampleStreamFormat).
 //
 // Requires: repoPath and given as in ResolveManifest.
 // Errors: one that wraps domain.ErrFormatAmbiguous, names given and says how
 // to write db.yaml with `ledgerdb --repo <given> repair manifest`, when
-// collections disagree; any other failure of the detection, wrapped (that
-// of the blank path among them). A path that is not a repository is not an
-// error.
+// collections disagree; with cloned, the refusal of the sample, wrapping
+// domain.ErrInvalidCollectionName, as it is, which is the text a fetch
+// gives it; any other failure of the detection, wrapped (that of the blank
+// path among them). A path that is not a repository is not an error.
 //
 // Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
-func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, error) {
+func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string, cloned bool) (domain.Manifest, ManifestSource, error) {
 	manifest := domain.Manifest{
 		Version:      domain.ManifestVersion,
 		Name:         filepath.Base(repoPath),
@@ -242,12 +245,14 @@ func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string) (d
 		HistoryMode:  domain.DefaultHistoryMode,
 	}
 
-	format, err := rt.DetectStreamFormat(ctx, repoPath)
+	format, err := rt.sampleStreamFormat(ctx, repoPath, cloned)
 	switch {
 	case errors.Is(err, git.ErrRepositoryNotExists):
 		// Not a repository (yet): the command itself reports that, and
 		// commands that need no repository keep working.
 		return manifest, ManifestSourceDefault, nil
+	case cloned && errors.Is(err, domain.ErrInvalidCollectionName):
+		return domain.Manifest{}, "", err
 	case errors.Is(err, domain.ErrFormatAmbiguous):
 		return domain.Manifest{}, "", fmt.Errorf(
 			"%s is missing in %s and %w; choose the format and write it with "+

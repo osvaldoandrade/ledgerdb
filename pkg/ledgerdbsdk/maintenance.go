@@ -74,10 +74,12 @@ type MaintainResult struct {
 	IndexMaintained bool
 }
 
-// Maintain packs refs and objects, expires reflogs, prunes unreachable
-// objects older than two weeks and compacts the SQLite sidecar, holding the
-// exclusive repository lock (writers of this and other processes wait).
-// Reads from this client wait while it runs.
+// Maintain packs refs and objects, expires reflogs and prunes unreachable
+// objects older than two weeks while it holds the exclusive repository
+// lock: writers of this and other processes wait, and so do the reads of
+// this process on the repository. With the lock released it then compacts
+// the SQLite sidecar, which no git object depends on, so the writers wait
+// only as long as git needs.
 //
 // Guarantees: the result reports what ran also when Maintain fails.
 // Errors: ErrFsckFailed, wrapping the run's error, when the connectivity

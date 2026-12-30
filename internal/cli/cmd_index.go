@@ -206,16 +206,20 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 //
 // Invariants: out wraps the stdout of the command and ui is the renderer of
 // that stdout; metricsErr has room for the one error a metrics server fails
-// with.
+// with, and auditErr for one failed flush of the audit log; auditSaid is the
+// text of the audit failure reported last, "" before the first.
 // Concurrency: out may be written from any goroutine; stderr is written by
 // the goroutine of the watch loop alone, which is the one that draws the
-// spinner on it; metricsFailed may be called from any goroutine.
+// spinner on it, and auditSaid belongs to it too; metricsFailed and
+// auditFailed may be called from any goroutine.
 type watchStreams struct {
 	out        *lockedWriter // the results, and the audit log of --audit-log -
 	ui         renderer      // styles the results
 	stderr     io.Writer     // the spinner, the failures, the notices
 	asJSON     bool          // --json
 	metricsErr chan error    // the failure of the metrics server, until the loop reports it
+	auditErr   chan error    // a failed flush of the audit log, until the loop reports it
+	auditSaid  string        // the audit failure reported last
 }
 
 // metricsFailed is the error callback of the metrics server, which calls it
@@ -245,6 +249,44 @@ func (w *watchStreams) reportMetrics() {
 	}
 }
 
+// auditFailed is the error callback of the audit log, which calls it from
+// the goroutine of its flusher, or of a sync whose records fill its buffer:
+// it keeps err for the watch loop to report (reportAudit), as metricsFailed
+// does and for the same reason.
+//
+// Guarantees: never blocks; of several errors before a report the first is
+// kept.
+func (w *watchStreams) auditFailed(err error) {
+	select {
+	case w.auditErr <- err:
+	default:
+	}
+}
+
+// reportAudit writes a failed flush of the audit log on stderr, as "audit
+// log error: <cause>", the line the error of closing the log gets, when one
+// is waiting and reads otherwise than the one reported last. The watch loop
+// calls it where it calls reportMetrics, and the command once more after it
+// closed the log.
+//
+// Guarantees: a destination that keeps failing the same way is reported
+// once, not once for every tick of the flusher: a disk that stays full would
+// otherwise write the same line for as long as the watch runs. The price is
+// that the same failure, come back after the destination had recovered, is
+// not reported a second time: the log tells of its failures only.
+//
+// Time: O(m) | Space: O(m), where m is the length of the error.
+func (w *watchStreams) reportAudit() {
+	select {
+	case err := <-w.auditErr:
+		if text := err.Error(); text != w.auditSaid {
+			w.auditSaid = text
+			_, _ = fmt.Fprintf(w.stderr, "audit log error: %v\n", err)
+		}
+	default:
+	}
+}
+
 // newIndexWatchCmd builds `index watch`, which syncs the sidecar of --db
 // again and again (indexapp.WatchLoop) until SIGINT or SIGTERM, optionally
 // serving Prometheus metrics and writing an audit log of every sync.
@@ -252,8 +294,11 @@ func (w *watchStreams) reportMetrics() {
 // Guarantees: a failed sync is reported on stderr (writeWatchFailure), even
 // with --quiet, and retried with backoff; the observers exist before the
 // first sync and are stopped, then the sidecar closed, when the command
-// ends. Everything the command writes to stderr comes from the goroutine of
-// its loop, and what it writes to stdout shares one lock with the audit log.
+// ends. A flush of the audit log that fails while the watch runs is reported
+// on stderr too (reportAudit), as the one that fails when the log is closed
+// always was. Everything the command writes to stderr comes from the
+// goroutine of its loop, and what it writes to stdout shares one lock with
+// the audit log.
 // Errors: those of schedule, before the repository is touched; those of
 // opening the sidecar; those of openObservers; the loop's (the last sync
 // error once --exit-after-errors is reached). A signal ends the command with
@@ -311,6 +356,7 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 				stderr:     cmd.ErrOrStderr(),
 				asJSON:     opts.JSONOutput,
 				metricsErr: make(chan error, 1),
+				auditErr:   make(chan error, 1),
 			}
 			observer, closeObservers, err := f.openObservers(ctx, opts.deps.Index, streams)
 			if err != nil {
@@ -364,8 +410,9 @@ func (f *indexWatchFlags) schedule(opts *RootOptions) (*indexapp.WatchLoop, inde
 // openObservers starts what --metrics-addr and --audit-log ask for and
 // returns the observer that feeds them (nil without either: the syncs then
 // report nothing) and the function that ends them: it closes the audit log,
-// whose error it prints on stderr ("audit log error: <cause>"), then stops
-// the metrics server.
+// reports a flush that failed since the loop last looked (reportAudit: the
+// flusher has ended by then) and prints the error of the close on stderr
+// ("audit log error: <cause>"), then stops the metrics server.
 //
 // Guarantees: on an error nothing it started is left running. The observers
 // are added only once they exist: the Deps never hand back a typed nil,
@@ -397,7 +444,7 @@ func (f *indexWatchFlags) openObservers(ctx context.Context, index Index, stream
 	}
 	var auditLog io.Closer
 	if strings.TrimSpace(f.auditLog) != "" {
-		audit, log, err := index.OpenAuditLog(ctx, f.auditLog, streams.out, f.auditFlush)
+		audit, log, err := index.OpenAuditLog(ctx, f.auditLog, streams.out, f.auditFlush, streams.auditFailed)
 		if err != nil {
 			_ = stopMetrics()
 			return nil, nil, err
@@ -407,7 +454,9 @@ func (f *indexWatchFlags) openObservers(ctx context.Context, index Index, stream
 	}
 	return indexapp.NewCombinedObserver(observers...), func() {
 		if auditLog != nil {
-			if err := auditLog.Close(); err != nil {
+			err := auditLog.Close()
+			streams.reportAudit()
+			if err != nil {
 				_, _ = fmt.Fprintf(streams.stderr, "audit log error: %v\n", err)
 			}
 		}
@@ -420,9 +469,9 @@ func (f *indexWatchFlags) openObservers(ctx context.Context, index Index, stream
 // result on stdout (unless --quiet, or --only-changes for a sync that
 // applied nothing), each failure on stderr.
 //
-// Guarantees: a failure of the metrics server is reported on stderr before
-// the next sync, and once more when the loop ends, never while the spinner
-// draws.
+// Guarantees: a failure of the metrics server, and a failed flush of the
+// audit log, are reported on stderr before the next sync, and once more
+// when the loop ends, never while the spinner draws.
 // Errors: those of the loop (indexapp.WatchLoop.Run).
 // Concurrency: the callbacks run on the goroutine of the loop, one at a
 // time; while the spinner draws, the sync itself runs on a goroutine of its
@@ -434,6 +483,7 @@ func (f *indexWatchFlags) run(ctx context.Context, loop *indexapp.WatchLoop, ser
 	label := newRenderer(streams.stderr, streams.asJSON).accent("Syncing index")
 	loop.Sync = func(ctx context.Context) (indexapp.SyncResult, error) {
 		streams.reportMetrics()
+		streams.reportAudit()
 		var result indexapp.SyncResult
 		err := withSpinner(streams.stderr, spinning, label, func() (err error) {
 			result, err = service.Sync(ctx, syncOpts)
@@ -452,6 +502,7 @@ func (f *indexWatchFlags) run(ctx context.Context, loop *indexapp.WatchLoop, ser
 	}
 	err := loop.Run(ctx)
 	streams.reportMetrics()
+	streams.reportAudit()
 	return err
 }
 

@@ -92,12 +92,18 @@ func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, 
 // shared for the whole write so maintenance (gc, repack, prune) never
 // removes objects of a write that has not published its ref yet.
 //
-// Guarantees: once the write succeeded, and its locks are released, the
+// Guarantees: once the write is committed, and its locks are released, the
 // packs are compacted when due: inline, or on the runtime's goroutine when
 // background compaction is on. A compaction never fails or undoes the
 // write: its failure goes to the owner of the runtime
 // (RuntimeOptions.CompactionFailed), and an inline one stops when ctx ends.
+// The result is zero with every error but objstore.ErrDurabilityUnknown,
+// which comes with the result of the write it is about: that write is
+// committed (main names its commit), and is compacted like any other.
 // Errors: those of putTx.
+// Why the committed write is returned beside its error: the caller is told
+// what main holds now, in place of a zero result it would have to read
+// main to replace; the error still says that no flush made it durable.
 //
 // Time: O(W + c·(p + T + x)) | Space: O(W + T + x), where W is the size of
 // the transaction and state bytes, T the size of the trees on the paths the
@@ -107,7 +113,7 @@ func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, 
 // that is due adds its own cost (see compactPacksIfDue).
 func (s *Store) PutTx(ctx context.Context, write chain.TxWrite) (chain.PutResult, error) {
 	out, err := s.putTx(ctx, write)
-	if err != nil {
+	if err != nil && !errors.Is(err, objstore.ErrDurabilityUnknown) {
 		return chain.PutResult{}, err
 	}
 	if s.rt.background.Load() {
@@ -115,10 +121,10 @@ func (s *Store) PutTx(ctx context.Context, write chain.TxWrite) (chain.PutResult
 	} else {
 		s.rt.compact(ctx, s.repoPath, out.gitDir, out.sync)
 	}
-	return out.result, nil
+	return out.result, err
 }
 
-// putOutcome is what a write that succeeded hands PutTx: its result, and
+// putOutcome is what a write that is committed hands PutTx: its result, and
 // the git directory of the repository and whether the write synced, which
 // the compaction after it needs.
 type putOutcome struct {
@@ -142,13 +148,14 @@ type pendingTx struct {
 // putTx is PutTx without the compaction: it takes the repository lock and
 // tries attemptTx until main stays still long enough.
 //
-// Guarantees: on error main is unmoved by this write, but for
-// objstore.ErrDurabilityUnknown: main moved and the write is committed,
-// and only the flush of the device that ends a write of full durability
-// failed (TestRefFlushFailureIsReportedAsCommittedNotLost). The objects it
-// published before it failed (an attempt that failed after publish, or a
-// signed commit, whose trees are published before the compare-and-swap)
-// stay unreferenced until gc prunes them.
+// Guarantees: on error main is unmoved by this write and the outcome is
+// zero, but for objstore.ErrDurabilityUnknown: main moved and the write is
+// committed, only the flush of the device that ends a write of full
+// durability failed (TestRefFlushFailureIsReportedAsCommittedNotLost), and
+// the outcome is that of the committed write. The objects it published
+// before it failed (an attempt that failed after publish, or a signed
+// commit, whose trees are published before the compare-and-swap) stay
+// unreferenced until gc prunes them.
 // Errors: ctx.Err(); the error of domain.ParseDurability, wrapping
 // domain.ErrInvalidDurability, for a store whose durability does not exist;
 // git.ErrRepositoryNotExists, wrapped, when the path holds no repository;
@@ -189,12 +196,14 @@ func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, err
 			return putOutcome{}, err
 		}
 		commitHash, err := s.attemptTx(ctx, write, &pending)
-		if err == nil {
+		if err == nil || !errors.Is(err, storage.ErrReferenceHasChanged) {
+			// The write is over: committed, also when its last flush
+			// failed, or failed for a reason no other attempt changes.
+			if err != nil && !errors.Is(err, objstore.ErrDurabilityUnknown) {
+				return putOutcome{}, err
+			}
 			result := chain.PutResult{CommitHash: commitHash.String(), TxHash: write.TxHash, TxID: write.Tx.TxID}
-			return putOutcome{result: result, gitDir: pending.gitDir, sync: pending.objects.Sync}, nil
-		}
-		if !errors.Is(err, storage.ErrReferenceHasChanged) {
-			return putOutcome{}, err
+			return putOutcome{result: result, gitDir: pending.gitDir, sync: pending.objects.Sync}, err
 		}
 		if hook := s.rt.hooks.casRetry; hook != nil {
 			hook(attempt)
@@ -217,7 +226,10 @@ func (s *Store) putTx(ctx context.Context, write chain.TxWrite) (putOutcome, err
 //
 // Guarantees: the handle is released when it returns, whatever happened.
 // After a failed attempt the trees and the commit it staged are dropped, so
-// that the next one builds them again on the new main; the blobs stay.
+// that the next one builds them again on the new main; the blobs stay. The
+// hash is that of the commit main was moved to, zero when it was not: it
+// comes with objstore.ErrDurabilityUnknown too (see commitTx), an attempt
+// that staged nothing it could drop, since it published everything.
 // Errors: those of acquireRepo, gitDirOf, writeTxBlobs and commitTx.
 // Concurrency: holds the handle of the repository from its first line to
 // its return. The handle may have been reopened since the attempt before
@@ -320,7 +332,10 @@ func writeTxBlobs(objects storer.EncodedObjectStorer, write chain.TxWrite) ([]tr
 // Requires: the caller holds the repository lock and the handle, and rolls
 // objects back to its mark when the attempt fails.
 // Guarantees: the commit has main as its parent, or none in the amend mode
-// (write.HistoryMode) or for the first write.
+// (write.HistoryMode) or for the first write. The hash returned is that of
+// the commit main holds through this attempt: the zero hash with every
+// error but objstore.ErrDurabilityUnknown, which is returned after main
+// moved.
 // Errors: the errors of loadWriteBase and loadStreamHeadHash;
 // domain.ErrHeadChanged from checkStreamHead; those of applyTreeEdits and
 // writeTxCommit; wrapped, the errors of objstore.BeginRefUpdate (a lost
@@ -380,7 +395,10 @@ func (s *Store) commitTx(ctx context.Context, repo *git.Repository, gitDir strin
 		hook()
 	}
 	if err := txn.Commit(); err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("update main ref: %w", err)
+		if !errors.Is(err, objstore.ErrDurabilityUnknown) {
+			commitHash = plumbing.ZeroHash // main did not move
+		}
+		return commitHash, fmt.Errorf("update main ref: %w", err)
 	}
 	return commitHash, nil
 }

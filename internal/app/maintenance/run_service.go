@@ -343,6 +343,13 @@ func (s *RunService) runLocked(ctx context.Context, lock Unlocker, opts RunOptio
 
 // ObjectCounter is what a run counts the object database with, before the
 // first step and after the steps that change it.
+//
+// Requires: an implementation only reads, and passes over a file that goes
+// away while it lists: it is safe beside any other operation on the
+// repository, with or without the exclusive lock. A run calls it under the
+// lock, where nothing else writes and the counts are exact; without the
+// lock they are a snapshot that a concurrent write or repack may have
+// passed, which is enough to decide whether maintenance is due.
 type ObjectCounter interface {
 	// ObjectStats counts the loose objects and pack files on disk.
 	ObjectStats(ctx context.Context) (domain.ObjectStats, error)
