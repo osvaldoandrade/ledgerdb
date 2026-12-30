@@ -49,8 +49,12 @@ golangci-lint run ./...    # the repository's linter; it runs staticcheck
 ```
 
 They run with the toolchain of `go.mod` (`GOTOOLCHAIN=go1.27.5`).
-`.golangci.yml` enables errcheck, govet, ineffassign, staticcheck and unused,
-and leaves `internal/thirdparty/` out.
+`.golangci.yml` enabled errcheck, govet, ineffassign, staticcheck and unused
+when the refactor began. Since R2-13 it also enables errorlint, revive
+(`exported`, `package-comments`), nolintlint, and funlen and gocognit with
+their limits at the largest values the code that ships has, so the standard
+cannot erode unnoticed. It leaves `internal/thirdparty/` out, and test files
+out of errorlint, funlen and gocognit.
 
 ## 3. Where the code stood (commit 1f2d940)
 
@@ -299,7 +303,9 @@ program), `objstore` (objects, packs, refs and the repository lock), `remote`
 R2-12 runs as two halves on disjoint files: the suites (every `*_test.go`
 outside `bench` and `tools`, `internal/testutil`) and the benchmarks with
 their gate (`bench`, `tools`, new benchmark files). R2-13 runs alone after
-both, because its sweeps may touch every file.
+both, because its sweeps may touch every file. R2-14 closes the round with
+the defects the packages of the round found in code they did not own and
+reported instead of fixing; it runs alone, before the second review.
 
 Items that span packages are split by file. The due policy of A14, the
 doctor verdict of B7 and the remedies of A16 are added by R2-10 and adopted
@@ -329,6 +335,7 @@ package's directory flush (A6) and duplicates (B28) are R2-10b's.
 | R2-11 git packages | A6 (split), B16, C41, C42 (gitrepo) | `internal/infra/gitrepo` | R2-6b, R2-7 |
 | R2-12 tests | A18, B30, B31, C33, C34, C35 (benchmarks), C50 (benchmarks), C51 | `*_test.go`, `bench`, `internal/testutil` | R2-11 |
 | R2-13 lint | B32, A17, B27, C44 (wrapping), A15 (rationales), B21/C39 (dead code no test pins), B18, B19, B20, C37, C38 (sweep) | `.golangci.yml` and what it reports | R2-12 |
+| R2-14 found defects | defects the round's packages reported outside their files: what a write returns when its flush fails after the ref moved, a sync resolution written after a failed read, usage mistakes reported after a fetch, audit flush errors dropped, a clone that accepts what a fetch refuses, a backup source outside the repository | the files of each defect | R2-13 |
 
 Refused, for the reasons recorded in `REVIEWS.md`: the parts of A4 and C23
 that add exported names to the SDK (its API is frozen); the part of C43 that
