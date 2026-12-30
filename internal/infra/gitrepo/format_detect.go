@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // formatFallbackRef is sampled when refs/heads/main does not exist yet: a
@@ -340,11 +341,11 @@ func formatFirstDir(tree *object.Tree, match func(string) bool) (object.TreeEntr
 // stream (domain.StreamPath).
 func isFormatStreamDir(name string) bool {
 	const prefix = domain.StreamDirPrefix
-	return len(name) == len(prefix)+64 && strings.HasPrefix(name, prefix) && isHexString(name[len(prefix):])
+	return len(name) == len(prefix)+64 && strings.HasPrefix(name, prefix) && objstore.IsHexString(name[len(prefix):])
 }
 
 // isFormatShardDir matches the two-hex-digit fan-out directories of the
 // sharded layout.
 func isFormatShardDir(name string) bool {
-	return len(name) == 2 && isHexString(name)
+	return len(name) == 2 && objstore.IsHexString(name)
 }

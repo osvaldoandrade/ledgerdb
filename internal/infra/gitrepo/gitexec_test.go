@@ -16,6 +16,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/remote"
 )
 
 // TestGitWorksOnItsRepositoryWhateverTheEnvironmentExports checks every
@@ -154,63 +156,8 @@ func fakeGit(t *testing.T, body string) (*Runtime, string) {
 		t.Fatal(err)
 	}
 	rt := newTestRuntime(t)
-	rt.git.bin = filepath.Join(dir, "git")
+	rt.git.Bin = filepath.Join(dir, "git")
 	return rt, record
-}
-
-// TestRunGitInBindsGitToTheRepository checks the command line and the
-// environment the runner gives git. The command line is what it was before
-// there was a runner, but for the path made absolute: the -c settings of
-// the call, -C with the repository, the command; nothing names the git
-// directory, which git finds itself. The environment keeps git there: the
-// ceiling of its discovery is the parent of the repository as the kernel
-// names it, whatever ceiling the caller exported; the variables that
-// redirect git are gone, prompts are off, and the variables of the call are
-// set. Every git process of the package starts here, maintenance's too, so
-// this is what keeps each of them on its repository.
-func TestRunGitInBindsGitToTheRepository(t *testing.T) {
-	t.Parallel()
-	rt, record := fakeGit(t, `echo "dir=${GIT_DIR-unset} objects=${GIT_OBJECT_DIRECTORY-unset} prompt=$GIT_TERMINAL_PROMPT who=$GIT_AUTHOR_NAME ceiling=$GIT_CEILING_DIRECTORIES"`)
-	gitSetenv(rt, "GIT_DIR=/somewhere/else", "git_object_directory=/somewhere/else/objects", "GIT_TERMINAL_PROMPT=1", "GIT_CEILING_DIRECTORIES=/of/the/caller")
-	bare := t.TempDir()
-	checkout := t.TempDir()
-	if err := os.Mkdir(filepath.Join(checkout, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// The parent of a directory as the kernel names it: the temporary
-	// directory of a test is spelled as stored, behind links at most.
-	parent := func(dir string) string {
-		resolved, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return physicalCeiling + filepath.Dir(resolved)
-	}
-	for _, tc := range []struct {
-		repo    string
-		ceiling string
-	}{
-		{bare, parent(bare)},
-		{checkout, parent(checkout)},
-		{bare + string(filepath.Separator) + "." + string(filepath.Separator), parent(bare)},
-	} {
-		call := gitCall{extras: gitFsyncObject | gitAsLedger}
-		out, err := rt.runGitIn(context.Background(), tc.repo, call, "commit-tree", "-m", "two words")
-		if err != nil {
-			t.Fatalf("runGitIn(%s): %v", tc.repo, err)
-		}
-		args, err := os.ReadFile(record)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"-c", "core.fsync=loose-object", "-c", "core.fsyncMethod=fsync", "-C", filepath.Clean(tc.repo), "commit-tree", "-m", "two words"}
-		charEqualStrings(t, "arguments of git for "+tc.repo, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"), want)
-		// On Windows variables match in any case; elsewhere the lower-case
-		// one is another variable, and is stripped all the same.
-		if got, want := strings.TrimSpace(out.stdout), "dir=unset objects=unset prompt=0 who=ledgerdb ceiling="+tc.ceiling; got != want {
-			t.Fatalf("environment of git for %s:\n got %q\nwant %q", tc.repo, got, want)
-		}
-	}
 }
 
 // TestGitRefusesARepositoryAnotherUserOwns checks that every git the
@@ -264,8 +211,8 @@ func TestGitRefusesARepositoryAnotherUserOwns(t *testing.T) {
 			_, err := rt.NewStore(repo, StoreOptions{SignCommits: true}).PutTx(ctx, write)
 			return err
 		}},
-		{"push (fallback)", dubious, func() error { return rt.pushWithSystemGit(ctx, repo, mainPushRefSpec) }},
-		{"fetch (fallback)", dubious, func() error { return rt.fetchWithSystemGit(ctx, repo) }},
+		{"push (fallback)", dubious, func() error { return rt.origin.PushWithSystemGit(ctx, repo, remote.MainPushRefSpec) }},
+		{"fetch (fallback)", dubious, func() error { return rt.origin.FetchWithSystemGit(ctx, repo) }},
 		{"bundle create (backup)", "Need a repository to create a bundle", func() error {
 			return store.Bundle(ctx, filepath.Join(t.TempDir(), "refused.bundle"))
 		}},
@@ -273,10 +220,10 @@ func TestGitRefusesARepositoryAnotherUserOwns(t *testing.T) {
 			return rt.RestoreBundle(ctx, bundle, filepath.Join(t.TempDir(), "restored"))
 		}},
 		{"fetch from a bundle, symbolic-ref (restore, after the verification)", dubious, func() error {
-			if _, err := rt.runGitIn(ctx, repo, gitCall{label: "fetch from bundle"}, "fetch", bundle, "refs/*:refs/*"); err == nil || !strings.Contains(err.Error(), dubious) {
+			if _, err := rt.git.RunIn(ctx, repo, gitexec.Call{Label: "fetch from bundle"}, "fetch", bundle, "refs/*:refs/*"); err == nil || !strings.Contains(err.Error(), dubious) {
 				return fmt.Errorf("the fetch was not refused: %v", err)
 			}
-			_, err := rt.runGitIn(ctx, repo, gitCall{label: "set HEAD"}, "symbolic-ref", "HEAD", "refs/heads/main")
+			_, err := rt.git.RunIn(ctx, repo, gitexec.Call{Label: "set HEAD"}, "symbolic-ref", "HEAD", "refs/heads/main")
 			return err
 		}},
 	} {
@@ -361,9 +308,9 @@ func TestGitLooksForItsRepositoryNoFurtherUp(t *testing.T) {
 		}
 	}
 	for way, dir := range ways {
-		out, err := rt.runGitIn(ctx, dir, gitCall{}, "rev-parse", "--git-dir")
+		out, err := rt.git.RunIn(ctx, dir, gitexec.Call{}, "rev-parse", "--git-dir")
 		if err == nil || !strings.Contains(err.Error(), "not a git repository") {
-			t.Errorf("git started through %s of a directory inside a repository: %q, %v; want \"not a git repository\"", way, out.stdout, err)
+			t.Errorf("git started through %s of a directory inside a repository: %q, %v; want \"not a git repository\"", way, out.Stdout, err)
 		}
 		bundle := filepath.Join(t.TempDir(), "enclosing.bundle")
 		err = rt.NewStore(dir, StoreOptions{}).Bundle(ctx, bundle)
@@ -373,12 +320,12 @@ func TestGitLooksForItsRepositoryNoFurtherUp(t *testing.T) {
 	}
 
 	root := filepath.VolumeName(enclosing) + string(filepath.Separator)
-	if got, want := gitCeiling(root), "GIT_CEILING_DIRECTORIES="+physicalCeiling+root; got != want {
+	if got, want := gitexec.Ceiling(root), "GIT_CEILING_DIRECTORIES="+gitexec.PhysicalCeiling+root; got != want {
 		t.Errorf("ceiling of the root: %q, want %q", got, want)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
-		if out, err := rt.runGitIn(ctx, root, gitCall{}, "rev-parse", "--git-dir"); err == nil || !strings.Contains(err.Error(), "not a git repository") {
-			t.Errorf("git started in the root: %q, %v; want \"not a git repository\"", out.stdout, err)
+		if out, err := rt.git.RunIn(ctx, root, gitexec.Call{}, "rev-parse", "--git-dir"); err == nil || !strings.Contains(err.Error(), "not a git repository") {
+			t.Errorf("git started in the root: %q, %v; want \"not a git repository\"", out.Stdout, err)
 		}
 	}
 }
@@ -404,11 +351,11 @@ func TestGitTreatsTheRepositoryAsItsDiscoveryDid(t *testing.T) {
 	rt := requireGit(t)
 	store, repo := charRepoWithDocs(t, rt, "a", "b", "c")
 	ask := func(dir string, question string) string {
-		out, err := rt.runGitIn(ctx, dir, gitCall{}, "rev-parse", question)
+		out, err := rt.git.RunIn(ctx, dir, gitexec.Call{}, "rev-parse", question)
 		if err != nil {
 			t.Fatalf("rev-parse %s in %s: %v", question, dir, err)
 		}
-		return strings.TrimSpace(out.stdout)
+		return strings.TrimSpace(out.Stdout)
 	}
 	if bare, inside := ask(repo, "--is-bare-repository"), ask(repo, "--is-inside-work-tree"); bare != "true" || inside != "false" {
 		t.Fatalf("git on a repository of `ledgerdb init`: bare %s, inside a work tree %s; want true, false", bare, inside)
@@ -459,34 +406,6 @@ func TestGitTreatsTheRepositoryAsItsDiscoveryDid(t *testing.T) {
 	charEqualStrings(t, "files gc leaves in objects/pack", kinds(repo), kinds(twin))
 }
 
-// TestRunGitReportsTheContextThatEndedIt checks that a git process the
-// context killed is reported as the context's error behind the label of the
-// command, not as "signal: killed": callers and the CLI tell a cancelled
-// operation from a failed one by it. Only maintenance used to.
-func TestRunGitReportsTheContextThatEndedIt(t *testing.T) {
-	t.Parallel()
-	rt, _ := fakeGit(t, "exec sleep 30")
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	_, err := rt.runGitIn(ctx, t.TempDir(), gitCall{label: "git gc"}, "gc", "--quiet")
-	if !errors.Is(err, context.DeadlineExceeded) || err.Error() != "git gc: context deadline exceeded" {
-		t.Fatalf("git ended by its context: %v; want \"git gc: context deadline exceeded\"", err)
-	}
-	if elapsed := time.Since(started); elapsed > 20*time.Second {
-		t.Fatalf("the runner waited %v for a git its context had ended", elapsed)
-	}
-
-	// A git that fails on its own is reported with what it wrote, and its
-	// exit status stays in the chain.
-	rt, _ = fakeGit(t, "echo 'fatal: not today' >&2; exit 3")
-	_, err = rt.runGit(context.Background(), gitCall{}, "version")
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || err.Error() != "git version: exit status 3: fatal: not today" {
-		t.Fatalf("git that failed: %v", err)
-	}
-}
-
 // TestGitErrorsKeepTheWordsOfEachCall pins the error text of every call that
 // starts git, for a git that fails and for a git that never starts: one
 // runner starts them all, and each must still say what it always said.
@@ -524,9 +443,11 @@ func TestGitErrorsKeepTheWordsOfEachCall(t *testing.T) {
 				_, err := store.commitTree(ctx, plumbing.ZeroHash, nil, "01TX", ledgerCommit(time.Now()), 0)
 				return err
 			}},
-			{"git push" + whole, func() error { return rt.pushWithSystemGit(ctx, repo, mainPushRefSpec) }},
-			{"git fetch" + whole, func() error { return rt.fetchWithSystemGit(ctx, repo) }},
-			{"git clone" + whole, func() error { return rt.cloneWithSystemGit(ctx, "file:///nowhere.git", filepath.Join(out, "clone")) }},
+			{"git push" + whole, func() error { return rt.origin.PushWithSystemGit(ctx, repo, remote.MainPushRefSpec) }},
+			{"git fetch" + whole, func() error { return rt.origin.FetchWithSystemGit(ctx, repo) }},
+			{"git clone" + whole, func() error {
+				return rt.origin.CloneWithSystemGit(ctx, "file:///nowhere.git", filepath.Join(out, "clone"))
+			}},
 			{"git version" + whole, func() error { _, err := rt.detectGitVersion(ctx); return err }},
 			{"fetch from bundle" + whole, func() error {
 				// A git that verifies the bundle and fails to fetch from it.
@@ -572,9 +493,11 @@ func TestGitErrorsKeepTheWordsOfEachCall(t *testing.T) {
 		cancel()
 		dir := t.TempDir()
 		for name, call := range map[string]func() error{
-			"push":  func() error { return rt.pushWithSystemGit(ended, dir, mainPushRefSpec) },
-			"fetch": func() error { return rt.fetchWithSystemGit(ended, dir) },
-			"clone": func() error { return rt.cloneWithSystemGit(ended, "file:///nowhere.git", filepath.Join(dir, "clone")) },
+			"push":  func() error { return rt.origin.PushWithSystemGit(ended, dir, remote.MainPushRefSpec) },
+			"fetch": func() error { return rt.origin.FetchWithSystemGit(ended, dir) },
+			"clone": func() error {
+				return rt.origin.CloneWithSystemGit(ended, "file:///nowhere.git", filepath.Join(dir, "clone"))
+			},
 		} {
 			if err := call(); err != context.Canceled {
 				t.Errorf("%s through git with a context that has ended: %v; want context.Canceled itself", name, err)
@@ -584,48 +507,4 @@ func TestGitErrorsKeepTheWordsOfEachCall(t *testing.T) {
 			t.Fatalf("git was started although the context had ended: %v", err)
 		}
 	})
-}
-
-// TestRunnerDoesNotWaitForWhatGitLeftBehind runs a git that starts a process
-// of its own, which stays behind with the output of git still open, as a
-// credential or ssh helper does, and as the children of a git that was
-// killed do. The runner read that output until its last writer closed it:
-// a git that had exited, or that the context had killed, held the call for
-// as long as the process it left lived. It now stops reading a moment
-// after git is gone: a git that exited well is a success with what it
-// wrote, and one the context ended fails with the error of the context.
-func TestRunnerDoesNotWaitForWhatGitLeftBehind(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-
-	left, _ := fakeGit(t, "sleep 60 &\necho written before git left")
-	left.git.waitDelay = 200 * time.Millisecond
-	started := time.Now()
-	out, err := left.runGit(ctx, gitCall{}, "version")
-	if err != nil || strings.TrimSpace(out.stdout) != "written before git left" {
-		t.Fatalf("a git that exited well and left a process behind: %q, %v", out.stdout, err)
-	}
-	if elapsed := time.Since(started); elapsed > 15*time.Second {
-		t.Fatalf("the runner waited %v for a process git left behind", elapsed)
-	}
-
-	killed, _ := fakeGit(t, "sleep 60 &\nsleep 60")
-	killed.git.waitDelay = 200 * time.Millisecond
-	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer cancel()
-	started = time.Now()
-	_, err = killed.runGit(short, gitCall{}, "version")
-	if !errors.Is(err, context.DeadlineExceeded) || err.Error() != "git version: context deadline exceeded" {
-		t.Fatalf("a git the context ended: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > 15*time.Second {
-		t.Fatalf("the runner waited %v for the children of a git it had killed", elapsed)
-	}
-
-	// A git that leaves nothing behind is not held by the delay.
-	plain, _ := fakeGit(t, "echo plain")
-	plain.git.waitDelay = time.Hour
-	if out, err := plain.runGit(ctx, gitCall{}, "version"); err != nil || strings.TrimSpace(out.stdout) != "plain" {
-		t.Fatalf("a plain git: %q, %v", out.stdout, err)
-	}
 }

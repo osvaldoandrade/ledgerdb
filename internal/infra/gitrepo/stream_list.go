@@ -67,7 +67,7 @@ func (s *Store) ListDocStreams(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read collection tree %s: %w", entry.Name, err)
 		}
-		if streams, err = collectDocStreams(ctx, collection, path.Join(domain.DocumentsRoot, entry.Name), streams); err != nil {
+		if streams, err = collectDocStreams(ctx, collection, path.Join(domain.DocumentsRoot, entry.Name), 1, streams); err != nil {
 			return nil, err
 		}
 	}
@@ -76,9 +76,14 @@ func (s *Store) ListDocStreams(ctx context.Context) ([]string, error) {
 }
 
 // collectDocStreams appends to streams the path of every stream below tree,
-// which sits at dir: each directory whose name starts with DOC_, without
-// looking inside it, and recursively the streams of every other directory.
+// which sits at dir, depth directories below documents/: each directory the
+// domain takes for a stream there (domain.IsStreamDir: a name that starts
+// with DOC_ below a collection), without looking inside it, and recursively
+// the streams of every other directory.
 //
+// Requires: depth is at least 1: tree is a collection or a directory below
+// one. The collections themselves, right under documents/, are the
+// caller's.
 // Errors: ctx.Err() itself, checked before each entry; "read stream tree
 // <path>: <cause>" for a directory that cannot be read. Each comes with a nil
 // list.
@@ -86,7 +91,7 @@ func (s *Store) ListDocStreams(ctx context.Context) ([]string, error) {
 // Time: O(t) | Space: O(s + w), where t is the number of entries below tree
 // down to its streams, s the number of streams and w the size of the largest
 // tree read.
-func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, streams []string) ([]string, error) {
+func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, depth int, streams []string) ([]string, error) {
 	for _, entry := range tree.Entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -95,7 +100,7 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, strea
 			continue
 		}
 		fullPath := path.Join(dir, entry.Name)
-		if strings.HasPrefix(entry.Name, domain.StreamDirPrefix) {
+		if domain.IsStreamDir(entry.Name, depth) {
 			streams = append(streams, fullPath)
 			continue
 		}
@@ -103,7 +108,7 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, strea
 		if err != nil {
 			return nil, fmt.Errorf("read stream tree %s: %w", fullPath, err)
 		}
-		if streams, err = collectDocStreams(ctx, child, fullPath, streams); err != nil {
+		if streams, err = collectDocStreams(ctx, child, fullPath, depth+1, streams); err != nil {
 			return nil, err
 		}
 	}
@@ -184,7 +189,7 @@ func (s *Store) ScanStreams(ctx context.Context, opts integrityapp.ScanOptions, 
 		result.Since, scan.full = base.Hash.String(), false
 	}
 
-	if err := scan.descend(level, domain.DocumentsRoot); err != nil {
+	if err := scan.descend(level, domain.DocumentsRoot, 0); err != nil {
 		return integrityapp.ScanResult{}, err
 	}
 	return result, nil
@@ -252,18 +257,20 @@ type streamScan struct {
 }
 
 // descend hands fn every stream below the documents/ subtree of level, at
-// dir, and recurses into the other directories; without full, an entry whose
-// documents/ side (and, with state, state/ side) is unchanged since the base
-// is skipped whole.
+// dir, depth directories below documents/, and recurses into the other
+// directories; without full, an entry whose documents/ side (and, with
+// state, state/ side) is unchanged since the base is skipped whole.
 //
-// Guarantees: entries right under documents/ are collections, whatever their
-// name (as in ListDocStreams); below them a directory whose name starts with
-// DOC_ is a stream; nothing is done when the documents/ side is absent.
+// Guarantees: which directory is a stream is the domain's to say
+// (domain.IsStreamDir): entries right under documents/ (depth 0) are
+// collections, whatever their name (as in ListDocStreams); below them a
+// directory whose name starts with DOC_ is a stream; nothing is done when
+// the documents/ side is absent.
 // Errors: ctx.Err() itself, checked before each entry; readStream's,
 // nextLevel's and fn's, as they are.
 //
 // Time: O(t + b) | Space: O(depth·w + B), as ScanStreams, below dir.
-func (sc *streamScan) descend(level scanLevel, dir string) error {
+func (sc *streamScan) descend(level scanLevel, dir string, depth int) error {
 	if level.doc == nil {
 		return nil
 	}
@@ -284,9 +291,7 @@ func (sc *streamScan) descend(level scanLevel, dir string) error {
 		}
 
 		fullPath := path.Join(dir, entry.Name)
-		// Entries right under documents/ are collections, whatever their
-		// name (as in ListDocStreams); below them DOC_* directories are streams.
-		if dir != domain.DocumentsRoot && strings.HasPrefix(entry.Name, domain.StreamDirPrefix) {
+		if domain.IsStreamDir(entry.Name, depth) {
 			data, err := sc.readStream(level, entry, stateEntry, fullPath)
 			if err != nil {
 				return err
@@ -301,7 +306,7 @@ func (sc *streamScan) descend(level scanLevel, dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := sc.descend(next, fullPath); err != nil {
+		if err := sc.descend(next, fullPath, depth+1); err != nil {
 			return err
 		}
 	}

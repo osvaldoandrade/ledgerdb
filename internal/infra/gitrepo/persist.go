@@ -14,8 +14,8 @@ import (
 // persistConfig returns how a write of the configuration of a repository is
 // made durable at durability: db.yaml as `init` and `migrate apply` write
 // it, schema.json and indexes.json at every level, and policy.json under
-// full. It is the protocol of a document write at the same level
-// (durability.go), with the same primitives.
+// full. It is the protocol of a document write at the same level (package
+// objstore), with the same primitives.
 //
 // Requires: durability was parsed (domain.ParseDurability).
 // Guarantees, by level, for the files of one call of the store:
@@ -45,9 +45,9 @@ func (rt *Runtime) persistConfig(durability domain.Durability) platform.Persist 
 	case domain.DurabilityRelaxed:
 		return platform.Persist{}
 	case domain.DurabilityOrdered:
-		return platform.Persist{File: rt.durability.writeout, Barrier: rt.durability.barrier}
+		return platform.Persist{File: rt.durability.Writeout, Barrier: rt.durability.Barrier}
 	}
-	return platform.Persist{File: rt.durability.writeout, Barrier: rt.durability.barrier, Dir: rt.durability.fullDir}
+	return platform.Persist{File: rt.durability.Writeout, Barrier: rt.durability.Barrier, Dir: rt.durability.FullDir}
 }
 
 // persistFile returns how the files that always were a new file renamed
@@ -65,7 +65,7 @@ func (rt *Runtime) persistConfig(durability domain.Durability) platform.Persist 
 func (rt *Runtime) persistFile(dir bool) platform.Persist {
 	persist := platform.Persist{File: rt.flushFile}
 	if dir {
-		flush := rt.durability.fullDir
+		flush := rt.durability.FullDir
 		persist.Dir = func(dir string) error {
 			_ = flush(dir)
 			return nil

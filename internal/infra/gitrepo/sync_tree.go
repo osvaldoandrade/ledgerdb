@@ -2,7 +2,6 @@ package gitrepo
 
 import (
 	"fmt"
-	"io"
 	"path"
 	"slices"
 	"strings"
@@ -104,6 +103,14 @@ func (r *treeReader) keep(hash plumbing.Hash, tree *object.Tree) {
 // Why not a binary search: git sorts a directory's name as if it ended in
 // "/", so the position of a name depends on its mode, and a tree another
 // tool wrote may not be sorted at all; a scan needs no order.
+// Why not childEntry, the lookup of the scans: that one asks go-git, which
+// searches a sorted tree and stops early in one that is not, so it misses
+// an entry out of its place; and it allocates for each lookup, where a
+// replay looks each path of each commit up once, in trees it read for
+// that. A sync reads trees origin made, with whatever tool, and must find
+// every entry they hold. TestTreeReaderFindsEntriesWhateverTheOrder pins
+// both: the first of two entries of one name, and an entry after a greater
+// one.
 //
 // Time: O(n) | Space: O(1), where n is the number of entries of the tree.
 func findEntry(tree *object.Tree, name string) (object.TreeEntry, bool) {
@@ -192,7 +199,8 @@ func (r *treeReader) version(root plumbing.Hash, paths [2]string, n int) (unitVe
 // when there is no file there: nothing, or a directory.
 //
 // Errors: those of entry; "read <path>: ..." wrapping go-git's error when
-// the blob cannot be read.
+// the blob cannot be read, or holds fewer bytes than it declares
+// (blobBytes, the one read of a blob's content).
 //
 // Time: O(s + b) | Space: O(b), where s is the entries of the directories
 // along p and b the size of the blob.
@@ -205,12 +213,7 @@ func (r *treeReader) file(root plumbing.Hash, p string) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, fmt.Errorf("read %s: %w", p, err)
 	}
-	reader, err := blob.Reader()
-	if err != nil {
-		return nil, false, fmt.Errorf("read %s: %w", p, err)
-	}
-	defer func() { _ = reader.Close() }()
-	data, err := io.ReadAll(reader)
+	data, err := blobBytes(blob)
 	if err != nil {
 		return nil, false, fmt.Errorf("read %s: %w", p, err)
 	}

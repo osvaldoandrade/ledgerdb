@@ -15,6 +15,8 @@ import (
 	formatcfg "github.com/go-git/go-git/v5/plumbing/format/config"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/maint"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // The refs the doctor reads, and the bound of its history walk.
@@ -62,7 +64,7 @@ func (rt *Runtime) NewInspector(repoPath string) *Inspector {
 // Guarantees: every problem but a git directory that cannot be read is a
 // fact, not an error: a broken main ref, an invalid db.yaml, an unreadable
 // config or maintenance record.
-// Errors: ctx.Err() itself; requireGitDir's; objectStats' and
+// Errors: ctx.Err() itself; requireGitDir's; maint.ObjectStats' and
 // findLockFiles'.
 // Concurrency: see Inspector.
 //
@@ -81,14 +83,14 @@ func (i *Inspector) Inspect(ctx context.Context) (doctorapp.RepoFacts, error) {
 	facts := doctorapp.RepoFacts{GitDir: gitDir}
 	facts.Main = i.store.rt.inspectMainRef(repoPath, gitDir)
 	facts.Manifest = inspectManifest(repoPath)
-	if facts.Objects, err = objectStats(ctx, gitDir); err != nil {
+	if facts.Objects, err = maint.ObjectStats(ctx, gitDir); err != nil {
 		return doctorapp.RepoFacts{}, err
 	}
 	if facts.LockFiles, err = findLockFiles(gitDir); err != nil {
 		return doctorapp.RepoFacts{}, err
 	}
 	facts.GCAuto = readGCAuto(gitDir)
-	record, ok, err := readRecord(gitDir)
+	record, ok, err := maint.ReadRecord(gitDir)
 	switch {
 	case err != nil:
 		facts.MaintenanceError = err.Error()
@@ -124,7 +126,7 @@ func (i *Inspector) DetectFormat(ctx context.Context) (doctorapp.FormatFacts, er
 // Guarantees: TrackingRef is always set; Present is false, without error,
 // when the tracking ref does not exist, and LocalMissing is set when main
 // does not.
-// Errors: requireGitDir's; readRefValue's, for the tracking ref;
+// Errors: requireGitDir's; objstore.ReadRef's, for the tracking ref;
 // AheadBehind's, among them one that wraps context.DeadlineExceeded when the
 // walk outlasts remoteCompareTimeout. Each comes with the facts gathered so
 // far.
@@ -138,7 +140,7 @@ func (i *Inspector) Remote(ctx context.Context, mainHash string) (doctorapp.Remo
 	if err != nil {
 		return facts, err
 	}
-	remote, err := readRefValue(gitDir, doctorTrackingRef)
+	remote, err := objstore.ReadRef(gitDir, doctorTrackingRef)
 	if err != nil {
 		return facts, err
 	}
@@ -245,13 +247,13 @@ func (i *Inspector) CommitsBehind(ctx context.Context, ancestor, head string, li
 // Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
 // loose ref.
 func (rt *Runtime) inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
-	// readRefValue treats an empty loose ref as absent, but for git an empty
-	// refs/heads/main is a broken ref: the symptom of a torn ref write.
+	// objstore.ReadRef treats an empty loose ref as absent, but for git an
+	// empty refs/heads/main is a broken ref: the symptom of a torn ref write.
 	loosePath := filepath.Join(gitDir, filepath.FromSlash(doctorMainRef.String()))
 	if data, err := os.ReadFile(loosePath); err == nil && strings.TrimSpace(string(data)) == "" {
 		return doctorapp.MainFacts{Error: "the loose ref file is empty (torn ref write?)"}
 	}
-	hash, err := readRefValue(gitDir, doctorMainRef)
+	hash, err := objstore.ReadRef(gitDir, doctorMainRef)
 	if err != nil {
 		return doctorapp.MainFacts{Error: err.Error()}
 	}

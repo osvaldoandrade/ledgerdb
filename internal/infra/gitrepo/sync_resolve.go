@@ -16,7 +16,7 @@ import (
 // its state entry on top of the tip, in a commit "ledgerdb tx <tx id>".
 //
 // Guarantees: the files are the ones PutTx writes for the same write
-// (Store.writeTxBlobs, the one place that knows the layout of a stream):
+// (writeTxBlobs, the one place that knows the layout of a stream):
 // under write.StreamPath, the tx file in tx/ (<unixnano>_<op>.txpb in
 // append mode, current.txpb in amend mode) and HEAD naming it; under
 // write.StatePath, tx/current.txpb and HEAD naming that. The tip moves to
@@ -28,7 +28,7 @@ import (
 // directories along the paths of the document and x the size of the
 // transaction.
 func (in *integration) WriteTx(ctx context.Context, write chain.TxWrite) error {
-	edits, err := in.store.writeTxBlobs(&in.wrote, write)
+	edits, err := writeTxBlobs(&in.wrote, write)
 	if err != nil {
 		return err
 	}

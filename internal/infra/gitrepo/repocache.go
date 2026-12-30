@@ -19,8 +19,24 @@ import (
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
 )
+
+// gitDirOf returns the directory that holds refs/ and objects/ for repo.
+//
+// Errors: "ref update requires filesystem storage" (no sentinel) when repo
+// is not stored in the operating system's filesystem.
+// Requires: the caller holds the handle of repo.
+//
+// Time: O(1) | Space: O(1).
+func gitDirOf(repo *git.Repository) (string, error) {
+	fsStorage, ok := fsStorageOf(repo)
+	if !ok {
+		return "", errors.New("ref update requires filesystem storage")
+	}
+	return fsStorage.Filesystem().Root(), nil
+}
 
 // repoHandle is a go-git repository bound to one path, shared by every
 // store, maintainer and inspector of a runtime bound to that path.
@@ -67,8 +83,8 @@ type repoHandle struct {
 // its last operation (refreshPacks), and again, whatever the directory
 // says, when a lookup misses.
 // Errors: "open git repo: empty path" for a blank path; "open git repo: ..."
-// wrapping git.ErrRepositoryNotExists when repoPath holds no repository,
-// and the cause otherwise (see openStableRepo). On error nothing is held.
+// wrapping git.ErrRepositoryNotExists when repoPath holds no repository, and
+// the cause otherwise (see objstore.OpenStableRepo). On error nothing is held.
 // Concurrency: takes the cache lock of rt for a map lookup, then the
 // handle's mutex until release: the operations of one runtime on one path
 // run one at a time. With the uncached hook every call gets a handle of its
@@ -84,9 +100,9 @@ func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error)
 	}
 
 	if rt.hooks.uncached {
-		repo, err := openStableRepo(key)
+		repo, err := objstore.OpenStableRepo(key)
 		if err != nil {
-			// openStableRepo already says "open git repo".
+			// objstore.OpenStableRepo already says "open git repo".
 			return nil, nil, err
 		}
 		// Same storage stack as cached handles, so tests that emulate
@@ -113,10 +129,10 @@ func (rt *Runtime) acquireRepo(repoPath string) (*git.Repository, func(), error)
 	}
 
 	if handle.repo == nil {
-		// openStableRepo, not git.PlainOpen: a reindex racing a writer's
-		// temp files in objects/pack must not leave the long-lived handle
-		// with an empty pack index.
-		repo, err := openStableRepo(key)
+		// objstore.OpenStableRepo, not git.PlainOpen: a reindex racing a
+		// writer's temp files in objects/pack must not leave the long-lived
+		// handle with an empty pack index.
+		repo, err := objstore.OpenStableRepo(key)
 		if err != nil {
 			release()
 			return nil, nil, err
@@ -189,18 +205,19 @@ func osObjectsDir(fs billy.Filesystem) (string, bool) {
 	return dir, true
 }
 
-// isOSFilesystem reports whether fs reads the operating system's filesystem
-// at fs.Root(): osfs (bound or chrooted), possibly wrapped by stableDirFS.
+// isOSFilesystem reports whether fs reads the operating system's filesystem at
+// fs.Root(): osfs (bound or chrooted), possibly wrapped by
+// objstore.StableDirFS.
 //
-// Why it unwraps: go-billy and openStableRepo stack wrappers that keep the
-// root; any other filesystem may map paths elsewhere, so the direct reader
-// must not trust its root.
+// Why it unwraps: go-billy and objstore.OpenStableRepo stack wrappers that
+// keep the root; any other filesystem may map paths elsewhere, so the direct
+// reader must not trust its root.
 //
 // Time: O(w) | Space: O(1), where w is the number of wrappers around fs.
 func isOSFilesystem(fs billy.Basic) bool {
 	for {
 		switch v := fs.(type) {
-		case stableDirFS:
+		case objstore.StableDirFS:
 			fs = v.Filesystem
 		case *chroot.ChrootHelper:
 			fs = v.Underlying()

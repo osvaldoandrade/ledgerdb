@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // doctorTestCommits writes count single-document commits through store, into
@@ -178,7 +179,7 @@ func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 	if err != nil || remote.Present {
 		t.Fatalf("no tracking ref expected, got %+v err=%v", remote, err)
 	}
-	if err := testRuntime.updateRefCAS(repoDir, refUpdate{Name: doctorTrackingRef, Expected: plumbing.ZeroHash, Next: plumbing.NewHash(commits[0])}); err != nil {
+	if err := objstore.UpdateRef(repoDir, objstore.RefUpdate{Name: doctorTrackingRef, Expected: plumbing.ZeroHash, Next: plumbing.NewHash(commits[0])}, testRuntime.durability); err != nil {
 		t.Fatalf("set tracking ref: %v", err)
 	}
 	remote, err = inspector.Remote(ctx, commits[2])

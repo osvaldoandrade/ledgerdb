@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // TestRefFlushFailureIsReportedAsCommittedNotLost fails the device flush
@@ -33,7 +34,7 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 			if err := store.Init(ctx); err != nil {
 				t.Fatal(err)
 			}
-			rt.durability.fullDir = func(string) error { return flushFailed }
+			rt.durability.FullDir = func(string) error { return flushFailed }
 
 			tx := putTxDoc("a", 1)
 			write := buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
@@ -48,7 +49,7 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 				return
 			}
 			const prefix = "update main ref: write committed, durability unknown: the ref moved but its flush to disk failed: flush "
-			if !errors.Is(err, errDurabilityUnknown) || !errors.Is(err, flushFailed) || !strings.HasPrefix(err.Error(), prefix) {
+			if !errors.Is(err, objstore.ErrDurabilityUnknown) || !errors.Is(err, flushFailed) || !strings.HasPrefix(err.Error(), prefix) {
 				t.Fatalf("PutTx whose final flush failed: %v; want errDurabilityUnknown wrapping the cause, %q...", err, prefix)
 			}
 			if errors.Is(err, domain.ErrRefChanged) || errors.Is(err, domain.ErrHeadChanged) {
@@ -60,8 +61,8 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 				t.Fatalf("the same write again: %v; want domain.ErrHeadChanged", err)
 			}
 			// A ref moved outside a write reports it the same way.
-			err = rt.updateRefCAS(repo, refUpdate{Name: "refs/ledgerdb/verified", Next: hashOf(1)})
-			if got, readErr := readRefValue(repo, "refs/ledgerdb/verified"); !errors.Is(err, errDurabilityUnknown) || readErr != nil || got != hashOf(1) {
+			err = objstore.UpdateRef(repo, objstore.RefUpdate{Name: "refs/ledgerdb/verified", Next: hashOf(1)}, rt.durability)
+			if got, readErr := objstore.ReadRef(repo, "refs/ledgerdb/verified"); !errors.Is(err, objstore.ErrDurabilityUnknown) || readErr != nil || got != hashOf(1) {
 				t.Fatalf("updateRefCAS whose final flush failed: %v, ref %s (%v); want errDurabilityUnknown and the ref moved", err, got, readErr)
 			}
 		})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,6 +20,7 @@ import (
 	"github.com/go-git/go-git/v5/storage/memory"
 	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -168,7 +170,7 @@ func TestSyncAmendOursKeepsWhatOnlyOriginChanged(t *testing.T) {
 	})
 	t.Run("with neither, every document is a change, as before", func(t *testing.T) {
 		_, a, _ := setup(t)
-		for _, rel := range []string{"logs/refs/heads/main", remoteMainRefName} {
+		for _, rel := range []string{"logs/refs/heads/main", domain.RemoteMainRef} {
 			if err := os.Remove(filepath.Join(a.repoPath, filepath.FromSlash(rel))); err != nil {
 				t.Fatal(err)
 			}
@@ -549,39 +551,99 @@ func TestSyncFlushesThroughTheRuntimeAsItsDurabilitySays(t *testing.T) {
 	}
 }
 
-// TestFetchLockEndsWithItsContext checks the lock that puts the fetches of
-// one repository in line: a fetch that waits behind another one returns the
-// error of its context when that ends, instead of waiting for a transfer
-// nobody can interrupt; the lock is per repository, and free again once its
-// holder released it.
-func TestFetchLockEndsWithItsContext(t *testing.T) {
+// TestTreeReaderFindsEntriesWhateverTheOrder pins the lookup of an entry by
+// name a sync reads trees with (findEntry), for the two trees a lookup that
+// counts on git's order would read differently: one that names an entry
+// twice, of which the first is the entry, and one whose entries are out of
+// order, in which an entry after a greater name is still found. Origin's
+// trees are whatever the tool that pushed them wrote, and a document a sync
+// did not find is one it would take for deleted. The lookup of the scans
+// (childEntry) asks go-git, which stops early in a tree that is not sorted:
+// the two are not one helper, and this is what keeps them apart.
+func TestTreeReaderFindsEntriesWhateverTheOrder(t *testing.T) {
 	t.Parallel()
-	rt := newTestRuntime(t)
-	ctx := context.Background()
-	release, err := rt.lockFetch(ctx, "/repos/a")
+	s := memory.NewStorage()
+	first, second, other := blobFor(t, s, "first"), blobFor(t, s, "second"), blobFor(t, s, "other")
+	// go-git encodes no tree that is out of order, so the object is written
+	// as git stores it: "<mode> <name>", a zero byte and the 20 bytes of the
+	// id, one entry after the other.
+	var raw []byte
+	for _, entry := range []struct {
+		name string
+		hash plumbing.Hash
+	}{{"b", first}, {"a", other}, {"b", second}} {
+		raw = append(append(append(raw, "100644 "+entry.name...), 0), entry.hash[:]...)
+	}
+	obj := s.NewEncodedObject()
+	obj.SetType(plumbing.TreeObject)
+	w, err := obj.Writer()
 	if err != nil {
 		t.Fatal(err)
 	}
-	waiting, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	if _, err := rt.lockFetch(waiting, "/repos/a"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("a fetch waiting behind another one: %v; want the error of its context", err)
+	if _, err := w.Write(raw); err != nil {
+		t.Fatal(err)
 	}
-	if waited := time.Since(started); waited > 5*time.Second {
-		t.Fatalf("the waiting fetch returned after %v", waited)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
-	other, err := rt.lockFetch(ctx, "/repos/b")
+	root, err := s.SetEncodedObject(obj)
 	if err != nil {
-		t.Fatalf("the lock of another repository: %v", err)
+		t.Fatal(err)
 	}
-	other()
-	release()
-	again, err := rt.lockFetch(ctx, "/repos/a")
+	r := newTreeReader(s)
+	if entry, ok, err := r.entry(root, "b"); err != nil || !ok || entry.Hash != first {
+		t.Fatalf("the entry of a name the tree holds twice: %s, found %v, %v; want the first, %s", entry.Hash, ok, err, first)
+	}
+	if entry, ok, err := r.entry(root, "a"); err != nil || !ok || entry.Hash != other {
+		t.Fatalf("an entry after a greater name: %s, found %v, %v; want %s", entry.Hash, ok, err, other)
+	}
+	if _, ok, err := r.entry(root, "c"); err != nil || ok {
+		t.Fatalf("a name the tree does not hold: found %v, %v", ok, err)
+	}
+}
+
+// TestTreeReaderRefusesABlobShorterThanItDeclares checks that the reader of
+// an integration reads a file as every other read of the adapter reads a
+// blob (blobBytes): whole, or not at all. A blob that holds fewer bytes than
+// it declares, a loose object a crash cut short, is an error that names the
+// path, where the reader used to hand back the bytes that were there, and a
+// sync went on with half a transaction.
+func TestTreeReaderRefusesABlobShorterThanItDeclares(t *testing.T) {
+	t.Parallel()
+	s := memory.NewStorage()
+	obj := s.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	w, err := obj.Writer()
 	if err != nil {
-		t.Fatalf("the lock once released: %v", err)
+		t.Fatal(err)
 	}
-	again()
+	if _, err := w.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	obj.SetSize(10)
+	short, err := s.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole := blobFor(t, s, "abc")
+	root, err := objstore.WriteTree(s, &object.Tree{Entries: []object.TreeEntry{
+		{Name: "short", Mode: filemode.Regular, Hash: short},
+		{Name: "whole", Mode: filemode.Regular, Hash: whole},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTreeReader(s)
+	if data, ok, err := r.file(root, "whole"); err != nil || !ok || string(data) != "abc" {
+		t.Fatalf("a whole blob: %q, found %v, %v", data, ok, err)
+	}
+	data, _, err := r.file(root, "short")
+	if !errors.Is(err, io.ErrUnexpectedEOF) || err.Error() != "read short: unexpected EOF" {
+		t.Fatalf("a blob of 3 bytes that declares 10: %q, %v; want \"read short: unexpected EOF\"", data, err)
+	}
 }
 
 // TestTreeReaderCacheIsBounded checks that the reader of an integration
@@ -599,7 +661,7 @@ func TestTreeReaderCacheIsBounded(t *testing.T) {
 		for i := range entries {
 			entries[i] = object.TreeEntry{Name: fmt.Sprintf("%s-%06d", seed, i), Mode: filemode.Regular, Hash: blob}
 		}
-		hash, err := writeTree(s, &object.Tree{Entries: entries})
+		hash, err := objstore.WriteTree(s, &object.Tree{Entries: entries})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -730,47 +792,16 @@ func TestPushRecordsWhatOriginHasWhenItAlreadyHadIt(t *testing.T) {
 	pushed := syncTestMain(t, a.repoPath)
 	// The tracking ref falls behind what origin has, as when another
 	// process published the same commit.
-	gitDir := resolveGitDir(a.repoPath)
-	if err := rt.updateRefCAS(gitDir, refUpdate{Name: plumbing.ReferenceName(remoteMainRefName), Expected: pushed, Next: seed, NoSync: true}); err != nil {
+	gitDir := objstore.ResolveGitDir(a.repoPath)
+	if err := objstore.UpdateRef(gitDir, objstore.RefUpdate{Name: plumbing.ReferenceName(domain.RemoteMainRef), Expected: pushed, Next: seed, NoSync: true}, rt.durability); err != nil {
 		t.Fatal(err)
 	}
-	outcome, err := rt.pushMain(ctx, a.repoPath, pushed, plumbing.ZeroHash)
-	if err != nil || !outcome.upToDate {
+	outcome, err := rt.origin.PushMain(ctx, a.repoPath, pushed, plumbing.ZeroHash)
+	if err != nil || !outcome.UpToDate {
 		t.Fatalf("push of a commit origin has = %+v, %v", outcome, err)
 	}
-	if got := syncTestRef(t, a.repoPath, remoteMainRefName); got != pushed {
+	if got := syncTestRef(t, a.repoPath, domain.RemoteMainRef); got != pushed {
 		t.Fatalf("tracking ref = %s after the push, want %s, which origin has", got, pushed)
-	}
-}
-
-// TestFlushPathKeepsTheTextOfAFailedFlush pins the error of a flush of a
-// sync that fails, whichever primitive of the runtime performed it: the text
-// a failed os.File.Sync always gave here, "sync <file>: sync <file>:
-// <cause>", with the cause still matched; a file that is gone is reported
-// as os.Open reports it, which the callers read as "packed meanwhile".
-func TestFlushPathKeepsTheTextOfAFailedFlush(t *testing.T) {
-	t.Parallel()
-	name := filepath.Join(t.TempDir(), "object")
-	if err := os.WriteFile(name, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cause := errors.New("device gone")
-	want := fmt.Sprintf("sync %s: sync %s: device gone", name, name)
-	for label, flush := range map[string]func(*os.File) error{
-		"a primitive that returns the cause bare":           func(*os.File) error { return cause },
-		"a primitive that words it as os.File.Sync does":    func(f *os.File) error { return &os.PathError{Op: "sync", Path: f.Name(), Err: cause} },
-		"a primitive that wraps what os.File.Sync returned": func(f *os.File) error { return fmt.Errorf("%w", &os.PathError{Op: "sync", Path: f.Name(), Err: cause}) },
-	} {
-		if err := flushPath(name, flush); err == nil || err.Error() != want || !errors.Is(err, cause) {
-			t.Errorf("%s: %v; want %q, matching its cause", label, err, want)
-		}
-	}
-	flushed := 0
-	if err := flushPath(name, func(*os.File) error { flushed++; return nil }); err != nil || flushed != 1 {
-		t.Fatalf("a flush that succeeds: %v after %d call(s)", err, flushed)
-	}
-	if err := flushPath(name+".gone", func(*os.File) error { flushed++; return nil }); !errors.Is(err, os.ErrNotExist) || flushed != 1 {
-		t.Fatalf("a file that is gone: %v after %d call(s); want os.ErrNotExist and no flush", err, flushed)
 	}
 }
 
@@ -794,8 +825,8 @@ func TestSyncStopsBeforeMainWhenAReplayedObjectCannotBeFlushed(t *testing.T) {
 
 	failing := newTestRuntime(t)
 	broken := errors.New("device gone")
-	writeout := failing.durability.writeout
-	failing.durability.writeout = func(f *os.File) error {
+	writeout := failing.durability.Writeout
+	failing.durability.Writeout = func(f *os.File) error {
 		if strings.Contains(filepath.ToSlash(f.Name()), "/objects/") {
 			return broken
 		}

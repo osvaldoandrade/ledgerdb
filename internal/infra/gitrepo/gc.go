@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // checkPruneExpiry asks git whether it reads prune as an expiry date ("now",
@@ -25,7 +27,7 @@ import (
 //
 // Time: O(1) | Space: O(1), plus one run of git config.
 func (rt *Runtime) checkPruneExpiry(ctx context.Context, prune string) error {
-	_, err := rt.runGit(ctx, gitCall{label: "git config"}, "-c", "ledgerdb.prune="+prune,
+	_, err := rt.git.Run(ctx, gitexec.Call{Label: "git config"}, "-c", "ledgerdb.prune="+prune,
 		"config", "--type=expiry-date", "--get", "ledgerdb.prune")
 	var exit *exec.ExitError
 	switch {
@@ -56,9 +58,9 @@ func (rt *Runtime) checkPruneExpiry(ctx context.Context, prune string) error {
 // checked before anything else (checkPruneExpiry).
 // Errors: ctx.Err() itself; checkPruneExpiry's (domain.ErrInvalidPrune);
 // requireRepository's, before any lock file is created; LockRepoExclusive's,
-// domain.ErrRepoBusy itself among them; the handle cache's; runGitIn's
-// "git gc: <cause>: <stderr>", or "git gc: <ctx.Err()>" when ctx ended
-// while git ran.
+// domain.ErrRepoBusy itself among them; the handle cache's;
+// gitexec.Program.RunIn's "git gc: <cause>: <stderr>", or "git gc:
+// <ctx.Err()>" when ctx ended while git ran.
 // Concurrency: while git gc runs, blocks every LedgerDB writer of the
 // repository, in every process, and every operation of the runtime on it.
 //
@@ -77,7 +79,7 @@ func (s *Store) RunGC(ctx context.Context, prune string) error {
 	if _, err := requireRepository(s.repoPath); err != nil {
 		return err
 	}
-	lock, err := LockRepoExclusive(ctx, s.repoPath, s.rt.gcLockTimeout)
+	lock, err := objstore.LockRepoExclusive(ctx, s.repoPath, s.rt.gcLockTimeout)
 	if err != nil {
 		return err
 	}
@@ -97,6 +99,6 @@ func (s *Store) RunGC(ctx context.Context, prune string) error {
 	if prune != "" {
 		args = append(args, "--prune="+prune)
 	}
-	_, err = s.rt.runGitIn(ctx, s.repoPath, gitCall{label: "git gc"}, args...)
+	_, err = s.rt.git.RunIn(ctx, s.repoPath, gitexec.Call{Label: "git gc"}, args...)
 	return err
 }

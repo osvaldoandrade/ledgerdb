@@ -14,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage/memory"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // legacyUpdateTree is the per-file tree rewrite PutTx used before
@@ -23,7 +24,7 @@ import (
 // It returns the id of the new root tree, every rewritten tree on the path
 // written through s; a zero baseHash stands for an empty tree.
 // Errors: "load tree: ..." when baseHash cannot be read; those of
-// legacyUpdateTreeRecursive and writeTree.
+// legacyUpdateTreeRecursive and objstore.WriteTree.
 //
 // Time: O(d·e·log e) | Space: O(d·e), with d and e as in
 // legacyUpdateTreeRecursive.
@@ -44,7 +45,7 @@ func legacyUpdateTree(s storer.EncodedObjectStorer, baseHash plumbing.Hash, file
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
-	return writeTree(s, updatedTree)
+	return objstore.WriteTree(s, updatedTree)
 }
 
 // legacyUpdateTreeRecursive returns tree with the file at parts (one path
@@ -53,7 +54,7 @@ func legacyUpdateTree(s storer.EncodedObjectStorer, baseHash plumbing.Hash, file
 // directory is needed is replaced by the directory.
 //
 // Errors: "load tree <name>: ..." when a subtree cannot be read; those of
-// writeTree.
+// objstore.WriteTree.
 //
 // Time: O(d·e·log e) | Space: O(d·e), where d is len(parts), the depth of
 // the recursion, and e the number of entries of the largest tree on the
@@ -94,7 +95,7 @@ func legacyUpdateTreeRecursive(s storer.EncodedObjectStorer, tree *object.Tree, 
 			return nil, err
 		}
 
-		childHash, err := writeTree(s, updatedChild)
+		childHash, err := objstore.WriteTree(s, updatedChild)
 		if err != nil {
 			return nil, err
 		}
@@ -126,16 +127,16 @@ func legacyApply(t *testing.T, s storer.EncodedObjectStorer, base plumbing.Hash,
 	return hash
 }
 
-// blobFor stores content as a blob through s with writeBlob and returns its
+// blobFor stores content as a blob through s with objstore.WriteBlob and returns its
 // id; it fails the test with t.Fatalf when s refuses it. content is a string
 // in the tables of edits here, and the encoded bytes of a transaction in
 // the synthetic repositories of index_source_stream_test.go: the type
-// parameter takes both, and bytes reach writeBlob without a copy.
+// parameter takes both, and bytes reach objstore.WriteBlob without a copy.
 //
 // Time: O(c) | Space: O(c), where c is len(content).
 func blobFor[T string | []byte](tb testing.TB, s storer.EncodedObjectStorer, content T) plumbing.Hash {
 	tb.Helper()
-	hash, err := writeBlob(s, []byte(content))
+	hash, err := objstore.WriteBlob(s, []byte(content))
 	if err != nil {
 		tb.Fatalf("writeBlob: %v", err)
 	}
@@ -444,7 +445,7 @@ func TestTreeEditorRemovesAndKeepsItsPolicy(t *testing.T) {
 	// A base tree that cannot be read: a write names the directories on the
 	// way, a replay the tree.
 	gone := plumbing.NewHash("1111111111111111111111111111111111111111")
-	broken, err := writeTree(s, &object.Tree{Entries: []object.TreeEntry{{Name: "documents", Mode: filemode.Dir, Hash: gone}}})
+	broken, err := objstore.WriteTree(s, &object.Tree{Entries: []object.TreeEntry{{Name: "documents", Mode: filemode.Dir, Hash: gone}}})
 	if err != nil {
 		t.Fatal(err)
 	}

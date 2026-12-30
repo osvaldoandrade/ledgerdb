@@ -8,14 +8,26 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/remote"
 )
 
 // Runtime is the state one process shares between its git stores,
 // maintainers and inspectors: the cache of repository handles, the switch
-// and the registry of background compaction, the fetch locks, the git
-// binary with its environment and its version, the lock timeouts, the flush
-// primitives of writes and of the small files, and the hooks that only
-// tests set.
+// and the registry of background compaction, the remote side with its
+// fetch locks, the git binary with its environment and its version, the
+// lock timeouts, the flush primitives of writes and of the small files, and
+// the hooks that only tests set.
+//
+// It is whole in this package, and the packages below take their part of
+// it. The git program is a gitexec.Program, which the runtime holds and
+// runs its git through. The remote side is a remote.Origin, which owns the
+// fetch locks and is lent the git program and the flush primitives. The
+// flush primitives are an objstore.Ops, handed to every call of objstore
+// that flushes. What is left is this package's alone, because it hangs on
+// the handles: the cache, the registry of compactions, the timeouts of the
+// repository lock and the hooks.
 //
 // A composition root creates one per process with NewRuntime and makes from
 // it every Store, Maintainer and Inspector, each bound to one repository
@@ -31,18 +43,22 @@ import (
 //
 // Invariants: a runtime comes from NewRuntime, which makes the map of its
 // handles, binds the condition of its compaction registry to the registry's
-// lock and sets its timeouts and flush primitives: in the zero value the
-// first handle cached would panic on a nil map, a wait for the compactions
-// on a condition without a lock, a contended lock would fail at once with
-// ErrRepoBusy, and the first synced write would call a nil flush primitive.
+// lock, sets its timeouts and flush primitives and points its origin at its
+// git and at those primitives: in the zero value the first handle cached
+// would panic on a nil map, a wait for the compactions on a condition
+// without a lock, a contended lock would fail at once with ErrRepoBusy, the
+// first synced write would call a nil flush primitive, and the first fetch
+// or push that needed git would find none. A runtime is not copied: its
+// origin points into it.
 // The map of handles is never nil. A handle, once cached, stays cached for
 // the life of the runtime (invalidateRepo empties it, never removes it).
 // Concurrency: every method may be called from any goroutine. The handle
-// cache, the compaction registry, the fetch locks and the git version have
-// locks of their own, and the switches are atomic. The git program, the
-// timeouts, the flush primitives and the hooks are plain fields: a test
-// sets them before it starts the operations that read them, on a runtime of
-// its own or, on a shared one, restoring them with t.Cleanup.
+// cache, the compaction registry, the origin (its fetch locks) and the git
+// version have locks of their own, and the switches are atomic. The git
+// program, the timeouts, the flush primitives and the hooks are plain
+// fields: a test sets them before it starts the operations that read them,
+// on a runtime of its own or, on a shared one, restoring them with
+// t.Cleanup.
 type Runtime struct {
 	// handles maps the path of a repository, as the stores were given it
 	// (the driver resolved it), to its handle (see repoCacheKey).
@@ -78,15 +94,16 @@ type Runtime struct {
 	// releases it (SetClosePackFilesWhenIdle).
 	closeIdle atomic.Bool
 
-	// fetchLocks maps a repository path, as given, to the *sync.Mutex that
-	// serializes its fetches (lockFetch).
-	fetchLocks sync.Map
+	// origin is the remote side of the runtime (push, fetch, clone): it
+	// starts the git of the runtime, flushes with its primitives and holds
+	// the locks that put the fetches of one repository in line.
+	origin remote.Origin
 
 	// git is the binary every git process of the runtime starts and the
-	// environment it starts from (runGit). The zero value is production's:
-	// "git" from PATH and the environment of this process, read when a
-	// command runs. A test gives its runtime a git of its own.
-	git gitProgram
+	// environment it starts from (gitexec.Program.Run). The zero value is
+	// production's: "git" from PATH and the environment of this process,
+	// read when a command runs. A test gives its runtime a git of its own.
+	git gitexec.Program
 
 	// versionCache holds the first `git version` that succeeded
 	// (detectGitVersion); a failure is not cached.
@@ -105,7 +122,7 @@ type Runtime struct {
 	// durability holds the flush primitives of every write of the runtime:
 	// object batches, compaction and ref updates. Tests replace them to
 	// observe the protocol.
-	durability durabilityOps
+	durability objstore.Ops
 
 	// syncFile flushes one of the small files next to a repository (the
 	// policy of a collection, the maintenance record, a repaired or cloned
@@ -181,10 +198,13 @@ type testHooks struct {
 	// handed to go-git, with the direct reader's error.
 	goGitRetry func()
 	fallback   func(h plumbing.Hash, err error)
-	// beforePush runs between integrate and push in a sync (tests move the
-	// remote there); beforeMainMove runs after a fetch or a sync decided how
-	// to move local main and right before the compare-and-swap (tests land
-	// a concurrent local write there).
+	// beforePush is fired by nothing in production any more: the passes of
+	// a sync are the use case's (internal/app/remote), and the sync the
+	// tests of this package drive (sync_usecase_test.go) calls it between
+	// integrate and push, where tests move the remote. beforeMainMove runs
+	// after a fetch or a sync decided how to move local main and right
+	// before the compare-and-swap (tests land a concurrent local write
+	// there).
 	beforePush     func(attempt int)
 	beforeMainMove func()
 	// casRetry runs each time a write retries its compare-and-swap because
@@ -220,12 +240,15 @@ func NewRuntime(options ...RuntimeOptions) *Runtime {
 	rt := &Runtime{
 		writeLockTimeout: defaultWriteLockTimeout,
 		gcLockTimeout:    defaultGCLockTimeout,
-		durability:       platformDurabilityOps,
+		durability:       objstore.PlatformOps,
 	}
 	if len(options) > 0 {
 		rt.options = options[0]
 	}
 	rt.handles.byPath = make(map[string]*repoHandle)
+	// The origin reads the git and the flush primitives of the runtime
+	// where they are: tests replace both after this.
+	rt.origin.Git, rt.origin.Ops = &rt.git, &rt.durability
 	rt.compactions.idle.L = &rt.compactions.Mutex
 	return rt
 }

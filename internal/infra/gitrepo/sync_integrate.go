@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/storage"
 	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // integration is local main of a repository held for one integration of
@@ -141,11 +142,11 @@ func (in *integration) relate(ctx context.Context) error {
 // Concurrency: as integration; the ref's lockfile makes the swap atomic
 // against any writer.
 // Why a fast-forward is flushed at every durability, and a replay as its
-// store says: the pack a fetch brought is on the device already
-// (flushNewPacks), so the ref that names it is made as durable; what a
-// replay wrote follows the durability of the write it is. A durability
-// that does not parse counts as full, which is how every sync flushed
-// before it read the durability at all.
+// store says: the pack a fetch brought is on the device already (the
+// fetch of package remote flushed it), so the ref that names it is made as
+// durable; what a replay wrote follows the durability of the write it is.
+// A durability that does not parse counts as full, which is how every sync
+// flushed before it read the durability at all.
 //
 // Time: O(o + p) | Space: O(o), where o is the objects the replay wrote and
 // p the size of packed-refs, which the swap reads when main is not a loose
@@ -154,7 +155,7 @@ func (in *integration) MoveMain(ctx context.Context) (string, error) {
 	if _, err := in.Relate(ctx); err != nil {
 		return "", err
 	}
-	move := refUpdate{Expected: in.local, Next: in.tip}
+	move := objstore.RefUpdate{Expected: in.local, Next: in.tip}
 	switch in.rel.kind {
 	case relSame, relAhead:
 		return in.Local(), nil
@@ -184,18 +185,18 @@ func (in *integration) MoveMain(ctx context.Context) (string, error) {
 // Requires: move names no ref; it is always main's.
 // Errors: remoteapp.ErrMainMoved joined to the lost compare-and-swap (so the
 // error also matches domain.ErrRefChanged) when a local writer moved or
-// locked main first; the other errors of updateRefCAS as they are.
+// locked main first; the other errors of objstore.UpdateRef as they are.
 // Concurrency: the ref's lockfile makes the swap atomic against any writer,
 // in this process or another. The hook beforeMainMove runs right before it.
 //
 // Time: O(p) | Space: O(1), where p is the size of packed-refs, which the
 // swap reads when main is not a loose file.
-func (rt *Runtime) moveMain(gitDir string, move refUpdate) error {
+func (rt *Runtime) moveMain(gitDir string, move objstore.RefUpdate) error {
 	if hook := rt.hooks.beforeMainMove; hook != nil {
 		hook()
 	}
 	move.Name = plumbing.ReferenceName(mainRefName)
-	err := rt.updateRefCAS(gitDir, move)
+	err := objstore.UpdateRef(gitDir, move, rt.durability)
 	if errors.Is(err, storage.ErrReferenceHasChanged) {
 		return fmt.Errorf("%w: %w", remoteapp.ErrMainMoved, err)
 	}
@@ -225,12 +226,12 @@ func (in *integration) SaveLocal(context.Context) (string, error) {
 		if i > 0 {
 			name = fmt.Sprintf("%s-%d", base, i)
 		}
-		err := in.store.rt.updateRefCAS(in.gitDir, refUpdate{
+		err := objstore.UpdateRef(in.gitDir, objstore.RefUpdate{
 			Name:     plumbing.ReferenceName(name),
 			Expected: plumbing.ZeroHash,
 			Next:     in.local,
 			Message:  "ledgerdb sync: preserve local main before conflict resolution",
-		})
+		}, in.store.rt.durability)
 		if err == nil {
 			return name, nil
 		}

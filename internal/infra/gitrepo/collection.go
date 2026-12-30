@@ -101,7 +101,7 @@ func (s *Store) WriteSchema(ctx context.Context, collection string, schema []byt
 		// The directories created above are entries of their parents: they
 		// are written out before the device is flushed, or the files would
 		// be durable in a directory that is not.
-		writeout := s.rt.durability.dir
+		writeout := s.rt.durability.Dir
 		persist.Dir = func(dir string) error {
 			for _, parent := range entered {
 				if err := writeout(parent); err != nil {

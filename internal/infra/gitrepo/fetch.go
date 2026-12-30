@@ -22,25 +22,27 @@ import (
 // origin's main, to origin's main; diverged and unpublished local commits
 // stay where they are. A torn local main is refused, not replaced
 // (fastForwardMain).
-// Errors: those of fetchOriginMain and fastForwardMain; errStaleRepoView
-// only when a freshly opened handle cannot read the fetched commit either.
+// Errors: those of remote.Origin.FetchMain and fastForwardMain;
+// errStaleRepoView only when a freshly opened handle cannot read the fetched
+// commit either.
 // Concurrency: safe from any goroutine and any process: the fetches of one
-// repository are serialized within the runtime (lockFetch), and main moves
-// only by compare-and-swap, under the repository lock held shared.
+// repository are serialized within the runtime (the fetch lock of its
+// remote.Origin), and main moves only by compare-and-swap, under the
+// repository lock held shared.
 // Why a second try: the cached handle may have indexed a pack while another
 // fetch was writing it; a fresh handle reads the pack as it is now.
 //
 // Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
 // transfers and d the commits relateHistories walks.
 func (s *Store) Fetch(ctx context.Context) error {
-	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath, false)
-	if err != nil || !fetched.hasOrigin || fetched.tip.IsZero() {
+	fetched, err := s.rt.origin.FetchMain(ctx, s.repoPath, false, s.rt.flushFile)
+	if err != nil || !fetched.HasOrigin || fetched.Tip.IsZero() {
 		return err
 	}
-	_, err = s.rt.fastForwardMain(ctx, s.repoPath, fetched.tip)
+	_, err = s.rt.fastForwardMain(ctx, s.repoPath, fetched.Tip)
 	if errors.Is(err, errStaleRepoView) {
 		s.rt.invalidateRepo(s.repoPath)
-		_, err = s.rt.fastForwardMain(ctx, s.repoPath, fetched.tip)
+		_, err = s.rt.fastForwardMain(ctx, s.repoPath, fetched.Tip)
 	}
 	return err
 }

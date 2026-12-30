@@ -9,6 +9,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // treeEdit sets the entry at Path (slash separated, relative to the root
@@ -116,7 +117,7 @@ func (e treeEditor) apply(baseHash plumbing.Hash, edits []treeEdit) (plumbing.Ha
 	if err != nil || !hash.IsZero() {
 		return hash, err
 	}
-	return writeTree(e.objects, &object.Tree{})
+	return objstore.WriteTree(e.objects, &object.Tree{})
 }
 
 // insert adds edit to the tree of nodes below n, creating the directories on
@@ -203,7 +204,7 @@ func (e treeEditor) load(baseHash plumbing.Hash) (*object.Tree, error) {
 // Errors: those of load, and `tree path "<name>" is a file` for a file in
 // the way the editor keeps; for a write each directory on the way to the
 // failure prefixes its name ("<name>: "), for a replay the error comes up as
-// it is; the errors of writeTree.
+// it is; the errors of objstore.WriteTree.
 //
 // Time: O(T·log e) | Space: O(T), where T is the number of entries of the
 // trees below node and e the largest of them; recursion depth is the depth
@@ -258,7 +259,7 @@ func (e treeEditor) write(baseHash plumbing.Hash, node *editNode) (plumbing.Hash
 	}
 
 	sort.Sort(object.TreeEntrySorter(entries))
-	hash, err := writeTree(e.objects, &object.Tree{Entries: entries})
+	hash, err := objstore.WriteTree(e.objects, &object.Tree{Entries: entries})
 	if err == nil && e.trees != nil {
 		// A tree of its own for the reader: the one written above stays on
 		// the stack of a write, which has no reader and must not pay for one.

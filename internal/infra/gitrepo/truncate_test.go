@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // sampleTruncatePlan returns a small truncate plan (one stream, one
@@ -47,7 +48,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mainBefore, err := readRefValue(repoDir, plumbing.ReferenceName(mainRefName))
+	mainBefore, err := objstore.ReadRef(repoDir, plumbing.ReferenceName(mainRefName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,15 +58,15 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatalf("Truncate: %v", err)
 	}
 
-	mainAfter, _ := readRefValue(repoDir, plumbing.ReferenceName(mainRefName))
+	mainAfter, _ := objstore.ReadRef(repoDir, plumbing.ReferenceName(mainRefName))
 	if mainAfter != mainBefore {
 		t.Fatalf("truncate moved main: %s -> %s", mainBefore, mainAfter)
 	}
-	backup, _ := readRefValue(repoDir, plumbing.ReferenceName(execution.BackupBranch))
+	backup, _ := objstore.ReadRef(repoDir, plumbing.ReferenceName(execution.BackupBranch))
 	if backup != mainBefore {
 		t.Fatalf("safety branch %s = %s, want main %s", execution.BackupBranch, backup, mainBefore)
 	}
-	planRef, _ := readRefValue(repoDir, plumbing.ReferenceName(execution.NewBranch))
+	planRef, _ := objstore.ReadRef(repoDir, plumbing.ReferenceName(execution.NewBranch))
 	if execution.PlanCommit == "" || planRef.String() != execution.PlanCommit {
 		t.Fatalf("plan branch %s = %s, plan commit %q", execution.NewBranch, planRef, execution.PlanCommit)
 	}
@@ -97,7 +98,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 		t.Fatalf("transactions changed: before %d after %d (%v)", len(txsBefore), len(txsAfter), err)
 	}
 
-	lock, err := LockRepoExclusive(ctx, repoDir, 0)
+	lock, err := objstore.LockRepoExclusive(ctx, repoDir, 0)
 	if err != nil {
 		t.Fatalf("truncate must release the maintenance lock: %v", err)
 	}
@@ -110,7 +111,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 	t.Parallel()
 	requireGitOnPath(t)
 	store, repoDir := newBundleTestRepo(t, "alice")
-	writer, err := LockRepoShared(context.Background(), repoDir, time.Second)
+	writer, err := objstore.LockRepoShared(context.Background(), repoDir, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +150,7 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	start := time.Now().UTC()
 	for i := 0; i < 5; i++ {
 		name := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + start.Add(time.Duration(i)*time.Second).Format("20060102T150405Z"))
-		if err := testRuntime.updateRefCAS(repoDir, refUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}); err != nil {
+		if err := objstore.UpdateRef(repoDir, objstore.RefUpdate{Name: name, Expected: plumbing.ZeroHash, Next: sentinel}, testRuntime.durability); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -158,7 +159,7 @@ func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
 	}
 	for i := 0; i < 5; i++ {
 		name := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + start.Add(time.Duration(i)*time.Second).Format("20060102T150405Z"))
-		if got, _ := readRefValue(repoDir, name); got != sentinel {
+		if got, _ := objstore.ReadRef(repoDir, name); got != sentinel {
 			t.Fatalf("%s was overwritten", name)
 		}
 	}

@@ -1,15 +1,12 @@
 package gitrepo
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -184,91 +181,6 @@ func TestHandleSeesPacksOfAnotherRuntimeThroughAQuietDirectory(t *testing.T) {
 		if got := charHead(t, read, "a"); got != want {
 			t.Fatalf("round %d: after a write of the other runtime the reader sees head %q, want %q", round, got, want)
 		}
-	}
-}
-
-// lyingObject is an object that answers another id than its content has.
-type lyingObject struct {
-	plumbing.MemoryObject
-	claims plumbing.Hash
-}
-
-// Hash returns the id the object claims.
-func (o *lyingObject) Hash() plumbing.Hash { return o.claims }
-
-// TestBatchNamesItsObjectsItself checks how a batch names what it stages.
-// An object the batch made (NewEncodedObject) is named by the batch, once,
-// from the buffer it keeps: the id is git's, the bytes go to the pack
-// without a copy, and writing more into the object afterwards cannot reach
-// them. An object from elsewhere is still copied and checked: one that
-// claims an id its content does not have is refused.
-func TestBatchNamesItsObjectsItself(t *testing.T) {
-	t.Parallel()
-	batch, _, _ := newTestBatch(t, domain.DurabilityRelaxed)
-
-	content := []byte(strings.Repeat("ledger ", 300))
-	blobHash, err := writeBlob(batch, content)
-	if err != nil || blobHash != plumbing.ComputeHash(plumbing.BlobObject, content) {
-		t.Fatalf("writeBlob = %s, %v; want git's id %s", blobHash, err, plumbing.ComputeHash(plumbing.BlobObject, content))
-	}
-	tree := &object.Tree{Entries: []object.TreeEntry{{Name: "f", Mode: 0o100644, Hash: blobHash}}}
-	treeHash, err := writeTree(batch, tree)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reference := &plumbing.MemoryObject{}
-	if err := tree.Encode(reference); err != nil {
-		t.Fatal(err)
-	}
-	if treeHash != reference.Hash() {
-		t.Fatalf("writeTree = %s, want git's id %s", treeHash, reference.Hash())
-	}
-	if len(batch.pending) != 2 || batch.pending[0].hash != blobHash || !bytes.Equal(batch.pending[0].data, content) {
-		t.Fatalf("staged %d objects; the first is %s", len(batch.pending), batch.pending[0].hash)
-	}
-
-	// The batch owns the buffer of an object it staged.
-	own := batch.NewEncodedObject()
-	own.SetType(plumbing.BlobObject)
-	w, err := own.Writer()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte("first")); err != nil {
-		t.Fatal(err)
-	}
-	ownHash, err := batch.SetEncodedObject(own)
-	if err != nil || ownHash != plumbing.ComputeHash(plumbing.BlobObject, []byte("first")) || own.Hash() != ownHash {
-		t.Fatalf("SetEncodedObject = %s, %v; the object answers %s", ownHash, err, own.Hash())
-	}
-	if _, err := w.Write([]byte(" and more")); err != nil {
-		t.Fatal(err)
-	}
-	if staged := batch.pending[len(batch.pending)-1]; string(staged.data) != "first" {
-		t.Fatalf("a write after staging reached the staged bytes: %q", staged.data)
-	}
-
-	// An object from elsewhere is checked.
-	honest := &plumbing.MemoryObject{}
-	honest.SetType(plumbing.BlobObject)
-	_, _ = honest.Write([]byte("from elsewhere"))
-	if got, err := batch.SetEncodedObject(honest); err != nil || got != plumbing.ComputeHash(plumbing.BlobObject, []byte("from elsewhere")) {
-		t.Fatalf("an object of go-git's own: %s, %v", got, err)
-	}
-	lying := &lyingObject{claims: hashOf(9)}
-	lying.SetType(plumbing.BlobObject)
-	_, _ = lying.Write([]byte("something else"))
-	staged := len(batch.pending)
-	if _, err := batch.SetEncodedObject(lying); err == nil || err.Error() != "stage object "+hashOf(9).String()+": content does not match its hash" {
-		t.Fatalf("an object that claims another id: %v", err)
-	}
-	if len(batch.pending) != staged {
-		t.Fatal("the object that was refused was staged")
-	}
-	delta := batch.NewEncodedObject()
-	delta.SetType(plumbing.REFDeltaObject)
-	if _, err := batch.SetEncodedObject(delta); err != plumbing.ErrInvalidType {
-		t.Fatalf("a delta object: %v, want plumbing.ErrInvalidType", err)
 	}
 }
 

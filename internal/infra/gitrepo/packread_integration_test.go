@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // packedTestRepo writes many revisions of a few documents (deep delta chains
@@ -199,7 +200,7 @@ func TestIsOSFilesystemRecognizesRepositoryStorage(t *testing.T) {
 	if err := rt.NewStore(repoDir, StoreOptions{Durability: domain.DurabilityRelaxed}).Init(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	repo, err := openStableRepo(repoDir)
+	repo, err := objstore.OpenStableRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}

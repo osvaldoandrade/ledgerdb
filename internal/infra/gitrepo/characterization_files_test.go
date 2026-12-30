@@ -21,6 +21,7 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -322,13 +323,13 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 	for _, where := range []struct{ repo, gitDir string }{{bare, bare}, {checkout, filepath.Join(checkout, ".git")}} {
 		before := charListing(t, where.gitDir)
 
-		shared, err := LockRepoShared(ctx, where.repo, time.Second)
+		shared, err := objstore.LockRepoShared(ctx, where.repo, time.Second)
 		if err != nil {
 			t.Fatalf("LockRepoShared: %v", err)
 		}
 		// Held shared: an exclusive lock with no time to wait is refused at
 		// once, with the sentinel itself.
-		if _, err := LockRepoExclusive(ctx, where.repo, 0); err != domain.ErrRepoBusy {
+		if _, err := objstore.LockRepoExclusive(ctx, where.repo, 0); err != domain.ErrRepoBusy {
 			t.Fatalf("LockRepoExclusive while held shared: %v, want ErrRepoBusy itself", err)
 		}
 		if err := shared.Unlock(); err != nil {
@@ -338,22 +339,22 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 			t.Fatalf("second Unlock must do nothing: %v", err)
 		}
 
-		compaction, ok, err := tryCompactionLock(where.gitDir)
+		compaction, ok, err := objstore.TryCompactionLock(where.gitDir)
 		if err != nil || !ok {
 			t.Fatalf("tryCompactionLock: %v, %v", ok, err)
 		}
-		if _, ok, err := tryCompactionLock(where.gitDir); err != nil || ok {
+		if _, ok, err := objstore.TryCompactionLock(where.gitDir); err != nil || ok {
 			t.Fatalf("second tryCompactionLock while the first is held: %v, %v", ok, err)
 		}
 		// The compaction lock is independent of the repository lock.
-		exclusive, err := LockRepoExclusive(ctx, where.repo, 0)
+		exclusive, err := objstore.LockRepoExclusive(ctx, where.repo, 0)
 		if err != nil {
 			t.Fatalf("LockRepoExclusive while compaction is locked: %v", err)
 		}
 		if err := exclusive.Unlock(); err != nil {
 			t.Fatalf("Unlock: %v", err)
 		}
-		_ = compaction.release()
+		_ = compaction.Release()
 
 		want := append(append([]string{}, before...), "ledgerdb.lock", "ledgerdb-compact.lock")
 		sort.Strings(want)
@@ -369,18 +370,18 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 	}
 
 	// A path that does not exist cannot be locked; the error names the lock.
-	_, err := LockRepoShared(ctx, filepath.Join(bare, "missing"), time.Second)
+	_, err := objstore.LockRepoShared(ctx, filepath.Join(bare, "missing"), time.Second)
 	if !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "open repository lock: ") {
 		t.Fatalf("LockRepoShared of a missing path: %v", err)
 	}
 	// A wait that the context ends returns the context's error, not busy.
-	held, err := LockRepoExclusive(ctx, bare, time.Second)
+	held, err := objstore.LockRepoExclusive(ctx, bare, time.Second)
 	if err != nil {
 		t.Fatalf("LockRepoExclusive: %v", err)
 	}
 	waiting, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
 	defer cancel()
-	if _, err := LockRepoShared(waiting, bare, time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := objstore.LockRepoShared(waiting, bare, time.Minute); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("LockRepoShared with a context that ends first: %v", err)
 	}
 	if err := held.Unlock(); err != nil {

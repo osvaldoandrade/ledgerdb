@@ -192,7 +192,7 @@ func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 }
 
 // TestAcquireRepoNamesAMissingRepositoryOnce: acquireRepo wrapped the error of
-// openStableRepo in the prefix that error already had, so every read and
+// objstore.OpenStableRepo in the prefix that error already had, so every read and
 // write on a path that is not a repository said "open git repo: open git
 // repo: repository does not exist".
 func TestAcquireRepoNamesAMissingRepositoryOnce(t *testing.T) {

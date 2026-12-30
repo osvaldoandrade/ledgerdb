@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	repoapp "github.com/osvaldoandrade/ledgerdb/internal/app/repo"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
@@ -402,7 +403,7 @@ func ReadManifestFile(path string) (ManifestFile, error) {
 //
 // Time: O(n) | Space: O(n), where n is the size of the manifest.
 func WriteManifestFile(path string, manifest domain.Manifest, replace bool) error {
-	return writeManifestFile((&Runtime{durability: platformDurabilityOps}).persistFile(true), path, manifest, replace)
+	return writeManifestFile((&Runtime{durability: objstore.PlatformOps}).persistFile(true), path, manifest, replace)
 }
 
 // writeManifestFile is WriteManifestFile with the two flushes as persist

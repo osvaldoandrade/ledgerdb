@@ -15,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -88,12 +89,12 @@ func dirSize(ctx context.Context, root string) (int64, error) {
 // Guarantees: SizeBytes is git's "size" (KiB) in bytes, SizePackKB git's
 // "size-pack" as git gives it, in KiB; a key git leaves out, or writes
 // without a number, reads as 0.
-// Errors: ctx.Err() itself; runGitIn's "git count-objects: <cause>:
-// <stderr>", among them git's "not a git repository" for a path that is not
-// one, whatever encloses it; "parse count-objects: <cause>" for a line too
-// long to scan.
+// Errors: ctx.Err() itself; gitexec.Program.RunIn's "git count-objects:
+// <cause>: <stderr>", among them git's "not a git repository" for a path that
+// is not one, whatever encloses it; "parse count-objects: <cause>" for a line
+// too long to scan.
 // Concurrency: no lock: git reads the repository as another process would.
-// Why git and not objectStats: the stats report git's own numbers, in its
+// Why git and not maint.ObjectStats: the stats report git's own numbers, in its
 // units; its loose size is the disk space the objects take (the blocks in
 // use, where git can tell), not the sum of their lengths.
 //
@@ -104,7 +105,7 @@ func (s *Store) CountObjects(ctx context.Context) (statsapp.CountObjects, error)
 		return statsapp.CountObjects{}, err
 	}
 
-	counted, err := s.rt.runGitIn(ctx, s.repoPath, gitCall{}, "count-objects", "-v")
+	counted, err := s.rt.git.RunIn(ctx, s.repoPath, gitexec.Call{}, "count-objects", "-v")
 	if err != nil {
 		return statsapp.CountObjects{}, err
 	}
@@ -113,7 +114,7 @@ func (s *Store) CountObjects(ctx context.Context) (statsapp.CountObjects, error)
 	// fields maps the keys of git's report that are kept to their field;
 	// the others (in-pack, prune-packable, garbage...) are skipped.
 	fields := map[string]*int64{"count": &out.LooseObjects, "size": &out.SizeBytes, "packs": &out.PackCount, "size-pack": &out.SizePackKB}
-	scanner := bufio.NewScanner(strings.NewReader(counted.stdout))
+	scanner := bufio.NewScanner(strings.NewReader(counted.Stdout))
 	for scanner.Scan() {
 		key, value, ok := strings.Cut(scanner.Text(), ":")
 		field := fields[strings.TrimSpace(key)]

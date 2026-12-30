@@ -19,6 +19,7 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // charCall is one call of the adapter on a repository path, reduced to the
@@ -571,7 +572,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	maintainer := testRuntime.NewMaintainer(repo)
 	packs := charPacks(t, repo)
 
-	exclusive, err := LockRepoExclusive(ctx, repo, time.Second)
+	exclusive, err := objstore.LockRepoExclusive(ctx, repo, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,7 +591,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	shared, err := LockRepoShared(ctx, repo, time.Second)
+	shared, err := objstore.LockRepoShared(ctx, repo, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +639,7 @@ func TestCharacterizationWriteWaitsForMaintenance(t *testing.T) {
 	tx := putTxDoc("b", 2)
 	write := buildTxWrite(t, domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID), tx)
 
-	maintenance, err := LockRepoExclusive(ctx, repo, time.Second)
+	maintenance, err := objstore.LockRepoExclusive(ctx, repo, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

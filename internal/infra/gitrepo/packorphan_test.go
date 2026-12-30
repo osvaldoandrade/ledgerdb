@@ -16,6 +16,8 @@ import (
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/maint"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
@@ -39,7 +41,7 @@ func packedRepoForGoGit(t *testing.T) (*Runtime, *Store, string, string, plumbin
 		t.Fatal(err)
 	}
 	writeDocs(t, ctx, store, 3, "doc")
-	head, err := readRefValue(repoDir, plumbing.ReferenceName(mainRefName))
+	head, err := objstore.ReadRef(repoDir, plumbing.ReferenceName(mainRefName))
 	if err != nil || head.IsZero() {
 		t.Fatalf("main = %v, %v", head, err)
 	}
@@ -65,13 +67,13 @@ func goGitOnly(t *testing.T, rt *Runtime) {
 func TestGoGitIgnoresPackWithoutIndex(t *testing.T) {
 	t.Parallel()
 	rt, _, repoDir, packDir, head := packedRepoForGoGit(t)
-	packs, err := listPacks(packDir)
+	packs, err := objstore.ListPacks(packDir)
 	if err != nil || len(packs) != 3 {
 		t.Fatalf("listPacks = %d, %v", len(packs), err)
 	}
 	orphaned := ""
 	for _, p := range packs {
-		entries, _, err := packread.ReadIndexEntries(p.base + ".idx")
+		entries, _, err := packread.ReadIndexEntries(p.Base + ".idx")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +82,7 @@ func TestGoGitIgnoresPackWithoutIndex(t *testing.T) {
 			holdsHead = holdsHead || e.Hash == head
 		}
 		if !holdsHead {
-			orphaned = p.base
+			orphaned = p.Base
 			break
 		}
 	}
@@ -117,11 +119,11 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 	compact := func(prefix string) {
 		t.Helper()
 		writeDocs(t, ctx, store, 1, prefix)
-		packs, err := listPacks(packDir)
+		packs, err := objstore.ListPacks(packDir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := mergePacks(ctx, repoDir, packs, false, platformDurabilityOps); err != nil {
+		if _, err := objstore.MergePacks(ctx, repoDir, packs, false, objstore.PlatformOps); err != nil {
 			t.Fatal(err)
 		}
 		if removed := rt.removePacks(packs); removed != len(packs) {
@@ -130,7 +132,7 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 	}
 
 	goGitOnly(t, rt)
-	repo, err := openStableRepo(repoDir)
+	repo, err := objstore.OpenStableRepo(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +177,7 @@ func TestGoGitLookupsFollowRepeatedPackReplacement(t *testing.T) {
 // another process had it open.
 //
 // It sets rt's removePackFile hook, which removePackFile consults before
-// every deletion of a pack file (by removePack and by removeOrphanPacks),
+// every deletion of a pack file (by removePack and by maint.RemoveOrphanPacks),
 // until the test ends; the files fail does not select are deleted as usual.
 // The error stands for Windows refusing to delete a file that another
 // process has open. A test may also clear the hook itself to let the other
@@ -202,20 +204,20 @@ func failRemovals(t *testing.T, rt *Runtime, fail func(path string) bool) {
 // away counts, even when its index stays behind.
 func TestRemovePacksKeepsPackWhosePackFileStays(t *testing.T) {
 	gitDir := newBareRepo(t)
-	var packs []packOnDisk
+	var packs []objstore.Pack
 	for i := 0; i < 3; i++ {
 		data := []byte(fmt.Sprintf("blob %d", i))
-		files, err := encodePack([]packObject{{hash: plumbing.ComputeHash(plumbing.BlobObject, data), typ: plumbing.BlobObject, data: data}})
+		files, err := objstore.EncodePack([]objstore.PackObject{{Hash: plumbing.ComputeHash(plumbing.BlobObject, data), Type: plumbing.BlobObject, Data: data}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		base, err := writePackFiles(gitDir, files, false, platformDurabilityOps)
+		base, err := objstore.WritePackFiles(gitDir, files, false, objstore.PlatformOps)
 		if err != nil {
 			t.Fatal(err)
 		}
-		packs = append(packs, packOnDisk{base: base})
+		packs = append(packs, objstore.Pack{Base: base})
 	}
-	heldPack, heldIdx := packs[0].base+".pack", packs[1].base+".idx"
+	heldPack, heldIdx := packs[0].Base+".pack", packs[1].Base+".idx"
 	failRemovals(t, testRuntime, func(path string) bool { return path == heldPack || path == heldIdx })
 
 	if removed := testRuntime.removePacks(packs); removed != 2 {
@@ -225,13 +227,13 @@ func TestRemovePacksKeepsPackWhosePackFileStays(t *testing.T) {
 		_, err := os.Stat(path)
 		return err == nil
 	}
-	if !exists(heldPack) || !exists(packs[0].base+".idx") {
+	if !exists(heldPack) || !exists(packs[0].Base+".idx") {
 		t.Fatal("the pack whose .pack file could not be deleted lost a file")
 	}
-	if exists(packs[1].base+".pack") || !exists(heldIdx) {
+	if exists(packs[1].Base+".pack") || !exists(heldIdx) {
 		t.Fatal("the pack whose index could not be deleted kept its .pack file or lost its index")
 	}
-	if exists(packs[2].base+".pack") || exists(packs[2].base+".idx") {
+	if exists(packs[2].Base+".pack") || exists(packs[2].Base+".idx") {
 		t.Fatal("the pack whose files could be deleted was not deleted")
 	}
 }
@@ -262,7 +264,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 		}
 		return path == held+".pack"
 	})
-	for i := 0; held == "" && i < 2*compactTriggerPacks; i++ {
+	for i := 0; held == "" && i < 2*objstore.CompactTriggerPacks; i++ {
 		write(fmt.Sprintf("first%d", i))
 	}
 	if held == "" {
@@ -273,7 +275,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 			t.Fatalf("compaction deleted the %s of the pack whose .pack file it could not delete: %v", ext, err)
 		}
 	}
-	packs, err := listPacks(filepath.Join(repoDir, "objects", "pack"))
+	packs, err := objstore.ListPacks(filepath.Join(repoDir, "objects", "pack"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +283,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	// on macOS t.TempDir() is under /var, a symlink to /private/var.
 	listed := false
 	for _, p := range packs {
-		listed = listed || filepath.Base(p.base) == filepath.Base(held)
+		listed = listed || filepath.Base(p.Base) == filepath.Base(held)
 	}
 	if !listed {
 		t.Fatalf("compaction no longer lists %s", filepath.Base(held))
@@ -295,7 +297,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 		_, err := os.Stat(path)
 		return errors.Is(err, os.ErrNotExist)
 	}
-	for i := 0; !gone(held+".pack") && i < 2*compactTriggerPacks; i++ {
+	for i := 0; !gone(held+".pack") && i < 2*objstore.CompactTriggerPacks; i++ {
 		write(fmt.Sprintf("second%d", i))
 	}
 	if !gone(held+".pack") || !gone(held+".idx") {
@@ -424,11 +426,11 @@ func TestRemoveOrphanPacksRetriesWhatItCannotDelete(t *testing.T) {
 	}
 	cutoff := time.Now().Add(-time.Hour)
 	failRemovals(t, testRuntime, func(string) bool { return true })
-	if removed, err := testRuntime.removeOrphanPacks(packDir, cutoff); err != nil || removed != 0 {
+	if removed, err := maint.RemoveOrphanPacks(packDir, cutoff, testRuntime.removePackFile); err != nil || removed != 0 {
 		t.Fatalf("removeOrphanPacks = %d, %v while no file can be deleted", removed, err)
 	}
 	testRuntime.hooks.removePackFile = nil
-	if removed, err := testRuntime.removeOrphanPacks(packDir, cutoff); err != nil || removed != 2 {
+	if removed, err := maint.RemoveOrphanPacks(packDir, cutoff, testRuntime.removePackFile); err != nil || removed != 2 {
 		t.Fatalf("the next run removed %d, %v; want 2", removed, err)
 	}
 	for _, path := range leftovers {
@@ -444,7 +446,7 @@ func TestRemoveOrphanPacksRetriesWhatItCannotDelete(t *testing.T) {
 // Time: O(1) | Space: O(1): one chtimes, tried up to nine times on Windows.
 func setModTime(t *testing.T, path string, mtime time.Time) {
 	t.Helper()
-	if err := retrySharing(func() error { return os.Chtimes(path, mtime, mtime) }); err != nil {
+	if err := platform.RetrySharing(func() error { return os.Chtimes(path, mtime, mtime) }); err != nil {
 		t.Fatal(err)
 	}
 }

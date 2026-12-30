@@ -20,7 +20,7 @@ import (
 // flushLog records, in order, every flush a runtime performs, by the
 // primitive that performed it: of a write, "write out <file>", "barrier
 // <file>", "write out dir <directory>", "write out object <file>" and "flush
-// dir <directory>" (durabilityOps); of the small files that are flushed to
+// dir <directory>" (objstore.Ops); of the small files that are flushed to
 // the device before their rename, "flush file <file>" (Runtime.syncFile).
 // The two that start with "flush" empty the cache of the device, which is
 // what a write waits for. Safe for concurrent use.
@@ -64,11 +64,11 @@ func (l *flushLog) install(rt *Runtime) {
 		}
 	}
 	ops := &rt.durability
-	ops.writeout = file("write out", ops.writeout)
-	ops.barrier = path("barrier", ops.barrier)
-	ops.dir = path("write out dir", ops.dir)
-	ops.external = path("write out object", ops.external)
-	ops.fullDir = path("flush dir", ops.fullDir)
+	ops.Writeout = file("write out", ops.Writeout)
+	ops.Barrier = path("barrier", ops.Barrier)
+	ops.Dir = path("write out dir", ops.Dir)
+	ops.External = path("write out object", ops.External)
+	ops.FullDir = path("flush dir", ops.FullDir)
 	device := rt.syncFile
 	if device == nil {
 		device = (*os.File).Sync
@@ -319,11 +319,11 @@ func TestConfigurationWriteThatCannotBeFlushedSaysSo(t *testing.T) {
 			}
 			switch tc.breaks {
 			case "writeout":
-				rt.durability.writeout = func(*os.File) error { return failed }
+				rt.durability.Writeout = func(*os.File) error { return failed }
 			case "barrier":
-				rt.durability.barrier = func(string) error { return failed }
+				rt.durability.Barrier = func(string) error { return failed }
 			case "device":
-				rt.durability.fullDir = func(string) error { return failed }
+				rt.durability.FullDir = func(string) error { return failed }
 			}
 			check := func(call string, err error, prefix string, files map[string][2]string) {
 				t.Helper()

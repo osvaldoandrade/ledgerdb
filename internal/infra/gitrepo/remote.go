@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v5/config"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/remote"
 )
 
 // SetRemote points the remote name of the repository of s at url in its git
@@ -30,7 +31,7 @@ func (s *Store) SetRemote(ctx context.Context, name, url string) error {
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
-		name = originRemoteName
+		name = remote.OriginName
 	}
 	url = strings.TrimSpace(url)
 	if url == "" {

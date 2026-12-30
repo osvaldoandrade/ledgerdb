@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // shortenLockTimeout sets the lock timeout at target, a field of a runtime
@@ -60,7 +61,7 @@ func TestRunGCWaitsForInFlightWriters(t *testing.T) {
 	ctx := context.Background()
 	store, repoDir := newRepoWithDoc(t, rt)
 
-	writer, err := LockRepoShared(ctx, repoDir, time.Second)
+	writer, err := objstore.LockRepoShared(ctx, repoDir, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +142,7 @@ func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
 	// A writer holds the lock: a gc that validated late would wait for it and
 	// report the repository as busy.
 	shortenLockTimeout(t, &testRuntime.gcLockTimeout)
-	held, err := LockRepoShared(ctx, repoDir, time.Second)
+	held, err := objstore.LockRepoShared(ctx, repoDir, time.Second)
 	if err != nil {
 		t.Fatalf("LockRepoShared: %v", err)
 	}

@@ -3,12 +3,15 @@ package gitrepo
 // Synchronisation with origin. The sync itself, its passes, its conflict
 // policy and its resolutions, is a use case (internal/app/remote); this
 // package is its repository: Store implements remoteapp.Repository (here,
-// and in fetch.go and push.go), and an integration implements
-// remoteapp.Integration. The git mechanics live in files of their own, each
-// read top to bottom:
+// in fetch.go and in read_main_head.go), and an integration implements
+// remoteapp.Integration. What crosses the network (the fetch into the
+// remote-tracking ref, the push, the clone through git) is package
+// remote's; the git mechanics of what a repository does with it live in
+// files of their own here, each read top to bottom:
 //
-//   - sync_fetch.go: fetch origin's main into its remote-tracking ref, and
-//     the fast-forward of Store.Fetch (fetch.go);
+//   - sync_fetch.go: the fast-forward of Store.Fetch (fetch.go), and what
+//     keeps a fetched main out when it would bring a collection git takes
+//     for its own directory;
 //   - sync_integrate.go: local main held for one integration: how it
 //     relates to origin's main, the conflicts ref, and the moves of main;
 //   - sync_history.go: how two histories relate, which local commits a
@@ -18,11 +21,11 @@ package gitrepo
 //   - sync_resolve.go: what a resolution writes on the tip;
 //   - sync_tree.go: the tree reads and diffs of a replay (the writes go
 //     through the tree editor of tree_edit.go);
-//   - sync_durability.go: the flushes that put fetched packs and replayed
-//     objects on disk before main references them.
+//   - sync_durability.go: the flushes that put replayed objects on disk
+//     before main references them.
 //
-// push.go publishes a commit, clone.go copies a repository, and
-// index_source.go reads main for the index sync.
+// clone.go copies a repository, and index_source.go reads main for the
+// index sync.
 
 import (
 	"context"
@@ -33,14 +36,11 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
 // The names and bounds of a sync.
 const (
-	// remoteMainRefName is the remote-tracking ref of origin's main: the only
-	// ref a fetch writes, the value a push expects origin's main to still
-	// have, and what stats and doctor compare local main with.
-	remoteMainRefName = "refs/remotes/origin/main"
 	// conflictRefPrefix is the namespace of the refs that keep the local tip
 	// of a sync that met conflicts (saveConflictRef). Under refs/ledgerdb/
 	// they are no branch, and gc keeps the commits they name.
@@ -67,51 +67,50 @@ var (
 	errStaleRepoView = errors.New("cached repository view is stale")
 )
 
-// MainHead implements remoteapp.Repository and truncate.Executor: local
-// main of the repository of s, "" when the branch does not exist, read from
-// the files of the git directory without opening the repository. It does
-// not consult ctx: the read is one small file.
-//
-// Guarantees: a path that holds no repository has no main, so the answer
-// there is "" and no error: saying what is wrong with the path is left to
-// the call that opens the repository next (the listing of the streams, for
-// a truncate), which says it as it always did.
-// Errors: those of readRefValue (an unreadable, symbolic or invalid ref).
-// Concurrency: no lock: a ref is replaced atomically, so the value is one
-// main had.
-//
-// Time: O(p) | Space: O(1), where p is the size of packed-refs, read when
-// main is not a loose file.
-func (s *Store) MainHead(context.Context) (string, error) {
-	hash, err := readMainValue(s.repoPath)
-	return hashString(hash), err
-}
-
 // TrackedMain implements remoteapp.Repository: origin's main as the last
 // fetch or push of the repository of s recorded it in
 // refs/remotes/origin/main, "" when the ref does not exist. It does not
-// consult ctx, as MainHead.
+// consult ctx, as MainHead (read_main_head.go).
 //
 // Errors and concurrency: as MainHead.
 //
 // Time: O(p) | Space: O(1), as MainHead.
 func (s *Store) TrackedMain(context.Context) (string, error) {
-	hash, err := readRefValue(resolveGitDir(s.repoPath), plumbing.ReferenceName(remoteMainRefName))
+	hash, err := objstore.ReadRef(objstore.ResolveGitDir(s.repoPath), plumbing.ReferenceName(domain.RemoteMainRef))
 	return hashString(hash), err
 }
 
 // FetchMain implements remoteapp.Repository: origin's main fetched into its
-// tracking ref (fetchOriginMain), with the value the ref had before.
+// tracking ref (remote.Origin.FetchMain), with the value the ref had before.
 //
-// Errors and concurrency: those of fetchOriginMain.
+// Errors and concurrency: those of remote.Origin.FetchMain.
 //
 // Time: O(t) | Space: O(t), where t is the size of what origin sends.
 func (s *Store) FetchMain(ctx context.Context) (remoteapp.Fetched, error) {
-	fetched, err := s.rt.fetchOriginMain(ctx, s.repoPath, true)
+	fetched, err := s.rt.origin.FetchMain(ctx, s.repoPath, true, s.rt.flushFile)
 	if err != nil {
 		return remoteapp.Fetched{}, err
 	}
-	return remoteapp.Fetched{Origin: fetched.hasOrigin, Tip: hashString(fetched.tip), Before: hashString(fetched.before)}, nil
+	return remoteapp.Fetched{Origin: fetched.HasOrigin, Tip: hashString(fetched.Tip), Before: hashString(fetched.Before)}, nil
+}
+
+// PushMain implements remoteapp.Repository: commit pushed to origin as its
+// main, as a fast-forward that, with expected, also requires origin's main
+// to still be that commit (remote.Origin.PushMain). "" stands for local
+// main as it is when the push starts; a repository without origin is a
+// no-op. When go-git fails in a way the git binary may not
+// (remote.SystemGitMayRecover), the push runs again with git.
+//
+// Errors: remoteapp.ErrPushRejected, wrapped, when origin's main moved or
+// is not an ancestor of commit; the other errors of remote.Origin.PushMain.
+// Concurrency: safe from any goroutine and any process. It takes no lock:
+// origin moves its main under its own ref lock, and of two racing pushes it
+// refuses one.
+//
+// Time: O(t) | Space: O(t), where t is the size of the objects origin lacks.
+func (s *Store) PushMain(ctx context.Context, commit, expected string) (remoteapp.Pushed, error) {
+	outcome, err := s.rt.origin.PushMain(ctx, s.repoPath, plumbing.NewHash(commit), plumbing.NewHash(expected))
+	return remoteapp.Pushed{Origin: outcome.HasOrigin, UpToDate: outcome.UpToDate}, err
 }
 
 // Integrate implements remoteapp.Repository: it holds local main of the
@@ -136,7 +135,7 @@ func (s *Store) FetchMain(ctx context.Context) (remoteapp.Fetched, error) {
 // Time: O(f) | Space: O(f), where f is the cost of fn, plus the handle
 // (acquireRepo).
 func (s *Store) Integrate(ctx context.Context, fetched remoteapp.Fetched, fn func(remoteapp.Integration) error) error {
-	lock, err := LockRepoShared(ctx, s.repoPath, syncLockTimeout)
+	lock, err := objstore.LockRepoShared(ctx, s.repoPath, syncLockTimeout)
 	if err != nil {
 		return err
 	}
@@ -193,20 +192,6 @@ func (s *Store) integrateOn(remote, before plumbing.Hash, fn func(remoteapp.Inte
 		in.tipTree = commit.TreeHash
 	}
 	return fn(in)
-}
-
-// readMainValue returns local main of the repository at repoPath, or the
-// zero hash when main does not exist, from the files of the git directory,
-// without opening the repository.
-//
-// Errors: those of readRefValue (an unreadable, symbolic or invalid ref).
-// Concurrency: no lock: a ref is replaced atomically, so the value is one
-// main had.
-//
-// Time: O(p) | Space: O(1), where p is the size of packed-refs, read when
-// main is not a loose file.
-func readMainValue(repoPath string) (plumbing.Hash, error) {
-	return readRefValue(resolveGitDir(repoPath), plumbing.ReferenceName(mainRefName))
 }
 
 // hashString formats h as the use cases name commits: the empty string for
