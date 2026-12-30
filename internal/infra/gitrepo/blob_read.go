@@ -13,14 +13,15 @@ import (
 // ReadBlob returns the content of the blob objectHash names in the
 // repository of s, packed or loose, for `ledgerdb inspect blob`.
 //
-// Errors: ctx.Err() before anything is read; inspect.ErrInvalidHash when
-// objectHash is not 40 hex digits; the errors of acquireRepo;
+// Errors: ctx.Err() before anything is read and while it waits for the
+// handle; inspect.ErrInvalidHash when objectHash is not 40 hex digits; the
+// errors of take;
 // inspect.ErrBlobNotFound when no blob of that id is stored (an object of
 // another type included); any other error, wrapped.
 // Concurrency: holds the handle of the repository for the read.
 //
 // Time: O(p + b) | Space: O(b), where p is the cost of taking the handle
-// (see acquireRepo) and b the size of the blob.
+// (see take) and b the size of the blob.
 func (s *Store) ReadBlob(ctx context.Context, objectHash string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -29,11 +30,12 @@ func (s *Store) ReadBlob(ctx context.Context, objectHash string) ([]byte, error)
 		return nil, inspectapp.ErrInvalidHash
 	}
 
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	hash := plumbing.NewHash(objectHash)
 	blob, err := repo.BlobObject(hash)

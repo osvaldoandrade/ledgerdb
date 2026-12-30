@@ -15,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
@@ -233,4 +234,81 @@ func TestBlobBytesReadsExactlyTheDeclaredSize(t *testing.T) {
 	if _, err := blobBytes(blob); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("a blob shorter than it declares: %v, want io.ErrUnexpectedEOF", err)
 	}
+}
+
+// TestMainHashReadsAsGoGitDoes checks the read of refs/heads/main from its
+// file against go-git's, which was the only one: for every state the ref
+// can be in (loose, with or without white space, packed, symbolic, empty,
+// damaged, missing), mainHash gives the commit, or the error, go-git's
+// read gives.
+func TestMainHashReadsAsGoGitDoes(t *testing.T) {
+	t.Parallel()
+	rt := newTestRuntime(t)
+	_, repo := charRepoWithDocs(t, rt, "a")
+	refPath := filepath.Join(repo, "refs", "heads", "main")
+	written, err := os.ReadFile(refPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := strings.TrimSpace(string(written))
+	viaGoGit := func(repo *git.Repository) (plumbing.Hash, error) {
+		ref, err := referenceShared(repo, plumbing.ReferenceName(mainRefName))
+		switch {
+		case errors.Is(err, plumbing.ErrReferenceNotFound):
+			return plumbing.ZeroHash, domain.ErrDocNotFound
+		case err != nil:
+			return plumbing.ZeroHash, fmt.Errorf("read main ref: %w", err)
+		}
+		return ref.Hash(), nil
+	}
+	check := func(state string) {
+		t.Helper()
+		rt.invalidateRepo(repo)
+		h, err := rt.take(context.Background(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.release()
+		want, wantErr := viaGoGit(h.repo)
+		got, err := mainHash(h.repo)
+		if got != want || fmt.Sprint(err) != fmt.Sprint(wantErr) || errors.Is(err, domain.ErrDocNotFound) != errors.Is(wantErr, domain.ErrDocNotFound) {
+			t.Errorf("%s: mainHash = %s, %v; go-git reads %s, %v", state, got, err, want, wantErr)
+		}
+	}
+	states := []struct{ name, content string }{
+		{"as written", string(written)},
+		{"no newline", commit},
+		{"white space around", " \t" + commit + "\r\n\n"},
+		{"upper case", strings.ToUpper(commit) + "\n"},
+		{"symbolic", "ref: refs/heads/other\n"},
+		{"symbolic to a missing branch", "ref: refs/heads/none\n"},
+		{"empty", ""},
+		{"blank", " \n"},
+		{"not an id", "not an object id\n"},
+		{"an id and more", commit + "\n" + commit + "\n"},
+		{"short", commit[:39] + "\n"},
+		{"not hex", strings.Repeat("z", 40) + "\n"},
+		{"a missing commit", charHashA + "\n"},
+	}
+	if err := os.WriteFile(filepath.Join(repo, "refs", "heads", "other"), written, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range states {
+		if err := os.WriteFile(refPath, []byte(state.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		check(state.name)
+	}
+	if err := os.Remove(refPath); err != nil {
+		t.Fatal(err)
+	}
+	check("missing")
+	if err := os.WriteFile(filepath.Join(repo, "packed-refs"), []byte("# pack-refs with: peeled fully-peeled sorted \n"+commit+" refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check("packed")
+	if err := os.Mkdir(refPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	check("a directory in the place of the loose ref")
 }

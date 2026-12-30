@@ -82,7 +82,7 @@ func (i *Inspector) Inspect(ctx context.Context) (doctorapp.RepoFacts, error) {
 		return doctorapp.RepoFacts{}, err
 	}
 	var facts doctorapp.RepoFacts
-	facts.Main = i.store.rt.inspectMainRef(repoPath, gitDir)
+	facts.Main = i.store.rt.inspectMainRef(ctx, repoPath, gitDir)
 	facts.Manifest = inspectManifest(repoPath)
 	if facts.Objects, err = maint.ObjectStats(ctx, gitDir); err != nil {
 		return doctorapp.RepoFacts{}, err
@@ -185,7 +185,7 @@ func (i *Inspector) Remote(ctx context.Context, mainHash string) (doctorapp.Remo
 // Concurrency: holds the handle of the repository for the whole walk.
 //
 // Time: O(min(k, limit)) | Space: O(1), where k is the distance from head to
-// ancestor along first parents; plus the handle (acquireRepo).
+// ancestor along first parents; plus the handle (take).
 func (i *Inspector) CommitsBehind(ctx context.Context, ancestor, head string, limit int) (doctorapp.LagFacts, error) {
 	var lag doctorapp.LagFacts
 	if !plumbing.IsHash(head) {
@@ -194,11 +194,12 @@ func (i *Inspector) CommitsBehind(ctx context.Context, ancestor, head string, li
 	if !plumbing.IsHash(ancestor) {
 		return lag, nil
 	}
-	repo, release, err := i.store.rt.acquireRepo(i.store.repoPath)
+	h, err := i.store.rt.take(ctx, i.store.repoPath)
 	if err != nil {
 		return lag, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	ancestorHash := plumbing.NewHash(ancestor)
 	if _, err := repo.CommitObject(ancestorHash); err != nil {
@@ -241,13 +242,14 @@ func (i *Inspector) CommitsBehind(ctx context.Context, ancestor, head string, li
 // reads through the handle of rt.
 //
 // Guarantees: never fails: an empty loose ref, an unreadable or invalid ref,
-// a handle that cannot be opened and a commit that cannot be read are each
-// reported in Error; a missing ref is the zero facts.
+// a handle that cannot be opened, or is not free before ctx ends, and a
+// commit that cannot be read are each reported in Error; a missing ref is
+// the zero facts.
 // Concurrency: holds the handle of repoPath while it reads the commit.
 //
 // Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
-// loose ref, and the handle (acquireRepo) when main exists.
-func (rt *Runtime) inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
+// loose ref, and the handle (take) when main exists.
+func (rt *Runtime) inspectMainRef(ctx context.Context, repoPath, gitDir string) doctorapp.MainFacts {
 	// objstore.ReadRef treats an empty loose ref as absent, but for git an
 	// empty refs/heads/main is a broken ref: the symptom of a torn ref write.
 	loosePath := filepath.Join(gitDir, filepath.FromSlash(doctorMainRef.String()))
@@ -262,12 +264,13 @@ func (rt *Runtime) inspectMainRef(repoPath, gitDir string) doctorapp.MainFacts {
 		return doctorapp.MainFacts{}
 	}
 	facts := doctorapp.MainFacts{Exists: true, Hash: hash.String()}
-	repo, release, err := rt.acquireRepo(repoPath)
+	h, err := rt.take(ctx, repoPath)
 	if err != nil {
 		facts.Error = err.Error()
 		return facts
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 	if _, err := repo.CommitObject(hash); err != nil {
 		facts.Error = fmt.Sprintf("points to commit %s that cannot be read: %v", hash, err)
 	}

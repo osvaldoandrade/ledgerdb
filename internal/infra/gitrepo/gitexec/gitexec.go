@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -165,6 +166,12 @@ type Call struct {
 	// found for the first one and hands to the others, which then do not
 	// ask again. The zero value makes every call find its own.
 	Found Found
+	// Lock is an open file git inherits, and every process git starts with
+	// it; nil is none. Maintenance hands the lock file of the repository
+	// over: the lock is held on the open file, so it then lasts for as long
+	// as git works on the repository, also when the process that took it
+	// is killed meanwhile. Not handed over on Windows (see Run).
+	Lock *os.File
 }
 
 // Found is what does not change between the git commands of one run on
@@ -180,10 +187,70 @@ type Found struct {
 }
 
 // Output is what a git process wrote to its standard output (Stdout) and to
-// its standard error (Stderr), whole and as written.
+// its standard error (Stderr), as written: whole up to maxCapture bytes
+// each, and without what git wrote past them.
 type Output struct {
 	Stdout string
 	Stderr string
+}
+
+// maxCapture bounds what the runner keeps of each stream of a git process
+// (1 MiB): the commands the adapter runs answer in a line or a screen, and
+// a git that writes without end (fsck of a damaged repository, a helper
+// that loops) must not fill the memory of the process. It is far above
+// what any caller reads or quotes.
+const maxCapture = 1 << 20
+
+// truncatedMark ends a text of git that was cut.
+const truncatedMark = "...(truncated)"
+
+// capture keeps the first maxCapture bytes of one stream of a git process
+// and drops the rest, which it still reads, so that git never blocks on a
+// full pipe.
+//
+// Invariants: kept never passes maxCapture bytes; cut reports that git
+// wrote more.
+// Concurrency: os/exec feeds each stream from one goroutine of its own, and
+// the runner reads the capture once that goroutine is done (Cmd.Run).
+// Why the buffer is a field and not embedded: an embedded one would give
+// the capture every method of bytes.Buffer, and the binary a copy of each.
+type capture struct {
+	kept bytes.Buffer
+	cut  bool
+	// limit bounds the reader ReadFrom hands the buffer; it lives here so
+	// that a capture costs no allocation of its own.
+	limit io.LimitedReader
+}
+
+// Write keeps what of p still fits and reports all of it as written.
+//
+// Time: O(n) | Space: O(n) amortized, where n is len(p), at most what is
+// left of maxCapture.
+func (c *capture) Write(p []byte) (int, error) {
+	if room := maxCapture - c.kept.Len(); len(p) > room {
+		c.cut = true
+		c.kept.Write(p[:room])
+		return len(p), nil
+	}
+	return c.kept.Write(p)
+}
+
+// ReadFrom reads r to its end, as io.Copy asks a writer that can: straight
+// into the buffer while there is room, as bytes.Buffer does, into nothing
+// afterwards.
+//
+// Errors: those of r, as they are.
+//
+// Time: O(n) | Space: O(min(n, maxCapture)), where n is what r yields.
+func (c *capture) ReadFrom(r io.Reader) (int64, error) {
+	c.limit = io.LimitedReader{R: r, N: int64(maxCapture - c.kept.Len())}
+	n, err := c.kept.ReadFrom(&c.limit)
+	if err != nil || c.limit.N > 0 {
+		return n, err
+	}
+	rest, err := io.Copy(io.Discard, r)
+	c.cut = c.cut || rest > 0
+	return n + rest, err
 }
 
 // Combined returns both streams as one text for a report: each trimmed,
@@ -257,22 +324,28 @@ func envSet(env []string, name string) bool {
 // Guarantees: the command line is git, the -c settings of call.Extras in
 // table order, then args; the environment is gitEnv's, so no exported
 // GIT_DIR, GIT_OBJECT_DIRECTORY or kin can point git at another repository;
-// git has exited when it returns. The output comes back also with an error.
+// git has exited when it returns. The output comes back also with an error,
+// each stream up to maxCapture bytes; git is read to its end all the same.
 // A process git left behind that keeps its output open does not hold the
 // call: gitWaitDelay after git exited, or was killed because ctx ended, the
 // runner stops reading and returns what it has, and a git that exited well
-// is still a success.
+// is still a success. With call.Lock, git starts with that file open as its
+// descriptor 3, and so does every process it starts; on Windows it does
+// not: a process is handed its three streams and no more there, and a lock
+// on a file does not pass to a child, so the lock ends with the process
+// that took it, whatever git still does.
 // Errors: "<label>: <ctx.Err()>", wrapping ctx.Err(), when ctx ended before
 // git did (ctx kills git); otherwise gitFailure's "<label>: <cause>:
-// <stderr>", with stderr cut as call.Cut says: the cause, which
+// <stderr>", with stderr cut as call.Cut says, and marked as cut after
+// maxCapture bytes without it: the cause, which
 // errors.Unwrap gives, is an *exec.ExitError when git failed, and wraps
 // exec.ErrNotFound when there is no git.
 // Concurrency: safe from any goroutine: g is a copy of the program, which
 // its owner does not change while commands run.
 //
 // Time: O(g + v) | Space: O(e + v), where g is the work of the git command,
-// e the size of its output and v the number of variables of the environment
-// it starts from (gitEnv).
+// e the size of its output, at most maxCapture a stream, and v the number
+// of variables of the environment it starts from (gitEnv).
 func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, error) {
 	if call.Label == "" {
 		call.Label = "git " + args[0]
@@ -297,8 +370,11 @@ func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, er
 	cmd.Env = gitEnv(g.Environ(), call)
 	// A nil Stdin reads from the null device: git and its helpers can never
 	// consume (or block on) the caller's stdin.
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr capture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if call.Lock != nil && runtime.GOOS != "windows" {
+		cmd.ExtraFiles = []*os.File{call.Lock}
+	}
 	if cmd.WaitDelay = g.WaitDelay; cmd.WaitDelay == 0 {
 		cmd.WaitDelay = gitWaitDelay
 	}
@@ -308,7 +384,7 @@ func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, er
 		// kept the pipes open past the delay.
 		err = nil
 	}
-	out := Output{Stdout: stdout.String(), Stderr: stderr.String()}
+	out := Output{Stdout: stdout.kept.String(), Stderr: stderr.kept.String()}
 	switch ctxErr := ctx.Err(); {
 	case err == nil:
 		return out, nil
@@ -316,6 +392,8 @@ func (g Program) Run(ctx context.Context, call Call, args ...string) (Output, er
 		return out, fmt.Errorf("%s: %w", call.Label, ctxErr)
 	case call.Cut > 0:
 		return out, gitFailure(call.Label, err, TruncateOutput(out.Stderr, call.Cut))
+	case stderr.cut:
+		return out, gitFailure(call.Label, err, strings.TrimSpace(out.Stderr)+truncatedMark)
 	default:
 		return out, gitFailure(call.Label, err, out.Stderr)
 	}
@@ -417,5 +495,5 @@ func TruncateOutput(value string, limit int) string {
 	if len(value) <= limit {
 		return value
 	}
-	return value[:limit] + "...(truncated)"
+	return value[:limit] + truncatedMark
 }

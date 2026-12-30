@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -94,4 +95,52 @@ func patchStreamFiles(tb testing.TB, docID string, n, snapshotAt int) map[string
 		parent = domain.TxHash(data)
 	}
 	return files
+}
+
+// BenchmarkLoadHeadTx measures the read of the head transaction of one
+// document of 64, through a warm handle: alone ("serial": the handle is free at
+// every read) and from every processor at once ("parallel": the readers
+// take the handle in turn, most of them after a wait). The first is the
+// path of a CLI read and of an SDK read without company; the second shows
+// what the wait for a held handle costs. The packs are left to settle
+// first, so that taking the handle costs what it does in a repository
+// nobody just wrote to.
+func BenchmarkLoadHeadTx(b *testing.B) {
+	ctx := context.Background()
+	repo := b.TempDir()
+	store := testRuntime.NewStore(repo, StoreOptions{Durability: domain.DurabilityRelaxed})
+	if err := store.Init(ctx); err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+	const docs = 64
+	paths := make([]string, docs)
+	for i := range paths {
+		paths[i], _, _ = writeTx(b, ctx, store, putTxDoc(fmt.Sprintf("d%02d", i), int64(i+1)))
+	}
+	read := func(i int) {
+		if _, err := store.LoadHeadTx(ctx, paths[i%docs]); err != nil {
+			b.Fatalf("LoadHeadTx: %v", err)
+		}
+	}
+	// A handle lists the pack directory at every operation until the packs
+	// are older than packDirSettle; from then on it asks for the time of the
+	// directory, which is what a read of a repository at rest costs.
+	time.Sleep(packDirSettle + 100*time.Millisecond)
+	read(0)
+	read(0)
+
+	b.Run("serial", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			read(i)
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for i := 0; pb.Next(); i++ {
+				read(i)
+			}
+		})
+	})
 }

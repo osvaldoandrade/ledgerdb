@@ -314,3 +314,62 @@ func TestDiffEqualsTheFoldOfEachSideAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestDiffLimitListsTheSmallestIds checks which documents a capped list
+// holds: of 200 added, 200 changed and 200 removed documents, a diff
+// limited to 3 lists the three with the smallest ids of each kind, the same
+// on every run and for every limit, where it listed whichever three the
+// walk of a map met first.
+func TestDiffLimitListsTheSmallestIds(t *testing.T) {
+	const docs = 200
+	store := &fakeDiffStore{
+		refs:        map[string]string{"a": "A", "b": "B"},
+		commitsByTo: map[string][]string{"A": {"c1"}, "B": {"c1", "c2"}},
+		commitTxs:   map[string][]TxRecord{},
+	}
+	id := func(kind string, i int) string { return fmt.Sprintf("%s-%03d", kind, i) }
+	for i := range docs {
+		store.commitTxs["c1"] = append(store.commitTxs["c1"],
+			TxRecord{Collection: "users", DocID: id("changed", i), Op: domain.TxOpPut, TxHash: "old", Timestamp: 1},
+			TxRecord{Collection: "users", DocID: id("removed", i), Op: domain.TxOpPut, TxHash: "old", Timestamp: 1})
+		store.commitTxs["c2"] = append(store.commitTxs["c2"],
+			TxRecord{Collection: "users", DocID: id("added", i), Op: domain.TxOpPut, TxHash: "new", Timestamp: 2},
+			TxRecord{Collection: "users", DocID: id("changed", i), Op: domain.TxOpPut, TxHash: "new", Timestamp: 2},
+			TxRecord{Collection: "users", DocID: id("removed", i), Op: domain.TxOpDelete, TxHash: "gone", Timestamp: 2})
+	}
+	ids := func(entries []DiffEntry) []string {
+		out := make([]string, len(entries))
+		for i, entry := range entries {
+			out[i] = entry.DocID
+		}
+		return out
+	}
+	first := func(kind string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = id(kind, i)
+		}
+		return out
+	}
+	for _, limit := range []int{1, 3, 50, docs, docs + 1, 0} {
+		listed := limit
+		if limit == 0 || limit > docs {
+			listed = docs
+		}
+		for run := range 3 {
+			result, err := NewDiffService(".", store).Diff(context.Background(), "a", "b", DiffOptions{Limit: limit})
+			if err != nil || len(result.Collections) != 1 {
+				t.Fatalf("limit %d: %+v, %v", limit, result, err)
+			}
+			users := result.Collections[0]
+			if users.AddedTotal != docs || users.ChangedAll != docs || users.RemovedAll != docs {
+				t.Fatalf("limit %d: totals %d, %d, %d; want %d of each kind", limit, users.AddedTotal, users.ChangedAll, users.RemovedAll, docs)
+			}
+			for kind, got := range map[string][]DiffEntry{"added": users.Added, "changed": users.Changed, "removed": users.Removed} {
+				if want := first(kind, listed); !slices.Equal(ids(got), want) {
+					t.Fatalf("limit %d, run %d: %s lists %v, want the %d smallest ids %v", limit, run, kind, ids(got), listed, want)
+				}
+			}
+		}
+	}
+}

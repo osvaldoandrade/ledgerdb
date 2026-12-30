@@ -360,7 +360,8 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 //
 //   - HEAD names a file that is not there: LoadStreamHead and WalkStreamTxs
 //     fail with "stream tx missing at <path>", while LoadHeadTx says
-//     domain.ErrDocNotFound, as if there were no document.
+//     domain.ErrDocNotFound, as if there were no document (by its text and
+//     to errors.Is; the error is of the class errHeadTxMissing).
 //   - HEAD is empty: LoadStreamHead returns "" (no document yet), LoadHeadTx
 //     and WalkStreamTxs say domain.ErrDocNotFound; a write then proceeds as for
 //     a new stream.
@@ -386,8 +387,8 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 	if err := store.WalkStreamTxs(ctx, dangling, chain.WalkOptions{}, visitNothing); err == nil || err.Error() != missing {
 		t.Errorf("WalkStreamTxs of a dangling HEAD: %v; want the error %q", err, missing)
 	}
-	if _, err := store.LoadHeadTx(ctx, dangling); err != domain.ErrDocNotFound {
-		t.Errorf("LoadHeadTx of a dangling HEAD: %v; want domain.ErrDocNotFound itself", err)
+	if _, err := store.LoadHeadTx(ctx, dangling); !errors.Is(err, domain.ErrDocNotFound) || err.Error() != domain.ErrDocNotFound.Error() || !errors.Is(err, errHeadTxMissing) {
+		t.Errorf("LoadHeadTx of a dangling HEAD: %v; want the text and the match of domain.ErrDocNotFound, in the class of a missing head tx", err)
 	}
 	// The files of tx/ are still listed, whatever HEAD says.
 	if blobs, err := store.LoadStreamTxs(ctx, dangling); err != nil || len(blobs) != 1 || blobs[0].Path != dangling+"/tx/1_put.txpb" {

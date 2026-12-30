@@ -28,25 +28,26 @@ import (
 // directory whose name starts with DOC_ is a stream, at any depth, so both
 // layouts list.
 // Errors: ctx.Err() itself, checked before each collection and each entry;
-// withMainTree's, but a missing main; collectDocStreams'. Other errors name
+// mainTree's, but a missing main; collectDocStreams'. Other errors name
 // the failed step.
-// Concurrency: holds the handle of the repository for the whole call, so it
-// waits for a maintenance run of the same runtime; it takes no repository lock, so
-// writers and maintenance in other processes do not block it.
+// Concurrency: holds the handle of the repository for the whole call; it
+// takes no repository lock, so writers and maintenance, of this process
+// and of others, do not block it (on Windows a maintenance run of the same
+// runtime keeps the handle, and the call waits for it: handleAcrossGit).
 //
 // Time: O(t + s·log s) | Space: O(s + d·w), where t is the number of entries
 // of the trees below documents/ down to the streams, s the number of
 // streams, d the depth of those trees, of which the walk holds one a level,
-// and w the size of the largest tree read; plus withMainTree's.
+// and w the size of the largest tree read; plus mainTree's.
 func (s *Store) ListDocStreams(ctx context.Context) ([]string, error) {
-	tree, release, err := s.withMainTree(ctx)
+	h, tree, err := s.mainTree(ctx)
 	if errors.Is(err, domain.ErrDocNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer h.release()
 
 	docsTree, err := tree.Tree(domain.DocumentsRoot)
 	if errors.Is(err, object.ErrDirectoryNotFound) {
@@ -132,31 +133,46 @@ func collectDocStreams(ctx context.Context, tree *object.Tree, dir string, depth
 // HEAD cannot be read is still delivered, with its errors in the StreamData
 // (its own tree that cannot be read ends the scan: readStream); a repository
 // without main is the zero result, without error.
-// Errors: ctx.Err() itself; the handle cache's; loadMain's, but a missing
-// main; one wrapping integrity.ErrBaseCommitNotFound and go-git's error for
+// Errors: ctx.Err() itself, also while it waits for the handle; the handle
+// cache's; loadMain's, but a missing main; one wrapping
+// integrity.ErrBaseCommitNotFound and go-git's error for
 // an opts.Since that names no commit, and only for that (resolveCommit says
 // which): a base that is there and cannot be read, an I/O error included,
 // wraps its cause and no sentinel, so that a caller never takes a disk that
 // failed for a base that is gone; rootSubtrees' and descend's; fn's, as it
 // is. Other errors name the failed step. Each comes with the zero result.
-// Concurrency: holds the handle of the repository for the whole scan, fn
-// included, so fn must not call back into a store of this runtime bound to
-// the same path.
+// Concurrency: holds the handle of the repository while it reads a stream
+// and while fn has it, so fn must not call back into a store of this
+// runtime bound to the same path; between two streams it lets the
+// operations that wait for the handle run (repoHandle.yield), so a read or
+// a write of the process waits for one stream, not for the scan. The scan
+// goes on with the commit it resolved first, whatever main is by then. On
+// Windows it keeps the handle from its first stream to its last.
 //
 // Time: O(t + b) | Space: O(depth·w + B), where t is the number of tree
 // entries visited (only those of changed subtrees with opts.Since), b the
 // bytes of the streams delivered, depth that of the trees, w the size of the
 // largest tree read and B the bytes of the largest stream; plus the handle
-// (acquireRepo) and, with opts.Since, resolveCommit's.
+// (take), one atomic load a stream to see whether somebody waits for it,
+// and, with opts.Since, resolveCommit's.
 func (s *Store) ScanStreams(ctx context.Context, opts integrityapp.ScanOptions, fn func(integrityapp.StreamData) error) (integrityapp.ScanResult, error) {
 	if err := ctx.Err(); err != nil {
 		return integrityapp.ScanResult{}, err
 	}
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return integrityapp.ScanResult{}, err
 	}
-	defer release()
+	repo := h.repo
+	defer func() {
+		if h.repo != repo {
+			// The handle was emptied while the scan had yielded it, and
+			// the scan read on through the repository it had: the files
+			// it opened since are nobody else's to close.
+			closePackDescriptors(repo)
+		}
+		h.release()
+	}()
 
 	commit, tree, err := loadMain(repo)
 	if errors.Is(err, domain.ErrDocNotFound) {
@@ -167,7 +183,7 @@ func (s *Store) ScanStreams(ctx context.Context, opts integrityapp.ScanOptions, 
 	}
 	result := integrityapp.ScanResult{Commit: commit.Hash.String()}
 
-	scan := &streamScan{ctx: ctx, includeState: opts.IncludeState, full: true, fn: fn}
+	scan := &streamScan{ctx: ctx, handle: h, includeState: opts.IncludeState, full: true, fn: fn}
 	var level scanLevel
 	if level.doc, level.state, err = rootSubtrees(tree, opts.IncludeState); err != nil {
 		return integrityapp.ScanResult{}, err
@@ -246,10 +262,14 @@ type scanLevel struct {
 	baseDoc, baseState *object.Tree
 }
 
-// streamScan is one run of ScanStreams: its context, its options and the
-// function each stream goes to. It belongs to the goroutine of that run.
+// streamScan is one run of ScanStreams: its context, the handle it reads
+// under, its options and the function each stream goes to. It belongs to
+// the goroutine of that run.
 type streamScan struct {
-	ctx          context.Context
+	ctx context.Context
+	// handle is the handle of the repository, which the scan holds and
+	// yields between two streams.
+	handle       *repoHandle
 	includeState bool
 	// full is false when a base commit was given: descend then skips the
 	// entries that did not change since it.
@@ -300,6 +320,7 @@ func (sc *streamScan) descend(level scanLevel, dir string, depth int) error {
 			if err := sc.fn(data); err != nil {
 				return err
 			}
+			sc.handle.yield()
 			continue
 		}
 
@@ -388,8 +409,11 @@ func (sc *streamScan) readStream(level scanLevel, entry object.TreeEntry, stateE
 // is no tx/, the cause of a tx/ that cannot be read, wrapped, or readBlob's
 // error otherwise. HeadHash is the content hash of the file HEAD names, found
 // among the txs already read when HEAD names one of them; an absent or empty
-// HEAD leaves it empty; HeadErr names the path, with no sentinel, for a HEAD
-// that names a missing file, and is the error of reading it otherwise.
+// HEAD leaves it empty; HeadErr is of the class errHeadTxMissing for a HEAD
+// that names no transaction file of the stream: it names the path ("stream
+// tx missing at <path>") when the file is not there, and what HEAD holds
+// when that is not "tx/<file name>" (invalidHead); it is the error of
+// reading the file otherwise.
 //
 // Time: O(b) | Space: O(b), where b is the bytes of the stream's tx files.
 func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.StreamData {
@@ -421,17 +445,19 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 		data.HeadErr = err
 		return data
 	}
+	if !isHeadTxName(rel) {
+		data.HeadErr = invalidHead(streamPath, rel)
+		return data
+	}
 	relPath := string(rel)
-	if dir, name := path.Split(relPath); path.Clean(dir) == domain.TxDirName {
-		if blob, ok := byName[name]; ok {
-			data.HeadHash = domain.TxHash(blob)
-			return data
-		}
+	if blob, ok := byName[relPath[len(headTxDir):]]; ok {
+		data.HeadHash = domain.TxHash(blob)
+		return data
 	}
 	blob, err := readTreeFile(streamTree, relPath)
 	switch {
 	case errors.Is(err, object.ErrFileNotFound):
-		data.HeadErr = fmt.Errorf("stream tx missing at %s", path.Join(streamPath, relPath))
+		data.HeadErr = fmt.Errorf("%w at %s", errHeadTxMissing, path.Join(streamPath, relPath))
 	case err != nil:
 		data.HeadErr = err
 	default:
@@ -444,9 +470,10 @@ func readStreamData(streamTree *object.Tree, streamPath string) integrityapp.Str
 // when there is no HEAD (or it is empty).
 //
 // Guarantees: the blob's path is basePath joined with what HEAD names.
-// Errors: one with no sentinel, which names the path, when HEAD names a file
-// that is not there; resolveHead's and readTreeFile's for a file that cannot
-// be read.
+// Errors: one of the class errHeadTxMissing when HEAD names no transaction
+// file of the entry: with the text "tx missing at <path>" when the file is
+// not there, and invalidHead's when what HEAD holds is not "tx/<file
+// name>"; resolveHead's and readTreeFile's for a file that cannot be read.
 //
 // Time: O(b) | Space: O(b), where b is the size of the blob.
 func readHeadTarget(tree *object.Tree, basePath string) (chain.TxBlob, bool, error) {
@@ -454,12 +481,15 @@ func readHeadTarget(tree *object.Tree, basePath string) (chain.TxBlob, bool, err
 	if err != nil || len(rel) == 0 {
 		return chain.TxBlob{}, false, err
 	}
+	if !isHeadTxName(rel) {
+		return chain.TxBlob{}, false, invalidHead(basePath, rel)
+	}
 	relPath := string(rel)
 	target := path.Join(basePath, relPath)
 	blob, err := readTreeFile(tree, relPath)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
-			return chain.TxBlob{}, false, fmt.Errorf("tx missing at %s", target)
+			return chain.TxBlob{}, false, &headTxError{text: "tx missing at " + target}
 		}
 		return chain.TxBlob{}, false, err
 	}

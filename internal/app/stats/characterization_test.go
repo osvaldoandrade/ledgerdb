@@ -589,11 +589,10 @@ func TestCharDiffNewestTxWins(t *testing.T) {
 
 // TestCharDiffLimit pins the limit: it caps the entries listed per kind and
 // per collection, while the totals keep counting everything, and it is
-// echoed in the result; zero means no cap. Which entries are listed is not
-// pinned, because today it is not determined: the cap is applied while
-// walking a map, before the entries are sorted, so the same diff can list
-// different documents on each run. Only what holds on every run is
-// asserted here.
+// echoed in the result; zero means no cap. Which entries a capped list
+// holds was not determined when this was written (the cap was applied while
+// a map was walked), so only their number and order are asserted here;
+// TestDiffLimitListsTheSmallestIds pins which ones they are now.
 func TestCharDiffLimit(t *testing.T) {
 	put, del := domain.TxOpPut, domain.TxOpDelete
 	store := &charDiffStore{

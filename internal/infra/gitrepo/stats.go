@@ -156,17 +156,18 @@ func (s *Store) CountObjects(ctx context.Context) (statsapp.CountObjects, error)
 //
 // Time: O(a + b) | Space: O(a + b) for two lines, where a and b are the two
 // results, and one side walks at most as far as the other; O(|L| + |R|) for
-// histories with a merge. Before the walk, the handle (acquireRepo) and the
+// histories with a merge. Before the walk, the handle (take) and the
 // resolution of the two refs (see ResolveRefHash).
 func (s *Store) AheadBehind(ctx context.Context, localRef, remoteRef string) (int, int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return 0, 0, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	var hashes [2]*plumbing.Hash
 	for i, ref := range [2]string{localRef, remoteRef} {
@@ -327,16 +328,17 @@ func isMissingRef(err error) bool {
 // Time: O(r) | Space: O(1), where r is the number of refs go-git may look
 // through; O(n) for both when ref is the start of a hash, or reads as one,
 // where n is the number of objects of the repository: go-git then loads
-// every pack index and searches it. Plus the handle (acquireRepo).
+// every pack index and searches it. Plus the handle (take).
 func (s *Store) ResolveRefHash(ctx context.Context, ref string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return "", err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 	resolved, err := repo.ResolveRevision(plumbing.Revision(ref))
 	if err != nil {
 		return "", fmt.Errorf("resolve %s: %w", ref, err)
@@ -357,16 +359,17 @@ func (s *Store) ResolveRefHash(ctx context.Context, ref string) (string, error) 
 // Concurrency: holds the handle of the repository for the whole call.
 //
 // Time: O(f + t) | Space: O(f + t), where f and t are the numbers of commits
-// reachable from from and from to; plus the handle (acquireRepo).
+// reachable from from and from to; plus the handle (take).
 func (s *Store) CommitsInRange(ctx context.Context, from, to string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	excluded := make(map[plumbing.Hash]struct{})
 	if from != "" {
@@ -411,16 +414,17 @@ func (s *Store) CommitsInRange(ctx context.Context, from, to string) ([]string, 
 //
 // Time: O(t + b) | Space: O(t + b), where t is the size of the trees the
 // diff compares and b the bytes of the tx files read; plus the handle
-// (acquireRepo).
+// (take).
 func (s *Store) CollectCommitTxs(ctx context.Context, commitHash string) ([]statsapp.TxRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	commit, err := repo.CommitObject(plumbing.NewHash(commitHash))
 	if err != nil {

@@ -26,17 +26,18 @@ import (
 // HEAD at a refs/heads/master that never exists; the ledger lives on main.
 //
 // Time: O(p + r + m) | Space: O(m), where p is the cost of taking the
-// handle (see acquireRepo), r the size of packed-refs, which resolving a
+// handle (see take), r the size of packed-refs, which resolving a
 // ref may scan, and m the size of db.yaml.
 func (s *Store) LoadStatus(ctx context.Context) (domain.RepoStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.RepoStatus{}, err
 	}
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return domain.RepoStatus{}, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	_, err = repo.Worktree()
 	status := domain.RepoStatus{IsBare: errors.Is(err, git.ErrIsBareRepository)}

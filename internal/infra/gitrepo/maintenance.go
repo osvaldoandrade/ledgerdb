@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
@@ -49,7 +51,8 @@ const maxFsckOutput = 8 << 10
 // its path (the path the driver resolved). A maintainer serves one run:
 // every composition root makes one for each `maintenance run`.
 // Concurrency: a Maintainer never changes after NewMaintainer, but for
-// start, which its first git command fills, once (sync.Once), and its
+// start, which its first git command fills, once (sync.Once), and held,
+// which LockExclusive and Unlock set (atomic), and its
 // methods may be called from any goroutine. As the port requires, the
 // methods of the steps of a run (PackRefs, ExpireReflogs, Repack,
 // RemoveOrphanPacks, PruneLoose, CheckConnectivity) run while their caller
@@ -59,11 +62,15 @@ const maxFsckOutput = 8 << 10
 // and the count only reads (serve asks it between requests, without the
 // lock, whether maintenance is due).
 type Maintainer struct {
-	// rt holds the handles LockExclusive takes, the git version Repack
-	// reads and the hooks the deletions honor.
+	// rt holds the handle LockExclusive closes the pack files of, the git
+	// version Repack reads and the hooks the deletions honor.
 	rt *Runtime
 	// repoPath is the repository every method works on.
 	repoPath string
+	// held is the lock file of the repository while the lock LockExclusive
+	// returned is held, nil otherwise: every git of the maintainer inherits
+	// it (gitexec.Call.Lock).
+	held atomic.Pointer[os.File]
 	// start is how the git commands of this maintainer are started: what
 	// does not change during a run and costs system calls to find, asked
 	// once, by the first command, for the four or five a run makes.
@@ -86,49 +93,64 @@ func (rt *Runtime) NewMaintainer(repoPath string) *Maintainer {
 }
 
 // maintenanceLock is what LockExclusive returns: the exclusive repository
-// lock and the runtime's handle of the repository, held together.
+// lock and, on Windows, the runtime's handle of the repository, held
+// together.
 //
 // Concurrency: Unlock may be called from any goroutine, any number of
 // times; once makes the first call the only one that releases.
 type maintenanceLock struct {
-	once    sync.Once
-	lock    *objstore.RepoLock
-	release func()
+	once sync.Once
+	m    *Maintainer
+	lock *objstore.RepoLock
+	// resume gives the handle back where LockExclusive kept it
+	// (Runtime.closeForGit).
+	resume func()
 }
 
-// Unlock releases the handle, then the repository lock (the reverse of the
-// order LockExclusive took them in), and returns the lock's error. Only the
-// first call releases anything; every later one returns nil.
+// Unlock gives the handle back, then releases the repository lock (the
+// reverse of the order LockExclusive took them in), and returns the lock's
+// error. Only the first call releases anything; every later one returns
+// nil.
+//
+// Guarantees: the git commands of the maintainer no longer inherit the
+// lock file once Unlock began.
 //
 // Time: O(1) | Space: O(1): an unlock and a close of the lock file.
 func (l *maintenanceLock) Unlock() error {
 	var err error
 	l.once.Do(func() {
-		l.release()
+		l.m.held.Store(nil)
+		l.resume()
 		err = l.lock.Unlock()
 	})
 	return err
 }
 
 // LockExclusive takes the cross-process lock of the repository of m
-// exclusively and then the go-git handle of the runtime, and holds both
-// until Unlock. The handle keeps readers in this process (Go SDK goroutines)
-// from reading a pack that repack is about to delete; the order (file lock
-// first, handle second) matches writers, so the two locks cannot deadlock.
+// exclusively and holds it until Unlock: no LedgerDB writer, of any
+// process, writes while repack and prune delete files. The order (file lock
+// first, handle second) matches writers, so the two cannot deadlock.
 //
-// Guarantees: the pack files the handle keeps open are closed, so that
-// Windows lets repack and prune replace them; nothing is created in a path
-// that is not a repository, since requireGitDir runs before the lock file is
+// Guarantees: the pack files the handle of the runtime keeps open are
+// closed, so that Windows lets repack and prune replace them, and on
+// Windows the handle is held until Unlock, so that no reader of this
+// process opens one meanwhile; elsewhere the handle is free again when
+// LockExclusive returns, and the readers of the process go on beside the
+// run as those of another process do (Runtime.closeForGit). Until Unlock,
+// every git the maintainer starts inherits the lock file, so the lock
+// lasts for as long as one of them runs, also when this process is killed
+// (gitexec.Call.Lock; not on Windows). Nothing is created in a path that
+// is not a repository, since requireGitDir runs before the lock file is
 // opened.
 // Errors: requireGitDir's; domain.ErrRepoBusy itself when writers keep the
-// lock past timeout; ctx.Err() itself when ctx ends first; the other errors
-// of objstore.LockRepoExclusive; the handle cache's (acquireRepo), after
-// which the lock is released again.
+// lock past timeout; ctx.Err() itself when ctx ends first, also while it
+// waits for the handle; the other errors of objstore.LockRepoExclusive; the
+// handle cache's (take), after which the lock is released again.
 // Concurrency: until Unlock, blocks the LedgerDB writers of the repository
-// in every process and every operation of the runtime on it.
+// in every process and, on Windows, every operation of the runtime on it.
 //
 // Time: O(p + f) | Space: O(1), where p is the cost of taking the handle
-// (see acquireRepo) and f the number of pack files the handle keeps open,
+// (see take) and f the number of pack files the handle keeps open,
 // which are closed; plus the wait for the lock, at most timeout.
 func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (maintenanceapp.Unlocker, error) {
 	if _, err := requireGitDir(m.repoPath); err != nil {
@@ -138,13 +160,13 @@ func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (
 	if err != nil {
 		return nil, err
 	}
-	repo, release, err := m.rt.acquireRepo(m.repoPath)
+	resume, err := m.rt.closeForGit(ctx, m.repoPath)
 	if err != nil {
 		_ = lock.Unlock()
 		return nil, err
 	}
-	closePackDescriptors(repo)
-	return &maintenanceLock{lock: lock, release: release}, nil
+	m.held.Store(lock.File())
+	return &maintenanceLock{m: m, lock: lock, resume: resume}, nil
 }
 
 // ObjectStats counts the loose objects and pack files of the repository of
@@ -224,7 +246,7 @@ func (m *Maintainer) git(ctx context.Context, args ...string) (string, error) {
 	})
 	// The options go before the command, so the label is set here:
 	// RunIn would name the call after its first argument.
-	call := gitexec.Call{Label: "git " + args[0], Cut: maxFsckOutput, Found: m.start.found}
+	call := gitexec.Call{Label: "git " + args[0], Cut: maxFsckOutput, Found: m.start.found, Lock: m.held.Load()}
 	out, err := m.rt.git.RunIn(ctx, m.repoPath, call, append(slices.Clip(m.start.options), args...)...)
 	return out.Combined(), err
 }

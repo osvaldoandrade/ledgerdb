@@ -50,8 +50,9 @@ import (
 // first synced write would call a nil flush primitive, and the first fetch
 // or push that needed git would find none. A runtime is not copied: its
 // origin points into it.
-// The map of handles is never nil. A handle, once cached, stays cached for
-// the life of the runtime (invalidateRepo empties it, never removes it).
+// The map of handles is never nil. Past maxCachedHandles the handles that
+// went idle are closed and dropped (dropIdleHandles); invalidateRepo
+// empties a handle, and Close closes its files, and both leave it cached.
 // Concurrency: every method may be called from any goroutine. The handle
 // cache, the compaction registry, the origin (its fetch locks) and the git
 // version have locks of their own, and the switches are atomic. The git
@@ -213,8 +214,8 @@ type testHooks struct {
 	// refs/heads/main moves.
 	casRetry        func(attempt int)
 	beforeRefUpdate func()
-	// uncached makes acquireRepo open an independent, unlocked handle per
-	// call, the only way concurrent writers of one test still race on
+	// uncached makes take open an independent handle per call, one nobody
+	// waits for: the only way concurrent writers of one test still race on
 	// refs/heads/main, as writers in separate processes do. goGitOnly turns
 	// the direct pack reader off, so that go-git reads every object, for
 	// tests that compare both paths.
@@ -269,8 +270,9 @@ func NewRuntime(options ...RuntimeOptions) *Runtime {
 // finish, not to stop, calls WaitBackgroundCompaction first, as serve does.
 //
 // Concurrency: takes the registry's lock to stop and await the compactions,
-// then the cache lock to list the handles, then each handle's lock in turn,
-// after the operation that holds it ends; never two at once.
+// then the cache lock to list the handles, then each handle in turn, after
+// the operation that holds it ends; never two at once. A handle the cache
+// dropped meanwhile (dropIdleHandles) holds no file, and is passed over.
 //
 // Time: O(h + f) | Space: O(h), where h is the number of cached handles and
 // f the number of files they keep open; plus the wait for each merge in

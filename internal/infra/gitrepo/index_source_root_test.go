@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -282,5 +285,52 @@ func BenchmarkCommitTxsAmend(b *testing.B) {
 		}
 		sameTxs(b, "the transactions of the commit", txs, want)
 		b.StartTimer()
+	}
+}
+
+// TestChangedFilesAreReadByTheirIds checks how the listing of a commit
+// reads a file its diff reports: by the id the diff carries, without the
+// tree (none is given here, where the lookup of the path from the root
+// would need one), with the answers of that lookup: the content, "file not
+// found" for an id that names no blob, and, for a path go-git refuses to
+// look up, the lookup's own refusal.
+func TestChangedFilesAreReadByTheirIds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	rt := newTestRuntime(t)
+	store, repo := charRepoWithDocs(t, rt, "a")
+	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "a")
+	head, err := store.LoadHeadTx(ctx, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := rt.take(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.release()
+	_, root, err := loadMain(h.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(name string, id plumbing.Hash) object.ChangeEntry {
+		return object.ChangeEntry{Name: name, TreeEntry: object.TreeEntry{Name: path.Base(name), Mode: filemode.Regular, Hash: id}}
+	}
+	id := plumbing.ComputeHash(plumbing.BlobObject, head.Bytes)
+
+	if got, err := changedFile(h.repo, nil, at(head.Path, id)); err != nil || !bytes.Equal(got, head.Bytes) {
+		t.Fatalf("changedFile by id, without a tree = %d bytes, %v; want the %d of the transaction", len(got), err, len(head.Bytes))
+	}
+	want, wantErr := readTreeFile(root, head.Path)
+	if got, err := changedFile(h.repo, root, at(head.Path, id)); !bytes.Equal(got, want) || err != nil || wantErr != nil {
+		t.Fatalf("changedFile = %d bytes, %v; the lookup of the path gives %d, %v", len(got), err, len(want), wantErr)
+	}
+	if _, err := changedFile(h.repo, nil, at(head.Path, plumbing.NewHash(charHashA))); err != object.ErrFileNotFound {
+		t.Fatalf("changedFile of an id that names no blob: %v; want object.ErrFileNotFound itself", err)
+	}
+	refused := "documents/.git/DOC_x/tx/1_put.txpb"
+	_, wantErr = readTreeFile(root, refused)
+	if _, err := changedFile(h.repo, root, at(refused, id)); err == nil || wantErr == nil || err.Error() != wantErr.Error() {
+		t.Fatalf("changedFile of a path go-git refuses: %v; the lookup says %v", err, wantErr)
 	}
 }

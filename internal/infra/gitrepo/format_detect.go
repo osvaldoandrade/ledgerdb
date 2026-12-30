@@ -81,7 +81,7 @@ func (c collectionFormat) label() string {
 // Time: O(c·w) | Space: O(w), where c is the number of collections and w the
 // size of the largest tree read: a collection costs its tree, the shard and
 // group trees up to its first stream, and the stream's tx/ tree. Plus the
-// handle (acquireRepo).
+// handle (take).
 func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (StreamFormat, error) {
 	return rt.sampleStreamFormat(ctx, repoPath, false)
 }
@@ -114,11 +114,12 @@ func (rt *Runtime) sampleStreamFormat(ctx context.Context, repoPath string, clon
 	if err := ctx.Err(); err != nil {
 		return StreamFormat{}, err
 	}
-	repo, release, err := rt.acquireRepo(repoPath)
+	h, err := rt.take(ctx, repoPath)
 	if err != nil {
 		return StreamFormat{}, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	ref, root, err := formatSampleTree(repo)
 	if err != nil || root == nil {
