@@ -15,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // testCommit stores a commit with parents, an empty tree and a message of
@@ -72,7 +73,7 @@ func testLine(t *testing.T, repo *git.Repository, name string, n int, base plumb
 // found"), and still does when a merge commit makes it necessary.
 func TestAheadBehindCountsTheCommitsTheSidesDoNotShare(t *testing.T) {
 	t.Parallel()
-	gitDir := newBareRepo(t)
+	gitDir := gittest.NewBareRepo(t)
 	repo, err := git.PlainOpen(gitDir)
 	if err != nil {
 		t.Fatal(err)

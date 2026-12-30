@@ -13,6 +13,7 @@ import (
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // doctorTestCommits writes count single-document commits through store, into
@@ -144,12 +145,12 @@ func TestInspectorReportsBrokenMainRef(t *testing.T) {
 }
 
 // TestInspectorEmptyRepositoryWithoutManifest checks the facts of a bare
-// repository fresh from git init (newBareRepo): no main and no error about
+// repository fresh from git init (gittest.NewBareRepo): no main and no error about
 // it, no manifest, and gc.auto not set, since LedgerDB's Init is what sets
 // it; and that a directory that is not a repository is an error.
 func TestInspectorEmptyRepositoryWithoutManifest(t *testing.T) {
 	t.Parallel()
-	repoDir := newBareRepo(t)
+	repoDir := gittest.NewBareRepo(t)
 	facts, err := testRuntime.NewInspector(repoDir).Inspect(context.Background())
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
@@ -212,7 +213,7 @@ func TestInspectorRemoteAndSidecarLag(t *testing.T) {
 	if err != nil || head != commits[2] {
 		t.Fatalf("ReadMainHead = %q, %v; want %s", head, err, commits[2])
 	}
-	empty := newBareRepo(t)
+	empty := gittest.NewBareRepo(t)
 	if head, err := ReadMainHead(empty); err != nil || head != "" {
 		t.Fatalf("ReadMainHead(empty) = %q, %v", head, err)
 	}
@@ -265,6 +266,10 @@ func TestDoctorServiceOnCraftedRepository(t *testing.T) {
 // doctorTestClock is the wall clock, in the local zone, for the doctor use
 // case, which measures the age of lock files with it. It holds nothing and is
 // safe for concurrent use.
+// Why not a clock of internal/testutil/fakes: those stand still or tick by a
+// fixed step, and the ages the doctor reports here are read against the
+// modification times the file system gave the lock files, which only the
+// wall clock agrees with.
 type doctorTestClock struct{}
 
 // Now returns the current local time.

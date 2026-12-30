@@ -2,13 +2,16 @@ package ledgerdbsdk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestConcurrentOpenIndexKeepsOneHandle calls OpenIndex from eight
@@ -46,7 +49,7 @@ func TestConcurrentOpenIndexKeepsOneHandle(t *testing.T) {
 		}
 		close(begin)
 		for i := 0; i < callers; i++ {
-			if err := <-errs; err != nil {
+			if err := testutil.Receive(t, "the return of every OpenIndex call", errs); err != nil {
 				t.Fatalf("round %d: OpenIndex: %v", round, err)
 			}
 		}
@@ -109,6 +112,81 @@ func TestGetIndexedReadsTheTableOfItsOwnCollection(t *testing.T) {
 				if indexed, err := client.GetIndexed(ctx, miss[0], miss[1]); err != ErrNotFound {
 					t.Errorf("GetIndexed(%s, %s) = %+v, %v; want ErrNotFound: the document belongs to the other collection", miss[0], miss[1], indexed, err)
 				}
+			}
+		})
+	}
+}
+
+// TestGetIndexedIntoDecodesThePayloadOfTheRow checks GetIndexedInto, the read
+// of the sidecar that also decodes: it returns the row GetIndexed returns
+// and decodes its payload into the target; the empty payload of a deleted
+// document leaves the target as it was, with Deleted set; and every failure
+// comes back as it is, with a zero row: ErrNotFound for an id the sidecar
+// does not hold, the decoding error for a target the payload does not fit,
+// and ErrIndexNotOpen once the sidecar is closed.
+//
+// No test called the function: a change of the decoding, or of what happens
+// to the target of a deleted document, changed what programs read without
+// any test noticing.
+func TestGetIndexedIntoDecodesThePayloadOfTheRow(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []IndexMode{IndexModeState, IndexModeHistory} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg := offlineTestConfig(newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend))
+			cfg.Index.Mode = mode
+			client := newFormatTestClient(t, cfg)
+			for id, payload := range map[string]string{"kept": `{"name":"Ana","age":7}`, "gone": `{"name":"Bia","age":8}`} {
+				if _, err := client.Put(ctx, "users", id, []byte(payload)); err != nil {
+					t.Fatalf("Put users/%s: %v", id, err)
+				}
+			}
+			if _, err := client.Delete(ctx, "users", "gone"); err != nil {
+				t.Fatalf("Delete users/gone: %v", err)
+			}
+			if err := client.OpenIndex(ctx); err != nil {
+				t.Fatalf("OpenIndex: %v", err)
+			}
+			if _, err := client.SyncIndex(ctx); err != nil {
+				t.Fatalf("SyncIndex: %v", err)
+			}
+			type user struct {
+				Name string `json:"name"`
+				Age  int    `json:"age"`
+			}
+
+			var kept user
+			row, err := client.GetIndexedInto(ctx, "users", "kept", &kept)
+			if err != nil || kept != (user{Name: "Ana", Age: 7}) {
+				t.Fatalf("GetIndexedInto(users, kept) decoded %+v, %v; want Ana, 7", kept, err)
+			}
+			plain, err := client.GetIndexed(ctx, "users", "kept")
+			if err != nil || !reflect.DeepEqual(row, plain) || row.DocID != "kept" || row.Deleted {
+				t.Errorf("GetIndexedInto(users, kept) = %+v; want the row of GetIndexed, %+v (%v)", row, plain, err)
+			}
+
+			untouched := user{Name: "as it was", Age: -1}
+			gone := untouched
+			row, err = client.GetIndexedInto(ctx, "users", "gone", &gone)
+			if err != nil || !row.Deleted || len(row.Payload) != 0 || gone != untouched {
+				t.Errorf("GetIndexedInto(users, gone) = %+v (payload %q), %v, target %+v; want the deleted row without payload and the target untouched",
+					row, row.Payload, err, gone)
+			}
+
+			missing := untouched
+			if row, err := client.GetIndexedInto(ctx, "users", "never", &missing); err != ErrNotFound || !reflect.DeepEqual(row, IndexedDoc{}) || missing != untouched {
+				t.Errorf("GetIndexedInto(users, never) = %+v, %v, target %+v; want a zero row, ErrNotFound and the target untouched", row, err, missing)
+			}
+			var number int
+			var typeErr *json.UnmarshalTypeError
+			if row, err := client.GetIndexedInto(ctx, "users", "kept", &number); !errors.As(err, &typeErr) || !reflect.DeepEqual(row, IndexedDoc{}) {
+				t.Errorf("GetIndexedInto(users, kept) into an int = %+v, %v; want a zero row and the decoding error", row, err)
+			}
+
+			if err := client.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if row, err := client.GetIndexedInto(ctx, "users", "kept", &kept); err != ErrIndexNotOpen || !reflect.DeepEqual(row, IndexedDoc{}) {
+				t.Errorf("GetIndexedInto after Close = %+v, %v; want a zero row and ErrIndexNotOpen", row, err)
 			}
 		})
 	}

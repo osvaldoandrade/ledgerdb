@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-git/go-git/v5/storage"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // The tests of this file check that a writer racing fetch/sync in the same
@@ -257,7 +258,7 @@ func runConcurrentSyncScenario(t *testing.T, rt *Runtime, opts StoreOptions) {
 			}
 		}()
 		close(start)
-		wg.Wait()
+		testutil.WaitGroup(t, "the write, the fetch and the sync of the round", &wg)
 		close(errs)
 		for err := range errs {
 			t.Fatalf("round %d: %v", round, err)
@@ -321,7 +322,7 @@ type syncPackTestRepo struct {
 // Time: O(1) | Space: O(1): one repository and one write.
 func newSyncPackTestRepo(t *testing.T) *syncPackTestRepo {
 	t.Helper()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	rt := newTestRuntime(t, syncTestGitEnv...)
 	store := syncTestRepo(t, rt, StoreOptions{}, "")
 	repo := store.repoPath
@@ -427,8 +428,10 @@ func TestCachedHandleRecoversFromIndexRewrittenDuringReindex(t *testing.T) {
 	p.publish(second, ".pack")
 	_ = p.readCommit(firstTip)
 
-	// The rewrite completes: both packs must be readable again.
-	time.Sleep(10 * time.Millisecond)
+	// The rewrite completes: both packs must be readable again. Nothing is
+	// waited for in between: the complete index differs from the truncated
+	// one in its size, which the stamp of the handle covers, whether or not
+	// the clock of the file system has moved on.
 	p.publish(first, ".idx")
 	for _, tip := range []string{firstTip, secondTip} {
 		if err := p.readCommit(tip); err != nil {

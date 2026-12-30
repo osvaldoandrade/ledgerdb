@@ -20,6 +20,7 @@ import (
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // charCall is one call of the adapter on a repository path, reduced to the
@@ -167,7 +168,7 @@ func TestCharacterizationMissingRepositoryErrors(t *testing.T) {
 			}
 		}
 	}
-	charEqualStrings(t, "directory the calls ran on", charListing(t, root), []string{"empty/"})
+	gittest.EqualStrings(t, "directory the calls ran on", charListing(t, root), []string{"empty/"})
 
 	// Two calls answer without looking for a repository at all.
 	store := NewStore(missing)
@@ -217,7 +218,7 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 	if err == nil || err.Error() != "open git repo: repository does not exist" || !errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("Truncate of a directory that is not a repository: %v", err)
 	}
-	charEqualStrings(t, "directory that is not a repository, after Truncate", charListing(t, notARepository), nil)
+	gittest.EqualStrings(t, "directory that is not a repository, after Truncate", charListing(t, notARepository), nil)
 
 	missing := filepath.Join(t.TempDir(), "missing")
 	_, err = NewStore(missing).Truncate(ctx, plan, unbound)
@@ -234,14 +235,14 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 	if err == nil || err.Error() != "open git repo: empty path" {
 		t.Fatalf("Truncate of an empty path: %v", err)
 	}
-	charEqualStrings(t, "working directory after Truncate of an empty path", charListing(t, workDir), nil)
+	gittest.EqualStrings(t, "working directory after Truncate of an empty path", charListing(t, workDir), nil)
 
-	emptyRepo := newBareRepo(t)
+	emptyRepo := gittest.NewBareRepo(t)
 	_, err = NewStore(emptyRepo).Truncate(ctx, plan, unbound)
 	if err == nil || err.Error() != "read main ref: reference not found" || !errors.Is(err, plumbing.ErrReferenceNotFound) {
 		t.Fatalf("Truncate of a repository without commits: %v", err)
 	}
-	charEqualStrings(t, "refs of a repository without commits, after Truncate", charRefs(t, emptyRepo), []string{"HEAD -> refs/heads/master"})
+	gittest.EqualStrings(t, "refs of a repository without commits, after Truncate", charRefs(t, emptyRepo), []string{"HEAD -> refs/heads/master"})
 }
 
 // TestCharacterizationMissingDocumentErrors pins how the store answers for
@@ -543,7 +544,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	if moves := charReflog(t, repo, "refs/heads/main", started); len(moves) != 1 {
 		t.Errorf("a write that lost wrote to the reflog of main: %+v", moves)
 	}
-	charEqualStrings(t, "repository directory after the lost writes", charListing(t, repo), charWrittenListing())
+	gittest.EqualStrings(t, "repository directory after the lost writes", charListing(t, repo), charWrittenListing())
 
 	// The same write goes through once nothing is in its way.
 	if _, err := store.PutTx(ctx, update(head)); err != nil {
@@ -602,7 +603,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	if _, err := maintainer.LockExclusive(ctx, 20*time.Millisecond); err != domain.ErrRepoBusy {
 		t.Errorf("Maintainer.LockExclusive during a write: %v; want domain.ErrRepoBusy itself", err)
 	}
-	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: maintainer, Clock: &charTickingClock{step: time.Second}})
+	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: maintainer, Clock: charTickingClock(time.Second)})
 	_, err = service.Run(ctx, maintenanceapp.RunOptions{LockTimeout: 20 * time.Millisecond})
 	if !errors.Is(err, domain.ErrRepoBusy) || err.Error() != "lock repository for maintenance: "+busy {
 		t.Errorf("maintenance run during a write: %v", err)
@@ -734,7 +735,7 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	if _, err := store.UpdateLedgerRef(ctx, "refs/ledgerdb/verified", "main", main); err == nil || err.Error() != `invalid expected commit "main" for refs/ledgerdb/verified` {
 		t.Errorf("UpdateLedgerRef from something that is not an id: %v", err)
 	}
-	charEqualStrings(t, "refs after the refused updates", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + main})
+	gittest.EqualStrings(t, "refs after the refused updates", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + main})
 
 	lenient := buildTxWrite(t, stream, putTxDoc("b", 7))
 	lenient.HistoryMode = "rewrite"

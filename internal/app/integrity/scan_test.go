@@ -15,6 +15,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // scanStore is a Store fake over prepared streams. It also has the methods
@@ -486,7 +487,7 @@ func TestVerifyOptionValidation(t *testing.T) {
 		t.Fatalf("expected ErrConflictingOptions, got %v", err)
 	}
 
-	legacy := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{}, store: fakeStore{}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}})
+	legacy := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{}, store: fakeStore{}}, chain.Codecs{Decoder: fakes.MapDecoder{}, Hasher: fakes.MapHasher{}})
 	for _, opts := range []VerifyOptions{{Incremental: true}, {Since: "c1"}} {
 		if _, err := legacy.Verify(context.Background(), opts); !errors.Is(err, ErrIncrementalUnsupported) {
 			t.Fatalf("%+v on a plain store: expected ErrIncrementalUnsupported, got %v", opts, err)

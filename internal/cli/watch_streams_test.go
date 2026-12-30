@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -86,19 +85,16 @@ func (l watchAuditLog) Close() error {
 	return l.index.closeErr
 }
 
-// watchRun runs `index watch` with args on index, until ctx ends or the
-// watch does, and returns its exit code and what it wrote to stdout, a
-// buffer without a lock of its own, and to stderr.
+// watchRun runs `index watch` with args on index, through invoke, until ctx
+// ends or the watch does, and returns its exit code and what it wrote to
+// stdout, a buffer without a lock of its own, and to stderr.
 func watchRun(t *testing.T, ctx context.Context, index *watchIndex, args ...string) (int, string, string) {
 	t.Helper()
 	isolateCLIEnv(t)
-	var stdout bytes.Buffer
 	stderr := &serveLogBuffer{}
 	args = append([]string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db"}, args...)
-	code := runInvocation(ctx, invocation{
-		Args: args, Stdout: &stdout, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}},
-	}).Code
-	return code, stdout.String(), stderr.String()
+	run := invoke(ctx, invocation{Args: args, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}}})
+	return run.Code, run.Stdout, stderr.String()
 }
 
 // TestIndexWatchSharesOneLockedStdoutWithTheAuditLog checks that the result

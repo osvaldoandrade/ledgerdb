@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestTableNamesTakenByOtherObjectsGetASuffix checks the rule of
@@ -45,7 +46,7 @@ func TestTableNamesTakenByOtherObjectsGetASuffix(t *testing.T) {
 			}
 		}
 	})
-	charEqualText(t, "registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
+	testutil.EqualText(t, "registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
 		"Users|collection_Users_d457f20e\nreports|collection_reports_6c5d9a37\nusers|collection_users\n")
 }
 
@@ -67,8 +68,8 @@ func TestExistingCollidingNamesStay(t *testing.T) {
 			}
 		}
 	})
-	charEqualText(t, "sqlite_master", charSchemaDump(t, store.DB()), schema)
-	charEqualText(t, "registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
+	testutil.EqualText(t, "sqlite_master", charSchemaDump(t, store.DB()), schema)
+	testutil.EqualText(t, "registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
 		"Users|collection_Users\nusers|collection_users\n")
 }
 

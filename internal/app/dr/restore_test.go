@@ -22,6 +22,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/backupfix"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // fakeRestorer is a dr.BundleRestorer that records what a restore asked of
@@ -119,18 +122,18 @@ func newRestoreService(restorer dr.BundleRestorer, verifier dr.IntegrityVerifier
 func newTestRestoreService() (*dr.RestoreService, *fakeRestorer, *fakeVerifier) {
 	restorer := &fakeRestorer{}
 	verifier := &fakeVerifier{result: integrityapp.VerifyResult{Streams: 1, Valid: 1}}
-	return newRestoreService(restorer, verifier, fakeClock{now: backupTestTime}), restorer, verifier
+	return newRestoreService(restorer, verifier, fakes.Clock{At: backupfix.TestTime}), restorer, verifier
 }
 
 // backupFixture writes, with newTestBackupService, a v2 archive of the
-// repository of writeRepoFixture whose bundle is "bundle-payload", and
-// returns its path and the repository files it holds. It fails the test
+// repository of backupfix.WriteRepoFixture whose bundle is "bundle-payload",
+// and returns its path and the repository files it holds. It fails the test
 // when the backup fails.
 //
 // Time: O(1), a backup of five small files | Space: O(1).
 func backupFixture(t *testing.T) (string, map[string]string) {
 	t.Helper()
-	repoDir, files := writeRepoFixture(t)
+	repoDir, files := backupfix.WriteRepoFixture(t)
 	out := filepath.Join(t.TempDir(), "b.tgz")
 	if _, err := newTestBackupService(repoDir, []byte("bundle-payload")).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
 		t.Fatalf("backup: %v", err)
@@ -228,7 +231,7 @@ func writeV1Archive(t *testing.T, bundle []byte, manifestBundleHash string) stri
 // Time: O(n) | Space: O(n), where n is the total size of the entries.
 func writeV2Archive(t *testing.T, entries []archiveEntrySpec, mutate func(manifest *dr.BackupManifest, entries []archiveEntrySpec) []archiveEntrySpec) string {
 	t.Helper()
-	manifest := dr.BackupManifest{FormatVersion: dr.BackupFormatVersion, CreatedAt: backupTestTime, LedgerDBVersion: "v1.0.0"}
+	manifest := dr.BackupManifest{FormatVersion: dr.BackupFormatVersion, CreatedAt: backupfix.TestTime, LedgerDBVersion: "v1.0.0"}
 	for _, entry := range entries {
 		manifest.Files = append(manifest.Files, dr.BackupFile{Name: entry.name, Size: int64(len(entry.data)), SHA256: backupDigest(entry.data)})
 		if entry.name == dr.BackupBundleName {
@@ -281,7 +284,7 @@ func assertRestoreRejected(t *testing.T, archive string) {
 	if _, statErr := os.Stat(target); statErr == nil {
 		t.Fatal("target must not be created for an invalid archive")
 	}
-	if leftovers := backupDirEntries(t, parent); len(leftovers) != 0 {
+	if leftovers := backupfix.DirEntries(t, parent); len(leftovers) != 0 {
 		t.Fatalf("restore left files next to its target: %v", leftovers)
 	}
 }
@@ -445,7 +448,7 @@ func TestRestoreRejectsUnsafeEntryNames(t *testing.T) {
 
 			entries := append(validV2Entries(), archiveEntrySpec{name: name, data: []byte("#!/bin/sh\necho owned\n")})
 			assertRestoreRejected(t, writeV2Archive(t, entries, nil))
-			if leftovers := backupDirEntries(t, base); len(leftovers) != 0 {
+			if leftovers := backupfix.DirEntries(t, base); len(leftovers) != 0 {
 				t.Fatalf("restore left files behind: %v", leftovers)
 			}
 		})
@@ -573,7 +576,7 @@ func TestRestoreVerifiesThroughIntegrityVerifierFunc(t *testing.T) {
 		return integrityapp.VerifyResult{Streams: 2, Valid: 2}, nil
 	})
 	restorer := &fakeRestorer{}
-	result, err := newRestoreService(restorer, verify, fakeClock{now: backupTestTime}).
+	result, err := newRestoreService(restorer, verify, fakes.Clock{At: backupfix.TestTime}).
 		Restore(ctx, dr.RestoreOptions{InputPath: archive, TargetPath: target})
 	if err != nil {
 		t.Fatalf("restore: %v", err)
@@ -650,7 +653,7 @@ func TestRestoreKeepsPreexistingEmptyTargetOnFailure(t *testing.T) {
 	if _, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target}); err == nil {
 		t.Fatal("expected restore to fail")
 	}
-	if names := backupDirEntries(t, target); len(names) != 0 {
+	if names := backupfix.DirEntries(t, target); len(names) != 0 {
 		t.Fatalf("target should be empty again, has %v", names)
 	}
 }
@@ -688,7 +691,7 @@ func TestRestoreRefusesNonEmptyOrFileTarget(t *testing.T) {
 // TestRestoreRejectsMissingInput checks that a restore without an input
 // path fails with ErrInvalidBackup.
 func TestRestoreRejectsMissingInput(t *testing.T) {
-	rs := newRestoreService(&fakeRestorer{}, &fakeVerifier{}, fakeClock{now: time.Now()})
+	rs := newRestoreService(&fakeRestorer{}, &fakeVerifier{}, fakes.Clock{At: time.Now()})
 	_, err := rs.Restore(context.Background(), dr.RestoreOptions{})
 	if !errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("expected ErrInvalidBackup, got %v", err)
@@ -713,7 +716,7 @@ func TestVerifyBackupRestoresIntoTemporaryDirectory(t *testing.T) {
 	if report.FormatVersion != dr.BackupFormatVersion || report.VerifiedFiles != len(files)+1 || report.RestoredFiles != len(files) {
 		t.Fatalf("unexpected counts %+v", report)
 	}
-	if report.BundleHash != backupDigest([]byte("bundle-payload")) || !report.CreatedAt.Equal(backupTestTime) {
+	if report.BundleHash != backupDigest([]byte("bundle-payload")) || !report.CreatedAt.Equal(backupfix.TestTime) {
 		t.Fatalf("metadata not reported: %+v", report)
 	}
 	if _, err := os.Stat(restorer.repoPath); err == nil {
@@ -821,7 +824,7 @@ func TestRestoreForgetsTheRepositoryBeforeItsDirectoryGoes(t *testing.T) {
 			if _, err := os.Lstat(restorer.repoPath); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("the directory the repository was built in is still there (%v)", err)
 			}
-			if leftovers := backupDirEntries(t, filepath.Dir(filepath.Dir(restorer.repoPath))); slices.Contains(leftovers, filepath.Base(filepath.Dir(restorer.repoPath))) {
+			if leftovers := backupfix.DirEntries(t, filepath.Dir(filepath.Dir(restorer.repoPath))); slices.Contains(leftovers, filepath.Base(filepath.Dir(restorer.repoPath))) {
 				t.Fatalf("the scratch directory was left behind: %v", leftovers)
 			}
 		})
@@ -871,7 +874,7 @@ func TestRestoreLeavesWhatAppearsAtItsTarget(t *testing.T) {
 				theirs = target
 			}
 			rs, restorer, verifier := newTestRestoreService()
-			restorer.during = func() { charWriteFile(t, theirs, "theirs") }
+			restorer.during = func() { backupfix.WriteFile(t, theirs, "theirs") }
 			if tc.fails {
 				verifier.result = restoreIssues()
 			}
@@ -882,7 +885,7 @@ func TestRestoreLeavesWhatAppearsAtItsTarget(t *testing.T) {
 					t.Fatalf("error = %v, want ErrIntegrityFailed", err)
 				}
 			} else {
-				charAssertErr(t, err, fmt.Sprintf(tc.wantErr, target))
+				backupfix.AssertErr(t, err, fmt.Sprintf(tc.wantErr, target))
 				if !reflect.DeepEqual(result, dr.RestoreResult{}) {
 					t.Fatalf("a refused restore returned %+v", result)
 				}
@@ -891,9 +894,9 @@ func TestRestoreLeavesWhatAppearsAtItsTarget(t *testing.T) {
 				t.Fatalf("what appeared at the target was touched: %q (%v)", data, readErr)
 			}
 			if !tc.file {
-				charAssertDir(t, target, "theirs.txt")
+				backupfix.AssertDir(t, target, "theirs.txt")
 			}
-			charAssertDir(t, parent, "restored")
+			backupfix.AssertDir(t, parent, "restored")
 		})
 	}
 }
@@ -907,7 +910,7 @@ func TestRestoreLeavesWhatAppearsAtItsTarget(t *testing.T) {
 // create, and an empty target empty; one that succeeds leaves the repository
 // and nothing else. Nothing is staged in the temporary directory.
 func TestRestoreWorksNextToItsTargetUntilItPublishes(t *testing.T) {
-	tmp := charIsolateTemp(t)
+	tmp := testutil.IsolateTemp(t)
 	archive, files := backupFixture(t)
 	wantEntries := []string{"collections", "db.yaml", "migrations", "objects"}
 	for _, tc := range []struct {
@@ -937,9 +940,9 @@ func TestRestoreWorksNextToItsTargetUntilItPublishes(t *testing.T) {
 			if filepath.Dir(scratch) != scratchParent || !strings.HasPrefix(filepath.Base(scratch), "ledgerdb-restore-") {
 				t.Fatalf("the repository was built in %s, want a ledgerdb-restore-* directory of %s", restorer.repoPath, scratchParent)
 			}
-			charAssertDir(t, base, wantBase...)
+			backupfix.AssertDir(t, base, wantBase...)
 			if tc.empty {
-				charAssertDir(t, target)
+				backupfix.AssertDir(t, target)
 			}
 
 			rs, _, _ = newTestRestoreService()
@@ -950,22 +953,22 @@ func TestRestoreWorksNextToItsTargetUntilItPublishes(t *testing.T) {
 			if result.TargetPath != target || len(result.RestoredFiles) != len(files) {
 				t.Fatalf("unexpected result %+v", result)
 			}
-			charAssertDir(t, target, wantEntries...)
+			backupfix.AssertDir(t, target, wantEntries...)
 			for rel, content := range files {
 				if got, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(rel))); err != nil || string(got) != content {
 					t.Fatalf("%s restored as %q (%v)", rel, got, err)
 				}
 			}
 			if !tc.empty {
-				charAssertDir(t, base, "a")
-				charAssertDir(t, filepath.Join(base, "a"), "b")
-				charAssertDir(t, filepath.Join(base, "a", "b"), "restored")
+				backupfix.AssertDir(t, base, "a")
+				backupfix.AssertDir(t, filepath.Join(base, "a"), "b")
+				backupfix.AssertDir(t, filepath.Join(base, "a", "b"), "restored")
 			} else {
-				charAssertDir(t, base, "restored")
+				backupfix.AssertDir(t, base, "restored")
 			}
 		})
 	}
-	charAssertDir(t, tmp)
+	backupfix.AssertDir(t, tmp)
 }
 
 // TestRestoreWhereNothingCanBeWritten pins the error of a restore whose
@@ -982,7 +985,7 @@ func TestRestoreWhereNothingCanBeWritten(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
-	tmp := charIsolateTemp(t)
+	tmp := testutil.IsolateTemp(t)
 	archive, _ := backupFixture(t)
 	for _, tc := range []struct {
 		name   string
@@ -1004,12 +1007,117 @@ func TestRestoreWhereNothingCanBeWritten(t *testing.T) {
 				!strings.HasPrefix(filepath.Base(pathErr.Path), "ledgerdb-restore-") {
 				t.Fatalf("error = %v, want a mkdir error of a ledgerdb-restore-* directory of %s", err, locked)
 			}
-			charAssertErr(t, err, "create staging dir: "+pathErr.Error(), fs.ErrPermission)
+			backupfix.AssertErr(t, err, "create staging dir: "+pathErr.Error(), fs.ErrPermission)
 			if restorer.called || !reflect.DeepEqual(result, dr.RestoreResult{}) {
 				t.Fatalf("the restorer ran (%v) or a result came back: %+v", restorer.called, result)
 			}
-			charAssertDir(t, locked)
+			backupfix.AssertDir(t, locked)
 		})
 	}
-	charAssertDir(t, tmp)
+	backupfix.AssertDir(t, tmp)
+}
+
+// failingInstall is the file adapter of a restore whose Install writes the
+// first of the staged repository files and then fails with err, as a disk
+// does that fills while the files are copied: the repository the restorer
+// built is on disk, with part of its files, when the restore must give up.
+// Every other method is the adapter's.
+type failingInstall struct {
+	backupfile.Files
+	err error
+}
+
+// Install copies files[0] to dir as the adapter does, then returns err.
+func (f failingInstall) Install(ctx context.Context, dir string, files []dr.StagedFile) error {
+	if err := f.Files.Install(ctx, dir, files[:1]); err != nil {
+		return err
+	}
+	return f.err
+}
+
+// TestRestoreRollsBackWhenTheRepositoryCannotBeFinished checks what the two
+// failures after the bundle was imported leave behind, for a restore to a
+// target that does not exist, for one into an empty directory and for a
+// backup verify: the repository files cannot be installed, and the verifier
+// itself fails (TestRestoreFailsOnIntegrityIssueAndCleansUp covers a verify
+// that runs and finds issues). The error is the port's own for the install
+// and "verify restored repo: <cause>" for the verifier, with the cause
+// matched by errors.Is, and neither matches ErrIntegrityFailed nor any other
+// sentinel: the CLI must not print issues, nor call the archive invalid, for
+// a disk that is full. The result is zero, also when the verifier returned
+// figures beside its error. Nothing is published: an absent target stays
+// absent and an empty one empty, the scratch directory is gone, and the
+// restorer forgot the repository while its directory still existed, so no
+// handle of a resident process outlives the files.
+func TestRestoreRollsBackWhenTheRepositoryCannotBeFinished(t *testing.T) {
+	tmp := testutil.IsolateTemp(t)
+	archive, _ := backupFixture(t)
+	installErr := errors.New("write collections/orders/schema.json: no space left on device")
+	verifyErr := errors.New("open repository: too many open files")
+	failures := []struct {
+		name     string
+		files    dr.RestoreFiles
+		verifier fakeVerifier
+		wantErr  string
+		cause    error
+		verified bool // the failure comes after the verifier was asked
+	}{
+		{"the repository files cannot be installed", failingInstall{err: installErr},
+			fakeVerifier{result: integrityapp.VerifyResult{Streams: 1, Valid: 1}}, installErr.Error(), installErr, false},
+		{"the verifier fails", backupfile.Files{},
+			fakeVerifier{result: restoreIssues(), err: verifyErr}, "verify restored repo: " + verifyErr.Error(), verifyErr, true},
+	}
+	for _, tc := range failures {
+		for _, where := range []string{"absent target", "empty target", "backup verify"} {
+			t.Run(tc.name+", "+where, func(t *testing.T) {
+				parent := t.TempDir()
+				target := filepath.Join(parent, "restored")
+				if where == "empty target" {
+					if err := os.Mkdir(target, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				restorer, verifier := &fakeRestorer{}, tc.verifier
+				rs := dr.NewRestoreService(dr.RestorePorts{Restorer: restorer, Verifier: &verifier, Files: tc.files, Clock: fakes.Clock{At: backupfix.TestTime}})
+
+				var err error
+				if where == "backup verify" {
+					var report dr.BackupVerifyResult
+					if report, err = rs.VerifyBackup(context.Background(), archive); !reflect.DeepEqual(report, dr.BackupVerifyResult{}) {
+						t.Fatalf("a failed backup verify reported %+v", report)
+					}
+				} else {
+					var result dr.RestoreResult
+					if result, err = rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: target}); !reflect.DeepEqual(result, dr.RestoreResult{}) {
+						t.Fatalf("a failed restore returned %+v", result)
+					}
+				}
+				backupfix.AssertErr(t, err, tc.wantErr)
+				if !errors.Is(err, tc.cause) {
+					t.Fatalf("error %v does not match its cause %v", err, tc.cause)
+				}
+				if !restorer.called || verifier.called != tc.verified {
+					t.Fatalf("restorer called: %v, verifier called: %v; want true and %v", restorer.called, verifier.called, tc.verified)
+				}
+
+				if !restorer.forgotLive(restorer.repoPath) {
+					t.Fatalf("the repository at %s was not forgotten while it existed: forgotten %q, existing then %v", restorer.repoPath, restorer.forgotten, restorer.live)
+				}
+				if _, statErr := os.Lstat(filepath.Dir(restorer.repoPath)); !errors.Is(statErr, fs.ErrNotExist) {
+					t.Fatalf("the scratch directory %s is still there (%v)", filepath.Dir(restorer.repoPath), statErr)
+				}
+				switch where {
+				case "absent target":
+					backupfix.AssertDir(t, parent)
+				case "empty target":
+					backupfix.AssertDir(t, parent, "restored")
+					backupfix.AssertDir(t, target)
+				}
+				if where != "backup verify" && !slices.Contains(restorer.forgotten, target) {
+					t.Fatalf("the target %s was not forgotten: %q", target, restorer.forgotten)
+				}
+			})
+		}
+	}
+	backupfix.AssertDir(t, tmp)
 }

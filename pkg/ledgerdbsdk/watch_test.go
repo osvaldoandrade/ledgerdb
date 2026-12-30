@@ -54,6 +54,22 @@ func watchReturnsWithin(t *testing.T, what string, fn func() error) error {
 	}
 }
 
+// watchReceive receives one value from ch and returns it with true, or the
+// zero value and false once ch is closed, and fails the test with t.Fatalf,
+// naming what, when neither happened within watchTestTimeout: a channel the
+// loop never feeds nor closes then fails the test instead of hanging it.
+// Why not testutil.Receive: the watch tests assert whether a channel was
+// closed or still held a value, which that helper does not tell apart.
+func watchReceive[T any](t *testing.T, what string, ch <-chan T) (value T, open bool) {
+	t.Helper()
+	select {
+	case value, open = <-ch:
+	case <-time.After(watchTestTimeout):
+		t.Fatalf("%s did not come within %s", what, watchTestTimeout)
+	}
+	return value, open
+}
+
 // TestCloseWithUnreadWatchResultsReturnsPromptly reproduces the bug fixed in
 // #129 (the Go SDK index watch): nobody reads WatchResults, so the loop used
 // to block forever on its second send, and Close (StopIndexWatch) then
@@ -72,14 +88,32 @@ func TestCloseWithUnreadWatchResultsReturnsPromptly(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	// Give the loop time to attempt more sends into the full channel.
-	time.Sleep(50 * time.Millisecond)
+	// The loop must have tried to report again into the full channel before
+	// Close: a document written now reaches the sidecar only through a sync
+	// that follows the unread result, and that sync reports. If it never
+	// gets there the loop is stuck, which is the defect, and Close below is
+	// what reports it.
+	ctx := context.Background()
+	if _, err := client.Put(ctx, "users", "late", []byte(`{"late":true}`)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	for deadline := time.Now().Add(watchTestTimeout); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if _, err := client.GetIndexed(ctx, "users", "late"); err == nil {
+			break
+		}
+	}
 
 	if err := watchReturnsWithin(t, "Close", client.Close); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	// The channels are closed once the loop is gone, so ranging consumers end.
-	for range results {
+	drained := watchReturnsWithin(t, "the end of WatchResults after Close", func() error {
+		for range results {
+		}
+		return nil
+	})
+	if drained != nil {
+		t.Fatal(drained)
 	}
 }
 

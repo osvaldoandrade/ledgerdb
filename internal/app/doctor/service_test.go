@@ -8,19 +8,15 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
-// testNow is the time of fixedClock. The tests of both files of the package
-// compute from it the lock ages and maintenance times they expect, so they
-// share it with the clock; nothing writes it.
+// testNow is the time the clock of every service of these tests is stopped
+// at (fakes.Clock), so the staleness of a lock and the printed times do not
+// depend on when the tests run. The tests of the three files of the package
+// compute from it the lock ages and maintenance times they expect; nothing
+// writes it.
 var testNow = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-
-// fixedClock is a Clock stopped at testNow, so the staleness of a lock and
-// the printed times do not depend on when the tests run.
-type fixedClock struct{}
-
-// Now returns testNow.
-func (fixedClock) Now() time.Time { return testNow }
 
 // mainHash is the commit refs/heads/main points to in healthy(), the only
 // head fakeInspector.CommitsBehind accepts.
@@ -111,7 +107,7 @@ func checkByName(t *testing.T, report Report, name string) Check {
 // the number of lock files the inspector reports.
 func diagnose(t *testing.T, inspector *fakeInspector, probe SidecarProbe, opts Options) Report {
 	t.Helper()
-	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Sidecar: probe, Clock: fixedClock{}}).Diagnose(context.Background(), opts)
+	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Sidecar: probe, Clock: fakes.Clock{At: testNow}}).Diagnose(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}
@@ -271,10 +267,10 @@ func TestDiagnoseSidecarLag(t *testing.T) {
 func TestDiagnoseFailsOnlyWhenRepositoryCannotBeInspected(t *testing.T) {
 	inspector := healthy()
 	inspector.inspectErr = errors.New("not a git repository")
-	if _, err := NewService(t.TempDir(), Ports{Inspector: inspector, Clock: fixedClock{}}).Diagnose(context.Background(), Options{}); err == nil {
+	if _, err := NewService(t.TempDir(), Ports{Inspector: inspector, Clock: fakes.Clock{At: testNow}}).Diagnose(context.Background(), Options{}); err == nil {
 		t.Fatal("expected an error")
 	}
-	if _, err := NewService("", Ports{Inspector: healthy(), Clock: fixedClock{}}).Diagnose(context.Background(), Options{}); err == nil {
+	if _, err := NewService("", Ports{Inspector: healthy(), Clock: fakes.Clock{At: testNow}}).Diagnose(context.Background(), Options{}); err == nil {
 		t.Fatal("expected an error for an empty path")
 	}
 }

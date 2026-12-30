@@ -7,7 +7,8 @@ package maintenance
 // maintenance` prints these values, `doctor` reads the record, and the SDK
 // builds the same services, so a refactor of the package or of its wiring
 // must keep them. New helpers carry the prefix "char"; the single-stream
-// fakes and the clock (fakeClock) come from snapshot_service_test.go.
+// fakes come from snapshot_service_test.go, the codec fakes and the clock
+// (fakes.Clock) from internal/testutil/fakes.
 
 import (
 	"context"
@@ -24,6 +25,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // ---------------------------------------------------------------------------
@@ -68,7 +70,7 @@ type charMaintainer struct {
 	// times gives the same instant, so the timestamps and durations of a
 	// result say which port calls happened between two readings and
 	// nothing else.
-	clock *fakeClock
+	clock *fakes.Clock
 	// costs is the time each call takes on clock: charCosts, with the
 	// entries a test changed.
 	costs map[string]time.Duration
@@ -94,14 +96,14 @@ type charMaintainer struct {
 // whose repack chooses "geometric", and that fails nowhere until a test
 // fills fail.
 func newCharMaintainer(stats ...domain.ObjectStats) *charMaintainer {
-	return &charMaintainer{clock: &fakeClock{now: charStart}, costs: charCosts(), stats: stats, strategy: "geometric", fail: map[string]error{}}
+	return &charMaintainer{clock: &fakes.Clock{At: charStart}, costs: charCosts(), stats: stats, strategy: "geometric", fail: map[string]error{}}
 }
 
 // work is the body of every port call: it logs call, moves the clock by the
 // cost of key, and returns the error fail scripts for key.
 func (m *charMaintainer) work(key, call string) error {
 	m.calls = append(m.calls, call)
-	m.clock.now = m.clock.now.Add(m.costs[key])
+	m.clock.At = m.clock.At.Add(m.costs[key])
 	return m.fail[key]
 }
 
@@ -911,8 +913,11 @@ type charStream struct {
 // it did when the store could not walk at all. It records the writes it
 // receives and runs onWrite after each one (a test cancels its context
 // there). Like the git adapter's, it stands for a store bound to the
-// repository of the service, so no call names one. Not safe for concurrent
-// use; the service visits the streams one at a time.
+// repository of the service, so no call names one. It is not
+// memstore.Store: the ids and times add gives its transactions feed the
+// bytes and the hash these tests pin, its walk sees nothing, and it keeps
+// every write. Not safe for concurrent use; the service visits the streams
+// one at a time.
 type charStore struct {
 	t       *testing.T
 	streams map[string]*charStream
@@ -1018,8 +1023,8 @@ func charRealSnapshotService(repoPath string, store *charStore, streams []string
 			Decoder:       txv3.Decoder{},
 			Patcher:       jsonpatch.Patcher{},
 			Hasher:        hash.SHA256{},
-			Clock:         fakeClock{now: time.Unix(0, charSnapshotNanos)},
-			IDs:           fakeIDGen{id: charSnapshotID},
+			Clock:         fakes.Clock{At: time.Unix(0, charSnapshotNanos)},
+			IDs:           fakes.IDs{ID: charSnapshotID},
 		},
 		mode,
 	)
@@ -1239,11 +1244,11 @@ func TestCharSnapshotIssues(t *testing.T) {
 	type setup struct {
 		store         *fakeSnapshotStore
 		reader        chain.StreamStore
-		decoder       mapDecoder
-		patcher       fakePatcher
-		canonicalizer fakeCanonicalizer
-		encoder       *fakeEncoder
-		idGen         fakeIDGen
+		decoder       fakes.MapDecoder
+		patcher       fakes.Patcher
+		canonicalizer fakes.Canonicalizer
+		encoder       *fakes.Encoder
+		idGen         fakes.IDs
 	}
 	cases := []struct {
 		name      string
@@ -1264,12 +1269,12 @@ func TestCharSnapshotIssues(t *testing.T) {
 			"tx_read", "read tx tree: boom", false},
 		{"HEAD without transactions", func(s *setup) { s.store.blobs = nil },
 			"tx_missing", "no tx blobs found", false},
-		{"transaction does not decode", func(s *setup) { s.decoder.err = errors.New("bad wire format") },
+		{"transaction does not decode", func(s *setup) { s.decoder.Err = errors.New("bad wire format") },
 			"tx_decode", "decode tx s/tx/1_put.txpb: bad wire format", false},
 		{"transaction is invalid", func(s *setup) {
 			invalid := patch
 			invalid.Collection = ""
-			s.decoder.txs["tx2"] = invalid
+			s.decoder.Txs["tx2"] = invalid
 		}, "tx_invalid", "invalid tx s/tx/2_patch.txpb: collection is required", false},
 		{"parent is missing", func(s *setup) { s.store.blobs = []chain.TxBlob{blob2} },
 			"chain_invalid", "missing tx h1", false},
@@ -1278,15 +1283,15 @@ func TestCharSnapshotIssues(t *testing.T) {
 		{"two files with the same content", func(s *setup) {
 			s.store.blobs = []chain.TxBlob{blob1, blob2, {Path: "s/tx/3_put.txpb", Bytes: []byte("tx1")}}
 		}, "chain_invalid", "duplicate tx hash h1", false},
-		{"patch does not apply", func(s *setup) { s.patcher.err = errors.New("apply patch: missing path") },
+		{"patch does not apply", func(s *setup) { s.patcher.Err = errors.New("apply patch: missing path") },
 			"rehydrate_failed", "apply patch: missing path", false},
-		{"rebuilt document is empty", func(s *setup) { s.patcher.out = nil },
+		{"rebuilt document is empty", func(s *setup) { s.patcher.Out = nil },
 			"rehydrate_failed", "document not found", false},
-		{"document is not canonical JSON", func(s *setup) { s.canonicalizer.err = errors.New("invalid JSON: duplicate key") },
+		{"document is not canonical JSON", func(s *setup) { s.canonicalizer.Err = errors.New("invalid JSON: duplicate key") },
 			"canonicalize_failed", "invalid JSON: duplicate key", false},
-		{"no transaction id", func(s *setup) { s.idGen.err = errors.New("entropy source: boom") },
+		{"no transaction id", func(s *setup) { s.idGen.Err = errors.New("entropy source: boom") },
 			"write_failed", "entropy source: boom", false},
-		{"transaction does not encode", func(s *setup) { s.encoder.err = errors.New("payload is required") },
+		{"transaction does not encode", func(s *setup) { s.encoder.Err = errors.New("payload is required") },
 			"write_failed", "payload is required", false},
 		{"HEAD moved before the write", func(s *setup) { s.store.writeErr = domain.ErrHeadChanged },
 			"write_failed", "stream head changed", true},
@@ -1300,11 +1305,11 @@ func TestCharSnapshotIssues(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				s := &setup{
 					store:         &fakeSnapshotStore{head: "h2", blobs: []chain.TxBlob{blob1, blob2}},
-					decoder:       mapDecoder{txs: map[string]domain.Transaction{"tx1": put, "tx2": patch}},
-					patcher:       fakePatcher{out: []byte(`{"a":2}`)},
-					canonicalizer: fakeCanonicalizer{out: []byte(`{"a":2}`)},
-					encoder:       &fakeEncoder{out: []byte("encoded")},
-					idGen:         fakeIDGen{id: "01HSNAP"},
+					decoder:       fakes.MapDecoder{Txs: map[string]domain.Transaction{"tx1": put, "tx2": patch}},
+					patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
+					canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
+					encoder:       &fakes.Encoder{Out: []byte("encoded")},
+					idGen:         fakes.IDs{ID: "01HSNAP"},
 				}
 				s.reader = s.store
 				tc.mutate(s)
@@ -1316,8 +1321,8 @@ func TestCharSnapshotIssues(t *testing.T) {
 						Encoder:       s.encoder,
 						Decoder:       s.decoder,
 						Patcher:       s.patcher,
-						Hasher:        mapHasher{values: map[string]string{"tx1": "h1", "tx2": "h2", "encoded": "h3"}},
-						Clock:         fakeClock{now: time.Unix(0, 123)},
+						Hasher:        fakes.MapHasher{Values: map[string]string{"tx1": "h1", "tx2": "h2", "encoded": "h3"}},
+						Clock:         fakes.Clock{At: time.Unix(0, 123)},
 						IDs:           s.idGen,
 					},
 					domain.HistoryModeAppend,

@@ -15,6 +15,8 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // flushLog records, in order, every flush a runtime performs, by the
@@ -408,7 +410,7 @@ func TestConfigurationWritesRefuseADurabilityThatDoesNotExist(t *testing.T) {
 	refused("WriteManifest", bad.WriteManifest(ctx, domain.Manifest{Version: 2, Name: "other"}))
 	refused("WriteSchema", bad.WriteSchema(ctx, "users", []byte(`{}`), nil))
 	refused("WriteCollectionPolicy", bad.WriteCollectionPolicy(ctx, "users", domain.CollectionPolicy{EnforceSchema: true}))
-	charEqualStrings(t, "files of the repository after the refused writes", charListing(t, repo), before)
+	gittest.EqualStrings(t, "files of the repository after the refused writes", charListing(t, repo), before)
 	if got := charReadFile(t, repo, "db.yaml"); !strings.Contains(got, "kept") {
 		t.Fatalf("db.yaml after the refused write: %q", got)
 	}
@@ -431,9 +433,9 @@ func TestConfigurationWritesRefuseADurabilityThatDoesNotExist(t *testing.T) {
 // is asked to flush.
 func TestTruncateFlushesTheDeviceTwice(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	rt, record := fakeGit(t, `exec git "$@"`)
-	gitSetenv(rt, gitIsolatedEnv...)
+	gitSetenv(rt, testutil.IsolatedGitEnv...)
 	store, repo := charRepoWithDocs(t, rt, "a")
 	var log flushLog
 	log.install(rt)
@@ -458,7 +460,7 @@ func TestTruncateFlushesTheDeviceTwice(t *testing.T) {
 	want = append(want, "write out object ./objects/"+starred(id[:2]+"/"+id[2:]), "write out dir ./objects/"+starred(id[:2]), "write out dir ./objects")
 	want = append(want, branch(execution.NewBranch)...)
 	got := log.take(gitDir)
-	charEqualStrings(t, "flushes of a truncate", got, want)
+	gittest.EqualStrings(t, "flushes of a truncate", got, want)
 	if n := deviceFlushes(got); n != 2 {
 		t.Fatalf("a truncate flushed the device %d times, want 2: %q", n, got)
 	}
@@ -484,5 +486,5 @@ func TestCloneFlushesItsManifestOnly(t *testing.T) {
 	if err := rt.Clone(ctx, remote, clone); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
-	charEqualStrings(t, "flushes of a clone", log.take(clone), []string{"flush file ./db.yaml.tmp-*", "flush dir ."})
+	gittest.EqualStrings(t, "flushes of a clone", log.take(clone), []string{"flush file ./db.yaml.tmp-*", "flush dir ."})
 }

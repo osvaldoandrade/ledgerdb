@@ -15,6 +15,7 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // emailUnique returns the unique spec by_email over the field email, which
@@ -425,8 +426,12 @@ func TestUniqueViolationsAreTrackedIncrementally(t *testing.T) {
 	}
 	detectedAt := got[0].detectedAt
 
-	// A third document joins the collision: detected_at is kept.
-	time.Sleep(time.Millisecond)
+	// A third document joins the collision: detected_at is kept. A new
+	// detection would read the wall clock, so the clock must first move past
+	// the time recorded, however coarse its steps are.
+	for time.Now().UnixNano() <= detectedAt {
+		time.Sleep(50 * time.Microsecond)
+	}
 	writeDocs(t, store, "users", specs, map[string]string{"u3": `{"email":"a@x"}`}, &indexapp.ViolationScope{DocIDs: []string{"u3"}})
 	got = violations(t, store, "users")
 	if len(got) != 1 || got[0].docs != `["u1","u2","u3"]` || got[0].detectedAt != detectedAt {
@@ -674,7 +679,7 @@ func TestWriterWaitsForAConcurrentWriter(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	<-released
+	testutil.Receive(t, "the commit of the other writer", released)
 }
 
 // TestUniqueViolationKeysRoundTripExactly guards the incremental refresh,
@@ -1090,7 +1095,7 @@ func TestReadDocConcurrentWithResetAndClose(t *testing.T) {
 	_ = store.Close()
 	close(stop)
 	for range 4 {
-		if err := <-done; err != nil {
+		if err := testutil.Receive(t, "the end of every reader", done); err != nil {
 			t.Error(err)
 		}
 	}

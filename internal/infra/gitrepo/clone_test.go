@@ -15,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
@@ -189,7 +190,7 @@ func TestCloneResolvesRelativeTarget(t *testing.T) {
 			t.Fatalf("Clone into %q cached a handle under the relative spelling", tc.target)
 		}
 	}
-	charEqualStrings(t, "working directory after the clones", cloneTestEntries(t, wd), []string{"clone/", "copy/"})
+	gittest.EqualStrings(t, "working directory after the clones", cloneTestEntries(t, wd), []string{"clone/", "copy/"})
 
 	for _, target := range []string{".", ".."} {
 		if err := testRuntime.Clone(ctx, src, target); !errors.Is(err, os.ErrExist) || err.Error() != "clone path already exists: file already exists" {

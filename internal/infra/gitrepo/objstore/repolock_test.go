@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestRepoLockSharedAndExclusive checks the repository lock between writers
@@ -18,7 +19,7 @@ import (
 func TestRepoLockSharedAndExclusive(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir := newBareRepo(t)
+	dir := gittest.NewBareRepo(t)
 
 	a, err := LockRepoShared(ctx, dir, time.Second)
 	if err != nil {

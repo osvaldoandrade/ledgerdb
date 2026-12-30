@@ -19,6 +19,7 @@ import (
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // Characterization tests of JSON Schema validation: the validator behind
@@ -617,7 +618,7 @@ func TestCharConcurrentValidationsAgree(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the validating goroutines", &wg)
 	close(errs)
 	for err := range errs {
 		t.Error(err)

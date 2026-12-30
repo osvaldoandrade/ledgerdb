@@ -8,6 +8,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // testStreamPath is the one stream the tests of this file verify: the
@@ -21,9 +22,11 @@ const testStreamPath = "documents/users/DOC_e5abfc0c05036361ef9c4c077d58c52d961c
 // select the streams changed since a commit nor keep refs; eachStream adapts
 // them into the Store of VerifyService, so a verify over them reads stream
 // by stream. They record nothing and no call changes them: VerifyService's
-// workers may call the codecs at once. Like the git adapter's, the stores
-// stand for ports bound to the repository of the service, so no call names
-// one; the services of this file are bound to "repo", which they never read.
+// workers may call the codecs at once (those of internal/testutil/fakes:
+// a decoder and a hasher that look bytes up in a table, and a patcher that
+// fails). Like the git adapter's, the stores stand for ports bound to the
+// repository of the service, so no call names one; the services of this
+// file are bound to "repo", which they never read.
 
 // fakeLister is a chain.StreamLister with scripted streams; it never fails.
 type fakeLister struct {
@@ -145,48 +148,6 @@ func statePathOf(streamPath string) string {
 	return domain.StateRoot + "/" + rest
 }
 
-// mapDecoder is a chain.Decoder that looks the bytes of a tx file up in a
-// table.
-type mapDecoder struct {
-	txs map[string]domain.Transaction
-}
-
-// Decode returns the transaction the table holds for data, and an error
-// for bytes it does not know.
-func (d mapDecoder) Decode(data []byte) (domain.Transaction, error) {
-	tx, ok := d.txs[string(data)]
-	if !ok {
-		return domain.Transaction{}, errors.New("missing tx")
-	}
-	return tx, nil
-}
-
-// mapHasher is a chain.Hasher that looks the hash of a tx file up in a
-// table, so a test chooses the hashes the parent links name.
-type mapHasher struct {
-	hashes map[string]string
-}
-
-// SumHex returns the hash the table holds for data, "" for bytes it does
-// not know.
-func (h mapHasher) SumHex(data []byte) string {
-	return h.hashes[string(data)]
-}
-
-// fakePatcher is a chain.Patcher that fails with err when it is set and
-// otherwise turns any document into {"ok":true}.
-type fakePatcher struct {
-	err error
-}
-
-// Apply returns the scripted error, or {"ok":true} whatever its input.
-func (f fakePatcher) Apply(ctx context.Context, docBytes, patch []byte) ([]byte, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return []byte(`{"ok":true}`), nil
-}
-
 // TestVerifyReportsMissingHead checks that a stream without a HEAD is
 // reported as head_missing, an issue and not an error of the call.
 func TestVerifyReportsMissingHead(t *testing.T) {
@@ -197,8 +158,8 @@ func TestVerifyReportsMissingHead(t *testing.T) {
 			store:  fakeStore{head: ""},
 		},
 		chain.Codecs{
-			Decoder: mapDecoder{},
-			Hasher:  mapHasher{},
+			Decoder: fakes.MapDecoder{},
+			Hasher:  fakes.MapHasher{},
 		},
 	)
 
@@ -249,11 +210,11 @@ func TestVerifyAcceptsValidChain(t *testing.T) {
 			},
 		},
 		chain.Codecs{
-			Decoder: mapDecoder{txs: map[string]domain.Transaction{
+			Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{
 				"tx1": tx1,
 				"tx2": tx2,
 			}},
-			Hasher: mapHasher{hashes: map[string]string{
+			Hasher: fakes.MapHasher{Values: map[string]string{
 				"tx1": "h1",
 				"tx2": "h2",
 			}},
@@ -313,12 +274,12 @@ func TestVerifyDetectsOrphanTxs(t *testing.T) {
 			},
 		},
 		chain.Codecs{
-			Decoder: mapDecoder{txs: map[string]domain.Transaction{
+			Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{
 				"tx1": tx1,
 				"tx2": tx2,
 				"tx3": tx3,
 			}},
-			Hasher: mapHasher{hashes: map[string]string{
+			Hasher: fakes.MapHasher{Values: map[string]string{
 				"tx1": "h1",
 				"tx2": "h2",
 				"tx3": "h3",
@@ -373,15 +334,15 @@ func TestVerifyDeepReportsPatchFailure(t *testing.T) {
 			},
 		},
 		chain.Codecs{
-			Decoder: mapDecoder{txs: map[string]domain.Transaction{
+			Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{
 				"tx1": tx1,
 				"tx2": tx2,
 			}},
-			Hasher: mapHasher{hashes: map[string]string{
+			Hasher: fakes.MapHasher{Values: map[string]string{
 				"tx1": "h1",
 				"tx2": "h2",
 			}},
-			Patcher: fakePatcher{err: patchErr},
+			Patcher: fakes.Patcher{Err: patchErr},
 		},
 	)
 

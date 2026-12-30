@@ -9,35 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
-
-// newBareRepo creates an empty bare repository with go-git in a temporary
-// directory and returns its path: a git directory and nothing else (no
-// LedgerDB configuration, no db.yaml, no commit), for tests of refs, locks,
-// packs and records. Fails the test with t.Fatalf when go-git cannot create
-// it. The tests of package objstore, where the ref tests went, have the
-// same helper.
-//
-// Time: O(1) | Space: O(1): one git init on disk.
-func newBareRepo(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	if _, err := git.PlainInit(dir, true); err != nil {
-		t.Fatalf("init: %v", err)
-	}
-	return dir
-}
-
-// hashOf returns a made-up object id, 39 zeros and the digit n+1: distinct
-// ids for n from 0 to 8, which no object stands behind (the tests only
-// compare and store them). The ref tests of package objstore have the same
-// helper.
-func hashOf(n int) plumbing.Hash {
-	return plumbing.NewHash(strings.Repeat("0", 39) + string(rune('1'+n)))
-}
 
 // testRuntime is the runtime of the test process. The tests of this package
 // share it to model one process, as they shared the package variables it

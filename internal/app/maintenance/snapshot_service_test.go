@@ -8,6 +8,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // testStream is the stream path of the single-stream tests of the package.
@@ -34,8 +35,10 @@ func (f fakeStreamLister) ListDocStreams(ctx context.Context) ([]string, error) 
 // stream: whatever stream it is asked for, it answers with head and blobs,
 // keeps the last write, and fails where a test sets an error. Its walk
 // visits nothing, so the snapshot service loads the stream whole, as it did
-// when the store could not walk. Not safe for concurrent use; the service
-// visits the streams one at a time.
+// when the store could not walk. It is not memstore.Store, which holds real
+// transactions and never fails: these tests script the blobs and the error
+// of every call. Not safe for concurrent use; the service visits the
+// streams one at a time.
 type fakeSnapshotStore struct {
 	head     string
 	blobs    []chain.TxBlob
@@ -78,112 +81,10 @@ func (f *fakeSnapshotStore) PutTx(ctx context.Context, write chain.TxWrite) (cha
 	return chain.PutResult{}, nil
 }
 
-// mapDecoder is a chain.Decoder that maps the bytes of a blob to a scripted
-// transaction, so a test chains transactions without encoding them; err,
-// when set, fails every call.
-type mapDecoder struct {
-	txs map[string]domain.Transaction
-	err error
-}
-
-// Decode returns the transaction scripted for data, err when it is set, or
-// the error "missing tx" for bytes it does not know.
-func (d mapDecoder) Decode(data []byte) (domain.Transaction, error) {
-	if d.err != nil {
-		return domain.Transaction{}, d.err
-	}
-	tx, ok := d.txs[string(data)]
-	if !ok {
-		return domain.Transaction{}, errors.New("missing tx")
-	}
-	return tx, nil
-}
-
-// mapHasher is a chain.Hasher that maps bytes to a scripted hash, so the
-// parent links of mapDecoder's transactions are short names such as "h1".
-type mapHasher struct {
-	values map[string]string
-}
-
-// SumHex returns the hash scripted for data, "" for bytes it does not know.
-func (h mapHasher) SumHex(data []byte) string {
-	return h.values[string(data)]
-}
-
-// fakeCanonicalizer is a chain.Canonicalizer that returns out whatever its
-// input, or fails with err.
-type fakeCanonicalizer struct {
-	out []byte
-	err error
-}
-
-// Canonicalize returns out, or err when it is set.
-func (f fakeCanonicalizer) Canonicalize(ctx context.Context, input []byte) ([]byte, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return f.out, nil
-}
-
-// fakeEncoder is a chain.Encoder that returns out whatever the transaction,
-// or fails with err.
-type fakeEncoder struct {
-	out []byte
-	err error
-}
-
-// Encode returns out, or err when it is set.
-func (f *fakeEncoder) Encode(tx domain.Transaction) ([]byte, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return f.out, nil
-}
-
-// fakePatcher is a chain.Patcher that returns out whatever the document and
-// the patch, or fails with err.
-type fakePatcher struct {
-	out []byte
-	err error
-}
-
-// Apply returns out, or err when it is set.
-func (f fakePatcher) Apply(ctx context.Context, docBytes, patch []byte) ([]byte, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	return f.out, nil
-}
-
-// fakeClock is a chain.Clock that reports now however often it is read. A
-// value gives a service one fixed instant; through a pointer a fake moves it
-// between two readings, as charMaintainer does by the cost of each port
-// call. A clock that is moved is not safe for concurrent use; the services
-// read their clock from the goroutine of the call.
-type fakeClock struct {
-	now time.Time
-}
-
-// Now returns the clock's instant.
-func (f fakeClock) Now() time.Time {
-	return f.now
-}
-
-// fakeIDGen is a chain.IDGenerator that returns id and err on every call.
-type fakeIDGen struct {
-	id  string
-	err error
-}
-
-// NewID returns the scripted id and error.
-func (f fakeIDGen) NewID() (string, error) {
-	return f.id, f.err
-}
-
 // fakeCodecs returns the codecs of a service that a test stops before any
 // stream is read: every member a zero fake.
 func fakeCodecs() chain.Codecs {
-	return chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Decoder: mapDecoder{}, Patcher: fakePatcher{}, Hasher: mapHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}}
+	return chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Patcher: fakes.Patcher{}, Hasher: fakes.MapHasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}}
 }
 
 // TestSnapshotInvalidThreshold checks that a threshold of zero is refused
@@ -218,7 +119,7 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 			{Bytes: []byte("tx2")},
 		},
 	}
-	decoder := mapDecoder{txs: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{Txs: map[string]domain.Transaction{
 		"tx1": {
 			TxID:       "t1",
 			Timestamp:  1,
@@ -238,24 +139,24 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 			SchemaVersion: "v1",
 		},
 	}}
-	hasher := mapHasher{values: map[string]string{
+	hasher := fakes.MapHasher{Values: map[string]string{
 		"tx1":     "h1",
 		"tx2":     "h2",
 		"encoded": "h3",
 	}}
-	encoder := &fakeEncoder{out: []byte("encoded")}
+	encoder := &fakes.Encoder{Out: []byte("encoded")}
 
 	service := NewSnapshotService(
 		"repo",
 		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
 		chain.Codecs{
-			Canonicalizer: fakeCanonicalizer{out: []byte(`{"a":2}`)},
+			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
 			Encoder:       encoder,
 			Decoder:       decoder,
-			Patcher:       fakePatcher{out: []byte(`{"a":2}`)},
+			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
 			Hasher:        hasher,
-			Clock:         fakeClock{now: time.Unix(0, 123)},
-			IDs:           fakeIDGen{id: "01HSNAP"},
+			Clock:         fakes.Clock{At: time.Unix(0, 123)},
+			IDs:           fakes.IDs{ID: "01HSNAP"},
 		},
 		domain.HistoryModeAppend,
 	)
@@ -293,7 +194,7 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 			{Bytes: []byte("tx1")},
 		},
 	}
-	decoder := mapDecoder{txs: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{Txs: map[string]domain.Transaction{
 		"tx1": {
 			TxID:       "t1",
 			Timestamp:  1,
@@ -303,7 +204,7 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 			Snapshot:   []byte(`{"a":1}`),
 		},
 	}}
-	hasher := mapHasher{values: map[string]string{
+	hasher := fakes.MapHasher{Values: map[string]string{
 		"tx1": "h1",
 	}}
 
@@ -311,13 +212,13 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 		"repo",
 		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
 		chain.Codecs{
-			Canonicalizer: fakeCanonicalizer{out: []byte(`{"a":1}`)},
-			Encoder:       &fakeEncoder{out: []byte("encoded")},
+			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":1}`)},
+			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
 			Decoder:       decoder,
-			Patcher:       fakePatcher{},
+			Patcher:       fakes.Patcher{},
 			Hasher:        hasher,
-			Clock:         fakeClock{now: time.Unix(0, 123)},
-			IDs:           fakeIDGen{id: "01HSNAP"},
+			Clock:         fakes.Clock{At: time.Unix(0, 123)},
+			IDs:           fakes.IDs{ID: "01HSNAP"},
 		},
 		domain.HistoryModeAppend,
 	)
@@ -341,7 +242,7 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 			{Bytes: []byte("tx2")},
 		},
 	}
-	decoder := mapDecoder{txs: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{Txs: map[string]domain.Transaction{
 		"tx1": {
 			TxID:       "t1",
 			Timestamp:  1,
@@ -359,7 +260,7 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 			ParentHash: "h1",
 		},
 	}}
-	hasher := mapHasher{values: map[string]string{
+	hasher := fakes.MapHasher{Values: map[string]string{
 		"tx1": "h1",
 		"tx2": "h2",
 	}}
@@ -368,13 +269,13 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 		"repo",
 		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
 		chain.Codecs{
-			Canonicalizer: fakeCanonicalizer{},
-			Encoder:       &fakeEncoder{out: []byte("encoded")},
+			Canonicalizer: fakes.Canonicalizer{},
+			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
 			Decoder:       decoder,
-			Patcher:       fakePatcher{},
+			Patcher:       fakes.Patcher{},
 			Hasher:        hasher,
-			Clock:         fakeClock{now: time.Unix(0, 123)},
-			IDs:           fakeIDGen{id: "01HSNAP"},
+			Clock:         fakes.Clock{At: time.Unix(0, 123)},
+			IDs:           fakes.IDs{ID: "01HSNAP"},
 		},
 		domain.HistoryModeAppend,
 	)
@@ -398,7 +299,7 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 			{Bytes: []byte("tx2")},
 		},
 	}
-	decoder := mapDecoder{txs: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{Txs: map[string]domain.Transaction{
 		"tx1": {
 			TxID:       "t1",
 			Timestamp:  1,
@@ -417,7 +318,7 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 			ParentHash: "h1",
 		},
 	}}
-	hasher := mapHasher{values: map[string]string{
+	hasher := fakes.MapHasher{Values: map[string]string{
 		"tx1":     "h1",
 		"tx2":     "h2",
 		"encoded": "h3",
@@ -427,13 +328,13 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 		"repo",
 		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
 		chain.Codecs{
-			Canonicalizer: fakeCanonicalizer{out: []byte(`{"a":2}`)},
-			Encoder:       &fakeEncoder{out: []byte("encoded")},
+			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
+			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
 			Decoder:       decoder,
-			Patcher:       fakePatcher{out: []byte(`{"a":2}`)},
+			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
 			Hasher:        hasher,
-			Clock:         fakeClock{now: time.Unix(0, 123)},
-			IDs:           fakeIDGen{id: "01HSNAP"},
+			Clock:         fakes.Clock{At: time.Unix(0, 123)},
+			IDs:           fakes.IDs{ID: "01HSNAP"},
 		},
 		domain.HistoryModeAppend,
 	)
@@ -461,7 +362,7 @@ func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 			{Bytes: []byte("tx2")},
 		},
 	}
-	decoder := mapDecoder{txs: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{Txs: map[string]domain.Transaction{
 		"tx1": {
 			TxID:       "t1",
 			Timestamp:  1,
@@ -480,7 +381,7 @@ func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 			ParentHash: "h1",
 		},
 	}}
-	hasher := mapHasher{values: map[string]string{
+	hasher := fakes.MapHasher{Values: map[string]string{
 		"tx1":     "h1",
 		"tx2":     "h2",
 		"encoded": "h3",
@@ -490,13 +391,13 @@ func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 		"repo",
 		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream, testStream + "_2"}}, Read: store, Write: store},
 		chain.Codecs{
-			Canonicalizer: fakeCanonicalizer{out: []byte(`{"a":2}`)},
-			Encoder:       &fakeEncoder{out: []byte("encoded")},
+			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
+			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
 			Decoder:       decoder,
-			Patcher:       fakePatcher{out: []byte(`{"a":2}`)},
+			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
 			Hasher:        hasher,
-			Clock:         fakeClock{now: time.Unix(0, 123)},
-			IDs:           fakeIDGen{id: "01HSNAP"},
+			Clock:         fakes.Clock{At: time.Unix(0, 123)},
+			IDs:           fakes.IDs{ID: "01HSNAP"},
 		},
 		domain.HistoryModeAppend,
 	)

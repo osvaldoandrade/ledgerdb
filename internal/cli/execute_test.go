@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,20 +16,25 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// This file holds the ways the tests of the package run the CLI in-process,
-// and the helpers that test files of several commands share. Pick the
-// runner by what the test observes:
+// This file holds the one way the tests of the package run the CLI
+// in-process, invoke, which runs an invocation through the executor
+// (runInvocation), the path the ledgerdb binary takes, and the helpers that
+// test files of several commands share. The other runners are views of
+// invoke for the call shapes the tests use most; pick one by the process the
+// invocation runs in and by what the test observes:
 //
-//   - cliInvokeForTest: the executor (runInvocation), as the binary runs it:
-//     an exit code, and errors rendered on stderr; on testDeps, the one
-//     process the whole test binary shares;
-//   - executeArgs: the same executor on a process of its own, closed when
-//     the invocation ends, with the caller's context and streams;
-//   - runCLI and mustRunCLI: the bare command tree of a process of its own
-//     (newTestRootCmd), without the executor: the error the command
-//     returned, neither rendered nor turned into an exit code;
-//   - invokeCLI (contract_test.go) and runBackupCLI (cmd_backup_test.go):
-//     the bare tree, with a rendering of the error of their own.
+//   - cliInvokeForTest: on testDeps, the one process the whole test binary
+//     shares: the exit code and the two streams;
+//   - runCLI and mustRunCLI: on a process of its own: stdout and the error
+//     the command returned, as it is (cliRun.Err);
+//   - invokeOwn and mustInvokeOwn: on a process of its own: everything invoke
+//     reports;
+//   - executeArgs: as the one invocation of a process of its own, closed
+//     when it ends (Execute), with the caller's context and streams.
+//
+// A test that calls runInvocation itself tests the executor, and
+// charProcess (characterization_ui_test.go) runs Execute on the streams and
+// the arguments of the test process.
 
 // testCloseIdle makes the process of testDeps close its pack files whenever
 // an operation releases them. Windows needs it to remove the repository of a
@@ -78,24 +83,197 @@ func newTestRootCmd() *cobra.Command {
 	return newRootCmd(ownTestDeps())
 }
 
-// runCLI runs one invocation on a fresh command tree of a process of its own
-// (newTestRootCmd), without the executor, and returns what the command wrote
-// to stdout and the error it returned, as it is: neither rendered nor turned
-// into an exit code (a test that wants the classification calls
-// NormalizeError). stderr is discarded; stdin is cobra's default, the
-// process stdin.
+// cliRun is how an invocation a test ran through invoke ended: what the
+// executor reports (its exit code, the command that ran, its --repo), what
+// the invocation wrote, and the error behind the exit code.
+type cliRun struct {
+	invocationResult
+	// Stdout and Stderr are what the invocation wrote to the streams invoke
+	// captured; each stays empty when the test gave the invocation that
+	// stream itself. Stderr ends with the error as the executor rendered it.
+	Stdout string
+	Stderr string
+	// Err is the error the invocation failed with, as the code of the CLI
+	// returned it to cobra, before the executor classified and rendered it:
+	// the value errors.Is and errors.As match, and NormalizeError classifies.
+	// nil when the invocation succeeded. For an invocation that failed
+	// without a hook of the CLI returning an error (see cobraRefusal) it is
+	// that refusal.
+	Err error
+	// Ran is the command cobra resolved and ran, with its flags parsed; nil
+	// when no code of the tree ran.
+	Ran *cobra.Command
+	// logged is the length of Stderr when the last hook of the tree
+	// returned: what the commands wrote themselves (see Logged).
+	logged int
+}
+
+// Logged returns what the commands of the invocation wrote to the captured
+// stderr themselves (the failures a watch retries, a warning), without the
+// error the executor rendered after them.
+func (r cliRun) Logged() string { return r.Stderr[:r.logged] }
+
+// cobraRefusal is the Err of an invocation that failed without any hook of
+// the CLI returning an error: cobra refused it itself (it found no command
+// for the arguments, or one of its own commands refused them), where it
+// calls nothing a test could watch. It carries what the executor made of
+// the refusal, so that a test that expects an error still gets one, and one
+// that expects none fails with what happened. Today only tests that read
+// the exit code and the streams reach it.
+type cobraRefusal struct {
+	code   int    // the exit code of the invocation
+	stderr string // the error as the executor rendered it
+}
+
+// Error returns the rendered error and the exit code.
+func (e cobraRefusal) Error() string {
+	return fmt.Sprintf("cobra refused the invocation (exit %d): %s", e.code, strings.TrimSpace(e.stderr))
+}
+
+// invoke runs inv through the executor (runInvocation), the path the
+// ledgerdb binary takes, and returns how it ended. It is the one way the
+// tests of the package run a command; the other runners of this file are
+// views of it.
+//
+// A nil inv.Stdout or inv.Stderr is captured into the result; a nil
+// inv.Stdin is an empty stdin, never cobra's default, the stdin of the test
+// process, which is not the test's to read. inv.Prepare still runs first.
+//
+// Guarantees: the invocation runs exactly as runInvocation runs it. To
+// report Err, Ran and Logged, which the executor does not return, invoke
+// watches the hooks of the command through inv.Prepare (observeRun): each
+// still runs, with the arguments and the result it had.
+// Concurrency: the captured streams have no lock: a test whose command
+// writes a stream from several goroutines gives it one that has.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
+func invoke(ctx context.Context, inv invocation) cliRun {
+	var run cliRun
+	var stdout, stderr bytes.Buffer
+	if inv.Stdin == nil {
+		inv.Stdin = strings.NewReader("")
+	}
+	if inv.Stdout == nil {
+		inv.Stdout = &stdout
+	}
+	if inv.Stderr == nil {
+		inv.Stderr = &stderr
+	}
+	prepare := inv.Prepare
+	inv.Prepare = func(root *cobra.Command, args []string) {
+		if prepare != nil {
+			prepare(root, args)
+		}
+		observeRun(root, args, func(cmd *cobra.Command, err error) {
+			run.Ran, run.logged = cmd, stderr.Len()
+			if run.Err == nil {
+				run.Err = err
+			}
+		})
+	}
+	run.invocationResult = runInvocation(ctx, inv)
+	run.Stdout, run.Stderr = stdout.String(), stderr.String()
+	switch {
+	case run.Code == 0:
+		// A request for help passes the flag hook as pflag.ErrHelp, which
+		// cobra then answers with the help and no error.
+		run.Err = nil
+	case run.Err == nil:
+		run.Err = cobraRefusal{code: run.Code, stderr: run.Stderr}
+	}
+	return run
+}
+
+// observeRun makes every hook that can fail the invocation of args on the
+// tree of root report to note when it returns: the pre-runs, the argument
+// check, the command and the post-runs of the command cobra will run for
+// args, the persistent hooks of its parents, and the hook cobra passes a
+// flag error through. note gets the command the hook ran for and the error
+// it returned, nil included.
+//
+// Guarantees: a hook that was nil stays nil (cobra reads that as "no hook"),
+// and every other one returns what it returned before. Only the command
+// cobra will run and its parents are looked at, found as cobra finds it
+// (and as refuseUnsupported does for serve); the tree is otherwise left as
+// it was built, and the children of no command are listed, which would sort
+// them and change the order of cobra's suggestions for a mistyped command.
+// When no command of the tree is found for args, only the persistent hooks
+// of the root and the flag error's are watched: either cobra refuses the
+// invocation, and no code of the CLI runs, or it runs one of the commands
+// it adds itself after this (help, completion), below the root.
+// Why the hooks: cobra hands their errors to the executor, which renders
+// them and returns only an exit code; a test that matches the error value
+// has no other place to see it on the path the binary takes.
+//
+// Time: O(a + d) | Space: O(a + d), where a is len(args) and d the depth of
+// the command.
+func observeRun(root *cobra.Command, args []string, note func(cmd *cobra.Command, err error)) {
+	type hook = func(*cobra.Command, []string) error
+	watch := func(run hook) hook {
+		if run == nil {
+			return nil
+		}
+		return func(cmd *cobra.Command, args []string) error {
+			err := run(cmd, args)
+			note(cmd, err)
+			return err
+		}
+	}
+	onFlagError := root.FlagErrorFunc()
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		err = onFlagError(cmd, err)
+		note(cmd, err)
+		return err
+	})
+	cmd, _, err := root.Find(args)
+	if err != nil {
+		cmd = root
+	} else {
+		cmd.PreRunE, cmd.RunE, cmd.PostRunE = watch(cmd.PreRunE), watch(cmd.RunE), watch(cmd.PostRunE)
+		cmd.Args = cobra.PositionalArgs(watch(hook(cmd.Args)))
+	}
+	for ; cmd != nil; cmd = cmd.Parent() {
+		cmd.PersistentPreRunE, cmd.PersistentPostRunE = watch(cmd.PersistentPreRunE), watch(cmd.PersistentPostRunE)
+	}
+}
+
+// invokeOwn runs one invocation through invoke on a process of its own
+// (ownTestDeps), with an empty stdin, and returns everything invoke reports.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
+func invokeOwn(t *testing.T, args ...string) cliRun {
+	t.Helper()
+	return invoke(context.Background(), invocation{Args: args, Deps: ownTestDeps()})
+}
+
+// mustInvokeOwn is invokeOwn for an invocation that must succeed: it fails
+// the test, with both streams, when the exit code is not 0.
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
+func mustInvokeOwn(t *testing.T, args ...string) cliRun {
+	t.Helper()
+	res := invokeOwn(t, args...)
+	if res.Code != 0 {
+		t.Fatalf("ledgerdb %s: exit %d\nstdout: %s\nstderr: %s", strings.Join(args, " "), res.Code, res.Stdout, res.Stderr)
+	}
+	return res
+}
+
+// runCLI runs one invocation through invoke on a process of its own
+// (invokeOwn) and returns what the command wrote to stdout and the error it
+// returned, as it is: neither rendered nor turned into an exit code (a test
+// that wants the classification calls NormalizeError). What the invocation
+// wrote to stderr is dropped.
 //
 // Time: O(c) | Space: O(o), where c is the cost of the command and o the
 // size of its output.
 func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := newTestRootCmd()
-	var stdout, stderr bytes.Buffer
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-	root.SetArgs(args)
-	err := root.ExecuteContext(context.Background())
-	return stdout.String(), err
+	run := invokeOwn(t, args...)
+	return run.Stdout, run.Err
 }
 
 // mustRunCLI is runCLI for an invocation that must succeed: it fails the
@@ -113,36 +291,35 @@ func mustRunCLI(t *testing.T, args ...string) string {
 	return out
 }
 
-// executeArgs runs one CLI invocation in-process the way the ledgerdb binary
-// does (pkg/ledgerdb.Execute), on a process of its own that it closes when the
-// invocation ends, so that a test that runs several keeps no file open in
-// between, which Windows needs to delete a repository. Like Execute, it
-// runs the invocation as the one of its process, whose logger becomes the
-// default logger. Nil streams keep cobra's defaults, the process stdin,
-// stdout and stderr.
+// executeArgs runs one CLI invocation through invoke the way the ledgerdb
+// binary does (pkg/ledgerdb.Execute), on a process of its own that it closes
+// when the invocation ends, so that a test that runs several keeps no file
+// open in between, which Windows needs to delete a repository. Like Execute,
+// it runs the invocation as the one of its process, whose logger becomes the
+// default logger.
+//
+// Requires: stdout and stderr are the caller's streams, never nil (invoke
+// would capture them, and this view returns the exit code alone).
 //
 // Time: O(c) | Space: O(o), where c is the cost of the command and o the
 // size of its output.
 func executeArgs(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	deps, closeProcess := newTestDeps(false)
 	defer closeProcess()
-	return runInvocation(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Deps: deps, Process: true}).Code
+	return invoke(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Deps: deps, Process: true}).Code
 }
 
-// cliInvokeForTest runs one invocation through the executor (runInvocation)
-// on testDeps, with an empty stdin, and returns its exit code, stdout and
-// stderr: an error is rendered on stderr as the binary renders it, as text
-// or, with --json, as JSON.
+// cliInvokeForTest runs one invocation through invoke on testDeps, with an
+// empty stdin, and returns its exit code, stdout and stderr: an error is
+// rendered on stderr as the binary renders it, as text or, with --json, as
+// JSON.
 //
 // Time: O(c) | Space: O(o), where c is the cost of the command and o the
 // size of its output.
 func cliInvokeForTest(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
-	var stdout, stderr bytes.Buffer
-	code := runInvocation(context.Background(), invocation{
-		Args: args, Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr, Deps: testDeps(),
-	}).Code
-	return code, stdout.String(), stderr.String()
+	run := invoke(context.Background(), invocation{Args: args, Deps: testDeps()})
+	return run.Code, run.Stdout, run.Stderr
 }
 
 // cliInitRepoForTest creates a sharded, append-mode repository named "test"
@@ -191,24 +368,6 @@ type plainLogging struct{}
 // LogHandler returns a text handler at the default level on out.
 func (plainLogging) LogHandler(_, _ string, out io.Writer) (slog.Handler, error) {
 	return slog.NewTextHandler(out, nil), nil
-}
-
-// requireGitForCLITest skips the test when no git binary is on PATH: the
-// commands that shell out to git (stats, backup, gc, maintenance run,
-// truncate --yes, and every transport to a local remote) cannot run without
-// it.
-//
-// Why not charRequireGit: that one also skips an old git, because the
-// output a characterization test pins names what newer versions do; nothing
-// these tests assert depends on the version, and they keep running on any.
-//
-// Time: O(p) | Space: O(1), where p is the number of directories of PATH,
-// which exec.LookPath searches.
-func requireGitForCLITest(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
 }
 
 // decodeJSON decodes data, the JSON output of a command, into a T, and fails

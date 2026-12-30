@@ -7,6 +7,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // fakeStatsStore is a StatsStore with scripted answers; it records nothing.
@@ -58,20 +59,6 @@ func (f *fakeStatsStore) AheadBehind(ctx context.Context, localRef, remoteRef st
 	return f.ahead, f.behind, nil
 }
 
-// fakeDecoder decodes a tx file by looking its bytes up in a table and
-// fails on anything else.
-type fakeDecoder struct {
-	txByBytes map[string]domain.Transaction
-}
-
-// Decode returns the transaction the table holds for data.
-func (f fakeDecoder) Decode(data []byte) (domain.Transaction, error) {
-	if tx, ok := f.txByBytes[string(data)]; ok {
-		return tx, nil
-	}
-	return domain.Transaction{}, errors.New("unknown blob")
-}
-
 // TestStatsAggregatesCollections checks the figures of two collections, their
 // order by name, and that the manifest and the branch distance pass through.
 func TestStatsAggregatesCollections(t *testing.T) {
@@ -110,8 +97,8 @@ func TestStatsAggregatesCollections(t *testing.T) {
 		behind:    1,
 	}
 
-	decoder := fakeDecoder{
-		txByBytes: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{
+		Txs: map[string]domain.Transaction{
 			"u1a": {Timestamp: 10, Collection: "users", DocID: "x", Op: domain.TxOpPut},
 			"u1b": {Timestamp: 30, Collection: "users", DocID: "x", Op: domain.TxOpPatch},
 			"u2a": {Timestamp: 20, Collection: "users", DocID: "y", Op: domain.TxOpPut},
@@ -165,8 +152,8 @@ func TestStatsCollectionFilter(t *testing.T) {
 			"documents/items/bb/DOC_y": {{Bytes: []byte("i")}},
 		},
 	}
-	decoder := fakeDecoder{
-		txByBytes: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{
+		Txs: map[string]domain.Transaction{
 			"u": {Timestamp: 1, Collection: "users", DocID: "x", Op: domain.TxOpPut},
 			"i": {Timestamp: 2, Collection: "items", DocID: "y", Op: domain.TxOpPut},
 		},
@@ -186,7 +173,7 @@ func TestStatsCollectionFilter(t *testing.T) {
 func TestStatsPropagatesStatusError(t *testing.T) {
 	wantErr := errors.New("boom")
 	store := &fakeStatsStore{statusErr: wantErr}
-	svc := NewService(".", store, chain.Codecs{Decoder: fakeDecoder{}})
+	svc := NewService(".", store, chain.Codecs{Decoder: fakes.MapDecoder{}})
 	_, err := svc.Stats(context.Background(), Options{})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected wantErr, got %v", err)

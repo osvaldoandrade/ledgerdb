@@ -14,6 +14,8 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // writeDocs performs n puts of a few documents with the given store, into
@@ -56,15 +58,15 @@ func TestWritesKeepPackCountBounded(t *testing.T) {
 	}
 	writeDocs(t, ctx, store, 200, "doc")
 
-	packs := packFilesIn(t, repoDir, "pack-*.pack")
+	packs := gittest.PackFilesIn(t, repoDir, "pack-*.pack")
 	if len(packs) >= objstore.CompactTriggerPacks+12 {
 		t.Fatalf("%d packs after 200 writes: compaction is not bounding them", len(packs))
 	}
-	if left := stagedTempFiles(t, repoDir); len(left) != 0 {
+	if left := gittest.StagedTempFiles(t, repoDir); len(left) != 0 {
 		t.Fatalf("temporary files left behind: %v", left)
 	}
 	gitFsck(t, rt, repoDir, "--full", "--strict")
-	for _, idx := range packFilesIn(t, repoDir, "pack-*.idx") {
+	for _, idx := range gittest.PackFilesIn(t, repoDir, "pack-*.idx") {
 		if out, err := gitCommand(rt, "-C", repoDir, "verify-pack", idx).CombinedOutput(); err != nil {
 			t.Fatalf("git verify-pack %s: %v\n%s", filepath.Base(idx), err, out)
 		}
@@ -119,8 +121,8 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	}
 	before := allObjectIDs(t, rt, repoDir)
 
-	counter := &syncCounter{}
-	base, err := objstore.MergePacks(ctx, repoDir, packs, true, counter.ops())
+	counter := &gittest.SyncCounter{}
+	base, err := objstore.MergePacks(ctx, repoDir, packs, true, syncOps(counter))
 	if err != nil {
 		t.Fatalf("mergePacks: %v", err)
 	}
@@ -130,7 +132,7 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n != 1 {
+	if n := len(gittest.PackFilesIn(t, repoDir, "pack-*.pack")); n != 1 {
 		t.Fatalf("expected only the merged pack, have %d", n)
 	}
 	if out, err := gitCommand(rt, "-C", repoDir, "verify-pack", base+".idx").CombinedOutput(); err != nil {
@@ -141,9 +143,9 @@ func TestMergePacksResolvesDeltaEntries(t *testing.T) {
 	if len(after) != len(before) {
 		t.Fatalf("merged pack holds %d objects, the sources held %d", len(after), len(before))
 	}
-	if counter.barriers.Load() != 2 || counter.writeouts.Load() != 2 {
+	if counter.Barriers.Load() != 2 || counter.Writeouts.Load() != 2 {
 		t.Fatalf("merge must write out pack and index and order the renames before deletions (barriers=%d writeouts=%d)",
-			counter.barriers.Load(), counter.writeouts.Load())
+			counter.Barriers.Load(), counter.Writeouts.Load())
 	}
 }
 
@@ -198,10 +200,10 @@ func TestMergePacksRejectsCorruptEntries(t *testing.T) {
 	if _, err := objstore.MergePacks(ctx, repoDir, packs, false, objstore.PlatformOps); err == nil || !strings.Contains(err.Error(), "CRC") {
 		t.Fatalf("mergePacks error = %v, want a CRC failure", err)
 	}
-	if left := stagedTempFiles(t, repoDir); len(left) != 0 {
+	if left := gittest.StagedTempFiles(t, repoDir); len(left) != 0 {
 		t.Fatalf("failed merge left files behind: %v", left)
 	}
-	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n != 3 {
+	if n := len(gittest.PackFilesIn(t, repoDir, "pack-*.pack")); n != 3 {
 		t.Fatalf("failed merge changed the packs (%d)", n)
 	}
 }
@@ -273,7 +275,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 			}
 		}(w)
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the writers beside the compactions", &wg)
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
@@ -288,7 +290,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 			}
 		}
 	}
-	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= objstore.CompactTriggerPacks+12 {
+	if n := len(gittest.PackFilesIn(t, repoDir, "pack-*.pack")); n >= objstore.CompactTriggerPacks+12 {
 		t.Fatalf("%d packs: compaction did not keep up", n)
 	}
 }
@@ -315,7 +317,7 @@ func TestBackgroundCompactionBoundsPacks(t *testing.T) {
 	}
 	writeDocs(t, ctx, store, 120, "bg")
 	rt.WaitBackgroundCompaction()
-	if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n >= objstore.CompactTriggerPacks+12 {
+	if n := len(gittest.PackFilesIn(t, repoDir, "pack-*.pack")); n >= objstore.CompactTriggerPacks+12 {
 		t.Fatalf("%d packs: background compaction did not run", n)
 	}
 	gitFsck(t, rt, repoDir, "--full", "--strict")

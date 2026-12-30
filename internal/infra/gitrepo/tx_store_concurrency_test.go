@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestPutTxConcurrentCAS checks the compare-and-swap of a stream head
@@ -73,7 +75,7 @@ func TestPutTxConcurrentCAS(t *testing.T) {
 		_, err := store.PutTx(ctx, write2)
 		results <- err
 	}()
-	wg.Wait()
+	testutil.WaitGroup(t, "the two writers", &wg)
 	close(results)
 
 	var success, headChanged int
@@ -164,8 +166,15 @@ func installRetryHook(t testing.TB, c *cascadeRetryCounter) {
 //
 // What it asserts: a single writer never retries, and from 16 writers at
 // least one retry happens (otherwise the test would no longer exercise the
-// loop). The distribution itself is logged, not checked. Writers run as
-// independent processes; skipped under -short.
+// loop). The distribution itself is logged, not checked. And no
+// acknowledged write is lost, whatever the contention: read afterwards
+// through a runtime of its own, as another process reads the repository,
+// every write PutTx returned without an error is a file of its stream, each
+// stream holds its seed and its acknowledged writes and nothing else (a
+// write that failed left nothing behind), the head of each stream is its
+// last acknowledged write, and main gained exactly one commit per
+// acknowledged write. Writers run as independent processes; skipped under
+// -short.
 func TestCASRetryDistribution_Ramp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping CAS retry ramp under -short")
@@ -243,6 +252,15 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 			// come from the CAS retry loop on refs/heads/main.
 			ownCounter := &cascadeRetryCounter{}
 			installRetryHook(t, ownCounter)
+			// The repository as another process reads it: a runtime of its
+			// own, whose one handle serves every check below (the writers'
+			// runtime opens a handle per call here).
+			reader := newTestRuntime(t)
+			seeded := countMainCommits(t, reader, repoDir)
+			// What each writer was told was written: the hashes of its
+			// acknowledged writes, in order, each slice written by its
+			// writer alone and read once the writers ended.
+			ownAcked, hotAcked := make([][]string, writers), make([][]string, writers)
 
 			var ownWrites, ownErrors atomic.Int64
 			var wg sync.WaitGroup
@@ -262,7 +280,11 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							Patch:      []byte(`[{"op":"replace","path":"/v","value":1}]`),
 							ParentHash: currentParent,
 						}
-						write := buildTxWrite(t, streamPath, tx)
+						write, err := encodeTxWrite(streamPath, tx)
+						if err != nil {
+							t.Error(err)
+							return
+						}
 						res, err := store.PutTx(ctx, write)
 						if err != nil {
 							// Under high CAS contention go-git may surface
@@ -276,11 +298,12 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							continue
 						}
 						ownWrites.Add(1)
+						ownAcked[i] = append(ownAcked[i], res.TxHash)
 						currentParent = res.TxHash
 					}
 				}()
 			}
-			wg.Wait()
+			testutil.WaitGroup(t, "the writers of their own documents", &wg)
 
 			ownTotal := ownCounter.total()
 			ownHist := ownCounter.snapshot()
@@ -311,7 +334,11 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							Patch:      []byte(`[{"op":"replace","path":"/v","value":1}]`),
 							ParentHash: parent,
 						}
-						write := buildTxWrite(t, hotStreamPath, tx)
+						write, err := encodeTxWrite(hotStreamPath, tx)
+						if err != nil {
+							t.Error(err)
+							return
+						}
 						res, err := store.PutTx(ctx, write)
 						if err != nil {
 							hotErrors.Add(1)
@@ -321,11 +348,12 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							continue
 						}
 						hotWrites.Add(1)
+						hotAcked[i] = append(hotAcked[i], res.TxHash)
 						currentHot.Store(res.TxHash)
 					}
 				}()
 			}
-			wg.Wait()
+			testutil.WaitGroup(t, "the writers of the hot document", &wg)
 
 			hotTotal := hotCounter.total()
 			hotHist := hotCounter.snapshot()
@@ -363,6 +391,20 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 				if ownTotal == 0 && hotTotal == 0 {
 					t.Fatalf("writers=%d: expected at least one CAS retry, observed none", writers)
 				}
+			}
+
+			// No acknowledged write is lost, and no failed one was written.
+			stored := reader.NewStore(repoDir, StoreOptions{})
+			for i, acked := range ownAcked {
+				rampStreamHolds(t, stored, ownStreams[i], ownParents[i], acked)
+				last := append([]string{ownParents[i]}, acked...)[len(acked)]
+				if head, err := stored.LoadStreamHead(ctx, ownStreams[i]); err != nil || head != last {
+					t.Fatalf("head of %s = %q (%v), want its last acknowledged write %q", ownStreams[i], head, err, last)
+				}
+			}
+			rampStreamHolds(t, stored, hotStreamPath, hotParent, slices.Concat(hotAcked...))
+			if got, want := int64(countMainCommits(t, reader, repoDir)-seeded), r.ownWrites+r.hotWrites; got != want {
+				t.Fatalf("main gained %d commits for %d acknowledged writes", got, want)
 			}
 		})
 	}
@@ -426,7 +468,11 @@ func BenchmarkCASContention(b *testing.B) {
 				Patch:      []byte(`[{"op":"replace","path":"/v","value":1}]`),
 				ParentHash: h,
 			}
-			write := buildTxWrite(b, streamPath, tx)
+			write, err := encodeTxWrite(streamPath, tx)
+			if err != nil {
+				b.Error(err)
+				return
+			}
 			res, err := store.PutTx(ctx, write)
 			if err != nil {
 				if errors.Is(err, domain.ErrHeadChanged) {
@@ -435,7 +481,8 @@ func BenchmarkCASContention(b *testing.B) {
 					}
 					continue
 				}
-				b.Fatalf("PutTx: %v", err)
+				b.Errorf("PutTx: %v", err)
+				return
 			}
 			currentHead.Store(res.TxHash)
 		}
@@ -444,33 +491,65 @@ func BenchmarkCASContention(b *testing.B) {
 	b.ReportMetric(float64(counter.total()), "cas_retries")
 }
 
-// buildTxWrite encodes tx as TxV3 and returns the chain.TxWrite that PutTx
+// rampStreamHolds fails the test unless the stream at streamPath holds
+// exactly its seed and the acknowledged writes: every hash of acked is the
+// content hash of one of its transaction files, and it has no file besides
+// those and the seed. A missing hash is an acknowledged write that was lost;
+// a file too many is a write that failed and was written all the same.
+//
+// Time: O(n·b) | Space: O(n·b), where n is the number of transactions of
+// the stream and b their size: one full load, each file hashed once.
+func rampStreamHolds(t *testing.T, store *Store, streamPath, seed string, acked []string) {
+	t.Helper()
+	blobs, err := store.LoadStreamTxs(context.Background(), streamPath)
+	if err != nil {
+		t.Fatalf("load %s: %v", streamPath, err)
+	}
+	stored := make(map[string]bool, len(blobs))
+	for _, blob := range blobs {
+		stored[hash.SHA256{}.SumHex(blob.Bytes)] = true
+	}
+	for _, want := range append([]string{seed}, acked...) {
+		if !stored[want] {
+			t.Fatalf("%s lost the acknowledged write %s (%d acknowledged, %d stored)", streamPath, want, len(acked), len(blobs)-1)
+		}
+	}
+	if len(blobs) != len(acked)+1 {
+		t.Fatalf("%s holds %d transactions for its seed and %d acknowledged writes: a write that failed was stored", streamPath, len(blobs), len(acked))
+	}
+}
+
+// encodeTxWrite encodes tx as TxV3 and returns the chain.TxWrite that PutTx
 // takes for it at streamPath, with its SHA-256 hash: no state entry, no
 // expected head and no history mode (the store writes it in the append
 // mode), which callers set when they need them. The write names no
 // repository: the store that takes it is bound to one. It writes nothing.
-// Fails the test with t.Fatalf when tx does not encode.
 //
-// Concurrency: it touches no shared state, so writers may build their
-// writes on their own goroutines.
+// Errors: the encoder's, when tx does not encode.
+// Concurrency: it touches no shared state and fails no test, so the
+// goroutines a test starts build their writes with it (a goroutine that is
+// not the test's may not call t.Fatalf) and report the error themselves.
 //
 // Time: O(x) | Space: O(x), where x is the size of the encoded transaction.
+func encodeTxWrite(streamPath string, tx domain.Transaction) (chain.TxWrite, error) {
+	txBytes, err := txv3.Encoder{}.Encode(tx)
+	if err != nil {
+		return chain.TxWrite{}, fmt.Errorf("encode %s: %w", tx.TxID, err)
+	}
+	return chain.TxWrite{StreamPath: streamPath, TxBytes: txBytes, TxHash: hash.SHA256{}.SumHex(txBytes), Tx: tx}, nil
+}
+
+// buildTxWrite is encodeTxWrite for the goroutine of a test: it fails the
+// test with t.Fatalf when tx does not encode.
+//
+// Time: O(x) | Space: O(x), as encodeTxWrite.
 func buildTxWrite(t testing.TB, streamPath string, tx domain.Transaction) chain.TxWrite {
 	t.Helper()
-
-	encoder := txv3.Encoder{}
-	txBytes, err := encoder.Encode(tx)
+	write, err := encodeTxWrite(streamPath, tx)
 	if err != nil {
 		t.Fatalf("Encode returned error: %v", err)
 	}
-
-	txHash := hash.SHA256{}.SumHex(txBytes)
-	return chain.TxWrite{
-		StreamPath: streamPath,
-		TxBytes:    txBytes,
-		TxHash:     txHash,
-		Tx:         tx,
-	}
+	return write
 }
 
 // simulateIndependentProcesses disables the repository cache of rt so each

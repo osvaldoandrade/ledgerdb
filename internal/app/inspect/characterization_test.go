@@ -47,7 +47,9 @@ func (r *charReader) ReadBlob(ctx context.Context, objectHash string) ([]byte, e
 	return r.data, r.err
 }
 
-// charDecoder returns a scripted result and counts the calls.
+// charDecoder returns a scripted result and counts the calls. It is not
+// fakes.Decoder, which records nothing: these tests check how often the
+// decoder was called and with which bytes.
 type charDecoder struct {
 	tx    domain.Transaction
 	err   error
@@ -63,7 +65,8 @@ func (d *charDecoder) Decode(data []byte) (domain.Transaction, error) {
 	return d.tx, d.err
 }
 
-// charHasher returns a fixed sum and counts the calls.
+// charHasher returns a fixed sum and counts the calls. It is not
+// fakes.Hasher, for the reason charDecoder is not fakes.Decoder.
 type charHasher struct {
 	sum   string
 	calls int

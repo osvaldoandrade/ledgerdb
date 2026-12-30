@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestInitConfiguresMaintenanceDefaults checks the git configuration Init
@@ -92,7 +93,7 @@ func TestInitPointsHEADAtMain(t *testing.T) {
 // does not gc a cloned replica on its own either.
 func TestCloneAppliesRepoDefaults(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	src := t.TempDir()
 	store := NewStore(src)

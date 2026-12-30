@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"path/filepath"
@@ -58,13 +57,10 @@ func (d *passedDocs) Get(context.Context, string, string) (docapp.GetResult, err
 }
 
 // passedRun runs one invocation on deps with stdin as its standard input,
-// through the executor, and returns its exit code and its two streams.
+// through invoke, and returns its exit code and its two streams.
 func passedRun(deps Deps, stdin string, args ...string) (int, string, string) {
-	var stdout, stderr bytes.Buffer
-	code := runInvocation(context.Background(), invocation{
-		Args: args, Stdin: strings.NewReader(stdin), Stdout: &stdout, Stderr: &stderr, Deps: deps,
-	}).Code
-	return code, stdout.String(), stderr.String()
+	run := invoke(context.Background(), invocation{Args: args, Stdin: strings.NewReader(stdin), Deps: deps})
+	return run.Code, run.Stdout, run.Stderr
 }
 
 // passedResponses decodes the response lines serve wrote, and fails the test
@@ -176,14 +172,11 @@ func TestPassedOnListsOnlyTheFlagsThatWereSet(t *testing.T) {
 			[]string{"--durability=relaxed", "--log-format=json", "--log-level=debug", "--sign=true"}},
 	}
 	for _, tc := range cases {
-		root := newRootCmd(Deps{})
-		root.SetArgs(tc.args)
-		root.SetOut(&bytes.Buffer{})
-		cmd, err := root.ExecuteContextC(context.Background())
-		if err != nil {
-			t.Fatalf("%q: %v", tc.args, err)
+		run := invoke(context.Background(), invocation{Args: tc.args})
+		if run.Err != nil {
+			t.Fatalf("%q: %v", tc.args, run.Err)
 		}
-		if got := passedOn(cmd); !slices.Equal(got, tc.want) {
+		if got := passedOn(run.Ran); !slices.Equal(got, tc.want) {
 			t.Errorf("passedOn after %q = %q, want %q", tc.args, got, tc.want)
 		}
 	}

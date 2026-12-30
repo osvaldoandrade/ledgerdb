@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // newBundleTestRepo creates a repository in a temporary directory, with a
@@ -53,7 +54,7 @@ func newBundleTestRepo(t *testing.T, docs ...string) (*Store, string) {
 // restore.
 func TestBundleRestoreRoundTrip(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	store, _ := newBundleTestRepo(t, "alice", "bob")
 
@@ -94,7 +95,7 @@ func TestBundleRestoreRoundTrip(t *testing.T) {
 // git resolves a relative bundle path against -C; Bundle must not drop the
 // bundle inside the repository when the caller passes a relative path.
 func TestBundleResolvesRelativePathAgainstWorkingDirectory(t *testing.T) {
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	store, src := newBundleTestRepo(t, "alice")
 	wd := t.TempDir()
 	t.Chdir(wd)
@@ -114,7 +115,7 @@ func TestBundleResolvesRelativePathAgainstWorkingDirectory(t *testing.T) {
 // example a repository that lived there before). RestoreBundle must drop it.
 func TestRestoreBundleDropsCachedHandle(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	source, _ := newBundleTestRepo(t, "alice", "bob")
 	bundle := filepath.Join(t.TempDir(), "repo.bundle")
@@ -192,7 +193,7 @@ func bundleTestHandleOpen(t *testing.T, repoPath string) bool {
 // would look like a successful restore.
 func TestRestoreBundleRejectsCorruptBundle(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	bundle := filepath.Join(t.TempDir(), "repo.bundle")
 	if err := os.WriteFile(bundle, []byte("# v2 git bundle\nnot really\n"), 0o644); err != nil {
 		t.Fatal(err)

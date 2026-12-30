@@ -205,16 +205,12 @@ func (appendPatcher) Apply(_ context.Context, doc, patch []byte) ([]byte, error)
 	return append(out, patch...), nil
 }
 
-// failingPatcher fails every patch with err.
-type failingPatcher struct{ err error }
-
-// Apply returns err and no document.
-func (p failingPatcher) Apply(context.Context, []byte, []byte) ([]byte, error) {
-	return nil, p.err
-}
-
 // mapCodec decodes and hashes by looking the raw bytes up, so tests can build
-// impossible chains (cycles) that real sha256 links never produce.
+// impossible chains (cycles) that real sha256 links never produce. It is not
+// fakes.MapDecoder with fakes.MapHasher: the text of its decode error,
+// "undecodable", is part of the error texts the characterization tests pin,
+// and chain.NewIndex takes one value that is both the decoder and the
+// hasher.
 type mapCodec struct {
 	txs    map[string]domain.Transaction
 	hashes map[string]string

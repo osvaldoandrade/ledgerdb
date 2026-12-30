@@ -12,6 +12,8 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/memstore"
 )
 
 // Characterization tests of the write use cases (put, patch, delete,
@@ -55,18 +57,18 @@ func charEncode(t *testing.T, tx domain.Transaction) []byte {
 // revert. Functions and not variables, so that no test can change the codecs
 // another one reads.
 func charPutCodecs() chain.Codecs {
-	return chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Hasher: realHasher, Clock: guardClock{}, IDs: guardIDs{}}
+	return chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Hasher: realHasher, Clock: guardClock, IDs: guardIDs}
 }
 
 // charDeleteCodecs returns the codecs of a delete (see charPutCodecs).
 func charDeleteCodecs() chain.Codecs {
-	return chain.Codecs{Encoder: realEncoder, Decoder: realDecoder, Hasher: realHasher, Clock: guardClock{}, IDs: guardIDs{}}
+	return chain.Codecs{Encoder: realEncoder, Decoder: realDecoder, Hasher: realHasher, Clock: guardClock, IDs: guardIDs}
 }
 
 // charPatchCodecs returns the codecs of a patch, which are those of a revert
 // too (see charPutCodecs).
 func charPatchCodecs() chain.Codecs {
-	return chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: guardClock{}, IDs: guardIDs{}}
+	return chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: guardClock, IDs: guardIDs}
 }
 
 // charStore answers every port call from a field, records the calls in
@@ -185,7 +187,9 @@ func (s *charSchema) ValidateDocument(_ context.Context, collection string, docu
 }
 
 // charCanonAt is the real canonicalizer that fails on its failAt-th call
-// (never when failAt is 0).
+// (never when failAt is 0). It is not fakes.Canonicalizer, which fails every
+// call or none and never canonicalizes: the tests of error precedence need
+// the calls before the failing one to succeed as in production.
 type charCanonAt struct {
 	failAt int
 	err    error
@@ -203,7 +207,8 @@ func (c *charCanonAt) Canonicalize(ctx context.Context, input []byte) ([]byte, e
 }
 
 // charEncoderAt is the real encoder that fails on its failAt-th call (never
-// when failAt is 0).
+// when failAt is 0). It is not fakes.Encoder, for the reason charCanonAt is
+// not fakes.Canonicalizer.
 type charEncoderAt struct {
 	failAt int
 	err    error
@@ -547,7 +552,7 @@ func TestCharPutErrorPrecedence(t *testing.T) {
 		{"the write", failing{false, false, false, false, false, true}, errPut, "write failed", true},
 	} {
 		store, schema := &charStore{}, &charSchema{}
-		canon, encoder, ids := &charCanonAt{}, &charEncoderAt{}, fakeIDGen{id: "01H"}
+		canon, encoder, ids := &charCanonAt{}, &charEncoderAt{}, fakes.IDs{ID: "01H"}
 		if tc.failing.head {
 			store.headErr = errHead
 		}
@@ -558,7 +563,7 @@ func TestCharPutErrorPrecedence(t *testing.T) {
 			schema.err = errSchema
 		}
 		if tc.failing.id {
-			ids.err = errID
+			ids.Err = errID
 		}
 		if tc.failing.encode {
 			encoder.failAt, encoder.err = 1, errEncode
@@ -567,7 +572,7 @@ func TestCharPutErrorPrecedence(t *testing.T) {
 			store.putErr = errPut
 		}
 		service := NewPutService("repo", Ports{Write: store},
-			chain.Codecs{Canonicalizer: canon, Encoder: encoder, Hasher: realHasher, Clock: guardClock{}, IDs: ids},
+			chain.Codecs{Canonicalizer: canon, Encoder: encoder, Hasher: realHasher, Clock: guardClock, IDs: ids},
 			"", "", Options{Schema: schema})
 		result, err := service.Put(context.Background(), "users", "u1", []byte(`{"a":1}`))
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || result != (chain.PutResult{}) {
@@ -588,7 +593,7 @@ func TestCharPutErrorPrecedence(t *testing.T) {
 	for _, cancelled := range []error{context.Canceled, context.DeadlineExceeded, fmt.Errorf("canonicalize: %w", context.Canceled)} {
 		store := &charStore{}
 		service := NewPutService("repo", Ports{Write: store},
-			chain.Codecs{Canonicalizer: &charCanonAt{failAt: 1, err: cancelled}, Encoder: realEncoder, Hasher: realHasher, Clock: guardClock{}, IDs: guardIDs{}},
+			chain.Codecs{Canonicalizer: &charCanonAt{failAt: 1, err: cancelled}, Encoder: realEncoder, Hasher: realHasher, Clock: guardClock, IDs: guardIDs},
 			"", "", Options{})
 		if _, err := service.Put(context.Background(), "users", "u1", []byte(`{"a":1}`)); err != cancelled || errors.Is(err, ErrInvalidJSON) {
 			t.Errorf("a canonicalization ended by %v = %v, want the context error as it is", cancelled, err)
@@ -856,7 +861,7 @@ func TestCharPatchErrorPrecedence(t *testing.T) {
 		if k.noPatcher {
 			patcher = nil
 		} else if k.patchErr != nil {
-			patcher = fakePatcher{err: k.patchErr}
+			patcher = fakes.Patcher{Err: k.patchErr}
 		}
 		mode := domain.HistoryModeAppend
 		if k.amend {
@@ -864,7 +869,7 @@ func TestCharPatchErrorPrecedence(t *testing.T) {
 		}
 		service := NewPatchService("repo", Ports{Read: store, Write: store},
 			chain.Codecs{Canonicalizer: &charCanonAt{failAt: k.canonAt, err: errCanon}, Encoder: &charEncoderAt{failAt: k.encodeAt, err: errEncode},
-				Decoder: realDecoder, Patcher: patcher, Hasher: realHasher, Clock: guardClock{}, IDs: fakeIDGen{id: "01H", err: k.idErr}},
+				Decoder: realDecoder, Patcher: patcher, Hasher: realHasher, Clock: guardClock, IDs: fakes.IDs{ID: "01H", Err: k.idErr}},
 			"", mode, Options{Schema: &charSchema{err: k.schemaErr}})
 		result, err := service.Patch(context.Background(), "users", "u1", []byte(`[{"op":"replace","path":"/a","value":2}]`))
 		if !errors.Is(err, tc.want) || err.Error() != tc.wantText || result != (chain.PutResult{}) {
@@ -890,7 +895,7 @@ func TestCharPatchErrorPrecedence(t *testing.T) {
 	// A patch application ended by its context is not an invalid patch.
 	store := &charStore{head: charSeedHash, state: seed}
 	codecs := charPatchCodecs()
-	codecs.Patcher = fakePatcher{err: context.DeadlineExceeded}
+	codecs.Patcher = fakes.Patcher{Err: context.DeadlineExceeded}
 	service := NewPatchService("repo", Ports{Read: store, Write: store}, codecs, "", "", Options{})
 	if _, err := service.Patch(context.Background(), "users", "u1", []byte(`[]`)); err != context.DeadlineExceeded {
 		t.Fatalf("a patch ended by its context = %v", err)
@@ -969,10 +974,10 @@ func TestCharDeleteErrorPrecedence(t *testing.T) {
 		store := &charStore{stream: tc.stream, streamErr: tc.streamErr, putErr: tc.putErr}
 		var decoder chain.Decoder = realDecoder
 		if tc.decodeErr != nil {
-			decoder = fakeDecoder{err: tc.decodeErr}
+			decoder = fakes.Decoder{Err: tc.decodeErr}
 		}
 		service := NewDeleteService("repo", Ports{Read: store, Write: store},
-			chain.Codecs{Encoder: &charEncoderAt{failAt: tc.encodeAt, err: errEncode}, Decoder: decoder, Hasher: realHasher, Clock: guardClock{}, IDs: fakeIDGen{id: "01H", err: tc.idErr}},
+			chain.Codecs{Encoder: &charEncoderAt{failAt: tc.encodeAt, err: errEncode}, Decoder: decoder, Hasher: realHasher, Clock: guardClock, IDs: fakes.IDs{ID: "01H", Err: tc.idErr}},
 			"", "")
 		result, err := service.Delete(context.Background(), "users", "u1")
 		if err != tc.want || result != (chain.PutResult{}) {
@@ -991,13 +996,13 @@ func TestCharDeleteErrorPrecedence(t *testing.T) {
 // charRevertStream writes a PUT of {"n":0} and two PATCH txs (n=1, then
 // n=2), and returns the store, the writer and the three hashes, oldest
 // first. It fails the test t when a transaction does not encode.
-func charRevertStream(t *testing.T) (*memStore, *streamWriter, []string) {
+func charRevertStream(t *testing.T) (*memstore.Store, *memstore.Writer, []string) {
 	t.Helper()
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	_, h1 := w.put(`{"n":0}`)
-	_, h2 := w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	_, h3 := w.patch(`[{"op":"replace","path":"/n","value":2}]`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	_, h1 := w.Put(`{"n":0}`)
+	_, h2 := w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	_, h3 := w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
 	return store, w, []string{h1, h2, h3}
 }
 
@@ -1031,15 +1036,15 @@ func TestCharRevertWritesANewPut(t *testing.T) {
 			}
 			want := domain.Transaction{TxID: "01NEW000000000000000000001", Timestamp: 1_800_000_000_000_001_000, Collection: "users", DocID: "doc",
 				Op: domain.TxOpPut, Snapshot: []byte(tc.wantDoc), ParentHash: hashes[2]}
-			if got := revertedSnapshot(t, store, w.stream); !reflect.DeepEqual(got, want) {
+			if got := revertedSnapshot(t, store, w.Stream); !reflect.DeepEqual(got, want) {
 				t.Errorf("%s (lazy=%v): new head = %+v, want %+v", tc.name, lazy, got, want)
 			}
 			wantResult := chain.PutResult{CommitHash: "c", TxHash: realHasher.SumHex(charEncode(t, want)), TxID: "01NEW000000000000000000001"}
 			if result != wantResult {
 				t.Errorf("%s (lazy=%v): result = %+v, want %+v", tc.name, lazy, result, wantResult)
 			}
-			if len(store.streams[w.stream].files) != 4 {
-				t.Errorf("%s (lazy=%v): the stream holds %d txs, want the 3 old ones and the new one", tc.name, lazy, len(store.streams[w.stream].files))
+			if len(store.Streams[w.Stream].Files) != 4 {
+				t.Errorf("%s (lazy=%v): the stream holds %d txs, want the 3 old ones and the new one", tc.name, lazy, len(store.Streams[w.Stream].Files))
 			}
 		}
 	}
@@ -1053,14 +1058,14 @@ func TestCharRevertWritesANewPut(t *testing.T) {
 func TestCharRevertErrors(t *testing.T) {
 	ctx := context.Background()
 	for _, lazy := range []bool{true, false} {
-		reader := func(store *memStore) ReadStore {
+		reader := func(store *memstore.Store) ReadStore {
 			if lazy {
 				return store
 			}
 			return plainStore{store}
 		}
 
-		empty := newMemStore()
+		empty := memstore.New()
 		if _, err := newRevert(reader(empty), empty).Revert(ctx, "users", "doc", RevertOptions{TxID: "01TX"}); err != domain.ErrDocNotFound {
 			t.Errorf("lazy=%v: revert of a missing document = %v", lazy, err)
 		}
@@ -1073,21 +1078,21 @@ func TestCharRevertErrors(t *testing.T) {
 		}
 
 		twins, w, _ := charRevertStream(t)
-		w.seq = 1 // the next tx reuses the id of the second
-		w.patch(`[{"op":"replace","path":"/n","value":3}]`)
+		w.Seq = 1 // the next tx reuses the id of the second
+		w.Patch(`[{"op":"replace","path":"/n","value":3}]`)
 		if _, err := newRevert(reader(twins), twins).Revert(ctx, "users", "doc", RevertOptions{TxID: "01TX0000000000000000000002"}); err != ErrTxReferenceAmbiguous {
 			t.Errorf("lazy=%v: revert to a repeated tx id = %v, want ErrTxReferenceAmbiguous", lazy, err)
 		}
 
 		deleted, w, _ := charRevertStream(t)
-		_, tombstone := w.del()
+		_, tombstone := w.Del()
 		if _, err := newRevert(reader(deleted), deleted).Revert(ctx, "users", "doc", RevertOptions{TxHash: tombstone}); err != ErrDocDeleted {
 			t.Errorf("lazy=%v: revert of a deleted document to its tombstone = %v, want ErrDocDeleted", lazy, err)
 		}
 
-		baseless := newMemStore()
-		bw := newStreamWriter(t, baseless, "doc")
-		_, orphanPatch := bw.patch(`[{"op":"add","path":"/n","value":1}]`)
+		baseless := memstore.New()
+		bw := memstore.NewWriter(t, baseless, "doc")
+		_, orphanPatch := bw.Patch(`[{"op":"add","path":"/n","value":1}]`)
 		_, err := newRevert(reader(baseless), baseless).Revert(ctx, "users", "doc", RevertOptions{TxHash: orphanPatch})
 		if !errors.Is(err, ErrPatchUnsupported) || err.Error() != "patch operations not supported: patch without base document (tx "+orphanPatch+")" {
 			t.Errorf("lazy=%v: revert to a patch without base = %v", lazy, err)
@@ -1102,17 +1107,17 @@ func TestCharRevertErrors(t *testing.T) {
 // store's error or the structural error of the chain comes back as it is.
 func TestCharRevertFallsBackToTheFullStream(t *testing.T) {
 	ctx := context.Background()
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
-	hidden, target := w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
-	store.hide = map[string]bool{hidden: true}
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
+	hidden, target := w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
+	store.Hide = map[string]bool{hidden: true}
 	if _, err := newRevert(store, store).Revert(ctx, "users", "doc", RevertOptions{TxHash: target}); err != nil {
 		t.Fatalf("Revert over a walk that cannot link: %v", err)
 	}
-	if tx := revertedSnapshot(t, store, w.stream); string(tx.Snapshot) != `{"n":1}` || store.fullLoads != 1 {
-		t.Fatalf("reverted to %s after %d full load(s), want {\"n\":1} after 1", tx.Snapshot, store.fullLoads)
+	if tx := revertedSnapshot(t, store, w.Stream); string(tx.Snapshot) != `{"n":1}` || store.FullLoads != 1 {
+		t.Fatalf("reverted to %s after %d full load(s), want {\"n\":1} after 1", tx.Snapshot, store.FullLoads)
 	}
 
 	seedBytes := charEncode(t, charSeedTx())

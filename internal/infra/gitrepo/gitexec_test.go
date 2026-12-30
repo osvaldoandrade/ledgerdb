@@ -18,6 +18,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/remote"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestGitWorksOnItsRepositoryWhateverTheEnvironmentExports checks every
@@ -35,7 +37,7 @@ import (
 // It exports the variables with t.Setenv, which is what it tests, so it does
 // not run in parallel.
 func TestGitWorksOnItsRepositoryWhateverTheEnvironmentExports(t *testing.T) {
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	garbage := plumbing.ComputeHash(plumbing.BlobObject, []byte("garbage 0")).String()
 	loose := func(repo, id string) bool {
@@ -57,7 +59,7 @@ func TestGitWorksOnItsRepositoryWhateverTheEnvironmentExports(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := newTestRuntime(t, gitIsolatedEnv...)
+			rt := newTestRuntime(t, testutil.IsolatedGitEnv...)
 			store, target := charRepoWithDocs(t, rt, "a", "b")
 			_, other := charRepoWithDocs(t, rt, "elsewhere")
 			// One unreachable loose object in each: gc with "now" prunes it.
@@ -135,28 +137,22 @@ func TestGitWorksOnItsRepositoryWhateverTheEnvironmentExports(t *testing.T) {
 			if loose(target, garbage) || !loose(other, garbage) {
 				t.Fatalf("gc pruned the wrong repository: garbage left in the target: %v, in the other: %v", loose(target, garbage), loose(other, garbage))
 			}
-			charEqualStrings(t, "refs of the repository GIT_DIR names", charRefs(t, other), otherRefs)
-			charEqualStrings(t, "directory of the repository GIT_DIR names", charListing(t, other), otherListing)
+			gittest.EqualStrings(t, "refs of the repository GIT_DIR names", charRefs(t, other), otherRefs)
+			gittest.EqualStrings(t, "directory of the repository GIT_DIR names", charListing(t, other), otherListing)
 		})
 	}
 }
 
-// fakeGit writes a shell script that stands for git and returns a runtime
-// that starts it: the script records its arguments, one per line, in the
-// file returned, then runs body. Skips the test on Windows.
+// fakeGit writes a shell script that stands for git (gittest.FakeGit) and
+// returns a runtime that starts it: the script records its arguments, one
+// per line, in the file returned, then runs body. Skips the test on
+// Windows. Package gitexec has a helper of this name that returns the
+// program itself, for the tests of the runner, which have no runtime.
 func fakeGit(t *testing.T, body string) (*Runtime, string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fake git is unix only")
-	}
-	dir := t.TempDir()
-	record := filepath.Join(dir, "args")
-	script := "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done > '" + record + "'\n" + body + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	bin, record := gittest.FakeGit(t, body)
 	rt := newTestRuntime(t)
-	rt.git.Bin = filepath.Join(dir, "git")
+	rt.git.Bin = bin
 	return rt, record
 }
 
@@ -403,7 +399,7 @@ func TestGitTreatsTheRepositoryAsItsDiscoveryDid(t *testing.T) {
 	if err := store.RunGC(ctx, ""); err != nil {
 		t.Fatalf("RunGC: %v", err)
 	}
-	charEqualStrings(t, "files gc leaves in objects/pack", kinds(repo), kinds(twin))
+	gittest.EqualStrings(t, "files gc leaves in objects/pack", kinds(repo), kinds(twin))
 }
 
 // TestGitErrorsKeepTheWordsOfEachCall pins the error text of every call that
@@ -425,7 +421,7 @@ func TestGitErrorsKeepTheWordsOfEachCall(t *testing.T) {
 		t.Parallel()
 		long := strings.Repeat("x", maxFsckOutput+1000)
 		rt, _ := fakeGit(t, "printf '%s' '"+long+"' >&2; exit 1")
-		repo := newBareRepo(t)
+		repo := gittest.NewBareRepo(t)
 		store, maintainer := rt.NewStore(repo, StoreOptions{SignCommits: true}), rt.NewMaintainer(repo)
 		out := t.TempDir()
 		whole, cut := ": exit status 1: "+long, ": exit status 1: "+long[:maxFsckOutput]+"...(truncated)"

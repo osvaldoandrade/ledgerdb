@@ -36,9 +36,9 @@ func TestVersionCommandReportsLinkerValues(t *testing.T) {
 	const commit = "0123456789abcdef0123456789abcdef01234567"
 	setBuildInfo(t, "v1.2.3", commit, "2026-12-20T10:00:00Z")
 
-	out := invokeCLI(t, "version", "--json")
-	if out.ExitCode != 0 || out.Stderr != "" {
-		t.Fatalf("version --json: exit %d, stderr %q", out.ExitCode, out.Stderr)
+	out := invokeOwn(t, "version", "--json")
+	if out.Code != 0 || out.Stderr != "" {
+		t.Fatalf("version --json: exit %d, stderr %q", out.Code, out.Stderr)
 	}
 	var got map[string]any
 	if err := json.Unmarshal([]byte(out.Stdout), &got); err != nil {
@@ -49,10 +49,10 @@ func TestVersionCommandReportsLinkerValues(t *testing.T) {
 		t.Fatalf("version --json = %v, want %v", got, want)
 	}
 
-	out = invokeCLI(t, "version")
+	out = invokeOwn(t, "version")
 	wantText := "Version: v1.2.3\nCommit: " + commit + "\nDate: 2026-12-20T10:00:00Z\n"
-	if out.ExitCode != 0 || out.Stdout != wantText {
-		t.Fatalf("version: exit %d, stdout %q, want %q", out.ExitCode, out.Stdout, wantText)
+	if out.Code != 0 || out.Stdout != wantText {
+		t.Fatalf("version: exit %d, stdout %q, want %q", out.Code, out.Stdout, wantText)
 	}
 }
 
@@ -62,9 +62,9 @@ func TestVersionFlagMatchesVersionCommand(t *testing.T) {
 	isolateCLIEnv(t)
 	setBuildInfo(t, "v1.2.3", "abc", "2026-12-20T10:00:00Z")
 
-	out := invokeCLI(t, "--version")
-	if out.ExitCode != 0 || out.Stdout != "v1.2.3\n" {
-		t.Fatalf("--version: exit %d, stdout %q", out.ExitCode, out.Stdout)
+	out := invokeOwn(t, "--version")
+	if out.Code != 0 || out.Stdout != "v1.2.3\n" {
+		t.Fatalf("--version: exit %d, stdout %q", out.Code, out.Stdout)
 	}
 }
 
@@ -103,13 +103,13 @@ func TestVersionCommandIgnoresRepository(t *testing.T) {
 	}
 
 	// Control: commands that load the manifest fail on this repository.
-	if out := invokeCLI(t, "--repo", dir, "status"); out.ExitCode == 0 {
+	if out := invokeOwn(t, "--repo", dir, "status"); out.Code == 0 {
 		t.Fatalf("status on a broken manifest unexpectedly succeeded: %q", out.Stdout)
 	}
 
-	out := invokeCLI(t, "--repo", dir, "--json", "version")
-	if out.ExitCode != 0 || out.Stderr != "" {
-		t.Fatalf("version must not depend on --repo: exit %d, stderr %q", out.ExitCode, out.Stderr)
+	out := invokeOwn(t, "--repo", dir, "--json", "version")
+	if out.Code != 0 || out.Stderr != "" {
+		t.Fatalf("version must not depend on --repo: exit %d, stderr %q", out.Code, out.Stderr)
 	}
 }
 

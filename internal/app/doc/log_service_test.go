@@ -7,40 +7,13 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
-
-// mapHasher hashes bytes by looking them up in values ("" for bytes it does
-// not know), so a test chooses the hash of every fake blob, and with it the
-// parent links of its chain.
-type mapHasher struct {
-	values map[string]string
-}
-
-// SumHex returns the hash scripted for data.
-func (m mapHasher) SumHex(data []byte) string {
-	return m.values[string(data)]
-}
-
-// mapDecoder decodes bytes by looking them up in values and fails with
-// "missing tx" for bytes it does not know. Together with mapHasher it lets a
-// test build a chain of short fake blobs instead of encoded transactions.
-type mapDecoder struct {
-	values map[string]domain.Transaction
-}
-
-// Decode returns the transaction scripted for data.
-func (m mapDecoder) Decode(data []byte) (domain.Transaction, error) {
-	tx, ok := m.values[string(data)]
-	if !ok {
-		return domain.Transaction{}, errors.New("missing tx")
-	}
-	return tx, nil
-}
 
 // TestLogRequiresCollection checks that a log with a blank collection fails
 // with domain.ErrCollectionRequired.
 func TestLogRequiresCollection(t *testing.T) {
-	service := NewLogService("repo", Ports{Read: &fakeStore{}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", Ports{Read: &fakeStore{}}, chain.Codecs{Decoder: fakes.MapDecoder{}, Hasher: fakes.MapHasher{}}, domain.StreamLayoutFlat)
 	_, err := service.Log(context.Background(), " ", "doc")
 	if !errors.Is(err, domain.ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
@@ -50,7 +23,7 @@ func TestLogRequiresCollection(t *testing.T) {
 // TestLogNotFound checks that the log of a document whose stream has no head
 // is domain.ErrDocNotFound.
 func TestLogNotFound(t *testing.T) {
-	service := NewLogService("repo", Ports{Read: &fakeStore{head: ""}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", Ports{Read: &fakeStore{head: ""}}, chain.Codecs{Decoder: fakes.MapDecoder{}, Hasher: fakes.MapHasher{}}, domain.StreamLayoutFlat)
 	_, err := service.Log(context.Background(), "users", "doc")
 	if !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
@@ -80,7 +53,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 		blobs[i] = chain.TxBlob{Bytes: []byte(key)}
 	}
 	store := &fakeStore{head: "hash5", txs: blobs}
-	service := NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: mapDecoder{values: decoderValues}, Hasher: mapHasher{values: hasherValues}}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: fakes.MapDecoder{Txs: decoderValues}, Hasher: fakes.MapHasher{Values: hasherValues}}, domain.StreamLayoutFlat)
 
 	// Page 1 of 2 (limit 2, expect 2 entries + next cursor).
 	page, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2})
@@ -138,8 +111,8 @@ func TestLogPaginatedRejectsInvalidCursor(t *testing.T) {
 	}
 	service := NewLogService("repo", Ports{Read: store},
 		chain.Codecs{
-			Decoder: mapDecoder{values: map[string]domain.Transaction{"tx1": tx1}},
-			Hasher:  mapHasher{values: map[string]string{"tx1": "hash1"}},
+			Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{"tx1": tx1}},
+			Hasher:  fakes.MapHasher{Values: map[string]string{"tx1": "hash1"}},
 		},
 		domain.StreamLayoutFlat,
 	)
@@ -158,15 +131,15 @@ func TestLogOrdersByParentChain(t *testing.T) {
 	tx2 := domain.Transaction{TxID: "b", ParentHash: "hash1", Timestamp: 2, Op: domain.TxOpPatch}
 	tx3 := domain.Transaction{TxID: "c", ParentHash: "hash2", Timestamp: 3, Op: domain.TxOpPut}
 
-	decoder := mapDecoder{
-		values: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{
+		Txs: map[string]domain.Transaction{
 			"tx1": tx1,
 			"tx2": tx2,
 			"tx3": tx3,
 		},
 	}
-	hasher := mapHasher{
-		values: map[string]string{
+	hasher := fakes.MapHasher{
+		Values: map[string]string{
 			"tx1": "hash1",
 			"tx2": "hash2",
 			"tx3": "hash3",

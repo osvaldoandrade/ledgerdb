@@ -19,6 +19,7 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // charDocDir is the directory of document users/u1 inside its collection:
@@ -262,7 +263,7 @@ func TestCharacterizationWriteLeavesExactRepository(t *testing.T) {
 				tip:     charZeroHash,
 				packs:   map[string]int{},
 			}
-			charEqualStrings(t, "repository directory after Init", charListing(t, w.repo), charInitListing())
+			gittest.EqualStrings(t, "repository directory after Init", charListing(t, w.repo), charInitListing())
 			if packs := charPacks(t, w.repo); len(packs) != 0 {
 				t.Fatalf("Init wrote packs: %v", packs)
 			}
@@ -355,7 +356,7 @@ func (r *charWriteRun) checkObjectsAndFiles(t *testing.T, step charWriteStep) ch
 		t.Fatalf("%s: %s holds %d objects, want %d", step.op, name, objects, step.packObjects)
 	}
 	r.packs = packs
-	charEqualStrings(t, "repository directory after "+step.op, charListing(t, r.w.repo), charWrittenListing())
+	gittest.EqualStrings(t, "repository directory after "+step.op, charListing(t, r.w.repo), charWrittenListing())
 	if got := charReadFile(t, r.w.repo, "ledgerdb.lock"); got != "" {
 		t.Fatalf("%s: ledgerdb.lock holds %q, want an empty file", step.op, got)
 	}
@@ -384,10 +385,10 @@ func (r *charWriteRun) txPaths(step charWriteStep) []string {
 func (r *charWriteRun) checkTree(t *testing.T, step charWriteStep, main charMain) string {
 	t.Helper()
 	headPath, statePath := r.stream+"/tx/"+step.headTx, r.state+"/tx/"+charCurrentTx
-	charEqualStrings(t, "root tree after "+step.op, main.roots, []string{"0040000 documents", "0040000 state"})
+	gittest.EqualStrings(t, "root tree after "+step.op, main.roots, []string{"0040000 documents", "0040000 state"})
 	wantPaths := append([]string{r.stream + "/HEAD"}, r.txPaths(step)...)
 	wantPaths = append(wantPaths, r.state+"/HEAD", statePath)
-	charEqualStrings(t, "tree paths after "+step.op, main.paths, wantPaths)
+	gittest.EqualStrings(t, "tree paths after "+step.op, main.paths, wantPaths)
 	if got, want := main.contents[r.stream+"/HEAD"], "tx/"+step.headTx+"\n"; got != want {
 		t.Fatalf("%s: stream HEAD holds %q, want %q", step.op, got, want)
 	}
@@ -442,7 +443,7 @@ func (r *charWriteRun) checkCommit(t *testing.T, step charWriteStep, main charMa
 	for _, parent := range commit.ParentHashes {
 		parents = append(parents, parent.String())
 	}
-	charEqualStrings(t, "parents of the commit of "+step.op, parents, want)
+	gittest.EqualStrings(t, "parents of the commit of "+step.op, parents, want)
 }
 
 // checkRefs checks that HEAD and main are the only refs and that the reflog
@@ -453,7 +454,7 @@ func (r *charWriteRun) checkCommit(t *testing.T, step charWriteStep, main charMa
 func (r *charWriteRun) checkRefs(t *testing.T, step charWriteStep, main charMain) {
 	t.Helper()
 	tip := main.hash.String()
-	charEqualStrings(t, "refs after "+step.op, charRefs(t, r.w.repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + tip})
+	gittest.EqualStrings(t, "refs after "+step.op, charRefs(t, r.w.repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + tip})
 	if got := charReadFile(t, r.w.repo, "refs/heads/main"); got != tip+"\n" {
 		t.Fatalf("%s: refs/heads/main holds %q, want %q", step.op, got, tip+"\n")
 	}
@@ -497,7 +498,7 @@ func (r *charWriteRun) checkReadBack(t *testing.T, step charWriteStep, main char
 			t.Fatalf("%s: LoadStreamTxs returned other bytes than the tree holds for %s", step.op, blob.Path)
 		}
 	}
-	charEqualStrings(t, "LoadStreamTxs after "+step.op, loaded, r.txPaths(step))
+	gittest.EqualStrings(t, "LoadStreamTxs after "+step.op, loaded, r.txPaths(step))
 }
 
 // TestCharacterizationTwentyFourthWriteCompactsPacks pins when and how the
@@ -554,7 +555,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 					t.Fatalf("%d packs after %d writes, want one per write", len(packs), n)
 				}
 			}
-			charEqualStrings(t, "repository directory before the 24th write", charListing(t, w.repo), charWrittenListing())
+			gittest.EqualStrings(t, "repository directory before the 24th write", charListing(t, w.repo), charWrittenListing())
 
 			// The pack of the 24th write exists from the moment its objects
 			// are published until the merge: list all 24 then.
@@ -599,7 +600,7 @@ func TestCharacterizationTwentyFourthWriteCompactsPacks(t *testing.T) {
 			}
 			want := append(charWrittenListing(), "ledgerdb-compact.lock")
 			sort.Strings(want)
-			charEqualStrings(t, "repository directory after the 24th write", charListing(t, w.repo), want)
+			gittest.EqualStrings(t, "repository directory after the 24th write", charListing(t, w.repo), want)
 			if got := charReadFile(t, w.repo, "ledgerdb-compact.lock"); got != "" {
 				t.Fatalf("ledgerdb-compact.lock holds %q, want an empty file", got)
 			}
@@ -639,7 +640,7 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init below missing directories: %v", err)
 	}
-	charEqualStrings(t, "repository directory after Init", charListing(t, repo), charInitListing())
+	gittest.EqualStrings(t, "repository directory after Init", charListing(t, repo), charInitListing())
 	if got := charReadFile(t, repo, "HEAD"); got != "ref: refs/heads/main\n" {
 		t.Fatalf("HEAD holds %q", got)
 	}
@@ -655,7 +656,7 @@ func TestCharacterizationInitWritesExactFiles(t *testing.T) {
 	if !errors.Is(err, git.ErrRepositoryAlreadyExists) {
 		t.Fatalf("Init of an existing repository must wrap git.ErrRepositoryAlreadyExists, got %v", err)
 	}
-	charEqualStrings(t, "repository directory after a refused Init", charListing(t, repo), charInitListing())
+	gittest.EqualStrings(t, "repository directory after a refused Init", charListing(t, repo), charInitListing())
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -708,8 +709,8 @@ func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 	if want := (chain.PutResult{CommitHash: main.hash.String(), TxHash: "not-the-hash", TxID: ""}); result != want {
 		t.Fatalf("result %+v, want %+v", result, want)
 	}
-	charEqualStrings(t, "root tree", main.roots, []string{"0040000 documents"})
-	charEqualStrings(t, "tree paths", main.paths, []string{
+	gittest.EqualStrings(t, "root tree", main.roots, []string{"0040000 documents"})
+	gittest.EqualStrings(t, "tree paths", main.paths, []string{
 		"documents/raw/DOC_x/HEAD",
 		"documents/raw/DOC_x/tx/0_unknown.txpb",
 	})
@@ -737,7 +738,7 @@ func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListDocStreams: %v", err)
 	}
-	charEqualStrings(t, "ListDocStreams", streams, []string{"documents/raw/DOC_x"})
+	gittest.EqualStrings(t, "ListDocStreams", streams, []string{"documents/raw/DOC_x"})
 }
 
 // TestCharacterizationSignedWriteLeavesLooseCommit pins how a signed write
@@ -795,7 +796,7 @@ func TestCharacterizationSignedWriteLeavesLooseCommit(t *testing.T) {
 	if _, offset := commit.Author.When.Zone(); offset != 0 || !commit.Author.When.Equal(commit.Committer.When) {
 		t.Fatalf("signed commit times %v / %v, want one UTC time", commit.Author.When, commit.Committer.When)
 	}
-	charEqualStrings(t, "loose objects of a signed write", charLooseObjects(t, repo), []string{main.hash.String()})
+	gittest.EqualStrings(t, "loose objects of a signed write", charLooseObjects(t, repo), []string{main.hash.String()})
 	packs := charPacks(t, repo)
 	// Two blobs (the transaction, the stream HEAD) and the seven trees from
 	// the root down to tx/; no commit.

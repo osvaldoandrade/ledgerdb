@@ -15,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestCharacterizationStoresShareOneRepository pins what callers rely on when
@@ -122,7 +123,7 @@ func TestCharacterizationStoresShareOneRepository(t *testing.T) {
 			_, errs[i] = stores[i%len(stores)].PutTx(ctx, writes[i])
 		}(i)
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the writers through the three stores", &wg)
 	for i, err := range errs {
 		if err != nil {
 			t.Fatalf("concurrent writer %d: %v", i, err)

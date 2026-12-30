@@ -9,6 +9,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // fakeStore is a ReadStore and a WriteStore that answers from its fields,
@@ -58,70 +59,11 @@ func (f *fakeStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResu
 	return chain.PutResult{}, nil
 }
 
-// fakeCanonicalizer returns out whatever the input, so a test can tell the
-// canonicalizer's output from the caller's payload in what is stored.
-type fakeCanonicalizer struct {
-	out []byte
-}
-
-// Canonicalize returns the scripted output.
-func (f fakeCanonicalizer) Canonicalize(ctx context.Context, input []byte) ([]byte, error) {
-	return f.out, nil
-}
-
-// fakeEncoder encodes every transaction as out and keeps the last one it
-// was given in tx, so a test can read the transaction the service built.
-//
-// Concurrency: Encode writes tx without a lock; one goroutine per encoder.
-type fakeEncoder struct {
-	out []byte
-	tx  domain.Transaction
-}
-
-// Encode keeps tx and returns the scripted bytes.
-func (f *fakeEncoder) Encode(tx domain.Transaction) ([]byte, error) {
-	f.tx = tx
-	return f.out, nil
-}
-
-// fakeHasher hashes any bytes to sum, so a test knows the hash a service
-// reports without computing a SHA-256.
-type fakeHasher struct {
-	sum string
-}
-
-// SumHex returns the scripted sum.
-func (f fakeHasher) SumHex(data []byte) string {
-	return f.sum
-}
-
-// fakeClock is a chain.Clock stopped at now.
-type fakeClock struct {
-	now time.Time
-}
-
-// Now returns the scripted time.
-func (f fakeClock) Now() time.Time {
-	return f.now
-}
-
-// fakeIDGen returns id and err from every call; the write characterization
-// tests set err to make the id generator fail.
-type fakeIDGen struct {
-	id  string
-	err error
-}
-
-// NewID returns the scripted id and error.
-func (f fakeIDGen) NewID() (string, error) {
-	return f.id, f.err
-}
-
 // TestPutRequiresCollection checks that a put with a blank collection fails
 // with domain.ErrCollectionRequired, which the CLI reports as invalid input.
 func TestPutRequiresCollection(t *testing.T) {
 	service := NewPutService("repo", Ports{Write: &fakeStore{}},
-		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Hasher: fakes.Hasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}},
 		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), " ", "doc", []byte(`{}`))
 	if !errors.Is(err, domain.ErrCollectionRequired) {
@@ -135,7 +77,7 @@ func TestPutRequiresCollection(t *testing.T) {
 // must not reach the store.
 func TestPutRejectsInvalidCollection(t *testing.T) {
 	service := NewPutService("repo", Ports{Write: &fakeStore{}},
-		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Hasher: fakes.Hasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}},
 		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), "users/..", "doc", []byte(`{}`))
 	if !errors.Is(err, domain.ErrInvalidCollectionName) {
@@ -147,7 +89,7 @@ func TestPutRejectsInvalidCollection(t *testing.T) {
 // domain.ErrDocIDRequired.
 func TestPutRequiresDocID(t *testing.T) {
 	service := NewPutService("repo", Ports{Write: &fakeStore{}},
-		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Hasher: fakes.Hasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}},
 		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), "users", " ", []byte(`{}`))
 	if !errors.Is(err, domain.ErrDocIDRequired) {
@@ -159,7 +101,7 @@ func TestPutRequiresDocID(t *testing.T) {
 // domain.ErrMissingPayload instead of storing an empty one.
 func TestPutRequiresPayload(t *testing.T) {
 	service := NewPutService("repo", Ports{Write: &fakeStore{}},
-		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Hasher: fakes.Hasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}},
 		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	_, err := service.Put(context.Background(), "users", "doc", nil)
 	if !errors.Is(err, domain.ErrMissingPayload) {
@@ -175,12 +117,12 @@ func TestPutRequiresPayload(t *testing.T) {
 func TestPutBuildsTxAndWrites(t *testing.T) {
 	store := &fakeStore{head: "parent"}
 	canonical := []byte(`{"a":1}`)
-	encoder := &fakeEncoder{out: []byte("encoded")}
-	hasher := fakeHasher{sum: "hash"}
-	clock := fakeClock{now: time.Unix(1, 2).UTC()}
-	idGen := fakeIDGen{id: "01H123"}
+	encoder := &fakes.Encoder{Out: []byte("encoded")}
+	hasher := fakes.Hasher{Sum: "hash"}
+	clock := fakes.Clock{At: time.Unix(1, 2).UTC()}
+	idGen := fakes.IDs{ID: "01H123"}
 	service := NewPutService("repo", Ports{Write: store},
-		chain.Codecs{Canonicalizer: fakeCanonicalizer{out: canonical}, Encoder: encoder, Hasher: hasher, Clock: clock, IDs: idGen},
+		chain.Codecs{Canonicalizer: fakes.Canonicalizer{Out: canonical}, Encoder: encoder, Hasher: hasher, Clock: clock, IDs: idGen},
 		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	result, err := service.Put(context.Background(), "users", "doc1", []byte(`{"b":2}`))
@@ -218,12 +160,12 @@ func TestPutBuildsTxAndWrites(t *testing.T) {
 func TestPutAmendSkipsParentHash(t *testing.T) {
 	store := &fakeStore{head: "parent"}
 	canonical := []byte(`{"a":1}`)
-	encoder := &fakeEncoder{out: []byte("encoded")}
-	hasher := fakeHasher{sum: "hash"}
-	clock := fakeClock{now: time.Unix(1, 2).UTC()}
-	idGen := fakeIDGen{id: "01H123"}
+	encoder := &fakes.Encoder{Out: []byte("encoded")}
+	hasher := fakes.Hasher{Sum: "hash"}
+	clock := fakes.Clock{At: time.Unix(1, 2).UTC()}
+	idGen := fakes.IDs{ID: "01H123"}
 	service := NewPutService("repo", Ports{Write: store},
-		chain.Codecs{Canonicalizer: fakeCanonicalizer{out: canonical}, Encoder: encoder, Hasher: hasher, Clock: clock, IDs: idGen},
+		chain.Codecs{Canonicalizer: fakes.Canonicalizer{Out: canonical}, Encoder: encoder, Hasher: hasher, Clock: clock, IDs: idGen},
 		domain.StreamLayoutFlat, domain.HistoryModeAmend, Options{})
 
 	_, err := service.Put(context.Background(), "users", "doc1", []byte(`{"b":2}`))
@@ -231,7 +173,7 @@ func TestPutAmendSkipsParentHash(t *testing.T) {
 		t.Fatalf("Put returned error: %v", err)
 	}
 
-	if encoder.tx.ParentHash != "" {
-		t.Fatalf("expected empty parent hash, got %q", encoder.tx.ParentHash)
+	if encoder.Tx.ParentHash != "" {
+		t.Fatalf("expected empty parent hash, got %q", encoder.Tx.ParentHash)
 	}
 }

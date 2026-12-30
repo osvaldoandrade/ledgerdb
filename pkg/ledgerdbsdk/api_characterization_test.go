@@ -2,10 +2,7 @@ package ledgerdbsdk
 
 import (
 	"flag"
-	"os"
-	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/apirender"
@@ -86,26 +83,5 @@ func charAPIVariableType(name string) (string, bool) {
 // test noticing. Any difference fails here; run the test with -update only
 // when the API change is intended.
 func TestExportedAPIMatchesGolden(t *testing.T) {
-	got, err := apirender.Render(".", charAPIVariableType)
-	if err != nil {
-		t.Fatalf("render the exported API: %v", err)
-	}
-	if *updateAPIGolden {
-		if err := os.MkdirAll(filepath.Dir(charAPIGoldenPath), 0o755); err != nil {
-			t.Fatalf("create testdata: %v", err)
-		}
-		if err := os.WriteFile(charAPIGoldenPath, []byte(got), 0o644); err != nil {
-			t.Fatalf("write %s: %v", charAPIGoldenPath, err)
-		}
-		return
-	}
-	raw, err := os.ReadFile(charAPIGoldenPath)
-	if err != nil {
-		t.Fatalf("read the golden file (create it with -update): %v", err)
-	}
-	// A Windows checkout may convert the golden file to CRLF line endings.
-	want := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	if got != want {
-		t.Fatalf("the exported API of pkg/ledgerdbsdk changed (%s):\n%s", charAPIGoldenPath, apirender.Diff(want, got))
-	}
+	apirender.Check(t, "pkg/ledgerdbsdk", charAPIGoldenPath, *updateAPIGolden, charAPIVariableType)
 }

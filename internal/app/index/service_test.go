@@ -13,6 +13,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // fakeFetcher records that a fetch happened and fails it with err when err
@@ -369,7 +370,8 @@ func (m *memStoreTx) Rollback() error {
 }
 
 // passCanonicalizer is a chain.Canonicalizer that keeps the bytes it gets,
-// so rows hold what the tests wrote.
+// so rows hold what the tests wrote. The shared fakes.Canonicalizer scripts
+// one output for every input, which would give every row the same document.
 type passCanonicalizer struct{}
 
 // Canonicalize returns input as it is.
@@ -379,7 +381,10 @@ func (passCanonicalizer) Canonicalize(ctx context.Context, input []byte) ([]byte
 
 // mapDecoder is a chain.Decoder that looks the bytes of a blob up in txs. A
 // value shares its map with its copies, so a test may fill the map after
-// building the service with it.
+// building the service with it. It is not fakes.MapDecoder on purpose: the
+// error it answers for unknown bytes, "unknown tx", is part of what the
+// characterization tests of the sync pin (the reason a sync reports, the
+// line an observer gets), and the shared decoder answers "missing tx".
 type mapDecoder struct {
 	txs map[string]domain.Transaction
 }
@@ -394,20 +399,9 @@ func (d mapDecoder) Decode(data []byte) (domain.Transaction, error) {
 	return tx, nil
 }
 
-// fakePatcher is a chain.Patcher that returns the scripted result and error,
-// whatever the document and the patch.
-type fakePatcher struct {
-	out []byte
-	err error
-}
-
-// Apply returns out and err.
-func (f fakePatcher) Apply(ctx context.Context, doc, patch []byte) ([]byte, error) {
-	return f.out, f.err
-}
-
 // testHasher is a chain.Hasher that names bytes after themselves, so a test
-// can tell from a row's TxHash which blob wrote it.
+// can tell from a row's TxHash which blob wrote it. The shared hashers script
+// a sum or look one up; this one needs no table for blobs a test makes up.
 type testHasher struct{}
 
 // SumHex returns "hash:" followed by data.
@@ -470,7 +464,7 @@ func putTxs(collection string, payloads []string) ([]CommitTx, map[string]domain
 // test wants are given at construction.
 func newTestService(source CommitSource, store Store, decoder chain.Decoder, opts Options) *SyncService {
 	return NewSyncService(Ports{Commits: source, Store: store},
-		chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: decoder, Patcher: fakePatcher{}, Hasher: testHasher{}}, opts)
+		chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: decoder, Patcher: fakes.Patcher{}, Hasher: testHasher{}}, opts)
 }
 
 // TestSyncServiceAppliesTxs checks a history sync of one commit holding a
@@ -522,7 +516,7 @@ func TestSyncServiceAppliesTxs(t *testing.T) {
 		chain.Codecs{
 			Canonicalizer: passCanonicalizer{},
 			Decoder:       decoder,
-			Patcher:       fakePatcher{out: []byte(`{"a":2}`)},
+			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
 			Hasher:        testHasher{},
 		},
 		Options{},
@@ -789,7 +783,7 @@ func TestSyncServiceMissingDoc(t *testing.T) {
 		chain.Codecs{
 			Canonicalizer: passCanonicalizer{},
 			Decoder:       decoder,
-			Patcher:       fakePatcher{out: []byte(`{"a":2}`)},
+			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
 			Hasher:        testHasher{},
 		},
 		Options{},
@@ -1146,7 +1140,7 @@ func TestSyncServiceFetchesBeforeIndexing(t *testing.T) {
 	source := &fakeSource{stateResult: StateTxsResult{HeadHash: "c1", StateHash: "s1"}}
 	fetcher := &fakeFetcher{}
 	service := NewSyncService(Ports{Fetcher: fetcher, Commits: source, Store: store},
-		chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: mapDecoder{}, Patcher: fakePatcher{}, Hasher: testHasher{}}, Options{})
+		chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: mapDecoder{}, Patcher: fakes.Patcher{}, Hasher: testHasher{}}, Options{})
 
 	result, err := service.Sync(ctx, SyncOptions{Fetch: true, Mode: ModeState})
 	if err != nil || !fetcher.called || !result.Fetched || store.state.LastCommit != "c1" {
@@ -1168,7 +1162,10 @@ func TestSyncServiceFetchesBeforeIndexing(t *testing.T) {
 
 // scriptedClock is a chain.Clock that returns its times in order, one per
 // reading, and counts the readings; past the last time it keeps returning
-// it. Not safe for concurrent use: a sync reads it from one goroutine.
+// it. Not safe for concurrent use: a sync reads it from one goroutine. It is
+// none of the shared clocks (internal/testutil/fakes) on purpose: those
+// stand still or move by a fixed step, and the test that uses this one sets
+// the clock back between two readings.
 type scriptedClock struct {
 	times    []time.Time
 	readings int
@@ -1219,7 +1216,7 @@ func TestSyncTimesItselfWithTheClock(t *testing.T) {
 	} {
 		observer := &durationObserver{}
 		service := NewSyncService(Ports{Commits: &fakeSource{}, Store: store},
-			chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: mapDecoder{}, Patcher: fakePatcher{}, Hasher: testHasher{}, Clock: tc.clock},
+			chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: mapDecoder{}, Patcher: fakes.Patcher{}, Hasher: testHasher{}, Clock: tc.clock},
 			Options{Observer: observer})
 		_, err := service.Sync(ctx, tc.opts)
 		if (tc.opts.Fetch && err != ErrFetchUnavailable) || (!tc.opts.Fetch && err != nil) {
@@ -1235,7 +1232,7 @@ func TestSyncTimesItselfWithTheClock(t *testing.T) {
 
 	clock := &scriptedClock{times: []time.Time{start}}
 	unobserved := NewSyncService(Ports{Commits: &fakeSource{}, Store: store},
-		chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: mapDecoder{}, Patcher: fakePatcher{}, Hasher: testHasher{}, Clock: clock}, Options{})
+		chain.Codecs{Canonicalizer: passCanonicalizer{}, Decoder: mapDecoder{}, Patcher: fakes.Patcher{}, Hasher: testHasher{}, Clock: clock}, Options{})
 	if _, err := unobserved.Sync(ctx, SyncOptions{}); err != nil {
 		t.Fatalf("Sync without an observer: %v", err)
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // charSource is a chain.Source whose three methods are scripted, so a test
@@ -907,7 +908,7 @@ func TestCharReplayErrors(t *testing.T) {
 		{"unknown op, hash unknown", []chain.Entry{entry("", unknown), entry("h1", put)}, appendPatcher{}, "invalid tx op", domain.ErrInvalidOp, true},
 		{"no patcher", []chain.Entry{entry("h2", patch), entry("h1", put)}, nil, "patcher not configured", chain.ErrPatcherRequired, true},
 		{"no patcher is reported before a missing base", []chain.Entry{entry("h1", patch)}, nil, "patcher not configured", chain.ErrPatcherRequired, true},
-		{"patcher fails", []chain.Entry{entry("h2", patch), entry("h1", put)}, failingPatcher{err: errBoom}, "boom", errBoom, true},
+		{"patcher fails", []chain.Entry{entry("h2", patch), entry("h1", put)}, fakes.Patcher{Err: errBoom}, "boom", errBoom, true},
 		{"empty chain", nil, appendPatcher{}, "no tx blobs found", chain.ErrNoTxs, true},
 	}
 	replays := []struct {

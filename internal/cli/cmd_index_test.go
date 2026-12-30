@@ -13,9 +13,10 @@ import (
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
-// indexTestRun runs one invocation on a fresh command tree of a process of
-// its own (newTestRootCmd), without the executor, and returns stdout,
-// stderr and the error the command returned, as it is.
+// indexTestRun runs one invocation through invoke on a process of its own
+// (ownTestDeps), and returns stdout, what the command itself wrote to stderr
+// (cliRun.Logged: without the error the executor renders after it) and the
+// error the command returned, as it is.
 //
 // Why not runCLI: the watch tests cancel the invocation or bound it with a
 // timeout through ctx, and read stderr, where index watch reports the
@@ -24,13 +25,8 @@ import (
 // Time: O(c) | Space: O(o), where c is the cost of the command (for a watch,
 // until it gives up or ctx ends) and o the size of its output.
 func indexTestRun(ctx context.Context, args ...string) (string, string, error) {
-	root := newTestRootCmd()
-	var stdout, stderr bytes.Buffer
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-	root.SetArgs(args)
-	err := root.ExecuteContext(ctx)
-	return stdout.String(), stderr.String(), err
+	run := invoke(ctx, invocation{Args: args, Deps: ownTestDeps()})
+	return run.Stdout, run.Logged(), run.Err
 }
 
 // indexTestRepo initializes a repository whose origin cannot be fetched, so

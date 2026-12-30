@@ -15,6 +15,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestAcquireRepoReusesHandleAndSerializes checks the handle cache: two
@@ -76,7 +77,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 			errs <- err
 		}(i)
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the writers of one process", &wg)
 	close(errs)
 	for err := range errs {
 		if err != nil {
@@ -101,7 +102,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 // keep their handles across a user's git gc.
 func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -137,7 +138,7 @@ func TestAcquireRepoSeesExternalRepack(t *testing.T) {
 // another process repacks and deletes the loose copies.
 func TestCachedHandleSurvivesRepackMidOperation(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)

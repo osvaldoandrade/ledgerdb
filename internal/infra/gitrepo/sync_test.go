@@ -25,6 +25,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // syncTestGitEnv gives git a fixed author and committer and turns its
@@ -49,9 +50,7 @@ var syncTestGitEnv = []string{
 // (exec.LookPath).
 func syncTestRequireGit(tb testing.TB) *Runtime {
 	tb.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		tb.Skip("git CLI not available")
-	}
+	testutil.RequireGitOnPath(tb)
 	processGitEnv(tb, syncTestGitEnv...)
 	return newTestRuntime(tb)
 }
@@ -323,7 +322,10 @@ type syncChainReport struct {
 // to a root without gaps, and no tx file is orphaned. In amend mode a stream
 // holds only its current tx. It reads through a go-git handle opened for the
 // occasion, returns an empty report when main has no documents/ tree, and
-// fails the test on anything else that is wrong.
+// fails the test on anything else that is wrong. A stream directory is told
+// from a collection as the adapter tells them, by its level
+// (domain.IsStreamDir): a collection named "DOC_orders" is walked into, not
+// read as one stream.
 //
 // Time: O(T + X) | Space: O(T + X), where T is the size of the trees below
 // documents/ and X the total size of the transactions, each read and decoded.
@@ -350,8 +352,11 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 	if err != nil {
 		return report
 	}
-	var walk func(tree *object.Tree, dir string)
-	walk = func(tree *object.Tree, dir string) {
+	// depth counts the directories between documents/ and tree: a collection
+	// may be named like a stream directory, and only the level tells them
+	// apart (domain.IsStreamDir).
+	var walk func(tree *object.Tree, dir string, depth int)
+	walk = func(tree *object.Tree, dir string, depth int) {
 		for _, entry := range tree.Entries {
 			if entry.Mode != filemode.Dir {
 				continue
@@ -360,7 +365,7 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 			if err != nil {
 				tb.Fatalf("read %s/%s: %v", dir, entry.Name, err)
 			}
-			if strings.HasPrefix(entry.Name, "DOC_") {
+			if domain.IsStreamDir(entry.Name, depth) {
 				key, chain := syncTestVerifyStream(tb, sub, path.Join(dir, entry.Name))
 				report.chains[key] = chain
 				for _, h := range chain {
@@ -368,10 +373,10 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 				}
 				continue
 			}
-			walk(sub, path.Join(dir, entry.Name))
+			walk(sub, path.Join(dir, entry.Name), depth+1)
 		}
 	}
-	walk(docs, domain.DocumentsRoot)
+	walk(docs, domain.DocumentsRoot, 0)
 	return report
 }
 

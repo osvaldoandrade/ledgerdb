@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/backupfix"
 )
 
 // Tests of Files on its own, for the parts the moved use case tests do not
@@ -96,8 +97,8 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	charWriteFile(t, filepath.Join(full, "keep"), "x")
-	charWriteFile(t, file, "x")
+	backupfix.WriteFile(t, filepath.Join(full, "keep"), "x")
+	backupfix.WriteFile(t, file, "x")
 
 	cases := []struct {
 		path  string
@@ -122,7 +123,7 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 		if err != nil || filepath.Dir(scratch) != tc.scratchIn {
 			t.Fatalf("Scratch near %s = %s, %v; want a directory of %s", tc.path, scratch, err, tc.scratchIn)
 		}
-		charWriteFile(t, filepath.Join(scratch, "restored", "objects", "pack"), "x")
+		backupfix.WriteFile(t, filepath.Join(scratch, "restored", "objects", "pack"), "x")
 		remove()
 		entries, err := os.ReadDir(tc.path)
 		if tc.afterCleanup == nil {
@@ -139,7 +140,7 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 			t.Fatalf("after the cleanup %s holds %q (%v), want %q", tc.path, names, err, tc.afterCleanup)
 		}
 	}
-	if names := backupDirEntries(t, base); !reflect.DeepEqual(names, []string{"empty", "file", "full"}) {
+	if names := backupfix.DirEntries(t, base); !reflect.DeepEqual(names, []string{"empty", "file", "full"}) {
 		t.Fatalf("after the cleanups %s holds %q", base, names)
 	}
 
@@ -165,7 +166,7 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 		}
 	}
 	build := filepath.Join(base, "ledgerdb-restore-1", "restored")
-	charWriteFile(t, filepath.Join(build, "HEAD"), "ref: refs/heads/main\n")
+	backupfix.WriteFile(t, filepath.Join(build, "HEAD"), "ref: refs/heads/main\n")
 	if state, err := (Files{}).Publish(context.Background(), build, below); err == nil && state != dr.TargetNotDir && state != dr.TargetNotEmpty {
 		t.Fatalf("Publish below a file = %v, %v; want it refused", state, err)
 	}
@@ -440,7 +441,7 @@ func TestScratchNearAPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		remove()
-		if names := backupDirEntries(t, base); len(names) != 0 {
+		if names := backupfix.DirEntries(t, base); len(names) != 0 {
 			t.Fatalf("%s: %s holds %q after remove", tc.name, base, names)
 		}
 	}
@@ -449,7 +450,7 @@ func TestScratchNearAPath(t *testing.T) {
 		return // a path below a file reads as one that does not exist there
 	}
 	file := filepath.Join(base, "file")
-	charWriteFile(t, file, "x")
+	backupfix.WriteFile(t, file, "x")
 	for _, near := range []string{file, filepath.Join(file, "below")} {
 		_, _, err := Files{}.Scratch(context.Background(), near, "ledgerdb-test-")
 		var pathErr *fs.PathError
@@ -457,7 +458,7 @@ func TestScratchNearAPath(t *testing.T) {
 			t.Fatalf("Scratch near %s = %v, want the error of a file where a directory was expected", near, err)
 		}
 	}
-	if names := backupDirEntries(t, base); !reflect.DeepEqual(names, []string{"file"}) {
+	if names := backupfix.DirEntries(t, base); !reflect.DeepEqual(names, []string{"file"}) {
 		t.Fatalf("%s holds %q after the refused calls", base, names)
 	}
 }
@@ -473,14 +474,14 @@ func builtRepository(t *testing.T, target string) (build string, remove func()) 
 		t.Fatal(err)
 	}
 	build = filepath.Join(scratch, "restored")
-	for _, file := range []charFile{
-		{"HEAD", "ref: refs/heads/main\n"},
-		{"config", "[core]\n\tbare = true\n"},
-		{"db.yaml", "version: 2\n"},
-		{"objects/pack/pack-1.pack", "PACK"},
-		{"refs/heads/main", "0000000000000000000000000000000000000000\n"},
+	for _, file := range []backupfix.File{
+		{Name: "HEAD", Content: "ref: refs/heads/main\n"},
+		{Name: "config", Content: "[core]\n\tbare = true\n"},
+		{Name: "db.yaml", Content: "version: 2\n"},
+		{Name: "objects/pack/pack-1.pack", Content: "PACK"},
+		{Name: "refs/heads/main", Content: "0000000000000000000000000000000000000000\n"},
 	} {
-		charWriteFile(t, filepath.Join(build, filepath.FromSlash(file.name)), file.content)
+		backupfix.WriteFile(t, filepath.Join(build, filepath.FromSlash(file.Name)), file.Content)
 	}
 	return build, remove
 }
@@ -519,7 +520,7 @@ func TestPublishMovesTheRepositoryToItsTarget(t *testing.T) {
 				t.Fatalf("Publish = %v, %v; want %v", state, err, tc.state)
 			}
 			remove()
-			charAssertDir(t, tc.target, builtEntries...)
+			backupfix.AssertDir(t, tc.target, builtEntries...)
 			if data, err := os.ReadFile(filepath.Join(tc.target, "objects", "pack", "pack-1.pack")); err != nil || string(data) != "PACK" {
 				t.Fatalf("the pack was published as %q (%v)", data, err)
 			}
@@ -531,8 +532,8 @@ func TestPublishMovesTheRepositoryToItsTarget(t *testing.T) {
 			}
 		})
 	}
-	charAssertDir(t, base, "a", "empty", "restored")
-	charAssertDir(t, filepath.Join(base, "a", "b"), "restored")
+	backupfix.AssertDir(t, base, "a", "empty", "restored")
+	backupfix.AssertDir(t, filepath.Join(base, "a", "b"), "restored")
 }
 
 // TestPublishRefusesATargetThatWasTaken pins what Publish does when the
@@ -563,7 +564,7 @@ func TestPublishRefusesATargetThatWasTaken(t *testing.T) {
 			if tc.file {
 				theirs = target
 			}
-			charWriteFile(t, theirs, "theirs")
+			backupfix.WriteFile(t, theirs, "theirs")
 
 			state, err := Files{}.Publish(context.Background(), build, target)
 			if err != nil || state != tc.state {
@@ -572,12 +573,12 @@ func TestPublishRefusesATargetThatWasTaken(t *testing.T) {
 			if data, err := os.ReadFile(theirs); err != nil || string(data) != "theirs" {
 				t.Fatalf("what appeared at the target was touched: %q (%v)", data, err)
 			}
-			charAssertDir(t, build, builtEntries...)
+			backupfix.AssertDir(t, build, builtEntries...)
 			remove()
 			if !tc.file {
-				charAssertDir(t, target, "config")
+				backupfix.AssertDir(t, target, "config")
 			}
-			charAssertDir(t, base, "restored")
+			backupfix.AssertDir(t, base, "restored")
 		})
 	}
 }
@@ -608,8 +609,8 @@ func TestPublishIntoADirectoryMovesEverythingOrNothing(t *testing.T) {
 	if !errors.As(err, &linkErr) || linkErr.Old != stuck || err.Error() != "move restored repository into place: "+linkErr.Error() || errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("Publish = %v, %v; want the rename error of %s", state, err, stuck)
 	}
-	charAssertDir(t, target, filepath.Base(filepath.Dir(build)))
-	charAssertDir(t, build, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
+	backupfix.AssertDir(t, target, filepath.Base(filepath.Dir(build)))
+	backupfix.AssertDir(t, build, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
 	if data, err := os.ReadFile(filepath.Join(build, "objects", "pack", "pack-1.pack")); err != nil || string(data) != "PACK" {
 		t.Fatalf("the pack was not moved back: %q (%v)", data, err)
 	}
@@ -621,7 +622,7 @@ func TestPublishIntoADirectoryMovesEverythingOrNothing(t *testing.T) {
 		t.Fatalf("Publish = %v, %v; want the repository in place", state, err)
 	}
 	remove()
-	charAssertDir(t, target, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
+	backupfix.AssertDir(t, target, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
 }
 
 // TestPublishReportsAMoveThatFails pins the error of a publish that fails
@@ -637,7 +638,7 @@ func TestPublishReportsAMoveThatFails(t *testing.T) {
 	if !errors.As(err, &linkErr) || err.Error() != "move restored repository into place: "+linkErr.Error() || !errors.Is(err, fs.ErrNotExist) || errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("Publish of a missing directory = %v, %v", state, err)
 	}
-	charAssertDir(t, base)
+	backupfix.AssertDir(t, base)
 }
 
 // TestHeldOpen pins which failures of a rename are tried again: the three

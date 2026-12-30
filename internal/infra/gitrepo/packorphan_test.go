@@ -20,6 +20,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/packread"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // packedRepoForGoGit writes three documents (three packs) and returns the
@@ -203,7 +204,7 @@ func failRemovals(t *testing.T, rt *Runtime, fail func(path string) bool) {
 // must keep its index and not count as removed; a pack whose .pack file went
 // away counts, even when its index stays behind.
 func TestRemovePacksKeepsPackWhosePackFileStays(t *testing.T) {
-	gitDir := newBareRepo(t)
+	gitDir := gittest.NewBareRepo(t)
 	var packs []objstore.Pack
 	for i := 0; i < 3; i++ {
 		data := []byte(fmt.Sprintf("blob %d", i))

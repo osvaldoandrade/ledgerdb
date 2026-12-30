@@ -8,11 +8,13 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // recordingPatcher patches any document into out and keeps the document it
 // was asked to patch in lastDoc, so a test can see that the service found a
-// base document and handed it over.
+// base document and handed it over. It is not fakes.Patcher, which returns
+// its scripted output too but keeps nothing of what it was asked.
 //
 // Concurrency: Apply writes lastDoc without a lock; one goroutine per
 // patcher.
@@ -32,7 +34,7 @@ func (r *recordingPatcher) Apply(ctx context.Context, doc, patch []byte) ([]byte
 func TestPatchRequiresPayload(t *testing.T) {
 	store := &fakeStore{}
 	service := NewPatchService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: fakeCanonicalizer{}, Encoder: &fakeEncoder{}, Decoder: mapDecoder{}, Patcher: &recordingPatcher{}, Hasher: fakeHasher{}, Clock: fakeClock{}, IDs: fakeIDGen{}},
+		chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Patcher: &recordingPatcher{}, Hasher: fakes.Hasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}},
 		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	_, err := service.Patch(context.Background(), "users", "doc", nil)
@@ -50,8 +52,8 @@ func TestPatchWritesTx(t *testing.T) {
 		head: "hash1",
 		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
-	decoder := mapDecoder{
-		values: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{
+		Txs: map[string]domain.Transaction{
 			"tx1": {
 				TxID:       "01HBASE",
 				Timestamp:  1,
@@ -62,15 +64,15 @@ func TestPatchWritesTx(t *testing.T) {
 			},
 		},
 	}
-	hasher := mapHasher{values: map[string]string{
+	hasher := fakes.MapHasher{Values: map[string]string{
 		"tx1":     "hash1",
 		"encoded": "hash2",
 	}}
-	encoder := &fakeEncoder{out: []byte("encoded")}
+	encoder := &fakes.Encoder{Out: []byte("encoded")}
 	patcher := &recordingPatcher{out: []byte(`{"a":2}`)}
-	clock := fakeClock{now: time.Unix(2, 0).UTC()}
-	idGen := fakeIDGen{id: "01HPATCH"}
-	canonicalizer := fakeCanonicalizer{out: []byte(`[{"op":"replace","path":"/a","value":2}]`)}
+	clock := fakes.Clock{At: time.Unix(2, 0).UTC()}
+	idGen := fakes.IDs{ID: "01HPATCH"}
+	canonicalizer := fakes.Canonicalizer{Out: []byte(`[{"op":"replace","path":"/a","value":2}]`)}
 
 	service := NewPatchService("repo", Ports{Read: store, Write: store},
 		chain.Codecs{Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Hasher: hasher, Clock: clock, IDs: idGen},
@@ -102,8 +104,8 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 		head: "hash1",
 		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
-	decoder := mapDecoder{
-		values: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{
+		Txs: map[string]domain.Transaction{
 			"tx1": {
 				TxID:       "01HBASE",
 				Timestamp:  1,
@@ -114,15 +116,15 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 			},
 		},
 	}
-	hasher := mapHasher{values: map[string]string{
+	hasher := fakes.MapHasher{Values: map[string]string{
 		"tx1":     "hash1",
 		"encoded": "hash2",
 	}}
-	encoder := &fakeEncoder{out: []byte("encoded")}
+	encoder := &fakes.Encoder{Out: []byte("encoded")}
 	patcher := &recordingPatcher{out: []byte(`{"a":2}`)}
-	clock := fakeClock{now: time.Unix(2, 0).UTC()}
-	idGen := fakeIDGen{id: "01HPATCH"}
-	canonicalizer := fakeCanonicalizer{out: []byte(`{"a":2}`)}
+	clock := fakes.Clock{At: time.Unix(2, 0).UTC()}
+	idGen := fakes.IDs{ID: "01HPATCH"}
+	canonicalizer := fakes.Canonicalizer{Out: []byte(`{"a":2}`)}
 
 	service := NewPatchService("repo", Ports{Read: store, Write: store},
 		chain.Codecs{Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Hasher: hasher, Clock: clock, IDs: idGen},

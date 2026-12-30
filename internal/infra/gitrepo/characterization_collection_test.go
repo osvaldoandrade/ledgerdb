@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // charFileMode returns the permission bits of the slash separated path rel
@@ -80,7 +81,7 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 	if err := store.WriteCollectionPolicy(ctx, "users", domain.CollectionPolicy{EnforceSchema: true}); err != nil {
 		t.Fatalf("WriteCollectionPolicy: %v", err)
 	}
-	charEqualStrings(t, "files of the collection", charListing(t, repo), []string{
+	gittest.EqualStrings(t, "files of the collection", charListing(t, repo), []string{
 		"collections/",
 		"collections/users/",
 		"collections/users/indexes.json",
@@ -144,7 +145,7 @@ func TestCharacterizationCollectionFiles(t *testing.T) {
 		if err := store.WriteSchema(ctx, "users", []byte(`{}`), none); err != nil {
 			t.Fatalf("WriteSchema without indexes: %v", err)
 		}
-		charEqualStrings(t, "files of the collection without indexes", charListing(t, repo), []string{
+		gittest.EqualStrings(t, "files of the collection without indexes", charListing(t, repo), []string{
 			"collections/",
 			"collections/users/",
 			"collections/users/policy.json",

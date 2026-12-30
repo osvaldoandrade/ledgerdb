@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestRunGitInBindsGitToTheRepository checks the command line and the
@@ -57,7 +59,7 @@ func TestRunGitInBindsGitToTheRepository(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []string{"-c", "core.fsync=loose-object", "-c", "core.fsyncMethod=fsync", "-C", filepath.Clean(tc.repo), "commit-tree", "-m", "two words"}
-		charEqualStrings(t, "arguments of git for "+tc.repo, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"), want)
+		gittest.EqualStrings(t, "arguments of git for "+tc.repo, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"), want)
 		// On Windows variables match in any case; elsewhere the lower-case
 		// one is another variable, and is stripped all the same.
 		if got, want := strings.TrimSpace(out.Stdout), "dir=unset objects=unset prompt=0 who=ledgerdb ceiling="+tc.ceiling; got != want {

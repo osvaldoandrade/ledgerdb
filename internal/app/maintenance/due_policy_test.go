@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // The tests of DuePolicy reproduce the decisions `ledgerdb serve` makes
@@ -77,10 +78,10 @@ func (s *serveScheduler) maybeMaintain(pending int64, countErr error, run func()
 }
 
 // dueNow returns the reading of clock as the function serve keeps for its
-// clock. Not clock.Now: fakeClock.Now has a value receiver, so that method
+// clock. Not clock.Now: fakes.Clock.Now has a value receiver, so that method
 // value would read a copy of the clock made here, stopped at this instant.
-func dueNow(clock *fakeClock) func() time.Time {
-	return func() time.Time { return clock.now }
+func dueNow(clock *fakes.Clock) func() time.Time {
+	return func() time.Time { return clock.At }
 }
 
 // duePeriod is one idle period of a driver of p: Ready before the count,
@@ -115,7 +116,7 @@ func TestDuePolicyConstants(t *testing.T) {
 // lower count (another process packed) lowers the baseline; a policy that
 // is not enabled runs nothing.
 func TestDuePolicyServeScript(t *testing.T) {
-	clock := &fakeClock{now: dueStart}
+	clock := &fakes.Clock{At: dueStart}
 	pending := int64(0)
 	runs := 0
 	var nextErr error
@@ -150,26 +151,26 @@ func TestDuePolicyServeScript(t *testing.T) {
 	pending = 160
 	nextErr = errDueRun
 	idle()
-	if runs != 2 || !p.NotBefore.Equal(clock.now.Add(DueMinBackoff)) {
+	if runs != 2 || !p.NotBefore.Equal(clock.At.Add(DueMinBackoff)) {
 		t.Fatalf("a failure must back off, runs=%d next=%v", runs, p.NotBefore)
 	}
 	idle()
 	if runs != 2 {
 		t.Fatal("no attempt during the backoff")
 	}
-	clock.now = clock.now.Add(DueMinBackoff)
+	clock.At = clock.At.Add(DueMinBackoff)
 	idle()
-	if runs != 3 || !p.NotBefore.Equal(clock.now.Add(2*DueMinBackoff)) {
+	if runs != 3 || !p.NotBefore.Equal(clock.At.Add(2*DueMinBackoff)) {
 		t.Fatalf("the backoff must double, runs=%d next=%v", runs, p.NotBefore)
 	}
 	for range 10 {
-		clock.now = p.NotBefore
+		clock.At = p.NotBefore
 		idle()
 	}
-	if got := p.NotBefore.Sub(clock.now); got != DueMaxBackoff {
+	if got := p.NotBefore.Sub(clock.At); got != DueMaxBackoff {
 		t.Fatalf("the backoff must be capped, got %v", got)
 	}
-	clock.now = p.NotBefore
+	clock.At = p.NotBefore
 	nextErr = nil
 	idle()
 	if p.Failures != 0 || !p.NotBefore.IsZero() || p.Baseline != 60 {
@@ -257,7 +258,7 @@ func TestDuePolicyDecisions(t *testing.T) {
 			run := func() (RunResult, error) {
 				return RunResult{After: domain.ObjectStats{PendingObjects: tc.after}}, tc.runErr
 			}
-			clock := &fakeClock{now: dueStart}
+			clock := &fakes.Clock{At: dueStart}
 			p := &DuePolicy{Enabled: !tc.disabled, Threshold: 100, Clock: clock, Baseline: tc.baseline, Failures: tc.failures, NotBefore: tc.notBefore}
 			if got := duePeriod(p, tc.pending, tc.countErr, run); got != tc.want {
 				t.Fatalf("policy: period %+v, want %+v", got, tc.want)
@@ -299,12 +300,12 @@ func TestDuePolicyMatchesServeOnRandomPeriods(t *testing.T) {
 	steps := []time.Duration{0, 0, time.Second, 30 * time.Second, time.Minute, 5 * time.Minute, time.Hour}
 	for seed := uint64(1); seed <= 200; seed++ {
 		rng := rand.New(rand.NewPCG(seed, 0))
-		clock := &fakeClock{now: dueStart}
+		clock := &fakes.Clock{At: dueStart}
 		threshold := int64(1 + rng.IntN(200))
 		p := &DuePolicy{Enabled: true, Threshold: threshold, Clock: clock}
 		serve := &serveScheduler{autoMaintain: true, looseThreshold: threshold, now: dueNow(clock)}
 		for i := range 300 {
-			clock.now = clock.now.Add(steps[rng.IntN(len(steps))])
+			clock.At = clock.At.Add(steps[rng.IntN(len(steps))])
 			if rng.IntN(40) == 0 {
 				p.Enabled = !p.Enabled
 				serve.autoMaintain = p.Enabled

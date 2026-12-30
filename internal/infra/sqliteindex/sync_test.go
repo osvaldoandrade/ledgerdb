@@ -16,6 +16,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // The tests of this file run the index sync (indexapp.SyncService) on real
@@ -488,7 +489,7 @@ func TestHistorySyncAfterInterruptedStateSyncOnARealSidecar(t *testing.T) {
 	if _, err := ledgerSync(ledger, clean).Sync(ctx, indexapp.SyncOptions{}); err != nil {
 		t.Fatalf("clean history sync: %v", err)
 	}
-	charEqualText(t, "the sidecar after the interruption and the replay", sidecarDump(t, store), sidecarDump(t, clean))
+	testutil.EqualText(t, "the sidecar after the interruption and the replay", sidecarDump(t, store), sidecarDump(t, clean))
 }
 
 // refreshUnit runs what a sync runs in one transaction for the collection

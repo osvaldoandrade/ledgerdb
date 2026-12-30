@@ -11,12 +11,13 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/memstore"
 )
 
 // Tests of the lazy reads: a get, a patch, a revert and a log page over a
 // store that walks read only the transactions they need, fall back to the
 // whole stream when the walk cannot link the chain, and answer as the full
-// read does (plainStore, whose walk visits nothing). The memStore counts
+// read does (plainStore, whose walk visits nothing). The memstore.Store counts
 // what each one reads.
 
 // newGet returns a GetService over store with the production codecs, in the
@@ -31,16 +32,16 @@ func newGet(store ReadStore) *GetService {
 //
 // Time: O(n) | Space: O(n), where n is before+after, the number of
 // transactions written.
-func seedLongStream(t *testing.T, store *memStore, docID string, before, after int) *streamWriter {
+func seedLongStream(t *testing.T, store *memstore.Store, docID string, before, after int) *memstore.Writer {
 	t.Helper()
-	w := newStreamWriter(t, store, docID)
-	w.put(`{"n":0}`)
+	w := memstore.NewWriter(t, store, docID)
+	w.Put(`{"n":0}`)
 	for i := 1; i <= before; i++ {
-		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
+		w.Patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
-	w.snapshot(fmt.Sprintf(`{"n":%d,"snap":true}`, before))
+	w.Snapshot(fmt.Sprintf(`{"n":%d,"snap":true}`, before))
 	for i := 1; i <= after; i++ {
-		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, before+i))
+		w.Patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, before+i))
 	}
 	return w
 }
@@ -51,7 +52,7 @@ func seedLongStream(t *testing.T, store *memStore, docID string, before, after i
 // whose walk visits nothing) returns the same document, hash and id. This
 // is what lets `maintenance snapshot` bound the cost of a read.
 func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
-	store := newMemStore()
+	store := memstore.New()
 	seedLongStream(t, store, "doc", 40, 5)
 
 	result, err := newGet(store).Get(context.Background(), "users", "doc")
@@ -61,8 +62,8 @@ func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 	if string(result.Payload) != `{"n":45,"snap":true}` {
 		t.Fatalf("unexpected payload %s", result.Payload)
 	}
-	if store.walkVisits != 6 || store.fullLoads != 0 {
-		t.Fatalf("expected 6 blobs read lazily and no full load, got visits=%d full=%d", store.walkVisits, store.fullLoads)
+	if store.WalkVisits != 6 || store.FullLoads != 0 {
+		t.Fatalf("expected 6 blobs read lazily and no full load, got visits=%d full=%d", store.WalkVisits, store.FullLoads)
 	}
 	if result.Op != domain.TxOpPatch || result.TxHash == "" || result.TxID == "" {
 		t.Fatalf("unexpected head metadata %+v", result)
@@ -84,19 +85,19 @@ func TestGetLazyReadsOnlyUpToNewestSnapshot(t *testing.T) {
 // would be) is not an error: the get reads the whole stream once and
 // returns the right document.
 func TestGetFallsBackWhenWalkCannotLinkTheChain(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
-	parent, _ := w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
-	store.hide = map[string]bool{parent: true}
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
+	parent, _ := w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
+	store.Hide = map[string]bool{parent: true}
 
 	result, err := newGet(store).Get(context.Background(), "users", "doc")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if string(result.Payload) != `{"n":2}` || store.fullLoads != 1 {
-		t.Fatalf("expected a correct answer from the full load, got %s (full=%d)", result.Payload, store.fullLoads)
+	if string(result.Payload) != `{"n":2}` || store.FullLoads != 1 {
+		t.Fatalf("expected a correct answer from the full load, got %s (full=%d)", result.Payload, store.FullLoads)
 	}
 }
 
@@ -104,11 +105,11 @@ func TestGetFallsBackWhenWalkCannotLinkTheChain(t *testing.T) {
 // after a delete reads as the new document, lazily and fully: a tombstone
 // ends the history a replay needs, it does not hide what came after it.
 func TestGetReadsDocumentRecreatedAfterDelete(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"v":1}`)
-	w.del()
-	w.put(`{"v":2}`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"v":1}`)
+	w.Del()
+	w.Put(`{"v":2}`)
 
 	for name, reader := range map[string]ReadStore{"lazy": store, "full": plainStore{store}} {
 		result, err := newGet(reader).Get(context.Background(), "users", "doc")
@@ -126,46 +127,46 @@ func TestGetReadsDocumentRecreatedAfterDelete(t *testing.T) {
 // starts with a patch is ErrPatchUnsupported; a document without a stream is
 // domain.ErrDocNotFound on both read paths.
 func TestGetDeletedAndCorruptChains(t *testing.T) {
-	deleted := newMemStore()
-	w := newStreamWriter(t, deleted, "doc")
-	w.put(`{"v":1}`)
-	w.del()
+	deleted := memstore.New()
+	w := memstore.NewWriter(t, deleted, "doc")
+	w.Put(`{"v":1}`)
+	w.Del()
 	if _, err := newGet(deleted).Get(context.Background(), "users", "doc"); !errors.Is(err, ErrDocDeleted) {
 		t.Fatalf("expected ErrDocDeleted, got %v", err)
 	}
 
 	// A patch on a tombstone keeps the historical answer (deleted).
-	patched := newMemStore()
-	w = newStreamWriter(t, patched, "doc")
-	w.put(`{"v":1}`)
-	w.del()
-	w.patch(`[{"op":"add","path":"/v","value":2}]`)
+	patched := memstore.New()
+	w = memstore.NewWriter(t, patched, "doc")
+	w.Put(`{"v":1}`)
+	w.Del()
+	w.Patch(`[{"op":"add","path":"/v","value":2}]`)
 	if _, err := newGet(patched).Get(context.Background(), "users", "doc"); !errors.Is(err, ErrDocDeleted) {
 		t.Fatalf("expected ErrDocDeleted, got %v", err)
 	}
 
 	// A chain that starts with a patch cannot be replayed.
-	baseless := newMemStore()
-	w = newStreamWriter(t, baseless, "doc")
-	w.patch(`[{"op":"add","path":"/v","value":2}]`)
+	baseless := memstore.New()
+	w = memstore.NewWriter(t, baseless, "doc")
+	w.Patch(`[{"op":"add","path":"/v","value":2}]`)
 	if _, err := newGet(baseless).Get(context.Background(), "users", "doc"); !errors.Is(err, ErrPatchUnsupported) {
 		t.Fatalf("expected ErrPatchUnsupported, got %v", err)
 	}
 
-	if _, err := newGet(newMemStore()).Get(context.Background(), "users", "missing"); !errors.Is(err, domain.ErrDocNotFound) {
+	if _, err := newGet(memstore.New()).Get(context.Background(), "users", "missing"); !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
-	if _, err := newGet(plainStore{newMemStore()}).Get(context.Background(), "users", "missing"); !errors.Is(err, domain.ErrDocNotFound) {
+	if _, err := newGet(plainStore{memstore.New()}).Get(context.Background(), "users", "missing"); !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("full path: expected ErrDocNotFound, got %v", err)
 	}
 }
 
 // newPatch returns a PatchService that reads and writes store, with the
-// production codecs, a tickClock and seqIDs, in the sharded layout and
+// production codecs, newTickClock and newSeqIDs, in the sharded layout and
 // append mode.
-func newPatch(store *memStore) *PatchService {
+func newPatch(store *memstore.Store) *PatchService {
 	return NewPatchService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: &tickClock{}, IDs: &seqIDs{}},
+		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()},
 		domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 }
 
@@ -175,9 +176,9 @@ func newPatch(store *memStore) *PatchService {
 // stores the patched document as the state entry, and chains the new
 // transaction to the head it read.
 func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
-	store := newMemStore()
+	store := memstore.New()
 	w := seedLongStream(t, store, "doc", 30, 3)
-	head, err := store.LoadStreamHead(context.Background(), w.stream)
+	head, err := store.LoadStreamHead(context.Background(), w.Stream)
 	if err != nil {
 		t.Fatalf("head: %v", err)
 	}
@@ -185,40 +186,40 @@ func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
 	if _, err := newPatch(store).Patch(context.Background(), "users", "doc", []byte(`[{"op":"add","path":"/x","value":true}]`)); err != nil {
 		t.Fatalf("Patch: %v", err)
 	}
-	if store.walkVisits != 4 || store.fullLoads != 0 {
-		t.Fatalf("expected 4 blobs read lazily, got visits=%d full=%d", store.walkVisits, store.fullLoads)
+	if store.WalkVisits != 4 || store.FullLoads != 0 {
+		t.Fatalf("expected 4 blobs read lazily, got visits=%d full=%d", store.WalkVisits, store.FullLoads)
 	}
 
-	state := store.streams[domain.StatePath(domain.StreamLayoutSharded, "users", "doc")]
-	stateTx, err := realDecoder.Decode(state.files[domain.TxCompactFile])
+	state := store.Streams[domain.StatePath(domain.StreamLayoutSharded, "users", "doc")]
+	stateTx, err := realDecoder.Decode(state.Files[domain.TxCompactFile])
 	if err != nil {
 		t.Fatalf("decode state: %v", err)
 	}
 	if string(stateTx.Snapshot) != `{"n":33,"snap":true,"x":true}` {
 		t.Fatalf("unexpected state snapshot %s", stateTx.Snapshot)
 	}
-	newHead, err := realDecoder.Decode(store.streams[w.stream].files[store.streams[w.stream].head])
+	newHead, err := realDecoder.Decode(store.Streams[w.Stream].Files[store.Streams[w.Stream].Head])
 	if err != nil || newHead.ParentHash != head {
 		t.Fatalf("new tx must chain to the previous head: %+v (%v)", newHead, err)
 	}
 }
 
 // newRevert returns a RevertService that reads through store and writes
-// through write, with the production codecs, a tickClock and seqIDs, in the
-// sharded layout and append mode. Two stores, so a test can read through a
-// plainStore and still write to the memStore under it.
+// through write, with the production codecs, newTickClock and newSeqIDs, in
+// the sharded layout and append mode. Two stores, so a test can read through a
+// plainStore and still write to the memstore.Store under it.
 func newRevert(store ReadStore, write WriteStore) *RevertService {
 	return NewRevertService("repo", Ports{Read: store, Write: write},
-		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: &tickClock{}, IDs: &seqIDs{}},
+		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()},
 		domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 }
 
 // revertedSnapshot decodes the head transaction of stream, the one a revert
 // has just written; it fails the test t when that does not decode.
-func revertedSnapshot(t *testing.T, store *memStore, stream string) domain.Transaction {
+func revertedSnapshot(t *testing.T, store *memstore.Store, stream string) domain.Transaction {
 	t.Helper()
-	s := store.streams[stream]
-	tx, err := realDecoder.Decode(s.files[s.head])
+	s := store.Streams[stream]
+	tx, err := realDecoder.Decode(s.Files[s.Head])
 	if err != nil {
 		t.Fatalf("decode head: %v", err)
 	}
@@ -229,26 +230,26 @@ func revertedSnapshot(t *testing.T, store *memStore, stream string) domain.Trans
 // reads only from the head down to the snapshot under its target (6 blobs,
 // through the walk) and writes a PUT of the document as of the target.
 func TestRevertLazyReadsFromHeadToTargetBase(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
 	for i := 1; i <= 20; i++ {
-		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
+		w.Patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
-	w.snapshot(`{"n":20,"snap":true}`)
-	_, target := w.patch(`[{"op":"replace","path":"/n","value":21}]`)
+	w.Snapshot(`{"n":20,"snap":true}`)
+	_, target := w.Patch(`[{"op":"replace","path":"/n","value":21}]`)
 	for i := 22; i <= 25; i++ {
-		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
+		w.Patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
 
 	if _, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxHash: target}); err != nil {
 		t.Fatalf("Revert: %v", err)
 	}
 	// head..target (5 txs) plus the snapshot below the target.
-	if store.walkVisits != 6 || store.fullLoads != 0 {
-		t.Fatalf("expected 6 lazy reads, got visits=%d full=%d", store.walkVisits, store.fullLoads)
+	if store.WalkVisits != 6 || store.FullLoads != 0 {
+		t.Fatalf("expected 6 lazy reads, got visits=%d full=%d", store.WalkVisits, store.FullLoads)
 	}
-	if tx := revertedSnapshot(t, store, w.stream); tx.Op != domain.TxOpPut || string(tx.Snapshot) != `{"n":21,"snap":true}` {
+	if tx := revertedSnapshot(t, store, w.Stream); tx.Op != domain.TxOpPut || string(tx.Snapshot) != `{"n":21,"snap":true}` {
 		t.Fatalf("unexpected revert tx %+v", tx)
 	}
 }
@@ -258,11 +259,11 @@ func TestRevertLazyReadsFromHeadToTargetBase(t *testing.T) {
 // whose walk visits nothing.
 func TestRevertByTxIDMatchesFullPath(t *testing.T) {
 	for _, mode := range []string{"lazy", "full"} {
-		store := newMemStore()
-		w := newStreamWriter(t, store, "doc")
-		w.put(`{"n":0}`)
-		w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-		w.patch(`[{"op":"replace","path":"/n","value":2}]`)
+		store := memstore.New()
+		w := memstore.NewWriter(t, store, "doc")
+		w.Put(`{"n":0}`)
+		w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+		w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
 
 		var reader ReadStore = store
 		if mode == "full" {
@@ -271,7 +272,7 @@ func TestRevertByTxIDMatchesFullPath(t *testing.T) {
 		if _, err := newRevert(reader, store).Revert(context.Background(), "users", "doc", RevertOptions{TxID: "01TX0000000000000000000002"}); err != nil {
 			t.Fatalf("%s: Revert: %v", mode, err)
 		}
-		if tx := revertedSnapshot(t, store, w.stream); string(tx.Snapshot) != `{"n":1}` {
+		if tx := revertedSnapshot(t, store, w.Stream); string(tx.Snapshot) != `{"n":1}` {
 			t.Fatalf("%s: unexpected revert snapshot %s", mode, tx.Snapshot)
 		}
 	}
@@ -281,24 +282,24 @@ func TestRevertByTxIDMatchesFullPath(t *testing.T) {
 // (an orphan tx file, as a git merge can leave) is found by one read of the
 // whole stream, and that an unknown hash is ErrTxNotFound.
 func TestRevertOrphanTargetUsesFullLoad(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
-	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
+	w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
 
 	// An orphan tx file (e.g. left by a git merge) that is not on the head chain.
-	other := newStreamWriter(t, newMemStore(), "doc")
-	other.ts = 1_600_000_000_000_000_000
-	name, orphanHash := other.put(`{"orphan":true}`)
-	store.streams[w.stream].files[name] = other.store.streams[other.stream].files[name]
+	other := memstore.NewWriter(t, memstore.New(), "doc")
+	other.TS = 1_600_000_000_000_000_000
+	name, orphanHash := other.Put(`{"orphan":true}`)
+	store.Streams[w.Stream].Files[name] = other.Store.Streams[other.Stream].Files[name]
 
 	if _, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxHash: orphanHash}); err != nil {
 		t.Fatalf("Revert: %v", err)
 	}
-	if store.fullLoads != 1 {
-		t.Fatalf("expected the full load to resolve an orphan target, got full=%d", store.fullLoads)
+	if store.FullLoads != 1 {
+		t.Fatalf("expected the full load to resolve an orphan target, got full=%d", store.FullLoads)
 	}
-	if tx := revertedSnapshot(t, store, w.stream); string(tx.Snapshot) != `{"orphan":true}` {
+	if tx := revertedSnapshot(t, store, w.Stream); string(tx.Snapshot) != `{"orphan":true}` {
 		t.Fatalf("unexpected revert snapshot %s", tx.Snapshot)
 	}
 
@@ -310,16 +311,16 @@ func TestRevertOrphanTargetUsesFullLoad(t *testing.T) {
 // TestRevertToDeleteTargetDeletes checks that a revert to a tombstone
 // deletes the document again instead of putting a document.
 func TestRevertToDeleteTargetDeletes(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
-	_, deleted := w.del()
-	w.put(`{"n":1}`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
+	_, deleted := w.Del()
+	w.Put(`{"n":1}`)
 
 	if _, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxHash: deleted}); err != nil {
 		t.Fatalf("Revert: %v", err)
 	}
-	if tx := revertedSnapshot(t, store, w.stream); tx.Op != domain.TxOpDelete {
+	if tx := revertedSnapshot(t, store, w.Stream); tx.Op != domain.TxOpDelete {
 		t.Fatalf("expected a delete tx, got %v", tx.Op)
 	}
 }
@@ -328,11 +329,11 @@ func TestRevertToDeleteTargetDeletes(t *testing.T) {
 // transactions of the walked chain carry is ErrTxReferenceAmbiguous: the
 // walk must not settle for the first match.
 func TestRevertAmbiguousTxIDOnTheWalkedChain(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
-	w.seq = 0 // the next tx reuses tx id ...0001
-	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
+	w.Seq = 0 // the next tx reuses tx id ...0001
+	w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
 
 	_, err := newRevert(store, store).Revert(context.Background(), "users", "doc", RevertOptions{TxID: "01TX0000000000000000000001"})
 	if !errors.Is(err, ErrTxReferenceAmbiguous) {
@@ -351,11 +352,11 @@ func newLog(store ReadStore) *LogService {
 // and its anchor per call (11 blobs) and never the whole stream, and that
 // the pages together are the whole log.
 func TestLogPaginatedReadsOnePagePerCall(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
 	for i := 1; i < 95; i++ {
-		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
+		w.Patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
 
 	all, err := newLog(store).Log(context.Background(), "users", "doc")
@@ -366,14 +367,14 @@ func TestLogPaginatedReadsOnePagePerCall(t *testing.T) {
 	var collected []LogEntry
 	cursor := ""
 	for page := 0; ; page++ {
-		store.walkVisits, store.fullLoads = 0, 0
+		store.WalkVisits, store.FullLoads = 0, 0
 		got, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 10, Cursor: cursor})
 		if err != nil {
 			t.Fatalf("page %d: %v", page, err)
 		}
 		// One page reads its own entries plus the anchor of the cursor.
-		if store.fullLoads != 0 || store.walkVisits > 11 {
-			t.Fatalf("page %d read too much: visits=%d full=%d", page, store.walkVisits, store.fullLoads)
+		if store.FullLoads != 0 || store.WalkVisits > 11 {
+			t.Fatalf("page %d read too much: visits=%d full=%d", page, store.WalkVisits, store.FullLoads)
 		}
 		collected = append(collected, got.Entries...)
 		if got.NextCursor == "" {
@@ -396,11 +397,11 @@ func TestLogPaginatedReadsOnePagePerCall(t *testing.T) {
 // version 2 cursor of the same page, and that both pages emit the same next
 // cursor.
 func TestLogPaginatedAcceptsV1Cursor(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
 	for i := 1; i < 8; i++ {
-		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
+		w.Patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
 	first, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 3})
 	if err != nil {
@@ -430,19 +431,19 @@ func TestLogPaginatedAcceptsV1Cursor(t *testing.T) {
 // trusts the file name of its cursor only after the content hash matches,
 // and the anchored hash is no longer on the head chain.
 func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
-	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
+	w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
 	page, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 1})
 	if err != nil || page.NextCursor == "" {
 		t.Fatalf("page 1: %+v %v", page, err)
 	}
 
 	// Rewrite: the anchored file now holds a different (valid) tx.
-	s := store.streams[w.stream]
-	old, err := realDecoder.Decode(s.files[s.head])
+	s := store.Streams[w.Stream]
+	old, err := realDecoder.Decode(s.Files[s.Head])
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
@@ -451,7 +452,7 @@ func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	s.files[s.head] = rewritten
+	s.Files[s.Head] = rewritten
 	_, err = newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 1, Cursor: page.NextCursor})
 	if !errors.Is(err, ErrInvalidCursor) {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
@@ -462,13 +463,13 @@ func TestLogPaginatedRejectsCursorForRewrittenHistory(t *testing.T) {
 // a malformed cursor: for a document that does not exist the error is
 // domain.ErrDocNotFound, and only an existing one gets ErrInvalidCursor.
 func TestLogPaginatedReportsMissingDocBeforeBadCursor(t *testing.T) {
-	_, err := newLog(newMemStore()).LogPaginated(context.Background(), "users", "missing", LogOptions{Cursor: "!!"})
+	_, err := newLog(memstore.New()).LogPaginated(context.Background(), "users", "missing", LogOptions{Cursor: "!!"})
 	if !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
 	}
 
-	store := newMemStore()
-	newStreamWriter(t, store, "doc").put(`{"n":0}`)
+	store := memstore.New()
+	memstore.NewWriter(t, store, "doc").Put(`{"n":0}`)
 	_, err = newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Cursor: "!!"})
 	if !errors.Is(err, ErrInvalidCursor) || !strings.Contains(err.Error(), "invalid cursor") {
 		t.Fatalf("expected ErrInvalidCursor, got %v", err)
@@ -479,11 +480,11 @@ func TestLogPaginatedReportsMissingDocBeforeBadCursor(t *testing.T) {
 // from a cursor returns the rest of the log and no cursor: a resumed walk
 // links one entry more than the limit, which must not overflow.
 func TestLogPaginatedHugeLimit(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
-	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
+	w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
 	first, err := newLog(store).LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 1})
 	if err != nil {
 		t.Fatalf("page 1: %v", err)

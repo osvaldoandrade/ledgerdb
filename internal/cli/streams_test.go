@@ -14,6 +14,7 @@ import (
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 	"github.com/spf13/cobra"
 )
 
@@ -121,7 +122,7 @@ func TestServeKeepsItsLoggerWhileARequestRuns(t *testing.T) {
 // A command added to the tree must be added to the session below, or the
 // test fails for it.
 func TestServeCommandsWriteOnlyToTheirStreams(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	charIsolate(t)
 	dir := t.TempDir()
 	stray, err := os.Create(filepath.Join(dir, "stdout"))

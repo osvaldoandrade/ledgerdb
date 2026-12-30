@@ -12,6 +12,8 @@ import (
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // sampleTruncatePlan returns a small truncate plan (one stream, one
@@ -34,7 +36,7 @@ func sampleTruncatePlan() truncateapp.TruncatePlan {
 // the safety branch could give back.
 func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	store, repoDir := newBundleTestRepo(t)
 	stream, firstHash, _ := writeTx(t, ctx, store, domain.Transaction{
@@ -109,7 +111,7 @@ func TestTruncateRecordsPlanWithoutRemovingData(t *testing.T) {
 // takes the exclusive maintenance lock and waits for writers holding it shared.
 func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	store, repoDir := newBundleTestRepo(t, "alice")
 	writer, err := objstore.LockRepoShared(context.Background(), repoDir, time.Second)
 	if err != nil {
@@ -143,7 +145,7 @@ func TestTruncateWaitsForTheRepositoryLock(t *testing.T) {
 // its start, and beside the writes of other tests the truncate could come
 // later than that and pick a free name.
 func TestTruncateNeverOverwritesExistingBranches(t *testing.T) {
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	store, repoDir := newBundleTestRepo(t, "alice")
 	sentinel := plumbing.NewHash(strings.Repeat("ab", 20))
 	// Occupy the names truncate will pick for the next few seconds.
@@ -223,8 +225,8 @@ func TestTruncateRefusesAPlanComputedOnAnotherCommit(t *testing.T) {
 	if err == nil || err.Error() != want || !errors.Is(err, domain.ErrRefChanged) {
 		t.Fatalf("Truncate of a plan computed on an older main: %v; want %q, matching domain.ErrRefChanged", err, want)
 	}
-	charEqualStrings(t, "refs after the refused plan", charRefs(t, repo), refs)
-	charEqualStrings(t, "files after the refused plan", charListing(t, repo), listing)
+	gittest.EqualStrings(t, "refs after the refused plan", charRefs(t, repo), refs)
+	gittest.EqualStrings(t, "files after the refused plan", charListing(t, repo), listing)
 
 	execution, err := store.Truncate(ctx, sampleTruncatePlan(), moved)
 	if err != nil || !plumbing.IsHash(execution.PlanCommit) {
@@ -240,7 +242,7 @@ func TestTruncateRefusesAPlanComputedOnAnotherCommit(t *testing.T) {
 	}
 
 	// A repository without commits has no head to bind a plan to.
-	empty := rt.NewStore(newBareRepo(t), StoreOptions{})
+	empty := rt.NewStore(gittest.NewBareRepo(t), StoreOptions{})
 	if head, err := empty.MainHead(ctx); head != "" || err != nil {
 		t.Fatalf("MainHead of a repository without commits = %q, %v", head, err)
 	}
@@ -253,5 +255,5 @@ func TestTruncateRefusesAPlanComputedOnAnotherCommit(t *testing.T) {
 	if _, err := rt.NewStore(outside, StoreOptions{}).Truncate(ctx, sampleTruncatePlan(), ""); err == nil || err.Error() != "open git repo: repository does not exist" {
 		t.Fatalf("Truncate outside a repository: %v", err)
 	}
-	charEqualStrings(t, "files outside a repository after MainHead and Truncate", charListing(t, outside), nil)
+	gittest.EqualStrings(t, "files outside a repository after MainHead and Truncate", charListing(t, outside), nil)
 }

@@ -26,6 +26,7 @@
 package wire
 
 import (
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/wire/core"
@@ -53,14 +54,59 @@ type Process struct {
 	core.Process
 }
 
-// NewProcess returns the composition root of a new process (see
-// core.NewProcess). Its owner closes it once the invocations that use it
-// ended.
+// Option replaces one of the two things a test needs to choose in a new
+// process: its clock and its id generator. The zero Option replaces
+// nothing.
 //
-// Time: O(1) | Space: O(1).
-func NewProcess() *Process {
+// Why two plain fields and not a function of the process: NewProcess then
+// applies its options without a call and an option costs no allocation. A
+// process that passes none, as the ledgerdb binary does, pays for them one
+// test of an empty list, and one call: with the loop, NewProcess is past
+// what the compiler inlines into its caller (224 bytes of code that were
+// inside pkg/ledgerdb.Execute before). The constructors of the options are
+// linked into no binary that does not call them.
+type Option struct {
+	clock chain.Clock
+	ids   chain.IDGenerator
+}
+
+// WithClock makes clock the clock of every use case of the process, in
+// place of the wall clock: the timestamp of a write and so the name of its
+// transaction file, the times of a maintenance run, of a health report, of
+// a backup and of a new manifest. It is for tests, which then choose those
+// times.
+//
+// Guarantees: it reaches the use cases only: the git adapter stamps its
+// commits, names the branches of a truncate and ages its locks by the wall
+// clock itself, and the index sync times itself with the monotonic clock.
+// Requires: clock is not nil and is safe for use from the goroutines of the
+// process.
+func WithClock(clock chain.Clock) Option { return Option{clock: clock} }
+
+// WithIDs makes ids the generator of every transaction id of the process,
+// in place of its ULID generator. It is for tests, which then know the id
+// of each write.
+//
+// Requires: ids is not nil, is safe for use from the goroutines of the
+// process, and never gives two writes of one stream the same id.
+func WithIDs(ids chain.IDGenerator) Option { return Option{ids: ids} }
+
+// NewProcess returns the composition root of a new process (see
+// core.NewProcess), with what opts replace, the last one winning. Its owner
+// closes it once the invocations that use it ended.
+//
+// Time: O(o) | Space: O(1), where o is len(opts): none for the binary.
+func NewProcess(opts ...Option) *Process {
 	p := new(Process)
 	core.InitProcess(&p.Process)
+	for _, o := range opts {
+		if o.clock != nil {
+			p.Codecs.Clock = o.clock
+		}
+		if o.ids != nil {
+			p.Codecs.IDs = o.ids
+		}
+	}
 	return p
 }
 

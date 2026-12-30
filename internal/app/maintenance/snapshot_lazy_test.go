@@ -13,6 +13,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -23,6 +24,11 @@ import (
 // which lets tests run the service repeatedly. It counts the files a walk
 // visits and the full loads, so a test sees what a run read. Unlike
 // charStore, no test pins the bytes it writes. Not safe for concurrent use.
+// Why it is not memstore.Store: that store keeps any number of streams by
+// path, with a writer apart from it. These tests work on one stream through
+// one value: they read its files in write order (names), take its clock (ts)
+// and its head to forge a transaction, and add one that does not validate
+// (store), which a memstore.Writer, that encodes what it stores, cannot.
 type walkStore struct {
 	t      *testing.T
 	stream string
@@ -135,23 +141,14 @@ func (w *walkStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResu
 	return chain.PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
 }
 
-// ticker is a chain.Clock that moves one nanosecond forward on every reading,
-// from 1.8e18 ns, so every snapshot gets a time, and so a file name in
-// walkStore, of its own, later than the seeded transactions. That is why it
-// is neither fakeClock, which stands still, nor runTestClock, which counts
-// seconds from the zero time. Not safe for concurrent use.
-type ticker struct{ n int64 }
-
-// Now advances the clock by one nanosecond and returns the new time.
-func (c *ticker) Now() time.Time {
-	c.n++
-	return time.Unix(0, 1_800_000_000_000_000_000+c.n)
-}
-
 // newLazySnapshotService wires the production codecs around store, in
-// append mode, with a ticker and a fixed id generator, in a service bound to
+// append mode, with a fixed id generator and a clock that moves one
+// nanosecond forward on every reading, from 1.8e18 ns, in a service bound to
 // "repo", which neither it nor its fakes read. Its lister lists testStream
 // alone.
+// Why that clock: every snapshot gets a time, and so a file name in
+// walkStore, of its own, later than the seeded transactions, which a clock
+// that stands still, or one that counts from the zero time, would not give.
 func newLazySnapshotService(store *walkStore) *SnapshotService {
 	return NewSnapshotService(
 		"repo",
@@ -162,8 +159,8 @@ func newLazySnapshotService(store *walkStore) *SnapshotService {
 			Decoder:       txv3.Decoder{},
 			Patcher:       jsonpatch.Patcher{},
 			Hasher:        hash.SHA256{},
-			Clock:         &ticker{},
-			IDs:           fakeIDGen{id: "01HSNAPSHOT000000000000000"},
+			Clock:         &fakes.TickClock{Start: time.Unix(0, 1_800_000_000_000_000_000), Step: time.Nanosecond},
+			IDs:           fakes.IDs{ID: "01HSNAPSHOT000000000000000"},
 		},
 		domain.HistoryModeAppend,
 	)

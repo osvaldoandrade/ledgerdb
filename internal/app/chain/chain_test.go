@@ -21,6 +21,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // The values every test of the package shares. dec and sha are the
@@ -257,7 +258,7 @@ func TestRehydrateErrors(t *testing.T) {
 		{"patcher required", []chain.Entry{entry("h2", patch), entry("h1", put)}, nil, chain.ErrPatcherRequired},
 		{"empty merge", []chain.Entry{entry("h2", domain.Transaction{Op: domain.TxOpMerge}), entry("h1", put)}, appendPatcher{}, domain.ErrMissingPayload},
 		{"unknown op", []chain.Entry{entry("h2", domain.Transaction{Op: domain.TxOpUnknown}), entry("h1", put)}, appendPatcher{}, domain.ErrInvalidOp},
-		{"patch failure", []chain.Entry{entry("h2", patch), entry("h1", put)}, failingPatcher{err: errBoom}, errBoom},
+		{"patch failure", []chain.Entry{entry("h2", patch), entry("h1", put)}, fakes.Patcher{Err: errBoom}, errBoom},
 		{"empty chain", nil, appendPatcher{}, chain.ErrNoTxs},
 	}
 	for _, tc := range cases {

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestUsageErrorsAreValidationErrors runs each kind of invocation mistake
@@ -123,7 +125,7 @@ func TestMigrateStatusErrorsHonourJSON(t *testing.T) {
 // TestGCRejectsAPruneGitCannotRead: only git gc read --prune, after gc had
 // waited for the repository lock, so a mistyped value was an internal error.
 func TestGCRejectsAPruneGitCannotRead(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := cliInitRepoForTest(t)
 	code, stdout, stderr := cliInvokeForTest(t, "--repo", repo, "--json", "maintenance", "gc", "--prune", "bogus")
 	if code != ExitInvalid || stdout != "" {

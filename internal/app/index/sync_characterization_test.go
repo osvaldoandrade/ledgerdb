@@ -11,6 +11,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // Characterization tests of the sync use case (service.go, types.go,
@@ -395,22 +396,9 @@ func charBlobs(decoder mapDecoder, txs ...domain.Transaction) []CommitTx {
 	return blobs
 }
 
-// charClock is a chain.Clock that moves forward one millisecond on every
-// reading, from the Unix epoch, so a sync always lasts a positive time.
-//
-// Concurrency: not safe for concurrent use; a sync reads it from one
-// goroutine.
-type charClock struct{ readings int64 }
-
-// Now returns the next instant.
-func (c *charClock) Now() time.Time {
-	c.readings++
-	return time.Unix(0, c.readings*int64(time.Millisecond))
-}
-
 // charFixture is one sync service on logged fakes, for one test or sub-test.
 type charFixture struct {
-	clock    *charClock
+	clock    *fakes.TickClock
 	log      *charLog
 	store    *charStore
 	source   *charSource
@@ -425,12 +413,14 @@ type charFixture struct {
 // newCharFixture builds the fixture: every fake logs to one charLog, and
 // the service has every port, the clock and the observer, which reports a
 // negative duration through t, but no spec reader: a test that wants one,
-// or no observer, builds the service again with those options (build).
+// or no observer, builds the service again with those options (build). The
+// clock moves forward one millisecond on every reading, from the Unix epoch,
+// so a sync always lasts a positive time.
 func newCharFixture(t *testing.T) *charFixture {
 	t.Helper()
 	log := &charLog{}
 	f := &charFixture{
-		clock:    &charClock{},
+		clock:    &fakes.TickClock{Start: time.Unix(0, 0), Step: time.Millisecond},
 		log:      log,
 		store:    newCharStore(log),
 		source:   &charSource{log: log, txs: map[string][]CommitTx{}},

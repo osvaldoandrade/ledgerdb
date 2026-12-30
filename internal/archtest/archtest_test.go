@@ -150,8 +150,8 @@ var rootEdges = map[[2]string]bool{
 }
 
 // testHelpers is the directory of the packages that only tests import
-// (internal/testutil). No package of a ring may import one: production code
-// would then link code written for tests.
+// (internal/testutil and every package below it). No package of a ring may
+// import one: production code would then link code written for tests.
 const testHelpers = "internal/testutil"
 
 // cliLeaf is the only leaf package the CLI may import: the version stamped
@@ -503,7 +503,7 @@ func TestSDKLinksNeitherCobraNorPrometheus(t *testing.T) {
 var unlayered = []string{
 	"internal/tools",    // tools run by hand or by the release workflow; nothing links them
 	"internal/archtest", // this test; its doc.go only documents it
-	testHelpers,         // helpers only tests import (apirender renders the exported API for the golden tests of pkg/ledgerdb and pkg/ledgerdbsdk); violation keeps production code off them
+	testHelpers,         // helpers only tests import (waits, diffs and golden files; and below it fakes, memstore, gittest, backupfix and apirender); violation keeps production code off all of them
 }
 
 // TestRingsCoverEveryProductionPackage fails when a package of internal/ or
@@ -640,6 +640,16 @@ func TestViolationRules(t *testing.T) {
 		{"internal/buildinfo", module + "internal/domain", true},
 		{"internal/app/doc", module + testHelpers + "/apirender", true},
 		{"pkg/ledgerdbsdk", module + testHelpers + "/apirender", true},
+		{"internal/infra/sqliteindex", module + testHelpers, true},                   // the helpers themselves, and every package below them:
+		{"internal/app/doc", module + testHelpers + "/fakes", true},                  // the fakes of the codecs,
+		{"internal/app/maintenance", module + testHelpers + "/memstore", true},       // the stream store in memory,
+		{"internal/app/dr", module + testHelpers + "/backupfix", true},               // the backup fixtures, from the use case
+		{"internal/infra/backupfile", module + testHelpers + "/backupfix", true},     // and from its adapter,
+		{"internal/infra/gitrepo/objstore", module + testHelpers + "/gittest", true}, // the git adapter's helpers,
+		{"internal/cli", module + testHelpers + "/fakes", true},                      // from the driver,
+		{"internal/wire", module + testHelpers + "/fakes", true},                     // from a composition root
+		{"cmd/ledgerdb", module + testHelpers, true},                                 // and from the binary
+		{"internal/infra/gitrepo", module + "internal/testutilx", false},             // whole elements: not a test helper
 	}
 	for _, c := range imports {
 		why := violation(c.pkg, ringOf(c.pkg), c.imp)

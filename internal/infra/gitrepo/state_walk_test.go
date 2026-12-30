@@ -9,6 +9,7 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestStateBatchesGoOnWhereTheLastOneStopped reads the diff of a state in
@@ -66,7 +67,7 @@ func TestStateBatchesGoOnWhereTheLastOneStopped(t *testing.T) {
 			if batches != len(whole[0].paths) {
 				t.Fatalf("%d batches of one for %d transactions", batches, len(whole[0].paths))
 			}
-			charEqualStrings(t, "transactions in batches of one", got, whole[0].paths)
+			gittest.EqualStrings(t, "transactions in batches of one", got, whole[0].paths)
 		})
 	}
 }

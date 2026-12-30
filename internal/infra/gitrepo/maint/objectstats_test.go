@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestObjectStatsCountsLooseObjectsAndPacks pins how ObjectStats counts a
@@ -67,7 +67,7 @@ func TestObjectStatsCountsLooseObjectsAndPacks(t *testing.T) {
 // make it run again after every run.
 func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 	t.Parallel()
-	gitDir := newBareRepo(t)
+	gitDir := gittest.NewBareRepo(t)
 	blobs := func(prefix string, n int) []objstore.PackObject {
 		var objects []objstore.PackObject
 		for i := 0; i < n; i++ {
@@ -92,20 +92,4 @@ func TestObjectStatsPendingObjectsExcludeTheLargestPack(t *testing.T) {
 	if stats.Packs != 3 || stats.PendingObjects != 10 {
 		t.Fatalf("stats = %+v, want 3 packs and 10 pending objects (7+3 outside the largest)", stats)
 	}
-}
-
-// newBareRepo creates an empty bare repository with go-git in a temporary
-// directory and returns its path: a git directory and nothing else (no
-// LedgerDB configuration, no db.yaml, no commit), for tests of refs, locks,
-// packs and records. Fails the test with t.Fatalf when go-git cannot create
-// it. A copy of the helper of that name in packages gitrepo and objstore.
-//
-// Time: O(1) | Space: O(1): one git init on disk.
-func newBareRepo(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	if _, err := git.PlainInit(dir, true); err != nil {
-		t.Fatalf("init: %v", err)
-	}
-	return dir
 }

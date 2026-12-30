@@ -2,13 +2,12 @@ package gitrepo
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestOpenStableRepoBareAndWorktree checks objstore.OpenStableRepo on both kinds of
@@ -59,33 +58,22 @@ func TestOpenStableRepoBareAndWorktree(t *testing.T) {
 // returns a runtime that starts it in place of git, with the file it
 // records to.
 //
-// The fake is a shell script; it writes GIT_TERMINAL_PROMPT,
-// GCM_INTERACTIVE, SSH_ASKPASS_REQUIRE, SSH_ASKPASS and its arguments to the
-// record file, and what it reads on stdin to record+".stdin". The runtime
+// The fake is the shell script of gittest.ReplyingGit, which records the
+// prompt settings, the arguments and the stdin it was given. The runtime
 // starts it with GIT_TERMINAL_PROMPT=1, so a test sees whether the code
 // under test turns prompts off. Skips the test on Windows. Neither PATH nor
 // the environment of the test process is touched, so the test may call
 // t.Parallel.
+// Why not the helper of this name in package remote: that one returns an
+// origin with its git, for the tests that have no runtime; the script is
+// the same.
 //
 // Time: O(1) | Space: O(1): one script written.
 func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) (*Runtime, string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fake git is unix only")
-	}
-	dir := t.TempDir()
-	record := filepath.Join(dir, "record")
-	script := "#!/bin/sh\n" +
-		"echo \"prompt=$GIT_TERMINAL_PROMPT gcm=$GCM_INTERACTIVE askpass=$SSH_ASKPASS_REQUIRE:$SSH_ASKPASS args=$*\" > '" + record + "'\n" +
-		"cat >> '" + record + ".stdin'\n" +
-		"printf '%s' '" + stdout + "'\n" +
-		"printf '%s' '" + stderr + "' >&2\n" +
-		"exit " + string(rune('0'+exitCode)) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	bin, record := gittest.ReplyingGit(t, stdout, stderr, exitCode)
 	rt := newTestRuntime(t, "GIT_TERMINAL_PROMPT=1")
-	rt.git.Bin = filepath.Join(dir, "git")
+	rt.git.Bin = bin
 	return rt, record
 }
 

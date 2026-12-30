@@ -10,6 +10,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // headOf returns the blob of tx at path, as the fake codecs encode it.
@@ -376,7 +377,7 @@ func TestKeepDocBuildsTheNextTransaction(t *testing.T) {
 			t.Parallel()
 			in := &fakeIntegration{heads: map[Side]map[string]chain.TxBlob{Local: tc.local, Tip: tc.tip}, headErr: tc.headErr}
 			codec := fakeCodec{encodeErr: tc.encodeErr}
-			s := NewService(&fakeRepo{}, chain.Codecs{Encoder: codec, Decoder: codec, Hasher: codec, Clock: fakeClock{fakeNow}, IDs: &fakeIDs{err: tc.idsErr}}, tc.mode)
+			s := NewService(&fakeRepo{}, chain.Codecs{Encoder: codec, Decoder: codec, Hasher: codec, Clock: fakes.Clock{At: fakeNow}, IDs: &fakes.SeqIDs{Format: fakeIDFormat, Err: tc.idsErr}}, tc.mode)
 			err := s.keepDoc(context.Background(), in, key)
 			if (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
 				t.Fatalf("error = %v, want %q", err, tc.wantErr)

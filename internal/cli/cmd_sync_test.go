@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // syncCLIEnv prepares a test that talks to origin: it skips the test without
@@ -23,10 +24,10 @@ import (
 // whatever the developer's shell says.
 //
 // Time: O(p) | Space: O(1), where p is the number of directories of PATH
-// (requireGitForCLITest), plus the few files of an empty bare repository.
+// (testutil.RequireGitOnPath), plus the few files of an empty bare repository.
 func syncCLIEnv(t *testing.T) string {
 	t.Helper()
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 	t.Setenv("NO_COLOR", "1")
 	t.Setenv("LEDGERDB_AUTO_SYNC", "true")
@@ -226,7 +227,7 @@ func TestPushCommandStillPublishesAndRejectsStale(t *testing.T) {
 // repository without origin succeeds and says there is no remote, with an
 // empty (not null) list of conflicts.
 func TestSyncCommandValidationAndNoRemote(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := filepath.Join(t.TempDir(), "solo")
 	mustRunCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "solo")
 

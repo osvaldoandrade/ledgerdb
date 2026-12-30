@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestRefFlushFailureIsReportedAsCommittedNotLost fails the device flush
@@ -61,8 +62,8 @@ func TestRefFlushFailureIsReportedAsCommittedNotLost(t *testing.T) {
 				t.Fatalf("the same write again: %v; want domain.ErrHeadChanged", err)
 			}
 			// A ref moved outside a write reports it the same way.
-			err = objstore.UpdateRef(repo, objstore.RefUpdate{Name: "refs/ledgerdb/verified", Next: hashOf(1)}, rt.durability)
-			if got, readErr := objstore.ReadRef(repo, "refs/ledgerdb/verified"); !errors.Is(err, objstore.ErrDurabilityUnknown) || readErr != nil || got != hashOf(1) {
+			err = objstore.UpdateRef(repo, objstore.RefUpdate{Name: "refs/ledgerdb/verified", Next: gittest.HashOf(1)}, rt.durability)
+			if got, readErr := objstore.ReadRef(repo, "refs/ledgerdb/verified"); !errors.Is(err, objstore.ErrDurabilityUnknown) || readErr != nil || got != gittest.HashOf(1) {
 				t.Fatalf("updateRefCAS whose final flush failed: %v, ref %s (%v); want errDurabilityUnknown and the ref moved", err, got, readErr)
 			}
 		})
@@ -108,5 +109,5 @@ func TestTruncateFlushesThePlanCommitBeforeItsBranch(t *testing.T) {
 		"write out dir ./objects",
 		heads, // the plan branch
 	}
-	charEqualStrings(t, "flushes of a truncate", got, want)
+	gittest.EqualStrings(t, "flushes of a truncate", got, want)
 }

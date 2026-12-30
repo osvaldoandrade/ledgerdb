@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // charMetricsPort hides the port the metrics endpoint was given. Read-only,
@@ -132,25 +134,6 @@ func TestCharacterizationIndexSyncRebuild(t *testing.T) {
 	tr.finish()
 }
 
-// charWaitFor polls until probe returns a value, and fails the test when it
-// takes more than a minute. what names the awaited event in the failure.
-//
-// Time: O(w) | Space: O(1), plus what probe costs, where w is the time until
-// probe succeeds, polled every 10 ms.
-func charWaitFor(t *testing.T, what string, probe func() (string, bool)) string {
-	t.Helper()
-	deadline := time.Now().Add(time.Minute)
-	for {
-		if value, ok := probe(); ok {
-			return value
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // TestCharacterizationIndexWatchMetrics pins the Prometheus endpoint of a
 // running "index watch --metrics-addr": the metrics it exposes, with their
 // names, types and help texts, and the counters that do not depend on timing
@@ -171,7 +154,7 @@ func TestCharacterizationIndexWatchMetrics(t *testing.T) {
 		{"doc", "put", "tasks", "t1", "--payload", `{"title": "one"}`},
 		{"doc", "put", "tasks", "t2", "--payload", `{"title": "two"}`},
 	} {
-		if code, _, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...); code != 0 {
+		if code, _, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...); code != 0 {
 			t.Fatalf("ledgerdb %s: exit %d: %s", strings.Join(args, " "), code, stderr)
 		}
 	}
@@ -185,7 +168,7 @@ func TestCharacterizationIndexWatchMetrics(t *testing.T) {
 			"--interval", "50ms", "--only-changes", "--metrics-addr", "127.0.0.1:0"}, strings.NewReader(""), stdout, stderr)
 	}()
 	announce := regexp.MustCompile(`metrics: serving /metrics on (\S+)`)
-	addr := charWaitFor(t, "the metrics endpoint", func() (string, bool) {
+	addr := testutil.WaitForValue(t, "the metrics endpoint", func() (string, bool) {
 		select {
 		case code := <-done:
 			t.Fatalf("index watch exited with %d: %s", code, stderr.String())
@@ -198,7 +181,7 @@ func TestCharacterizationIndexWatchMetrics(t *testing.T) {
 		return match[1], true
 	})
 	// The first sync is over once its summary is printed.
-	charWaitFor(t, "the first sync", func() (string, bool) {
+	testutil.WaitForValue(t, "the first sync", func() (string, bool) {
 		return "", strings.Contains(stdout.String(), "Last Commit: ")
 	})
 
@@ -299,7 +282,7 @@ func (w *charFailingWriter) Write(p []byte) (int, error) {
 func charFailEveryWrite(t *testing.T, stable bool, args ...string) {
 	t.Helper()
 	name := strings.Join(args, " ")
-	wantCode, want, _ := charInvoke(t, args...)
+	wantCode, want, _ := cliInvokeForTest(t, args...)
 	wantStderr := "Error (internal): stdout is closed\n"
 	for _, arg := range args {
 		if arg == "--json" {
@@ -312,7 +295,6 @@ func charFailEveryWrite(t *testing.T, stable bool, args ...string) {
 		}
 		out := &charFailingWriter{accept: accept}
 		var stderr bytes.Buffer
-		charNextTick()
 		code := executeArgs(context.Background(), args, strings.NewReader(""), out, &stderr)
 		if !out.failed {
 			// Every write went through: the normal outcome.
@@ -352,7 +334,7 @@ func TestCharacterizationStdoutFailure(t *testing.T) {
 	db := filepath.Join(work, "index.db")
 	setup := func(args ...string) string {
 		t.Helper()
-		code, stdout, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...)
+		code, stdout, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...)
 		if code != 0 {
 			t.Fatalf("ledgerdb %s: exit %d: %s", strings.Join(args, " "), code, stderr)
 		}

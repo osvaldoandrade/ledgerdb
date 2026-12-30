@@ -168,7 +168,7 @@ func TestCharacterizationAutoSyncVariable(t *testing.T) {
 	charRemote(t, remote)
 	run := func(args ...string) {
 		t.Helper()
-		if code, _, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...); code != 0 {
+		if code, _, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...); code != 0 {
 			t.Fatalf("ledgerdb %s: exit %d: %s", strings.Join(args, " "), code, stderr)
 		}
 	}
@@ -248,7 +248,7 @@ func TestCharacterizationSigning(t *testing.T) {
 		"user.signingkey", "DEFAULT-KEY",
 	)
 
-	if code, _, stderr := charInvoke(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
+	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
 		t.Fatalf("init: exit %d: %s", code, stderr)
 	}
 	// signedWith runs a write and returns the key its commit was signed
@@ -261,7 +261,7 @@ func TestCharacterizationSigning(t *testing.T) {
 		for key, value := range env {
 			t.Setenv(key, value)
 		}
-		code, _, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...)
+		code, _, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...)
 		for key := range env {
 			t.Setenv(key, "")
 		}

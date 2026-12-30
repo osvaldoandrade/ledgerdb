@@ -232,6 +232,17 @@ func TestSyncOfACollectionNamedLikeAStreamDirectory(t *testing.T) {
 	if got := string(syncTestSnapshot(t, a, "DOC_orders", "o-1")); got != `{"total":11}` {
 		t.Fatalf("DOC_orders/o-1 after keeping ours = %s", got)
 	}
+
+	// On origin as on the clone, the two documents are two streams whose
+	// transactions link without a gap (syncTestVerifyChains fails the test
+	// otherwise, and tells a document from the collection by its level, as
+	// the sync does).
+	for _, repo := range []string{remote, a.repoPath} {
+		chains := syncTestVerifyChains(t, repo).chains
+		if len(chains["DOC_orders/o-1"]) == 0 || len(chains["DOC_orders/o-2"]) == 0 {
+			t.Fatalf("streams of %s = %v, want one chain for each document of DOC_orders", repo, chains)
+		}
+	}
 }
 
 // TestFetchAndSyncRefuseATornMain checks that a zero-length refs/heads/main,

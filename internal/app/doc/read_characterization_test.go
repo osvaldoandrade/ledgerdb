@@ -11,6 +11,8 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/memstore"
 )
 
 // Characterization tests of the read use cases (get, log) and of the chain
@@ -78,7 +80,7 @@ func TestCharGetReadsTheStateEntryFirst(t *testing.T) {
 	// A state entry that is there but does not decode is the decoder's error.
 	errDecode := errors.New("decode failed")
 	store := &charStore{head: secondHash, state: statePut, txs: stream}
-	got, err := NewGetService("repo", Ports{Read: store}, chain.Codecs{Decoder: fakeDecoder{err: errDecode}, Hasher: realHasher, Patcher: realPatcher}, "").Get(context.Background(), "users", "u1")
+	got, err := NewGetService("repo", Ports{Read: store}, chain.Codecs{Decoder: fakes.Decoder{Err: errDecode}, Hasher: realHasher, Patcher: realPatcher}, "").Get(context.Background(), "users", "u1")
 	if err != errDecode || !reflect.DeepEqual(got, GetResult{}) || !reflect.DeepEqual(store.calls, replay[:1]) {
 		t.Fatalf("Get with an undecodable state entry = %+v, %v (calls %q)", got, err, store.calls)
 	}
@@ -147,8 +149,8 @@ func TestCharGetStreamFallbackErrors(t *testing.T) {
 // with what their writes returned.
 func TestCharGetAfterEachWrite(t *testing.T) {
 	ctx := context.Background()
-	store := newMemStore()
-	clock, ids := &tickClock{}, &seqIDs{}
+	store := memstore.New()
+	clock, ids := newTickClock(), newSeqIDs()
 	put := NewPutService("repo", Ports{Write: store},
 		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Hasher: realHasher, Clock: clock, IDs: ids},
 		domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
@@ -213,31 +215,31 @@ func TestCharGetAfterEachWrite(t *testing.T) {
 	}
 }
 
-// streamOnly hides the state entries of a memStore, like a repository
+// streamOnly hides the state entries of a memstore.Store, like a repository
 // written before state trees existed.
-type streamOnly struct{ *memStore }
+type streamOnly struct{ *memstore.Store }
 
 // LoadHeadTx answers domain.ErrDocNotFound for every path under state/ and
-// reads any other from the memStore.
+// reads any other from the memstore.Store.
 func (s streamOnly) LoadHeadTx(ctx context.Context, streamPath string) (chain.TxBlob, error) {
 	if strings.HasPrefix(streamPath, domain.StateRoot+"/") {
 		return chain.TxBlob{}, domain.ErrDocNotFound
 	}
-	return s.memStore.LoadHeadTx(ctx, streamPath)
+	return s.Store.LoadHeadTx(ctx, streamPath)
 }
 
 // charLogStream writes PUT, PATCH, MERGE snapshot, DELETE and PUT again,
 // and returns the store and the entries a log must list, newest first. It
 // fails the test t when a transaction does not encode.
-func charLogStream(t *testing.T) (*memStore, []LogEntry) {
+func charLogStream(t *testing.T) (*memstore.Store, []LogEntry) {
 	t.Helper()
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	_, h1 := w.put(`{"n":0}`)
-	_, h2 := w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	_, h3 := w.snapshot(`{"n":1}`)
-	_, h4 := w.del()
-	_, h5 := w.put(`{"n":2}`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	_, h1 := w.Put(`{"n":0}`)
+	_, h2 := w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	_, h3 := w.Snapshot(`{"n":1}`)
+	_, h4 := w.Del()
+	_, h5 := w.Put(`{"n":2}`)
 	const base = 1_700_000_000_000_000_000
 	return store, []LogEntry{
 		{TxID: "01TX0000000000000000000005", TxHash: h5, ParentHash: h4, Timestamp: base + 5000, Op: domain.TxOpPut},
@@ -262,7 +264,7 @@ func TestCharLogListsTheWholeChain(t *testing.T) {
 			t.Errorf("%s: Log = %+v, %v; want %+v", name, got, err, want)
 		}
 	}
-	empty := newMemStore()
+	empty := memstore.New()
 	for name, reader := range map[string]ReadStore{"lazy": empty, "full": plainStore{empty}} {
 		if got, err := newLog(reader).Log(context.Background(), "users", "doc"); err != domain.ErrDocNotFound || got != nil {
 			t.Errorf("%s: Log of a missing document = %+v, %v", name, got, err)
@@ -324,11 +326,11 @@ func TestCharLogPages(t *testing.T) {
 // TestCharLogPageDefaultLimit pins the page size when the caller gives
 // none: 100 entries, for zero and for negative limits alike.
 func TestCharLogPageDefaultLimit(t *testing.T) {
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	w.put(`{"n":0}`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	w.Put(`{"n":0}`)
 	for i := 1; i <= 100; i++ {
-		w.patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
+		w.Patch(fmt.Sprintf(`[{"op":"replace","path":"/n","value":%d}]`, i))
 	}
 	for name, reader := range map[string]ReadStore{"lazy": store, "full": plainStore{store}} {
 		for _, limit := range []int{0, -1, -100} {
@@ -445,7 +447,7 @@ func TestCharLogFullChainErrors(t *testing.T) {
 	// error in the chain.
 	errDecode := errors.New("not a tx")
 	broken := &charStore{head: charSeedHash, txs: []chain.TxBlob{seed}}
-	_, err := NewLogService("repo", Ports{Read: broken}, chain.Codecs{Decoder: fakeDecoder{err: errDecode}, Hasher: realHasher}, "").LogPaginated(context.Background(), "users", "u1", LogOptions{})
+	_, err := NewLogService("repo", Ports{Read: broken}, chain.Codecs{Decoder: fakes.Decoder{Err: errDecode}, Hasher: realHasher}, "").LogPaginated(context.Background(), "users", "u1", LogOptions{})
 	if !errors.Is(err, chain.ErrDecode) || !errors.Is(err, errDecode) || err.Error() != "decode tx tx/1_put.txpb: not a tx" {
 		t.Fatalf("LogPaginated over an undecodable tx = %v", err)
 	}
@@ -456,7 +458,7 @@ func TestCharLogFullChainErrors(t *testing.T) {
 // reads as domain.ErrDocNotFound, not as an empty document and not as an
 // error of its own. The state entry of such a tx is skipped the same way.
 func TestCharGetOfAPutWithoutSnapshot(t *testing.T) {
-	hollow := fakeDecoder{tx: domain.Transaction{TxID: "01HHOLLOW", Timestamp: 1, Collection: "users", DocID: "u1", Op: domain.TxOpPut}}
+	hollow := fakes.Decoder{Tx: domain.Transaction{TxID: "01HHOLLOW", Timestamp: 1, Collection: "users", DocID: "u1", Op: domain.TxOpPut}}
 	blob := chain.TxBlob{Path: "tx/1_put.txpb", Bytes: []byte("hollow")}
 	store := &charStore{head: realHasher.SumHex(blob.Bytes), state: blob, txs: []chain.TxBlob{blob}}
 	got, err := NewGetService("repo", Ports{Read: store}, chain.Codecs{Decoder: hollow, Hasher: realHasher, Patcher: realPatcher}, "").Get(context.Background(), "users", "u1")
@@ -468,9 +470,9 @@ func TestCharGetOfAPutWithoutSnapshot(t *testing.T) {
 	}
 }
 
-// charBrokenWalker is a memStore whose walk fails.
+// charBrokenWalker is a memstore.Store whose walk fails.
 type charBrokenWalker struct {
-	*memStore
+	*memstore.Store
 	err error
 }
 
@@ -488,11 +490,11 @@ func (w charBrokenWalker) WalkStreamTxs(context.Context, string, chain.WalkOptio
 func TestCharWalkFailuresAreNotRetriedThroughTheFullStream(t *testing.T) {
 	ctx := context.Background()
 	boom := errors.New("pack file unreadable")
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	_, root := w.put(`{"n":0}`)
-	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	broken := charBrokenWalker{memStore: store, err: boom}
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	_, root := w.Put(`{"n":0}`)
+	w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	broken := charBrokenWalker{Store: store, err: boom}
 	cursor := base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"ts":1,"h":"abc","n":"1_put.txpb"}`))
 
 	for name, call := range map[string]func() error{
@@ -514,7 +516,7 @@ func TestCharWalkFailuresAreNotRetriedThroughTheFullStream(t *testing.T) {
 		},
 		"patch": func() error {
 			_, err := NewPatchService("repo", Ports{Read: broken, Write: broken},
-				chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: &tickClock{}, IDs: &seqIDs{}},
+				chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()},
 				"", "", Options{}).
 				Patch(ctx, "users", "doc", []byte(`[]`))
 			return err
@@ -528,8 +530,8 @@ func TestCharWalkFailuresAreNotRetriedThroughTheFullStream(t *testing.T) {
 			t.Errorf("%s over a failing walk = %v, want the walker's error", name, err)
 		}
 	}
-	if store.fullLoads != 0 || len(store.streams[w.stream].files) != 2 {
-		t.Fatalf("a failing walk was followed by %d full load(s); the stream holds %d txs", store.fullLoads, len(store.streams[w.stream].files))
+	if store.FullLoads != 0 || len(store.Streams[w.Stream].Files) != 2 {
+		t.Fatalf("a failing walk was followed by %d full load(s); the stream holds %d txs", store.FullLoads, len(store.Streams[w.Stream].Files))
 	}
 }
 
@@ -598,17 +600,17 @@ func TestCharChainSource(t *testing.T) {
 		t.Fatalf("All on a failing store = %v", err)
 	}
 
-	walkable := newMemStore()
-	w := newStreamWriter(t, walkable, "doc")
-	first, _ := w.put(`{"n":0}`)
-	second, _ := w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	third, _ := w.patch(`[{"op":"replace","path":"/n","value":2}]`)
-	source = chain.NewStreamSource(walkable, w.stream)
+	walkable := memstore.New()
+	w := memstore.NewWriter(t, walkable, "doc")
+	first, _ := w.Put(`{"n":0}`)
+	second, _ := w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	third, _ := w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
+	source = chain.NewStreamSource(walkable, w.Stream)
 	visited = nil
 	if err := source.Walk(ctx, func(path string, data []byte) (bool, error) {
 		visited = append(visited, path)
 		return len(visited) == 2, nil
-	}); err != nil || !reflect.DeepEqual(visited, []string{w.stream + "/tx/" + third, w.stream + "/tx/" + second}) {
+	}); err != nil || !reflect.DeepEqual(visited, []string{w.Stream + "/tx/" + third, w.Stream + "/tx/" + second}) {
 		t.Fatalf("Walk visited %q, %v; the first file is %s", visited, err, first)
 	}
 	if err := source.Walk(ctx, func(string, []byte) (bool, error) { return false, boom }); err != boom {
@@ -680,8 +682,8 @@ func TestCharChainErrorMapping(t *testing.T) {
 func TestCharLogOverTwoFilesOfOneContent(t *testing.T) {
 	ctx := context.Background()
 	store, want := charLogStream(t)
-	w := newStreamWriter(t, newMemStore(), "doc") // only for its stream path
-	files := store.streams[w.stream].files
+	w := memstore.NewWriter(t, memstore.New(), "doc") // only for its stream path
+	files := store.Streams[w.Stream].Files
 	const base = 1_700_000_000_000_000_000
 	contentOf := func(entry LogEntry) []byte { return files[fmt.Sprintf("%d_%s.txpb", entry.Timestamp, entry.Op)] }
 	files[fmt.Sprintf("%d_copy.txpb", base+9000)] = contentOf(want[4]) // the root, under the newest name
@@ -737,23 +739,23 @@ func TestCharLogOverTwoFilesOfOneContent(t *testing.T) {
 // answer ErrInvalidCursor here corrects this test.
 func TestCharLogPageResumedOffTheHeadChain(t *testing.T) {
 	ctx := context.Background()
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
-	_, root := w.put(`{"n":0}`)
-	w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-	w.patch(`[{"op":"replace","path":"/n","value":2}]`)
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
+	_, root := w.Put(`{"n":0}`)
+	w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+	w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
 
 	// Beside the chain: another child of the root, in a file of its own.
-	beside := newStreamWriter(t, newMemStore(), "doc")
-	if _, same := beside.put(`{"n":0}`); same != root {
+	beside := memstore.NewWriter(t, memstore.New(), "doc")
+	if _, same := beside.Put(`{"n":0}`); same != root {
 		t.Fatal("unexpected fixture: the two roots differ")
 	}
-	beside.ts += 500 // a name between those of the two patches
-	name, hash := beside.patch(`[{"op":"replace","path":"/n","value":9}]`)
-	store.streams[w.stream].files[name] = beside.store.streams[beside.stream].files[name]
+	beside.TS += 500 // a name between those of the two patches
+	name, hash := beside.Patch(`[{"op":"replace","path":"/n","value":9}]`)
+	store.Streams[w.Stream].Files[name] = beside.Store.Streams[beside.Stream].Files[name]
 	encode := func(raw string) string { return base64.RawURLEncoding.EncodeToString([]byte(raw)) }
-	named := encode(fmt.Sprintf(`{"v":2,"ts":%d,"h":%q,"n":%q}`, beside.ts, hash, name))
-	unnamed := encode(fmt.Sprintf(`{"v":2,"ts":%d,"h":%q}`, beside.ts, hash))
+	named := encode(fmt.Sprintf(`{"v":2,"ts":%d,"h":%q,"n":%q}`, beside.TS, hash, name))
+	unnamed := encode(fmt.Sprintf(`{"v":2,"ts":%d,"h":%q}`, beside.TS, hash))
 
 	for readerName, reader := range map[string]ReadStore{"walk": store, "full": plainStore{store}} {
 		if got, err := newLog(reader).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 2, Cursor: unnamed}); err != ErrInvalidCursor || !reflect.DeepEqual(got, LogPage{}) {

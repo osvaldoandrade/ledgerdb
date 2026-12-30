@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"context"
 	"database/sql"
 	"io"
 	"os"
@@ -16,57 +15,9 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	_ "modernc.org/sqlite"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
-
-// backupCLIResult is the outcome of runBackupCLI: what the command wrote to
-// stdout and stderr, and its exit code.
-type backupCLIResult struct {
-	stdout string
-	stderr string
-	code   int
-}
-
-// runBackupCLI runs one invocation on a fresh command tree of a process of
-// its own (newTestRootCmd) and renders a failure itself: NormalizeError's
-// exit code, and the error on stderr, as JSON when "--json" is one of args.
-// stdin is cobra's default, the process stdin.
-//
-// How it differs from the executor (cliInvokeForTest) and from invokeCLI:
-// it decides on JSON from the literal argument, so "--json=true" renders
-// text, and it knows no exitStatusError; the commands these tests run reach
-// neither case.
-//
-// Time: O(c) | Space: O(o), where c is the cost of the command and o the
-// size of its output.
-func runBackupCLI(t *testing.T, args ...string) backupCLIResult {
-	t.Helper()
-	cmd := newTestRootCmd()
-	var stdout, stderr bytes.Buffer
-	cmd.SetOut(&stdout)
-	cmd.SetErr(&stderr)
-	cmd.SetArgs(args)
-	code := 0
-	if err := cmd.ExecuteContext(context.Background()); err != nil {
-		exitErr := NormalizeError(err)
-		_ = writeCLIError(&stderr, exitErr, slices.Contains(args, "--json"))
-		code = exitErr.Code
-	}
-	return backupCLIResult{stdout: stdout.String(), stderr: stderr.String(), code: code}
-}
-
-// mustRunBackupCLI is runBackupCLI for an invocation that must succeed: it
-// fails the test, with both streams, when the exit code is not 0.
-//
-// Time: O(c) | Space: O(o), where c is the cost of the command and o the
-// size of its output.
-func mustRunBackupCLI(t *testing.T, args ...string) backupCLIResult {
-	t.Helper()
-	res := runBackupCLI(t, args...)
-	if res.code != 0 {
-		t.Fatalf("ledgerdb %s: exit %d\nstdout: %s\nstderr: %s", strings.Join(args, " "), res.code, res.stdout, res.stderr)
-	}
-	return res
-}
 
 // newBackupTestRepo creates a sharded repository with a collection (schema +
 // index), two documents and a migration file, so that a backup of it holds
@@ -77,14 +28,14 @@ func mustRunBackupCLI(t *testing.T, args ...string) backupCLIResult {
 func newBackupTestRepo(t *testing.T) string {
 	t.Helper()
 	repo := filepath.Join(t.TempDir(), "repo")
-	mustRunBackupCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "backup-e2e", "--layout", "sharded", "--history-mode", "append")
+	mustInvokeOwn(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "backup-e2e", "--layout", "sharded", "--history-mode", "append")
 	schema := filepath.Join(t.TempDir(), "users.schema.json")
 	if err := os.WriteFile(schema, []byte(`{"type":"object"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "--durability", "relaxed", "collection", "apply", "users", "--schema", schema, "--indexes", "kind")
-	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"kind":"person","name":"Alice"}`)
-	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"kind":"person","name":"Bob"}`)
+	mustInvokeOwn(t, "--repo", repo, "--sync=false", "--durability", "relaxed", "collection", "apply", "users", "--schema", schema, "--indexes", "kind")
+	mustInvokeOwn(t, "--repo", repo, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"kind":"person","name":"Alice"}`)
+	mustInvokeOwn(t, "--repo", repo, "--sync=false", "doc", "put", "users", "bob", "--payload", `{"kind":"person","name":"Bob"}`)
 	migrations := filepath.Join(repo, "migrations")
 	if err := os.MkdirAll(migrations, 0o755); err != nil {
 		t.Fatal(err)
@@ -101,22 +52,22 @@ func newBackupTestRepo(t *testing.T) string {
 // intact; restore writes the same collection, manifest and migration files,
 // byte for byte, and a repository whose documents read and verify.
 func TestBackupVerifyRestoreEndToEnd(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := newBackupTestRepo(t)
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
 
-	backup := decodeJSON[backupOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "backup", "-o", archive).stdout)
+	backup := decodeJSON[backupOutput](t, mustInvokeOwn(t, "--repo", repo, "--json", "backup", "-o", archive).Stdout)
 	if backup.FormatVersion != 2 || backup.Files != 5 || backup.LedgerDBVersion == "" {
 		t.Fatalf("unexpected backup output %+v", backup)
 	}
 
-	verify := decodeJSON[backupVerifyOutput](t, mustRunBackupCLI(t, "--json", "backup", "verify", archive).stdout)
+	verify := decodeJSON[backupVerifyOutput](t, mustInvokeOwn(t, "--json", "backup", "verify", archive).Stdout)
 	if !verify.Valid || verify.Streams != 2 || verify.IntegrityValid != 2 || verify.VerifiedFiles != 5 || verify.RestoredFiles != 4 {
 		t.Fatalf("unexpected verify output %+v", verify)
 	}
 
 	target := filepath.Join(t.TempDir(), "restored")
-	restore := decodeJSON[restoreOutput](t, mustRunBackupCLI(t, "--json", "restore", "-i", archive, "--target", target).stdout)
+	restore := decodeJSON[restoreOutput](t, mustInvokeOwn(t, "--json", "restore", "-i", archive, "--target", target).Stdout)
 	wantFiles := []string{"collections/users/indexes.json", "collections/users/schema.json", "db.yaml", "migrations/0001_add_status.json"}
 	if !slices.Equal(restore.RestoredFiles, wantFiles) {
 		t.Fatalf("restored files = %v, want %v", restore.RestoredFiles, wantFiles)
@@ -135,13 +86,13 @@ func TestBackupVerifyRestoreEndToEnd(t *testing.T) {
 		}
 	}
 
-	got := mustRunBackupCLI(t, "--repo", target, "--json", "doc", "get", "users", "alice")
-	if !strings.Contains(got.stdout, "Alice") {
-		t.Fatalf("restored document not readable: %s", got.stdout)
+	got := mustInvokeOwn(t, "--repo", target, "--json", "doc", "get", "users", "alice")
+	if !strings.Contains(got.Stdout, "Alice") {
+		t.Fatalf("restored document not readable: %s", got.Stdout)
 	}
-	integrity := mustRunBackupCLI(t, "--repo", target, "--json", "integrity", "verify", "--deep")
-	if !strings.Contains(integrity.stdout, `"valid": 2`) {
-		t.Fatalf("restored repository failed verification: %s", integrity.stdout)
+	integrity := mustInvokeOwn(t, "--repo", target, "--json", "integrity", "verify", "--deep")
+	if !strings.Contains(integrity.Stdout, `"valid": 2`) {
+		t.Fatalf("restored repository failed verification: %s", integrity.Stdout)
 	}
 }
 
@@ -150,20 +101,20 @@ func TestBackupVerifyRestoreEndToEnd(t *testing.T) {
 // without printing a report, and a truncated archive, both as validation
 // errors (exit 2).
 func TestBackupVerifyRejectsDamagedArchives(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := newBackupTestRepo(t)
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
-	mustRunBackupCLI(t, "--repo", repo, "backup", "-o", archive)
+	mustInvokeOwn(t, "--repo", repo, "backup", "-o", archive)
 
 	tampered := rewriteBackupEntry(t, archive, "repo/collections/users/schema.json", func(data []byte) []byte {
 		return bytes.ReplaceAll(data, []byte("object"), []byte("OBJECT"))
 	})
-	res := runBackupCLI(t, "--json", "backup", "verify", tampered)
-	if res.code != ExitInvalid || !strings.Contains(res.stderr, "sha256 mismatch") {
-		t.Fatalf("tampered archive: exit %d stderr %s", res.code, res.stderr)
+	res := invokeOwn(t, "--json", "backup", "verify", tampered)
+	if res.Code != ExitInvalid || !strings.Contains(res.Stderr, "sha256 mismatch") {
+		t.Fatalf("tampered archive: exit %d stderr %s", res.Code, res.Stderr)
 	}
-	if res.stdout != "" {
-		t.Fatalf("an invalid archive must not print a report: %s", res.stdout)
+	if res.Stdout != "" {
+		t.Fatalf("an invalid archive must not print a report: %s", res.Stdout)
 	}
 
 	data, err := os.ReadFile(archive)
@@ -174,8 +125,8 @@ func TestBackupVerifyRejectsDamagedArchives(t *testing.T) {
 	if err := os.WriteFile(truncated, data[:len(data)/2], 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if res := runBackupCLI(t, "backup", "verify", truncated); res.code != ExitInvalid {
-		t.Fatalf("truncated archive: exit %d stderr %s", res.code, res.stderr)
+	if res := invokeOwn(t, "backup", "verify", truncated); res.Code != ExitInvalid {
+		t.Fatalf("truncated archive: exit %d stderr %s", res.Code, res.Stderr)
 	}
 }
 
@@ -242,19 +193,19 @@ func rewriteBackupEntry(t *testing.T, archive, name string, transform func([]byt
 // from --repo (default "."), so a stray or broken db.yaml in the working
 // directory must not affect `backup verify`.
 func TestBackupVerifyDoesNotNeedARepository(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := newBackupTestRepo(t)
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
-	mustRunBackupCLI(t, "--repo", repo, "backup", "-o", archive)
+	mustInvokeOwn(t, "--repo", repo, "backup", "-o", archive)
 
 	elsewhere := t.TempDir()
 	if err := os.WriteFile(filepath.Join(elsewhere, "db.yaml"), []byte("version: not-a-number\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(elsewhere)
-	res := mustRunBackupCLI(t, "backup", "verify", archive)
-	if !strings.Contains(res.stdout, "OK") || !strings.Contains(res.stdout, "2/2 streams valid") {
-		t.Fatalf("unexpected human output:\n%s", res.stdout)
+	res := mustInvokeOwn(t, "backup", "verify", archive)
+	if !strings.Contains(res.Stdout, "OK") || !strings.Contains(res.Stdout, "2/2 streams valid") {
+		t.Fatalf("unexpected human output:\n%s", res.Stdout)
 	}
 }
 
@@ -263,10 +214,10 @@ func TestBackupVerifyDoesNotNeedARepository(t *testing.T) {
 // archived sidecar must be a consistent snapshot that opens and contains
 // every committed row, and restore says it did not restore it.
 func TestBackupSnapshotsLiveWALSidecar(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := newBackupTestRepo(t)
 	sidecar := filepath.Join(t.TempDir(), "index.db")
-	mustRunBackupCLI(t, "--repo", repo, "index", "sync", "--db", sidecar, "--mode", "state", "--fast", "--fetch=false")
+	mustInvokeOwn(t, "--repo", repo, "index", "sync", "--db", sidecar, "--mode", "state", "--fast", "--fetch=false")
 
 	live, err := sql.Open("sqlite", sidecar)
 	if err != nil {
@@ -289,8 +240,8 @@ func TestBackupSnapshotsLiveWALSidecar(t *testing.T) {
 	}
 
 	archive := filepath.Join(t.TempDir(), "backup.tar.gz")
-	out := decodeJSON[backupOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "backup", "-o", archive,
-		"--include-sidecar", "--sidecar-path", sidecar).stdout)
+	out := decodeJSON[backupOutput](t, mustInvokeOwn(t, "--repo", repo, "--json", "backup", "-o", archive,
+		"--include-sidecar", "--sidecar-path", sidecar).Stdout)
 	if !out.IncludesSidecar {
 		t.Fatal("expected includes_sidecar")
 	}
@@ -324,12 +275,12 @@ func TestBackupSnapshotsLiveWALSidecar(t *testing.T) {
 		t.Fatalf("snapshot integrity_check = %q (%v)", check, err)
 	}
 
-	verify := decodeJSON[backupVerifyOutput](t, mustRunBackupCLI(t, "--json", "backup", "verify", archive).stdout)
+	verify := decodeJSON[backupVerifyOutput](t, mustInvokeOwn(t, "--json", "backup", "verify", archive).Stdout)
 	if !verify.Valid || !verify.IncludesSidecar {
 		t.Fatalf("unexpected verify output %+v", verify)
 	}
 	target := filepath.Join(t.TempDir(), "restored")
-	restore := decodeJSON[restoreOutput](t, mustRunBackupCLI(t, "--json", "restore", "-i", archive, "--target", target).stdout)
+	restore := decodeJSON[restoreOutput](t, mustInvokeOwn(t, "--json", "restore", "-i", archive, "--target", target).Stdout)
 	if restore.SidecarRestored || !restore.SidecarInBackup || !strings.Contains(strings.Join(restore.Notes, " "), "index sync") {
 		t.Fatalf("restore must say the sidecar was not restored: %+v", restore)
 	}
@@ -380,7 +331,7 @@ func extractBackupEntry(t *testing.T, archive, name string) string {
 // and --sidecar-path fail without each other, and write no archive, instead
 // of a backup that silently leaves the sidecar out.
 func TestBackupSidecarFlagsMustBeUsedTogether(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := newBackupTestRepo(t)
 	dir := t.TempDir()
 	cases := [][]string{
@@ -388,7 +339,7 @@ func TestBackupSidecarFlagsMustBeUsedTogether(t *testing.T) {
 		{"--repo", repo, "backup", "-o", filepath.Join(dir, "b.tgz"), "--sidecar-path", filepath.Join(dir, "index.db")},
 	}
 	for _, args := range cases {
-		if res := runBackupCLI(t, args...); res.code == 0 {
+		if res := invokeOwn(t, args...); res.Code == 0 {
 			t.Fatalf("ledgerdb %v must fail instead of silently skipping the sidecar", args)
 		}
 	}
@@ -401,11 +352,11 @@ func TestBackupSidecarFlagsMustBeUsedTogether(t *testing.T) {
 // backup ("verfy") fails instead of creating a backup in the working
 // directory.
 func TestBackupRejectsUnknownArguments(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := newBackupTestRepo(t)
 	t.Chdir(t.TempDir())
 	// A mistyped subcommand must not silently create a backup.
-	if res := runBackupCLI(t, "--repo", repo, "backup", "verfy", "x.tgz"); res.code == 0 {
+	if res := invokeOwn(t, "--repo", repo, "backup", "verfy", "x.tgz"); res.Code == 0 {
 		t.Fatal("expected an error for an unknown backup argument")
 	}
 	if names, _ := os.ReadDir("."); len(names) != 0 {
@@ -419,17 +370,17 @@ func TestBackupRejectsUnknownArguments(t *testing.T) {
 // still verifies, and the text output and the help say so. A user must not
 // believe history was dropped when it was not.
 func TestTruncateSaysNoDataIsRemoved(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := newBackupTestRepo(t)
-	mustRunBackupCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"kind":"person","name":"Alice v2"}`)
+	mustInvokeOwn(t, "--repo", repo, "--sync=false", "doc", "put", "users", "alice", "--payload", `{"kind":"person","name":"Alice v2"}`)
 	mainBefore := backupTestMainHash(t, repo)
 
-	dry := decodeJSON[truncateOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--dry-run").stdout)
+	dry := decodeJSON[truncateOutput](t, mustInvokeOwn(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--dry-run").Stdout)
 	if dry.Status != truncateStatusDryRun || dry.DataRemoved || dry.Execution != nil {
 		t.Fatalf("unexpected dry-run output %+v", dry)
 	}
 
-	res := decodeJSON[truncateOutput](t, mustRunBackupCLI(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--yes").stdout)
+	res := decodeJSON[truncateOutput](t, mustInvokeOwn(t, "--repo", repo, "--json", "truncate", "--before", "2100-01-01T00:00:00Z", "--yes").Stdout)
 	if res.Status != truncateStatusRecorded || res.DataRemoved {
 		t.Fatalf("unexpected status %+v", res)
 	}
@@ -439,18 +390,18 @@ func TestTruncateSaysNoDataIsRemoved(t *testing.T) {
 	if after := backupTestMainHash(t, repo); after != mainBefore {
 		t.Fatalf("truncate moved main: %s -> %s", mainBefore, after)
 	}
-	integrity := mustRunBackupCLI(t, "--repo", repo, "--json", "integrity", "verify", "--deep")
-	if !strings.Contains(integrity.stdout, `"valid": 2`) {
-		t.Fatalf("history changed after truncate: %s", integrity.stdout)
+	integrity := mustInvokeOwn(t, "--repo", repo, "--json", "integrity", "verify", "--deep")
+	if !strings.Contains(integrity.Stdout, `"valid": 2`) {
+		t.Fatalf("history changed after truncate: %s", integrity.Stdout)
 	}
 
-	human := mustRunBackupCLI(t, "--repo", repo, "truncate", "--before", "2100-01-01T00:00:00Z", "--dry-run")
-	if !strings.Contains(human.stdout, "no data removed") {
-		t.Fatalf("human output must say no data is removed:\n%s", human.stdout)
+	human := mustInvokeOwn(t, "--repo", repo, "truncate", "--before", "2100-01-01T00:00:00Z", "--dry-run")
+	if !strings.Contains(human.Stdout, "no data removed") {
+		t.Fatalf("human output must say no data is removed:\n%s", human.Stdout)
 	}
-	help := mustRunBackupCLI(t, "truncate", "--help")
-	if !strings.Contains(help.stdout, "no data is removed") || strings.Contains(help.stdout, "Drop history") {
-		t.Fatalf("help text is not honest:\n%s", help.stdout)
+	help := mustInvokeOwn(t, "truncate", "--help")
+	if !strings.Contains(help.Stdout, "no data is removed") || strings.Contains(help.Stdout, "Drop history") {
+		t.Fatalf("help text is not honest:\n%s", help.Stdout)
 	}
 }
 

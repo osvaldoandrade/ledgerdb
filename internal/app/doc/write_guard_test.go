@@ -12,6 +12,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // Tests of the guard every write carries: the stream head it read, which
@@ -97,20 +98,16 @@ func (g *guardStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutRes
 	return chain.PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
 }
 
-// guardClock is a chain.Clock stopped at 1700000000 s. The write
-// characterization tests use it too, and the transaction bytes and hashes
-// they pin carry this timestamp.
-type guardClock struct{}
-
-// Now returns the fixed instant.
-func (guardClock) Now() time.Time { return time.Unix(1700000000, 0) }
-
-// guardIDs is a chain.IDGenerator that always returns "01HGUARD", the tx id
-// the write characterization tests pin.
-type guardIDs struct{}
-
-// NewID returns the fixed id.
-func (guardIDs) NewID() (string, error) { return "01HGUARD", nil }
+// The clock and the id generator of the guard tests, which the write
+// characterization tests use too: the transaction bytes and hashes they pin
+// carry this timestamp and this tx id. Values without state of their own,
+// shared on purpose; nothing writes these variables.
+var (
+	// guardClock is a chain.Clock stopped at 1700000000 s.
+	guardClock = fakes.Clock{At: time.Unix(1700000000, 0)}
+	// guardIDs is a chain.IDGenerator that always returns "01HGUARD".
+	guardIDs = fakes.IDs{ID: "01HGUARD"}
+)
 
 // guardRepo is the repository path the services of the guard tests are
 // bound to. It is absolute, as a driver gives it, and never touched:
@@ -122,14 +119,14 @@ const guardRepo = "/tmp/ledgerdb-guard-repo"
 // guardClock and guardIDs, in the sharded layout and the given history mode.
 func guardPut(store *guardStore, mode domain.HistoryMode) *PutService {
 	return NewPutService(guardRepo, Ports{Write: store},
-		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Hasher: hash.SHA256{}, Clock: guardClock{}, IDs: guardIDs{}},
+		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Hasher: hash.SHA256{}, Clock: guardClock, IDs: guardIDs},
 		domain.StreamLayoutSharded, mode, Options{})
 }
 
 // guardDelete returns a DeleteService built like guardPut's service.
 func guardDelete(store *guardStore, mode domain.HistoryMode) *DeleteService {
 	return NewDeleteService(guardRepo, Ports{Read: store, Write: store},
-		chain.Codecs{Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Clock: guardClock{}, IDs: guardIDs{}},
+		chain.Codecs{Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Clock: guardClock, IDs: guardIDs},
 		domain.StreamLayoutSharded, mode)
 }
 
@@ -137,7 +134,7 @@ func guardDelete(store *guardStore, mode domain.HistoryMode) *DeleteService {
 // production patcher.
 func guardPatch(store *guardStore, mode domain.HistoryMode) *PatchService {
 	return NewPatchService(guardRepo, Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: guardClock{}, IDs: guardIDs{}},
+		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: guardClock, IDs: guardIDs},
 		domain.StreamLayoutSharded, mode, Options{})
 }
 

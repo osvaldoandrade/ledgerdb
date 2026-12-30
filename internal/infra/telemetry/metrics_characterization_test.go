@@ -14,6 +14,8 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -39,32 +41,6 @@ func charScrape(t *testing.T, metrics *Metrics) (string, http.Header) {
 		t.Fatalf("GET /metrics = %d, want 200", rec.Code)
 	}
 	return rec.Body.String(), rec.Header()
-}
-
-// charEqualText fails with the first line that differs, which reads better
-// than two long texts side by side.
-//
-// Time: O(g + w) | Space: O(g + w), where g and w are the lengths of got and
-// want; equal texts cost one comparison and no allocation.
-func charEqualText(t *testing.T, what, got, want string) {
-	t.Helper()
-	if got == want {
-		return
-	}
-	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want, "\n")
-	for i := 0; i < len(gotLines) || i < len(wantLines); i++ {
-		var g, w string
-		if i < len(gotLines) {
-			g = gotLines[i]
-		}
-		if i < len(wantLines) {
-			w = wantLines[i]
-		}
-		if g != w {
-			t.Fatalf("%s differs at line %d:\n got: %q\nwant: %q\n\nfull text:\n%s", what, i+1, g, w, got)
-		}
-	}
-	t.Fatalf("%s differs:\n%s", what, got)
 }
 
 // charFreshScrape is the full text of a scrape of a Metrics that no observer
@@ -165,7 +141,7 @@ promhttp_metric_handler_errors_total{cause="gathering"} 0
 //
 // Time: O(1) | Space: O(1): the sequence is fixed.
 func charBusyMetrics() *Metrics {
-	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	clock := fakes.NewManualClock(time.Unix(1_700_000_000, 0))
 	metrics := newMetrics(clock.Now)
 
 	metrics.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
@@ -197,9 +173,9 @@ func charBusyMetrics() *Metrics {
 // drop a bucket or register them in another registry without failing any
 // other test.
 func TestCharMetricsScrapeOfAFreshProcess(t *testing.T) {
-	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	clock := fakes.NewManualClock(time.Unix(1_700_000_000, 0))
 	body, header := charScrape(t, newMetrics(clock.Now))
-	charEqualText(t, "scrape of a fresh registry", body, charFreshScrape)
+	testutil.EqualText(t, "scrape of a fresh registry", body, charFreshScrape)
 
 	// The exposition format is Prometheus text 0.0.4. Only the prefix is
 	// pinned here: the escaping parameter after it follows the Accept
@@ -220,12 +196,12 @@ func TestCharMetricsScrapeOfAFreshProcess(t *testing.T) {
 func TestCharMetricsScrapeAfterObserverCalls(t *testing.T) {
 	metrics := charBusyMetrics()
 	body, _ := charScrape(t, metrics)
-	charEqualText(t, "scrape after observer calls", body, charBusyScrape)
+	testutil.EqualText(t, "scrape after observer calls", body, charBusyScrape)
 
 	// Scraping changes nothing, and a second handler on the same Metrics
 	// serves the same registry.
 	again, _ := charScrape(t, metrics)
-	charEqualText(t, "second scrape", again, charBusyScrape)
+	testutil.EqualText(t, "second scrape", again, charBusyScrape)
 }
 
 // TestCharMetricsUseAPrivateRegistry pins where the collectors live: in
@@ -296,7 +272,7 @@ func TestCharMetricsUseAPrivateRegistry(t *testing.T) {
 // clock passes it. The clamp is one branch that a rewrite of lagSeconds could
 // drop.
 func TestCharMetricsLagIsNeverNegative(t *testing.T) {
-	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	clock := fakes.NewManualClock(time.Unix(1_700_000_000, 0))
 	metrics := newMetrics(clock.Now)
 	metrics.OnSyncSuccess(indexapp.SyncResult{})
 
@@ -473,7 +449,7 @@ func TestCharMetricsRunServerServesAndStops(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /metrics: %v", err)
 	}
-	charEqualText(t, "scrape over the socket", body, charBusyScrape)
+	testutil.EqualText(t, "scrape over the socket", body, charBusyScrape)
 
 	if err := stop(); err != nil {
 		t.Fatalf("stop: %v", err)

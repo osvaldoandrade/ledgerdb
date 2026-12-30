@@ -17,6 +17,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // putTxDoc returns a put of users/<id> at timestamp ts, with the id "01H"+id,
@@ -196,11 +197,11 @@ func TestPutTxFollowsTheHistoryModeOfEachWrite(t *testing.T) {
 				names = append(names, name)
 			}
 		}
-		charEqualStrings(t, "tx files after "+step, names, files)
+		gittest.EqualStrings(t, "tx files after "+step, names, files)
 		for _, parent := range main.commit.ParentHashes {
 			got = append(got, parent.String())
 		}
-		charEqualStrings(t, "parents of the commit of "+step, got, parents)
+		gittest.EqualStrings(t, "parents of the commit of "+step, got, parents)
 		return main
 	}
 
@@ -247,7 +248,10 @@ var consumerRetryPattern = regexp.MustCompile(`(?i)reference has changed concurr
 // the casMaxRetries attempts and fails with an error that matches both
 // domain.ErrHeadChanged and storage.ErrReferenceHasChanged and the pattern
 // existing consumers retry on; a lock released during the backoff costs only
-// a retry.
+// a retry. The release is made from the casRetry hook, which the write
+// calls on its own goroutine between the lost attempt and the wait: a
+// goroutine that slept 30 ms raced the budget of the write (375 ms in all)
+// on a busy machine, and could release the lock before the first attempt.
 func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
@@ -278,13 +282,20 @@ func TestPutTxRetriesWhileGitHoldsTheRefLock(t *testing.T) {
 		t.Fatalf("expected %d CAS attempts, got %d", casMaxRetries, counter.total())
 	}
 
-	// A lock released while the writer backs off is just a retry.
-	go func() {
-		time.Sleep(30 * time.Millisecond)
+	// A lock released while the writer backs off is just a retry: the hook
+	// runs when the writer has lost an attempt to the lock and before it
+	// waits, so the release falls inside the backoff on every run, however
+	// the goroutines are scheduled.
+	lost := 0
+	testRuntime.hooks.casRetry = func(int) {
+		lost++
 		_ = os.Remove(lockPath)
-	}()
+	}
 	if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil {
 		t.Fatalf("PutTx after the lock was released: %v", err)
+	}
+	if lost != 1 {
+		t.Fatalf("the write lost %d attempts to a lock released during its first backoff, want 1", lost)
 	}
 }
 

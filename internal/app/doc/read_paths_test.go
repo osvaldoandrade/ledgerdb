@@ -9,6 +9,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/memstore"
 )
 
 // Tests that the walk and the full read of the document use cases agree:
@@ -16,11 +17,11 @@ import (
 // of chain.Follow.Linked); and where they do not: a revert by a tx id that
 // a second transaction carries, pinned as found.
 
-// walklessStore is a memStore whose walk answers err, which wraps or is
+// walklessStore is a memstore.Store whose walk answers err, which wraps or is
 // chain.ErrWalkUnsupported, before it visits anything: a store that cannot
 // walk and says so, where plainStore's walk says nothing and visits nothing.
 type walklessStore struct {
-	*memStore
+	*memstore.Store
 	err error
 }
 
@@ -33,18 +34,18 @@ func (w walklessStore) WalkStreamTxs(context.Context, string, chain.WalkOptions,
 // patches to the stream of users/doc in a new store, without state entry,
 // and returns the store, the writer and the six hashes, oldest first. It
 // fails the test t when a transaction does not encode.
-func seedMixedStream(t *testing.T) (*memStore, *streamWriter, []string) {
+func seedMixedStream(t *testing.T) (*memstore.Store, *memstore.Writer, []string) {
 	t.Helper()
-	store := newMemStore()
-	w := newStreamWriter(t, store, "doc")
+	store := memstore.New()
+	w := memstore.NewWriter(t, store, "doc")
 	hashes := make([]string, 0, 6)
 	add := func(_, hash string) { hashes = append(hashes, hash) }
-	add(w.put(`{"n":0}`))
-	add(w.patch(`[{"op":"replace","path":"/n","value":1}]`))
-	add(w.patch(`[{"op":"replace","path":"/n","value":2}]`))
-	add(w.snapshot(`{"n":2,"snap":true}`))
-	add(w.patch(`[{"op":"replace","path":"/n","value":3}]`))
-	add(w.patch(`[{"op":"replace","path":"/n","value":4}]`))
+	add(w.Put(`{"n":0}`))
+	add(w.Patch(`[{"op":"replace","path":"/n","value":1}]`))
+	add(w.Patch(`[{"op":"replace","path":"/n","value":2}]`))
+	add(w.Snapshot(`{"n":2,"snap":true}`))
+	add(w.Patch(`[{"op":"replace","path":"/n","value":3}]`))
+	add(w.Patch(`[{"op":"replace","path":"/n","value":4}]`))
 	return store, w, hashes
 }
 
@@ -58,10 +59,10 @@ func seedMixedStream(t *testing.T) (*memStore, *streamWriter, []string) {
 // the pages and the revert returned chain.ErrWalkUnsupported there.
 func TestStoreThatCannotWalkIsReadInFull(t *testing.T) {
 	ctx := context.Background()
-	readers := map[string]func(*memStore) ReadStore{
-		"a walk that visits nothing": func(m *memStore) ReadStore { return plainStore{m} },
-		"a store that cannot walk":   func(m *memStore) ReadStore { return walklessStore{m, chain.ErrWalkUnsupported} },
-		"a store that cannot walk, wrapped": func(m *memStore) ReadStore {
+	readers := map[string]func(*memstore.Store) ReadStore{
+		"a walk that visits nothing": func(m *memstore.Store) ReadStore { return plainStore{m} },
+		"a store that cannot walk":   func(m *memstore.Store) ReadStore { return walklessStore{m, chain.ErrWalkUnsupported} },
+		"a store that cannot walk, wrapped": func(m *memstore.Store) ReadStore {
 			return walklessStore{m, fmt.Errorf("git store: %w", chain.ErrWalkUnsupported)}
 		},
 	}
@@ -100,24 +101,24 @@ func TestStoreThatCannotWalkIsReadInFull(t *testing.T) {
 		if got, err := newLog(read).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 2, Cursor: wantFirst.NextCursor}); err != nil || !reflect.DeepEqual(got, wantSecond) {
 			t.Errorf("%s: second page = %+v, %v; want %+v", name, got, err, wantSecond)
 		}
-		if store.walkVisits != 0 || store.fullLoads == 0 {
-			t.Errorf("%s: the reads visited %d blob(s) by walking and loaded the stream %d time(s); want no walk and full loads", name, store.walkVisits, store.fullLoads)
+		if store.WalkVisits != 0 || store.FullLoads == 0 {
+			t.Errorf("%s: the reads visited %d blob(s) by walking and loaded the stream %d time(s); want no walk and full loads", name, store.WalkVisits, store.FullLoads)
 		}
 
 		// A revert to the second patch, by hash, restores the document as of
 		// it; the patch of a document without state entry rebuilds its base.
 		if _, err := newRevert(read, store).Revert(ctx, "users", "doc", RevertOptions{TxHash: hashes[2]}); err != nil {
 			t.Errorf("%s: Revert by hash: %v", name, err)
-		} else if tx := revertedSnapshot(t, store, w.stream); tx.Op != domain.TxOpPut || string(tx.Snapshot) != `{"n":2}` {
+		} else if tx := revertedSnapshot(t, store, w.Stream); tx.Op != domain.TxOpPut || string(tx.Snapshot) != `{"n":2}` {
 			t.Errorf("%s: reverted to %s (%s), want a PUT of {\"n\":2}", name, tx.Snapshot, tx.Op)
 		}
 		patched, _, _ := seedMixedStream(t)
 		patch := NewPatchService("repo", Ports{Read: reader(patched), Write: patched},
-			chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: &tickClock{}, IDs: &seqIDs{}},
+			chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()},
 			domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 		if _, err := patch.Patch(ctx, "users", "doc", []byte(`[{"op":"add","path":"/x","value":true}]`)); err != nil {
 			t.Errorf("%s: Patch: %v", name, err)
-		} else if state, err := realDecoder.Decode(patched.streams[domain.StatePath(domain.StreamLayoutSharded, "users", "doc")].files[domain.TxCompactFile]); err != nil || string(state.Snapshot) != `{"n":4,"snap":true,"x":true}` {
+		} else if state, err := realDecoder.Decode(patched.Streams[domain.StatePath(domain.StreamLayoutSharded, "users", "doc")].Files[domain.TxCompactFile]); err != nil || string(state.Snapshot) != `{"n":4,"snap":true,"x":true}` {
 			t.Errorf("%s: patched state = %s, %v", name, state.Snapshot, err)
 		}
 	}
@@ -138,8 +139,8 @@ func TestWalkThatFailsIsNotReadInFull(t *testing.T) {
 	if _, err := newRevert(broken, store).Revert(ctx, "users", "doc", RevertOptions{TxHash: hashes[2]}); err != boom {
 		t.Errorf("revert by hash over a failing walk = %v, want the walk's error", err)
 	}
-	if store.fullLoads != 0 || len(store.streams[domain.StreamPath(domain.StreamLayoutSharded, "users", "doc")].files) != 6 {
-		t.Fatalf("a failing walk was followed by %d full load(s), or by a write", store.fullLoads)
+	if store.FullLoads != 0 || len(store.Streams[domain.StreamPath(domain.StreamLayoutSharded, "users", "doc")].Files) != 6 {
+		t.Fatalf("a failing walk was followed by %d full load(s), or by a write", store.FullLoads)
 	}
 }
 
@@ -165,28 +166,28 @@ func TestCharRevertByTxIDTakesTheFirstMatchOfTheWalk(t *testing.T) {
 	const second = "01TX0000000000000000000002"
 
 	// belowSnapshot: PUT (1), PATCH (2), MERGE snapshot (3), PATCH (2 again).
-	belowSnapshot := func(t *testing.T) (*memStore, *streamWriter) {
-		store := newMemStore()
-		w := newStreamWriter(t, store, "doc")
-		w.put(`{"n":0}`)
-		w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-		w.snapshot(`{"n":1,"snap":true}`)
-		w.seq = 1 // the next tx reuses the id of the first patch
-		w.patch(`[{"op":"replace","path":"/n","value":2}]`)
+	belowSnapshot := func(t *testing.T) (*memstore.Store, *memstore.Writer) {
+		store := memstore.New()
+		w := memstore.NewWriter(t, store, "doc")
+		w.Put(`{"n":0}`)
+		w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+		w.Snapshot(`{"n":1,"snap":true}`)
+		w.Seq = 1 // the next tx reuses the id of the first patch
+		w.Patch(`[{"op":"replace","path":"/n","value":2}]`)
 		return store, w
 	}
 	// offChain: PUT (1), PATCH (2) on the head chain, and beside it a file
 	// with another PUT that carries id, as a merge leaves one.
-	offChain := func(id int) func(t *testing.T) (*memStore, *streamWriter) {
-		return func(t *testing.T) (*memStore, *streamWriter) {
-			store := newMemStore()
-			w := newStreamWriter(t, store, "doc")
-			w.put(`{"n":0}`)
-			w.patch(`[{"op":"replace","path":"/n","value":1}]`)
-			other := newStreamWriter(t, newMemStore(), "doc")
-			other.ts, other.seq = 1_600_000_000_000_000_000, id-1
-			name, _ := other.put(`{"orphan":true}`)
-			store.streams[w.stream].files[name] = other.store.streams[other.stream].files[name]
+	offChain := func(id int) func(t *testing.T) (*memstore.Store, *memstore.Writer) {
+		return func(t *testing.T) (*memstore.Store, *memstore.Writer) {
+			store := memstore.New()
+			w := memstore.NewWriter(t, store, "doc")
+			w.Put(`{"n":0}`)
+			w.Patch(`[{"op":"replace","path":"/n","value":1}]`)
+			other := memstore.NewWriter(t, memstore.New(), "doc")
+			other.TS, other.Seq = 1_600_000_000_000_000_000, id-1
+			name, _ := other.Put(`{"orphan":true}`)
+			store.Streams[w.Stream].Files[name] = other.Store.Streams[other.Stream].Files[name]
 			return store, w
 		}
 	}
@@ -200,7 +201,7 @@ func TestCharRevertByTxIDTakesTheFirstMatchOfTheWalk(t *testing.T) {
 	ambiguous := outcome{err: ErrTxReferenceAmbiguous, loads: 1}
 	for _, tc := range []struct {
 		name string
-		seed func(t *testing.T) (*memStore, *streamWriter)
+		seed func(t *testing.T) (*memstore.Store, *memstore.Writer)
 		id   string
 		lazy outcome // over a store that walks
 		full outcome // over a store whose walk visits nothing
@@ -221,22 +222,22 @@ func TestCharRevertByTxIDTakesTheFirstMatchOfTheWalk(t *testing.T) {
 			if !lazy {
 				reader, want = plainStore{store}, tc.full
 			}
-			files := len(store.streams[w.stream].files)
+			files := len(store.Streams[w.Stream].Files)
 			_, err := newRevert(reader, store).Revert(ctx, "users", "doc", RevertOptions{TxID: tc.id})
 			if err != want.err {
 				t.Errorf("%s (lazy=%v): Revert = %v, want %v", tc.name, lazy, err, want.err)
 				continue
 			}
-			if store.walkVisits != want.walk || store.fullLoads != want.loads {
-				t.Errorf("%s (lazy=%v): the revert walked %d blob(s) and loaded the stream %d time(s), want %d and %d", tc.name, lazy, store.walkVisits, store.fullLoads, want.walk, want.loads)
+			if store.WalkVisits != want.walk || store.FullLoads != want.loads {
+				t.Errorf("%s (lazy=%v): the revert walked %d blob(s) and loaded the stream %d time(s), want %d and %d", tc.name, lazy, store.WalkVisits, store.FullLoads, want.walk, want.loads)
 			}
 			if want.err != nil {
-				if got := len(store.streams[w.stream].files); got != files {
+				if got := len(store.Streams[w.Stream].Files); got != files {
 					t.Errorf("%s (lazy=%v): a refused revert wrote: %d files, want %d", tc.name, lazy, got, files)
 				}
 				continue
 			}
-			if tx := revertedSnapshot(t, store, w.stream); tx.Op != domain.TxOpPut || string(tx.Snapshot) != want.doc {
+			if tx := revertedSnapshot(t, store, w.Stream); tx.Op != domain.TxOpPut || string(tx.Snapshot) != want.doc {
 				t.Errorf("%s (lazy=%v): reverted to %s, want %s", tc.name, lazy, tx.Snapshot, want.doc)
 			}
 		}

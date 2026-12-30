@@ -84,7 +84,8 @@ func (s *charStatsStore) AheadBehind(_ context.Context, localRef, remoteRef stri
 }
 
 // charTimestamps decodes a blob "ts:<n>" into a tx with that timestamp and
-// fails on anything else.
+// fails on anything else. It is not fakes.MapDecoder, which needs a table of
+// every blob: these tests write the timestamp into the blob itself.
 type charTimestamps struct{}
 
 // Decode parses "ts:<n>" into a transaction with timestamp n.

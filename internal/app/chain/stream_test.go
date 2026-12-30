@@ -29,7 +29,9 @@ const streamTestPath = "documents/users/DOC_x"
 // set; otherwise it delivers walk in order, as a store's walk does, until fn
 // asks to stop or fails, counts the blobs it delivered and returns fn's
 // error as it is. LoadStreamHead answers head and headErr; LoadStreamTxs
-// answers all and allErr.
+// answers all and allErr. It is not memstore.Store, which keeps what it is
+// given and never fails: these tests script every answer and every error,
+// and read the calls.
 // Concurrency: no lock; each test builds its own store and uses it from one
 // goroutine.
 type fakeStreamStore struct {

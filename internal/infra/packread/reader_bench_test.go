@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // benchRepos caches the repositories of BenchmarkReaderObject for the whole
@@ -55,7 +57,7 @@ func TestMain(m *testing.M) {
 // 24 documents and n the number of objects.
 func benchRepo(b *testing.B, packs int) (string, []plumbing.Hash) {
 	b.Helper()
-	requireGit(b)
+	testutil.RequireGitOnPath(b)
 	benchRepos.Lock()
 	defer benchRepos.Unlock()
 	if dir, ok := benchRepos.repos[packs]; ok {

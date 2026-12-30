@@ -6,6 +6,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/memstore"
 )
 
 // Tests of the one name a put refuses and the other use cases take: a
@@ -60,33 +61,33 @@ func TestPutRefusesACollectionNamedAsTheGitDirectory(t *testing.T) {
 // the store says of a document it does not hold, domain.ErrDocNotFound.
 func TestOnlyAPutRefusesTheGitDirectoryName(t *testing.T) {
 	ctx := context.Background()
-	for name, call := range map[string]func(store *memStore) error{
-		"get": func(store *memStore) error {
+	for name, call := range map[string]func(store *memstore.Store) error{
+		"get": func(store *memstore.Store) error {
 			_, err := newGet(store).Get(ctx, ".git", "u1")
 			return err
 		},
-		"log": func(store *memStore) error {
+		"log": func(store *memstore.Store) error {
 			_, err := newLog(store).Log(ctx, ".git", "u1")
 			return err
 		},
-		"log page": func(store *memStore) error {
+		"log page": func(store *memstore.Store) error {
 			_, err := newLog(store).LogPaginated(ctx, ".git", "u1", LogOptions{})
 			return err
 		},
-		"patch": func(store *memStore) error {
+		"patch": func(store *memstore.Store) error {
 			_, err := newPatch(store).Patch(ctx, ".git", "u1", []byte(`[]`))
 			return err
 		},
-		"delete": func(store *memStore) error {
+		"delete": func(store *memstore.Store) error {
 			_, err := NewDeleteService("repo", Ports{Read: store, Write: store}, charDeleteCodecs(), domain.StreamLayoutSharded, domain.HistoryModeAppend).Delete(ctx, ".git", "u1")
 			return err
 		},
-		"revert": func(store *memStore) error {
+		"revert": func(store *memstore.Store) error {
 			_, err := newRevert(store, store).Revert(ctx, ".git", "u1", RevertOptions{TxID: "01TX"})
 			return err
 		},
 	} {
-		if err := call(newMemStore()); err != domain.ErrDocNotFound {
+		if err := call(memstore.New()); err != domain.ErrDocNotFound {
 			t.Errorf("%s in a collection named .git = %v, want domain.ErrDocNotFound, as before", name, err)
 		}
 	}

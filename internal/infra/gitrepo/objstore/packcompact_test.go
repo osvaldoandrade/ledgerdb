@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // packSizes returns one pack per size, named p0, p1, ... and in the order
@@ -115,7 +117,7 @@ func TestListPacksSkipsKeptAndCruftPacks(t *testing.T) {
 // untouched.
 func TestPublishPackRemovesItsTemporaryFilesWhenItFails(t *testing.T) {
 	t.Parallel()
-	gitDir := newBareRepo(t)
+	gitDir := gittest.NewBareRepo(t)
 	pack := func(content string) PackFiles {
 		t.Helper()
 		data := []byte(content)
@@ -126,13 +128,13 @@ func TestPublishPackRemovesItsTemporaryFilesWhenItFails(t *testing.T) {
 		return files
 	}
 	failed := errors.New("the device said no")
-	failing := (&syncCounter{}).ops()
+	failing := syncOps(&gittest.SyncCounter{})
 	failing.Barrier = func(string) error { return failed }
 
 	if _, err := WritePackFiles(gitDir, pack("one"), true, failing); !errors.Is(err, failed) || !strings.HasPrefix(err.Error(), "flush pack: ") {
 		t.Fatalf("writePackFiles whose barrier fails: %v", err)
 	}
-	if left := packFilesIn(t, gitDir, "*"); len(left) != 0 {
+	if left := gittest.PackFilesIn(t, gitDir, "*"); len(left) != 0 {
 		t.Fatalf("a write pack that was not published left %v", left)
 	}
 
@@ -148,7 +150,7 @@ func TestPublishPackRemovesItsTemporaryFilesWhenItFails(t *testing.T) {
 	if _, err := MergePacks(context.Background(), gitDir, packs, true, failing); !errors.Is(err, failed) || !strings.HasPrefix(err.Error(), "flush pack: ") {
 		t.Fatalf("mergePacks whose barrier fails: %v", err)
 	}
-	if left := stagedTempFiles(t, gitDir); len(left) != 0 || len(packFilesIn(t, gitDir, "pack-*.pack")) != 2 {
-		t.Fatalf("a merged pack that was not published left %v and %d packs", left, len(packFilesIn(t, gitDir, "pack-*.pack")))
+	if left := gittest.StagedTempFiles(t, gitDir); len(left) != 0 || len(gittest.PackFilesIn(t, gitDir, "pack-*.pack")) != 2 {
+		t.Fatalf("a merged pack that was not published left %v and %d packs", left, len(gittest.PackFilesIn(t, gitDir, "pack-*.pack")))
 	}
 }

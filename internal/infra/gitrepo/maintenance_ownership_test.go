@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // namedGit runs git as maintenance ran it until it let git find the
@@ -303,6 +305,6 @@ func TestMaintenanceGitCommandLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	charEqualStrings(t, "arguments of the git of maintenance", strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"),
+	gittest.EqualStrings(t, "arguments of the git of maintenance", strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"),
 		[]string{"-C", repo, "--work-tree=.", "pack-refs", "--all"})
 }

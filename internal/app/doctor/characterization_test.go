@@ -6,9 +6,10 @@ package doctor
 // the checks, the overall status and the facts copied into the report.
 // Operators read these messages and scripts read the JSON made from them, so
 // a refactor of the package (or of how the CLI and the SDK build the service)
-// must not change one of them. New helpers carry the prefix "char"; the
-// clock, testNow, mainHash, the healthy repository and checkByName come from
-// service_test.go, whose tests use charProbe in turn.
+// must not change one of them. New helpers carry the prefix "char"; testNow
+// (the time of the clock, a fakes.Clock), mainHash, the healthy repository
+// and checkByName come from service_test.go, whose tests use charProbe in
+// turn.
 
 import (
 	"context"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 const (
@@ -114,7 +116,7 @@ func charDiagnose(t *testing.T, inspector RepoInspector, probe SidecarProbe, opt
 	if err != nil {
 		t.Fatalf("Abs: %v", err)
 	}
-	report, err := NewService(repoPath, Ports{Inspector: inspector, Sidecar: probe, Clock: fixedClock{}}).Diagnose(context.Background(), opts)
+	report, err := NewService(repoPath, Ports{Inspector: inspector, Sidecar: probe, Clock: fakes.Clock{At: testNow}}).Diagnose(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("Diagnose: %v", err)
 	}
@@ -798,8 +800,8 @@ func TestCharDiagnoseErrors(t *testing.T) {
 
 	for _, repoPath := range []string{"", " \t"} {
 		for name, service := range map[string]*Service{
-			"complete service":  NewService(repoPath, Ports{Inspector: charHealthy(), Clock: fixedClock{}}),
-			"without inspector": NewService(repoPath, Ports{Clock: fixedClock{}}),
+			"complete service":  NewService(repoPath, Ports{Inspector: charHealthy(), Clock: fakes.Clock{At: testNow}}),
+			"without inspector": NewService(repoPath, Ports{Clock: fakes.Clock{At: testNow}}),
 		} {
 			report, err := service.Diagnose(ctx, Options{})
 			if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(report, Report{}) {
@@ -809,7 +811,7 @@ func TestCharDiagnoseErrors(t *testing.T) {
 	}
 
 	for name, service := range map[string]*Service{
-		"without inspector": NewService(t.TempDir(), Ports{Clock: fixedClock{}}),
+		"without inspector": NewService(t.TempDir(), Ports{Clock: fakes.Clock{At: testNow}}),
 		"without clock":     NewService(t.TempDir(), Ports{Inspector: charHealthy()}),
 	} {
 		report, err := service.Diagnose(ctx, Options{})
@@ -821,7 +823,7 @@ func TestCharDiagnoseErrors(t *testing.T) {
 	cause := errors.New("not a git repository")
 	inspector := charHealthy()
 	inspector.inspectErr = cause
-	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Sidecar: &charProbe{}, Clock: fixedClock{}}).Diagnose(ctx, Options{DBPath: charDBPath})
+	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Sidecar: &charProbe{}, Clock: fakes.Clock{At: testNow}}).Diagnose(ctx, Options{DBPath: charDBPath})
 	if err == nil || err.Error() != "inspect repository: not a git repository" || !errors.Is(err, cause) {
 		t.Fatalf("err %q, want %q wrapping the cause", err, "inspect repository: not a git repository")
 	}

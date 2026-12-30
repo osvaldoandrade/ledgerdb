@@ -6,7 +6,7 @@
 // It exists for tests only: no production package imports it, which is why
 // internal/archtest leaves internal/testutil out of the layering.
 //
-// Concurrency: Render and Diff share no state; any goroutine may call them.
+// Concurrency: Render and Check share no state; any goroutine may call them.
 // Why a package and not a _test.go file: Go shares no test helper between
 // the tests of two packages, and the two golden tests carried identical
 // copies of this renderer. Why syntax and not types: go/parser and go/ast
@@ -27,6 +27,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // file is one parsed source file and the packages it imports, keyed by the
@@ -42,6 +45,37 @@ type file struct {
 type apiType struct {
 	decl    string
 	methods []string
+}
+
+// Check is the golden test of the exported API of a package: it renders the
+// package in the working directory, which go test makes the directory of the
+// package under test, and compares the text with the golden file at golden,
+// or rewrites that file when update is set. pkg names the package in the
+// failure ("pkg/ledgerdb").
+//
+// Requires: varType as Render takes it; update is the -update flag of the
+// calling test, which each package declares itself, because the flag package
+// registers a flag once per test binary.
+// Guarantees: with update the golden file is written and tb does not fail;
+// otherwise the file is only read (see testutil.CheckGolden).
+// Errors: it fails tb when the package does not render, when the golden file
+// cannot be read or written, and, with the golden path and the lines that
+// differ (testutil.Diff), when the API differs from the file.
+// Why one helper: the golden tests of pkg/ledgerdb and pkg/ledgerdbsdk
+// carried the same comparison, so a change to it (the line endings of a
+// Windows checkout, the failure text) had to be made twice.
+//
+// Time: O(s + d·log d) | Space: O(s), as Render, plus the size of the golden
+// file.
+func Check(tb testing.TB, pkg, golden string, update bool, varType func(name string) (string, bool)) {
+	tb.Helper()
+	got, err := Render(".", varType)
+	if err != nil {
+		tb.Fatalf("render the exported API: %v", err)
+	}
+	if want, same := testutil.CheckGolden(tb, golden, got, update); !same {
+		tb.Fatalf("the exported API of %s changed (%s):\n%s", pkg, golden, testutil.Diff(want, got, nil))
+	}
 }
 
 // Render renders the exported API declared by the non-test Go files of dir:
@@ -557,52 +591,4 @@ func (f *file) expr(e ast.Expr) string {
 	default:
 		return types.ExprString(e)
 	}
-}
-
-// Diff describes how got differs from want, for a failure message: the
-// first line that differs, then each line only want has ("- ") and each
-// line only got has ("+ "), counted with multiplicity, in their order.
-//
-// Guarantees: "" when want and got are equal.
-//
-// Time: O(L) | Space: O(L), where L is the total length of want and got.
-func Diff(want, got string) string {
-	wantLines := strings.Split(want, "\n")
-	gotLines := strings.Split(got, "\n")
-	var out strings.Builder
-	for i := 0; i < max(len(wantLines), len(gotLines)); i++ {
-		w, g := "<end of file>", "<end of file>"
-		if i < len(wantLines) {
-			w = wantLines[i]
-		}
-		if i < len(gotLines) {
-			g = gotLines[i]
-		}
-		if w != g {
-			fmt.Fprintf(&out, "first difference at line %d:\n  golden: %s\n  now:    %s\n", i+1, w, g)
-			break
-		}
-	}
-	count := func(lines []string) map[string]int {
-		m := map[string]int{}
-		for _, line := range lines {
-			m[line]++
-		}
-		return m
-	}
-	inWant, inGot := count(wantLines), count(gotLines)
-	for _, line := range wantLines {
-		if inGot[line] < inWant[line] {
-			fmt.Fprintf(&out, "- %s\n", line)
-			inGot[line]++
-		}
-	}
-	inGot = count(gotLines)
-	for _, line := range gotLines {
-		if inWant[line] < inGot[line] {
-			fmt.Fprintf(&out, "+ %s\n", line)
-			inWant[line]++
-		}
-	}
-	return out.String()
 }

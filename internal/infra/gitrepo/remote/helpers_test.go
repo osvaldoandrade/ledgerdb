@@ -3,19 +3,19 @@ package remote
 import (
 	"io"
 	"os"
-	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // The helpers of the tests of this package. Its tests moved here from
 // package gitrepo with the code they test, and keep their text:
 // syncTestFakeGit has the name and the use of gitrepo's, and hands around a
 // testOrigin, an origin held in a field named origin, where that one hands
-// around a runtime; syncTestCaptureStdio came with its only test.
+// around a runtime (the script both start is gittest.ReplyingGit);
+// syncTestCaptureStdio came with its only test.
 
 // syncTestCaptureStdio swaps os.Stdin (with pending data) and os.Stdout for
 // pipes and returns what was written to stdout.
@@ -70,33 +70,21 @@ type testOrigin struct {
 // with exitCode (a single digit), and returns a testOrigin that starts it
 // in place of git, with the file it records to.
 //
-// The fake is a shell script; it writes GIT_TERMINAL_PROMPT,
-// GCM_INTERACTIVE, SSH_ASKPASS_REQUIRE, SSH_ASKPASS and its arguments to the
-// record file, and what it reads on stdin to record+".stdin". The origin
+// The fake is the shell script of gittest.ReplyingGit, which records the
+// prompt settings, the arguments and the stdin it was given. The origin
 // starts it with GIT_TERMINAL_PROMPT=1, so a test sees whether the code
 // under test turns prompts off. Skips the test on Windows. Neither PATH nor
 // the environment of the test process is touched, so the test may call
 // t.Parallel.
+// Why not the helper of this name in package gitrepo: that one returns a
+// runtime, which this package cannot name; the script is the same.
 //
 // Time: O(1) | Space: O(1): one script written.
 func syncTestFakeGit(t *testing.T, stdout, stderr string, exitCode int) (*testOrigin, string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fake git is unix only")
-	}
-	dir := t.TempDir()
-	record := filepath.Join(dir, "record")
-	script := "#!/bin/sh\n" +
-		"echo \"prompt=$GIT_TERMINAL_PROMPT gcm=$GCM_INTERACTIVE askpass=$SSH_ASKPASS_REQUIRE:$SSH_ASKPASS args=$*\" > '" + record + "'\n" +
-		"cat >> '" + record + ".stdin'\n" +
-		"printf '%s' '" + stdout + "'\n" +
-		"printf '%s' '" + stderr + "' >&2\n" +
-		"exit " + string(rune('0'+exitCode)) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	bin, record := gittest.ReplyingGit(t, stdout, stderr, exitCode)
 	rt := &testOrigin{ops: objstore.PlatformOps}
-	rt.git = gitexec.Program{Bin: filepath.Join(dir, "git"), Env: func() []string { return append(os.Environ(), "GIT_TERMINAL_PROMPT=1") }}
+	rt.git = gitexec.Program{Bin: bin, Env: func() []string { return append(os.Environ(), "GIT_TERMINAL_PROMPT=1") }}
 	rt.origin.Git, rt.origin.Ops = &rt.git, &rt.ops
 	return rt, record
 }
