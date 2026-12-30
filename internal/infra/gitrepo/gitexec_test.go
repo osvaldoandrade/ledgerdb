@@ -166,10 +166,8 @@ func fakeGit(t *testing.T, body string) (*Runtime, string) {
 // ceiling of its discovery is the parent of the repository as the kernel
 // names it, whatever ceiling the caller exported; the variables that
 // redirect git are gone, prompts are off, and the variables of the call are
-// set. A call of maintenance names the git directory instead, by its whole
-// path, and gets no ceiling: the command line it had before there was a
-// runner, as found. Every git process of the package starts here, so this
-// is what keeps each of them on its repository.
+// set. Every git process of the package starts here, maintenance's too, so
+// this is what keeps each of them on its repository.
 func TestRunGitInBindsGitToTheRepository(t *testing.T) {
 	t.Parallel()
 	rt, record := fakeGit(t, `echo "dir=${GIT_DIR-unset} objects=${GIT_OBJECT_DIRECTORY-unset} prompt=$GIT_TERMINAL_PROMPT who=$GIT_AUTHOR_NAME ceiling=$GIT_CEILING_DIRECTORIES"`)
@@ -190,17 +188,13 @@ func TestRunGitInBindsGitToTheRepository(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		repo    string
-		named   string
-		gitDir  []string
 		ceiling string
 	}{
-		{bare, "", nil, parent(bare)},
-		{checkout, "", nil, parent(checkout)},
-		{bare + string(filepath.Separator) + "." + string(filepath.Separator), "", nil, parent(bare)},
-		{bare, bare, []string{"--git-dir=" + bare}, "/of/the/caller"},
-		{checkout, filepath.Join(checkout, ".git"), []string{"--git-dir=" + filepath.Join(checkout, ".git")}, "/of/the/caller"},
+		{bare, parent(bare)},
+		{checkout, parent(checkout)},
+		{bare + string(filepath.Separator) + "." + string(filepath.Separator), parent(bare)},
 	} {
-		call := gitCall{extras: gitFsyncObject | gitAsLedger, gitDir: tc.named}
+		call := gitCall{extras: gitFsyncObject | gitAsLedger}
 		out, err := rt.runGitIn(context.Background(), tc.repo, call, "commit-tree", "-m", "two words")
 		if err != nil {
 			t.Fatalf("runGitIn(%s): %v", tc.repo, err)
@@ -209,34 +203,34 @@ func TestRunGitInBindsGitToTheRepository(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"-c", "core.fsync=loose-object", "-c", "core.fsyncMethod=fsync", "-C", filepath.Clean(tc.repo)}
-		want = append(append(want, tc.gitDir...), "commit-tree", "-m", "two words")
+		want := []string{"-c", "core.fsync=loose-object", "-c", "core.fsyncMethod=fsync", "-C", filepath.Clean(tc.repo), "commit-tree", "-m", "two words"}
 		charEqualStrings(t, "arguments of git for "+tc.repo, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"), want)
 		// On Windows variables match in any case; elsewhere the lower-case
 		// one is another variable, and is stripped all the same.
 		if got, want := strings.TrimSpace(out.stdout), "dir=unset objects=unset prompt=0 who=ledgerdb ceiling="+tc.ceiling; got != want {
-			t.Fatalf("environment of git for %s (git directory named: %q):\n got %q\nwant %q", tc.repo, tc.named, got, want)
+			t.Fatalf("environment of git for %s:\n got %q\nwant %q", tc.repo, got, want)
 		}
 	}
 }
 
 // TestGitRefusesARepositoryAnotherUserOwns checks that every git the
-// package starts on a repository, maintenance apart, lets git decide
-// whether the repository may be trusted: git reads the configuration of a
+// package starts on a repository, maintenance's five commands among them,
+// lets git decide whether the repository may be trusted: git reads the
+// configuration of a
 // repository, which names programs it runs (gpg.program, core.sshCommand,
 // the hooks), only when the repository belongs to the user or
 // safe.directory lists it, and it makes that check when it discovers a
 // repository, not when it is handed a git directory by name. A runner that
-// named the git directory, as this one did for a while, switched the check
-// off for all of them.
+// named the git directory, as this one did for a while and maintenance had
+// always done, switched the check off.
 //
 // GIT_TEST_ASSUME_DIFFERENT_OWNER makes git take every repository for
 // someone else's. With it in the environment of the runtime, each kind of
 // call must come back with git's refusal: "detected dubious ownership" from
 // the commands that need a repository, and from the two that can do without
 // one (bundle create, bundle verify) the words git has for no repository at
-// all. The five commands of maintenance always named their git directory,
-// so git runs them on such a repository: pinned as found, not as wanted.
+// all. fsck reports the refusal as a check that failed, as it reports every
+// exit of git that is not zero.
 func TestGitRefusesARepositoryAnotherUserOwns(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -294,19 +288,26 @@ func TestGitRefusesARepositoryAnotherUserOwns(t *testing.T) {
 		t.Fatalf("main moved from %s to %s in a repository git refused", main, got)
 	}
 
-	// As found: maintenance names its git directory, and git then asks
-	// nothing about its owner.
 	m := rt.NewMaintainer(repo)
-	for name, run := range map[string]func() error{
-		"pack-refs":     func() error { return m.PackRefs(ctx) },
-		"reflog expire": func() error { return m.ExpireReflogs(ctx, "90.days.ago") },
-		"repack":        func() error { _, err := m.Repack(ctx, false, "2.weeks.ago"); return err },
-		"prune":         func() error { return m.PruneLoose(ctx, "2.weeks.ago") },
-		"fsck":          func() error { _, err := m.CheckConnectivity(ctx); return err },
+	for _, tc := range []struct {
+		command string
+		run     func() error
+	}{
+		{"pack-refs", func() error { return m.PackRefs(ctx) }},
+		{"reflog", func() error { return m.ExpireReflogs(ctx, "90.days.ago") }},
+		{"repack", func() error { _, err := m.Repack(ctx, false, "2.weeks.ago"); return err }},
+		{"repack", func() error { _, err := m.Repack(ctx, true, "2.weeks.ago"); return err }},
+		{"prune", func() error { return m.PruneLoose(ctx, "2.weeks.ago") }},
 	} {
-		if err := run(); err != nil {
-			t.Errorf("%s of maintenance on a repository another user owns: %v; it always ran there (no ownership check: as found)", name, err)
+		if err := tc.run(); err == nil || !strings.HasPrefix(err.Error(), "git "+tc.command+": exit status 128: fatal: "+dubious) {
+			t.Errorf("%s of maintenance on a repository another user owns: %v; want \"git %s: exit status 128: fatal: %s ...\"", tc.command, err, tc.command, dubious)
 		}
+	}
+	if report, err := m.CheckConnectivity(ctx); err != nil || report.OK || !strings.Contains(report.Output, dubious) {
+		t.Errorf("fsck of maintenance on a repository another user owns: %+v, %v; want a failed check that quotes git's refusal", report, err)
+	}
+	if got := charReadMain(t, repo).hash; got != main {
+		t.Fatalf("main moved from %s to %s in a repository git refused", main, got)
 	}
 }
 
@@ -394,8 +395,9 @@ func TestGitLooksForItsRepositoryNoFurtherUp(t *testing.T) {
 // writes the bitmap of its pack in a bare repository only, stopped writing
 // it. The test runs gc on a repository through the store and, on a copy of
 // it, as git itself runs it from inside the repository, and wants the same
-// kinds of files from both. Maintenance alone always ran git on a git
-// directory it named, and keeps what that gave it.
+// kinds of files from both. Maintenance, which named the git directory
+// until it needed git's ownership check, still has git take such a
+// repository for what a named directory made it (asNamedGitDir).
 func TestGitTreatsTheRepositoryAsItsDiscoveryDid(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -422,9 +424,9 @@ func TestGitTreatsTheRepositoryAsItsDiscoveryDid(t *testing.T) {
 	if bare, tree := ask(checkout, "--is-bare-repository"), ask(checkout, "--show-toplevel"); bare != "false" || filepath.Clean(tree) != top {
 		t.Fatalf("git on a checkout: bare %s, work tree %s; want false, %s", bare, tree, top)
 	}
-	// Maintenance is the exception, as found: it always named the git
-	// directory and left the rest to the configuration, by which git takes
-	// a repository of `ledgerdb init` for a checkout of its own directory.
+	// Maintenance is the exception, as found: the git it handed the git
+	// directory took a repository of `ledgerdb init` for a checkout of its
+	// own directory, and the git it starts now is told to do the same.
 	if bare, err := rt.NewMaintainer(repo).git(ctx, "rev-parse", "--is-bare-repository"); err != nil || bare != "false" {
 		t.Fatalf("the git of maintenance on a repository of `ledgerdb init`: bare %s, %v; want false, as it always was", bare, err)
 	}
