@@ -629,13 +629,13 @@ func TestFullRefreshScansOnlyWhenTheStoreCannotVouch(t *testing.T) {
 	t.Run("a reset", func(t *testing.T) {
 		store, _ := open(t)
 		unique := fingerprint(byEmail)
-		if !store.vouches("users", unique, state(1)) {
+		if !store.vouch.vouches("users", unique, state(1)) {
 			t.Fatal("the Store does not vouch for the duplicates it left exact")
 		}
 		if err := store.Reset(ctx); err != nil {
 			t.Fatalf("Reset: %v", err)
 		}
-		if store.vouches("users", unique, state(1)) || store.vouches("users", unique, indexapp.State{}) {
+		if store.vouch.vouches("users", unique, state(1)) || store.vouch.vouches("users", unique, indexapp.State{}) {
 			t.Fatal("the Store vouches for duplicates of a sidecar it emptied")
 		}
 	})
@@ -643,16 +643,16 @@ func TestFullRefreshScansOnlyWhenTheStoreCannotVouch(t *testing.T) {
 	t.Run("a collection without unique specs", func(t *testing.T) {
 		store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
 		refreshUnit(t, store, nil, map[string]string{"u1": `{"email":"a"}`}, state(1))
-		if !store.vouches("users", "", state(1)) {
+		if !store.vouch.vouches("users", "", state(1)) {
 			t.Fatal("the Store does not vouch for a collection it left without violations")
 		}
 		// Rows written without a refresh leave nothing to check without
 		// unique specs: the Store still vouches after the next unit.
 		refreshUnit(t, store, nil, map[string]string{"u2": `{"email":"a"}`}, state(2))
-		if !store.vouches("users", "", state(2)) || store.vouches("users", "", state(1)) {
+		if !store.vouch.vouches("users", "", state(2)) || store.vouch.vouches("users", "", state(1)) {
 			t.Fatal("the Store vouches at the wrong state")
 		}
-		if store.vouches("users", fingerprint([]domain.IndexSpec{emailUnique()}), state(2)) {
+		if store.vouch.vouches("users", fingerprint([]domain.IndexSpec{emailUnique()}), state(2)) {
 			t.Fatal("the Store vouches for specs it never checked")
 		}
 	})
@@ -667,7 +667,7 @@ func TestFullRefreshScansOnlyWhenTheStoreCannotVouch(t *testing.T) {
 				t.Errorf("SetState: %v", err)
 			}
 		})
-		if store.vouches("users", fingerprint(byEmail), state(2)) {
+		if store.vouch.vouches("users", fingerprint(byEmail), state(2)) {
 			t.Fatal("the Store vouches for a collection whose rows a transaction wrote without refreshing its duplicates")
 		}
 	})
@@ -843,7 +843,7 @@ func TestSyncLeavesTheViolationsOfAFullScan(t *testing.T) {
 				store := handles[0]
 				before, _ := store.GetState(ctx)
 				for collection, specs := range ledger.specs {
-					if store.vouches(collection, fingerprint(uniqueOnly(specs)), before) {
+					if store.vouch.vouches(collection, fingerprint(uniqueOnly(specs)), before) {
 						vouched++
 					}
 				}

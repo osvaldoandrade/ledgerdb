@@ -304,9 +304,8 @@ func legacyUniqueIndexes(ctx context.Context, q queryer) ([]legacyIndex, error) 
 }
 
 // createUniqueIndexPrefix matches the start of a stored CREATE UNIQUE INDEX
-// statement, in any case and spacing, up to the index name. A compiled
-// regexp is safe for concurrent use and never changes.
-var createUniqueIndexPrefix = regexp.MustCompile(`(?i)^\s*CREATE\s+UNIQUE\s+INDEX\s+`)
+// statement, in any case and spacing, up to the index name.
+const createUniqueIndexPrefix = `(?i)^\s*CREATE\s+UNIQUE\s+INDEX\s+`
 
 // relaxLegacyUniqueIndexes recreates legacy UNIQUE indexes as plain indexes.
 // A UNIQUE index made SQLite reject a duplicate key, which failed every sync
@@ -320,6 +319,9 @@ var createUniqueIndexPrefix = regexp.MustCompile(`(?i)^\s*CREATE\s+UNIQUE\s+INDE
 // dropped; the next sync that reads the collection's specs recreates it.
 // Errors: legacyUniqueIndexes'. Other errors name the failed step and the
 // index, and wrap the cause.
+// Why the expression is compiled here and not when the process starts: only
+// the migration of a sidecar an older release wrote ever meets such an
+// index, and every other process, of any command, would pay for it.
 //
 // Time: O(c + i + u·r log r) | Space: O(u), where c is the number of
 // collections, i the number of indexes of their tables, u the number of
@@ -329,11 +331,15 @@ func relaxLegacyUniqueIndexes(ctx context.Context, tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
+	if len(indexes) == 0 {
+		return nil
+	}
+	prefix := regexp.MustCompile(createUniqueIndexPrefix)
 	for _, index := range indexes {
 		if _, err := tx.ExecContext(ctx, "DROP INDEX "+QuoteIdent(index.name)); err != nil {
 			return fmt.Errorf("drop unique index %s: %w", index.name, err)
 		}
-		loc := createUniqueIndexPrefix.FindStringIndex(index.sql)
+		loc := prefix.FindStringIndex(index.sql)
 		if loc == nil {
 			continue
 		}

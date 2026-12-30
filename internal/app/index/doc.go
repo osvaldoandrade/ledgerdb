@@ -25,8 +25,11 @@
 // its last one, the state tree it diffs from and no commit, because its rows
 // are then ahead of any commit it could name. So an interrupted sync leaves a
 // sidecar the next sync continues from, in either mode, without applying a
-// transaction twice. Unique indexes are reported, not enforced: a duplicate
-// key is recorded in ledger_index_violations and never fails a sync.
+// transaction twice. A history sync whose recorded commit left the history
+// of main rebuilds the sidecar from the first commit when its caller allows
+// it (SyncOptions.AllowReset, SyncOptions.ResetReplayed) and fails
+// otherwise. Unique indexes are reported, not enforced: a duplicate key is
+// recorded in ledger_index_violations and never fails a sync.
 //
 // The package does no I/O itself. The repository (internal/infra/gitrepo,
 // bound to one repository), the sidecar (internal/infra/sqliteindex) and the

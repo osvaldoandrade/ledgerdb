@@ -165,6 +165,24 @@ type SyncOptions struct {
 	// history of main rebuild the sidecar from scratch instead of failing
 	// with ErrCommitNotFound.
 	AllowReset bool
+	// ResetReplayed lets a history sync rebuild the sidecar when the commit
+	// it recorded left the history of main and the repository still holds
+	// it: the commit was rewritten, not lost, which is how a sync with
+	// origin leaves the local commits it replayed on top of origin's
+	// (package remote). A recorded commit the repository no longer holds
+	// still fails with ErrCommitNotFound: the sidecar is another
+	// repository's, or the history it was built from is gone. Ignored by a
+	// state sync, which diffs state trees whatever the commits between
+	// them.
+	//
+	// Why a rebuild and not a replay from the commit where the two
+	// histories part: the rows hold the transactions of the commits that
+	// left main. Replayed from there, a patch among them would be applied a
+	// second time to the row that already holds it, and a document whose
+	// local change the sync with origin set aside would keep it under the
+	// remote transactions. An emptied sidecar takes every transaction of
+	// main once and no other.
+	ResetReplayed bool
 	// BatchCommits is the number of commits a history sync applies per
 	// SQLite transaction; zero or negative means one.
 	BatchCommits int
@@ -200,7 +218,9 @@ func (o SyncOptions) Validate() error {
 // recorded leaves the history of main with the next write, and a sync that
 // could not rebuild would fail after every write. In append mode a recorded
 // commit that vanished means the history was rewritten, which a sync
-// reports (ErrCommitNotFound) unless its caller asked for the rebuild.
+// reports (ErrCommitNotFound) unless its caller asked for the rebuild, or
+// allowed it for a commit that was only rewritten
+// (SyncOptions.ResetReplayed).
 func ResetAllowed(mode domain.HistoryMode) bool {
 	return mode == domain.HistoryModeAmend
 }
@@ -209,7 +229,8 @@ func ResetAllowed(mode domain.HistoryMode) bool {
 // DocsDeleted and Batches count only the SQLite transactions that
 // committed, so a failed sync reports the progress it kept.
 type SyncResult struct {
-	// Reset: the sidecar was emptied and rebuilt (SyncOptions.AllowReset).
+	// Reset: the sidecar was emptied and rebuilt (SyncOptions.AllowReset,
+	// SyncOptions.ResetReplayed).
 	Reset bool
 	// Fetched: the sync fetched from the remote first.
 	Fetched bool

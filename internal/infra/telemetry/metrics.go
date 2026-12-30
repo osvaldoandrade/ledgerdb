@@ -542,24 +542,30 @@ func assertLoopback(addr string) error {
 //
 // Guarantees: when RunServer returns without an error the listener is bound,
 // so a scrape can connect at once. stop shuts the server down gracefully,
-// giving open scrapes up to 2 s, and returns the error of
-// http.Server.Shutdown (nil after a clean shutdown); it may be called again,
-// also after ctx already stopped the server. A shutdown is never reported
-// through onError.
+// giving open scrapes up to 2 s, waits for the serving goroutine to end,
+// and returns the error of http.Server.Shutdown (nil after a clean
+// shutdown); it may be called again, also after ctx already stopped the
+// server. A shutdown is never reported through onError.
 // Errors: those of Server, with nothing bound; the error of net.Listen,
 // wrapped behind the step that failed. onError, when not nil, receives the
 // error Serve ends with when it is not http.ErrServerClosed, on the serving
 // goroutine.
-// Concurrency: stop may be called from any goroutine, any number of times.
-// Serve runs on a goroutine of its own, which ends when Serve returns: after
-// a shutdown, or on a failure of its own. A shutdown comes from stop, or
-// from the end of ctx, when context.AfterFunc runs one on another goroutine
-// that ends within the 2 s timeout. stop unregisters that trigger, so once
-// stop has returned nothing is left waiting on ctx.
+// Concurrency: stop may be called from any goroutine, any number of times,
+// but not from onError, which the serving goroutine calls and stop waits
+// for. Serve runs on a goroutine of its own, which RunServer owns: it ends
+// when Serve returns, after a shutdown or on a failure of its own (and then
+// after onError), and stop returns only once it has. A shutdown comes from
+// stop, or from the end of ctx, when context.AfterFunc runs one on another
+// goroutine that ends within the 2 s timeout. stop unregisters that
+// trigger, so once stop has returned nothing of the server is left running
+// or waiting on ctx.
 // Why stop does not wait for a shutdown that ctx already started: both wait
 // for the same listener and connections, and the earlier one polls for idle
 // connections at longer intervals, so waiting for it could only make stop
 // return later.
+// Why waiting for the serving goroutine costs stop nothing: Serve returns
+// as soon as a shutdown closes its listener, before the shutdown is done
+// waiting for the scrapes that are open.
 //
 // Time: O(n) | Space: O(n) to bind and launch, where n is len(cfg.Addr):
 // the cost of Server and of net.Listen, which resolves the host and binds;
@@ -573,7 +579,9 @@ func (m *Metrics) RunServer(ctx context.Context, cfg ServerConfig, onError func(
 	if err != nil {
 		return "", nil, fmt.Errorf("bind metrics endpoint: %w", err)
 	}
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && onError != nil {
 			onError(err)
 		}
@@ -586,7 +594,9 @@ func (m *Metrics) RunServer(ctx context.Context, cfg ServerConfig, onError func(
 	unwatch := context.AfterFunc(ctx, func() { _ = shutdown() })
 	stop := func() error {
 		unwatch()
-		return shutdown()
+		err := shutdown()
+		<-served
+		return err
 	}
 	return listener.Addr().String(), stop, nil
 }

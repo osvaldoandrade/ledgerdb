@@ -7,7 +7,8 @@
 // composition root translates between two copies of it.
 //
 // Invariants: it reads the plan and nothing else; the query is never run,
-// and the sidecar is neither created nor written (the port guarantees it).
+// nor is anything behind its first statement, and the sidecar is neither
+// created nor written (the port guarantees it).
 // Errors: those of ExplainService.Explain, the Explainer's among them.
 // Concurrency: an ExplainService holds only its port; it is safe for
 // concurrent use when the port is.
@@ -42,9 +43,11 @@ type Explainer interface {
 	// ExplainQueryPlan returns the plan SQLite chooses for query on the
 	// sidecar at dbPath, in the order SQLite gives its steps, nil for a plan
 	// without steps. It runs nothing but the explanation, creates no file
-	// and writes none. Errors: domain.ErrInvalidSQL, wrapped, when SQLite
-	// rejects the query or the query holds more than one statement; any
-	// other error when the sidecar cannot be read.
+	// and writes none: a query that holds more than one statement is
+	// refused before the sidecar is opened, since SQLite would explain the
+	// first and run the others. Errors: domain.ErrInvalidSQL, wrapped, when
+	// SQLite rejects the query or the query holds more than one statement;
+	// any other error when the sidecar cannot be read.
 	ExplainQueryPlan(ctx context.Context, dbPath, query string) ([]PlanRow, error)
 }
 

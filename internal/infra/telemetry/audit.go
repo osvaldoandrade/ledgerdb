@@ -21,8 +21,10 @@ const auditActor = "index-watch"
 
 // AuditRecord is the JSON Lines envelope emitted for every applied tx when
 // --audit-log is set. Records are emitted only after the SQLite transaction
-// that applied the tx committed, so the log never lists rolled-back work.
-// Fields are kept short to keep the file compact.
+// that applied the tx committed, so the log never lists rolled-back work;
+// it may lack applied work, since a record is written once and after the
+// commit (see AuditLogger for what a crash loses). Fields are kept short to
+// keep the file compact.
 //
 // Invariants: the keys, their order and the form of "ts" are what consumers
 // parse; the characterization tests pin a record byte for byte.
@@ -48,6 +50,20 @@ type AuditRecord struct {
 // written. When the destination was left inside a record, the next batch
 // starts with a newline, so every record after a failure is a line of its
 // own.
+// What a crash loses: the log is written at most once and never ahead of
+// the sidecar. A record exists only in the buffer from the commit of its
+// transaction until the next flush, so a process that ends without Close
+// (a crash, a kill) loses the records of the transactions committed since
+// the last flush: at most one flush interval of them, one second by
+// default, or 4096 bytes, whichever comes first. Those transactions stay
+// applied, and no later sync writes their records, because the sidecar
+// already holds them. What was flushed is in the hands of the operating
+// system, not on the device: neither a flush nor Close asks for the file to
+// be synced, so a crash of the machine, or a power loss, can also take
+// records that were flushed but not yet written back, with whatever a
+// truncated last line leaves. A reader that needs every applied transaction
+// reads the sidecar or the ledger; the log tells what a watch applied while
+// it ran, as far as it got to say it.
 // Concurrency: safe for concurrent use. mu guards the buffered writer and the
 // destination, so the sync loop, the flusher and any caller of Flush or
 // Close may run at once and every record still reaches the destination whole
@@ -281,7 +297,9 @@ func (a *AuditLogger) drop() {
 // Guarantees: every record written before the call reaches the destination
 // unless the destination fails; a file is closed on every path; the stream
 // of "-" is never closed. Close never panics, and never blocks on a flusher
-// that already ended with its context, however often it is called.
+// that already ended with its context, however often it is called. The file
+// is closed, not synced: its last records are then the operating system's
+// to write back (see AuditLogger).
 // Errors: for a file, the errors of the flush and of the close joined
 // (errors.Join), so errors.Is matches each and a single one reads as
 // itself; a second Close of a file therefore returns "close <path>: file

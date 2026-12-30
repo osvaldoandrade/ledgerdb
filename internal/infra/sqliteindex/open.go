@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	_ "modernc.org/sqlite"
 )
 
@@ -27,12 +29,18 @@ const busyTimeout = 5 * time.Second
 // leave a large -wal file behind.
 const walSizeLimit = 64 << 20
 
-// OpenOptions are the connection settings a caller may choose.
+// OpenOptions are what a caller may choose of a Store: its connection
+// settings and its clock.
 type OpenOptions struct {
 	// Fast trades durability of the last transactions on power loss for
 	// speed (synchronous=NORMAL, larger cache). The default is
 	// synchronous=FULL. Both modes use WAL, so the database never corrupts.
 	Fast bool
+	// Clock gives the time a duplicate key of a unique spec is stamped with
+	// when a sync first sees it colliding (ledger_index_violations
+	// .detected_at, in Unix nanoseconds). A composition root passes the wall
+	// clock of its process; nil is that clock too (platform.RealClock).
+	Clock chain.Clock
 }
 
 // Open opens the sidecar at path with the default, durable settings; see
@@ -89,7 +97,10 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*Store
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	store := &Store{db: db}
+	store := &Store{db: db, clock: opts.Clock}
+	if store.clock == nil {
+		store.clock = platform.RealClock{}
+	}
 	current, err := store.schemaCurrent(ctx)
 	if err == nil && !current {
 		err = store.migrateSchema(ctx)
@@ -160,8 +171,11 @@ func dataSourceName(path string, opts OpenOptions) (string, error) {
 // Requires: path is not blank; each caller refuses a blank one in its own
 // words.
 // Guarantees: a missing file is never created, not even when it disappears
-// after the caller checked it (mode=rw); with queryOnly no statement writes.
-// Nothing is opened before the first query.
+// after the caller checked it (mode=rw); with queryOnly a statement that
+// writes is refused, as long as none switches it off: query_only is a
+// PRAGMA, so a caller that runs a text it did not write lets it hold one
+// statement only (ExplainQueryPlan). Nothing is opened before the first
+// query.
 // Errors: those of filepath.Abs (the working directory cannot be read) and
 // of sql.Open, bare: each caller names the step.
 // Concurrency: safe from any goroutine; each call opens a handle of its own,
@@ -170,7 +184,8 @@ func dataSourceName(path string, opts OpenOptions) (string, error) {
 // level, so when it closes as the last one on a WAL database it checkpoints
 // and removes the -wal and -shm files it had to create. mode=ro leaves them
 // behind, possibly owned by another user (a root backup job), and the next
-// sync fails on them. query_only(1) refuses every write all the same.
+// sync fails on them. query_only(1) refuses the writes of the statements
+// these callers run all the same.
 // Why one connection: the pragmas of the open string apply to it, and the
 // caller's statements run on one session.
 //

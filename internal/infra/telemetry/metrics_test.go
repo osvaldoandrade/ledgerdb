@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -379,4 +380,35 @@ func TestSyncDurationBucketsReachMinutes(t *testing.T) {
 		return
 	}
 	t.Fatal("ledgerdb_index_sync_duration_seconds not registered")
+}
+
+// TestRunServerStopWaitsForTheServingGoroutine checks that RunServer owns
+// the goroutine it starts to the end: when stop returns, that goroutine has
+// ended, on every one of many servers. It is looked for among the stacks of
+// all goroutines, by the function RunServer starts it with. stop used to
+// return as soon as the listener was closed, with the goroutine still on
+// its way out of Serve: a watch that ended could leave it behind.
+func TestRunServerStopWaitsForTheServingGoroutine(t *testing.T) {
+	serving := func() bool {
+		stacks := make([]byte, 1<<20)
+		return strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "telemetry.(*Metrics).RunServer.func")
+	}
+	if serving() {
+		t.Fatal("a goroutine of RunServer runs before the test starts one")
+	}
+	for round := range 200 {
+		_, stop, err := NewMetrics().RunServer(context.Background(), ServerConfig{Addr: "127.0.0.1:0"}, nil)
+		if err != nil {
+			t.Fatalf("RunServer: %v", err)
+		}
+		if !serving() {
+			t.Fatalf("round %d: no goroutine of RunServer is found while the server runs: the test looks for the wrong function", round)
+		}
+		if err := stop(); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		if serving() {
+			t.Fatalf("round %d: stop returned while the goroutine that serves was still running", round)
+		}
+	}
 }

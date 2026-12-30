@@ -20,7 +20,10 @@ import (
 // watch merged did (see WatchResults).
 type IndexSyncResult struct {
 	// Reset reports that the sidecar was emptied and rebuilt because the
-	// commit it recorded left the history of main (amend mode).
+	// commit it recorded left the history of main: in amend mode with every
+	// write, in append mode when a history sync finds that Sync, or a write
+	// that syncs, replayed the local commits it had indexed on top of
+	// origin's.
 	Reset bool
 	// Fetched reports that the sync fetched origin first.
 	Fetched bool
@@ -68,6 +71,8 @@ type IndexedDoc struct {
 // nothing left open. Of the calls that open the sidecar at the same time,
 // one handle becomes the client's and every other is closed before its call
 // returns: the client never holds, or leaves open, more than one.
+// The sidecar stamps what it records with the wall clock of the process,
+// the one the writes of every client take their timestamps from.
 // Errors: "ping sqlite: <cause>" for a ctx that has ended, and when the
 // sidecar does not answer, with the handle closed; those of opening the
 // sidecar (see sqliteindex.OpenWithOptions), among them the error of a ctx
@@ -95,7 +100,7 @@ func (c *Client) OpenIndex(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("ping sqlite: %w", err)
 	}
-	store, err := sqliteindex.OpenWithOptions(ctx, c.cfg.Index.DBPath, sqliteindex.OpenOptions{Fast: c.cfg.Index.Fast})
+	store, err := sqliteindex.OpenWithOptions(ctx, c.cfg.Index.DBPath, sqliteindex.OpenOptions{Fast: c.cfg.Index.Fast, Clock: process().Codecs.Clock})
 	if err != nil {
 		return err
 	}
@@ -405,8 +410,16 @@ func (c *Client) GetIndexedInto(ctx context.Context, collection, docID string, t
 
 // SyncIndex runs a single index sync.
 //
+// Guarantees: a history sync (IndexModeHistory) whose indexed commit left
+// the history of main because Sync, or a write that syncs, replayed it on
+// top of origin's rebuilds the sidecar from main and says so
+// (IndexSyncResult.Reset), instead of failing from then on.
 // Errors: those of indexSyncService; those of the sync (see
-// indexapp.SyncService.Sync), with a zero result.
+// indexapp.SyncService.Sync), with a zero result. Among them, with no
+// sentinel of this package to match, "last indexed commit not found in
+// repo": the repository no longer holds the commit a history sidecar was
+// built from (another repository's sidecar, a history rewritten and pruned
+// away); the way out is a new sidecar file.
 // Concurrency: safe from any goroutine; the sidecar runs one call at a
 // time on its single connection, so concurrent syncs take turns.
 //
@@ -437,6 +450,12 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 // mode every commit is a root, so the commit the sidecar recorded leaves
 // the history of main, and the sync must rebuild the sidecar instead of
 // failing.
+// Why ResetReplayed is always set: the client's own Sync replays local
+// commits on top of origin's, also in append mode, and a history sidecar
+// that had indexed one of them would otherwise fail every sync after it:
+// the SDK has no call that rebuilds a sidecar. The sync rebuilds only while
+// the repository still holds the commit that left main; one that is gone
+// stays an error.
 // Why the options are not validated: New already made BatchCommits at
 // least one, the only rule indexapp.SyncOptions.Validate has.
 func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions, error) {
@@ -451,10 +470,11 @@ func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions
 		return nil, indexapp.SyncOptions{}, err
 	}
 	return c.repo.IndexSyncService(store, nil), indexapp.SyncOptions{
-		Fetch:        c.cfg.Index.Fetch,
-		AllowReset:   indexapp.ResetAllowed(c.historyMode),
-		BatchCommits: c.cfg.Index.BatchCommits,
-		Mode:         mode,
+		Fetch:         c.cfg.Index.Fetch,
+		AllowReset:    indexapp.ResetAllowed(c.historyMode),
+		ResetReplayed: true,
+		BatchCommits:  c.cfg.Index.BatchCommits,
+		Mode:          mode,
 	}, nil
 }
 

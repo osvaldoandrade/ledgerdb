@@ -11,7 +11,9 @@ var (
 	// ErrCommitNotFound: the commit the sidecar recorded is no longer in the
 	// history of main (the history was rewritten, or the sidecar belongs to
 	// another repository). The commit source returns it, wrapped or not; a
-	// sync with SyncOptions.AllowReset rebuilds the sidecar instead.
+	// sync with SyncOptions.AllowReset rebuilds the sidecar instead, and so
+	// does one with SyncOptions.ResetReplayed while the repository still
+	// holds the commit.
 	ErrCommitNotFound = errors.New("last indexed commit not found in repo")
 	// ErrMergeCommitUnsupported: a history sync met a commit with more than
 	// one parent, which it cannot replay. The commit source returns it.

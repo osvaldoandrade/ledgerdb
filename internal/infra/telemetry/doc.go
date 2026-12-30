@@ -22,7 +22,9 @@
 // not valid UTF-8, on which client_golang panicked, is made valid); the
 // loopback rule of the endpoint and its errors; the keys, order and
 // timestamp format of each audit line, and when the lines reach their
-// destination. The characterization tests of this package pin them, the
+// destination: buffered, flushed at an interval, never synced, so the log
+// is written at most once and a crash loses its last records (AuditLogger
+// says which). The characterization tests of this package pin them, the
 // differential tests compare the endpoint with client_golang (a test
 // dependency only), and the dashboard test keeps
 // dashboards/grafana/ledgerdb-watch.json in step with the metrics.
@@ -42,7 +44,8 @@
 // guard the state they share with a mutex, and a scrape encodes a copy of
 // the series without holding it. Every goroutine has an owner and
 // an end: RunServer serves on one goroutine until its stop function or the
-// end of its context shuts the server down, and stop leaves nothing waiting
-// on the context; the flusher that AuditLogger.Start launches ends with its
-// context or with Close, which waits for it.
+// end of its context shuts the server down, and stop waits for that
+// goroutine and leaves nothing waiting on the context; the flusher that
+// AuditLogger.Start launches ends with its context or with Close, which
+// waits for it.
 package telemetry

@@ -207,12 +207,17 @@ func TestExplainQueryPlanLeavesNoWALFilesBehind(t *testing.T) {
 	}
 }
 
-// TestExplainQueryPlanWritesNothing checks that the query-only connection
-// refuses the writes a second statement would make (SQLite runs the
-// statements after the first one it explains): the rows and the schema stay
-// as they were.
+// TestExplainQueryPlanWritesNothing checks that nothing after the first
+// statement of a query runs (SQLite would explain the first and run the
+// others): the rows and the schema stay as they were, and no file appears
+// next to the sidecar. The query-only connection alone refused the first
+// three; the next two got past it, as a reviewer showed: a PRAGMA switched
+// query_only off for the DELETE after it, and an ATTACH created a database
+// and a table in it. A statement that is explained alone is not run either,
+// an ATTACH included.
 func TestExplainQueryPlanWritesNothing(t *testing.T) {
 	path := explainTestDB(t)
+	dir := filepath.Dir(path)
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -221,9 +226,21 @@ func TestExplainQueryPlanWritesNothing(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO tasks VALUES ('a', 'open')`); err != nil {
 		t.Fatal(err)
 	}
-	for _, query := range []string{"SELECT 1; DELETE FROM tasks", "SELECT 1; CREATE TABLE x (a)", "SELECT 1; DROP TABLE tasks"} {
-		if plan, err := (Sidecar{}).ExplainQueryPlan(context.Background(), path, query); err == nil {
-			t.Errorf("%q: plan %+v, want an error", query, plan)
+	other := "'" + filepath.ToSlash(filepath.Join(dir, "other.db")) + "'"
+	for _, query := range []string{
+		"SELECT 1; DELETE FROM tasks", "SELECT 1; CREATE TABLE x (a)", "SELECT 1; DROP TABLE tasks",
+		"SELECT 1; PRAGMA query_only = 0; DELETE FROM tasks",
+		"SELECT 1; ATTACH DATABASE " + other + " AS o; CREATE TABLE o.x (a)",
+		"SELECT 1; ATTACH DATABASE " + other + " AS o",
+	} {
+		plan, err := (Sidecar{}).ExplainQueryPlan(context.Background(), path, query)
+		if plan != nil || !errors.Is(err, domain.ErrInvalidSQL) || err.Error() != "invalid SQL: explain takes one statement, and the query has more" {
+			t.Errorf("%q: plan %+v, error %v; want the refusal of a second statement", query, plan, err)
+		}
+	}
+	for _, query := range []string{"ATTACH DATABASE " + other + " AS o", "DELETE FROM tasks", "PRAGMA query_only = 0", "DROP TABLE tasks"} {
+		if _, err := (Sidecar{}).ExplainQueryPlan(context.Background(), path, query); err != nil {
+			t.Errorf("%q, explained alone: %v", query, err)
 		}
 	}
 	var tables []string
@@ -242,5 +259,127 @@ func TestExplainQueryPlanWritesNothing(t *testing.T) {
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM tasks`).Scan(&count); err != nil || count != 1 || !slices.Equal(tables, []string{"tasks"}) {
 		t.Fatalf("after explain: tables %v, %d row(s) in tasks (%v); want tasks with its row", tables, count, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "other.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("explain created the database a second statement attached (stat error %v)", err)
+	}
+}
+
+// TestHasSecondStatement checks the scan that refuses a query before it
+// runs, on the rules of SQLite's tokenizer it follows: a semicolon inside a
+// string, a quoted name or a comment ends nothing; trailing semicolons, white
+// space and comments are no second statement; a quote or a comment without
+// its end takes the rest; a NUL ends the text; the body of a CREATE TRIGGER
+// holds semicolons, and its statement ends with ";END;".
+func TestHasSecondStatement(t *testing.T) {
+	trigger := "CREATE TRIGGER tr AFTER INSERT ON tasks BEGIN DELETE FROM tasks; UPDATE tasks SET status = CASE WHEN 1 THEN 'x' END; END"
+	for query, want := range map[string]bool{
+		"":                                   false,
+		"SELECT 1":                           false,
+		"SELECT 1;":                          false,
+		"SELECT 1;;":                         false,
+		"SELECT 1; ; -- x":                   false,
+		"SELECT 1; /* c */ ;\n\t":            false,
+		"SELECT 1; \v ":                      false,
+		"SELECT 1;\ufeff":                    false,
+		"SELECT 1;--":                        false,
+		"SELECT 1;/**/":                      false,
+		"SELECT 1 -- x; SELECT 2":            false,
+		"SELECT 1 /* ; SELECT 2 */":          false,
+		"SELECT 1 /* ; SELECT 2":             false,
+		"SELECT 1 /*/ ; SELECT 2":            false,
+		"SELECT ';' ; ":                      false,
+		"SELECT 'it''s; SELECT 2'":           false,
+		"SELECT 'open; SELECT 2":             false,
+		`SELECT "a;b" FROM tasks`:            false,
+		`SELECT "a"";b" FROM tasks`:          false,
+		"SELECT `a;b` FROM tasks":            false,
+		"SELECT [a;b] FROM tasks":            false,
+		"SELECT 1;\x00 SELECT 2":             false,
+		trigger:                              false,
+		trigger + ";":                        false,
+		trigger + " ; -- done":               false,
+		"create temp trigger" + trigger[14:]: false,
+		"CREATE TEMPORARY /* c */ TRIGGER" + trigger[14:] + ";": false,
+		"CREATE TRIGGER tr; DELETE FROM tasks":                  false, // SQLite refuses the first statement and runs nothing
+
+		"SELECT 1; SELECT 2":         true,
+		"SELECT 1;SELECT 2":          true,
+		";SELECT 1":                  true,
+		" ; ; SELECT 1":              true,
+		"SELECT 1; garbage":          true,
+		"SELECT 1;\v":                true,
+		"SELECT 1;/*":                true,
+		"SELECT 1;/":                 true,
+		"SELECT 1;-":                 true,
+		"SELECT 1 -- x\n; SELECT 2":  true,
+		"SELECT 1 /* c */; SELECT 2": true,
+		"SELECT ';'; SELECT 2":       true,
+		"SELECT [a]]; SELECT 2":      true,
+		"SELECT 1; PRAGMA query_only = 0; DELETE FROM tasks":       true,
+		"SELECT 1; ATTACH DATABASE 'x.db' AS o":                    true,
+		trigger + "; DELETE FROM tasks":                            true,
+		"CREATE TABLE trigger_log (a); DELETE FROM tasks; END":     true,
+		"CREATE INDEX i ON tasks (status); END; DELETE FROM tasks": true,
+		"SELECT 1 AS \"CREATE TRIGGER\"; DELETE FROM tasks; END":   true,
+		"CREATE TRIGGERS; DELETE FROM tasks":                       true,
+	} {
+		if got := hasSecondStatement(query); got != want {
+			t.Errorf("hasSecondStatement(%q) = %v, want %v", query, got, want)
+		}
+	}
+}
+
+// TestSQLiteRunsNothingTheScanLetsThrough holds the scan against SQLite
+// itself, on a connection that could write: every query the scan takes for
+// one statement although it holds a DELETE after a semicolon is explained
+// there, and the row must survive. Were SQLite to end a statement where the
+// scan does not, it would run the DELETE.
+func TestSQLiteRunsNothingTheScanLetsThrough(t *testing.T) {
+	path := explainTestDB(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`INSERT INTO tasks VALUES ('a', 'open')`); err != nil {
+		t.Fatal(err)
+	}
+	const wipe = "; DELETE FROM tasks"
+	for _, query := range []string{
+		"SELECT '" + wipe + "'",
+		"SELECT '" + wipe,
+		"SELECT 'a''" + wipe + "'",
+		`SELECT "` + wipe + `" FROM tasks`,
+		`SELECT "a""` + wipe + `" FROM tasks`,
+		"SELECT `" + wipe + "` FROM tasks",
+		"SELECT [" + wipe + "] FROM tasks",
+		"SELECT 1 --" + wipe,
+		"SELECT 1 /*" + wipe + " */",
+		"SELECT 1 /*" + wipe,
+		"SELECT 1 /*/" + wipe,
+		"SELECT 1\x00" + wipe,
+		"SELECT x'" + wipe + "'",
+		"CREATE TRIGGER tr AFTER INSERT ON tasks BEGIN SELECT 1" + wipe + "; END",
+		"CREATE TEMP TRIGGER tr AFTER INSERT ON tasks BEGIN SELECT 1" + wipe + "; END;",
+		"CREATE TRIGGER tr" + wipe,
+		"CREATE TRIGGER tr AFTER INSERT ON tasks BEGIN SELECT 1; END /* c */" + wipe[1:],
+		"CREATE TEMP TEMP TRIGGER tr" + wipe,
+		"CREATE TRIGGER tr AFTER INSERT ON tasks BEGIN SELECT 1; ENDS" + wipe,
+		"CREATE TRIGGER tr AFTER INSERT ON tasks BEGIN SELECT 1; \"END\"" + wipe,
+	} {
+		if hasSecondStatement(query) {
+			t.Errorf("the scan refuses %q, which this test means to run", query)
+			continue
+		}
+		if rows, err := db.Query("EXPLAIN QUERY PLAN " + query); err == nil {
+			for rows.Next() {
+			}
+			_ = rows.Close()
+		}
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM tasks`).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("%q: SQLite ran the DELETE the scan took for part of the first statement (%d rows, %v)", query, count, err)
+		}
 	}
 }
