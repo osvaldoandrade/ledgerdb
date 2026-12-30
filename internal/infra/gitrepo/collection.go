@@ -51,9 +51,11 @@ const (
 // with its own time).
 // Durability (Runtime.persistConfig; the empty level is full), for the call
 // as a whole, whether it changes one file, both, or removes the list:
-//   - full: once WriteSchema returns nil the collection survives a power
-//     loss: its files, the removal of the list, and the directories it had
-//     to create. It costs one flush of the device, not one for each file.
+//   - full: once WriteSchema returns nil what it changed survives a power
+//     loss: the files it wrote, the removal of the list, and the
+//     directories it had to create. It costs one flush of the device, not
+//     one for each file. A file it found holding its bytes was not written,
+//     and is as durable as the write that put them there.
 //   - ordered: a power loss leaves each file old or new, never empty or
 //     torn, and may lose the write. No device flush.
 //   - relaxed: nothing is flushed.
@@ -95,21 +97,7 @@ func (s *Store) WriteSchema(ctx context.Context, collection string, schema []byt
 		}
 		files[1], texts[1] = platform.Overwrite{Path: files[1].Path, Data: append(payload, '\n'), Perm: 0o644}, "write indexes"
 	}
-	persist := s.rt.persistConfig(durability)
-	if flush := persist.Dir; flush != nil && len(entered) > 0 {
-		// The directories created above are entries of their parents: they
-		// are written out before the device is flushed, or the files would
-		// be durable in a directory that is not.
-		writeout := s.rt.durability.Dir
-		persist.Dir = func(dir string) error {
-			for _, parent := range entered {
-				if err := writeout(parent); err != nil {
-					return err
-				}
-			}
-			return flush(dir)
-		}
-	}
+	persist := s.rt.persistEntered(s.rt.persistConfig(durability), entered)
 	if failed, err := platform.OverwriteFilesAtomic(files, persist); err != nil {
 		return fmt.Errorf("%s: %w", texts[failed], err)
 	}
@@ -192,7 +180,11 @@ var policyWriteVerbs = [...]string{
 //     the device is flushed once, through the directory, after it
 //     (Runtime.persistConfig). One flush of the device, as at the other
 //     levels, where it is the file that is flushed and the rename that is
-//     not.
+//     not. A directory this call had to create survives with it: the
+//     directories that got it as a new entry are written out before that
+//     flush (Runtime.persistEntered), as WriteSchema does for its own.
+//     `collection apply` writes the schema first, so the policy finds the
+//     directory there and pays nothing for this.
 //   - ordered and relaxed: the file is flushed to the device before the
 //     rename and the directory is not (Runtime.persistFile): after a power
 //     loss policy.json is the old policy or the new one, whole.
@@ -217,7 +209,8 @@ func (s *Store) WriteCollectionPolicy(ctx context.Context, collection string, po
 	}
 	durability := s.options.Durability
 	dir := filepath.Join(s.repoPath, collectionsDir, collection)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	entered, err := makeCollectionDir(dir)
+	if err != nil {
 		return fmt.Errorf("create collection dir: %w", err)
 	}
 	payload, err := json.MarshalIndent(policy, "", "  ")
@@ -226,7 +219,7 @@ func (s *Store) WriteCollectionPolicy(ctx context.Context, collection string, po
 	}
 	persist := s.rt.persistFile(false)
 	if durability == domain.DurabilityFull {
-		persist = s.rt.persistConfig(durability)
+		persist = s.rt.persistEntered(s.rt.persistConfig(durability), entered)
 	}
 	step, err := platform.WriteFileAtomic(filepath.Join(dir, collectionPolicyFile), ".policy-*.json", append(payload, '\n'), 0o600, persist)
 	if err != nil {

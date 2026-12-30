@@ -20,9 +20,10 @@ const migrationsDir = "migrations"
 // value lists the migrations of the working directory, since an empty
 // RepoPath names it.
 //
-// None of its methods consults ctx: each one is a short system call or two on
-// a small file, and the migration use case notices cancellation in the
-// collection applier and the manifest store, not here.
+// Contexts: List and Read honour theirs before they touch the file system:
+// the migration use case lists the directory once and reads one file for
+// each migration it applies, so an apply whose context ends stops between
+// two files; WithSchemaFile writes nothing with a context that has ended.
 // Concurrency: RepoPath is set before the value is used and never changes,
 // so one value may serve any number of goroutines.
 type MigrationFiles struct {
@@ -37,15 +38,18 @@ type MigrationFiles struct {
 // paths: the use case joins a name to dir only for the files that are
 // migrations.
 //
-// Errors: the error of os.ReadDir, unwrapped (also when migrations is a file:
-// it cannot be listed); the use case says it was reading the migrations
-// directory.
+// Errors: ctx.Err(), as it is, once ctx has ended, with nothing read; the
+// error of os.ReadDir, unwrapped (also when migrations is a file: it cannot
+// be listed); the use case says it was reading the migrations directory.
 // Concurrency: safe from any goroutine; it only reads the directory.
 //
 // Time: O(n·log n) | Space: O(n), where n is the number of entries of the
 // directory.
-func (f MigrationFiles) List(_ context.Context) (string, []string, error) {
+func (f MigrationFiles) List(ctx context.Context) (string, []string, error) {
 	dir := filepath.Join(f.RepoPath, migrationsDir)
+	if err := ctx.Err(); err != nil {
+		return dir, nil, err
+	}
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return dir, nil, nil
@@ -64,13 +68,16 @@ func (f MigrationFiles) List(_ context.Context) (string, []string, error) {
 
 // Read returns the content of the migration file at path, byte for byte.
 //
-// Errors: the error of os.ReadFile, unwrapped (a file removed since it was
-// listed reads as fs.ErrNotExist); the use case says it was reading a
-// migration.
+// Errors: ctx.Err(), as it is, once ctx has ended, with nothing read; the
+// error of os.ReadFile, unwrapped (a file removed since it was listed reads
+// as fs.ErrNotExist); the use case says it was reading a migration.
 // Concurrency: safe from any goroutine.
 //
 // Time: O(b) | Space: O(b), where b is the size of the file.
-func (MigrationFiles) Read(_ context.Context, path string) ([]byte, error) {
+func (MigrationFiles) Read(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return os.ReadFile(path)
 }
 
@@ -84,14 +91,18 @@ func (MigrationFiles) Read(_ context.Context, path string) ([]byte, error) {
 // Requires: use is done with the path when it returns.
 // Guarantees: use sees schema byte for byte; it is not called when the file
 // cannot be written; no file is left behind, unless removing it fails.
-// Errors: use's error as it is. Other errors name the failed step (creating,
-// writing or closing the file) and wrap the operating system's error. A
-// failure to remove the file is ignored.
+// Errors: ctx.Err(), as it is, once ctx has ended, before the file is
+// created; use's error as it is. Other errors name the failed step
+// (creating, writing or closing the file) and wrap the operating system's
+// error. A failure to remove the file is ignored.
 // Concurrency: safe from any goroutine; every call has a file of its own.
 //
 // Time: O(b) | Space: O(1), where b is the size of schema, plus what use
 // costs.
-func (MigrationFiles) WithSchemaFile(_ context.Context, schema []byte, use func(path string) error) error {
+func (MigrationFiles) WithSchemaFile(ctx context.Context, schema []byte, use func(path string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp("", "ledgerdb-migrate-*.json")
 	if err != nil {
 		return fmt.Errorf("create temp schema: %w", err)

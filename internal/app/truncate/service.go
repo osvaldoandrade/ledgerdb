@@ -233,13 +233,13 @@ func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs
 // transaction id, never both.
 //
 // Errors: ErrTruncateThresholdRequired for a blank value; ErrInvalidThreshold
-// wrapped with the quoted value, for a Unix time whose nanoseconds overflow
-// int64 (after year 2262) and for anything that is none of the three forms.
-// An integer that is zero or negative is not a Unix time and is read as the
-// other forms.
-// Pinned as is: a time before 1678 or after 2262 is not refused, and its
-// nanoseconds wrap around (time.Time.UnixNano): 3000-01-01 reads as a time
-// in 1830.
+// wrapped with the quoted value, for a time whose Unix nanoseconds do not
+// fit an int64, given as a Unix time or in a layout (after year 2262, or
+// before year 1678, which only a layout can name), and for anything that is
+// none of the three forms. An integer that is zero or negative is not a
+// Unix time and is read as the other forms.
+// Why a time out of range is refused: its nanoseconds would wrap around
+// (time.Time.UnixNano), and 3000-01-01 would cut the history in 1830.
 //
 // Time: O(n) | Space: O(n), where n is the length of before, which a layout
 // that does not match and the error copy.
@@ -256,9 +256,16 @@ func parseThreshold(before string) (int64, string, error) {
 		return nanos, "", nil
 	}
 	for _, layout := range thresholdLayouts {
-		if t, err := time.Parse(layout, before); err == nil {
-			return t.UnixNano(), "", nil
+		t, err := time.Parse(layout, before)
+		switch {
+		case err != nil:
+			continue
+		case t.After(time.Unix(0, math.MaxInt64)):
+			return 0, "", fmt.Errorf("%w: %q is out of range (after year 2262)", ErrInvalidThreshold, before)
+		case t.Before(time.Unix(0, math.MinInt64)):
+			return 0, "", fmt.Errorf("%w: %q is out of range (before year 1678)", ErrInvalidThreshold, before)
 		}
+		return t.UnixNano(), "", nil
 	}
 	if looksLikeULID(before) {
 		return 0, before, nil

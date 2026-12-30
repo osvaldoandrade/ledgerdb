@@ -2,7 +2,9 @@ package gitrepo
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // newBundleTestRepo creates a repository in a temporary directory, with a
@@ -89,6 +92,37 @@ func TestBundleRestoreRoundTrip(t *testing.T) {
 	head, err := os.ReadFile(filepath.Join(dst, "HEAD"))
 	if err != nil || strings.TrimSpace(string(head)) != "ref: refs/heads/main" {
 		t.Fatalf("HEAD = %q (%v)", head, err)
+	}
+}
+
+// TestBundleOfARepositoryWithoutCommitsIsRefused pins what a backup of a
+// repository nothing was written to meets: git makes no bundle of a
+// repository without refs, and Bundle returns git's refusal as the runner
+// words it, unchanged: "git bundle: exit status 128: " and git's own
+// sentence, with the exit of git in the chain. The CLI prints that text, so
+// it is pinned. Nothing is left where the bundle would be written.
+//
+// LedgerDB's part of the text is compared exactly: the label of the call,
+// and the exit status, which git gives every fatal error and os/exec words.
+// git's own sentence is not: the runner does not choose git's language, so
+// the test gives its git the C locale, in which git translates nothing, and
+// looks only for the two words that sentence has had in every release,
+// "empty bundle", behind git's "fatal: ".
+func TestBundleOfARepositoryWithoutCommitsIsRefused(t *testing.T) {
+	t.Parallel()
+	rt := requireGit(t)
+	gitSetenv(rt, "LC_ALL=C")
+	out := t.TempDir()
+	bundle := filepath.Join(out, "repo.bundle")
+	err := rt.NewStore(gittest.NewBareRepo(t), StoreOptions{}).Bundle(context.Background(), bundle)
+	const ours, gits = "git bundle: exit status 128: ", "fatal: "
+	var exit *exec.ExitError
+	if err == nil || !strings.HasPrefix(err.Error(), ours+gits) || !strings.Contains(err.Error(), "empty bundle") ||
+		!errors.As(err, &exit) || exit.ExitCode() != 128 {
+		t.Fatalf("Bundle of a repository without commits: %v; want %q, then git's refusal of an empty bundle, with git's exit in the chain", err, ours+gits)
+	}
+	if left, readErr := os.ReadDir(out); readErr != nil || len(left) != 0 {
+		t.Fatalf("the refused bundle left %v (%v) in its directory, want nothing", left, readErr)
 	}
 }
 

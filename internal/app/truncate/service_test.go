@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -216,6 +218,44 @@ func TestParseThresholdReadsIntegersByMagnitude(t *testing.T) {
 	for _, input := range []string{"0", "-5"} {
 		if _, _, err := parseThreshold(input); !errors.Is(err, ErrInvalidThreshold) {
 			t.Fatalf("%s: expected ErrInvalidThreshold, got %v", input, err)
+		}
+	}
+}
+
+// TestParseThresholdRefusesADateItsNanosecondsCannotHold checks the dates
+// at both ends of what a threshold in Unix nanoseconds holds (from
+// 1677-09-21T00:12:43.145224192Z to 2262-04-11T23:47:16.854775807Z): the
+// last instant on each side is read exactly, and the first one past it is
+// refused as an invalid threshold, in every layout, as an integer Unix time
+// after 2262 already was. A date out of range once wrapped around: a
+// truncate before 3000-01-01, which keeps nothing but the heads, was
+// planned as one before 1830, which drops nothing.
+func TestParseThresholdRefusesADateItsNanosecondsCannotHold(t *testing.T) {
+	for input, want := range map[string]int64{
+		"2262-04-11T23:47:16.854775807Z": math.MaxInt64,
+		"1677-09-21T00:12:43.145224192Z": math.MinInt64,
+		"2262-04-11":                     time.Date(2262, 4, 11, 0, 0, 0, 0, time.UTC).UnixNano(),
+		"1677-09-22":                     time.Date(1677, 9, 22, 0, 0, 0, 0, time.UTC).UnixNano(),
+		"2262-04-12T01:47:16+02:00":      time.Date(2262, 4, 11, 23, 47, 16, 0, time.UTC).UnixNano(),
+	} {
+		if got, txID, err := parseThreshold(input); err != nil || txID != "" || got != want {
+			t.Errorf("%s: %d, %q, %v; want %d", input, got, txID, err, want)
+		}
+	}
+	for input, when := range map[string]string{
+		"3000-01-01":                     "after year 2262",
+		"2262-04-12":                     "after year 2262",
+		"2262-04-11T23:47:16.854775808Z": "after year 2262",
+		"2262-04-11T23:47:17Z":           "after year 2262",
+		"9999-12-31T23:59:59Z":           "after year 2262",
+		"1677-09-21":                     "before year 1678",
+		"1677-09-21T00:12:43.145224191Z": "before year 1678",
+		"1677-09-21T00:12:43Z":           "before year 1678",
+		"0001-01-01":                     "before year 1678",
+	} {
+		got, txID, err := parseThreshold(input)
+		if want := fmt.Sprintf("invalid truncate threshold: %q is out of range (%s)", input, when); !errors.Is(err, ErrInvalidThreshold) || err.Error() != want || got != 0 || txID != "" {
+			t.Errorf("%s: %d, %q, %v; want %q", input, got, txID, err, want)
 		}
 	}
 }

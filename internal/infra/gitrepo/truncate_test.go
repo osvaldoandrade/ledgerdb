@@ -257,3 +257,68 @@ func TestTruncateRefusesAPlanComputedOnAnotherCommit(t *testing.T) {
 	}
 	gittest.EqualStrings(t, "files outside a repository after MainHead and Truncate", charListing(t, outside), nil)
 }
+
+// TestTruncateThatFailsLeavesNoBranch checks that a truncate that fails once
+// its safety branch exists takes that branch back: nothing of the attempt
+// stays in the repository but, when git got as far, a commit no ref names.
+// Each step after the safety branch fails here in turn, through the flush
+// it asks for: the plan commit that cannot be flushed, and the plan branch
+// whose lock cannot be ordered before its rename. The refs, and the files
+// of refs/ and logs/, are afterwards what they were, where every such
+// attempt once left a branch ledgerdb-backup-pretruncate-<utc> behind; and
+// the truncate, run again on a healthy runtime, records its plan.
+func TestTruncateThatFailsLeavesNoBranch(t *testing.T) {
+	t.Parallel()
+	failed := errors.New("flush failed")
+	for _, tc := range []struct {
+		name     string
+		breakOps func(ops *objstore.Ops)
+		want     string
+	}{
+		{"the plan commit cannot be flushed", func(ops *objstore.Ops) {
+			ops.External = func(string) error { return failed }
+		}, "sync plan commit: flush failed"},
+		{"the plan branch cannot be written", func(ops *objstore.Ops) {
+			barrier := ops.Barrier
+			ops.Barrier = func(path string) error {
+				if strings.Contains(path, "ledgerdb-truncated-") {
+					return failed
+				}
+				return barrier(path)
+			}
+		}, "write truncated ref: flush ref lock: flush failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			healthy := requireGit(t)
+			_, repo := charRepoWithDocs(t, healthy, "a")
+			refsOf := func() []string {
+				var kept []string
+				for _, name := range charListing(t, repo) {
+					if strings.HasPrefix(name, "refs/") || strings.HasPrefix(name, "logs/") {
+						kept = append(kept, name)
+					}
+				}
+				return kept
+			}
+			refs, files := charRefs(t, repo), refsOf()
+
+			broken := requireGit(t)
+			tc.breakOps(&broken.durability)
+			execution, err := broken.NewStore(repo, StoreOptions{}).Truncate(context.Background(), sampleTruncatePlan(), "")
+			if !errors.Is(err, failed) || err.Error() != tc.want || execution != (truncateapp.TruncateExecution{}) {
+				t.Fatalf("Truncate = %+v, %v; want no execution and %q", execution, err, tc.want)
+			}
+			gittest.EqualStrings(t, "refs after the truncate that failed", charRefs(t, repo), refs)
+			gittest.EqualStrings(t, "files of refs/ and logs/ after the truncate that failed", refsOf(), files)
+
+			execution, err = healthy.NewStore(repo, StoreOptions{}).Truncate(context.Background(), sampleTruncatePlan(), "")
+			if err != nil || !plumbing.IsHash(execution.PlanCommit) {
+				t.Fatalf("Truncate after the one that failed = %+v, %v", execution, err)
+			}
+			if got := len(charRefs(t, repo)); got != len(refs)+2 {
+				t.Fatalf("the truncate that followed left %d refs, want the two branches beside the %d there were", got, len(refs))
+			}
+		})
+	}
+}

@@ -473,6 +473,69 @@ func TestBackupOfARepositoryMigratedMeanwhileIsConsistent(t *testing.T) {
 	}
 }
 
+// listingFiles is the file side of a backup of a repository that another
+// process migrates while its files are copied: it runs migrate when the
+// first file of collections/ is listed, which is after db.yaml was read and
+// before migrations/ is listed.
+type listingFiles struct {
+	backupfile.Files
+	migrate func()
+}
+
+// RepoFiles copies the roots as backupfile.Files does, and runs migrate
+// once, at the first file of collections/.
+func (f listingFiles) RepoFiles(ctx context.Context, roots []string, name func(rel string) (string, error), room int64) ([]dr.ArchiveSource, error) {
+	migrated := false
+	return f.Files.RepoFiles(ctx, roots, func(rel string) (string, error) {
+		if !migrated && strings.HasPrefix(rel, "collections/") {
+			migrated = true
+			f.migrate()
+		}
+		return name(rel)
+	}, room)
+}
+
+// TestBackupOfARepositoryMigratedWhileItsFilesAreCopiedIsConsistent checks
+// the invariant of a backup for the one moment the test above cannot reach:
+// a migration applied while the repository files are copied, once the other
+// roots are being listed. db.yaml is read before they are, so the archive
+// holds the db.yaml of before, which does not name the migration; what the
+// later listing still caught of it (its migration file) is in the archive
+// as a migration that is pending, and is applied again on the restored
+// repository. The copy once listed every root before it read db.yaml: the
+// archive then named the migration in db.yaml and lacked the schema of its
+// collection, which a restored repository never applies again.
+func TestBackupOfARepositoryMigratedWhileItsFilesAreCopiedIsConsistent(t *testing.T) {
+	const applied = "version: 2\nname: test\nstream_layout: sharded\nhistory_mode: append\napplied_migrations: 0001_add_status,0002_invoices\n"
+	repoDir, before := backupfix.WriteRepoFixture(t)
+	migrated := false
+	files := listingFiles{Files: backupfile.Files{RepoPath: repoDir}, migrate: func() {
+		migrated = true
+		backupfix.WriteFile(t, filepath.Join(repoDir, "migrations", "0002_invoices.json"), `{"collection":"invoices","schema":{"type":"object"}}`)
+		backupfix.WriteFile(t, filepath.Join(repoDir, "collections", "invoices", "schema.json"), `{"type":"object"}`)
+		backupfix.WriteFile(t, filepath.Join(repoDir, "db.yaml"), applied)
+	}}
+	svc := dr.NewBackupService(repoDir, dr.BackupPorts{Bundler: &backupfix.Bundler{Payload: []byte("bundle")}, Files: files, Clock: fakes.Clock{At: backupfix.TestTime}}, buildinfo.ResolvedVersion())
+	out := filepath.Join(t.TempDir(), "b.tgz")
+	if _, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil || !migrated {
+		t.Fatalf("backup: %v (migration applied meanwhile: %v)", err, migrated)
+	}
+
+	archived := readTarball(t, out)
+	_, schema := archived["repo/collections/invoices/schema.json"]
+	_, migration := archived["repo/migrations/0002_invoices.json"]
+	if named := strings.Contains(string(archived["repo/db.yaml"]), "0002_invoices"); named && (!schema || !migration) {
+		t.Fatalf("db.yaml names a migration the archive lacks: schema %v, migration file %v", schema, migration)
+	}
+	// The archive holds every file as it was before the migration, db.yaml
+	// first of all.
+	for rel, content := range before {
+		if got := string(archived["repo/"+rel]); got != content {
+			t.Fatalf("repo/%s archived as %q, want %q", rel, got, content)
+		}
+	}
+}
+
 // TestBackupReadsTheRepositoryFilesBeforeTheBundle checks the order the
 // invariant above rests on: every repository file is read before the bundler
 // runs, so a file that changes or disappears while the repository is bundled

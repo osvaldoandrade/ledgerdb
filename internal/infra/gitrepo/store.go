@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -113,6 +114,12 @@ func (s *Store) Init(ctx context.Context) error {
 // Runtime.RestoreBundle share it, so that a restored repository is
 // configured as one `ledgerdb init` created.
 //
+// Guarantees: a call that fails leaves no repository it half configured:
+// the HEAD it wrote is removed again, and without HEAD the directory holds
+// no repository, to git as to LedgerDB. What stays (the directory, objects/
+// and refs/, a config file) is what a second init completes, once what
+// failed the first is out of the way. A HEAD that was there before the call
+// is never removed, whatever fails: it is another repository's.
 // Errors: ctx.Err() before anything is created;
 // git.ErrRepositoryAlreadyExists, wrapped, which callers match, when
 // repoPath already holds a repository. Other errors name the failed step
@@ -120,6 +127,9 @@ func (s *Store) Init(ctx context.Context) error {
 // Concurrency: takes no lock, since no other operation can use a repository
 // that does not exist yet; two inits of one path race in go-git, and one of
 // them reports the repository as existing.
+// Why the look at HEAD before anything is created: it is what tells a HEAD
+// of this call from one that was there, when go-git fails after it wrote
+// one; a failure cannot tell, since go-git also fails before it looks.
 //
 // Time: O(1) | Space: O(1): a fixed set of directories and files.
 func initRepo(ctx context.Context, repoPath string) error {
@@ -131,22 +141,40 @@ func initRepo(ctx context.Context, repoPath string) error {
 		return fmt.Errorf("create repo dir: %w", err)
 	}
 
-	repo, err := git.PlainInitWithOptions(repoPath, &git.PlainInitOptions{Bare: true})
+	head := filepath.Join(repoPath, "HEAD")
+	_, statErr := os.Lstat(head)
+	err := createRepo(repoPath)
+	// A HEAD that was not there is this call's; one that go-git reports as
+	// a repository (two inits at once) is the other call's.
+	if err != nil && errors.Is(statErr, fs.ErrNotExist) && !errors.Is(err, git.ErrRepositoryAlreadyExists) {
+		_ = platform.RemoveShared(head)
+	}
+	return err
+}
+
+// createRepo is the two steps of initRepo that write the repository: go-git
+// creates it, bare, with HEAD at refs/heads/main, and applyRepoDefaults
+// completes its configuration.
+//
+// Errors: see initRepo, which takes back what a failure here leaves.
+// Why HEAD is named to go-git, and not set after it: go-git points the HEAD
+// of a new repository at refs/heads/master, which LedgerDB never writes;
+// asked for main, it writes HEAD once, and no failure can leave it at a
+// branch that will never exist. `git clone`, `status` and the tools that
+// resolve HEAD then see the ledger.
+//
+// Time: O(1) | Space: O(1): a fixed set of directories and files.
+func createRepo(repoPath string) error {
+	repo, err := git.PlainInitWithOptions(repoPath, &git.PlainInitOptions{
+		Bare:        true,
+		InitOptions: git.InitOptions{DefaultBranch: plumbing.ReferenceName(mainRefName)},
+	})
 	if err != nil {
 		if errors.Is(err, git.ErrRepositoryAlreadyExists) {
 			return fmt.Errorf("repository already exists: %w", err)
 		}
 		return fmt.Errorf("init git repo: %w", err)
 	}
-
-	// go-git points a new bare repository's HEAD at refs/heads/master, which
-	// LedgerDB never writes. Point it at main so `git clone`, `status` and
-	// tools that resolve HEAD see the ledger.
-	head := plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.ReferenceName(mainRefName))
-	if err := repo.Storer.SetReference(head); err != nil {
-		return fmt.Errorf("set HEAD: %w", err)
-	}
-
 	return applyRepoDefaults(repo)
 }
 
@@ -209,9 +237,11 @@ func (s *Store) LoadManifest(ctx context.Context) (domain.Manifest, error) {
 // A db.yaml that already holds these bytes is not written at all,
 // at any durability, and keeps its modification time, which nothing reads.
 // Durability (Runtime.persistConfig; the empty level is full):
-//   - full: once WriteManifest returns nil the manifest survives a power
-//     loss; before that a power loss leaves the old one or the new one. It
-//     costs one flush of the device.
+//   - full: once WriteManifest returns nil the manifest it wrote survives a
+//     power loss; before that a power loss leaves the old one or the new
+//     one. It costs one flush of the device. A db.yaml it found holding
+//     these bytes was not written, and is as durable as the write that put
+//     them there.
 //   - ordered: a power loss leaves the old manifest or the new one, never
 //     an empty or a torn one, and may lose the write. No device flush.
 //   - relaxed: nothing is flushed; what a power loss leaves of the file is

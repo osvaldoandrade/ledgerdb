@@ -22,8 +22,11 @@
 // format, which every release must keep reading; an archive appears at its
 // path complete or not at all; a restore works in a scratch directory of its
 // own and touches its target only to publish a finished repository there,
-// and never deletes or replaces what was at the target before it began or
-// came to be there meanwhile. The characterization tests here and in
+// and never deletes or replaces what was at the target before it began, nor
+// what it finds there when it publishes. One window is left, which
+// Files.Publish states: between its look at a target that is a directory
+// and the renames into it, a file created there under a name of the
+// repository is replaced. The characterization tests here and in
 // internal/app/dr pin them.
 //
 // Flushes: the archive of a backup is flushed to the device before it takes
@@ -31,6 +34,10 @@
 // restore writes is not flushed here: a restore that returns has renamed a
 // whole repository into place, and a power loss soon after may still lose
 // it, as it may lose a clone.
+//
+// Contexts: the methods that work through files honour theirs between two
+// of them (RepoFiles, WriteArchive, Extract, Install); the ones that are a
+// few system calls take none (Abs, Scratch, Target, Publish).
 //
 // Concurrency: Files holds nothing that changes, so one value may serve any
 // number of backups and restores at once, as long as they do not share an

@@ -1066,7 +1066,23 @@ func TestCharBackupPortFailures(t *testing.T) {
 		err := backupfix.FailedBackup(t, ctx, dr.BackupOptions{}, func(repoDir, _ string) *dr.BackupService {
 			return newBackupService(repoDir, &backupfix.Bundler{Payload: []byte(backupfix.BundlePayload)}, nil, clock)
 		})
-		// The fakes ignore the context: the copy into the archive stops.
+		// The fakes ignore the context: the copy of the repository files
+		// stops, before its first file.
+		backupfix.AssertErr(t, err, "context canceled", context.Canceled)
+	})
+
+	t.Run("context is canceled while the repository is bundled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		bundler := &backupfix.Bundler{Stage: func(bundlePath string) error {
+			cancel()
+			return os.WriteFile(bundlePath, []byte(backupfix.BundlePayload), 0o644)
+		}}
+		err := backupfix.FailedBackup(t, ctx, dr.BackupOptions{}, func(repoDir, _ string) *dr.BackupService {
+			return newBackupService(repoDir, bundler, nil, clock)
+		})
+		// The repository files are copied by then: the copy into the archive
+		// stops.
 		backupfix.AssertErr(t, err, "archive repo.bundle: context canceled", context.Canceled)
 	})
 }

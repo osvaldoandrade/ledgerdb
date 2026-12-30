@@ -3,13 +3,10 @@ package backupfile
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 )
 
 // Files implements dr.BackupFiles and dr.RestoreFiles on the local file
@@ -71,9 +68,9 @@ func (Files) Abs(path string) (string, error) {
 // that cannot be written, or a file where a directory was expected. Nothing
 // is created then. remove ignores errors, so what it cannot delete stays
 // behind.
-// Concurrency: safe; every call gets a directory of its own. ctx is not
-// consulted: creating one directory is not worth cancelling, and a canceled
-// operation stops in its next copy.
+// Concurrency: safe; every call gets a directory of its own.
+// Why no context: creating one directory is not worth cancelling, and a
+// canceled operation stops at the next file it works through.
 // Why the walk upwards only for a directory that does not exist: a backup
 // creates the directories of its output, and a restore those of its target,
 // only once the work is done; until then the nearest directory that exists
@@ -82,7 +79,7 @@ func (Files) Abs(path string) (string, error) {
 // Time: O(k) | Space: O(1), where k is the number of directories above near
 // that do not exist (none: one system call). remove: O(n) | O(1), where n is
 // the number of entries under the directory when it runs.
-func (Files) Scratch(_ context.Context, near, prefix string) (string, func(), error) {
+func (Files) Scratch(near, prefix string) (string, func(), error) {
 	dir, err := os.MkdirTemp(near, prefix)
 	for near != "" && errors.Is(err, fs.ErrNotExist) {
 		parent := filepath.Dir(near)
@@ -121,16 +118,4 @@ func (c *contextReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return c.r.Read(p)
-}
-
-// invalidf returns dr.ErrInvalidBackup wrapped with the formatted reason, the
-// form every error of the use cases about a bad archive takes:
-// "invalid backup archive: <reason>", which errors.Is matches. The reason is
-// text, so a cause formatted into it is not in the chain.
-//
-// Concurrency: pure; safe from any goroutine.
-//
-// Time: O(n) | Space: O(n), where n is the length of the message.
-func invalidf(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", dr.ErrInvalidBackup, fmt.Sprintf(format, args...))
 }

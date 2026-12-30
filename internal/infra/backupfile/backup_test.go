@@ -377,10 +377,24 @@ func TestRepoFilesReportsAFileItCannotRead(t *testing.T) {
 		t.Fatalf("RepoFiles with an unreadable file = %v", err)
 	}
 
-	// The listing fails first: the dangling link is met after db.yaml, and
-	// reported before db.yaml is opened.
+	// A root is read before the next one is listed: db.yaml, the first root,
+	// still fails the call, although a root after it cannot even be listed.
 	link := filepath.Join(repoDir, "migrations", "0009_gone.json")
 	if err := os.Symlink(filepath.Join(repoDir, "missing"), link); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Files{RepoPath: repoDir}.RepoFiles(context.Background(), roots, name, 1<<20)
+	if !errors.As(err, &pathErr) || pathErr.Op != "open" || err.Error() != "open "+locked+": "+pathErr.Error() {
+		t.Fatalf("RepoFiles with an unreadable first root and a dangling link in a later one = %v", err)
+	}
+
+	// Within a root the listing fails first: with db.yaml readable again,
+	// the dangling link is met after the unreadable migration, and reported
+	// before that file is opened.
+	if err := os.Chmod(locked, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(repoDir, "migrations", "0001_add_status.json"), 0o000); err != nil {
 		t.Fatal(err)
 	}
 	_, err = Files{RepoPath: repoDir}.RepoFiles(context.Background(), roots, name, 1<<20)
@@ -388,6 +402,123 @@ func TestRepoFilesReportsAFileItCannotRead(t *testing.T) {
 		t.Fatalf("RepoFiles with a dangling link = %v", err)
 	}
 }
+
+// TestRepoFilesReadsARootBeforeItListsTheNext proves the order a backup's
+// consistency rests on: db.yaml, the first root, is read before the other
+// roots are listed, so a migration it names as applied has its files in the
+// listings that follow. A migration is applied here at the worst moment,
+// when the listing of collections/ has begun: as `migrate apply` does it,
+// the files of the collection first and its name in db.yaml last. The copy
+// then holds the db.yaml of before, which does not name it; listing every
+// root before reading any, as the copy once did, gave a db.yaml that names
+// the migration beside a listing of collections/ without its schema, which
+// a restored repository never applies again.
+func TestRepoFilesReadsARootBeforeItListsTheNext(t *testing.T) {
+	repoDir, fixture := backupfix.WriteRepoFixture(t)
+	const applied = "version: 2\nname: test\napplied_migrations: 0001_add_status,0002_invoices\n"
+	migrated := false
+	name := func(rel string) (string, error) {
+		if !migrated && strings.HasPrefix(rel, "collections/") {
+			migrated = true
+			backupfix.WriteFile(t, filepath.Join(repoDir, "migrations", "0002_invoices.json"), `{"collection":"invoices","schema":{"type":"object"}}`)
+			backupfix.WriteFile(t, filepath.Join(repoDir, "collections", "invoices", "schema.json"), `{"type":"object"}`)
+			backupfix.WriteFile(t, filepath.Join(repoDir, "db.yaml"), applied)
+		}
+		return "repo/" + rel, nil
+	}
+	sources, err := Files{RepoPath: repoDir}.RepoFiles(context.Background(), []string{"db.yaml", "collections", "migrations"}, name, 1<<20)
+	if err != nil || !migrated {
+		t.Fatalf("RepoFiles: %v (migration applied meanwhile: %v)", err, migrated)
+	}
+	held := map[string]string{}
+	for _, source := range sources {
+		held[source.Name] = string(source.Data)
+	}
+	if got := held["repo/db.yaml"]; got != fixture["db.yaml"] {
+		t.Fatalf("the copy of db.yaml is %q, want the one read before the other roots were listed, %q", got, fixture["db.yaml"])
+	}
+	// The invariant itself, whatever the copy of db.yaml is: a migration it
+	// names has its migration file and the schema of its collection.
+	if strings.Contains(held["repo/db.yaml"], "0002_invoices") {
+		for _, needed := range []string{"repo/migrations/0002_invoices.json", "repo/collections/invoices/schema.json"} {
+			if _, ok := held[needed]; !ok {
+				t.Fatalf("the copy of db.yaml names 0002_invoices, and the copy lacks %s", needed)
+			}
+		}
+	}
+}
+
+// TestRepoFilesStopsWhenItsContextEnds checks that the copy honours its
+// context between two files: with a context that has ended it reads nothing
+// and fails with the context's error itself, and one that ends while the
+// files are read stops the copy at the next file.
+func TestRepoFilesStopsWhenItsContextEnds(t *testing.T) {
+	repoDir, _ := backupfix.WriteRepoFixture(t)
+	roots := []string{"db.yaml", "collections", "migrations"}
+	name := func(rel string) (string, error) { return "repo/" + rel, nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if sources, err := (Files{RepoPath: repoDir}).RepoFiles(ctx, roots, name, 1<<20); err != context.Canceled || sources != nil {
+		t.Fatalf("RepoFiles with a canceled context = %+v, %v; want no source and context.Canceled itself", sources, err)
+	}
+
+	// The context ends once db.yaml is read, while collections/ is listed:
+	// no file of that root is read after it.
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	listed := 0
+	sources, err := Files{RepoPath: repoDir}.RepoFiles(ctx, roots, func(rel string) (string, error) {
+		listed++
+		cancel()
+		return name(rel)
+	}, 1<<20)
+	if err != context.Canceled || sources != nil || listed == 0 {
+		t.Fatalf("RepoFiles with a context that ends meanwhile = %+v, %v after %d file(s) listed; want context.Canceled", sources, err, listed)
+	}
+}
+
+// TestReadWholeRefusesASourceThatChangedSize checks the read behind the copy
+// of a repository file against the size the file had when it was opened: a
+// source that ends before it was cut while it was read, one that goes on
+// after it was written, and both fail the backup with the error the archive
+// writer gives a source on disk, where a short read was once archived as
+// the whole file. A source of exactly its size, the empty one included, is
+// returned whole.
+func TestReadWholeRefusesASourceThatChangedSize(t *testing.T) {
+	for _, tc := range []struct {
+		data string
+		size int64
+		want string
+	}{
+		{"short", 10, "archive repo/db.yaml: source shrank while being archived (5 of 10 bytes)"},
+		{"", 3, "archive repo/db.yaml: source shrank while being archived (0 of 3 bytes)"},
+		{"longer than it was", 4, "archive repo/db.yaml: source grew while being archived"},
+		{"no longer empty", 0, "archive repo/db.yaml: source grew while being archived"},
+		{"exact", 5, ""},
+		{"", 0, ""},
+	} {
+		data, err := readWhole("repo/db.yaml", strings.NewReader(tc.data), tc.size)
+		if tc.want == "" {
+			if err != nil || string(data) != tc.data {
+				t.Errorf("readWhole(%q, %d) = %q, %v; want the bytes", tc.data, tc.size, data, err)
+			}
+			continue
+		}
+		if err == nil || err.Error() != tc.want || data != nil {
+			t.Errorf("readWhole(%q, %d) = %q, %v; want %q", tc.data, tc.size, data, err, tc.want)
+		}
+	}
+	failed := errors.New("read failed")
+	if _, err := readWhole("repo/db.yaml", io.MultiReader(strings.NewReader("ab"), iotest{failed}), 4); !errors.Is(err, failed) || err.Error() != "archive repo/db.yaml: read failed" {
+		t.Errorf("readWhole of a source that cannot be read = %v", err)
+	}
+}
+
+// iotest is a reader that fails with err.
+type iotest struct{ err error }
+
+// Read returns the error of r and no bytes.
+func (r iotest) Read([]byte) (int, error) { return 0, r.err }
 
 // TestRepoFilesRefusesAFileOutsideTheRepository checks that a backup
 // archives only what lies below its repository: a root that climbs out of

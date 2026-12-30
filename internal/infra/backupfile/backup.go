@@ -29,16 +29,19 @@ const archiveWriteBuffer = 1 << 20
 
 // RepoFiles returns an archive source for every file under roots of the
 // repository at f.RepoPath, holding the bytes the file had when the call read
-// it. The files are listed root by root: a root that is a file is itself the
-// source, a directory is walked in lexical order (filepath.WalkDir, so a
-// directory comes before the files that sort after its name), and a root
-// that does not exist is skipped. Then every file is read, once, in the order
-// listed. name maps the slash-separated path of a file relative to
+// it. The roots are taken one after the other: a root that is a file is
+// itself the source, a directory is walked in lexical order
+// (filepath.WalkDir, so a directory comes before the files that sort after
+// its name), and a root that does not exist is skipped; the files of a root
+// are listed, then read, once and in the order listed, and only then is the
+// next root listed. name maps the slash-separated path of a file relative to
 // f.RepoPath to its entry name, or refuses it.
 //
 // Guarantees: the sources are one copy of the roots, taken in the order of
-// roots: a file of an earlier root is read before every file of a later one,
-// and nothing of the repository is read again when the archive is written,
+// roots: every file of a root is read before the next root is listed, so
+// what the copy of an earlier root names in a later one (db.yaml, the
+// migrations it lists as applied) was there when the later one was listed.
+// Nothing of the repository is read again when the archive is written,
 // however long the caller takes until then. The copy holds room bytes at
 // most: a file that does not fit in what the files before it left stays a
 // source on disk (it keeps its Path), read when the archive is written. A
@@ -47,24 +50,29 @@ const archiveWriteBuffer = 1 << 20
 // left out, and so does a file that does not lie below f.RepoPath (a root
 // that climbs out of it with ".."): its path relative to the repository
 // would name an entry outside the repository's part of the archive.
-// Errors: no sentinel of its own. The cause is wrapped (the operating
-// system's error, or name's for a file it refuses), behind the root and the
-// file it is about. Other errors name the failed step. A failed listing
-// reads nothing.
-// Concurrency: safe; nothing is written. ctx is not consulted: the roots are
-// a few small directories, and a canceled backup stops in the copy that
-// follows.
+// Errors: ctx.Err(), as it is, once ctx has ended, noticed before a file is
+// read. No sentinel of its own otherwise: the cause is wrapped (the
+// operating system's error, or name's for a file it refuses), behind the
+// root and the file it is about; a file whose size changed while it was
+// read is refused as the archive writer refuses it (hold). Other errors name
+// the failed step. A root whose listing fails has none of its files read;
+// the roots before it were.
+// Concurrency: safe; nothing is written.
 // Why in memory: the files are the configuration of a repository (db.yaml,
 // schemas, index lists, migrations), kilobytes in all; a copy on disk would
 // cost a file created and written for each, and reading them only when the
 // archive is written would archive a db.yaml newer than the listing (see
 // dr.BackupService). Why bounded all the same: the roots are directories of
 // the user, where a file of any size may lie.
+// Why root by root, and not every listing first: a migration applied
+// between the listing of migrations/ and the read of db.yaml would be named
+// in the copy of db.yaml and missing from the listing, and the archive
+// would hold a db.yaml that names a migration it lacks.
 //
 // Time: O(f·log f + c) | Space: O(f + min(c, room)), where f is the number
 // of files and directories under the roots (each directory is read and
 // sorted whole) and c the total size of the files.
-func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string) (string, error), room int64) ([]dr.ArchiveSource, error) {
+func (f Files) RepoFiles(ctx context.Context, roots []string, name func(rel string) (string, error), room int64) ([]dr.ArchiveSource, error) {
 	var sources []dr.ArchiveSource
 	for _, root := range roots {
 		rootPath := filepath.Join(f.RepoPath, root)
@@ -74,6 +82,7 @@ func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string
 			}
 			return nil, fmt.Errorf("stat %s: %w", rootPath, err)
 		}
+		listed := len(sources)
 		err := filepath.WalkDir(rootPath, func(filePath string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
@@ -91,10 +100,13 @@ func (f Files) RepoFiles(_ context.Context, roots []string, name func(rel string
 		if err != nil {
 			return nil, fmt.Errorf("collect %s: %w", root, err)
 		}
-	}
-	for i := range sources {
-		if err := hold(&sources[i], &room); err != nil {
-			return nil, err
+		for i := listed; i < len(sources); i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := hold(&sources[i], &room); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return sources, nil
@@ -173,16 +185,16 @@ func openSource(source dr.ArchiveSource) (*os.File, int64, error) {
 // room, and takes them from room: the copy of a repository file that
 // RepoFiles hands out. A larger file is left as it is, a source on disk.
 //
-// Guarantees: the bytes are those of one pass over the file, up to the size
-// it had when it was opened; a file that shrank meanwhile gives what was
-// left of it. The files a repository changes are replaced by a rename
-// (db.yaml, schema.json, indexes.json), so a pass never sees half of one.
-// Errors: those of openSource; the cause, wrapped, when the file cannot be
-// read, worded as copyEntry words a failed copy.
+// Guarantees: the bytes are those of one pass over the file, and are the
+// whole file as it was opened (readWhole). The files a repository changes
+// are replaced by a rename (db.yaml, schema.json, indexes.json), so a pass
+// never sees half of one; a file written in place meanwhile (a migration
+// under an editor) is refused, not copied in part.
+// Errors: those of openSource and of readWhole.
 // Concurrency: it only reads; the file is opened and closed here.
 //
 // Time: O(b) | Space: O(b), where b is the size of the file: one buffer of
-// that size and one read, or neither for a file that does not fit.
+// that size and two reads, or neither for a file that does not fit.
 func hold(source *dr.ArchiveSource, room *int64) error {
 	f, size, err := openSource(*source)
 	if err != nil {
@@ -194,13 +206,50 @@ func hold(source *dr.ArchiveSource, room *int64) error {
 	if size > *room {
 		return nil
 	}
-	data := make([]byte, size)
-	n, err := io.ReadFull(f, data)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return fmt.Errorf("archive %s: %w", source.Name, err)
+	data, err := readWhole(source.Name, f, size)
+	if err != nil {
+		return err
 	}
-	*source, *room = dr.ArchiveSource{Name: source.Name, Data: data[:n]}, *room-size
+	*source, *room = dr.ArchiveSource{Name: source.Name, Data: data}, *room-size
 	return nil
+}
+
+// readWhole reads the source name from r, which held size bytes when it was
+// opened, and returns them once r is known to end there: the rule copyEntry
+// applies to a source it streams from disk, for one that is held in memory.
+//
+// Errors: the cause, wrapped, when r cannot be read, worded as copyEntry
+// words a failed copy; shrank for an r that ends before size bytes, grew for
+// one that goes on after them.
+// Why the read past the end: it is the only way to see that the file grew,
+// and what a source archived from disk already pays.
+//
+// Time: O(size) | Space: O(size): one buffer and two reads.
+func readWhole(name string, r io.Reader, size int64) ([]byte, error) {
+	data := make([]byte, size)
+	switch n, err := io.ReadFull(r, data); {
+	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+		return nil, shrank(name, int64(n), size)
+	case err != nil:
+		return nil, fmt.Errorf("archive %s: %w", name, err)
+	}
+	var probe [1]byte
+	if n, _ := r.Read(probe[:]); n > 0 {
+		return nil, grew(name)
+	}
+	return data, nil
+}
+
+// shrank is the error of the source name that gave only got of the size
+// bytes it had when it was opened: it was cut while it was read.
+func shrank(name string, got, size int64) error {
+	return fmt.Errorf("archive %s: source shrank while being archived (%d of %d bytes)", name, got, size)
+}
+
+// grew is the error of the source name that held more bytes than it had
+// when it was opened: it was written while it was read.
+func grew(name string) error {
+	return fmt.Errorf("archive %s: source grew while being archived", name)
 }
 
 // WriteArchive writes the archive of sources and trailer (see
@@ -367,11 +416,11 @@ func copyEntry(ctx context.Context, tw *tar.Writer, name string, r io.Reader, si
 		return dr.BackupFile{}, fmt.Errorf("archive %s: %w", name, err)
 	}
 	if written != size {
-		return dr.BackupFile{}, fmt.Errorf("archive %s: source shrank while being archived (%d of %d bytes)", name, written, size)
+		return dr.BackupFile{}, shrank(name, written, size)
 	}
 	var probe [1]byte
 	if n, _ := r.Read(probe[:]); n > 0 {
-		return dr.BackupFile{}, fmt.Errorf("archive %s: source grew while being archived", name)
+		return dr.BackupFile{}, grew(name)
 	}
 	return dr.BackupFile{Name: name, Size: size, SHA256: hex.EncodeToString(hasher.Sum(nil))}, nil
 }

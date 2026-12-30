@@ -130,6 +130,12 @@ type RestorePorts struct {
 // concurrent calls that do not share a path. The cleanup functions they
 // return take no context on purpose: a cleanup must run even when the
 // context of the operation has ended.
+//
+// Contexts: a method that works through files takes one and honours it
+// between two of them (RepoFiles, WriteArchive, Extract, Install), failing
+// with ctx.Err(). The ones that are a few system calls take none (Abs,
+// Scratch, Target, Publish): there is nothing in the middle of them to
+// stop at, and a publish that began finishes.
 
 // Workspace gives backup and restore the places they work in: the absolute
 // form of the paths their caller names, and private scratch directories for
@@ -148,7 +154,7 @@ type Workspace interface {
 	// file never lands in a temporary directory too small for it. With a
 	// blank near it is made in the system's temporary directory. Its error
 	// is the operating system's, unwrapped; nothing is created then.
-	Scratch(ctx context.Context, near, prefix string) (dir string, remove func(), err error)
+	Scratch(near, prefix string) (dir string, remove func(), err error)
 }
 
 // absPath is the one way the package makes a path its caller names absolute:
@@ -175,16 +181,21 @@ type BackupFiles interface {
 	// roots of the repository the file side is bound to, each holding the
 	// bytes the file had during the call (ArchiveSource.Data): a root that
 	// is a file is itself the source, a directory is walked in lexical
-	// order, a root that does not exist is skipped. The files are listed
-	// root by root and then read in that order, once, so the sources are
-	// one copy of the roots taken in the order given. The copy holds at
-	// most room bytes: a file that does not fit in what the files before it
+	// order, a root that does not exist is skipped. The roots are taken
+	// one after the other, in the order given: the files of a root are
+	// listed and then read, once and in that order, before the next root
+	// is listed. So a later root is listed as it is once every earlier
+	// root has been read, which is what lets the first root name files of
+	// the others (see BackupService.stageSources). The copy holds at most
+	// room bytes: a file that does not fit in what the files before it
 	// left stays a source on disk (ArchiveSource.Path), read when the
 	// archive is written. name turns the path of a file relative to the
 	// repository, slash-separated, into its entry name, or refuses the
 	// file. Links to regular files are read by content; a file that is not
-	// a regular one, a refused name, an unreadable directory and a file
-	// that cannot be read fail the call, with an error that names the file.
+	// a regular one, a refused name, an unreadable directory, a file that
+	// cannot be read and one whose size changes while it is read fail the
+	// call, with an error that names the file; ctx ends the call between
+	// two files, with ctx.Err().
 	RepoFiles(ctx context.Context, roots []string, name func(rel string) (string, error), room int64) ([]ArchiveSource, error)
 	// WriteArchive writes at path a gzip-compressed tar holding the content
 	// of every source, in order and under its name, then the entry trailer
@@ -206,18 +217,23 @@ type RestoreFiles interface {
 	Workspace
 	// Target reports what is at path, where a restore is about to publish.
 	// It writes nothing. Its errors already say which step failed.
-	Target(ctx context.Context, path string) (TargetState, error)
+	Target(path string) (TargetState, error)
 	// Extract reads the archive at path to its end and does with every
 	// entry, in archive order, what plan decides before any of its bytes is
-	// read. kind is "" for a regular file and otherwise the entry's type
-	// code in the archive, quoted, for messages; plan's error ends the
-	// extraction as it is. The result lists every entry in archive order.
-	// An archive that cannot be read as a gzip-compressed tar to its end, a
-	// kept entry above its limit and a staged file that already exists are
-	// ErrInvalidBackup; ctx ends a copy.
+	// read. kind is "" for a regular file whose bytes the archive stores,
+	// as many as its header declares; otherwise it is, for messages, the
+	// entry's type code in the archive, quoted, or the word sparse for a
+	// regular file the archive stores only in part (the rest being holes
+	// it declares), which a few hundred bytes of archive can declare to be
+	// of any size. plan's error ends the extraction as it is. The result
+	// lists every entry in archive order. An archive that cannot be read as
+	// a gzip-compressed tar to its end, a kept entry above its limit and a
+	// staged file that already exists are ErrInvalidBackup; ctx ends a
+	// copy, and so the extraction at the entry it has reached.
 	Extract(ctx context.Context, path string, plan func(name, kind string) (EntryPlan, error)) ([]ExtractedEntry, error)
 	// Install copies every staged file, in order, to its Rel under dir,
 	// creating the directories it needs; the error of a file names its Rel.
+	// ctx ends the call between two files, with ctx.Err().
 	Install(ctx context.Context, dir string, files []StagedFile) error
 	// Publish moves the repository built at build, a directory directly
 	// inside a directory Scratch made in target or beside it, to target,
@@ -231,7 +247,7 @@ type RestoreFiles interface {
 	// TargetNotDir); any other failure is an error that says which step
 	// failed. With a nil error and neither of these states the repository
 	// is at target.
-	Publish(ctx context.Context, build, target string) (TargetState, error)
+	Publish(build, target string) (TargetState, error)
 }
 
 // ArchiveSource is one file to archive: the entry name it takes and where
@@ -248,7 +264,11 @@ type ArchiveSource struct {
 // only hash them.
 type EntryPlan struct {
 	// Stage is the file the entry is written to. It must not exist yet; its
-	// missing parent directories are created, private to the user.
+	// missing parent directories are created, private to the user. The
+	// file gets the bytes the archive stores for the entry, as many as its
+	// header declares, and nothing else bounds it: a bundle may have any
+	// size. (An entry that would give more than the archive stores is no
+	// regular file to plan: see Extract.)
 	Stage string
 	// Keep, when Stage is empty, keeps the entry in memory; an entry of more
 	// than Keep bytes fails the extraction.

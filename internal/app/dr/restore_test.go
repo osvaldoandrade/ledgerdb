@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -496,6 +498,132 @@ func TestRestoreRejectsLinkAndSpecialEntries(t *testing.T) {
 func TestRestoreRejectsDuplicateEntries(t *testing.T) {
 	entries := append(validV2Entries(), archiveEntrySpec{name: "repo/db.yaml", data: []byte("version: 2\n")})
 	assertRestoreRejected(t, writeV2Archive(t, entries, nil))
+}
+
+// sparseEntry returns the blocks of a tar entry name that is a regular file
+// by its type code and sparse by its extended header (the format 0.1 of GNU
+// tar): the archive stores none of its bytes and declares size of them, all
+// holes, which a tar reader hands out as zeros. The blocks are written by
+// hand: archive/tar writes no such entry.
+//
+// Time: O(1) | Space: O(1): three blocks, whatever size is.
+func sparseEntry(name string, size int64) []byte {
+	record := func(key, value string) string {
+		body := " " + key + "=" + value + "\n"
+		n := len(body) + 1
+		for len(strconv.Itoa(n))+len(body) != n {
+			n = len(strconv.Itoa(n)) + len(body)
+		}
+		return strconv.Itoa(n) + body
+	}
+	block := func(name string, typeflag byte, size int) []byte {
+		b := make([]byte, 512)
+		copy(b[0:], name)
+		copy(b[100:], "0000644\x000000000\x000000000\x00")
+		copy(b[124:], fmt.Sprintf("%011o\x00", size))
+		copy(b[136:], "00000000000\x00        ")
+		b[156] = typeflag
+		copy(b[257:], "ustar\x0000")
+		sum := 0
+		for _, c := range b {
+			sum += int(c)
+		}
+		copy(b[148:], fmt.Sprintf("%06o\x00 ", sum))
+		return b
+	}
+	declared := strconv.FormatInt(size, 10)
+	records := record("GNU.sparse.major", "0") + record("GNU.sparse.minor", "1") + record("GNU.sparse.name", name) +
+		record("GNU.sparse.size", declared) + record("GNU.sparse.numblocks", "1") + record("GNU.sparse.map", declared+",0")
+	raw := block("PaxHeaders/"+name, tar.TypeXHeader, len(records))
+	raw = append(raw, records...)
+	raw = append(raw, make([]byte, 512-len(records)%512)...)
+	return append(raw, block(name, tar.TypeReg, 0)...)
+}
+
+// TestRestoreRejectsASparseEntry checks the bound of what a restore stages:
+// the bytes the archive stores. The archive here is a whole v2 backup but
+// for its bundle, a sparse entry that stores nothing and declares a megabyte
+// of holes (it could declare an exabyte in the same few hundred bytes);
+// backup.json records the size and the hash of those zeros, so every check
+// of the entries against it passes. Restore and VerifyBackup refuse the
+// entry as they refuse a link, before a byte of it is staged, where they
+// once staged what it declared and handed it to the restorer.
+func TestRestoreRejectsASparseEntry(t *testing.T) {
+	const declared = 1 << 20
+	zeros := make([]byte, declared)
+	dbYAML := []byte("version: 2\n")
+	manifest := dr.BackupManifest{
+		FormatVersion: dr.BackupFormatVersion, CreatedAt: backupfix.TestTime, LedgerDBVersion: "v1.0.0",
+		BundleHash: backupDigest(zeros), BundleSize: declared,
+		Files: []dr.BackupFile{
+			{Name: dr.BackupBundleName, Size: declared, SHA256: backupDigest(zeros)},
+			{Name: "repo/db.yaml", Size: int64(len(dbYAML)), SHA256: backupDigest(dbYAML)},
+		},
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The entries that follow the bundle, as archive/tar writes them, behind
+	// the blocks of the sparse one.
+	rest := filepath.Join(t.TempDir(), "rest.tgz")
+	writeBackupArchive(t, rest, []archiveEntrySpec{{name: "repo/db.yaml", data: dbYAML}, {name: dr.BackupManifestName, data: data}})
+	packed, err := os.Open(rest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = packed.Close() }()
+	unpacked, err := gzip.NewReader(packed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := io.ReadAll(unpacked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(append(sparseEntry(dr.BackupBundleName, declared), tail...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() > 2048 {
+		t.Fatalf("the archive weighs %d bytes, want far less than the megabyte it declares", buf.Len())
+	}
+	archive := filepath.Join(t.TempDir(), "sparse.tgz")
+	if err := os.WriteFile(archive, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const want = `invalid backup archive: entry "repo.bundle" is not a regular file (type sparse)`
+	assertRestoreRejected(t, archive)
+	rs, restorer, _ := newTestRestoreService()
+	if _, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: filepath.Join(t.TempDir(), "restored")}); err == nil || err.Error() != want {
+		t.Fatalf("Restore of a sparse bundle = %v, want %q", err, want)
+	}
+	if _, err := rs.VerifyBackup(context.Background(), archive); err == nil || err.Error() != want || restorer.called {
+		t.Fatalf("VerifyBackup of a sparse bundle = %v (restorer called: %v), want %q", err, restorer.called, want)
+	}
+}
+
+// TestRestoreKeepsTheCauseOfAnInvalidArchive checks that the refusal of an
+// archive carries why behind its text, which stays what it was: errors.As
+// finds the error of the JSON decoder for a backup.json that does not
+// parse, where the reason once held it only as text.
+func TestRestoreKeepsTheCauseOfAnInvalidArchive(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "badmanifest.tgz")
+	writeBackupArchive(t, archive, []archiveEntrySpec{
+		{name: dr.BackupBundleName, data: []byte("bundle")},
+		{name: dr.BackupManifestName, data: []byte("{not json")},
+	})
+	rs, _, _ := newTestRestoreService()
+	_, err := rs.Restore(context.Background(), dr.RestoreOptions{InputPath: archive, TargetPath: filepath.Join(t.TempDir(), "restored")})
+	var syntax *json.SyntaxError
+	if !errors.Is(err, dr.ErrInvalidBackup) || !errors.As(err, &syntax) || err.Error() != "invalid backup archive: parse backup.json: "+syntax.Error() {
+		t.Fatalf("Restore of an archive whose backup.json does not parse = %v; want an invalid backup that wraps the decoder's error", err)
+	}
 }
 
 // TestRestoreRejectsUnsupportedFormats checks that format versions 0 and 3,

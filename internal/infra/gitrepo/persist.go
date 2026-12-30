@@ -18,13 +18,13 @@ import (
 // objstore), with the same primitives.
 //
 // Requires: durability was parsed (domain.ParseDurability).
-// Guarantees, by level, for the files of one call of the store:
-//   - full: once the call returns nil the files survive a power loss, and a
-//     power loss before that leaves each file old or new, never empty or
-//     torn. Each new file is written out, one barrier orders all of them
-//     before their renames, and the device is flushed once, through the
-//     directory, after the last rename. The price is that one flush of the
-//     device for the whole call (milliseconds; F_FULLFSYNC on darwin),
+// Guarantees, by level, for the files one call of the store writes:
+//   - full: once the call returns nil the files it wrote survive a power
+//     loss, and a power loss before that leaves each file old or new, never
+//     empty or torn. Each new file is written out, one barrier orders all
+//     of them before their renames, and the device is flushed once, through
+//     the directory, after the last rename. The price is that one flush of
+//     the device for the whole call (milliseconds; F_FULLFSYNC on darwin),
 //     whether the call replaces one file or two.
 //   - ordered: a crash or a power loss leaves each file old or new, never
 //     empty or torn, and may lose the write. The files are written out and
@@ -35,7 +35,12 @@ import (
 //     new; what a power loss leaves is the file system's to say.
 //
 // At every level a file that already holds its bytes is not written, and a
-// call that changes no file flushes nothing (platform.OverwriteFilesAtomic).
+// call that changes no file flushes nothing (platform.OverwriteFilesAtomic),
+// full included: such a file is as durable as the write that put its bytes
+// there made it, and no more. A file written under relaxed, or by another
+// program, and applied again under full is not flushed by that second call.
+// That is the price of an apply that costs nothing when nothing changes,
+// which every start of an application relies on.
 // Concurrency: reads the primitives of rt, which never change while writes
 // run.
 func (rt *Runtime) persistConfig(durability domain.Durability) platform.Persist {
@@ -82,4 +87,34 @@ func (rt *Runtime) flushFile(f *os.File) error {
 		return rt.syncFile(f)
 	}
 	return f.Sync()
+}
+
+// persistEntered returns persist for a write into a directory the caller
+// has just created: before persist.Dir flushes the device, the directories
+// of entered, each of which got a new entry by that creation, are written
+// out, or the files would be durable in a directory that is not. Without a
+// flush of the directory (below full durability), and with nothing
+// entered, persist comes back as it is: a write into a directory that was
+// there pays nothing.
+//
+// Errors: persist.Dir then fails with the error of the first writeout that
+// failed, as it is, before the device is flushed.
+//
+// Time: O(1) | Space: O(1) to build. The returned Dir: one writeout for each
+// directory of entered, then the flush it had.
+func (rt *Runtime) persistEntered(persist platform.Persist, entered []string) platform.Persist {
+	flush := persist.Dir
+	if flush == nil || len(entered) == 0 {
+		return persist
+	}
+	writeout := rt.durability.Dir
+	persist.Dir = func(dir string) error {
+		for _, parent := range entered {
+			if err := writeout(parent); err != nil {
+				return err
+			}
+		}
+		return flush(dir)
+	}
+	return persist
 }

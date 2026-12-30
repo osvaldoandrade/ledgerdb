@@ -2,6 +2,7 @@ package gitrepo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // truncateLockTimeout bounds how long truncate waits for in-flight writes.
@@ -50,14 +52,18 @@ const truncateLockTimeout = 2 * time.Minute
 // of a write are before main moves, so a crash never leaves the branch
 // naming an object that was lost; the two branches are flushed to the
 // device whatever the durability of the store (their ref updates do not
-// read it).
+// read it). A truncate that fails leaves neither branch (recordTruncate).
 // Errors: ctx.Err() itself; for a directory that holds no repository, the
 // handle cache's, before any lock file is created; LockRepoExclusive's
 // (domain.ErrRepoBusy after truncateLockTimeout, and its own error for a
 // path that is no directory); plumbing.ErrReferenceNotFound, wrapped, in a
 // repository without commits; one matching domain.ErrRefChanged when main
 // is not at base, and when a branch of the call exists already;
-// writeTruncatePlanCommit's. Other errors name the failed step.
+// writeTruncatePlanCommit's. Other errors name the failed step. A
+// repository lock that cannot be released is an error too, "unlock
+// repository: ...", joined to the one of the truncate when both failed
+// (errors.Join: errors.Is matches either cause); alone, it comes with the
+// execution of a plan that is recorded.
 // Concurrency: holds the repository lock exclusively, and the runtime's
 // handle, for the whole call: it waits for the writes in flight and keeps
 // new writes and gc out, so main cannot move between the comparison with
@@ -66,7 +72,7 @@ const truncateLockTimeout = 2 * time.Minute
 // Time: O(s) | Space: O(1), plus one run of git, the wait for the lock and
 // the handle (acquireRepo), taken twice, where s is the number of streams in
 // the plan, which the message totals.
-func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, base string) (truncateapp.TruncateExecution, error) {
+func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, base string) (_ truncateapp.TruncateExecution, err error) {
 	if err := ctx.Err(); err != nil {
 		return truncateapp.TruncateExecution{}, err
 	}
@@ -89,7 +95,13 @@ func (s *Store) Truncate(ctx context.Context, plan truncateapp.TruncatePlan, bas
 	if err != nil {
 		return truncateapp.TruncateExecution{}, err
 	}
-	defer func() { _ = lock.Unlock() }()
+	// A lock that stays behind keeps every writer out: its error is not
+	// dropped, also not for the one of the truncate.
+	defer func() {
+		if unlockErr := lock.Unlock(); unlockErr != nil {
+			err = errors.Join(err, fmt.Errorf("unlock repository: %w", unlockErr))
+		}
+	}()
 
 	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
@@ -140,16 +152,41 @@ func truncateBase(repo *git.Repository, base string) (plumbing.Hash, error) {
 // Guarantees: both branches are created, never moved (their updates expect
 // no ref), so a second truncate within the same second fails instead of
 // moving the first one's; the plan commit is on stable storage before its
-// branch points at it.
+// branch points at it. A call that fails leaves no branch of its own: the
+// safety branch it created is removed again when its plan branch did not
+// come to be, whichever step failed after it, git, the flush of the plan
+// commit or the plan branch (dropUnrecordedTruncate); a plan commit written
+// by then is an object no ref names, which the next gc prunes. A branch the
+// call found there, an earlier truncate's, is never removed; and a branch
+// whose update failed only in its last flush is left as that update left
+// it, in place.
+// Why the safety branch still comes first, and is taken back, where the
+// plan commit could come first: the order of the flushes of a truncate is
+// pinned, and a call that is killed between its two branches leaves the
+// first in any order.
 // Errors: one whose cause matches domain.ErrRefChanged when a branch exists
-// already; writeTruncatePlanCommit's. Other errors name the failed step.
+// already; writeTruncatePlanCommit's. Other errors name the failed step;
+// when the safety branch could not be removed either, its error is joined
+// to them (errors.Join).
 //
 // Time: O(s) | Space: O(1), plus one run of git, where s is the number of
 // streams in the plan, which the message totals.
-func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir string, plan truncateapp.TruncatePlan, main plumbing.Hash) (truncateapp.TruncateExecution, error) {
+func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir string, plan truncateapp.TruncatePlan, main plumbing.Hash) (_ truncateapp.TruncateExecution, err error) {
 	now := time.Now().UTC().Format("20060102T150405Z")
 	backupName := plumbing.ReferenceName("refs/heads/ledgerdb-backup-pretruncate-" + now)
 	truncatedName := plumbing.ReferenceName("refs/heads/ledgerdb-truncated-" + now)
+
+	// backedUp says that the safety branch is this call's: what a failure
+	// after it must not leave behind.
+	backedUp := false
+	defer func() {
+		if err == nil || !backedUp {
+			return
+		}
+		if dropErr := dropUnrecordedTruncate(gitDir, backupName, truncatedName); dropErr != nil {
+			err = errors.Join(err, dropErr)
+		}
+	}()
 
 	if err := objstore.UpdateRef(gitDir, objstore.RefUpdate{
 		Name:     backupName,
@@ -160,6 +197,7 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 		return truncateapp.TruncateExecution{}, fmt.Errorf("write backup ref: %w", err)
 	}
 
+	backedUp = true
 	planCommit := main
 	if s.rt.git.Look() == nil {
 		var err error
@@ -188,6 +226,40 @@ func (s *Store) recordTruncate(ctx context.Context, repo *git.Repository, gitDir
 		execution.PlanCommit = planCommit.String()
 	}
 	return execution, nil
+}
+
+// dropUnrecordedTruncate removes what a truncate that failed left of its two
+// branches in gitDir: when the plan branch does not exist, the safety
+// branch, and the reflog of each.
+//
+// Requires: the call that failed created backup itself, and still holds
+// the repository lock exclusively, so no maintenance of LedgerDB has packed
+// the branch since: it is the loose file.
+// Guarantees: nothing is removed while the plan branch exists, or cannot be
+// read: the two then belong to a plan that is recorded, whatever error the
+// call ends with (a plan branch that is in place and could not be flushed).
+// The commit both named stays, main's own.
+// Errors: the error of removing the safety branch, "remove backup ref:
+// ..."; a reflog that cannot be removed stays, and is no error: git and
+// LedgerDB read no reflog of a branch that is gone.
+// Why the files and not a ref update: there is no value to compare and
+// swap, the name is private to the call that failed, and the lock that
+// keeps LedgerDB's other writers of refs out is held.
+//
+// Time: O(r) | Space: O(1), where r is the size of packed-refs, which the
+// read of a branch that does not exist goes through; four unlinks at most.
+func dropUnrecordedTruncate(gitDir string, backup, planned plumbing.ReferenceName) error {
+	if hash, err := objstore.ReadRef(gitDir, planned); err != nil || !hash.IsZero() {
+		return nil
+	}
+	err := platform.RemoveShared(filepath.Join(gitDir, filepath.FromSlash(backup.String())))
+	for _, name := range [...]plumbing.ReferenceName{backup, planned} {
+		_ = platform.RemoveShared(filepath.Join(gitDir, "logs", filepath.FromSlash(name.String())))
+	}
+	if err != nil {
+		return fmt.Errorf("remove backup ref: %w", err)
+	}
+	return nil
 }
 
 // writeTruncatePlanCommit writes a commit on top of parent that keeps the

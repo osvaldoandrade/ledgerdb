@@ -19,7 +19,12 @@
 //
 // Concurrency: a Service holds only its bound path and its ports and never
 // changes them, so it is safe for concurrent use whenever its ports are; two
-// applies on one repository are not coordinated here.
+// applies on one repository are not coordinated here, and take no lock. An
+// apply changes of the manifest only the list of applied migrations, and
+// reads the manifest again right before each write (Service.record), so
+// what another process wrote there since the apply began (a repair, the
+// migration another apply recorded) is kept; only a write that lands in the
+// instant between that read and the write is still lost.
 package migrate
 
 import (
@@ -29,7 +34,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,12 +54,6 @@ var (
 	// missing on disk.
 	ErrAppliedMissing = errors.New("applied migration missing from migrations directory")
 )
-
-// migrationFilePattern matches NNNN_slug.json: at least four digits, an
-// underscore, and a slug of ASCII letters, digits, "-" and "_" that starts
-// with a letter or a digit. Submatch 1 is the number, 2 the slug. A compiled
-// regexp is safe for concurrent use; read-only.
-var migrationFilePattern = regexp.MustCompile(`^([0-9]{4,})_([A-Za-z0-9][A-Za-z0-9_-]*)\.json$`)
 
 // CollectionApplier executes a single migration step (collection apply) on
 // the repository it is bound to, the service's: it stores schema, byte for
@@ -166,10 +164,11 @@ type StatusResult struct {
 
 // Apply runs pending migrations in order: the migrations on disk that the
 // manifest does not name, cut after opts.Target when it is positive. After
-// each one it writes the manifest with that name appended to the applied
-// list, every other field untouched, so an interrupted apply resumes where
-// it stopped. A dry run reports the plan and touches nothing; it does not
-// even read the migration files.
+// each one it records that name in the manifest (record): appended to the
+// applied list of the manifest as it is by then, every other field
+// untouched, so an interrupted apply resumes where it stopped. A dry run
+// reports the plan and touches nothing; it does not even read the migration
+// files.
 //
 // Guarantees: before anything is applied, every name the manifest lists
 // must have its file, and a positive target must be the number of a
@@ -179,15 +178,17 @@ type StatusResult struct {
 // Errors: those of load; ErrAppliedMissing with the first such name in the
 // manifest's order; ErrTargetNotFound with the target in at least four
 // digits, after the check of the applied names; all with the zero result.
-// Then the error of applyOne or of the manifest's write, wrapped with the
-// step and the name of the migration, with the result listing the
-// migrations applied so far; after a failed write it lists that migration
-// too, although the manifest does not, so the next apply runs it again.
+// Then the error of applyOne or of record (the manifest read again, or its
+// write), wrapped with the step and the name of the migration, with the
+// result listing the migrations applied so far; after a failed record it
+// lists that migration too, although the manifest does not, so the next
+// apply runs it again.
 // Concurrency: see the package comment.
 //
-// Time: O(n + m·log m + a) | Space: O(n + a), plus the ports' costs, where n
-// is the number of files listed, m the number of migrations among them and
-// a the number of names the manifest lists.
+// Time: O(n + m·log m + a + p·a) | Space: O(n + a), plus the ports' costs,
+// where n is the number of files listed, m the number of migrations among
+// them, a the number of names the manifest lists and p the number of
+// migrations applied, each of which reads and writes the manifest once.
 func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 	manifest, migrations, err := s.load(ctx)
 	if err != nil {
@@ -210,20 +211,44 @@ func (s *Service) Apply(ctx context.Context, opts ApplyOptions) (ApplyResult, er
 		}
 		return result, nil
 	}
-	// A copy: the slice the store returned may be shared, and it grows here.
-	applied := append([]string(nil), manifest.AppliedMigrations...)
 	for _, m := range pending {
 		if err := s.applyOne(ctx, m); err != nil {
 			return result, fmt.Errorf("apply %s: %w", m.Name, err)
 		}
-		applied = append(applied, m.Name)
 		result.Applied = append(result.Applied, m.Name)
-		manifest.AppliedMigrations = applied
-		if err := s.manifest.WriteManifest(ctx, manifest); err != nil {
+		if err := s.record(ctx, m.Name); err != nil {
 			return result, fmt.Errorf("persist manifest after %s: %w", m.Name, err)
 		}
 	}
 	return result, nil
+}
+
+// record adds name to the migrations the manifest lists as applied: it
+// reads the manifest again and writes it back with name appended, and
+// nothing else of it changed.
+//
+// Guarantees: what another process wrote to the manifest between the start
+// of the apply and this read is kept: its fields, and the migrations it
+// recorded. A manifest that already lists name is not written.
+// Errors: the manifest store's, of the read or of the write, as they are.
+// Concurrency: no lock: a write that lands between this read and this write
+// is lost, which the read being the last thing before the write keeps to
+// an instant. Holding the repository lock across the two would close it,
+// and make every apply wait for the writes and the maintenance in flight.
+// Why read again, when Apply holds a manifest: that one is as old as the
+// apply, which may have run migrations for minutes since.
+//
+// Time: O(a) | Space: O(a), plus the store's read and write, where a is the
+// number of names the manifest lists.
+func (s *Service) record(ctx context.Context, name string) error {
+	manifest, err := s.manifest.LoadManifest(ctx)
+	if err != nil || slices.Contains(manifest.AppliedMigrations, name) {
+		return err
+	}
+	// Clipped, so that the append copies: the slice the store returned may
+	// be shared.
+	manifest.AppliedMigrations = append(slices.Clip(manifest.AppliedMigrations), name)
+	return s.manifest.WriteManifest(ctx, manifest)
 }
 
 // Status reports applied vs pending migrations: applied is the manifest's
@@ -343,21 +368,21 @@ func discoverMigrations(ctx context.Context, files MigrationFiles) ([]Migration,
 	}
 	migrations := make([]Migration, 0, len(names))
 	for _, name := range names {
-		matches := migrationFilePattern.FindStringSubmatch(name)
-		if matches == nil {
+		digits, slug, ok := splitMigrationName(name)
+		if !ok {
 			if strings.HasSuffix(name, ".json") {
 				return nil, fmt.Errorf("%w: %s", ErrInvalidMigrationName, name)
 			}
 			continue
 		}
-		number, err := strconv.Atoi(matches[1])
+		number, err := strconv.Atoi(digits)
 		if err != nil {
 			return nil, fmt.Errorf("parse migration number %s: %w", name, err)
 		}
 		migrations = append(migrations, Migration{
 			Name:     strings.TrimSuffix(name, ".json"),
 			Number:   number,
-			Slug:     matches[2],
+			Slug:     slug,
 			FullPath: filepath.Join(dir, name),
 		})
 	}
@@ -366,6 +391,37 @@ func discoverMigrations(ctx context.Context, files MigrationFiles) ([]Migration,
 		return cmp.Or(cmp.Compare(a.Number, b.Number), strings.Compare(a.Name, b.Name))
 	})
 	return migrations, nil
+}
+
+// splitMigrationName splits the file name NNNN_slug.json into its digits and
+// its slug: at least four ASCII digits, an underscore, and a slug of ASCII
+// letters, digits, "-" and "_" that starts with a letter or a digit, then
+// ".json" in that exact case. ok is false for any other name.
+//
+// Concurrency: pure; safe from any goroutine.
+// Why by hand: the rule was a regular expression compiled when the package
+// was initialised, which every process paid for, the ones that run no
+// migration too; this costs nothing until a migration file is listed, and
+// then less.
+//
+// Time: O(n) | Space: O(1), where n is len(name).
+func splitMigrationName(name string) (digits, slug string, ok bool) {
+	stem, found := strings.CutSuffix(name, ".json")
+	n := 0
+	for n < len(stem) && stem[n] >= '0' && stem[n] <= '9' {
+		n++
+	}
+	if !found || n < 4 || n+1 >= len(stem) || stem[n] != '_' || stem[n+1] == '_' || stem[n+1] == '-' {
+		return "", "", false
+	}
+	digits, slug = stem[:n], stem[n+1:]
+	for i := range len(slug) {
+		c := slug[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '_' && c != '-' {
+			return "", "", false
+		}
+	}
+	return digits, slug, true
 }
 
 // filterPending returns the migrations whose names applied does not hold, in

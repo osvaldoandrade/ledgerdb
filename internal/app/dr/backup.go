@@ -108,9 +108,9 @@ func (s *BackupService) Backup(ctx context.Context, opts BackupOptions) (BackupR
 		return BackupResult{}, err
 	}
 
-	stagingDir, removeStaging, err := s.files.Scratch(ctx, filepath.Dir(absOutput), "ledgerdb-backup-")
+	stagingDir, removeStaging, err := s.files.Scratch(filepath.Dir(absOutput), "ledgerdb-backup-")
 	if err != nil {
-		stagingDir, removeStaging, err = s.files.Scratch(ctx, "", "ledgerdb-backup-")
+		stagingDir, removeStaging, err = s.files.Scratch("", "ledgerdb-backup-")
 	}
 	if err != nil {
 		return BackupResult{}, fmt.Errorf("create staging dir: %w", err)
@@ -157,20 +157,23 @@ func (s *BackupService) Backup(ctx context.Context, opts BackupOptions) (BackupR
 // bundle.
 //
 // Invariant: the archive never records more than it holds. The repository
-// files are read once, in one pass and before the bundle, db.yaml first (up
-// to repoCopyLimit bytes in all, which no configuration reaches); a
-// migration writes the files of its collection first and its name into
-// db.yaml last, and main only moves forward. So every migration the archived
-// db.yaml names as applied has the files of its collection, as it left them
-// or newer, and its migration file in the archive, and the bundle holds
-// every transaction that was committed when db.yaml was read: db.yaml never
-// names a migration the bundle lacks. A migration applied while the backup
-// runs may be in the archive without its name in db.yaml, as after a
-// `migrate apply` that was interrupted: on the restored repository it is
-// pending and is applied again. The reverse, a name in db.yaml without its
-// files, would make `migrate apply` skip the migration for good, and cannot
-// happen. The sidecar comes first for the same reason: every commit the
-// snapshot has indexed is then also in the bundle. Main only moves forward
+// files are read once, in one pass and before the bundle, db.yaml first and
+// whole before collections/ and migrations/ are so much as listed
+// (BackupFiles.RepoFiles takes its roots one after the other; up to
+// repoCopyLimit bytes in all, which no configuration reaches); a migration
+// writes the files of its collection first and its name into db.yaml last,
+// and main only moves forward. So every migration the archived db.yaml
+// names as applied was whole on disk when the other roots were listed: it
+// has the files of its collection, as it left them or newer, and its
+// migration file in the archive, and the bundle holds every transaction
+// that was committed when db.yaml was read: db.yaml never names a migration
+// the bundle lacks. A migration applied while the backup runs may be in the
+// archive without its name in db.yaml, as after a `migrate apply` that was
+// interrupted: on the restored repository it is pending and is applied
+// again. The reverse, a name in db.yaml without its files, would make
+// `migrate apply` skip the migration for good, and cannot happen. The
+// sidecar comes first for the same reason: every commit the snapshot has
+// indexed is then also in the bundle. Main only moves forward
 // in the append mode, which the two statements about the bundle assume: in
 // the amend mode every write is a new root commit that keeps only the
 // latest transaction of each document, so the bundle holds the state of
@@ -180,7 +183,8 @@ func (s *BackupService) Backup(ctx context.Context, opts BackupOptions) (BackupR
 // Requires: stagingDir is private to this backup; with includeSidecar, a
 // snapshotter and a non-blank sidecarPath.
 // Errors: the snapshotter's error, wrapped; the error of
-// BackupFiles.RepoFiles as it is; the bundler's error as it is.
+// BackupFiles.RepoFiles as it is, ctx.Err() among them when ctx ends while
+// the files are copied; the bundler's error as it is.
 // Why the files are copied and not only listed: read while the archive is
 // written, minutes after a large bundle, db.yaml could name a migration
 // applied meanwhile whose files the earlier listing did not have.

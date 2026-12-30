@@ -24,7 +24,10 @@ import (
 // of this process, not the repository.
 // Errors: ctx.Err() itself; exec.ErrNotFound, wrapped, when the git binary
 // is not available; gitexec.Program.RunIn's. Other errors name the failed
-// step.
+// step. A repository without a ref (one `init` created and nothing was
+// written to) is refused by git, which makes no empty bundle, and the error
+// is git's as RunIn words it, "git bundle: exit status 128: " and git's own
+// sentence: a backup of such a repository fails with it, and leaves nothing.
 // Concurrency: no lock and no handle: git reads the repository as another
 // process would, and refs move atomically, so a write that lands meanwhile
 // is in the bundle whole or not at all.

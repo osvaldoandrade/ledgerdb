@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -29,12 +30,12 @@ import (
 // below a file, say) or the directory cannot be listed; the state is then
 // TargetAbsent.
 // Concurrency: safe; nothing stops another process from writing at path
-// after the probe, which is why Publish looks again. ctx is not consulted:
-// two system calls.
+// after the probe, which is why Publish looks again.
+// Why no context: two system calls.
 //
 // Time: O(e·log e) | Space: O(e), where e is the number of entries of the
 // directory at path (os.ReadDir reads and sorts them all).
-func (Files) Target(_ context.Context, path string) (dr.TargetState, error) {
+func (Files) Target(path string) (dr.TargetState, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return dr.TargetAbsent, nil
@@ -86,20 +87,22 @@ func (Files) Target(_ context.Context, path string) (dr.TargetState, error) {
 // Concurrency: safe for distinct targets. The check and the renames into a
 // directory are not one step: an entry created there in between, under a
 // name of the repository, fails the rename (a directory) or is replaced (a
-// file). ctx is not consulted: the move is a few renames.
+// file).
+// Why no context: the move is a few renames, and one that began finishes:
+// stopping half way would leave what the guarantees above rule out.
 // Why two ways: a directory that exists may be a mount point, or lie in a
 // directory that cannot be written, where no sibling could take its place;
 // and no rename replaces a directory on Windows.
 //
 // Time: see moveInto, for a target that is a directory, and renameTo, for
 // one that did not exist: one rename.
-func (f Files) Publish(ctx context.Context, build, target string) (dr.TargetState, error) {
+func (f Files) Publish(build, target string) (dr.TargetState, error) {
 	var state dr.TargetState
 	var err error
 	if scratch := filepath.Dir(build); filepath.Dir(scratch) == target {
 		state, err = moveInto(build, filepath.Base(scratch), target)
 	} else {
-		state, err = f.renameTo(ctx, build, target)
+		state, err = f.renameTo(build, target)
 	}
 	if err != nil {
 		return state, fmt.Errorf("move restored repository into place: %w", err)
@@ -124,7 +127,7 @@ func (f Files) Publish(ctx context.Context, build, target string) (dr.TargetStat
 //
 // Time: O(1) | Space: O(1), plus one lstat and one mkdir for each directory
 // that was missing; a rename that fails also pays the probe of Target.
-func (f Files) renameTo(ctx context.Context, build, target string) (dr.TargetState, error) {
+func (f Files) renameTo(build, target string) (dr.TargetState, error) {
 	err := renameNew(build, target)
 	if errors.Is(err, fs.ErrNotExist) {
 		if err = os.MkdirAll(filepath.Dir(target), 0o755); err == nil {
@@ -134,7 +137,7 @@ func (f Files) renameTo(ctx context.Context, build, target string) (dr.TargetSta
 	if err == nil {
 		return dr.TargetAbsent, nil
 	}
-	if state, probeErr := f.Target(ctx, target); probeErr == nil && (state == dr.TargetNotEmpty || state == dr.TargetNotDir) {
+	if state, probeErr := f.Target(target); probeErr == nil && (state == dr.TargetNotEmpty || state == dr.TargetNotDir) {
 		return state, nil
 	}
 	return dr.TargetAbsent, err
@@ -187,15 +190,20 @@ func moveInto(build, scratch, target string) (dr.TargetState, error) {
 //
 // Guarantees: the result lists every entry in archive order, with the size
 // and sha256 of its bytes (only the size for a kept entry, whose bytes are in
-// Data); a staged file holds exactly those bytes. On error, the files staged
-// so far stay where plan put them: the use case owns that directory.
-// Errors: plan's error as it is; ctx.Err() when ctx ends during a copy;
-// dr.ErrInvalidBackup, wrapped with the reason, for a file that is not a
-// gzip stream, a tar stream that cannot be read, an entry that ends early, a
-// kept entry above its limit, a staged file that already exists (two names
-// for one file on a case-insensitive file system) and a damaged footer.
-// Other errors name the failed step and wrap its cause: an archive that
-// cannot be opened, a staged file that cannot be written.
+// Data); a staged file holds exactly those bytes. An entry whose bytes the
+// archive does not store in full is reported to plan as sparse and not as a
+// regular file (sparse), so that what plan stages is bounded by what the
+// archive stores. On error, the files staged so far stay where plan put
+// them: the use case owns that directory.
+// Errors: plan's error as it is; ctx.Err() when ctx ends during a copy, and
+// every entry is a copy, so an extraction never goes past the entry at which
+// ctx ended; dr.ErrInvalidBackup, wrapped with the reason and, behind it,
+// its cause, for a file that is not a gzip stream, a tar stream that cannot
+// be read, an entry that ends early, a kept entry above its limit, a staged
+// file that already exists (two names for one file on a case-insensitive
+// file system) and a damaged footer. Other errors name the failed step and
+// wrap its cause: an archive that cannot be opened, a staged file that
+// cannot be written.
 // Concurrency: safe for distinct archives and staging files; plan is called
 // on the calling goroutine, one entry at a time.
 //
@@ -213,7 +221,7 @@ func (Files) Extract(ctx context.Context, archivePath string, plan func(name, ki
 
 	gz, err := gzip.NewReader(f)
 	if err != nil {
-		return nil, invalidf("not a gzip stream: %v", err)
+		return nil, dr.InvalidBackupf("not a gzip stream: %w", err)
 	}
 	defer func() {
 		_ = gz.Close()
@@ -227,11 +235,14 @@ func (Files) Extract(ctx context.Context, archivePath string, plan func(name, ki
 			break
 		}
 		if err != nil {
-			return nil, invalidf("read tar: %v", err)
+			return nil, dr.InvalidBackupf("read tar: %w", err)
 		}
 		kind := ""
-		if header.Typeflag != tar.TypeReg {
+		switch {
+		case header.Typeflag != tar.TypeReg:
 			kind = fmt.Sprintf("%q", header.Typeflag)
+		case sparse(header):
+			kind = "sparse"
 		}
 		p, err := plan(header.Name, kind)
 		if err != nil {
@@ -247,9 +258,33 @@ func (Files) Extract(ctx context.Context, archivePath string, plan func(name, ki
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, invalidf("corrupt gzip stream: %v", err)
+		return nil, dr.InvalidBackupf("corrupt gzip stream: %w", err)
 	}
 	return entries, nil
+}
+
+// sparse reports whether the archive stores only part of the entry of
+// header, the rest being holes it declares (the sparse formats of GNU tar in
+// extended headers, whose records all begin with "GNU.sparse."): the tar
+// reader would hand out the size the entry declares, which a few hundred
+// bytes of archive can set to anything, not the bytes the archive holds. An
+// archive LedgerDB wrote has no such entry; the old sparse format has a type
+// code of its own, and is not a regular file already.
+//
+// Why by the records and not by what the reader did with them: the entry is
+// then refused whatever version of the format the reader of this Go
+// expands.
+//
+// Time: O(r) | Space: O(1), where r is the number of extended header
+// records of the entry: none in an archive LedgerDB wrote, but for a name
+// over 100 bytes or a size over 8 GiB.
+func sparse(header *tar.Header) bool {
+	for key := range header.PAXRecords {
+		if strings.HasPrefix(key, "GNU.sparse.") {
+			return true
+		}
+	}
+	return false
 }
 
 // extractEntry does with the bytes of the entry name, read from r, what p
@@ -278,6 +313,13 @@ func extractEntry(ctx context.Context, name string, r io.Reader, p dr.EntryPlan)
 // O_EXCL makes two names that map to the same file (case-insensitive file
 // systems) fail loudly instead of one silently replacing the other.
 //
+// Guarantees: dst holds what r gives to its end. r is the tar reader at an
+// entry Extract found to be a regular file that is not sparse, so that is
+// the bytes the archive stores for the entry, as many as its header
+// declares: the bound of a staged file. No constant bounds it further (a
+// bundle is as large as its repository): an archive that declares more than
+// the file system holds fails here with the error of the write, and the use
+// case removes its staging directory.
 // Errors: dr.ErrInvalidBackup when dst exists; those of hashCopy. Other
 // errors name the failed step and wrap its cause: a directory or dst that
 // cannot be created, dst that cannot be closed. A copy error wins over a
@@ -294,7 +336,7 @@ func stage(ctx context.Context, name string, r io.Reader, dst string) (dr.Backup
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			return dr.BackupFile{}, invalidf("entry %q collides with another entry", name)
+			return dr.BackupFile{}, dr.InvalidBackupf("entry %q collides with another entry", name)
 		}
 		return dr.BackupFile{}, fmt.Errorf("stage %s: %w", name, err)
 	}
@@ -313,8 +355,8 @@ func stage(ctx context.Context, name string, r io.Reader, dst string) (dr.Backup
 // more than limit of them.
 //
 // Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup when the entry cannot
-// be read to its end (the cause is text, not in the chain) and when it has
-// more than limit bytes.
+// be read to its end (the cause behind it) and when it has more than limit
+// bytes.
 // Concurrency: the call owns r.
 // Why limit+1 bytes: reading one byte past the limit is how an entry that is
 // too large is told apart from one exactly at it, without trusting the size
@@ -327,10 +369,10 @@ func readKept(ctx context.Context, name string, r io.Reader, limit int64) ([]byt
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, invalidf("read %s: %v", name, err)
+		return nil, dr.InvalidBackupf("read %s: %w", name, err)
 	}
 	if int64(len(data)) > limit {
-		return nil, invalidf("%s is larger than %d bytes", name, limit)
+		return nil, dr.InvalidBackupf("%s is larger than %d bytes", name, limit)
 	}
 	return data, nil
 }
@@ -340,8 +382,7 @@ func readKept(ctx context.Context, name string, r io.Reader, limit int64) ([]byt
 // write failures are local I/O errors.
 //
 // Errors: ctx.Err() when ctx ends; dr.ErrInvalidBackup for a failed read
-// (the cause is text, not in the chain); w's error, wrapped, behind the step
-// and the name.
+// (the cause behind it); w's error, wrapped, behind the step and the name.
 // Concurrency: the call owns w and r.
 //
 // Time: O(b) | Space: O(1), where b is the size of the entry.
@@ -354,7 +395,7 @@ func hashCopy(ctx context.Context, name string, w io.Writer, r io.Reader) (dr.Ba
 			return dr.BackupFile{}, ctxErr
 		}
 		if src.err != nil {
-			return dr.BackupFile{}, invalidf("read %s: %v", name, err)
+			return dr.BackupFile{}, dr.InvalidBackupf("read %s: %w", name, err)
 		}
 		return dr.BackupFile{}, fmt.Errorf("extract %s: %w", name, err)
 	}
@@ -393,13 +434,12 @@ func (r *readErrRecorder) Read(p []byte) (int, error) {
 //
 // Requires: every Rel was accepted by filepath.Localize when it was staged;
 // the check is repeated here.
-// Errors: dr.ErrInvalidBackup for a Rel this system cannot represent; the
+// Errors: ctx.Err(), as it is, once ctx has ended, noticed before a file is
+// copied; dr.ErrInvalidBackup for a Rel this system cannot represent; the
 // operating system's error, wrapped behind the Rel, when a directory or the
 // file cannot be written. The files copied before a failure stay: the use
 // case then removes the whole directory.
-// Concurrency: safe for distinct targets. ctx is not consulted: the files
-// are small (db.yaml, schemas, migrations), and the integrity verify that
-// follows notices a canceled context.
+// Concurrency: safe for distinct targets.
 // Why a plain write and no temporary file renamed over each: no reader can
 // see the directory before the restore publishes it, whole, so a rename for
 // each file would buy nothing. Why a copy and no rename of the staged file:
@@ -408,11 +448,14 @@ func (r *readErrRecorder) Read(p []byte) (int, error) {
 // the create call can apply.
 //
 // Time: O(Σb) | Space: O(1), where b is the size of one file.
-func (Files) Install(_ context.Context, target string, files []dr.StagedFile) error {
+func (Files) Install(ctx context.Context, target string, files []dr.StagedFile) error {
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		local, err := filepath.Localize(file.Rel)
 		if err != nil {
-			return invalidf("entry %q: %v", file.Rel, err)
+			return dr.InvalidBackupf("entry %q: %w", file.Rel, err)
 		}
 		dst := filepath.Join(target, local)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {

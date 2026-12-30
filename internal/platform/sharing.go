@@ -20,7 +20,8 @@ import (
 // helper here runs its operation once, at the cost of a call.
 //
 // Concurrency: the helpers keep nothing; each runs its operation on the
-// goroutine of its caller, which sleeps between attempts.
+// goroutine of its caller, which sleeps between attempts. The sleep takes
+// no context: it is bounded (see the package comment).
 
 // sharingRetryDelays are the waits before each new attempt of a file
 // operation Windows refused because another handle has the file open: another

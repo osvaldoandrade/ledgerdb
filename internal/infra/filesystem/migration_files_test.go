@@ -169,3 +169,31 @@ func TestMigrationFilesWithSchemaFile(t *testing.T) {
 		t.Fatalf("WithSchemaFile without a temporary directory = %v (use called: %v)", err, called)
 	}
 }
+
+// TestMigrationFilesHonourTheirContext checks that List and Read stop on a
+// context that has ended, with the context's error itself and nothing read:
+// an apply that is interrupted stops between two migration files. List
+// still names the directory, as it does with every error. WithSchemaFile
+// creates no file then.
+func TestMigrationFilesHonourTheirContext(t *testing.T) {
+	repo := t.TempDir()
+	path := filepath.Join(repo, "migrations", "0001_a.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if dir, names, err := (MigrationFiles{RepoPath: repo}).List(ctx); dir != filepath.Dir(path) || names != nil || err != context.Canceled {
+		t.Fatalf("List with a canceled context = %q, %q, %v; want the directory, no names and context.Canceled itself", dir, names, err)
+	}
+	if data, err := (MigrationFiles{RepoPath: repo}).Read(ctx, path); data != nil || err != context.Canceled {
+		t.Fatalf("Read with a canceled context = %q, %v; want nothing and context.Canceled itself", data, err)
+	}
+	used := false
+	if err := (MigrationFiles{}).WithSchemaFile(ctx, []byte("{}"), func(string) error { used = true; return nil }); err != context.Canceled || used {
+		t.Fatalf("WithSchemaFile with a canceled context = %v, file handed out: %v; want context.Canceled itself and no file", err, used)
+	}
+}

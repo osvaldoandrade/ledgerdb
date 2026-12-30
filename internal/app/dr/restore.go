@@ -112,11 +112,11 @@ func (s *RestoreService) Restore(ctx context.Context, opts RestoreOptions) (Rest
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	absTarget, near, err := s.openTarget(ctx, opts.TargetPath)
+	absTarget, near, err := s.openTarget(opts.TargetPath)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	work, removeWork, err := s.files.Scratch(ctx, near, "ledgerdb-restore-")
+	work, removeWork, err := s.files.Scratch(near, "ledgerdb-restore-")
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("create staging dir: %w", err)
 	}
@@ -135,7 +135,7 @@ func (s *RestoreService) Restore(ctx context.Context, opts RestoreOptions) (Rest
 		// Zero, but beside ErrIntegrityFailed, where it lists the issues.
 		return result, err
 	}
-	if err := s.publish(ctx, build, absTarget); err != nil {
+	if err := s.publish(build, absTarget); err != nil {
 		return RestoreResult{}, err
 	}
 	result.TargetPath = absTarget
@@ -169,7 +169,7 @@ func (s *RestoreService) VerifyBackup(ctx context.Context, inputPath string) (Ba
 	if err != nil {
 		return BackupVerifyResult{}, err
 	}
-	work, removeWork, err := s.files.Scratch(ctx, "", "ledgerdb-backup-verify-")
+	work, removeWork, err := s.files.Scratch("", "ledgerdb-backup-verify-")
 	if err != nil {
 		return BackupVerifyResult{}, fmt.Errorf("create verify dir: %w", err)
 	}
@@ -228,7 +228,7 @@ func (s *RestoreService) resolveInput(input string) (string, error) {
 // Time: O(n + d·log d) | Space: O(n + d), where n is the length of the path
 // and d the number of entries of a directory already there (Target lists
 // them, sorted).
-func (s *RestoreService) openTarget(ctx context.Context, target string) (absTarget, near string, err error) {
+func (s *RestoreService) openTarget(target string) (absTarget, near string, err error) {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		target = "restored-" + s.clock.Now().UTC().Format("20060102T150405Z")
@@ -236,7 +236,7 @@ func (s *RestoreService) openTarget(ctx context.Context, target string) (absTarg
 	if absTarget, err = absPath(s.files, "target", target); err != nil {
 		return "", "", err
 	}
-	state, err := s.files.Target(ctx, absTarget)
+	state, err := s.files.Target(absTarget)
 	if err == nil {
 		err = refusal(state, absTarget)
 	}
@@ -349,9 +349,9 @@ func (s *RestoreService) verify(ctx context.Context, build string, result Restor
 // Time: O(d·log d) | Space: O(d), where d is the number of entries of the
 // repository directory, which Publish lists in name order (one rename when
 // the target does not exist).
-func (s *RestoreService) publish(ctx context.Context, build, target string) error {
+func (s *RestoreService) publish(build, target string) error {
 	s.restorer.ForgetRepo(build)
-	state, err := s.files.Publish(ctx, build, target)
+	state, err := s.files.Publish(build, target)
 	if err != nil {
 		return err
 	}
@@ -414,21 +414,24 @@ type extraction struct {
 //
 // Errors: ErrInvalidBackup, wrapped with the reason, for the first check
 // that fails, in this order: an unsafe name (checkEntryName), a name seen
-// before, an entry that is not a regular file (links in particular could
-// point the extraction outside the staging directory), and a repo/ entry
-// that is not a restorable repository file or not a local path here.
+// before, an entry that is not a regular file whose bytes the archive
+// stores (links in particular could point the extraction outside the
+// staging directory, and a sparse entry declares bytes the archive does not
+// hold, without bound: what is staged would no longer be bounded by what
+// the archive stores), and a repo/ entry that is not a restorable
+// repository file or not a local path here.
 //
 // Time: O(n) | Space: O(n), where n is the length of name.
 func (x *extraction) plan(name, kind string) (EntryPlan, error) {
 	if err := checkEntryName(name); err != nil {
-		return EntryPlan{}, invalidf("%v", err)
+		return EntryPlan{}, InvalidBackupf("%w", err)
 	}
 	if _, dup := x.seen[name]; dup {
-		return EntryPlan{}, invalidf("duplicate entry %q", name)
+		return EntryPlan{}, InvalidBackupf("duplicate entry %q", name)
 	}
 	x.seen[name] = struct{}{}
 	if kind != "" {
-		return EntryPlan{}, invalidf("entry %q is not a regular file (type %s)", name, kind)
+		return EntryPlan{}, InvalidBackupf("entry %q is not a regular file (type %s)", name, kind)
 	}
 
 	switch {
@@ -442,11 +445,11 @@ func (x *extraction) plan(name, kind string) (EntryPlan, error) {
 	case strings.HasPrefix(name, BackupRepoDir+"/"):
 		rel := strings.TrimPrefix(name, BackupRepoDir+"/")
 		if !isRestorableRepoFile(rel) {
-			return EntryPlan{}, invalidf("entry %q is not a restorable repository file", name)
+			return EntryPlan{}, InvalidBackupf("entry %q is not a restorable repository file", name)
 		}
 		local, err := filepath.Localize(rel)
 		if err != nil {
-			return EntryPlan{}, invalidf("entry %q: %v", name, err)
+			return EntryPlan{}, InvalidBackupf("entry %q: %w", name, err)
 		}
 		return x.stageRepoFile(rel, filepath.Join(x.stagingDir, BackupRepoDir, local), false), nil
 	case strings.HasPrefix(name, SidecarDirName+"/"):
@@ -491,21 +494,21 @@ func (x *extraction) finish(entries []ExtractedEntry) (extractedArchive, error) 
 	}
 
 	if !manifestSeen {
-		return extractedArchive{}, invalidf("missing %s", BackupManifestName)
+		return extractedArchive{}, InvalidBackupf("missing %s", BackupManifestName)
 	}
 	var manifest BackupManifest
 	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		return extractedArchive{}, invalidf("parse %s: %v", BackupManifestName, err)
+		return extractedArchive{}, InvalidBackupf("parse %s: %w", BackupManifestName, err)
 	}
 	if x.bundlePath == "" {
-		return extractedArchive{}, invalidf("missing %s", BackupBundleName)
+		return extractedArchive{}, InvalidBackupf("missing %s", BackupBundleName)
 	}
 	version := manifest.FormatVersion
 	if version == 0 {
-		return extractedArchive{}, invalidf("format_version missing")
+		return extractedArchive{}, InvalidBackupf("format_version missing")
 	}
 	if version < BackupFormatV1 || version > BackupFormatVersion {
-		return extractedArchive{}, invalidf("unsupported format_version %d (this ledgerdb reads %d to %d)",
+		return extractedArchive{}, InvalidBackupf("unsupported format_version %d (this ledgerdb reads %d to %d)",
 			version, BackupFormatV1, BackupFormatVersion)
 	}
 	format := archiveFormats[version]
@@ -538,10 +541,10 @@ func (x *extraction) finish(entries []ExtractedEntry) (extractedArchive, error) 
 func checkV1(manifest BackupManifest, files map[string]BackupFile, _ []string) (int, error) {
 	bundle := files[BackupBundleName]
 	if !strings.EqualFold(bundle.SHA256, manifest.BundleHash) {
-		return 0, invalidf("bundle hash mismatch (expected %s got %s)", manifest.BundleHash, bundle.SHA256)
+		return 0, InvalidBackupf("bundle hash mismatch (expected %s got %s)", manifest.BundleHash, bundle.SHA256)
 	}
 	if manifest.BundleSize != 0 && manifest.BundleSize != bundle.Size {
-		return 0, invalidf("bundle size mismatch (expected %d got %d)", manifest.BundleSize, bundle.Size)
+		return 0, InvalidBackupf("bundle size mismatch (expected %d got %d)", manifest.BundleSize, bundle.Size)
 	}
 	return 1, nil
 }
@@ -560,32 +563,32 @@ func checkV1(manifest BackupManifest, files map[string]BackupFile, _ []string) (
 // the number of entries.
 func checkV2(manifest BackupManifest, files map[string]BackupFile, order []string) (int, error) {
 	if len(manifest.Files) == 0 {
-		return 0, invalidf("%s lists no files", BackupManifestName)
+		return 0, InvalidBackupf("%s lists no files", BackupManifestName)
 	}
 	listed := make(map[string]struct{}, len(manifest.Files))
 	for _, want := range manifest.Files {
 		if _, dup := listed[want.Name]; dup {
-			return 0, invalidf("%s lists %q twice", BackupManifestName, want.Name)
+			return 0, InvalidBackupf("%s lists %q twice", BackupManifestName, want.Name)
 		}
 		listed[want.Name] = struct{}{}
 		got, ok := files[want.Name]
 		if !ok {
-			return 0, invalidf("%q is listed in %s but missing from the archive", want.Name, BackupManifestName)
+			return 0, InvalidBackupf("%q is listed in %s but missing from the archive", want.Name, BackupManifestName)
 		}
 		if got.Size != want.Size {
-			return 0, invalidf("%s: size mismatch (manifest %d, archive %d)", want.Name, want.Size, got.Size)
+			return 0, InvalidBackupf("%s: size mismatch (manifest %d, archive %d)", want.Name, want.Size, got.Size)
 		}
 		if !strings.EqualFold(got.SHA256, want.SHA256) {
-			return 0, invalidf("%s: sha256 mismatch (manifest %s, archive %s)", want.Name, want.SHA256, got.SHA256)
+			return 0, InvalidBackupf("%s: sha256 mismatch (manifest %s, archive %s)", want.Name, want.SHA256, got.SHA256)
 		}
 	}
 	for _, name := range order {
 		if _, ok := listed[name]; !ok {
-			return 0, invalidf("entry %q is not listed in %s", name, BackupManifestName)
+			return 0, InvalidBackupf("entry %q is not listed in %s", name, BackupManifestName)
 		}
 	}
 	if manifest.BundleHash != "" && !strings.EqualFold(manifest.BundleHash, files[BackupBundleName].SHA256) {
-		return 0, invalidf("bundle_hash does not match the archived bundle")
+		return 0, InvalidBackupf("bundle_hash does not match the archived bundle")
 	}
 	return len(manifest.Files), nil
 }
