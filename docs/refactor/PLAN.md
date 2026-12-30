@@ -158,7 +158,7 @@ measurement against `main`.
 | Domain | `internal/domain` | standard library without I/O | any I/O package, any other module, any other package of this one |
 | Use cases | `internal/app/*` | `domain`, other `app` packages, standard library without I/O | `os`, `os/exec`, `net`, `net/http`, `database/sql`, `archive/*`, `compress/*`, any other module, `infra`, `cli`, `wire`, `platform`, `buildinfo` |
 | Driven adapters | `internal/infra/*`, `internal/platform` | `domain`, `app` (the ports and their types), the standard library, other modules | `cli`, `wire`, `pkg` |
-| Driving adapter | `internal/cli` | `domain`, `app`, `platform` (logger), `buildinfo`, cobra and pflag | `infra`, go-git, SQLite, `wire`, `pkg` |
+| Driving adapter | `internal/cli` | `domain`, `app`, `buildinfo`, cobra and pflag | `infra`, `platform`, go-git, SQLite, `wire`, `pkg` |
 | Composition roots | `internal/wire`, `internal/wire/core`, `pkg/ledgerdb`, `pkg/ledgerdbsdk`, `cmd/ledgerdb` | everything inside | each other, except `pkg/ledgerdb` → `wire`, `wire` → `wire/core`, `pkg/ledgerdbsdk` → `wire/core` and `cmd` → `pkg/ledgerdb` |
 
 `internal/archtest` holds a test that reads the imports of every non-test
@@ -290,6 +290,12 @@ it R2-11, which moves the git adapter's files and so waits for every package
 that edits them. Where those two meet they keep to one side each: the names
 the CLI's tests import from the adapter stay where they are, R2-11 adds only
 its own rows to the import rules, and only new files to `internal/platform`.
+R2-9 takes the logger out of the CLI's imports: it comes through a family of
+its dependencies, like every other adapter. R2-11 leaves `gitrepo` as the
+document store and puts what needs neither a repository handle nor a document
+in four packages below it, none of which imports it: `gitexec` (the git
+program), `objstore` (objects, packs, refs and the repository lock), `remote`
+(tokens, push, fetch, clone) and `maint` (the file work of maintenance).
 
 Items that span packages are split by file. The due policy of A14, the
 doctor verdict of B7 and the remedies of A16 are added by R2-10 and adopted
