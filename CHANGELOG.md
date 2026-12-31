@@ -93,10 +93,10 @@ is called out under **Storage contract**.
 - **A write never replaces a transaction file.** Two writes of the same
   operation to one document within one nanosecond of the clock (a coarse
   clock, as on Windows, or one that stepped back) left one file and a chain
-  that named a missing parent. A patch, a delete and a revert now stamp one
-  nanosecond after the head they read; a put is refused with the retryable
-  `stream head changed` (exit 4), and so is a sync resolution that would
-  replace a file.
+  that named a missing parent. A put, a patch, a delete and a revert now
+  stamp one nanosecond after the head they read, and the store refuses any
+  write that would still replace a file, a sync resolution among them, with
+  the retryable `stream head changed` (exit 4).
 - **A write that was committed while its last flush failed returns its
   result.** The CLI prints the result and exits 1 with `retryable: false`
   and `committed`, `commit` and `tx_id` in the details; the SDK returns the
@@ -151,6 +151,20 @@ is called out under **Storage contract**.
   not found in repo`.
 - **Windows**: a reader of `db.yaml`, `schema.json` or `indexes.json` no
   longer fails the write that replaces the file.
+- **Go SDK: a `RepoPath` with blanks around it opens the repository in its
+  own format.** `db.yaml` was read through the path as given, was not
+  found, and a repository without documents was opened as sharded and
+  append whatever its `db.yaml` said, and written into.
+- **`collection apply --indexes` refuses a JSON object** (`decode indexes:
+  expected a JSON array, got an object`). It was cut at its commas and
+  written as indexes that named nothing.
+- **`maintenance run` fails when its sidecar step fails.** A step that
+  reported itself skipped together with an error was recorded as skipped,
+  and the error was dropped.
+- **`index sync` and `index watch` report a sidecar that does not close**
+  (exit 1; `index sync` prints no result then). They exited 0.
+- **`schema scaffold --force` replaces its file as a whole**: a crash, or a
+  reader at the wrong moment, found a file cut short.
 
 ### Fixed
 
@@ -243,6 +257,26 @@ is called out under **Storage contract**.
   (`… (remove failed clone: …)`).
 - A git command that writes without end no longer fills the memory of the
   process: 1 MiB of each of its streams is kept.
+- **`serve`**: told to stop with requests already sent, it answers the one
+  in flight and no other (it answered more about half the time); a panic of
+  its idle maintenance is logged and `serve` goes on, where the process
+  died; the write-through of `--index-db` follows a mutating command
+  however it ended, since a write can be committed and still exit 1; a
+  request that names the standard output of the process (`/dev/stdout`,
+  `/dev/fd/1`, `CONOUT$`) is refused like one that names its standard
+  input, where its output landed between two responses.
+- **A panic inside a command is reported as an internal error** (exit 1,
+  as JSON with `--json`, the stack in a log line). The Go runtime printed
+  its trace and exited 2, the code of a mistake of the caller.
+- **`index watch`** ends at once on a second SIGINT or SIGTERM; it ignored
+  every signal after the first while it wound down.
+- **Go SDK**: a client made before its repository exists reads the
+  repository's format the first time an operation finds one, and is held
+  to its configured format as `New` holds it (it kept the defaults for
+  life); a sidecar read that a concurrent `Close` overtakes returns
+  `ErrIndexNotOpen`, not the driver's `sql: database is closed`; the pack
+  files a process keeps open are closed a minute after its last client
+  closed.
 
 ### Added
 
@@ -302,6 +336,17 @@ is called out under **Storage contract**.
   allocations less per process.
 - `migrate apply` reads `db.yaml` once more per migration it records, 15 to
   20 µs each.
+- **`serve --index-db` keeps its sidecar open** instead of opening and
+  closing it around every write: a put with its write-through takes 2.4 ms
+  instead of 3.6 ms. The sidecar is closed when a sync fails and when
+  `serve` ends, and opened again when its file is removed or replaced.
+  Until the next checkpoint a power loss can cost the sidecar more of its
+  last transactions than before; it stays consistent, and the next sync
+  brings it to `main`, as for `index watch`. On Windows the file cannot be
+  removed while `serve` holds it.
+- **A put no longer fails when the clock has not passed the last write of
+  its document**: it is stamped one nanosecond later, as the other writes
+  are.
 
 ### Storage contract
 
@@ -353,6 +398,15 @@ is called out under **Storage contract**.
   `pack object <id>: `, `write pack file: `).
 - A sync that is refused again names the conflicts ref of the earlier
   attempt.
+- A command that panics exits 1 (`internal`), where the runtime exited 2.
+- A `serve` response to a mutating command that exited non-zero carries
+  `index_sync` when `--index-db` is set.
+- New error texts: `decode indexes: expected a JSON array, got an object`
+  (exit 1, as the other errors of `--indexes`); `invalid request: <name>
+  would write to the serve protocol stream; name a file` (exit 2).
+- `schema scaffold --force` needs a writable directory (it renames a new
+  file into place), and another hard link to the old file keeps the old
+  content.
 
 ## v0.3.2 — 2026-12-25
 
