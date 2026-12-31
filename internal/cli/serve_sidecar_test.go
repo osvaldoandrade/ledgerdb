@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -202,18 +203,38 @@ func TestServeOpensItsSidecarAgainWhenItsFileIsGone(t *testing.T) {
 // write does whose flush failed once main had moved
 // (domain.ErrDurabilityUnknown, exit 1).
 //
-// Invariants: the embedded Documents is nil, so any other doc command
-// panics.
+// Its reads find no document, and with explode set its put panics.
+//
+// Invariants: the embedded Documents is nil, so any doc command but put and
+// get panics.
+// Why the panic is one the fake raises, and not the call of a use case that
+// is not there: a nil dereference is a hardware exception, which Windows
+// delivers on the stack of the goroutine that faulted, and the runtime ends
+// the process when that stack has no room left for it.
 type failingPutDocs struct {
-	Documents // nil: only PutService is called
+	Documents // nil: only PutService and GetService are called
+
+	explode bool
 }
 
 // PutService returns d as the use case of `doc put`.
 func (d failingPutDocs) PutService(Config) DocPutter { return d }
 
-// Put reports the commit of the write beside the error of its flush.
-func (failingPutDocs) Put(context.Context, string, string, []byte) (chain.PutResult, error) {
+// GetService returns d as the use case of `doc get`.
+func (d failingPutDocs) GetService(Config) DocGetter { return d }
+
+// Put reports the commit of the write beside the error of its flush, or
+// panics when d explodes.
+func (d failingPutDocs) Put(context.Context, string, string, []byte) (chain.PutResult, error) {
+	if d.explode {
+		panic("the put exploded")
+	}
 	return chain.PutResult{CommitHash: "commit-1", TxHash: "hash-1", TxID: "tx-1"}, domain.ErrDurabilityUnknown
+}
+
+// Get finds no document.
+func (failingPutDocs) Get(context.Context, string, string) (docapp.GetResult, error) {
+	return docapp.GetResult{}, domain.ErrDocNotFound
 }
 
 // TestServeSyncsAfterAWriteThatExitedNonZero checks that the write-through
@@ -244,7 +265,7 @@ func TestServeSyncsAfterAWriteThatExitedNonZero(t *testing.T) {
 		t.Errorf("a read with the sidecar at main: index_sync %+v after %d sync(s); want none", read.IndexSync, len(index.synced))
 	}
 	// Nor does a request whose command panicked: its result names none.
-	srv.deps.Docs = nil
+	srv.deps.Docs = failingPutDocs{explode: true}
 	if panicked := throughRequest(srv, "doc", "put", "users", "u3", "--payload", "{}"); panicked.ExitCode != ExitInternal || panicked.IndexSync != nil {
 		t.Errorf("a write that panicked: %+v with index_sync %+v; want an internal error and no write-through", panicked, panicked.IndexSync)
 	}

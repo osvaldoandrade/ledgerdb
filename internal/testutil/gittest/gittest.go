@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/go-git/go-git/v5"
@@ -169,6 +170,12 @@ func (c *SyncCounter) FullDir(string) error {
 // directory, that the script was told to write to. It skips tb on Windows,
 // which runs no shell script.
 //
+// Concurrency: no process is started while the script is open for writing
+// (syscall.ForkLock, held as a reader, which a fork waits for). A child
+// forked meanwhile by a test that runs in parallel would hold the
+// descriptor until its own exec, and Linux refuses to run a file somebody
+// has open for writing ("text file busy").
+//
 // Time: O(s) | Space: O(s), where s is the length of the script.
 func fakeGitScript(tb testing.TB, record string, script func(record string) string) (bin, recordPath string) {
 	tb.Helper()
@@ -177,7 +184,10 @@ func fakeGitScript(tb testing.TB, record string, script func(record string) stri
 	}
 	dir := tb.TempDir()
 	bin, recordPath = filepath.Join(dir, "git"), filepath.Join(dir, record)
-	if err := os.WriteFile(bin, []byte(script(recordPath)), 0o755); err != nil {
+	syscall.ForkLock.RLock()
+	err := os.WriteFile(bin, []byte(script(recordPath)), 0o755)
+	syscall.ForkLock.RUnlock()
+	if err != nil {
 		tb.Fatal(err)
 	}
 	return bin, recordPath
