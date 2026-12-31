@@ -39,10 +39,10 @@ type charWriteOptions struct {
 // reads is gone, naming what to read instead.
 func charStoreOptions(t *testing.T, client *Client) charWriteOptions {
 	t.Helper()
-	if client.repo.Store == nil {
+	if client.store == nil {
 		t.Fatal("the client has no git store")
 	}
-	options := reflect.ValueOf(client.repo.Store).Elem().FieldByName("options")
+	options := reflect.ValueOf(client.store).Elem().FieldByName("options")
 	if !options.IsValid() {
 		t.Fatal("gitrepo.Store no longer has an options field: read the store options of the client another way")
 	}

@@ -80,7 +80,8 @@ type SyncResult struct {
 // Guarantees: the result reports what ran also when Sync fails.
 // Errors: those of mapSyncErr: a *SyncConflictError; ErrSyncConflict,
 // ErrRemoteChanged or ErrInvalidConflictPolicy, wrapped; the others of the
-// sync (see remoteapp.Service.Sync).
+// sync (see remoteapp.Service.Sync). For a client made before its
+// repository, those of the format (see Client.bind), with a zero result.
 // Concurrency: safe from any goroutine and any process (see
 // remoteapp.Service.Sync).
 //
@@ -88,7 +89,11 @@ type SyncResult struct {
 // the size of what one fetch and one push transfer and r the size of the
 // local commits replayed.
 func (c *Client) Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
-	result, err := c.repo.RemoteService(c.historyMode).Sync(ctx, domain.SyncOptions{
+	f, err := c.format(ctx)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	result, err := c.repo().RemoteService(f.historyMode).Sync(ctx, domain.SyncOptions{
 		OnConflict:  domain.ConflictPolicy(opts.OnConflict),
 		MaxAttempts: opts.MaxAttempts,
 	})

@@ -56,6 +56,9 @@ var unclassedSentinels = map[string]string{
 	"app/index.ErrFetchUnavailable":           "no composition root builds an index sync without a fetcher",
 	"app/integrity.ErrIncrementalUnsupported": "the git store selects the changed streams and keeps the verified refs",
 
+	// What no command can meet: a use case only the Go SDK drives.
+	"app/query.ErrMissingOrderBy": "the paging of the Go SDK refuses a query without ORDER BY with it; no command pages a query",
+
 	// A fault of a run, with no better class.
 	"app/index.ErrStateUnavailable": "a state sync falls back to history on it; it is returned only when the state tree " +
 		"went missing after the sync began, a fault",

@@ -207,18 +207,38 @@ func parseManifest(data []byte) (domain.Manifest, error) {
 // Time: O(m + c·w) | Space: O(m + w), where m is the size of db.yaml and c
 // and w are as in DetectStreamFormat, which runs only without db.yaml.
 func (rt *Runtime) ResolveManifest(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, error) {
+	manifest, source, _, err := rt.ResolveManifestFound(ctx, repoPath, given)
+	return manifest, source, err
+}
+
+// ResolveManifestFound is ResolveManifest for a caller that must tell the
+// two cases of ManifestSourceDefault apart: found is false when db.yaml is
+// missing and repoPath holds no repository, and true whenever something
+// answered, db.yaml or the repository the detection opened, a repository
+// without documents included. The SDK asks: a client made where no
+// repository is reads the format of the one that is made there later, and
+// one made on a repository that says nothing keeps the defaults.
+//
+// Requires, guarantees, errors (each with found false) and concurrency:
+// those of ResolveManifest, which is this call without its third answer.
+// Why a second method and no fourth source: the CLI prints the source, and
+// both cases are the defaults to it; what tells them apart is known here
+// for nothing, where a caller would read the repository once more for it.
+//
+// Time: O(m + c·w) | Space: O(m + w), as ResolveManifest.
+func (rt *Runtime) ResolveManifestFound(ctx context.Context, repoPath, given string) (domain.Manifest, ManifestSource, bool, error) {
 	file, err := ReadManifestFile(given)
 	if err != nil {
-		return domain.Manifest{}, "", err
+		return domain.Manifest{}, "", false, err
 	}
 	if file.Exists {
 		if len(file.Problems) > 0 {
-			return domain.Manifest{}, "", fmt.Errorf("%w (fix %s or rewrite it with `ledgerdb --repo %s repair manifest`)",
+			return domain.Manifest{}, "", false, fmt.Errorf("%w (fix %s or rewrite it with `ledgerdb --repo %s repair manifest`)",
 				file.Problems[0], domain.ManifestFileName, given)
 		}
-		return file.Manifest, ManifestSourceFile, nil
+		return file.Manifest, ManifestSourceFile, true, nil
 	}
-	return rt.inferManifest(ctx, repoPath, given, false)
+	return rt.inferManifestFound(ctx, repoPath, given, false)
 }
 
 // inferManifest builds the manifest of a repository without db.yaml: the
@@ -238,6 +258,20 @@ func (rt *Runtime) ResolveManifest(ctx context.Context, repoPath, given string) 
 //
 // Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
 func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string, cloned bool) (domain.Manifest, ManifestSource, error) {
+	manifest, source, _, err := rt.inferManifestFound(ctx, repoPath, given, cloned)
+	return manifest, source, err
+}
+
+// inferManifestFound is inferManifest with one answer more: found is false
+// when repoPath holds no repository, which is no error and gives the
+// defaults, and true when the detection opened one, whatever it found
+// there. inferManifest says what is built and returned; the clone calls
+// that one, and ResolveManifestFound this one.
+//
+// Errors: those of inferManifest, each with found false.
+//
+// Time: O(c·w) | Space: O(w), with c and w as in DetectStreamFormat.
+func (rt *Runtime) inferManifestFound(ctx context.Context, repoPath, given string, cloned bool) (domain.Manifest, ManifestSource, bool, error) {
 	manifest := domain.Manifest{
 		Version:      domain.ManifestVersion,
 		Name:         filepath.Base(repoPath),
@@ -250,23 +284,23 @@ func (rt *Runtime) inferManifest(ctx context.Context, repoPath, given string, cl
 	case errors.Is(err, git.ErrRepositoryNotExists):
 		// Not a repository (yet): the command itself reports that, and
 		// commands that need no repository keep working.
-		return manifest, ManifestSourceDefault, nil
+		return manifest, ManifestSourceDefault, false, nil
 	case cloned && errors.Is(err, domain.ErrInvalidCollectionName):
-		return domain.Manifest{}, "", err
+		return domain.Manifest{}, "", false, err
 	case errors.Is(err, domain.ErrFormatAmbiguous):
-		return domain.Manifest{}, "", fmt.Errorf(
+		return domain.Manifest{}, "", false, fmt.Errorf(
 			"%s is missing in %s and %w; choose the format and write it with "+
 				"`ledgerdb --repo %s repair manifest --layout <flat|sharded> --history-mode <append|amend> --force`",
 			domain.ManifestFileName, given, err, given)
 	case err != nil:
-		return domain.Manifest{}, "", fmt.Errorf("detect stream format: %w", err)
+		return domain.Manifest{}, "", false, fmt.Errorf("detect stream format: %w", err)
 	case !format.Found:
-		return manifest, ManifestSourceDefault, nil
+		return manifest, ManifestSourceDefault, true, nil
 	}
 
 	manifest.StreamLayout = format.Layout
 	manifest.HistoryMode = format.HistoryMode
-	return manifest, ManifestSourceDetected, nil
+	return manifest, ManifestSourceDetected, true, nil
 }
 
 // ManifestRepair is the repoapp.ManifestRepairStore of one repository: what

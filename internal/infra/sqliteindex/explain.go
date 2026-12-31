@@ -19,10 +19,10 @@ const sqliteError = 1
 
 // ExplainQueryPlan runs query under EXPLAIN QUERY PLAN on a query-only
 // connection to the SQLite database at path, a sidecar, and returns the plan
-// in the order SQLite gives its steps, in the vocabulary of the query use
-// case, whose Explainer port it implements.
+// in the order SQLite gives its steps, in the vocabulary of the query
+// package (query.PlanRow).
 //
-// Requires: query is not blank; the use case refuses a blank one before it
+// Requires: query is not blank; the command refuses a blank one before it
 // gets here.
 // Guarantees: nothing is run but the explanation of one statement, which
 // SQLite compiles and does not execute, so nothing is written and no file

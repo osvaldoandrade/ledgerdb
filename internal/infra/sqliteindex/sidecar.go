@@ -14,8 +14,9 @@ import (
 
 // Sidecar works on a sidecar file that exists, without a Store: it
 // implements maintenance.SidecarMaintainer (Maintain), doctor.SidecarProbe
-// (IndexHead) and query.Explainer (ExplainQueryPlan, in explain.go). The
-// zero value is ready to use.
+// (IndexHead) and what `query explain` asks its plan of (ExplainQueryPlan,
+// in explain.go), and tells a root whether there is a file at all (Exists). The zero value is
+// ready to use.
 //
 // Invariants: it never creates a sidecar and never touches its schema.
 // Concurrency: a value without state; every call opens its own connection
@@ -109,6 +110,31 @@ func (Sidecar) IndexHead(ctx context.Context, dbPath string) (doctorapp.SidecarH
 		return doctorapp.SidecarHead{Exists: true}, fmt.Errorf("read ledger_index_state: %w", err)
 	}
 	return doctorapp.SidecarHead{Exists: true, LastCommit: strings.TrimSpace(lastCommit)}, nil
+}
+
+// Exists reports whether a sidecar file is at dbPath, for a root that has
+// the sidecar examined only when there is one (the SDK's Doctor): it asks
+// before it names the path to the diagnosis, which reports a sidecar that
+// is missing as a finding.
+//
+// Guarantees: nothing is opened or created. A blank path and a directory
+// are no sidecar: false, without an error.
+// Errors: that of the stat, as it is, for anything but a missing file: the
+// caller says what it was doing.
+//
+// Time: O(1) | Space: O(1): one stat.
+func (Sidecar) Exists(dbPath string) (bool, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return false, nil
+	}
+	info, err := os.Stat(dbPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return !info.IsDir(), nil
 }
 
 // openSidecar returns OpenExisting's one-connection handle on the database

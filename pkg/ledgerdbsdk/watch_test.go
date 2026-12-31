@@ -9,12 +9,21 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
-// watchTestTimeout bounds every wait of the watch tests: long enough for a
-// loaded machine, short enough that a loop that blocks fails its test
-// instead of hanging until the go test timeout.
-const watchTestTimeout = 5 * time.Second
+// watchTestTimeout bounds every wait of the watch tests for something that
+// must happen: a minute, as the waits of internal/testutil, so that a
+// machine busy with other work does not fail a test, while a loop that
+// blocks still fails its own test long before the go test timeout.
+const watchTestTimeout = time.Minute
+
+// watchDefectWindow is how long a test that checks that something does NOT
+// happen (a stopper that returns while its loop still runs, a Close that
+// returns before the sidecar is closed) gives it to happen. No length of it
+// can fail an implementation that is right; it only bounds how long one
+// that is wrong has to show.
+const watchDefectWindow = 200 * time.Millisecond
 
 // openWatchTestClient returns a client opened with Open, sidecar open and no
 // watch running, on a new sharded/append repository without remote, whose
@@ -81,13 +90,7 @@ func TestCloseWithUnreadWatchResultsReturnsPromptly(t *testing.T) {
 		t.Fatalf("StartIndexWatch: %v", err)
 	}
 	results := client.WatchResults()
-	deadline := time.Now().Add(watchTestTimeout)
-	for len(results) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("watch never produced a result")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "the first result of the watch", func() bool { return len(results) > 0 })
 	// The loop must have tried to report again into the full channel before
 	// Close: a document written now reaches the sidecar only through a sync
 	// that follows the unread result, and that sync reports. If it never
@@ -271,12 +274,16 @@ func TestEveryStopperWaitsForTheEndOfTheLoop(t *testing.T) {
 	client.watchMu.Unlock()
 
 	stoppers := []func() error{client.StopIndexWatch, client.StopIndexWatch, client.Close, client.StopIndexWatch}
-	returned := make(chan int, len(stoppers))
+	started, returned := make(chan struct{}, len(stoppers)), make(chan int, len(stoppers))
 	for i, stop := range stoppers {
 		go func() {
+			started <- struct{}{}
 			_ = stop()
 			returned <- i
 		}()
+	}
+	for range stoppers {
+		testutil.Receive(t, "a stopper to start", started)
 	}
 	select {
 	case <-ctx.Done(): // a stopper has canceled the loop: the watch is stopping
@@ -292,7 +299,7 @@ func TestEveryStopperWaitsForTheEndOfTheLoop(t *testing.T) {
 	case i := <-returned:
 		close(release)
 		t.Fatalf("stopper %d returned while the loop of the watch was still running", i)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(watchDefectWindow):
 	}
 
 	close(release)

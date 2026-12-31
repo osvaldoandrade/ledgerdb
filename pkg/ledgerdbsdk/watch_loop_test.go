@@ -136,13 +136,7 @@ func TestWatchLoopNeverBlocksOnUnreadErrors(t *testing.T) {
 	fake := &scriptedWatchSync{results: failures}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, maxBackoff: time.Microsecond}, fake.sync)
 
-	deadline := time.Now().Add(watchTestTimeout)
-	for fake.count() < 20 {
-		if time.Now().After(deadline) {
-			t.Fatalf("loop stalled after %d syncs with unread errors", fake.count())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "twenty syncs of a loop whose errors nobody reads", func() bool { return fake.count() >= 20 })
 	cancel()
 	if err := watchReturnsWithin(t, "loop shutdown", func() error { <-w.done; return nil }); err != nil {
 		t.Fatal(err)
@@ -163,13 +157,7 @@ func TestWatchLoopCoalescesUnreadResults(t *testing.T) {
 	fake := &scriptedWatchSync{changed: true}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, emit: true}, fake.sync)
 
-	deadline := time.Now().Add(watchTestTimeout)
-	for fake.count() < 10 {
-		if time.Now().After(deadline) {
-			t.Fatalf("loop stalled after %d syncs with unread results", fake.count())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "ten syncs of a loop whose results nobody reads", func() bool { return fake.count() >= 10 })
 	cancel()
 	watchReceive(t, "the end of the loop", w.done)
 	merged, ok := watchReceive(t, "the pending merged result", w.results)
@@ -189,13 +177,7 @@ func TestWatchLoopCoalescesUnreadResults(t *testing.T) {
 func TestWatchLoopOnlyChangesSkipsEmptySyncs(t *testing.T) {
 	fake := &scriptedWatchSync{}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, emit: true, onlyChanges: true}, fake.sync)
-	deadline := time.Now().Add(watchTestTimeout)
-	for fake.count() < 5 {
-		if time.Now().After(deadline) {
-			t.Fatal("loop stalled")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "five syncs of the loop", func() bool { return fake.count() >= 5 })
 	cancel()
 	watchReceive(t, "the end of the loop", w.done)
 	if result, ok := watchReceive(t, "the end of the results", w.results); ok {

@@ -14,7 +14,8 @@ var (
 	// Config.RepoPath.
 	ErrRepoPathRequired = errors.New("ledgerdb-sdk: repo path required")
 	// ErrIndexNotOpen is returned, itself, by the sidecar calls before
-	// OpenIndex and after Close.
+	// OpenIndex and after Close, and by one that was reading the sidecar
+	// when Close closed it.
 	ErrIndexNotOpen = errors.New("ledgerdb-sdk: index database is not open")
 	// ErrWatchRunning is returned, itself, by StartIndexWatch while a watch
 	// runs.

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 )
 
@@ -32,53 +33,6 @@ func newQueryTestClient(t *testing.T) *Client {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return &Client{cfg: Config{RepoPath: dir, Index: IndexConfig{DBPath: dbPath}}, indexStore: store, db: store.DB()}
-}
-
-// TestQueryCursorRoundTrip checks that a query cursor decodes to the offset
-// it was made for, with the current cursor version: a page cursor that does
-// not round-trip would resume a paginated query at the wrong row.
-func TestQueryCursorRoundTrip(t *testing.T) {
-	token := encodeQueryCursor(42)
-	if token == "" {
-		t.Fatal("expected non-empty token")
-	}
-	decoded, err := decodeQueryCursor(token)
-	if err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if decoded.Offset != 42 || decoded.Version != QueryCursorVersion {
-		t.Fatalf("round-trip mismatch: %+v", decoded)
-	}
-}
-
-// TestDecodeQueryCursorRejectsGarbage checks that a cursor that is not
-// base64 fails with an error matching ErrInvalidCursor, the one error a
-// caller can match for a bad cursor.
-func TestDecodeQueryCursorRejectsGarbage(t *testing.T) {
-	if _, err := decodeQueryCursor("!!!not-base64!!!"); !errors.Is(err, ErrInvalidCursor) {
-		t.Fatalf("expected ErrInvalidCursor, got %v", err)
-	}
-}
-
-// TestHasOrderBy checks the textual ORDER BY check of QueryPaginated: found
-// in either case, and absent from queries without one, which QueryPaginated
-// must refuse because SQLite may then return the rows of two pages in
-// different orders.
-func TestHasOrderBy(t *testing.T) {
-	cases := []struct {
-		query string
-		want  bool
-	}{
-		{"SELECT * FROM t ORDER BY id", true},
-		{"select * from t order by id", true},
-		{"SELECT * FROM t", false},
-		{"SELECT * FROM t WHERE x = 1", false},
-	}
-	for _, c := range cases {
-		if got := hasOrderBy(c.query); got != c.want {
-			t.Errorf("hasOrderBy(%q) = %v, want %v", c.query, got, c.want)
-		}
-	}
 }
 
 // TestQueryPaginatedAgainstSQLite checks QueryPaginated on a real SQLite
@@ -254,6 +208,10 @@ func TestQueryPaginatedPagesAQueryThatEndsInAComment(t *testing.T) {
 // punctuation, and they are not found inside longer words. A query with its
 // ORDER and its BY on two lines must then page, where it was refused with
 // ErrMissingOrderBy.
+//
+// The check is the use case's (internal/app/query, whose test of the same
+// name asks it directly); here every query goes through QueryPaginated,
+// which answers ErrMissingOrderBy exactly when the check finds no ORDER BY.
 func TestHasOrderByMatchesTheKeywordsAsWords(t *testing.T) {
 	cases := []struct {
 		query string
@@ -268,13 +226,14 @@ func TestHasOrderByMatchesTheKeywordsAsWords(t *testing.T) {
 		{"SELECT order_by FROM items", false},
 		{"SELECT id FROM items ORDERBY id", false},
 	}
+	client := newQueryTestItems(t, 4)
 	for _, c := range cases {
-		if got := hasOrderBy(c.query); got != c.want {
-			t.Errorf("hasOrderBy(%q) = %v, want %v", c.query, got, c.want)
+		_, _, err := client.QueryPaginated(context.Background(), c.query, nil, "", 3)
+		if got := err != ErrMissingOrderBy; got != c.want {
+			t.Errorf("QueryPaginated(%q) found an ORDER BY: %v (error %v), want %v", c.query, got, err, c.want)
 		}
 	}
 
-	client := newQueryTestItems(t, 4)
 	want := [][]int64{{1, 2, 3}, {4}}
 	if got := queryTestPages(t, client, "SELECT id FROM items\nORDER\n  BY id", nil, 3, 3); !slices.EqualFunc(got, want, slices.Equal[[]int64]) {
 		t.Errorf("pages of a query with ORDER and BY on two lines = %v, want %v", got, want)
@@ -285,7 +244,7 @@ func TestHasOrderByMatchesTheKeywordsAsWords(t *testing.T) {
 }
 
 // TestQueryPaginatedRejectsALimitAboveTheMaximum checks that a limit above
-// maxQueryPageLimit is refused with an error matching ErrInvalidCursor that
+// the largest page (queryapp.MaxPageLimit) is refused with an error matching ErrInvalidCursor that
 // names the limit, before the query runs, and that the maximum itself is
 // accepted. The largest int used to crash the caller: the room for that
 // many rows cannot be allocated, and the one row more that is asked of
@@ -295,14 +254,14 @@ func TestQueryPaginatedRejectsALimitAboveTheMaximum(t *testing.T) {
 	ctx := context.Background()
 	const query = `SELECT id FROM items ORDER BY id`
 
-	rows, next, err := client.QueryPaginated(ctx, query, nil, "", maxQueryPageLimit)
+	rows, next, err := client.QueryPaginated(ctx, query, nil, "", queryapp.MaxPageLimit)
 	if err != nil || len(rows) != 3 || next != "" {
-		t.Fatalf("limit %d: %d rows, cursor %q, error %v; want the 3 rows and no cursor", maxQueryPageLimit, len(rows), next, err)
+		t.Fatalf("limit %d: %d rows, cursor %q, error %v; want the 3 rows and no cursor", queryapp.MaxPageLimit, len(rows), next, err)
 	}
-	if math.MaxInt == maxQueryPageLimit {
+	if math.MaxInt == queryapp.MaxPageLimit {
 		return // an int of 32 bits holds no limit above the maximum
 	}
-	above := maxQueryPageLimit // a variable: as a constant the sum would not compile where int has 32 bits
+	above := queryapp.MaxPageLimit // a variable: as a constant the sum would not compile where int has 32 bits
 	above++
 	for _, limit := range []int{math.MaxInt, math.MaxInt - 1, above} {
 		rows, next, err := client.QueryPaginated(ctx, query, nil, "", limit)

@@ -180,12 +180,16 @@ func TestConcurrentCloseReturnsAfterTheSidecarIsClosed(t *testing.T) {
 
 		// Each call reports whether the sidecar still answered when it
 		// returned.
-		open := make(chan bool, 2)
+		started, open := make(chan struct{}, 2), make(chan bool, 2)
 		for i := 0; i < 2; i++ {
 			go func() {
+				started <- struct{}{}
 				_ = client.Close()
 				open <- db.PingContext(ctx) == nil
 			}()
+		}
+		for i := 0; i < 2; i++ {
+			testutil.Receive(t, "a Close call to start", started)
 		}
 		select {
 		case <-watchCtx.Done(): // a Close is stopping the watch
@@ -193,7 +197,9 @@ func TestConcurrentCloseReturnsAfterTheSidecarIsClosed(t *testing.T) {
 			close(release)
 			t.Fatalf("round %d: no Close stopped the watch", round)
 		}
-		time.Sleep(10 * time.Millisecond) // let the other call get as far as it can
+		// Both calls have started; the other one gets as far as it can. A
+		// longer or a shorter pause cannot fail a Close that is right.
+		time.Sleep(10 * time.Millisecond)
 		close(release)
 		for i := 0; i < 2; i++ {
 			select {
