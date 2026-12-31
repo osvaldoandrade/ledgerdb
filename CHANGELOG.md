@@ -18,6 +18,13 @@ is called out under **Storage contract**.
   (#171). With `GIT_DIR` or one of its kin in the environment, bundle,
   restore, gc, truncate and signed commits acted on that other repository,
   or failed.
+- **`query explain` runs one statement, and cannot write.** A query with a
+  second statement was answered with `explain takes one statement` after
+  SQLite had run what followed the first: `SELECT 1; PRAGMA query_only = 0;
+  DELETE FROM t` emptied the table, and an `ATTACH` created a file. Such a
+  query is now refused before the sidecar is opened.
+- **A restore refuses a sparse archive entry**: an archive of 2.5 kB could
+  expand to 1 TiB of zeros.
 
 ### Fixed (data safety)
 
@@ -83,6 +90,67 @@ is called out under **Storage contract**.
   rows, not for its limit; a client stays on the repository `New` resolved
   when the program changes directory; an index sync builds the declared
   indexes and counts violations as the CLI's does.
+- **A write never replaces a transaction file.** Two writes of the same
+  operation to one document within one nanosecond of the clock (a coarse
+  clock, as on Windows, or one that stepped back) left one file and a chain
+  that named a missing parent. A patch, a delete and a revert now stamp one
+  nanosecond after the head they read; a put is refused with the retryable
+  `stream head changed` (exit 4), and so is a sync resolution that would
+  replace a file.
+- **A write that was committed while its last flush failed returns its
+  result.** The CLI prints the result and exits 1 with `retryable: false`
+  and `committed`, `commit` and `tx_id` in the details; the SDK returns the
+  result with the error. The CLI printed nothing, and a client that retried
+  wrote twice.
+- **A writer that stalled while it held the ref lock no longer renames
+  another writer's lock over `main`**: the ownership of the lock is checked
+  at the rename, and the stalled writer fails with `ref lock was taken over
+  as stale`.
+- **What a stream's `HEAD` file holds never leads a read out of the
+  stream.** A damaged `HEAD` that held a path was followed, also into
+  another document: the read returned that document's transaction. A `HEAD`
+  is now followed only when it holds `tx/<file name>`; otherwise the
+  document reads as not found and `integrity verify` reports the stream's
+  head as unreadable.
+- **Sync**: a directory flush that fails before `main` moves fails the
+  operation (`sync object directory: …`, `sync pack directory: …`) instead
+  of being dropped; a sync refused for conflicts writes no object and names
+  the conflicts ref of the earlier attempt instead of making one per
+  attempt; in amend mode the base of a sync is the commit `main` was built
+  on, where `--on-conflict ours` could publish a stale document after an
+  earlier fetch or refused sync had moved the tracking ref; two processes
+  that fetch into one repository take turns (not on Windows), where a pack
+  index written by one and read half-made by the other broke every later
+  fetch; a push through the system git is refused when origin moved
+  elsewhere, as the built-in push already was.
+- **A pack compaction verifies what it copies**: the index against its
+  checksum, each entry against the end of its pack, each object against its
+  id. A panic inside a compaction is reported as a warning instead of
+  ending the process.
+- **A backup holds what its `db.yaml` names**: each directory is read
+  before the next is listed, `db.yaml` first, and a file that shrank or grew
+  while it was archived fails the backup (`archive <name>: source shrank
+  while being archived (n of m bytes)`).
+- **`migrate apply` reads `db.yaml` again before each write.** It wrote back
+  the copy it read at start, losing what another command had changed
+  meanwhile; a migration another `migrate apply` recorded is skipped.
+- **`truncate`**: a truncate that fails removes the safety branch it made;
+  a threshold outside the years a nanosecond timestamp holds (1678 to 2262)
+  is refused with exit 2, where `3000-01-01` was read as a date in 1830 and
+  planned on.
+- **A failed `init` can be run again**: it removes the `HEAD` it wrote.
+- **`maintenance gc` and `maintenance run` keep the repository locked while
+  their git runs, also when `ledgerdb` is killed** (not on Windows). The
+  lock ended with the process, and a writer could run beside a `git gc`
+  that was still pruning.
+- **An index sync that loses a race while it patches a row is retried**, or
+  ends with `index state changed by another sync`; it failed with a missing
+  document.
+- **Go SDK**: an index in history mode is rebuilt after the client's own
+  sync replayed local commits. It failed for good with `last indexed commit
+  not found in repo`.
+- **Windows**: a reader of `db.yaml`, `schema.json` or `indexes.json` no
+  longer fails the write that replaces the file.
 
 ### Fixed
 
@@ -160,6 +228,21 @@ is called out under **Storage contract**.
   that does not exist** (#173), as a document write does. They ignored it.
 - **The audit log keeps writing after a write that failed** (#166): it
   loses the batch that write held, not every later record.
+- **`diff --limit` lists the same documents on every run**: those with the
+  smallest ids of each kind. It listed an arbitrary subset.
+- **A read that waits for another operation on the same repository, in one
+  process, ends with its context** (Go SDK, `serve`). It waited without
+  end.
+- **Reads go on while `maintenance gc` or `maintenance run` runs git, and
+  between two documents of an integrity scan**, in the same process (Go
+  SDK, `serve`; not on Windows). They waited for the whole run.
+- **A process that works on many repositories closes the ones it has not
+  used for a minute**, once it holds more than 64. It kept every repository
+  it had ever opened.
+- **`clone`** reports the error of removing what a failed clone left
+  (`… (remove failed clone: …)`).
+- A git command that writes without end no longer fills the memory of the
+  process: 1 MiB of each of its streams is kept.
 
 ### Added
 
@@ -202,6 +285,23 @@ is called out under **Storage contract**.
   1,317 ms.
 - A write that finds `main` locked waits for the lock to go instead of
   sleeping a random time: same attempts, same total wait (#173).
+- **Reading a document decodes the one entry it needs of each directory**,
+  not every entry: in a flat collection a Go SDK read takes 161 µs instead
+  of 322 µs and allocates 19 KiB instead of 306 KiB; in a sharded one,
+  21 µs instead of 76 µs; a `doc get` through `serve`, 301 µs instead of
+  405 µs.
+- **A write repeats less work**: under `relaxed` a put allocates 191 KiB
+  instead of 556 KiB, and the put that merges packs 0.6 MiB instead of
+  6.9 MiB, in 5.5 ms instead of 6.6 ms.
+- **A sync that replays many commits into one directory** searches its
+  trees through an index: the lookups of a replay of 20,000 documents take
+  11 ms where they took 849 ms.
+- **The date of a commit is the timestamp of its transaction.** It was the
+  wall clock at the moment of the commit.
+- No regular expression is compiled when the CLI starts: about 150
+  allocations less per process.
+- `migrate apply` reads `db.yaml` once more per migration it records, 15 to
+  20 µs each.
 
 ### Storage contract
 
@@ -228,6 +328,31 @@ is called out under **Storage contract**.
   target, where they named the target (#173).
 - `GITHUB_TOKEN` and `GH_TOKEN` authenticate GitHub hosts only (#171); set
   `LEDGERDB_GIT_TOKEN` for any other HTTPS remote.
+- In amend mode a repository can hold a new file in its git directory,
+  `ledgerdb-built-on` (41 bytes): the commit `main` was built on, written
+  when a fetch cannot fast-forward or a sync fails, removed when `main`
+  moves. Older releases ignore it.
+- The committer date of a commit equals its transaction's timestamp.
+- A write committed with unknown durability exits 1 with kind `internal`,
+  `retryable: false` and `details` holding `committed`, `commit` and
+  `tx_id`, and prints its result. Where the same error also matched a
+  retryable failure it exited 4.
+- `query explain` with anything after its first statement exits 2 with
+  `explain takes one statement`, also where the second statement was a
+  syntax error (SQLite's message, exit 2) or a write (`attempt to write a
+  readonly database`, exit 1).
+- A `truncate` threshold outside 1678 to 2262 exits 2.
+- A backup archive with a sparse entry is refused: `invalid backup archive:
+  entry … is not a regular file (type sparse)`.
+- New error texts for failures that had none or were dropped: `sync object
+  directory: …`, `sync pack directory: …`, `archive <name>: source shrank
+  while being archived (…)` and `… source grew while being archived`,
+  `stream tx missing: HEAD of <dir> names "<content>", which is no file of
+  its tx directory`, `compaction panicked: …`, and the pack errors now say
+  what failed (`list packs: `, `lock compaction: `, `read pack <name>: `,
+  `pack object <id>: `, `write pack file: `).
+- A sync that is refused again names the conflicts ref of the earlier
+  attempt.
 
 ## v0.3.2 — 2026-12-25
 
