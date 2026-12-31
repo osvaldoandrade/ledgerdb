@@ -38,6 +38,12 @@ is called out under **Storage contract**.
 
 ### Fixed (data safety)
 
+- **A pack compaction never deletes the pack it made.** After a compaction
+  that a crash stopped just before its deletions (or whose deletions the
+  system refused), a later one could rebuild the same merged pack, whose name
+  is its content's, and delete it with the packs it replaced: the objects
+  were lost. A large write right after such a stop was enough. Releases
+  0.3.0 to 0.3.2 have the defect.
 - **Two index syncs that overlap apply each commit once** (#171). The state
   a sync started from is a precondition of its SQLite transaction; the sync
   that loses starts again, and after four lost passes fails with `index
