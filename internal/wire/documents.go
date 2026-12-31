@@ -1,6 +1,8 @@
 package wire
 
 import (
+	"context"
+
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
@@ -8,6 +10,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // The document use cases are built as the SDK builds them (core.Repo),
@@ -82,4 +85,28 @@ func (p *Process) MigrateService(cfg cli.Config) cli.Migrator {
 // build it.
 func collectionService(repoPath string, store *gitrepo.Store) *collectionapp.Service {
 	return collectionapp.NewService(repoPath, store, collectionapp.Options{Validator: schema.JSONSchemaValidator{}})
+}
+
+// OverwriteFile implements cli.Collections: it replaces the file at path
+// with data through the atomic writer of the platform
+// (platform.OverwriteFilesAtomic), as a new file of mode 0644, less the
+// umask, when none is there, and with no flush: the file is whole for every
+// reader and after a crash of the process, and durable when the kernel gets
+// to it, as the write in place it replaces was.
+//
+// Guarantees: those of platform.OverwriteFilesAtomic for one file: a file
+// that exists keeps its mode, a symbolic link at path stays and the file it
+// names is written, and a file that already holds data is left untouched.
+// What a write in place gave and this does not: the directory of the file
+// must be writable, other hard links to the file keep the old content, and
+// on Windows a file another process holds open without sharing its removal
+// is not replaced: the rename is tried again for about 0.6 s and then fails.
+// Errors: those of platform.OverwriteFilesAtomic, worded as os.WriteFile
+// words its own.
+// Why ctx is not consulted: the writer takes none (see package platform).
+//
+// Time: O(n) | Space: O(n), where n is len(data).
+func (*Process) OverwriteFile(_ context.Context, path string, data []byte) error {
+	_, err := platform.OverwriteFilesAtomic([]platform.Overwrite{{Path: path, Data: data, Perm: 0o644}}, platform.Persist{})
+	return err
 }

@@ -7,12 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -106,7 +103,10 @@ type IndexSyncer interface {
 // sync: indexapp.ErrCommitNotFound when the last indexed commit vanished
 // without a reset allowed, indexapp.ErrMissingDocument,
 // indexapp.ErrMergeCommitUnsupported and ErrPatchUnsupported; the fetch's
-// and the sidecar's.
+// and the sidecar's; the error of closing the sidecar, by itself after a
+// sync that succeeded (nothing is printed then) and joined to the error of
+// a sync that failed. Before, it was dropped, and a sync whose sidecar did
+// not close reported a success.
 // Concurrency: see RootOptions; the sidecar is closed when the command ends.
 //
 // Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the opening of
@@ -140,8 +140,11 @@ with --auto-rebuild; otherwise the sync fails (exit 4).`,
 			if err != nil {
 				return err
 			}
+			closed := false
 			defer func() {
-				_ = sidecar.Close()
+				if !closed {
+					_ = sidecar.Close() // on the way out of a panic
+				}
 			}()
 			service := sidecar.New(nil)
 			var result indexapp.SyncResult
@@ -149,6 +152,12 @@ with --auto-rebuild; otherwise the sync fails (exit 4).`,
 				result, err = service.Sync(cmd.Context(), syncOpts)
 				return err
 			})
+			// The sidecar is closed before the result is printed: a sync
+			// whose sidecar does not close has failed.
+			closed = true
+			if closeErr := sidecar.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
 			if err != nil {
 				return err
 			}
@@ -295,8 +304,12 @@ func (w *watchStreams) reportAudit() {
 // the audit log.
 // Errors: those of schedule, before the repository is touched; those of
 // opening the sidecar; those of openObservers; the loop's (the last sync
-// error once --exit-after-errors is reached). A signal ends the command with
-// no error, also when it arrives while the sidecar opens.
+// error once --exit-after-errors is reached); the error of closing the
+// sidecar when the watch ends, joined to the loop's, where it used to be
+// dropped. A signal ends the command with no error, also when it arrives
+// while the sidecar opens, unless the sidecar then fails to close. The loop
+// waits between its syncs through the sleeper of the process
+// (Index.Sleeper).
 // Concurrency: see RootOptions; the metrics server and the audit flusher run
 // on goroutines of the telemetry adapter, owned by the context of the
 // command and stopped when it ends.
@@ -317,17 +330,18 @@ backoff starting at --interval and capped at one minute. Use
 --exit-after-errors to let a supervisor restart a watcher that keeps failing.
 SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 		Args: noArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (err error) {
+			// A supervisor stops the watcher with SIGTERM: cancel the context
+			// so the current transaction finishes or rolls back, the audit
+			// log is flushed and the database is closed cleanly.
+			defer untilSignal(cmd, true)()
+			ctx := cmd.Context()
+
 			loop, syncOpts, err := f.schedule(opts)
 			if err != nil {
 				return err
 			}
-
-			// A supervisor stops the watcher with SIGTERM: cancel the context
-			// so the current transaction finishes or rolls back, the audit
-			// log is flushed and the database is closed cleanly.
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
+			loop.Sleeper = opts.deps.Index.Sleeper()
 
 			sidecar, err := opts.deps.Index.IndexSync(ctx, opts.Config, f.dbPath, f.fast)
 			if err != nil {
@@ -339,7 +353,9 @@ SIGINT/SIGTERM stop the watcher cleanly with exit code 0.`,
 				return err
 			}
 			defer func() {
-				_ = sidecar.Close()
+				if closeErr := sidecar.Close(); closeErr != nil {
+					err = errors.Join(err, closeErr)
+				}
 			}()
 
 			stdout := cmd.OutOrStdout()

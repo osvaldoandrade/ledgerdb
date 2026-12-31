@@ -3,6 +3,7 @@ package wire
 import (
 	"context"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
@@ -89,4 +90,12 @@ func (*Process) OpenAuditLog(ctx context.Context, opts cli.AuditLogOptions) (cli
 // and writes nothing.
 func (*Process) QueryExplainer() cli.QueryExplainer {
 	return sqliteindex.Sidecar{}
+}
+
+// Sleeper implements cli.Index: the timer of the process (chain.Timer),
+// through which `index watch` waits between two syncs and draws the jitter
+// of its waits, as the sync with origin waits between two passes
+// (core.Repo.RemoteService).
+func (*Process) Sleeper() chain.Sleeper {
+	return chain.Timer{}
 }

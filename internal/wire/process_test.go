@@ -3,8 +3,11 @@ package wire
 import (
 	"context"
 	"database/sql"
+	"io"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -282,5 +285,62 @@ func TestTheSidecarOfTheRootStampsByTheClockOfTheProcess(t *testing.T) {
 	}
 	if detected != testNow.UnixNano() {
 		t.Fatalf("the duplicate was stamped %v, want the time of the clock of the process, %v", time.Unix(0, detected).UTC(), testNow.UTC())
+	}
+}
+
+// TestTheRootHandsTheWatchTheTimerOfTheProcess checks what `index watch`
+// waits through: the sleeper the root hands the command is the timer of a
+// process (chain.Timer), the one the sync with origin waits through, and
+// not a value the use case falls back to.
+func TestTheRootHandsTheWatchTheTimerOfTheProcess(t *testing.T) {
+	t.Parallel()
+	if sleeper := NewProcess().Deps().Index.Sleeper(); sleeper != chain.Sleeper(chain.Timer{}) {
+		t.Fatalf("the sleeper of the watch is %#v, want the timer of the process", sleeper)
+	}
+}
+
+// TestOverwriteFileReplacesAFileAsAWhole checks the file write the root
+// gives `schema scaffold --force`: the atomic writer of the platform, which
+// replaces the file by a new one (a reader of the old file keeps the old
+// content, whole), keeps the mode the file had, creates a file that is
+// missing, and leaves no temporary file behind. Windows does not let a file
+// be replaced under a reader that does not share its removal, so the reader
+// is left out there.
+func TestOverwriteFileReplacesAFileAsAWhole(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	files := NewProcess().Deps().Collections
+	dir := t.TempDir()
+	path := filepath.Join(dir, "users.json")
+	if err := files.OverwriteFile(ctx, path, []byte("the old schema")); err != nil {
+		t.Fatalf("a file that is missing: %v", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var reader *os.File
+	if runtime.GOOS != "windows" {
+		var err error
+		if reader, err = os.Open(path); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reader.Close() }()
+	}
+	if err := files.OverwriteFile(ctx, path, []byte("the new schema")); err != nil {
+		t.Fatalf("a file that exists: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "the new schema" {
+		t.Fatalf("the file holds %q (%v), want the new content", got, err)
+	}
+	if reader != nil {
+		if got, err := io.ReadAll(reader); err != nil || string(got) != "the old schema" {
+			t.Errorf("a reader of the old file read %q (%v), want the old content, whole", got, err)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("the file has mode %v (%v), want the 0600 it had", info.Mode().Perm(), err)
+		}
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 1 {
+		t.Errorf("the directory holds %d entries (%v), want the file alone: no temporary file", len(left), err)
 	}
 }

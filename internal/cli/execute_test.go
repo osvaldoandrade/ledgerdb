@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
@@ -458,7 +459,7 @@ func TestRunInvocationReportsCommandAndRepo(t *testing.T) {
 		Stderr: &stderr,
 		Deps:   ownTestDeps(),
 	})
-	if result.Code != 0 || result.Cmd == nil || strings.TrimPrefix(result.Cmd.CommandPath(), "ledgerdb ") != "doc get" || result.RepoFlag != repo {
+	if result.Code != 0 || result.Cmd == nil || strings.TrimPrefix(result.Cmd.CommandPath(), "ledgerdb ") != "doc get" || result.Options.RepoFlag != repo {
 		t.Fatalf("unexpected result %+v (stderr %q)", result, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), `"a": 1`) {
@@ -492,5 +493,72 @@ func TestExitStatusErrorSetsCodeWithoutOutput(t *testing.T) {
 	}
 	if !errors.As(error(exitStatusError{code: 2}), new(exitStatusError)) {
 		t.Fatal("exitStatusError must be matchable")
+	}
+}
+
+// explodingRepo is a Repository whose manifest cannot be loaded without a
+// panic: the pre-run of every command that works on --repo reaches it.
+//
+// Invariants: the embedded Repository is nil, so anything else panics too.
+type explodingRepo struct {
+	Repository // nil: only LoadManifest is called
+}
+
+// LoadManifest panics.
+func (explodingRepo) LoadManifest(context.Context, Config, string) (domain.Manifest, error) {
+	panic("the manifest exploded")
+}
+
+// TestExecuteReportsAPanicOfACommandAsAnInternalError checks how the one
+// invocation of a process ends when its command panics: as the fault of
+// LedgerDB it is, exit 1, with the error "internal error: <value>" on
+// stderr, as JSON with --json, after the panic was logged as an error with
+// its stack through the logger of the invocation. Before, the Go runtime
+// printed the panic and ended the process with 2, the exit code of a mistake
+// of the caller, and nothing on stderr was the JSON a client reads.
+//
+// It runs Execute on the arguments and the standard error of the process,
+// swapped for the run, so it does not run in parallel with another test.
+func TestExecuteReportsAPanicOfACommandAsAnInternalError(t *testing.T) {
+	keepDefaultLogger(t)
+	for _, asJSON := range []bool{false, true} {
+		dir := t.TempDir()
+		stderr, err := os.Create(filepath.Join(dir, "stderr"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"ledgerdb", "--repo", dir, "status"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		savedArgs, savedErr := os.Args, os.Stderr
+		os.Args, os.Stderr = args, stderr
+		code := func() int {
+			defer func() { os.Args, os.Stderr = savedArgs, savedErr }()
+			return Execute(Deps{Repo: explodingRepo{}, Log: &keptLogger{}})
+		}()
+		if err := stderr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		written, err := os.ReadFile(stderr.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		logged, reported, _ := strings.Cut(string(written), "\n")
+		if code != ExitInternal {
+			t.Errorf("--json=%v: a command that panics exits %d, want %d (internal)", asJSON, code, ExitInternal)
+		}
+		for _, want := range []string{`level=ERROR msg="command panicked" panic="the manifest exploded" stack="goroutine `, `explodingRepo.LoadManifest`} {
+			if !strings.Contains(logged, want) {
+				t.Errorf("--json=%v: the log line lacks %s:\n%s", asJSON, want, logged)
+			}
+		}
+		if asJSON {
+			if kind, message := cliDecodeErrorForTest(t, reported); kind != string(KindInternal) || message != "internal error: the manifest exploded" {
+				t.Errorf("the JSON error of a command that panics: kind %q, message %q", kind, message)
+			}
+		} else if reported != "Error (internal): internal error: the manifest exploded\n" {
+			t.Errorf("the error of a command that panics: %q", reported)
+		}
 	}
 }

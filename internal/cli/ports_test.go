@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -115,6 +116,9 @@ type portsIndex struct {
 func (i portsIndex) IndexSync(ctx context.Context, _ Config, _ string, _ bool) (Sidecar, error) {
 	return i.open(ctx)
 }
+
+// Sleeper returns the timer of a process, as the composition root does.
+func (portsIndex) Sleeper() chain.Sleeper { return chain.Timer{} }
 
 // TestIndexWatchEndsCleanlyWhenItsContextEndsWhileTheSidecarOpens checks the
 // promise of index watch that a signal ends it with exit code 0, now that

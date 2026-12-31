@@ -19,9 +19,10 @@ import (
 // configured. Every command reads it through the pointer its constructor
 // received.
 //
-// Invariants: CommandTree makes one per tree and sets deps, env and process,
+// Invariants: commandTree makes one per tree and sets deps, env and process,
 // which never change; Config is final once the pre-run of the command that
-// runs returned; log is nil until a pre-run configured logging.
+// runs returned; log is nil until a pre-run configured logging; manifest is
+// set by preRun alone, once it loaded the manifest of RepoPath.
 // Concurrency: a tree runs one command at a time, from one goroutine, which
 // owns its options.
 // Why RepoFlag apart from Config.RepoPath: the use cases work on the path
@@ -52,6 +53,11 @@ type RootOptions struct {
 	// logger of the process, and the logger of what the process itself
 	// logs (Deps.Log).
 	process bool
+	// manifest says that the pre-run of the command that ran loaded the
+	// manifest of RepoPath (preRun), so StreamLayout and HistoryMode are
+	// those of that repository and not the defaults. serve reads it after a
+	// request: its write-through then needs no load of its own.
+	manifest bool
 }
 
 // constructor builds one command of the CLI on the options of its tree.
@@ -79,18 +85,30 @@ type commandNode struct {
 	sub        subcommands
 }
 
-// CommandTree builds the command tree of one invocation on deps: the root
+// CommandTree is commandTree without the options of the tree: the command
+// tree of one invocation on deps, in the environment env reads. The CLI
+// reference generator (internal/tools/clidoc) builds one on the zero Deps,
+// with the environment whose defaults it documents, and never runs it; the
+// ledgerdb binary builds none but through the executor, which keeps the
+// options (runInvocation).
+//
+// Requires, guarantees, concurrency and cost: see commandTree.
+func CommandTree(deps Deps, env func(string) string, process bool) *cobra.Command {
+	root, _ := commandTree(deps, env, process)
+	return root
+}
+
+// commandTree builds the command tree of one invocation on deps: the root
 // command with the global flags, whose defaults come from the LEDGERDB_*
 // variables of env, and below it every command of the table. The root's
 // pre-run (preRun) configures logging, resolves --repo and loads its
 // manifest into the Config of the tree. env reads a variable of the
 // environment of the invocation (invocation.Env), and process says that the
 // invocation is the one the process was started for (invocation.Process).
+// It returns the root with the options its commands share, which the
+// executor reads once the command ran (invocationResult.Options).
 //
-// The executor builds one per invocation (runInvocation). The CLI reference
-// generator (internal/tools/clidoc) builds one on the zero Deps, with the
-// environment whose defaults it documents, and never runs it; the ledgerdb
-// binary builds none but through the executor.
+// The executor builds one per invocation (runInvocation).
 //
 // Requires: env is not nil.
 // Guarantees: building calls no member of deps, so a tree built on the zero
@@ -108,7 +126,7 @@ type commandNode struct {
 // rejects that as an initialization cycle.
 //
 // Time: O(c) | Space: O(c), where c is the number of commands and flags.
-func CommandTree(deps Deps, env func(string) string, process bool) *cobra.Command {
+func commandTree(deps Deps, env func(string) string, process bool) (*cobra.Command, *RootOptions) {
 	opts := &RootOptions{
 		LogLevel:  envDefault(env, "LEDGERDB_LOG_LEVEL", "info"),
 		LogFormat: envDefault(env, "LEDGERDB_LOG_FORMAT", "text"),
@@ -176,7 +194,7 @@ func CommandTree(deps Deps, env func(string) string, process bool) *cobra.Comman
 		{build: newVersionCmd},
 	})
 	cmd.SetFlagErrorFunc(markUsageError)
-	return cmd
+	return cmd, opts
 }
 
 // addCommands builds every command of nodes on opts (a group without a
@@ -317,7 +335,7 @@ func (o *RootOptions) preRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	o.StreamLayout, o.HistoryMode = manifest.StreamLayout, manifest.HistoryMode
+	o.StreamLayout, o.HistoryMode, o.manifest = manifest.StreamLayout, manifest.HistoryMode, true
 	return nil
 }
 

@@ -44,6 +44,27 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
+// Codecs are the pure codecs, the wall clock and the id generator of a
+// process: the value its composition root builds once (InitProcess) and
+// hands, member by member, to the constructors of the use cases, each of
+// which takes the ports it calls and no other.
+//
+// Concurrency: every member is safe for concurrent use, so one value serves
+// any number of use cases and goroutines.
+// Why one struct, when no use case takes it: the codecs of a process must
+// agree (the encoder of the writes with the decoder of the reads, one id
+// generator), so the root builds them once, in one place.
+// Why here and not beside the ports: it is a value of the roots alone; a
+// use case names the ports it calls, never this.
+type Codecs struct {
+	Canonicalizer chain.Canonicalizer
+	Encoder       chain.Encoder
+	Decoder       chain.Decoder
+	Patcher       chain.Patcher
+	Clock         chain.Clock
+	IDs           chain.IDGenerator
+}
+
 // Process is what the stores, maintainers, inspectors, schema validators and
 // use cases of one process share: the git runtime (repository handles,
 // background compaction, fetch locks, the version of git), the cache of
@@ -72,7 +93,7 @@ type Process struct {
 	// list them at every constructor, and so that every write of the
 	// process takes its ids from one generator. Never written once the
 	// process is in use: the options of a root replace members before.
-	Codecs chain.Codecs
+	Codecs Codecs
 	// schemas keeps the JSON Schemas the writes of every Repo of the process
 	// compiled, so that a collection's schema compiles once per process.
 	// Held by value: its zero value is an empty cache, so it costs the
@@ -109,7 +130,7 @@ func NewProcess() *Process {
 // Concurrency: the caller's alone until it returns.
 func InitProcess(p *Process) {
 	p.Git = gitrepo.NewRuntime(gitrepo.RuntimeOptions{CompactionFailed: p.compactionFailed})
-	p.Codecs = chain.Codecs{
+	p.Codecs = Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{},
 		Encoder:       txv3.Encoder{},
 		Decoder:       txv3.Decoder{},

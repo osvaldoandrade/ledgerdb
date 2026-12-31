@@ -356,17 +356,17 @@ func TestADryRunExchangesNothingWithOrigin(t *testing.T) {
 func TestScaffoldCreatesItsFileExclusively(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "schemas", "users.json")
-	if err := writeScaffoldFile(context.Background(), path, "first", false); err != nil {
+	if err := writeScaffoldFile(context.Background(), testDeps().Collections, path, "first", false); err != nil {
 		t.Fatalf("a new file: %v", err)
 	}
-	err := writeScaffoldFile(context.Background(), path, "second", false)
+	err := writeScaffoldFile(context.Background(), testDeps().Collections, path, "second", false)
 	if !errors.Is(err, collectionapp.ErrScaffoldFileExists) || err.Error() != "scaffold file already exists: "+path+" (use --force to overwrite)" {
 		t.Fatalf("a file that exists: %v; want ErrScaffoldFileExists with the path and the remedy", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "first" {
 		t.Fatalf("the file that existed now holds %q", got)
 	}
-	if err := writeScaffoldFile(context.Background(), path, "third", true); err != nil {
+	if err := writeScaffoldFile(context.Background(), testDeps().Collections, path, "third", true); err != nil {
 		t.Fatalf("--force: %v", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "third" {
@@ -380,7 +380,7 @@ func TestScaffoldCreatesItsFileExclusively(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeScaffoldFile(context.Background(), link, "through the link", false); !errors.Is(err, collectionapp.ErrScaffoldFileExists) {
+	if err := writeScaffoldFile(context.Background(), testDeps().Collections, link, "through the link", false); !errors.Is(err, collectionapp.ErrScaffoldFileExists) {
 		t.Fatalf("a link that points nowhere: %v; want ErrScaffoldFileExists", err)
 	}
 	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {

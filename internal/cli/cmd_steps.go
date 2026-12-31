@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/spf13/cobra"
@@ -35,6 +39,49 @@ func groupCmd(use, short string) *cobra.Command {
 	return &cobra.Command{Use: use, Short: short, Args: groupArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return cmd.Help()
 	}}
+}
+
+// untilSignal makes the context of cmd end when the process is told to stop
+// (SIGINT, SIGTERM), from now until the function it returns is called, when
+// on is set; without it, it does nothing. index watch, which a signal is
+// meant to end, calls it first in its RunE, with on set, wherever it runs:
+// the sync in flight then ends as its context ends, and the watch ends
+// with success.
+//
+// Guarantees: the handler is gone when the returned function returns, and
+// already once the first signal came: a second one ends the process at
+// once, as the operating system ends it, should the command take too long
+// to wind down.
+// Concurrency: the signal reaches every command of the process that asked
+// for it; cmd is the command's own, on the goroutine of its invocation.
+// Why a call in the RunE and not a wrapper around it: a wrapper is a
+// closure for every command it wraps, made whenever a tree is built, which
+// every invocation would pay, the ones of version and of a document write
+// too. And why no other command asks: to be told of a signal, a Go process
+// starts a thread and a goroutine (see Execute), which costs a command
+// that runs once between 1.2% and 3.3% of its instructions; every other
+// command is left to the operating system, and what it was writing is left
+// as a crash leaves it, which every write is built to survive.
+// Why on is a parameter: a command that asks only in the invocation a
+// process was started for passes that (a signal is sent to a process, and
+// inside serve or the REPL the command is one of many the process runs).
+// Windows: os.Interrupt is Ctrl+C and Ctrl+Break of the console, which the
+// runtime turns into it; SIGTERM is what the runtime makes of the console
+// being closed, of a logoff and of a shutdown, after which the system ends
+// the process within seconds whatever it does. A process ended by
+// TerminateProcess (taskkill /F, the Task Manager) is told nothing, there
+// as with SIGKILL elsewhere.
+//
+// Time: O(1) | Space: O(1): the registration of the handler, and the first
+// time in a process the thread that waits for signals.
+func untilSignal(cmd *cobra.Command, on bool) (release func()) {
+	if !on {
+		return func() {}
+	}
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	cmd.SetContext(ctx)
+	return stop
 }
 
 // spin runs step, the use case of a long command or an exchange with origin,

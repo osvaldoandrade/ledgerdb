@@ -8,8 +8,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // Tests of the streams of index watch, on a fake Index: its stdout, which
@@ -27,6 +30,8 @@ type watchIndex struct {
 	Index // nil: query explain is not reached
 
 	closeErr error         // what closing the audit log returns
+	sidecar  io.Closer     // the sidecar of IndexSync; nil closes without an error
+	sleeper  chain.Sleeper // the sleeper of the watch; nil is the timer of a process
 	onSync   func(n int)   // called by every sync with its number, from 1
 	metrics  func(error)   // the error callback the metrics server was given
 	audit    func(error)   // the error callback the audit log was given
@@ -35,10 +40,23 @@ type watchIndex struct {
 	wg       sync.WaitGroup
 }
 
-// IndexSync returns w as the sync and a sidecar that closes without an
-// error.
+// IndexSync returns w as the sync and its sidecar, which closes without an
+// error unless the test gave it one that does not.
 func (w *watchIndex) IndexSync(context.Context, Config, string, bool) (Sidecar, error) {
-	return Sidecar{New: func(indexapp.Observer) IndexSyncer { return w }, Closer: io.NopCloser(nil)}, nil
+	sidecar := w.sidecar
+	if sidecar == nil {
+		sidecar = io.NopCloser(nil)
+	}
+	return Sidecar{New: func(indexapp.Observer) IndexSyncer { return w }, Closer: sidecar}, nil
+}
+
+// Sleeper returns the sleeper of the test, or the timer of a process, as the
+// composition root does.
+func (w *watchIndex) Sleeper() chain.Sleeper {
+	if w.sleeper != nil {
+		return w.sleeper
+	}
+	return chain.Timer{}
 }
 
 // Sync counts the sync, tells the test, and reports one commit applied.
@@ -215,5 +233,69 @@ func TestIndexWatchReportsAFailedAuditFlushFromItsLoop(t *testing.T) {
 		"audit log error: write audit.jsonl: no space left on device\n" // the close
 	if code != 0 || stderr.String() != want {
 		t.Fatalf("index watch whose audit log failed to flush: exit %d, stderr %q; want exit 0 and %q", code, stderr.String(), want)
+	}
+}
+
+// TestIndexWatchWaitsThroughTheSleeperOfItsProcess checks whose timer the
+// loop of index watch waits on: the sleeper the composition root hands the
+// command (Index.Sleeper), asked for the interval of the watch after a
+// sync that succeeded, with the jitter drawn from it too. Before, the
+// command handed its loop none, and the use case fell back to a timer of
+// its own: this watch, whose interval is an hour, would wait the hour.
+func TestIndexWatchWaitsThroughTheSleeperOfItsProcess(t *testing.T) {
+	var waits []time.Duration
+	var draws []int64
+	index := &watchIndex{sleeper: &fakes.Sleeper{
+		Wait: func(ctx context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			if len(waits) == 2 {
+				return context.Canceled // the wait a signal would end
+			}
+			return nil
+		},
+		Draw: func(n int64) int64 {
+			draws = append(draws, n)
+			return int64(time.Second)
+		},
+	}}
+	code, _, stderr := watchRun(t, context.Background(), index, "--interval", "1h", "--jitter", "1m", "--quiet")
+	if code != 0 || stderr != "" {
+		t.Fatalf("index watch: exit %d, stderr %q; want it to end with its second wait, without an error", code, stderr)
+	}
+	want := time.Hour + time.Second
+	if len(waits) != 2 || waits[0] != want || waits[1] != want || index.syncs != 2 {
+		t.Errorf("the watch waited %v through the sleeper of its process after %d sync(s); want two waits of %v, the interval and the jitter drawn, after two syncs", waits, index.syncs, want)
+	}
+	if len(draws) != 2 || draws[0] != int64(time.Minute) {
+		t.Errorf("the jitter was drawn %v through the sleeper; want one draw below a minute for every wait", draws)
+	}
+}
+
+// failingCloser is a sidecar that does not close.
+type failingCloser struct{ err error }
+
+// Close fails with the error of the closer.
+func (c failingCloser) Close() error { return c.err }
+
+// TestIndexCommandsReportASidecarThatDoesNotClose checks that the error of
+// closing the sidecar is the error of the command that synced it: index
+// sync prints no result and fails with it, where it reported a success, and
+// index watch, which a sync limit or a signal ends, fails with it too.
+// Before, both dropped it.
+func TestIndexCommandsReportASidecarThatDoesNotClose(t *testing.T) {
+	closeErr := errors.New("close sqlite index: disk full")
+	repo := filepath.Join(t.TempDir(), "repo")
+	for _, args := range [][]string{
+		{"index", "sync", "--db", "index.db"},
+		{"index", "watch", "--db", "index.db", "--once"},
+	} {
+		index := &watchIndex{sidecar: failingCloser{err: closeErr}}
+		run := invoke(context.Background(), invocation{Args: append([]string{"--repo", repo}, args...), Deps: Deps{Repo: portsRepo{}, Index: index}})
+		if run.Code != ExitInternal || !errors.Is(run.Err, closeErr) || !strings.Contains(run.Stderr, closeErr.Error()) || index.syncs != 1 {
+			t.Errorf("%q with a sidecar that does not close: exit %d, error %v, stderr %q after %d sync(s); want the error of the close, exit 1", args, run.Code, run.Err, run.Stderr, index.syncs)
+		}
+		if args[1] == "sync" && run.Stdout != "" {
+			t.Errorf("index sync printed a result for a sync whose sidecar did not close: %q", run.Stdout)
+		}
 	}
 }

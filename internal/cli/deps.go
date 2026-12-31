@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
@@ -165,6 +166,14 @@ type Collections interface {
 	// apply collections on its store and record the applied ones in
 	// db.yaml.
 	MigrateService(cfg Config) Migrator
+	// OverwriteFile replaces the content of the file at path with data, as
+	// os.WriteFile(path, data, 0644) does (a file that exists keeps its
+	// mode, a symbolic link at path stays and the file it names is
+	// written), but as a whole: a reader, and whoever looks after a crash,
+	// finds the old file or the new one, never a cut one. `schema scaffold
+	// --force` replaces its file through it; it works on no repository, and
+	// does not consult ctx, which the file system calls do not take.
+	OverwriteFile(ctx context.Context, path string, data []byte) error
 }
 
 // Index is what the commands of the SQLite sidecar need: index sync and
@@ -190,6 +199,9 @@ type Index interface {
 	// names on a query-only connection. It takes no Config: it works on no
 	// repository.
 	QueryExplainer() QueryExplainer
+	// Sleeper returns what `index watch` waits through between two syncs,
+	// and draws the jitter of its waits from: the timer of the process.
+	Sleeper() chain.Sleeper
 }
 
 // Sidecar is a sidecar an index command opened (Index.IndexSync): the

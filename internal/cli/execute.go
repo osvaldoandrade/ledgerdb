@@ -3,8 +3,11 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"runtime/debug"
 
 	"github.com/spf13/cobra"
 )
@@ -17,21 +20,51 @@ import (
 // Requires: deps implements every family (pkg/ledgerdb passes those of
 // internal/wire); the caller owns what deps holds and closes it afterwards.
 // Guarantees: the logger of the invocation becomes the default logger of
-// the process (invocation.Process).
+// the process (invocation.Process). A command that panics on the goroutine
+// of the invocation ends as the fault of LedgerDB it is: the panic is
+// logged as an error with its stack, through the default logger of
+// log/slog (the logger of the invocation, once its pre-run installed it),
+// and reported as an internal error (exit 1), as JSON when the arguments
+// ask for it (writePanic). Before, the runtime printed the panic and ended
+// the process with 2, the exit code of a mistake of the caller.
 // Concurrency: one invocation at a time per process (see the package
 // comment).
-// Why the context of the invocation never ends on SIGINT or SIGTERM: to be
-// told of a signal, a Go process starts the runtime's signal thread and a
-// goroutine, which every invocation would pay at start-up (about 1.5% of
-// the instructions of `ledgerdb version`, and 0.3 MiB of its memory),
-// whether or not a signal ever comes. A signal therefore ends a one-shot
-// command as the operating system ends it, and what the command was writing
-// is left as a crash leaves it, which every write is built to survive;
-// serve and index watch, which outlive many operations, handle their own.
+// Why the context of the invocation never ends on SIGINT or SIGTERM here:
+// to be told of a signal, a Go process starts the runtime's signal thread
+// and a goroutine, which every invocation would pay at start-up (about 2%
+// of the instructions of `ledgerdb version`, and 0.3 MiB of its memory),
+// whether or not a signal ever comes. serve and index watch ask for the
+// signals themselves, for the time they run (untilSignal); any other
+// command a signal ends as the operating system ends it, and what the
+// command was writing is left as a crash leaves it, which every write is
+// built to survive.
+// Why the panic of a command is recovered here and not in runInvocation: a
+// request of serve is recovered by serve, which logs it under its own
+// message and goes on (server.invoke), and the tests of the commands rely
+// on a panic that reaches them.
 //
 // Time: see runInvocation.
-func Execute(deps Deps) int {
+func Execute(deps Deps) (code int) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			slog.Error("command panicked", "panic", recovered, "stack", string(debug.Stack()))
+			code = writePanic(os.Stderr, recovered, os.Args[1:], os.Getenv)
+		}
+	}()
 	return runInvocation(context.Background(), invocation{Args: os.Args[1:], Env: os.Getenv, Deps: deps, Process: true}).Code
+}
+
+// writePanic reports recovered, the value of a panic of the command args
+// ran, on stderr, as the internal error "internal error: <value>": as JSON
+// when args ask for it (argsRequestJSON), else as text, coloured as env
+// allows. It returns the exit code of the invocation, ExitInternal.
+//
+// Time: O(a + m) | Space: O(m), where a is len(args) and m the length of the
+// value as text.
+func writePanic(stderr io.Writer, recovered any, args []string, env func(string) string) int {
+	exitErr := ExitError{Code: ExitInternal, Kind: KindInternal, Err: fmt.Errorf("internal error: %v", recovered)}
+	_ = writeCLIError(stderr, exitErr, argsRequestJSON(args), env)
+	return ExitInternal
 }
 
 // invocation is one in-process CLI run: its arguments, its streams (nil keeps
@@ -67,7 +100,7 @@ type invocation struct {
 
 // invocationResult describes how an invocation ended: its exit code and,
 // for serve, which decides from them whether the sidecar may be behind, the
-// command that ran and its repository.
+// command that ran and the options of its tree.
 type invocationResult struct {
 	Code int // the exit code of the invocation
 	// Cmd is the command that ran: the one cobra resolved the arguments to,
@@ -76,9 +109,12 @@ type invocationResult struct {
 	// path is put together only by who asks for it: an invocation of a
 	// process, which nobody asks, pays nothing for it.
 	Cmd *cobra.Command
-	// RepoFlag is the effective --repo value, as given (the last one), not
-	// resolved: serve compares it with its own repository (sameDir).
-	RepoFlag string
+	// Options are the options of the tree that ran, as its pre-run and its
+	// command left them. serve reads the --repo of the request from them, as
+	// given (RepoFlag, the last one, which it compares with its own
+	// repository: sameDir), and the format of that repository when the
+	// pre-run loaded its manifest (RootOptions.manifest).
+	Options *RootOptions
 }
 
 // runInvocation runs inv on a fresh command tree built on inv.Deps, renders
@@ -93,7 +129,7 @@ type invocationResult struct {
 // Time: O(c + a) | Space: O(c + a), plus what the command does, where c is
 // the size of the command tree and a that of the arguments.
 func runInvocation(ctx context.Context, inv invocation) invocationResult {
-	root := CommandTree(inv.Deps, inv.Env, inv.Process)
+	root, opts := commandTree(inv.Deps, inv.Env, inv.Process)
 	root.SetIn(inv.Stdin)
 	root.SetOut(inv.Stdout)
 	root.SetErr(inv.Stderr)
@@ -111,12 +147,7 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	if err != nil && refusedByCobra(cmd, err) {
 		err = usageError{err: err}
 	}
-	return invocationResult{
-		Code: exitCodeFor(root, cmd, args, err, inv.Env),
-		Cmd:  cmd,
-		// CommandTree defines --repo, so the flag is always there.
-		RepoFlag: root.PersistentFlags().Lookup("repo").Value.String(),
-	}
+	return invocationResult{Code: exitCodeFor(root, cmd, args, err, inv.Env), Cmd: cmd, Options: opts}
 }
 
 // exitCodeFor renders err, the error cobra returned for cmd, like the CLI

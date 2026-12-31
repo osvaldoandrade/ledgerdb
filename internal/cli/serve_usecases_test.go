@@ -48,7 +48,10 @@ func (r *throughResident) DuePolicy(enabled bool, threshold int64) maintenanceap
 
 // throughIndex is an Index whose sync is itself: it counts the sidecars it
 // opened and the options of every sync, and answers a sync with the head of
-// resident, or with err.
+// resident, or with err, and the close of a sidecar with closeErr. Like a
+// real sidecar it holds the file at its path open, when there is one, until
+// it is closed: a file that is open keeps its identity, which serve compares
+// to learn that another file took the path.
 //
 // Invariants: the embedded Index is nil, so the metrics, the audit log and
 // query explain panic.
@@ -60,12 +63,25 @@ type throughIndex struct {
 	opened   []Config               // the Config of every IndexSync
 	synced   []indexapp.SyncOptions // the options of every Sync
 	closed   int
+	closeErr error    // the error of every Close, nil for a success
+	held     *os.File // the file of the sidecar that is open, nil when none is
 }
 
-// IndexSync records cfg and returns i as the sync and as the sidecar.
-func (i *throughIndex) IndexSync(_ context.Context, cfg Config, _ string, _ bool) (Sidecar, error) {
+// IndexSync records cfg, opens the file at db when there is one, and returns
+// i as the sync and as the sidecar.
+func (i *throughIndex) IndexSync(_ context.Context, cfg Config, db string, _ bool) (Sidecar, error) {
 	i.opened = append(i.opened, cfg)
+	i.release()
+	i.held, _ = os.Open(db)
 	return Sidecar{New: func(indexapp.Observer) IndexSyncer { return i }, Closer: i}, nil
+}
+
+// release closes the file the sidecar holds, if it holds one.
+func (i *throughIndex) release() {
+	if i.held != nil {
+		_ = i.held.Close()
+		i.held = nil
+	}
 }
 
 // Sync records opts and reports the head of main as the commit indexed, or
@@ -75,21 +91,29 @@ func (i *throughIndex) Sync(_ context.Context, opts indexapp.SyncOptions) (index
 	return indexapp.SyncResult{LastCommit: i.resident.head}, i.err
 }
 
-// Close counts the sidecars closed.
+// Close counts the sidecars closed, lets go of the file, and fails with
+// closeErr.
 func (i *throughIndex) Close() error {
 	i.closed++
-	return nil
+	i.release()
+	return i.closeErr
 }
 
 // throughServer returns a server on fake families whose sidecar is at
 // db, and the fakes a test steers: the documents, the index and the main
 // ref, and the clock of the backoff, which the server takes from the due
-// policy its Resident builds.
+// policy its Resident builds. The file of the sidecar exists, empty, as a
+// sidecar that was opened leaves one: serve looks at it before every sync
+// to learn whether the sidecar it holds is still the one at its path.
 func throughServer(t *testing.T, now *time.Time) (*server, *passedDocs, *throughIndex, *throughResident) {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.db"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	docs, resident := &passedDocs{}, &throughResident{clock: serveTestClock(func() time.Time { return *now })}
 	index := &throughIndex{resident: resident}
+	t.Cleanup(index.release) // before the directory is removed: Windows keeps a file that is open
 	deps := Deps{Repo: portsRepo{}, Docs: docs, Index: index, Resident: resident}
 	so := serveOptions{stdio: true, indexDB: filepath.Join(dir, "index.db"), looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle, passOn: []string{"--sync=false"}}
 	srv, err := newServer(&RootOptions{RepoFlag: filepath.Join(dir, "repo"), log: slog.New(slog.NewTextHandler(io.Discard, nil)), deps: deps, env: noEnv}, so)
@@ -117,8 +141,8 @@ func TestServeTakesItsDuePolicyFromTheRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := maintenanceapp.DuePolicy{Enabled: enabled, Threshold: 7, Clock: clock}
-		if srv.due != want || srv.clock != chain.Clock(clock) {
-			t.Errorf("--auto-maintenance=%v: serve got the policy %+v and the clock %v; want %+v, the policy of the root, and its clock", enabled, srv.due, srv.clock, want)
+		if srv.due != want || srv.through.Clock != chain.Clock(clock) {
+			t.Errorf("--auto-maintenance=%v: serve got the policy %+v and the clock %v; want %+v, the policy of the root, and its clock", enabled, srv.due, srv.through.Clock, want)
 		}
 	}
 }
@@ -134,8 +158,11 @@ func throughRequest(srv *server, args ...string) serveResponse {
 // calls it instead of running `index sync` and reading its JSON: a state
 // sync without a fetch, 200 commits per transaction, on the serve
 // repository with the format of its manifest, which says whether a vanished
-// commit may rebuild the sidecar (amend mode); the sidecar is closed after
-// every sync, and the commit the sync reached is the one reported.
+// commit may rebuild the sidecar (amend mode); the commit the sync reached
+// is the one reported. The sidecar stays open after a sync that succeeded,
+// for the next one, and is closed when the loop of serve ends
+// (TestServeKeepsItsSidecarOpen has the rest); before, every sync opened
+// and closed it.
 func TestServeWriteThroughCallsTheIndexSyncUseCase(t *testing.T) {
 	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
 	srv, _, index, resident := throughServer(t, &now)
@@ -152,13 +179,16 @@ func TestServeWriteThroughCallsTheIndexSyncUseCase(t *testing.T) {
 	if cfg := index.opened[0]; cfg.RepoPath != srv.cfg.RepoPath || cfg.StreamLayout != domain.StreamLayoutFlat || cfg.HistoryMode != domain.HistoryModeAmend {
 		t.Errorf("the sidecar was opened for %+v; want the serve repository with the format of its manifest (flat, amend)", cfg)
 	}
-	if index.closed != 1 {
-		t.Errorf("the sidecar was closed %d time(s), want once", index.closed)
+	if index.closed != 0 {
+		t.Errorf("the sidecar was closed %d time(s) after a sync that succeeded, want it kept open", index.closed)
 	}
 
 	// A read with main where the sidecar is leaves the sidecar alone.
 	if read := throughRequest(srv, "doc", "get", "users", "u1"); read.IndexSync != nil || len(index.synced) != 1 {
 		t.Errorf("a read with the sidecar at main: index_sync %+v after %d sync(s); want none", read.IndexSync, len(index.synced))
+	}
+	if srv.closeIndex(); index.closed != 1 || len(index.opened) != 1 {
+		t.Errorf("at the end of the loop the sidecar was opened %d time(s) and closed %d time(s), want once each", len(index.opened), index.closed)
 	}
 }
 
@@ -183,11 +213,11 @@ func TestServeWriteThroughBacksOffAfterAFailure(t *testing.T) {
 
 	failed("the first read behind main", read(), 1)
 	failed("a read during the backoff", read(), 1)
-	now = now.Add(writeThroughBackoff - time.Millisecond)
+	now = now.Add(indexapp.WriteThroughMinBackoff - time.Millisecond)
 	failed("a read just before the backoff ends", read(), 1)
 	now = now.Add(time.Millisecond)
 	failed("a read once the backoff is over", read(), 2)
-	now = now.Add(2*writeThroughBackoff - time.Millisecond)
+	now = now.Add(2*indexapp.WriteThroughMinBackoff - time.Millisecond)
 	failed("a read before the doubled backoff ends", read(), 2)
 
 	failed("a write during the backoff", throughRequest(srv, "doc", "put", "users", "u1", "--payload", "{}"), 3)
@@ -196,17 +226,17 @@ func TestServeWriteThroughBacksOffAfterAFailure(t *testing.T) {
 
 	// The wait never passes the cap of index watch.
 	for i := 0; i < 12; i++ {
-		now = srv.behind.retryAt
+		now = srv.through.NotBefore
 		read()
 	}
-	if wait := srv.behind.retryAt.Sub(now); wait != indexapp.DefaultWatchMaxBackoff {
+	if wait := srv.through.NotBefore.Sub(now); wait != indexapp.DefaultWatchMaxBackoff {
 		t.Errorf("the backoff after many failures is %v, want the cap %v", wait, indexapp.DefaultWatchMaxBackoff)
 	}
 
 	index.err = nil
-	now = srv.behind.retryAt
-	if ok := read(); ok.IndexSync == nil || !ok.IndexSync.OK || ok.IndexSync.LastCommit != "c2" || srv.behind.failures != 0 {
-		t.Fatalf("a sync that succeeds: index_sync %+v, %d failure(s) kept; want a success that ends the backoff", ok.IndexSync, srv.behind.failures)
+	now = srv.through.NotBefore
+	if ok := read(); ok.IndexSync == nil || !ok.IndexSync.OK || ok.IndexSync.LastCommit != "c2" || srv.through.Failures != 0 {
+		t.Fatalf("a sync that succeeds: index_sync %+v, %d failure(s) kept; want a success that ends the backoff", ok.IndexSync, srv.through.Failures)
 	}
 	if again := read(); again.IndexSync != nil {
 		t.Errorf("a read with the sidecar at main again: index_sync %+v, want none", again.IndexSync)
