@@ -49,27 +49,51 @@ var errMainRefEmpty = errors.New("refs/heads/main is empty, probably torn by a c
 
 // LoadStreamHead returns the content hash (hex SHA-256) of the transaction
 // the HEAD file of streamPath names on main of the repository of s, or ""
-// when main, the stream or its HEAD does not exist, or HEAD is blank.
+// when main, the stream or its HEAD does not exist, or HEAD is blank. With
+// it comes the timestamp of that transaction as the name of its file tells
+// it (<unix nanoseconds>_<op>.txpb, see txFileName): 0 for a name that
+// does not begin with a number and "_" (tx/current.txpb, the one file of an
+// amend-mode stream) and when there is no head.
 //
 // Errors: those of withMainTree, but a missing main; those of
 // loadStreamHeadHash, which has no sentinel for a HEAD that names a file
 // that does not exist.
 // Concurrency: holds the handle of the repository for the read; main is
 // resolved once, so the result is one commit's view.
+// Why the timestamp is read from the name: the name is in hand once HEAD is
+// resolved, so a put, which reads no transaction, learns what to stamp
+// later than without a decode (doc.PutService); a file of that name is what
+// a transaction stamped the same would replace.
 //
 // Time: O(p + T + x) | Space: O(T + x), where p is the cost of taking the
 // handle (see acquireRepo), T the size of the trees on the path to the
 // stream and x the size of the transaction.
-func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
+func (s *Store) LoadStreamHead(ctx context.Context, streamPath string) (string, int64, error) {
 	tree, release, err := s.withMainTree(ctx)
 	if err != nil {
 		if errors.Is(err, domain.ErrDocNotFound) {
-			return "", nil
+			return "", 0, nil
 		}
-		return "", err
+		return "", 0, err
 	}
 	defer release()
-	return loadStreamHeadHash(tree, normalizeTreePath(streamPath))
+	hash, rel, err := loadStreamHeadHash(tree, normalizeTreePath(streamPath))
+	// The digits before the first "_" of the file name, read by hand:
+	// strconv allocates its error for a name without them, which is the
+	// name of every head of an amend-mode stream. More than 19 digits, or
+	// 19 past the largest int64 (they wrap below zero), are no timestamp.
+	name := rel[bytes.LastIndexByte(rel, '/')+1:]
+	digits := name[:max(bytes.IndexByte(name, '_'), 0)]
+	var at int64
+	if len(digits) <= 19 {
+		for _, c := range digits {
+			if c < '0' || c > '9' {
+				return hash, 0, err
+			}
+			at = at*10 + int64(c-'0')
+		}
+	}
+	return hash, max(at, 0), err
 }
 
 // PutTx appends one transaction to its document stream (and the state
@@ -376,7 +400,7 @@ func (s *Store) commitTx(ctx context.Context, repo *git.Repository, gitDir strin
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
-	currentHead, err := loadStreamHeadHash(base.tree, normalizeTreePath(write.StreamPath))
+	currentHead, _, err := loadStreamHeadHash(base.tree, normalizeTreePath(write.StreamPath))
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -556,7 +580,8 @@ func requireRepository(repoPath string) (string, error) {
 
 // loadStreamHeadHash returns the content hash of the transaction the HEAD
 // file of streamPath names in tree, or "" when tree is nil (no main yet), or
-// the HEAD file is missing or blank.
+// the HEAD file is missing or blank, and what the HEAD file holds: the path
+// of that transaction's file relative to the stream, nil without a head.
 //
 // Errors: one without a sentinel, which names the path, when HEAD names a
 // file that does not exist; the errors of resolveHead and readTreeFile.
@@ -564,23 +589,23 @@ func requireRepository(repoPath string) (string, error) {
 //
 // Time: O(T + x) | Space: O(T + x), where T is the size of the trees on the
 // path to the stream and x the size of the transaction.
-func loadStreamHeadHash(tree *object.Tree, streamPath string) (string, error) {
+func loadStreamHeadHash(tree *object.Tree, streamPath string) (string, []byte, error) {
 	if tree == nil {
-		return "", nil
+		return "", nil, nil
 	}
 	rel, err := resolveHead(tree, path.Join(streamPath, domain.StreamHeadFile))
 	if err != nil || len(rel) == 0 {
-		return "", err
+		return "", nil, err
 	}
 	txPath := path.Join(streamPath, string(rel))
 	txBytes, err := readTreeFile(tree, txPath)
 	if err != nil {
 		if errors.Is(err, object.ErrFileNotFound) {
-			return "", fmt.Errorf("stream tx missing at %s", txPath)
+			return "", nil, fmt.Errorf("stream tx missing at %s", txPath)
 		}
-		return "", err
+		return "", nil, err
 	}
-	return domain.TxHash(txBytes), nil
+	return domain.TxHash(txBytes), rel, nil
 }
 
 // resolveHead returns what the HEAD file at headPath of tree names: the

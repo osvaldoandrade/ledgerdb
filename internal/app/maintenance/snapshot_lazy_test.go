@@ -10,7 +10,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -56,7 +55,7 @@ func (w *walkStore) head() string {
 	if len(w.names) == 0 {
 		return ""
 	}
-	return hash.SHA256{}.SumHex(w.files[w.names[len(w.names)-1]])
+	return domain.TxHash(w.files[w.names[len(w.names)-1]])
 }
 
 // append encodes tx as the next transaction of the stream: an id (unless tx
@@ -74,7 +73,7 @@ func (w *walkStore) append(tx domain.Transaction) {
 	tx.Timestamp = w.ts
 	tx.Collection, tx.DocID = "users", "doc1"
 	tx.ParentHash = w.head()
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		w.t.Fatalf("encode: %v", err)
 	}
@@ -93,8 +92,8 @@ func (w *walkStore) store(tx domain.Transaction, data []byte) {
 // LoadStreamHead returns the head; it never fails.
 //
 // Time: O(s) | Space: O(1), as head.
-func (w *walkStore) LoadStreamHead(context.Context, string) (string, error) {
-	return w.head(), nil
+func (w *walkStore) LoadStreamHead(context.Context, string) (string, int64, error) {
+	return w.head(), 0, nil
 }
 
 // LoadStreamTxs returns every file of the stream, oldest first, and counts
@@ -150,20 +149,7 @@ func (w *walkStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResu
 // walkStore, of its own, later than the seeded transactions, which a clock
 // that stands still, or one that counts from the zero time, would not give.
 func newLazySnapshotService(store *walkStore) *SnapshotService {
-	return NewSnapshotService(
-		"repo",
-		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: canonicaljson.Canonicalizer{},
-			Encoder:       txv3.Encoder{},
-			Decoder:       txv3.Decoder{},
-			Patcher:       jsonpatch.Patcher{},
-			Hasher:        hash.SHA256{},
-			Clock:         &fakes.TickClock{Start: time.Unix(0, 1_800_000_000_000_000_000), Step: time.Nanosecond},
-			IDs:           fakes.IDs{ID: "01HSNAPSHOT000000000000000"},
-		},
-		domain.HistoryModeAppend,
-	)
+	return NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Clock: &fakes.TickClock{Start: time.Unix(0, 1_800_000_000_000_000_000), Step: time.Nanosecond}, IDs: fakes.IDs{ID: "01HSNAPSHOT000000000000000"}}, domain.HistoryModeAppend)
 }
 
 // patchN appends n patches that set /n to from, from+1, ..., from+n-1.
@@ -193,7 +179,7 @@ func TestSnapshotIsNotRepeatedOnceTheChainIsShort(t *testing.T) {
 	if store.fullLoads != 0 {
 		t.Fatal("the snapshot service must read the stream lazily")
 	}
-	headTx, err := txv3.Decode(store.files[store.names[len(store.names)-1]])
+	headTx, err := txv3.Decoder{}.Decode(store.files[store.names[len(store.names)-1]])
 	if err != nil || headTx.Op != domain.TxOpMerge || string(headTx.Snapshot) != `{"n":20}` {
 		t.Fatalf("unexpected snapshot tx %+v (%v)", headTx, err)
 	}
@@ -250,7 +236,7 @@ func TestSnapshotHandlesDocumentRecreatedAfterDelete(t *testing.T) {
 	if err != nil || result.Snapshotted != 1 || len(result.Issues) != 0 {
 		t.Fatalf("a re-created document must be snapshotted: %+v %v", result, err)
 	}
-	headTx, err := txv3.Decode(store.files[store.names[len(store.names)-1]])
+	headTx, err := txv3.Decoder{}.Decode(store.files[store.names[len(store.names)-1]])
 	if err != nil || string(headTx.Snapshot) != `{"n":4}` {
 		t.Fatalf("unexpected snapshot %s (%v)", headTx.Snapshot, err)
 	}

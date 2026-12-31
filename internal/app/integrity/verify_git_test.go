@@ -19,7 +19,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -90,13 +89,7 @@ func newLedgerIn(t *testing.T, layout domain.StreamLayout, mode domain.HistoryMo
 // size of payload (canonical JSON sorts the members of every object).
 func (l *ledger) put(docID, payload string) {
 	l.t.Helper()
-	svc := docapp.NewPutService(l.repoPath, docapp.Ports{Read: l.store, Write: l.store}, chain.Codecs{
-		Canonicalizer: canonicaljson.Canonicalizer{},
-		Encoder:       txv3.Encoder{},
-		Hasher:        hash.SHA256{},
-		Clock:         platform.RealClock{},
-		IDs:           ident.NewULIDGenerator(),
-	}, l.layout, l.mode, docapp.Options{})
+	svc := docapp.NewPutService(l.repoPath, docapp.PutPorts{Write: l.store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator()}, l.layout, l.mode, docapp.Options{})
 	if _, err := svc.Put(l.ctx, "items", docID, []byte(payload)); err != nil {
 		l.t.Fatalf("put %s: %v", docID, err)
 	}
@@ -109,15 +102,7 @@ func (l *ledger) put(docID, payload string) {
 // document).
 func (l *ledger) patch(docID, ops string) {
 	l.t.Helper()
-	svc := docapp.NewPatchService(l.repoPath, docapp.Ports{Read: l.store, Write: l.store}, chain.Codecs{
-		Canonicalizer: canonicaljson.Canonicalizer{},
-		Encoder:       txv3.Encoder{},
-		Decoder:       txv3.Decoder{},
-		Patcher:       jsonpatch.Patcher{},
-		Hasher:        hash.SHA256{},
-		Clock:         platform.RealClock{},
-		IDs:           ident.NewULIDGenerator(),
-	}, l.layout, l.mode, docapp.Options{})
+	svc := docapp.NewPatchService(l.repoPath, docapp.PatchPorts{Read: l.store, Write: l.store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator()}, l.layout, l.mode, docapp.Options{})
 	if _, err := svc.Patch(l.ctx, "items", docID, []byte(ops)); err != nil {
 		l.t.Fatalf("patch %s: %v", docID, err)
 	}
@@ -129,13 +114,7 @@ func (l *ledger) patch(docID, ops string) {
 // the head transaction.
 func (l *ledger) del(docID string) {
 	l.t.Helper()
-	svc := docapp.NewDeleteService(l.repoPath, docapp.Ports{Read: l.store, Write: l.store}, chain.Codecs{
-		Encoder: txv3.Encoder{},
-		Decoder: txv3.Decoder{},
-		Hasher:  hash.SHA256{},
-		Clock:   platform.RealClock{},
-		IDs:     ident.NewULIDGenerator(),
-	}, l.layout, l.mode)
+	svc := docapp.NewDeleteService(l.repoPath, docapp.DeletePorts{Read: l.store, Write: l.store, Decoder: txv3.Decoder{}, Encoder: txv3.Encoder{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator()}, l.layout, l.mode)
 	if _, err := svc.Delete(l.ctx, "items", docID); err != nil {
 		l.t.Fatalf("delete %s: %v", docID, err)
 	}
@@ -149,15 +128,7 @@ func (l *ledger) del(docID string) {
 // of its transactions, k their number and d the size of its document.
 func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 	l.t.Helper()
-	svc := maintenanceapp.NewSnapshotService(l.repoPath, maintenanceapp.SnapshotPorts{Streams: l.store, Read: l.store, Write: l.store}, chain.Codecs{
-		Canonicalizer: canonicaljson.Canonicalizer{},
-		Encoder:       txv3.Encoder{},
-		Decoder:       txv3.Decoder{},
-		Patcher:       jsonpatch.Patcher{},
-		Hasher:        hash.SHA256{},
-		Clock:         platform.RealClock{},
-		IDs:           ident.NewULIDGenerator(),
-	}, l.mode)
+	svc := maintenanceapp.NewSnapshotService(l.repoPath, maintenanceapp.SnapshotPorts{Streams: l.store, Read: l.store, Write: l.store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator()}, l.mode)
 	result, err := svc.Snapshot(l.ctx, maintenanceapp.SnapshotOptions{Threshold: threshold})
 	if err != nil {
 		l.t.Fatalf("snapshot: %v", err)
@@ -173,7 +144,7 @@ func (l *ledger) snapshot(threshold int) maintenanceapp.SnapshotResult {
 // k, d, I, w and B as in VerifyService.Verify.
 func (l *ledger) verify(opts integrityapp.VerifyOptions) integrityapp.VerifyResult {
 	l.t.Helper()
-	svc := integrityapp.NewVerifyService(l.repoPath, l.store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+	svc := integrityapp.NewVerifyService(l.repoPath, l.store, txv3.Decoder{}, jsonpatch.Patcher{})
 	result, err := svc.Verify(l.ctx, opts)
 	if err != nil {
 		l.t.Fatalf("verify %+v: %v", opts, err)
@@ -236,7 +207,7 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 	l := newLedger(t)
 	l.put("a", `{"v":1}`)
 	l.put("b", `{"v":1}`)
-	head, err := l.store.LoadStreamHead(l.ctx, streamOf("a"))
+	head, _, err := l.store.LoadStreamHead(l.ctx, streamOf("a"))
 	if err != nil {
 		t.Fatalf("head: %v", err)
 	}
@@ -246,17 +217,17 @@ func TestDeepVerifyDetectsStateThatDiffersFromTheStream(t *testing.T) {
 		Op: domain.TxOpPatch, Patch: []byte(`[{"op":"replace","path":"/v","value":2}]`), ParentHash: head}
 	stateTx := domain.Transaction{TxID: streamTx.TxID, Timestamp: streamTx.Timestamp, Collection: "items", DocID: "a",
 		Op: domain.TxOpMerge, Snapshot: []byte(`{"v":3}`)}
-	streamBytes, err := txv3.Encode(streamTx)
+	streamBytes, err := txv3.Encoder{}.Encode(streamTx)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	stateBytes, err := txv3.Encode(stateTx)
+	stateBytes, err := txv3.Encoder{}.Encode(stateTx)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	if _, err := l.store.PutTx(l.ctx, chain.TxWrite{
-		StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: hash.SHA256{}.SumHex(streamBytes), Tx: streamTx, HistoryMode: domain.HistoryModeAppend,
-		StatePath: domain.StatePath(layout, "items", "a"), StateTxBytes: stateBytes, StateTxHash: hash.SHA256{}.SumHex(stateBytes), StateTx: stateTx,
+		StreamPath: streamOf("a"), TxBytes: streamBytes, TxHash: domain.TxHash(streamBytes), Tx: streamTx, HistoryMode: domain.HistoryModeAppend,
+		StatePath: domain.StatePath(layout, "items", "a"), StateTxBytes: stateBytes, StateTxHash: domain.TxHash(stateBytes), StateTx: stateTx,
 	}); err != nil {
 		t.Fatalf("PutTx: %v", err)
 	}

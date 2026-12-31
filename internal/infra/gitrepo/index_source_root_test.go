@@ -15,7 +15,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage"
 
-	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -157,7 +157,7 @@ func TestTxsOfACommitWithoutParentReadOnlyWhatTheyReturn(t *testing.T) {
 //
 // Time: O(f + b) | Space: O(f + b), where f is the number of files of the
 // tree and b their total size.
-func fileWalkTxs(tb testing.TB, rt *Runtime, repoPath, commitHash, root string) []indexapp.CommitTx {
+func fileWalkTxs(tb testing.TB, rt *Runtime, repoPath, commitHash, root string) []chain.TxBlob {
 	tb.Helper()
 	repo, release, err := rt.acquireRepo(repoPath)
 	if err != nil {
@@ -172,7 +172,7 @@ func fileWalkTxs(tb testing.TB, rt *Runtime, repoPath, commitHash, root string) 
 	if err != nil {
 		tb.Fatalf("read tree: %v", err)
 	}
-	var txs []indexapp.CommitTx
+	var txs []chain.TxBlob
 	files := tree.Files()
 	defer files.Close()
 	for {
@@ -190,13 +190,13 @@ func fileWalkTxs(tb testing.TB, rt *Runtime, repoPath, commitHash, root string) 
 		if err != nil {
 			tb.Fatalf("read %s: %v", file.Name, err)
 		}
-		txs = append(txs, indexapp.CommitTx{Path: file.Name, Bytes: data})
+		txs = append(txs, chain.TxBlob{Path: file.Name, Bytes: data})
 	}
 }
 
 // sameTxs fails tb unless got and want hold the same transactions, path and
 // bytes, in the same order.
-func sameTxs(tb testing.TB, what string, got, want []indexapp.CommitTx) {
+func sameTxs(tb testing.TB, what string, got, want []chain.TxBlob) {
 	tb.Helper()
 	if len(got) != len(want) {
 		tb.Fatalf("%s: %d transaction(s), want %d", what, len(got), len(want))

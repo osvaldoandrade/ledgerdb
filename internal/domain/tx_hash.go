@@ -15,9 +15,10 @@ import (
 // to the bytes before they are hashed, and a nil slice hashes like an empty
 // one.
 // Concurrency: pure; safe from any goroutine.
-// Why here: the hasher port of the use cases (internal/infra/hash) and the
-// git adapter, which hashes the transactions it reads back, must agree on
-// it without importing each other.
+// Why here: the use cases, which name the transactions they write and link,
+// and the git adapter, which hashes the transactions it reads back, must
+// agree on it without importing each other; the domain fixes the algorithm,
+// so there is no port to vary it behind.
 //
 // Time: O(n) | Space: O(1), where n is len(data).
 func TxHash(data []byte) string {

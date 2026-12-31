@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -29,7 +29,7 @@ import (
 type plainStore struct{ m *memstore.Store }
 
 // LoadStreamHead is the store's LoadStreamHead.
-func (p plainStore) LoadStreamHead(ctx context.Context, stream string) (string, error) {
+func (p plainStore) LoadStreamHead(ctx context.Context, stream string) (string, int64, error) {
 	return p.m.LoadStreamHead(ctx, stream)
 }
 
@@ -52,15 +52,50 @@ func (plainStore) WalkStreamTxs(context.Context, string, chain.WalkOptions, func
 
 // The production codecs the services under test run with. They are empty
 // structs without state, shared on purpose so that every test and
-// BenchmarkGetFallback encode, hash and patch exactly as a release does;
+// BenchmarkGetFallback encode and patch exactly as a release does;
 // nothing writes these variables.
 var (
 	realDecoder = txv3.Decoder{}
 	realEncoder = txv3.Encoder{}
-	realHasher  = hash.SHA256{}
 	realPatcher = jsonpatch.Patcher{}
 	realCanon   = canonicaljson.Canonicalizer{}
 )
+
+// hashOf returns the content hash of blob, the bytes of a fake transaction
+// file: the tests that decode by name (fakes.MapDecoder) link their chains
+// with the hashes a release computes.
+func hashOf(blob string) string { return domain.TxHash([]byte(blob)) }
+
+// stores is the pair of stores a test builds several services on.
+type stores struct {
+	Read  ReadStore
+	Write WriteStore
+}
+
+// getPorts, logPorts, putPorts, deletePorts and patchPorts return the ports
+// of a service over the stores of a test and its codecs, which a
+// chain.Codecs carries as a composition root carries them: each takes the
+// members its service calls, and no other. A revert takes the ports of a
+// patch (RevertPorts).
+func getPorts(read ReadStore, c chain.Codecs) GetPorts {
+	return GetPorts{Read: read, Decoder: c.Decoder, Patcher: c.Patcher}
+}
+
+func logPorts(read ReadStore, c chain.Codecs) LogPorts {
+	return LogPorts{Read: read, Decoder: c.Decoder}
+}
+
+func putPorts(write WriteStore, c chain.Codecs) PutPorts {
+	return PutPorts{Write: write, Canonicalizer: c.Canonicalizer, Encoder: c.Encoder, Clock: c.Clock, IDs: c.IDs}
+}
+
+func deletePorts(read ReadStore, write WriteStore, c chain.Codecs) DeletePorts {
+	return DeletePorts{Read: read, Write: write, Decoder: c.Decoder, Encoder: c.Encoder, Clock: c.Clock, IDs: c.IDs}
+}
+
+func patchPorts(read ReadStore, write WriteStore, c chain.Codecs) PatchPorts {
+	return PatchPorts{Read: read, Write: write, Canonicalizer: c.Canonicalizer, Encoder: c.Encoder, Decoder: c.Decoder, Patcher: c.Patcher, Clock: c.Clock, IDs: c.IDs}
+}
 
 // newTickClock returns a chain.Clock that moves 1000 ns forward on every
 // reading, from 1.8e18 ns: the file of a write a service makes then sorts

@@ -13,8 +13,8 @@ import (
 // Service computes the summary of `ledgerdb stats`.
 //
 // Invariants: built by NewService; it holds the repository path it is bound
-// to, its store, bound to the same repository, and the decoder of its
-// codecs, and nothing else.
+// to, its store, bound to the same repository, and its decoder, and nothing
+// else.
 // Concurrency: safe for concurrent use when its ports are; it adds no lock.
 type Service struct {
 	repoPath string
@@ -25,14 +25,14 @@ type Service struct {
 }
 
 // NewService returns a Service bound to the repository at repoPath, over a
-// store bound to the same repository and the decoder of codecs. A blank
-// repoPath is kept as it is and refused by Stats.
+// store bound to the same repository and decoder. A blank repoPath is kept
+// as it is and refused by Stats.
 //
-// Requires: store and codecs.Decoder are not nil; they are not checked here,
-// so a nil port panics at the first call that needs it.
+// Requires: store and decoder are not nil; they are not checked here, so a
+// nil port panics at the first call that needs it.
 // Concurrency: safe from any goroutine.
-func NewService(repoPath string, store Store, codecs chain.Codecs) *Service {
-	return &Service{repoPath: repoPath, store: store, decoder: codecs.Decoder}
+func NewService(repoPath string, store Store, decoder chain.Decoder) *Service {
+	return &Service{repoPath: repoPath, store: store, decoder: decoder}
 }
 
 // Options narrows what a Stats call looks at.

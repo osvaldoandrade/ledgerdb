@@ -40,7 +40,7 @@ type syncFakeRemote struct {
 // RemoteService returns the use case over the fake repository, in the
 // history mode of cfg.
 func (r *syncFakeRemote) RemoteService(cfg Config) RemoteService {
-	return remoteapp.NewService(r, chain.Codecs{}, cfg.HistoryMode)
+	return remoteapp.NewService(remoteapp.Ports{Repo: r, Sleeper: chain.Timer{}}, cfg.HistoryMode)
 }
 
 // MainHead returns the commit the fake write made.
@@ -424,7 +424,7 @@ func (u *syncFakeUseCases) ListDocStreams(context.Context) ([]string, error) {
 // SnapshotService returns the snapshot use case over u, which lists no
 // stream.
 func (u *syncFakeUseCases) SnapshotService(cfg Config) Snapshotter {
-	return maintenanceapp.NewSnapshotService(cfg.RepoPath, maintenanceapp.SnapshotPorts{Streams: u}, chain.Codecs{}, cfg.HistoryMode)
+	return maintenanceapp.NewSnapshotService(cfg.RepoPath, maintenanceapp.SnapshotPorts{Streams: u}, cfg.HistoryMode)
 }
 
 // CollectionService returns the collection use case over the store of u.

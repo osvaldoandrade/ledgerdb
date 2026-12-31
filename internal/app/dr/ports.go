@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 )
 
@@ -92,11 +93,6 @@ func (f IntegrityVerifierFunc) Verify(ctx context.Context, repoPath string, opts
 	return f(ctx, repoPath, opts)
 }
 
-// Clock returns the current time; tests inject a fixed or scripted one.
-type Clock interface {
-	Now() time.Time
-}
-
 // BackupPorts are the ports of a BackupService, bound to its repository: the
 // bundler of the git side, the snapshotter of the sidecar, the file side and
 // the clock that dates the archive.
@@ -108,7 +104,7 @@ type BackupPorts struct {
 	// one then fails.
 	Snapshotter SidecarSnapshotter
 	Files       BackupFiles
-	Clock       Clock
+	Clock       chain.Clock
 }
 
 // RestorePorts are the ports of a RestoreService: each takes the paths a
@@ -119,7 +115,7 @@ type RestorePorts struct {
 	Restorer BundleRestorer
 	Verifier IntegrityVerifier
 	Files    RestoreFiles
-	Clock    Clock
+	Clock    chain.Clock
 }
 
 // The file side of backup and restore. These ports carry what the use cases

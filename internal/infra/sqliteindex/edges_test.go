@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
@@ -45,8 +44,7 @@ func (h hookedLedger) StateTxsSince(ctx context.Context, state indexapp.State, l
 // streams call before (see hookedLedger).
 func hookedSync(ledger *testLedger, store indexapp.Store, before func(n int)) *indexapp.SyncService {
 	codec := testCodec{}
-	return indexapp.NewSyncService(indexapp.Ports{Commits: hookedLedger{testLedger: ledger, before: before, n: new(int)}, Store: store},
-		chain.Codecs{Canonicalizer: codec, Decoder: codec, Patcher: codec, Hasher: codec}, indexapp.Options{IndexSpecs: ledger})
+	return indexapp.NewSyncService(indexapp.Ports{Commits: hookedLedger{testLedger: ledger, before: before, n: new(int)}, Store: store, Canonicalizer: codec, Decoder: codec, Patcher: codec}, indexapp.Options{IndexSpecs: ledger})
 }
 
 // TestCharOverlappingStateSyncsOfSeveralTransactions pins what the package
@@ -142,8 +140,7 @@ func TestAPanicInASyncLeavesTheStoreUsable(t *testing.T) {
 			ledger := newTestLedger()
 			ledger.commit(ledgerTx{collection: "users", docID: "u1", doc: map[string]any{"v": 1}})
 			codec := panicCodec{}
-			broken := indexapp.NewSyncService(indexapp.Ports{Commits: ledger, Store: store},
-				chain.Codecs{Canonicalizer: codec, Decoder: codec, Patcher: codec, Hasher: codec}, indexapp.Options{})
+			broken := indexapp.NewSyncService(indexapp.Ports{Commits: ledger, Store: store, Canonicalizer: codec, Decoder: codec, Patcher: codec}, indexapp.Options{})
 			func() {
 				defer func() {
 					if got := recover(); got != "canonicalizer defect" {

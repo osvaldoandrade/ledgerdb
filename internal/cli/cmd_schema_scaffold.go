@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,20 +9,17 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	"github.com/spf13/cobra"
 )
 
-// The errors of `schema scaffold` a caller can match with errors.Is. Both
-// are validation errors (see errorClasses), returned wrapped with what was
-// refused; their texts never change.
+// The errors of `schema scaffold`, which are the use case's
+// (internal/app/collection): the same values, under the names the table of
+// error classes (errorClasses) and the tests of this package know them by.
+// Both are validation errors, returned wrapped with what was refused.
 var (
-	// ErrScaffoldFileExists: the target file exists and --force was not
-	// given.
-	ErrScaffoldFileExists = errors.New("scaffold file already exists")
-	// ErrInvalidScaffoldName: the collection name is blank or not one a
-	// collection may have (domain.IsValidCollectionName).
-	ErrInvalidScaffoldName = errors.New("invalid scaffold collection name")
+	ErrScaffoldFileExists  = collectionapp.ErrScaffoldFileExists
+	ErrInvalidScaffoldName = collectionapp.ErrInvalidScaffoldName
 )
 
 // newSchemaCmd builds `schema`, the group of the commands on JSON Schema
@@ -33,12 +29,13 @@ func newSchemaCmd(*RootOptions) *cobra.Command {
 }
 
 // newSchemaScaffoldCmd builds `schema scaffold`, which writes a starter JSON
-// Schema for a collection (scaffoldSchema) to schemas/<name>.json, to
-// --output, or to stdout with --output -. It touches no repository.
+// Schema for a collection (collectionapp.ScaffoldSchema, the use case: the
+// name rule and the schema) to schemas/<name>.json, to --output, or to
+// stdout with --output -. It touches no repository.
 //
-// Errors: ErrInvalidScaffoldName, wrapped with the name, for a blank or
-// invalid name; those of writeScaffoldFile (ErrScaffoldFileExists); the
-// writer's for stdout.
+// Errors: those of collectionapp.ScaffoldSchema (ErrInvalidScaffoldName,
+// wrapped with the name, for a blank or invalid name); those of
+// writeScaffoldFile (ErrScaffoldFileExists); the writer's for stdout.
 // Concurrency: see RootOptions.
 //
 // Time: O(1) | Space: O(1) to build. RunE: O(n) | O(n), where n is the length
@@ -59,14 +56,10 @@ unless --force is given. Edit the file, then pass it to "ledgerdb
 collection apply --schema".`,
 		Args: oneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := strings.TrimSpace(args[0])
-			if name == "" {
-				return fmt.Errorf("%w: name is empty", ErrInvalidScaffoldName)
+			name, body, err := collectionapp.ScaffoldSchema(args[0], f.minimal)
+			if err != nil {
+				return err
 			}
-			if !domain.IsValidCollectionName(name) {
-				return fmt.Errorf("%w: %q", ErrInvalidScaffoldName, name)
-			}
-			body := scaffoldSchema(name, f.minimal)
 			target := strings.TrimSpace(f.output)
 			switch target {
 			case "-":
@@ -137,62 +130,4 @@ func writeScaffoldFile(_ context.Context, path, body string, force bool) error {
 		return fmt.Errorf("write schema: %w", err)
 	}
 	return nil
-}
-
-// scaffoldSchema returns the starter JSON Schema (draft 2020-12) of the
-// collection name, indented by two spaces and ending with a newline: with
-// minimal only "type": "object", else an object that requires id,
-// created_at and updated_at and allows no other properties than the ones it
-// lists.
-//
-// Requires: name is a valid collection name.
-// Concurrency: pure; safe from any goroutine.
-// Why the name goes through json.Marshal: it lands inside JSON strings, so
-// a character JSON reserves would break the document; Marshal of a string
-// cannot fail.
-//
-// Time: O(n) | Space: O(n), where n is the length of name.
-func scaffoldSchema(name string, minimal bool) string {
-	titleJSON, _ := json.Marshal(name)
-	idJSON, _ := json.Marshal("https://ledgerdb.local/schemas/" + name + ".json")
-
-	if minimal {
-		return fmt.Sprintf(`{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": %s,
-  "title": %s,
-  "type": "object"
-}
-`, idJSON, titleJSON)
-	}
-	return fmt.Sprintf(`{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": %s,
-  "title": %s,
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["id", "created_at", "updated_at"],
-  "properties": {
-    "id": {
-      "type": "string",
-      "description": "ULID identifier",
-      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
-    },
-    "created_at": {
-      "type": "string",
-      "format": "date-time",
-      "description": "RFC 3339 creation timestamp"
-    },
-    "updated_at": {
-      "type": "string",
-      "format": "date-time",
-      "description": "RFC 3339 last-update timestamp"
-    },
-    "name": {
-      "type": "string",
-      "description": "Example optional field; replace with your domain fields (string, integer, number, boolean, object, array)."
-    }
-  }
-}
-`, idJSON, titleJSON)
 }

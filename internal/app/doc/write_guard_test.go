@@ -9,7 +9,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -50,20 +49,20 @@ func (g *guardStore) setHead(t *testing.T, streamPath string, tx domain.Transact
 		t.Fatalf("encode: %v", err)
 	}
 	g.heads[streamPath] = encoded
-	return hash.SHA256{}.SumHex(encoded)
+	return domain.TxHash(encoded)
 }
 
 // LoadStreamHead counts the call and returns the hash of the head tx, or ""
 // for a stream without one.
 //
 // Time: O(b) | Space: O(1), where b is the size of the head tx.
-func (g *guardStore) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
+func (g *guardStore) LoadStreamHead(_ context.Context, streamPath string) (string, int64, error) {
 	g.headCall++
 	data, ok := g.heads[streamPath]
 	if !ok {
-		return "", nil
+		return "", 0, nil
 	}
-	return hash.SHA256{}.SumHex(data), nil
+	return domain.TxHash(data), 0, nil
 }
 
 // LoadHeadTx returns the head tx of streamPath, or domain.ErrDocNotFound.
@@ -118,24 +117,18 @@ const guardRepo = "/tmp/ledgerdb-guard-repo"
 // guardPut returns a PutService over store with the production codecs,
 // guardClock and guardIDs, in the sharded layout and the given history mode.
 func guardPut(store *guardStore, mode domain.HistoryMode) *PutService {
-	return NewPutService(guardRepo, Ports{Write: store},
-		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Hasher: hash.SHA256{}, Clock: guardClock, IDs: guardIDs},
-		domain.StreamLayoutSharded, mode, Options{})
+	return NewPutService(guardRepo, PutPorts{Write: store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Clock: guardClock, IDs: guardIDs}, domain.StreamLayoutSharded, mode, Options{})
 }
 
 // guardDelete returns a DeleteService built like guardPut's service.
 func guardDelete(store *guardStore, mode domain.HistoryMode) *DeleteService {
-	return NewDeleteService(guardRepo, Ports{Read: store, Write: store},
-		chain.Codecs{Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Clock: guardClock, IDs: guardIDs},
-		domain.StreamLayoutSharded, mode)
+	return NewDeleteService(guardRepo, DeletePorts{Read: store, Write: store, Decoder: txv3.Decoder{}, Encoder: txv3.Encoder{}, Clock: guardClock, IDs: guardIDs}, domain.StreamLayoutSharded, mode)
 }
 
 // guardPatch returns a PatchService built like guardPut's service, with the
 // production patcher.
 func guardPatch(store *guardStore, mode domain.HistoryMode) *PatchService {
-	return NewPatchService(guardRepo, Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: guardClock, IDs: guardIDs},
-		domain.StreamLayoutSharded, mode, Options{})
+	return NewPatchService(guardRepo, PatchPorts{Read: store, Write: store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Clock: guardClock, IDs: guardIDs}, domain.StreamLayoutSharded, mode, Options{})
 }
 
 // seedDoc makes payload the current document users/u1 of store: one PUT

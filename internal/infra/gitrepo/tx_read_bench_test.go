@@ -85,7 +85,7 @@ func patchStreamFiles(tb testing.TB, docID string, n, snapshotAt int) map[string
 		case snapshotAt:
 			tx.Op, tx.Patch, tx.Snapshot = domain.TxOpMerge, nil, []byte(fmt.Sprintf(`{"n":%d,"title":"benchmark document"}`, i))
 		}
-		data, err := txv3.Encode(tx)
+		data, err := txv3.Encoder{}.Encode(tx)
 		if err != nil {
 			tb.Fatalf("encode: %v", err)
 		}

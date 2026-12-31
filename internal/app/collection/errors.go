@@ -20,3 +20,16 @@ var (
 	// (an empty or blank file included).
 	ErrSchemaInvalidJSON = errors.New("schema is not valid JSON")
 )
+
+// The errors of `schema scaffold` a caller can match with errors.Is. Both
+// are validation errors to the CLI, returned wrapped with what was refused;
+// their texts never change.
+var (
+	// ErrScaffoldFileExists: the target file exists and --force was not
+	// given. The driver that writes the schema to a file returns it;
+	// ScaffoldSchema writes nothing.
+	ErrScaffoldFileExists = errors.New("scaffold file already exists")
+	// ErrInvalidScaffoldName: the collection name is blank or not one a
+	// collection may have (domain.IsValidCollectionName).
+	ErrInvalidScaffoldName = errors.New("invalid scaffold collection name")
+)

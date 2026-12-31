@@ -455,7 +455,7 @@ func (s *Store) CollectCommitTxs(ctx context.Context, commitHash string) ([]stat
 //
 // Time: O(b) | Space: O(b), where b is len(data).
 func decodeTxRecord(filePath string, data []byte) (statsapp.TxRecord, error) {
-	tx, err := txv3.Decode(data)
+	tx, err := txv3.Decoder{}.Decode(data)
 	if err != nil {
 		return statsapp.TxRecord{}, fmt.Errorf("decode tx %s: %w", filePath, err)
 	}

@@ -20,21 +20,20 @@ type RevertService struct {
 	canonicalizer chain.Canonicalizer
 	decoder       chain.Decoder
 	patcher       chain.Patcher
-	schema        SchemaValidator // nil: documents are not validated
+	schema        DocumentValidator // nil: documents are not validated
 }
 
 // NewRevertService builds a RevertService bound to the repository at
-// repoPath, over both stores of ports, which must be bound to the same
-// repository, and the codecs (canonicalizer, encoder, decoder, patcher,
-// hasher, clock, ids); opts.Schema validates the reverted document of the
-// collections that enforce a schema. layout and mode as in NewPutService.
-func NewRevertService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout, mode domain.HistoryMode, opts Options) *RevertService {
+// repoPath, over ports, whose stores must be bound to the same repository;
+// opts.Schema validates the reverted document of the collections that
+// enforce a schema. layout and mode as in NewPutService.
+func NewRevertService(repoPath string, ports RevertPorts, layout domain.StreamLayout, mode domain.HistoryMode, opts Options) *RevertService {
 	return &RevertService{
-		writer:        newWriter(repoPath, ports, codecs, layout, mode),
+		writer:        newWriter(repoPath, ports.Write, ports.Encoder, ports.Clock, ports.IDs, layout, mode),
 		readStore:     ports.Read,
-		canonicalizer: codecs.Canonicalizer,
-		decoder:       codecs.Decoder,
-		patcher:       codecs.Patcher,
+		canonicalizer: ports.Canonicalizer,
+		decoder:       ports.Decoder,
+		patcher:       ports.Patcher,
 		schema:        opts.Schema,
 	}
 }
@@ -178,7 +177,7 @@ func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want
 		}
 		return false
 	}
-	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Until: until})
+	f := chain.NewFollow(s.decoder, chain.FollowOptions{Until: until})
 	linked, err := walkChain(ctx, s.readStore, streamPath, chain.WalkOptions{}, f)
 	if err != nil || !linked {
 		return nil, -1, mapChainErr(err)
@@ -200,7 +199,7 @@ func (s *RevertService) resolveLazy(ctx context.Context, streamPath string, want
 // Time: O(b + n) | Space: O(b + n), where b is the bytes of the stream's
 // transactions and n their number.
 func (s *RevertService) resolveFull(ctx context.Context, streamPath string, want txRef) (chain.Entry, []chain.Entry, int64, error) {
-	index, head, err := loadStream(ctx, s.readStore, s.decoder, s.hasher, streamPath)
+	index, head, err := loadStream(ctx, s.readStore, s.decoder, streamPath)
 	if err != nil {
 		return chain.Entry{}, nil, 0, err
 	}

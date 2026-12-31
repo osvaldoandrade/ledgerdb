@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
 // DefaultWatchMaxBackoff caps the delay between retries after consecutive
@@ -59,10 +61,10 @@ type WatchLoop struct {
 	// OnError, when set, hears about every failed iteration the loop
 	// retries.
 	OnError func(failure WatchFailure)
-
-	// sleep and randInt64N are replaced by tests.
-	sleep      func(ctx context.Context, d time.Duration) bool
-	randInt64N func(n int64) int64
+	// Sleeper is what the loop waits and draws its jitter through; nil
+	// waits on chain.Timer, the timer of the process, so that a loop a
+	// driver builds as a literal needs no port handed to it.
+	Sleeper chain.Sleeper
 }
 
 // Validate checks the schedule a driver took from its user, before Run, so
@@ -124,7 +126,7 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 			if w.OnError != nil {
 				w.OnError(WatchFailure{Err: err, ConsecutiveErrors: consecutive, RetryIn: delay})
 			}
-			if !w.wait(ctx, delay) {
+			if w.sleeper().Sleep(ctx, delay) != nil {
 				return nil
 			}
 		default:
@@ -134,7 +136,7 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 					return err
 				}
 			}
-			if w.Once || !w.wait(ctx, w.Interval+w.jitter()) {
+			if w.Once || w.sleeper().Sleep(ctx, w.Interval+w.jitter()) != nil {
 				return nil
 			}
 		}
@@ -142,59 +144,38 @@ func (w *WatchLoop) Run(ctx context.Context) error {
 }
 
 // backoff returns Interval doubled for every consecutive failure after the
-// first, capped at max(MaxBackoff, Interval). An unset or negative Interval
-// counts as one second and an unset or negative MaxBackoff as
-// DefaultWatchMaxBackoff: max clamps a negative value to zero, and cmp.Or
-// replaces a zero with the default.
+// first, capped at max(MaxBackoff, Interval) (domain.Backoff). An unset or
+// negative Interval counts as one second and an unset or negative
+// MaxBackoff as DefaultWatchMaxBackoff: max clamps a negative value to
+// zero, and cmp.Or replaces a zero with the default.
 //
-// Requires: the cap is below half the largest Duration (146 years), or the
-// last doubling overflows.
-// Why a loop and not a shift: the loop stops at the cap, so a count of
-// failures that grows without bound never sizes a shift.
 // Concurrency: reads w only; see WatchLoop.
 //
 // Time: O(log(L/B)) | Space: O(1), where B is the base delay and L the cap.
 func (w *WatchLoop) backoff(consecutive int) time.Duration {
 	base := cmp.Or(max(w.Interval, 0), time.Second)
 	limit := max(cmp.Or(max(w.MaxBackoff, 0), DefaultWatchMaxBackoff), base)
-	delay := base
-	for i := 1; i < consecutive && delay < limit; i++ {
-		delay *= 2
-	}
-	return min(delay, limit)
+	return domain.Backoff(base, limit, consecutive-1)
 }
 
 // jitter returns a random delay in [0, Jitter), drawn once per call with
 // the jitter in nanoseconds as the bound, or zero, without drawing, when
 // Jitter is not positive.
 //
-// Concurrency: the default source (math/rand/v2) is safe for concurrent use.
+// Concurrency: as the Sleeper.
 func (w *WatchLoop) jitter() time.Duration {
 	if w.Jitter <= 0 {
 		return 0
 	}
-	random := w.randInt64N
-	if random == nil {
-		random = rand.Int64N
-	}
-	return time.Duration(random(int64(w.Jitter)))
+	return time.Duration(w.sleeper().Jitter(int64(w.Jitter)))
 }
 
-// wait sleeps for d and reports whether the loop should go on: false when
-// ctx ends first.
-//
-// Concurrency: blocks the calling goroutine; the timer is stopped on return,
-// whichever way the wait ends.
-func (w *WatchLoop) wait(ctx context.Context, d time.Duration) bool {
-	if w.sleep != nil {
-		return w.sleep(ctx, d)
+// sleeper returns the Sleeper of the loop: the one it was given, or the
+// timer of the process. A wait it ends with an error (the context's) ends
+// the loop; the timer it makes is stopped whichever way the wait ends.
+func (w *WatchLoop) sleeper() chain.Sleeper {
+	if w.Sleeper != nil {
+		return w.Sleeper
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
+	return chain.Timer{}
 }

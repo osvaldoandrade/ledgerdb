@@ -12,7 +12,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -41,8 +40,8 @@ type scanStore struct {
 }
 
 // LoadStreamHead fails: a Store must not be read per stream.
-func (s *scanStore) LoadStreamHead(context.Context, string) (string, error) {
-	return "", errors.New("scanner stores must not be read per stream")
+func (s *scanStore) LoadStreamHead(context.Context, string) (string, int64, error) {
+	return "", 0, errors.New("scanner stores must not be read per stream")
 }
 
 // LoadStreamTxs fails: a Store must not be read per stream.
@@ -133,12 +132,12 @@ func (b *streamBuilder) add(tx domain.Transaction) *streamBuilder {
 	tx.Timestamp = b.ts
 	tx.Collection, tx.DocID = "users", b.docID
 	tx.ParentHash = b.head
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		b.t.Fatalf("encode: %v", err)
 	}
 	b.txs = append(b.txs, chain.TxBlob{Path: fmt.Sprintf("%s/tx/%d_%s.txpb", b.path, tx.Timestamp, tx.Op), Bytes: data})
-	b.head = hash.SHA256{}.SumHex(data)
+	b.head = domain.TxHash(data)
 	b.last = tx
 	return b
 }
@@ -181,7 +180,7 @@ func (b *streamBuilder) data(state *domain.Transaction) StreamData {
 		if tx.Collection == "" {
 			tx.Collection, tx.DocID = "users", b.docID
 		}
-		encoded, err := txv3.Encode(tx)
+		encoded, err := txv3.Encoder{}.Encode(tx)
 		if err != nil {
 			b.t.Fatalf("encode state: %v", err)
 		}
@@ -199,7 +198,7 @@ func stateSnapshot(docJSON string) *domain.Transaction {
 // newScanVerifier builds a VerifyService bound to repoPath over store, with
 // the production codecs, so only the store is fake.
 func newScanVerifier(repoPath string, store *scanStore) *VerifyService {
-	return NewVerifyService(repoPath, store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+	return NewVerifyService(repoPath, store, txv3.Decoder{}, jsonpatch.Patcher{})
 }
 
 // codes renders each issue as "<stream path>:<code>", in order, for a
@@ -487,7 +486,7 @@ func TestVerifyOptionValidation(t *testing.T) {
 		t.Fatalf("expected ErrConflictingOptions, got %v", err)
 	}
 
-	legacy := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{}, store: fakeStore{}}, chain.Codecs{Decoder: fakes.MapDecoder{}, Hasher: fakes.MapHasher{}})
+	legacy := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{}, store: fakeStore{}}, fakes.MapDecoder{}, nil)
 	for _, opts := range []VerifyOptions{{Incremental: true}, {Since: "c1"}} {
 		if _, err := legacy.Verify(context.Background(), opts); !errors.Is(err, ErrIncrementalUnsupported) {
 			t.Fatalf("%+v on a plain store: expected ErrIncrementalUnsupported, got %v", opts, err)
@@ -587,7 +586,7 @@ func TestVerifyDeepReadsStateFromPlainStores(t *testing.T) {
 		fakeStore: fakeStore{head: data.HeadHash, txs: data.Txs},
 		state:     map[string]chain.TxBlob{statePathOf(data.Path): *data.State},
 	}
-	service := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{streams: []string{data.Path}}, store: store}, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+	service := NewVerifyService(t.TempDir(), eachStream{lister: fakeLister{streams: []string{data.Path}}, store: store}, txv3.Decoder{}, jsonpatch.Patcher{})
 	result, err := service.Verify(context.Background(), VerifyOptions{Deep: true})
 	if err != nil || len(result.Issues) != 1 || result.Issues[0].Code != chain.IssueStateMismatch {
 		t.Fatalf("expected a state mismatch, got %+v %v", result, err)

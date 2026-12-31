@@ -46,7 +46,7 @@ func charStoreCalls() []charCall {
 	ctx := context.Background()
 	const stream = "documents/users/DOC_x"
 	return []charCall{
-		{"LoadStreamHead", func(p string) error { _, err := NewStore(p).LoadStreamHead(ctx, stream); return err }},
+		{"LoadStreamHead", func(p string) error { _, _, err := NewStore(p).LoadStreamHead(ctx, stream); return err }},
 		{"LoadHeadTx", func(p string) error { _, err := NewStore(p).LoadHeadTx(ctx, stream); return err }},
 		{"LoadStreamTxs", func(p string) error { _, err := NewStore(p).LoadStreamTxs(ctx, stream); return err }},
 		{"WalkStreamTxs", func(p string) error {
@@ -264,7 +264,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 
 	check := func(t *testing.T, store *Store) {
 		t.Helper()
-		if head, err := store.LoadStreamHead(ctx, absent); err != nil || head != "" {
+		if head, _, err := store.LoadStreamHead(ctx, absent); err != nil || head != "" {
 			t.Errorf("LoadStreamHead = %q, %v; want \"\" and no error", head, err)
 		}
 		if blob, err := store.LoadHeadTx(ctx, absent); err != domain.ErrDocNotFound || blob.Path != "" || blob.Bytes != nil {
@@ -381,7 +381,7 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 	visitNothing := func(chain.TxBlob) (bool, error) { return false, nil }
 	const missing = "stream tx missing at " + dangling + "/tx/9_put.txpb"
 
-	if head, err := store.LoadStreamHead(ctx, dangling); head != "" || err == nil || err.Error() != missing {
+	if head, _, err := store.LoadStreamHead(ctx, dangling); head != "" || err == nil || err.Error() != missing {
 		t.Errorf("LoadStreamHead of a dangling HEAD = %q, %v; want the error %q", head, err, missing)
 	}
 	if err := store.WalkStreamTxs(ctx, dangling, chain.WalkOptions{}, visitNothing); err == nil || err.Error() != missing {
@@ -395,7 +395,7 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 		t.Errorf("LoadStreamTxs of a dangling HEAD = %+v, %v", blobs, err)
 	}
 
-	if head, err := store.LoadStreamHead(ctx, blank); head != "" || err != nil {
+	if head, _, err := store.LoadStreamHead(ctx, blank); head != "" || err != nil {
 		t.Errorf("LoadStreamHead of an empty HEAD = %q, %v; want \"\" and no error", head, err)
 	}
 	if _, err := store.LoadHeadTx(ctx, blank); err != domain.ErrDocNotFound {
@@ -443,7 +443,7 @@ func TestCharacterizationTornMainRef(t *testing.T) {
 	if head, err := ReadMainHead(repo); err != nil || head != "" {
 		t.Errorf("ReadMainHead of an empty main = %q, %v; want \"\" and no error", head, err)
 	}
-	if head, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
+	if head, _, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
 		t.Errorf("LoadStreamHead with an empty main = %q, %v; want \"\" and no error", head, err)
 	}
 	if _, err := store.LoadHeadTx(ctx, stream); err != domain.ErrDocNotFound {
@@ -496,7 +496,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "a")
-	head, err := store.LoadStreamHead(ctx, stream)
+	head, _, err := store.LoadStreamHead(ctx, stream)
 	if err != nil {
 		t.Fatal(err)
 	}

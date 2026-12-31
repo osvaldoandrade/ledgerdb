@@ -83,8 +83,8 @@ func TestBundleRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("restored streams %v, want %v", dstStreams, srcStreams)
 	}
 	for _, stream := range srcStreams {
-		want, _ := store.LoadStreamHead(ctx, stream)
-		got, err := restored.LoadStreamHead(ctx, stream)
+		want, _, _ := store.LoadStreamHead(ctx, stream)
+		got, _, err := restored.LoadStreamHead(ctx, stream)
 		if err != nil || got != want {
 			t.Fatalf("stream %s head %q (%v), want %q", stream, got, err, want)
 		}

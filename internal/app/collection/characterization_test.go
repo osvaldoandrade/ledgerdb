@@ -329,10 +329,9 @@ func TestCharSetSchemaEnforcement(t *testing.T) {
 // that starts with "[" (after trimming) is a JSON array of field names and
 // of {name, fields, unique} objects; anything else is a comma-separated
 // list of field names, blanks dropped. Nothing is normalised here beyond
-// trimming plain field names. One consequence is surprising and is pinned
-// as it is: a JSON object that is not wrapped in an array does not start
-// with "[", so it is cut at its commas into nonsense field names instead
-// of being refused.
+// trimming plain field names. A JSON object that is not wrapped in an array
+// is refused: it does not start with "[", and the comma-separated form
+// would cut it at its commas into field names nobody meant.
 func TestCharParseIndexSpecs(t *testing.T) {
 	single := func(fields ...string) []domain.IndexSpec {
 		specs := make([]domain.IndexSpec, 0, len(fields))
@@ -359,8 +358,6 @@ func TestCharParseIndexSpecs(t *testing.T) {
 		// Accepted here; NormalizeIndexSpecs refuses them for having no field.
 		{`[{}]`, []domain.IndexSpec{{}}},
 		{`[null]`, []domain.IndexSpec{{}}},
-		// Possible bug: not an array, so not JSON to this parser.
-		{`{"name":"x","fields":["a","b"]}`, single(`{"name":"x"`, `"fields":["a"`, `"b"]}`)},
 	} {
 		got, err := ParseIndexSpecs(tc.in)
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
@@ -383,6 +380,9 @@ func TestCharParseIndexSpecs(t *testing.T) {
 		{`["a", true]`, "index[1]: ", false},
 		{`[["a"]]`, "index[0]: ", false},
 		{`[{"name":"x","fields":"email"}]`, "index[0]: ", false},
+		// An index spec outside an array is no list of field names.
+		{`{"name":"x","fields":["a","b"]}`, "decode indexes: expected a JSON array, got an object", true},
+		{` {} `, "decode indexes: expected a JSON array, got an object", true},
 	} {
 		got, err := ParseIndexSpecs(tc.in)
 		if err == nil || got != nil || !strings.HasPrefix(err.Error(), tc.want) || (tc.exact && err.Error() != tc.want) {

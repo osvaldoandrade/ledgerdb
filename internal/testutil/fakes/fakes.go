@@ -1,6 +1,5 @@
 // Package fakes holds the test doubles of the ports every use case is built
-// with (chain.Codecs): clocks, id generators, hashers and the transaction
-// codecs. A fake lives here when two packages need the same behaviour, and
+// with: clocks, sleepers, id generators and the transaction codecs. A fake lives here when two packages need the same behaviour, and
 // stays in its package, with a comment that says why, when it behaves
 // differently on purpose (an error text a test pins, a recorder of its
 // calls).
@@ -11,8 +10,8 @@
 // ports of internal/app/chain structurally.
 //
 // Concurrency: each type says whether it may be shared between goroutines.
-// The scripted fakes (Hasher, Decoder, Canonicalizer, Patcher, IDs, Clock,
-// the map fakes) are values that nothing writes after a test built them, so
+// The scripted fakes (Decoder, Canonicalizer, Patcher, IDs, Clock, the map
+// fake) are values that nothing writes after a test built them, so
 // they may; a test that moves one through a pointer owns it alone.
 package fakes
 
@@ -160,25 +159,35 @@ func (g *SeqIDs) NewID() (string, error) {
 	return fmt.Sprintf(g.Format, g.n.Add(1)), nil
 }
 
-// Hasher hashes any bytes to Sum, so a test knows the hash a service
-// reports without computing a SHA-256.
-type Hasher struct {
-	Sum string
+// Sleeper is a chain.Sleeper made of two hooks, so a test reads the waits
+// and the draws of a use case and decides how each ends, without sleeping.
+//
+// Concurrency: as its hooks; a test that reads what they recorded owns it
+// alone.
+type Sleeper struct {
+	// Wait stands in for the wait: nil for one that ran its course, an
+	// error (the context's) for one that did not. A nil hook waits for
+	// nothing and answers nil.
+	Wait func(ctx context.Context, d time.Duration) error
+	// Draw stands in for the random draw below n; a nil hook draws 0.
+	Draw func(n int64) int64
 }
 
-// SumHex returns the scripted sum, whatever data is.
-func (h Hasher) SumHex([]byte) string { return h.Sum }
-
-// MapHasher hashes bytes by looking them up in Values, so a test chooses
-// the hash of every fake blob, and with it the parent links of a chain it
-// builds from short names instead of encoded transactions. A value shares
-// its map with its copies.
-type MapHasher struct {
-	Values map[string]string
+// Sleep calls Wait, or returns nil at once without it.
+func (s *Sleeper) Sleep(ctx context.Context, d time.Duration) error {
+	if s.Wait == nil {
+		return nil
+	}
+	return s.Wait(ctx, d)
 }
 
-// SumHex returns the hash scripted for data, "" for bytes it does not know.
-func (h MapHasher) SumHex(data []byte) string { return h.Values[string(data)] }
+// Jitter calls Draw, or returns 0 without it.
+func (s *Sleeper) Jitter(n int64) int64 {
+	if s.Draw == nil {
+		return 0
+	}
+	return s.Draw(n)
+}
 
 // Decoder decodes any bytes into Tx, or fails every call with Err: for a
 // test that makes a decode fail, or hands a service a transaction the TxV3
@@ -199,8 +208,10 @@ func (d Decoder) Decode([]byte) (domain.Transaction, error) {
 // errMissingTx is what MapDecoder answers for bytes it does not know.
 var errMissingTx = errors.New("missing tx")
 
-// MapDecoder decodes bytes by looking them up in Txs, the counterpart of
-// MapHasher. A value shares its map with its copies, so a test may fill the
+// MapDecoder decodes bytes by looking them up in Txs, so a test builds a
+// chain from short names instead of encoded transactions: the hash of a
+// name is its real one (domain.TxHash). A value shares its map with its
+// copies, so a test may fill the
 // map after it built a service with the decoder.
 type MapDecoder struct {
 	Txs map[string]domain.Transaction

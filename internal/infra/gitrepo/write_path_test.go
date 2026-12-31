@@ -20,7 +20,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -38,7 +37,7 @@ func streamFiles(t *testing.T, store *Store, id string) map[string]bool {
 	}
 	files := make(map[string]bool, len(blobs))
 	for _, blob := range blobs {
-		files[hash.SHA256{}.SumHex(blob.Bytes)] = true
+		files[domain.TxHash(blob.Bytes)] = true
 	}
 	if len(files) != len(blobs) {
 		t.Fatalf("the stream of %s holds %d files of %d contents", id, len(blobs), len(files))
@@ -133,11 +132,13 @@ func TestPutTxNeverReplacesATransactionFile(t *testing.T) {
 // moves: every operation, twice in a row where the use case allows it. In
 // the append mode no transaction may take the file of another: a writer
 // that holds the head of the stream (patch, delete, revert) stamps later
-// than it, and a put, which reads only the hash of the head, is refused by
-// the store when the stream already holds a put of that nanosecond. Every
-// write that was acknowledged is then in the log, chained to the one
-// before. Each of the two patches used to be written to one file, and each
-// put after the first to the file of the first.
+// than it, and so does a put, which reads only the hash of the head and is
+// told the head's timestamp with it (the store reads it off the name of
+// the head's file). Every write is acknowledged and is then in the log,
+// chained to the one before. Each of the two patches used to be written to
+// one file, and each put after the first to the file of the first; then the
+// store refused such a put (domain.ErrHeadChanged), and its caller ran it
+// again until the clock had moved.
 //
 // The amend mode keeps one file and no parent, so nothing can be replaced
 // that should stay: every write succeeds and is stamped with the clock's
@@ -154,14 +155,14 @@ func TestWritesWithAStoppedClockNeverShareATransactionFile(t *testing.T) {
 		}
 		codecs := chain.Codecs{
 			Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{},
-			Hasher: hash.SHA256{}, Clock: fakes.Clock{At: stopped}, IDs: &fakes.SeqIDs{Format: "01STOPPED%017d"},
+			Clock: fakes.Clock{At: stopped}, IDs: &fakes.SeqIDs{Format: "01STOPPED%017d"},
 		}
-		ports, layout := doc.Ports{Read: store, Write: store}, domain.StreamLayoutSharded
-		return store, doc.NewPutService(repo, ports, codecs, layout, mode, doc.Options{}),
-			doc.NewPatchService(repo, ports, codecs, layout, mode, doc.Options{}),
-			doc.NewDeleteService(repo, ports, codecs, layout, mode),
-			doc.NewRevertService(repo, ports, codecs, layout, mode, doc.Options{}),
-			doc.NewLogService(repo, ports, codecs, layout)
+		layout := domain.StreamLayoutSharded
+		return store, doc.NewPutService(repo, doc.PutPorts{Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode, doc.Options{}),
+			doc.NewPatchService(repo, doc.PatchPorts{Read: store, Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode, doc.Options{}),
+			doc.NewDeleteService(repo, doc.DeletePorts{Read: store, Write: store, Decoder: codecs.Decoder, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode),
+			doc.NewRevertService(repo, doc.RevertPorts{Read: store, Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode, doc.Options{}),
+			doc.NewLogService(repo, doc.LogPorts{Read: store, Decoder: codecs.Decoder}, layout)
 	}
 	increment := []byte(`[{"op":"replace","path":"/n","value":2}]`)
 
@@ -177,16 +178,10 @@ func TestWritesWithAStoppedClockNeverShareATransactionFile(t *testing.T) {
 			written = append(written, result)
 			return result
 		}
-		refused := func(what string, result chain.PutResult, err error) {
-			t.Helper()
-			if !errors.Is(err, domain.ErrHeadChanged) || result != (chain.PutResult{}) {
-				t.Fatalf("%s = %+v, %v; want it refused as a write on a stream that moved, with nothing written", what, result, err)
-			}
-		}
 		first, err := put.Put(ctx, "users", "a", []byte(`{"n":1}`))
 		ok("the first put", first, err)
 		again, err := put.Put(ctx, "users", "a", []byte(`{"n":9}`))
-		refused("a second put in the nanosecond of the first", again, err)
+		ok("a second put in the nanosecond of the first", again, err)
 		for i := 0; i < 2; i++ {
 			r, err := patch.Patch(ctx, "users", "a", increment)
 			ok(fmt.Sprintf("patch %d", i+1), r, err)
@@ -194,7 +189,7 @@ func TestWritesWithAStoppedClockNeverShareATransactionFile(t *testing.T) {
 		tombstone, err := del.Delete(ctx, "users", "a")
 		ok("the delete", tombstone, err)
 		again, err = put.Put(ctx, "users", "a", []byte(`{"n":9}`))
-		refused("a put after the delete, in the nanosecond of the first put", again, err)
+		ok("a put after the delete, in the nanosecond of the first put", again, err)
 		for i := 0; i < 2; i++ {
 			r, err := revert.Revert(ctx, "users", "a", doc.RevertOptions{TxID: first.TxID})
 			ok(fmt.Sprintf("revert %d to the first put", i+1), r, err)

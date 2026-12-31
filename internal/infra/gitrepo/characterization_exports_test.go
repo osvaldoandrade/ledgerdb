@@ -90,7 +90,7 @@ func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 // charTxPaths returns the paths of commit transactions, in the order given.
 //
 // Time: O(n) | Space: O(n), where n is len(txs).
-func charTxPaths(txs []indexapp.CommitTx) []string {
+func charTxPaths(txs []chain.TxBlob) []string {
 	paths := make([]string, 0, len(txs))
 	for _, tx := range txs {
 		paths = append(paths, tx.Path)

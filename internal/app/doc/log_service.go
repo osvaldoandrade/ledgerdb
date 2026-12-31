@@ -40,11 +40,10 @@ type LogPage struct {
 }
 
 // NewLogService builds a LogService bound to the repository at repoPath,
-// over ports.Read, which must be bound to the same repository, and the
-// codecs (decoder, hasher). A layout that is not valid falls back to
-// sharded.
-func NewLogService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout) *LogService {
-	return &LogService{newReader(repoPath, ports, codecs, layout)}
+// over ports, whose store must be bound to the same repository. A layout
+// that is not valid falls back to sharded.
+func NewLogService(repoPath string, ports LogPorts, layout domain.StreamLayout) *LogService {
+	return &LogService{reader{repoPath: repoPath, store: ports.Read, decoder: ports.Decoder, layout: domain.NormalizeStreamLayout(layout)}}
 }
 
 // Log returns the full transaction history for a document of the repository
@@ -70,7 +69,7 @@ func (s *LogService) Log(ctx context.Context, collection, docID string) ([]LogEn
 		return nil, err
 	}
 	never := func([]chain.Entry) bool { return false }
-	entries, err := chain.Load(ctx, chain.NewStreamSource(s.store, ref.stream()), s.decoder, s.hasher, chain.LoadOptions{Until: never})
+	entries, err := chain.Load(ctx, s.store, ref.stream(), s.decoder, chain.LoadOptions{Until: never})
 	if err != nil {
 		return nil, mapChainErr(err)
 	}
@@ -134,7 +133,7 @@ func (s *LogService) LogPaginated(ctx context.Context, collection, docID string,
 	if err != nil {
 		// A missing document is reported before a malformed cursor, so the
 		// head is read first.
-		head, headErr := s.store.LoadStreamHead(ctx, streamPath)
+		head, _, headErr := s.store.LoadStreamHead(ctx, streamPath)
 		switch {
 		case headErr != nil:
 			return LogPage{}, headErr
@@ -175,7 +174,7 @@ func (s *LogService) pageLazy(ctx context.Context, streamPath string, anchor log
 		head, from, skip = anchor.TxHash, anchor.Name, 1
 	}
 	n := limit + skip
-	f := chain.NewFollow(s.decoder, s.hasher, chain.FollowOptions{Head: head, Until: func(entries []chain.Entry) bool { return len(entries) >= n }})
+	f := chain.NewFollow(s.decoder, chain.FollowOptions{Head: head, Until: func(entries []chain.Entry) bool { return len(entries) >= n }})
 	linked, err := walkChain(ctx, s.store, streamPath, chain.WalkOptions{From: from}, f)
 	if err != nil || !linked {
 		return LogPage{}, false, mapChainErr(err)
@@ -195,7 +194,7 @@ func (s *LogService) pageLazy(ctx context.Context, streamPath string, anchor log
 // Time: O(b + h) | Space: O(b + h), where b is the bytes of the stream's
 // transactions and h the length of the head chain.
 func (s *LogService) pageFull(ctx context.Context, streamPath string, anchor logCursor, limit int) (LogPage, error) {
-	index, head, err := loadStream(ctx, s.store, s.decoder, s.hasher, streamPath)
+	index, head, err := loadStream(ctx, s.store, s.decoder, streamPath)
 	if err != nil {
 		return LogPage{}, err
 	}

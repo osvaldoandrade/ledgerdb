@@ -19,11 +19,14 @@ type DeleteService struct {
 }
 
 // NewDeleteService builds a DeleteService bound to the repository at
-// repoPath, over both stores of ports, which must be bound to the same
-// repository, and the codecs (encoder, decoder, hasher, clock, ids). layout
-// and mode as in NewPutService.
-func NewDeleteService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout, mode domain.HistoryMode) *DeleteService {
-	return &DeleteService{writer: newWriter(repoPath, ports, codecs, layout, mode), readStore: ports.Read, decoder: codecs.Decoder}
+// repoPath, over ports, whose stores must be bound to the same repository.
+// layout and mode as in NewPutService.
+func NewDeleteService(repoPath string, ports DeletePorts, layout domain.StreamLayout, mode domain.HistoryMode) *DeleteService {
+	return &DeleteService{
+		writer:    newWriter(repoPath, ports.Write, ports.Encoder, ports.Clock, ports.IDs, layout, mode),
+		readStore: ports.Read,
+		decoder:   ports.Decoder,
+	}
 }
 
 // Delete writes the tombstone of the document collection/docID of the
@@ -69,7 +72,7 @@ func (s *DeleteService) Delete(ctx context.Context, collection, docID string) (c
 	if headTx.Op == domain.TxOpDelete {
 		return chain.PutResult{}, ErrDocDeleted
 	}
-	head := s.hasher.SumHex(blob.Bytes)
+	head := domain.TxHash(blob.Bytes)
 	tx, err := s.newTx(ref, domain.TxOpDelete, head, headTx.Timestamp, "")
 	if err != nil {
 		return chain.PutResult{}, err

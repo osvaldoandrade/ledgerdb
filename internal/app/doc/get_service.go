@@ -10,8 +10,8 @@ import (
 
 // reader is what the read use cases share, as writer is for the writes: the
 // repository path they are bound to, the store they read through, the
-// codecs that decode and link the transactions they read, and the stream
-// layout that places a document in the tree.
+// decoder of the transactions they read, and the stream layout that places a
+// document in the tree.
 //
 // Invariants: store is bound to the repository at repoPath, which locate
 // only checks for blankness.
@@ -21,14 +21,7 @@ type reader struct {
 	repoPath string
 	store    ReadStore
 	decoder  chain.Decoder
-	hasher   chain.Hasher
 	layout   domain.StreamLayout // flat or sharded
-}
-
-// newReader builds a reader bound to repoPath, over ports.Read and the
-// codecs a read needs. A layout that is not valid falls back to sharded.
-func newReader(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout) reader {
-	return reader{repoPath: repoPath, store: ports.Read, decoder: codecs.Decoder, hasher: codecs.Hasher, layout: domain.NormalizeStreamLayout(layout)}
 }
 
 // GetService reads the current version of a document.
@@ -40,11 +33,13 @@ type GetService struct {
 }
 
 // NewGetService builds a GetService bound to the repository at repoPath,
-// over ports.Read, which must be bound to the same repository, and the
-// codecs (decoder, hasher, patcher). A layout that is not valid falls back
-// to sharded.
-func NewGetService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout) *GetService {
-	return &GetService{reader: newReader(repoPath, ports, codecs, layout), patcher: codecs.Patcher}
+// over ports, whose store must be bound to the same repository. A layout
+// that is not valid falls back to sharded.
+func NewGetService(repoPath string, ports GetPorts, layout domain.StreamLayout) *GetService {
+	return &GetService{
+		reader:  reader{repoPath: repoPath, store: ports.Read, decoder: ports.Decoder, layout: domain.NormalizeStreamLayout(layout)},
+		patcher: ports.Patcher,
+	}
 }
 
 // Get returns the current version of the document collection/docID of the
@@ -89,10 +84,10 @@ func (s *GetService) Get(ctx context.Context, collection, docID string) (GetResu
 		case tx.Op == domain.TxOpDelete:
 			return GetResult{}, ErrDocDeleted
 		case carriesDoc(tx):
-			return GetResult{Payload: tx.Snapshot, TxHash: s.hasher.SumHex(blob.Bytes), TxID: tx.TxID, Op: tx.Op}, nil
+			return GetResult{Payload: tx.Snapshot, TxHash: domain.TxHash(blob.Bytes), TxID: tx.TxID, Op: tx.Op}, nil
 		}
 	}
-	doc, head, err := rebuild(ctx, s.store, s.decoder, s.hasher, s.patcher, ref.stream(), "")
+	doc, head, err := rebuild(ctx, s.store, s.decoder, s.patcher, ref.stream(), "")
 	if err != nil {
 		return GetResult{}, err
 	}

@@ -2,7 +2,7 @@
 // of santhosh-tekuri/jsonschema v5 (internal/thirdparty/jsonschema).
 // JSONSchemaValidator (collection.SchemaValidator) checks that the schema
 // `collection apply` is given compiles. DocumentValidator
-// (doc.SchemaValidator) validates every document written to a collection
+// (doc.DocumentValidator) validates every document written to a collection
 // that enforces its schema and names the schema that accepted it; Cache
 // keeps what the document validators of a process compile, so each schema
 // content is compiled once per process.

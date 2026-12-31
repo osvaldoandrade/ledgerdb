@@ -17,14 +17,13 @@ import (
 // in memory, with the production codecs and a clock that stands at stopped
 // for every reading.
 func stoppedServices(store *memstore.Store, stopped time.Time, mode domain.HistoryMode) (*PutService, *PatchService, *DeleteService, *RevertService, *LogService) {
-	codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher,
-		Clock: fakes.Clock{At: stopped}, IDs: newSeqIDs()}
-	ports := Ports{Read: store, Write: store}
-	return NewPutService("repo", ports, codecs, domain.StreamLayoutSharded, mode, Options{}),
-		NewPatchService("repo", ports, codecs, domain.StreamLayoutSharded, mode, Options{}),
-		NewDeleteService("repo", ports, codecs, domain.StreamLayoutSharded, mode),
-		NewRevertService("repo", ports, codecs, domain.StreamLayoutSharded, mode, Options{}),
-		NewLogService("repo", ports, codecs, domain.StreamLayoutSharded)
+	codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Clock: fakes.Clock{At: stopped}, IDs: newSeqIDs()}
+	ports := stores{Read: store, Write: store}
+	return NewPutService("repo", PutPorts{Write: ports.Write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, Options{}),
+		NewPatchService("repo", PatchPorts{Read: ports.Read, Write: ports.Write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, Options{}),
+		NewDeleteService("repo", DeletePorts{Read: ports.Read, Write: ports.Write, Decoder: codecs.Decoder, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode),
+		NewRevertService("repo", RevertPorts{Read: ports.Read, Write: ports.Write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, Options{}),
+		NewLogService("repo", LogPorts{Read: ports.Read, Decoder: codecs.Decoder}, domain.StreamLayoutSharded)
 }
 
 // TestAWriterThatHoldsTheHeadStampsLaterThanIt writes one document with a
@@ -35,10 +34,9 @@ func stoppedServices(store *memstore.Store, stopped time.Time, mode domain.Histo
 // append-mode transaction is named after its timestamp and its operation,
 // so the second of two patches in one nanosecond used to be written over
 // the first, which the second names as its parent: the log of the document
-// then failed. A put holds only the hash of the head and is stamped with
-// the clock's time, as it was: the store is what refuses it when the
-// stream already holds a put of that nanosecond (the store in memory of
-// these tests refuses nothing, so the test makes no second put).
+// then failed. A put holds only the hash of the head: what it stamps later
+// than is the timestamp the store tells with that hash
+// (TestAPutStampsLaterThanTheHeadTheStoreNames).
 //
 // In the amend mode a transaction has no parent and no file of its own, and
 // every one keeps the clock's time.
@@ -122,6 +120,101 @@ func TestAWriterThatHoldsTheHeadStampsLaterThanIt(t *testing.T) {
 	})
 }
 
+// TestAPutStampsLaterThanTheHeadTheStoreNames writes one document with a
+// clock that never moves, put after put: a put reads no transaction, only
+// the hash of the head, and the store tells the head's timestamp with it
+// (the name of an append-mode transaction file begins with it), so each put
+// is stamped one nanosecond later than the head, as a patch, a delete and a
+// revert are. A put stamped as the head was used to ask the store for the
+// file of the head: the git store refused it (domain.ErrHeadChanged), and
+// the caller ran it again until its clock had moved.
+//
+// In the amend mode a put keeps the clock's time; and so does a put on a
+// head whose file name tells no timestamp, for which the store answers 0.
+func TestAPutStampsLaterThanTheHeadTheStoreNames(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	stopped := time.Unix(0, 1_900_000_000_000_000_000)
+	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
+	head := func(t *testing.T, store *memstore.Store) domain.Transaction {
+		t.Helper()
+		blob, err := store.LoadHeadTx(ctx, stream)
+		if err != nil {
+			t.Fatalf("the head of the stream: %v", err)
+		}
+		tx, err := realDecoder.Decode(blob.Bytes)
+		if err != nil {
+			t.Fatalf("decode the head: %v", err)
+		}
+		return tx
+	}
+
+	t.Run("append", func(t *testing.T) {
+		t.Parallel()
+		store := memstore.New()
+		put, _, del, _, log := stoppedServices(store, stopped, domain.HistoryModeAppend)
+		var written []chain.PutResult
+		for i := 0; i < 3; i++ {
+			r, err := put.Put(ctx, "users", "u1", []byte(fmt.Sprintf(`{"n":%d}`, i)))
+			if err != nil {
+				t.Fatalf("put %d: %v", i+1, err)
+			}
+			written = append(written, r)
+		}
+		r, err := del.Delete(ctx, "users", "u1")
+		if err != nil {
+			t.Fatalf("the delete: %v", err)
+		}
+		written = append(written, r)
+		if r, err = put.Put(ctx, "users", "u1", []byte(`{"n":9}`)); err != nil {
+			t.Fatalf("a put after the delete: %v", err)
+		}
+		written = append(written, r)
+
+		entries, err := log.Log(ctx, "users", "u1")
+		if err != nil || len(entries) != len(written) {
+			t.Fatalf("the log has %d entries (%v), want the %d writes", len(entries), err, len(written))
+		}
+		for i, entry := range entries { // newest first
+			n := len(written) - 1 - i
+			if entry.TxID != written[n].TxID || entry.TxHash != written[n].TxHash || entry.Timestamp != stopped.UnixNano()+int64(n) {
+				t.Fatalf("log entry %d = %+v; want write %d, %+v, stamped %d ns after the clock's time", i, entry, n, written[n], n)
+			}
+		}
+	})
+
+	t.Run("amend", func(t *testing.T) {
+		t.Parallel()
+		store := memstore.New()
+		put, _, _, _, _ := stoppedServices(store, stopped, domain.HistoryModeAmend)
+		for i := 0; i < 2; i++ {
+			if _, err := put.Put(ctx, "users", "u1", []byte(`{"n":1}`)); err != nil {
+				t.Fatalf("put %d: %v", i+1, err)
+			}
+			if tx := head(t, store); tx.Timestamp != stopped.UnixNano() {
+				t.Fatalf("put %d is stamped %d, want the clock's time, %d", i+1, tx.Timestamp, stopped.UnixNano())
+			}
+		}
+	})
+
+	t.Run("a head whose file name tells no timestamp", func(t *testing.T) {
+		t.Parallel()
+		store := memstore.New()
+		ahead, err := realEncoder.Encode(domain.Transaction{TxID: "01AHEAD", Timestamp: stopped.UnixNano() + 5, Collection: "users", DocID: "u1", Op: domain.TxOpPut, Snapshot: []byte(`{"n":0}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Put(stream, domain.TxCompactFile, ahead)
+		put, _, _, _, _ := stoppedServices(store, stopped, domain.HistoryModeAppend)
+		if _, err := put.Put(ctx, "users", "u1", []byte(`{"n":1}`)); err != nil {
+			t.Fatalf("the put: %v", err)
+		}
+		if tx := head(t, store); tx.Timestamp != stopped.UnixNano() || tx.ParentHash != domain.TxHash(ahead) {
+			t.Fatalf("the put is %+v; want it stamped with the clock's time, %d, on top of the head", tx, stopped.UnixNano())
+		}
+	})
+}
+
 // committedStore is a store whose write is committed and then fails: PutTx
 // answers with the result of the write beside err.
 type committedStore struct {
@@ -154,13 +247,13 @@ func TestAWriteCommittedWithUnknownDurabilityKeepsItsResult(t *testing.T) {
 			t.Parallel()
 			store := memstore.New()
 			clock, ids := newTickClock(), newSeqIDs()
-			codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: clock, IDs: ids}
+			codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Clock: clock, IDs: ids}
 			services := func(err error) (*PutService, *PatchService, *DeleteService, *RevertService) {
-				ports := Ports{Read: store, Write: committedStore{store, err}}
-				return NewPutService("repo", ports, codecs, domain.StreamLayoutSharded, mode, Options{}),
-					NewPatchService("repo", ports, codecs, domain.StreamLayoutSharded, mode, Options{}),
-					NewDeleteService("repo", ports, codecs, domain.StreamLayoutSharded, mode),
-					NewRevertService("repo", ports, codecs, domain.StreamLayoutSharded, mode, Options{})
+				ports := stores{Read: store, Write: committedStore{store, err}}
+				return NewPutService("repo", PutPorts{Write: ports.Write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, Options{}),
+					NewPatchService("repo", PatchPorts{Read: ports.Read, Write: ports.Write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, Options{}),
+					NewDeleteService("repo", DeletePorts{Read: ports.Read, Write: ports.Write, Decoder: codecs.Decoder, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode),
+					NewRevertService("repo", RevertPorts{Read: ports.Read, Write: ports.Write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, Options{})
 			}
 			put, patch, del, revert := services(unknown)
 			committed := func(what string, result chain.PutResult, err error) chain.PutResult {
@@ -172,7 +265,7 @@ func TestAWriteCommittedWithUnknownDurabilityKeepsItsResult(t *testing.T) {
 					t.Fatalf("%s = %+v beside the error; want the commit, the hash and the id of the write", what, result)
 				}
 				blob, err := store.LoadHeadTx(ctx, domain.StreamPath(domain.StreamLayoutSharded, "users", "u1"))
-				if err != nil || realHasher.SumHex(blob.Bytes) != result.TxHash {
+				if err != nil || domain.TxHash(blob.Bytes) != result.TxHash {
 					t.Fatalf("%s: the head of the stream (%v) is not the transaction %s the result names", what, err, result.TxHash)
 				}
 				return result

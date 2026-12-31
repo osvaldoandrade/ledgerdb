@@ -19,22 +19,20 @@ type PatchService struct {
 	readStore     ReadStore
 	canonicalizer chain.Canonicalizer
 	decoder       chain.Decoder
-	patcher       chain.Patcher   // nil: every patch fails with ErrPatchUnsupported
-	schema        SchemaValidator // nil: documents are not validated
+	patcher       chain.Patcher     // nil: every patch fails with ErrPatchUnsupported
+	schema        DocumentValidator // nil: documents are not validated
 }
 
 // NewPatchService builds a PatchService bound to the repository at
-// repoPath, over both stores of ports, which must be bound to the same
-// repository, and the codecs (canonicalizer, encoder, decoder, patcher,
-// hasher, clock, ids); opts as in NewPutService. layout and mode as in
-// NewPutService.
-func NewPatchService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout, mode domain.HistoryMode, opts Options) *PatchService {
+// repoPath, over ports, whose stores must be bound to the same repository;
+// opts as in NewPutService. layout and mode as in NewPutService.
+func NewPatchService(repoPath string, ports PatchPorts, layout domain.StreamLayout, mode domain.HistoryMode, opts Options) *PatchService {
 	return &PatchService{
-		writer:        newWriter(repoPath, ports, codecs, layout, mode),
+		writer:        newWriter(repoPath, ports.Write, ports.Encoder, ports.Clock, ports.IDs, layout, mode),
 		readStore:     ports.Read,
-		canonicalizer: codecs.Canonicalizer,
-		decoder:       codecs.Decoder,
-		patcher:       codecs.Patcher,
+		canonicalizer: ports.Canonicalizer,
+		decoder:       ports.Decoder,
+		patcher:       ports.Patcher,
 		schema:        opts.Schema,
 	}
 }
@@ -81,7 +79,7 @@ func (s *PatchService) Patch(ctx context.Context, collection, docID string, patc
 		return chain.PutResult{}, err
 	}
 	streamPath := ref.stream()
-	head, err := s.readStore.LoadStreamHead(ctx, streamPath)
+	head, _, err := s.readStore.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return chain.PutResult{}, err
 	}
@@ -166,7 +164,7 @@ func (s *PatchService) currentDoc(ctx context.Context, streamPath, statePath, he
 			return tx.Snapshot, tx.Timestamp, nil
 		}
 	}
-	doc, at, err := rebuild(ctx, s.readStore, s.decoder, s.hasher, s.patcher, streamPath, head)
+	doc, at, err := rebuild(ctx, s.readStore, s.decoder, s.patcher, streamPath, head)
 	return doc, at.Tx.Timestamp, err
 }
 
@@ -177,7 +175,7 @@ func (s *PatchService) currentDoc(ctx context.Context, streamPath, statePath, he
 //
 // Errors: the canonicalizer's and the encoder's, as they are (not
 // ErrInvalidJSON: patched is the patcher's output, not the caller's input).
-// Concurrency: as the canonicalizer, the encoder and the hasher.
+// Concurrency: as the canonicalizer and the encoder.
 // Why it is hashed in append mode too, where it is only the state entry and
 // nothing reads the hash of a state entry: TestCharPatchWritesStreamAndStateTxs
 // pins that hash in the write (chain.TxWrite.StateTxHash), so the one

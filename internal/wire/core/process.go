@@ -35,7 +35,6 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
@@ -106,7 +105,6 @@ func InitProcess(p *Process) {
 		Encoder:       txv3.Encoder{},
 		Decoder:       txv3.Decoder{},
 		Patcher:       jsonpatch.Patcher{},
-		Hasher:        hash.SHA256{},
 		Clock:         platform.RealClock{},
 		IDs:           &p.ids,
 	}

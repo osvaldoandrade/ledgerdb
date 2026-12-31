@@ -1,6 +1,10 @@
 package chain
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+)
 
 // FollowOptions configures a Follow.
 //
@@ -36,7 +40,6 @@ type FollowOptions struct {
 // feeds it.
 type Follow struct {
 	decoder  Decoder
-	hasher   Hasher
 	validate bool
 	until    func([]Entry) bool
 
@@ -63,14 +66,13 @@ type pendingBlob struct {
 //
 // Concurrency: safe from any goroutine; the Follow it returns belongs to
 // one.
-func NewFollow(decoder Decoder, hasher Hasher, opts FollowOptions) *Follow {
+func NewFollow(decoder Decoder, opts FollowOptions) *Follow {
 	until := opts.Until
 	if until == nil {
 		until = StopAtSelfContained
 	}
 	return &Follow{
 		decoder:  decoder,
-		hasher:   hasher,
 		validate: opts.Validate,
 		until:    until,
 		started:  opts.Head != "",
@@ -106,7 +108,7 @@ func (f *Follow) Visit(path string, data []byte) (bool, error) {
 		return true, nil
 	}
 	f.visited++
-	hash := f.hasher.SumHex(data)
+	hash := domain.TxHash(data)
 	if !f.started {
 		f.started = true
 		f.expected = hash

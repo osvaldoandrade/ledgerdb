@@ -22,7 +22,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -629,10 +628,9 @@ func TestCharRunUnlockErrors(t *testing.T) {
 // as detail, no error), failed, and requested from a service built without a
 // maintainer (an error and no step). The report always carries a path: the
 // maintainer's, or the trimmed option when it left it empty. A blank DBPath
-// means no sidecar step.
-//
-// One behaviour looks like an oversight and is pinned as it is: a maintainer
-// that answers "skipped" together with an error has the error discarded.
+// means no sidecar step. A maintainer that answers "skipped" together with
+// an error fails the step with that error: its report is kept as it came,
+// and the error is not discarded.
 func TestCharRunSidecarOutcomes(t *testing.T) {
 	boom := errors.New("database is locked")
 	cases := []struct {
@@ -651,8 +649,8 @@ func TestCharRunSidecarOutcomes(t *testing.T) {
 			step: "sqlite=ok[/x/index.db]", wantSidecar: &SidecarReport{Path: "/resolved/index.db", Optimized: true}},
 		{name: "skipped", report: SidecarReport{Skipped: true, Reason: "database not found"}, dbPath: "/missing.db",
 			step: "sqlite=skipped[database not found]", wantSidecar: &SidecarReport{Path: "/missing.db", Skipped: true, Reason: "database not found"}},
-		{name: "skipped with an error", report: SidecarReport{Skipped: true, Reason: "database not found"}, err: boom, dbPath: "/missing.db",
-			step: "sqlite=skipped[database not found]", wantSidecar: &SidecarReport{Path: "/missing.db", Skipped: true, Reason: "database not found"}},
+		{name: "skipped with an error", report: SidecarReport{Skipped: true, Reason: "database not found"}, err: boom, dbPath: "/missing.db", errText: "maintenance sqlite: database is locked",
+			step: "sqlite=failed[database is locked]", wantSidecar: &SidecarReport{Path: "/missing.db", Skipped: true, Reason: "database not found"}},
 		{name: "failed", err: boom, dbPath: "/x/index.db", errText: "maintenance sqlite: database is locked",
 			step: "sqlite=failed[database is locked]", wantSidecar: &SidecarReport{Path: "/x/index.db"}},
 		{name: "no maintainer", noSidecar: true, dbPath: "/x/index.db", errText: "maintenance: sqlite maintainer not configured"},
@@ -951,12 +949,12 @@ func (s *charStore) add(streamPath string, tx domain.Transaction) {
 	tx.Timestamp = s.ts
 	tx.Collection, tx.DocID = "users", "doc1"
 	tx.ParentHash = stream.head
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		s.t.Fatalf("encode: %v", err)
 	}
 	stream.blobs = append(stream.blobs, chain.TxBlob{Path: fmt.Sprintf("%s/tx/%d_%s.txpb", streamPath, tx.Timestamp, tx.Op), Bytes: data})
-	stream.head = hash.SHA256{}.SumHex(data)
+	stream.head = domain.TxHash(data)
 }
 
 // fill writes a put followed by patches patches to the stream: the put sets
@@ -975,12 +973,12 @@ func (s *charStore) fill(streamPath string, patches int) {
 
 // LoadStreamHead returns the stream's head, or "" for a stream the store
 // does not hold, which the service reports as head_missing.
-func (s *charStore) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
+func (s *charStore) LoadStreamHead(_ context.Context, streamPath string) (string, int64, error) {
 	stream := s.streams[streamPath]
 	if stream == nil {
-		return "", nil
+		return "", 0, nil
 	}
-	return stream.head, nil
+	return stream.head, 0, nil
 }
 
 // LoadStreamTxs returns the stream's files, oldest first, or none for a
@@ -1014,20 +1012,7 @@ func (s *charStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResu
 // fixed clock and id generator (charSnapshotNanos, charSnapshotID), in a
 // service bound to repoPath; its lister lists streams in the given order.
 func charRealSnapshotService(repoPath string, store *charStore, streams []string, mode domain.HistoryMode) *SnapshotService {
-	return NewSnapshotService(
-		repoPath,
-		SnapshotPorts{Streams: fakeStreamLister{streams: streams}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: canonicaljson.Canonicalizer{},
-			Encoder:       txv3.Encoder{},
-			Decoder:       txv3.Decoder{},
-			Patcher:       jsonpatch.Patcher{},
-			Hasher:        hash.SHA256{},
-			Clock:         fakes.Clock{At: time.Unix(0, charSnapshotNanos)},
-			IDs:           fakes.IDs{ID: charSnapshotID},
-		},
-		mode,
-	)
+	return NewSnapshotService(repoPath, SnapshotPorts{Streams: fakeStreamLister{streams: streams}, Read: store, Write: store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Clock: fakes.Clock{At: time.Unix(0, charSnapshotNanos)}, IDs: fakes.IDs{ID: charSnapshotID}}, mode)
 }
 
 // TestCharSnapshotErrorTextsAndIssueCodes pins the words of the two option
@@ -1114,14 +1099,14 @@ func TestCharSnapshotWritesExactTransaction(t *testing.T) {
 			if tc.wantParent {
 				wantTx.ParentHash = head
 			}
-			wantBytes, err := txv3.Encode(wantTx)
+			wantBytes, err := txv3.Encoder{}.Encode(wantTx)
 			if err != nil {
 				t.Fatalf("encode: %v", err)
 			}
 			wantWrite := chain.TxWrite{
 				StreamPath:         stream,
 				TxBytes:            wantBytes,
-				TxHash:             hash.SHA256{}.SumHex(wantBytes),
+				TxHash:             domain.TxHash(wantBytes),
 				Tx:                 wantTx,
 				HistoryMode:        tc.wantMode,
 				ExpectedStreamHead: head,
@@ -1235,7 +1220,7 @@ func (s *charWalkerStore) WalkStreamTxs(context.Context, string, chain.WalkOptio
 // snapshot.
 func TestCharSnapshotIssues(t *testing.T) {
 	put := domain.Transaction{TxID: "t1", Timestamp: 1, Collection: "users", DocID: "doc1", Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`)}
-	patch := domain.Transaction{TxID: "t2", Timestamp: 2, Collection: "users", DocID: "doc1", Op: domain.TxOpPatch, Patch: []byte(`[{"op":"replace","path":"/a","value":2}]`), ParentHash: "h1"}
+	patch := domain.Transaction{TxID: "t2", Timestamp: 2, Collection: "users", DocID: "doc1", Op: domain.TxOpPatch, Patch: []byte(`[{"op":"replace","path":"/a","value":2}]`), ParentHash: hashOf("tx1")}
 	blob1 := chain.TxBlob{Path: "s/tx/1_put.txpb", Bytes: []byte("tx1")}
 	blob2 := chain.TxBlob{Path: "s/tx/2_patch.txpb", Bytes: []byte("tx2")}
 
@@ -1277,12 +1262,12 @@ func TestCharSnapshotIssues(t *testing.T) {
 			s.decoder.Txs["tx2"] = invalid
 		}, "tx_invalid", "invalid tx s/tx/2_patch.txpb: collection is required", false},
 		{"parent is missing", func(s *setup) { s.store.blobs = []chain.TxBlob{blob2} },
-			"chain_invalid", "missing tx h1", false},
+			"chain_invalid", "missing tx " + hashOf("tx1"), false},
 		{"HEAD names no transaction", func(s *setup) { s.store.head = "h9" },
 			"chain_invalid", "missing tx h9", false},
 		{"two files with the same content", func(s *setup) {
 			s.store.blobs = []chain.TxBlob{blob1, blob2, {Path: "s/tx/3_put.txpb", Bytes: []byte("tx1")}}
-		}, "chain_invalid", "duplicate tx hash h1", false},
+		}, "chain_invalid", "duplicate tx hash " + hashOf("tx1"), false},
 		{"patch does not apply", func(s *setup) { s.patcher.Err = errors.New("apply patch: missing path") },
 			"rehydrate_failed", "apply patch: missing path", false},
 		{"rebuilt document is empty", func(s *setup) { s.patcher.Out = nil },
@@ -1304,7 +1289,7 @@ func TestCharSnapshotIssues(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				s := &setup{
-					store:         &fakeSnapshotStore{head: "h2", blobs: []chain.TxBlob{blob1, blob2}},
+					store:         &fakeSnapshotStore{head: hashOf("tx2"), blobs: []chain.TxBlob{blob1, blob2}},
 					decoder:       fakes.MapDecoder{Txs: map[string]domain.Transaction{"tx1": put, "tx2": patch}},
 					patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
 					canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
@@ -1313,20 +1298,7 @@ func TestCharSnapshotIssues(t *testing.T) {
 				}
 				s.reader = s.store
 				tc.mutate(s)
-				service := NewSnapshotService(
-					t.TempDir(),
-					SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: s.reader, Write: s.store},
-					chain.Codecs{
-						Canonicalizer: s.canonicalizer,
-						Encoder:       s.encoder,
-						Decoder:       s.decoder,
-						Patcher:       s.patcher,
-						Hasher:        fakes.MapHasher{Values: map[string]string{"tx1": "h1", "tx2": "h2", "encoded": "h3"}},
-						Clock:         fakes.Clock{At: time.Unix(0, 123)},
-						IDs:           s.idGen,
-					},
-					domain.HistoryModeAppend,
-				)
+				service := NewSnapshotService(t.TempDir(), SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: s.reader, Write: s.store, Canonicalizer: s.canonicalizer, Encoder: s.encoder, Decoder: s.decoder, Patcher: s.patcher, Clock: fakes.Clock{At: time.Unix(0, 123)}, IDs: s.idGen}, domain.HistoryModeAppend)
 
 				result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, DryRun: dryRun})
 				if err != nil {
@@ -1365,7 +1337,7 @@ func TestCharSnapshotValidatesOptionsInOrder(t *testing.T) {
 		{"lister fails", "repo", SnapshotOptions{Threshold: 1}, listErr},
 	}
 	for _, tc := range cases {
-		service := NewSnapshotService(tc.repoPath, SnapshotPorts{Streams: lister, Read: &fakeSnapshotStore{}, Write: &fakeSnapshotStore{}}, fakeCodecs(), domain.HistoryModeAppend)
+		service := NewSnapshotService(tc.repoPath, fakePorts(lister), domain.HistoryModeAppend)
 		result, err := service.Snapshot(context.Background(), tc.opts)
 		if err != tc.want || !reflect.DeepEqual(result, SnapshotResult{}) {
 			t.Errorf("%s: result %+v, err %v; want a zero result and %v", tc.name, result, err, tc.want)
@@ -1375,11 +1347,11 @@ func TestCharSnapshotValidatesOptionsInOrder(t *testing.T) {
 
 // TestCharSnapshotCancellation pins how a cancelled context ends a run: it
 // is noticed between streams, the context's own error is returned, and the
-// result is the zero value even though the snapshots written before the
-// cancellation stay written (the counts of the partial run are lost; a
-// refactor that returned them, or that rolled the writes back, would change
-// what callers see). With no stream to visit the cancellation is not noticed
-// at all.
+// result beside it counts what the run did until then: the snapshots
+// written before the cancellation stay written, and a caller can say so (a
+// refactor that rolled the writes back, or lost the counts again, would
+// change what callers see). With no stream to visit the cancellation is not
+// noticed at all.
 func TestCharSnapshotCancellation(t *testing.T) {
 	const a, b = "documents/users/DOC_a", "documents/users/DOC_b"
 
@@ -1390,8 +1362,8 @@ func TestCharSnapshotCancellation(t *testing.T) {
 	store.fill(b, 2)
 	store.onWrite = cancel
 	result, err := charRealSnapshotService(t.TempDir(), store, []string{a, b}, domain.HistoryModeAppend).Snapshot(ctx, SnapshotOptions{Threshold: 1})
-	if err != context.Canceled || !reflect.DeepEqual(result, SnapshotResult{}) {
-		t.Fatalf("result %+v, err %v; want a zero result and context.Canceled", result, err)
+	if want := (SnapshotResult{Streams: 2, Processed: 1, Snapshotted: 1}); err != context.Canceled || !reflect.DeepEqual(result, want) {
+		t.Fatalf("result %+v, err %v; want %+v, the one snapshot written, and context.Canceled", result, err, want)
 	}
 	if len(store.writes) != 1 || store.writes[0].StreamPath != a {
 		t.Fatalf("writes before the cancellation: %+v", store.writes)

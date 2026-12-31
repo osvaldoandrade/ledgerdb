@@ -25,7 +25,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -81,15 +80,22 @@ func (m *Store) Put(streamPath, name string, data []byte) {
 }
 
 // LoadStreamHead returns the SHA-256 of the file HEAD names, or "" for a
-// stream without HEAD.
+// stream without HEAD, and the timestamp the name of that file begins with
+// ("<unix nanoseconds>_<op>.txpb"), 0 for any other name, as the git store
+// answers.
 //
 // Time: O(b) | Space: O(1), where b is the size of the head file.
-func (m *Store) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
+func (m *Store) LoadStreamHead(_ context.Context, streamPath string) (string, int64, error) {
 	s, ok := m.Streams[streamPath]
 	if !ok || s.Head == "" {
-		return "", nil
+		return "", 0, nil
 	}
-	return hash.SHA256{}.SumHex(s.Files[s.Head]), nil
+	nanos, _, found := strings.Cut(s.Head, "_")
+	at, err := strconv.ParseInt(nanos, 10, 64)
+	if err != nil || !found {
+		at = 0
+	}
+	return domain.TxHash(s.Files[s.Head]), at, nil
 }
 
 // LoadHeadTx returns the file HEAD names, with its tree path;
@@ -280,18 +286,18 @@ func (w *Writer) Write(tx domain.Transaction) (string, string) {
 	tx.Timestamp = w.TS
 	tx.Collection = w.Collection
 	tx.DocID = w.DocID
-	head, err := w.Store.LoadStreamHead(context.Background(), w.Stream)
+	head, _, err := w.Store.LoadStreamHead(context.Background(), w.Stream)
 	if err != nil {
 		w.t.Fatalf("head: %v", err)
 	}
 	tx.ParentHash = head
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		w.t.Fatalf("encode: %v", err)
 	}
 	name := fmt.Sprintf("%d_%s.txpb", tx.Timestamp, tx.Op)
 	w.Store.Put(w.Stream, name, data)
-	return name, hash.SHA256{}.SumHex(data)
+	return name, domain.TxHash(data)
 }
 
 // Put appends a PUT of doc; it returns the file name and the hash.

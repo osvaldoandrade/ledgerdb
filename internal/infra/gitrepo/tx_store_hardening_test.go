@@ -16,7 +16,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -183,7 +182,7 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 			continue
 		}
 		acknowledged++
-		head, err := store.LoadStreamHead(ctx, o.stream)
+		head, _, err := store.LoadStreamHead(ctx, o.stream)
 		if err != nil {
 			t.Fatalf("LoadStreamHead: %v", err)
 		}
@@ -272,7 +271,7 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 		t.Fatalf("RunGC returned error: %v", err)
 	}
 	gitFsck(t, rt, repoDir, "--connectivity-only")
-	head, err := store.LoadStreamHead(ctx, stream)
+	head, _, err := store.LoadStreamHead(ctx, stream)
 	if err != nil || head != write.TxHash {
 		t.Fatalf("in-flight write not readable after gc: head=%q err=%v", head, err)
 	}
@@ -410,9 +409,9 @@ func (b *barrierWriteStore) PutTx(ctx context.Context, write chain.TxWrite) (cha
 func newTestPatchService(repoPath string, write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.PatchService {
 	codecs := chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{},
-		Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+		Patcher: jsonpatch.Patcher{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
 	}
-	return doc.NewPatchService(repoPath, doc.Ports{Read: read, Write: write}, codecs, domain.StreamLayoutSharded, mode, doc.Options{})
+	return doc.NewPatchService(repoPath, doc.PatchPorts{Read: read, Write: write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, doc.Options{})
 }
 
 // newTestPutService returns the put use case bound to repoPath and wired
@@ -420,10 +419,9 @@ func newTestPatchService(repoPath string, write doc.WriteStore, read doc.ReadSto
 // newTestPatchService.
 func newTestPutService(repoPath string, write doc.WriteStore, mode domain.HistoryMode) *doc.PutService {
 	codecs := chain.Codecs{
-		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Hasher: hash.SHA256{},
-		Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
 	}
-	return doc.NewPutService(repoPath, doc.Ports{Write: write}, codecs, domain.StreamLayoutSharded, mode, doc.Options{})
+	return doc.NewPutService(repoPath, doc.PutPorts{Write: write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, doc.Options{})
 }
 
 // newTestDeleteService returns the delete use case bound to repoPath and
@@ -431,18 +429,17 @@ func newTestPutService(repoPath string, write doc.WriteStore, mode domain.Histor
 // concurrent use, like newTestPatchService.
 func newTestDeleteService(repoPath string, write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.DeleteService {
 	codecs := chain.Codecs{
-		Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Hasher: hash.SHA256{},
-		Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+		Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
 	}
-	return doc.NewDeleteService(repoPath, doc.Ports{Read: read, Write: write}, codecs, domain.StreamLayoutSharded, mode)
+	return doc.NewDeleteService(repoPath, doc.DeletePorts{Read: read, Write: write, Decoder: codecs.Decoder, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode)
 }
 
 // newTestGetService returns the get use case bound to repoPath with the real
 // decoders over read, in the sharded layout. Its codecs keep no state, so it
 // is safe for concurrent use whenever read is (a Store is).
 func newTestGetService(repoPath string, read doc.ReadStore) *doc.GetService {
-	codecs := chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}}
-	return doc.NewGetService(repoPath, doc.Ports{Read: read}, codecs, domain.StreamLayoutSharded)
+	codecs := chain.Codecs{Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}}
+	return doc.NewGetService(repoPath, doc.GetPorts{Read: read, Decoder: codecs.Decoder, Patcher: codecs.Patcher}, domain.StreamLayoutSharded)
 }
 
 // TestAmendConcurrentPatchesOneGetsHeadChanged reproduces the amend-mode lost

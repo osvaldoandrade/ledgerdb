@@ -285,7 +285,7 @@ func TestCompactionRunsAlongsideWriters(t *testing.T) {
 	for w := 0; w < writers; w++ {
 		for i := 0; i < perWriter; i++ {
 			stream := domain.StreamPath(domain.StreamLayoutSharded, "users", fmt.Sprintf("w%d-%d", w, i))
-			if head, err := store.LoadStreamHead(ctx, stream); err != nil || head == "" {
+			if head, _, err := store.LoadStreamHead(ctx, stream); err != nil || head == "" {
 				t.Fatalf("w%d-%d lost: head=%q err=%v", w, i, head, err)
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -28,7 +29,7 @@ type BackupService struct {
 	bundler     Bundler
 	snapshotter SidecarSnapshotter // nil: sidecar backups fail
 	files       BackupFiles
-	clock       Clock
+	clock       chain.Clock
 	version     string // recorded in backup.json unless the options override it
 }
 

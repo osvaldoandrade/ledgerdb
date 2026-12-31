@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // scriptedSync returns the scripted outcomes in order and cancels the
@@ -40,10 +42,10 @@ func (s *scriptedSync) sync(ctx context.Context) (SyncResult, error) {
 func newTestLoop(interval time.Duration, waits *[]time.Duration) *WatchLoop {
 	return &WatchLoop{
 		Interval: interval,
-		sleep: func(ctx context.Context, d time.Duration) bool {
+		Sleeper: &fakes.Sleeper{Wait: func(ctx context.Context, d time.Duration) error {
 			*waits = append(*waits, d)
-			return ctx.Err() == nil
-		},
+			return ctx.Err()
+		}},
 	}
 }
 
@@ -232,7 +234,7 @@ func TestWatchLoopAddsJitter(t *testing.T) {
 	var waits []time.Duration
 	loop := newTestLoop(time.Second, &waits)
 	loop.Jitter = 500 * time.Millisecond
-	loop.randInt64N = func(n int64) int64 { return n - 1 }
+	loop.Sleeper.(*fakes.Sleeper).Draw = func(n int64) int64 { return n - 1 }
 	loop.Sync = script.sync
 
 	if err := loop.Run(ctx); err != nil {

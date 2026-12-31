@@ -40,7 +40,7 @@ import (
 // goroutine.
 type testLedger struct {
 	commits []string
-	txs     map[string][]indexapp.CommitTx
+	txs     map[string][]chain.TxBlob
 	states  map[string]map[string][]byte // state tree → "collection/doc" → its state transaction
 	docs    map[string]map[string]any    // "collection/doc" → the live document
 	specs   map[string][]domain.IndexSpec
@@ -55,7 +55,7 @@ type testLedger struct {
 // newTestLedger returns an empty repository: no commit, no state, no spec.
 func newTestLedger() *testLedger {
 	return &testLedger{
-		txs:    map[string][]indexapp.CommitTx{},
+		txs:    map[string][]chain.TxBlob{},
 		states: map[string]map[string][]byte{"": {}},
 		docs:   map[string]map[string]any{},
 		specs:  map[string][]domain.IndexSpec{},
@@ -113,7 +113,7 @@ func (l *testLedger) commit(writes ...ledgerTx) string {
 			tx.Op, tx.Snapshot = domain.TxOpPut, ledgerJSON(w.doc)
 			l.docs[key] = w.doc
 		}
-		l.txs[hash] = append(l.txs[hash], indexapp.CommitTx{Path: "documents/" + key + "/" + tx.TxID, Bytes: ledgerJSON(tx)})
+		l.txs[hash] = append(l.txs[hash], chain.TxBlob{Path: "documents/" + key + "/" + tx.TxID, Bytes: ledgerJSON(tx)})
 
 		whole := tx
 		whole.Patch = nil
@@ -154,7 +154,7 @@ func (l *testLedger) ListCommitHashes(_ context.Context, sinceHash string) ([]st
 }
 
 // CommitTxs implements indexapp.CommitSource.
-func (l *testLedger) CommitTxs(_ context.Context, commitHash string) ([]indexapp.CommitTx, error) {
+func (l *testLedger) CommitTxs(_ context.Context, commitHash string) ([]chain.TxBlob, error) {
 	return l.txs[commitHash], nil
 }
 
@@ -176,10 +176,10 @@ func (l *testLedger) StateTxsSince(_ context.Context, state indexapp.State, limi
 		}
 	}
 	result := indexapp.StateTxsResult{HeadHash: l.head(), StateHash: "s:" + l.head()}
-	var changed []indexapp.CommitTx
+	var changed []chain.TxBlob
 	for key, blob := range l.states[result.StateHash] {
 		if string(base[key]) != string(blob) {
-			changed = append(changed, indexapp.CommitTx{Path: "state/" + key, Bytes: blob})
+			changed = append(changed, chain.TxBlob{Path: "state/" + key, Bytes: blob})
 		}
 	}
 	sort.Slice(changed, func(i, j int) bool { return changed[i].Path < changed[j].Path })
@@ -243,8 +243,7 @@ func (testCodec) SumHex(data []byte) string {
 // ledgerSync returns the index sync of store from ledger, with its specs.
 func ledgerSync(ledger *testLedger, store indexapp.Store) *indexapp.SyncService {
 	codec := testCodec{}
-	return indexapp.NewSyncService(indexapp.Ports{Commits: ledger, Store: store},
-		chain.Codecs{Canonicalizer: codec, Decoder: codec, Patcher: codec, Hasher: codec}, indexapp.Options{IndexSpecs: ledger})
+	return indexapp.NewSyncService(indexapp.Ports{Commits: ledger, Store: store, Canonicalizer: codec, Decoder: codec, Patcher: codec}, indexapp.Options{IndexSpecs: ledger})
 }
 
 // sidecarDump returns what a sync leaves in a sidecar, as text: the state,

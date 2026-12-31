@@ -14,8 +14,8 @@ import (
 // SyncService brings the sidecar up to date with the head of main, in
 // history or state mode (see the package comment).
 //
-// Invariants: the store, the source, the decoder, the canonicalizer and the
-// hasher are required, and Sync fails without them; the fetcher, the
+// Invariants: the store, the source, the decoder and the canonicalizer are
+// required, and Sync fails without them; the fetcher, the
 // patcher, the spec reader, the observer and the clock are optional, and
 // each one's absence has a defined outcome (see the fields). The service has
 // no repository path: its fetcher, source and spec reader are bound to the
@@ -34,32 +34,28 @@ type SyncService struct {
 	canonicalizer chain.Canonicalizer
 	decoder       chain.Decoder
 	patcher       chain.Patcher // nil: a patch fails with ErrPatchUnsupported
-	hasher        chain.Hasher
-	specReader    SpecReader  // nil: no indexes, no duplicate keys re-checked
-	observer      Observer    // nil: nothing is reported
-	clock         chain.Clock // nil: the observer gets syncs of 0 seconds
+	specReader    SpecReader    // nil: no indexes, no duplicate keys re-checked
+	observer      Observer      // nil: nothing is reported
+	clock         chain.Clock   // nil: the observer gets syncs of 0 seconds
 }
 
-// NewSyncService builds a SyncService over its ports, the codecs
-// (canonicalizer, decoder, patcher, hasher, and the clock that times a sync
-// for the observer) and the optional ports of opts. ports.Fetcher,
-// codecs.Patcher and codecs.Clock may be nil (see SyncService). A missing
-// required port is reported by Sync, because a constructor without an error
-// result cannot; no composition root builds one, and the characterization
-// tests pin the error, as they pin what a service without a fetcher, a
-// patcher or a clock does.
-func NewSyncService(ports Ports, codecs chain.Codecs, opts Options) *SyncService {
+// NewSyncService builds a SyncService over its ports and the optional
+// ports of opts. ports.Fetcher, ports.Patcher and ports.Clock may be nil
+// (see SyncService). A missing required port is reported by Sync, because a
+// constructor without an error result cannot; no composition root builds
+// one, and the characterization tests pin the error, as they pin what a
+// service without a fetcher, a patcher or a clock does.
+func NewSyncService(ports Ports, opts Options) *SyncService {
 	return &SyncService{
 		fetcher:       ports.Fetcher,
 		source:        ports.Commits,
 		store:         ports.Store,
-		canonicalizer: codecs.Canonicalizer,
-		decoder:       codecs.Decoder,
-		patcher:       codecs.Patcher,
-		hasher:        codecs.Hasher,
+		canonicalizer: ports.Canonicalizer,
+		decoder:       ports.Decoder,
+		patcher:       ports.Patcher,
 		specReader:    opts.IndexSpecs,
 		observer:      opts.Observer,
-		clock:         codecs.Clock,
+		clock:         ports.Clock,
 	}
 }
 
@@ -125,7 +121,7 @@ func (s *SyncService) now() time.Time {
 //
 // Time: O(c + t·log u) | Space: O(c + u + n), with c, t, u and n as in Sync.
 func (s *SyncService) sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
-	if s.store == nil || s.source == nil || s.decoder == nil || s.canonicalizer == nil || s.hasher == nil {
+	if s.store == nil || s.source == nil || s.decoder == nil || s.canonicalizer == nil {
 		return SyncResult{}, errors.New("missing dependencies")
 	}
 	if opts.Fetch {
@@ -818,7 +814,7 @@ type decodedTx struct {
 //
 // Time: O(k·log k) | Space: O(k), plus the decoder's cost, where k is
 // len(blobs).
-func (s *SyncService) decodeTxs(blobs []CommitTx) ([]decodedTx, error) {
+func (s *SyncService) decodeTxs(blobs []chain.TxBlob) ([]decodedTx, error) {
 	decoded := make([]decodedTx, 0, len(blobs))
 	for _, blob := range blobs {
 		tx, err := s.decoder.Decode(blob.Bytes)
@@ -949,7 +945,7 @@ func (s *SyncService) applyTx(ctx context.Context, unit *txUnit, item *decodedTx
 	return unit.tx.UpsertDoc(ctx, tx.Collection, DocRecord{
 		DocID:         tx.DocID,
 		Payload:       payload,
-		TxHash:        s.hasher.SumHex(item.Bytes),
+		TxHash:        domain.TxHash(item.Bytes),
 		TxID:          tx.TxID,
 		Op:            tx.Op.String(),
 		SchemaVersion: tx.SchemaVersion,

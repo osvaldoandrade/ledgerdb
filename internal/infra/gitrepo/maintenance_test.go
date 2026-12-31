@@ -19,7 +19,6 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
@@ -49,7 +48,7 @@ func maintTestWriteDocs(t *testing.T, store *Store, collection string, from, cou
 			Op:         domain.TxOpPut,
 			Snapshot:   []byte(fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, strings.Repeat("x", i%50))),
 		}
-		txBytes, err := txv3.Encode(tx)
+		txBytes, err := txv3.Encoder{}.Encode(tx)
 		if err != nil {
 			t.Fatalf("encode: %v", err)
 		}
@@ -57,7 +56,7 @@ func maintTestWriteDocs(t *testing.T, store *Store, collection string, from, cou
 		if _, err := store.PutTx(context.Background(), chain.TxWrite{
 			StreamPath: streamPath,
 			TxBytes:    txBytes,
-			TxHash:     hash.SHA256{}.SumHex(txBytes),
+			TxHash:     domain.TxHash(txBytes),
 			Tx:         tx,
 		}); err != nil {
 			t.Fatalf("PutTx %d: %v", i, err)

@@ -8,7 +8,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -52,14 +51,14 @@ func (s *testStream) add(tx domain.Transaction) testBlob {
 	tx.Collection = "users"
 	tx.DocID = "doc"
 	tx.ParentHash = s.head
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		s.t.Fatalf("encode: %v", err)
 	}
 	b := testBlob{
 		path: fmt.Sprintf("documents/users/DOC_x/tx/%d_%s.txpb", tx.Timestamp, tx.Op),
 		data: data,
-		hash: hash.SHA256{}.SumHex(data),
+		hash: domain.TxHash(data),
 		tx:   tx,
 	}
 	s.blobs = append(s.blobs, b)
@@ -101,15 +100,16 @@ func (s *testStream) newestFirst() []testBlob {
 	return out
 }
 
-// memSource is a chain.Source over a fixed walk order: Walk delivers walk
-// as it is, All visits all, Head answers head. noWalk makes it a source that
-// cannot walk and walkErr one whose walk fails; the counters tell a test
-// how much of the stream a Load read.
+// memSource is a chain.StreamStore of one stream over a fixed walk order:
+// WalkStreamTxs delivers walk as it is, LoadStreamTxs returns all,
+// LoadStreamHead answers head. noWalk makes it a store that cannot walk and
+// walkErr one whose walk fails; the counters tell a test how much of the
+// stream a Load read. It names no stream: every path is its one stream.
 //
 // Concurrency: no lock; one goroutine per source.
-// Why charSource exists beside it: memSource cannot fail Head or All, and
-// growing it would change BenchmarkRehydrate, which builds one memSource per
-// iteration (sourceFor) inside its timed loop.
+// Why charSource exists beside it: memSource cannot fail its head or its
+// full read, and growing it would change BenchmarkRehydrate, which builds
+// one memSource per iteration (sourceFor) inside its timed loop.
 type memSource struct {
 	walk      []testBlob
 	all       []testBlob
@@ -121,13 +121,13 @@ type memSource struct {
 	headCalls int
 }
 
-// Walk delivers walk in order, counting visits, until visit stops or fails;
-// it answers chain.ErrWalkUnsupported when noWalk is set and walkErr when
-// that is set, before delivering anything.
+// WalkStreamTxs delivers walk in order, counting visits, until visit stops
+// or fails; it answers chain.ErrWalkUnsupported when noWalk is set and
+// walkErr when that is set, before delivering anything.
 //
 // Time: O(v·c) | Space: O(1), where v is the number of blobs delivered and c
 // the cost of one call of visit.
-func (m *memSource) Walk(_ context.Context, visit func(string, []byte) (bool, error)) error {
+func (m *memSource) WalkStreamTxs(_ context.Context, _ string, _ chain.WalkOptions, visit func(chain.TxBlob) (bool, error)) error {
 	if m.noWalk {
 		return chain.ErrWalkUnsupported
 	}
@@ -136,7 +136,7 @@ func (m *memSource) Walk(_ context.Context, visit func(string, []byte) (bool, er
 	}
 	for _, b := range m.walk {
 		m.visits++
-		stop, err := visit(b.path, b.data)
+		stop, err := visit(chain.TxBlob{Path: b.path, Bytes: b.data})
 		if err != nil {
 			return err
 		}
@@ -147,25 +147,18 @@ func (m *memSource) Walk(_ context.Context, visit func(string, []byte) (bool, er
 	return nil
 }
 
-// Head counts the call and returns head; it never fails.
-func (m *memSource) Head(context.Context) (string, error) {
+// LoadStreamHead counts the call and returns head; it never fails.
+func (m *memSource) LoadStreamHead(context.Context, string) (string, int64, error) {
 	m.headCalls++
-	return m.head, nil
+	return m.head, 0, nil
 }
 
-// All counts the call and visits all in order, stopping at visit's first
-// error, which it returns.
+// LoadStreamTxs counts the call and returns all, in order; it never fails.
 //
-// Time: O(n·c) | Space: O(1), where n is len(all) and c the cost of one call
-// of visit.
-func (m *memSource) All(_ context.Context, visit func(string, []byte) error) error {
+// Time: O(n) | Space: O(n), where n is len(all).
+func (m *memSource) LoadStreamTxs(context.Context, string) ([]chain.TxBlob, error) {
 	m.allCalls++
-	for _, b := range m.all {
-		if err := visit(b.path, b.data); err != nil {
-			return err
-		}
-	}
-	return nil
+	return txBlobsOf(m.all), nil
 }
 
 // sourceFor returns a source over s as a store whose file names follow the
@@ -205,31 +198,41 @@ func (appendPatcher) Apply(_ context.Context, doc, patch []byte) ([]byte, error)
 	return append(out, patch...), nil
 }
 
-// mapCodec decodes and hashes by looking the raw bytes up, so tests can build
-// impossible chains (cycles) that real sha256 links never produce. It is not
-// fakes.MapDecoder with fakes.MapHasher: the text of its decode error,
-// "undecodable", is part of the error texts the characterization tests pin,
-// and chain.NewIndex takes one value that is both the decoder and the
-// hasher.
+// mapCodec decodes by looking the raw bytes up, so tests can build
+// impossible chains (cycles) that the links of encoded transactions never
+// produce: the hash of a blob is the real one, of its raw bytes
+// (domain.TxHash), and a scripted transaction names its parent by the short
+// name hashes gives the parent's bytes ("ha" for "a"), which Decode turns
+// into that hash. It is not fakes.MapDecoder: the text of its decode error,
+// "undecodable", is part of the error texts the characterization tests pin.
 type mapCodec struct {
 	txs    map[string]domain.Transaction
-	hashes map[string]string
+	hashes map[string]string // raw bytes -> the short name of their hash
 }
 
-// Decode returns the transaction scripted for data, or fails with
-// "undecodable".
+// Decode returns the transaction scripted for data, its parent named by its
+// real hash (real), or fails with "undecodable".
 func (m mapCodec) Decode(data []byte) (domain.Transaction, error) {
 	tx, ok := m.txs[string(data)]
 	if !ok {
 		return domain.Transaction{}, errors.New("undecodable")
 	}
+	tx.ParentHash = m.real(tx.ParentHash)
 	return tx, nil
 }
 
-// SumHex returns the hash scripted for data ("" for bytes it does not
-// know).
-func (m mapCodec) SumHex(data []byte) string {
-	return m.hashes[string(data)]
+// real returns the hash the tests call name: the content hash of the bytes
+// hashes gives that name, or name itself when no bytes have it (a hash the
+// stream does not hold, the empty parent of a root).
+//
+// Time: O(n) | Space: O(1), where n is len(hashes).
+func (m mapCodec) real(name string) string {
+	for raw, short := range m.hashes {
+		if short == name {
+			return domain.TxHash([]byte(raw))
+		}
+	}
+	return name
 }
 
 // hashes lists the hashes of entries in order, the form in which the tests

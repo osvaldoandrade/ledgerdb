@@ -106,7 +106,7 @@ func TestStatsAggregatesCollections(t *testing.T) {
 		},
 	}
 
-	svc := NewService(".", store, chain.Codecs{Decoder: decoder})
+	svc := NewService(".", store, decoder)
 	result, err := svc.Stats(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
@@ -158,7 +158,7 @@ func TestStatsCollectionFilter(t *testing.T) {
 			"i": {Timestamp: 2, Collection: "items", DocID: "y", Op: domain.TxOpPut},
 		},
 	}
-	svc := NewService(".", store, chain.Codecs{Decoder: decoder})
+	svc := NewService(".", store, decoder)
 	result, err := svc.Stats(context.Background(), Options{Collection: "users"})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
@@ -173,7 +173,7 @@ func TestStatsCollectionFilter(t *testing.T) {
 func TestStatsPropagatesStatusError(t *testing.T) {
 	wantErr := errors.New("boom")
 	store := &fakeStatsStore{statusErr: wantErr}
-	svc := NewService(".", store, chain.Codecs{Decoder: fakes.MapDecoder{}})
+	svc := NewService(".", store, fakes.MapDecoder{})
 	_, err := svc.Stats(context.Background(), Options{})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected wantErr, got %v", err)

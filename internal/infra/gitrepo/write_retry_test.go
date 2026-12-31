@@ -39,7 +39,7 @@ func TestWriteReleasesTheHandleWhileItWaitsToRetry(t *testing.T) {
 		}
 		// The write lost attempt 0 and is about to wait. A read must not
 		// have to wait for it.
-		readAnswered = returnsWithin(5*time.Second, func() { _, _ = store.LoadStreamHead(context.Background(), stream) })
+		readAnswered = returnsWithin(5*time.Second, func() { _, _, _ = store.LoadStreamHead(context.Background(), stream) })
 		// The other writer finishes: its lock goes.
 		if err := os.Remove(lock); err != nil {
 			t.Errorf("remove the lock of the other writer: %v", err)

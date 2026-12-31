@@ -2,8 +2,8 @@ package repo
 
 import (
 	"context"
-	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -41,11 +41,6 @@ type Cloner interface {
 	Clone(ctx context.Context, url, path string) error
 }
 
-// Clock reports the current time; tests inject a fixed one.
-type Clock interface {
-	Now() time.Time
-}
-
 // InitPorts are the ports of an InitService: the store that creates the
 // repository and the clock that dates its manifest.
 //
@@ -53,7 +48,7 @@ type Clock interface {
 // by name.
 type InitPorts struct {
 	Store Store
-	Clock Clock
+	Clock chain.Clock
 }
 
 // ManifestRepairStore is the port RepairManifestService uses to inspect the

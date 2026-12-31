@@ -11,6 +11,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // errRejected is a push origin refused because its main moved, as the
@@ -309,11 +310,12 @@ func TestBackoffIsCappedWhateverTheAttempts(t *testing.T) {
 	t.Parallel()
 	s := newTestService(&fakeRepo{}, "")
 	var limits, waits []time.Duration
-	s.randInt64N = func(n int64) int64 {
+	sleeper := s.sleeper.(*fakes.Sleeper)
+	sleeper.Draw = func(n int64) int64 {
 		limits = append(limits, time.Duration(n))
 		return n - 1 // the longest wait the bound allows
 	}
-	s.sleep = func(_ context.Context, d time.Duration) error {
+	sleeper.Wait = func(_ context.Context, d time.Duration) error {
 		waits = append(waits, d)
 		return nil
 	}
@@ -332,8 +334,8 @@ func TestBackoffIsCappedWhateverTheAttempts(t *testing.T) {
 			t.Fatalf("pass %d: bound %v, wait %v; want a bound of 6.4s and the wait at the bound", i+2, limit, waits[i])
 		}
 	}
-	// Without a test's sleep the wait ends when the context does.
-	s.sleep = nil
+	// On the timer of a process the wait ends when the context does.
+	s.sleeper = chain.Timer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := s.backoff(ctx, 9); !errors.Is(err, context.Canceled) {
@@ -349,7 +351,7 @@ func TestSyncStopsWhenTheContextEndsBetweenPasses(t *testing.T) {
 	repo := &fakeRepo{main: "local", fetches: []fakeFetch{{fetched: Fetched{Origin: true, Tip: "remote"}}},
 		integrations: []*fakeIntegration{{local: "local", relation: Ahead}}, pushes: []fakePush{{err: errRejected}}}
 	s := newTestService(repo, "")
-	s.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	s.sleeper.(*fakes.Sleeper).Wait = func(context.Context, time.Duration) error { return context.Canceled }
 	result, err := s.Sync(context.Background(), domain.SyncOptions{})
 	if !errors.Is(err, context.Canceled) || result.Attempts != 2 || repo.calls("fetch-main") != 1 {
 		t.Fatalf("Sync = %+v, %v after %v; want the context's error before the second pass", result, err, repo.log)

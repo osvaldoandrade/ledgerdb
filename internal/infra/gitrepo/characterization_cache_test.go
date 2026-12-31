@@ -293,7 +293,7 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 	}
 
 	// The stale handle: reads see an empty repository.
-	if head, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
+	if head, _, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
 		t.Errorf("LoadStreamHead through the stale handle = %q, %v; want \"\" and no error", head, err)
 	}
 	if _, err := store.LoadHeadTx(ctx, stream); err != domain.ErrDocNotFound {
@@ -319,7 +319,7 @@ func TestCharacterizationForgetRepo(t *testing.T) {
 	if bundleTestHandleOpen(t, repo) {
 		t.Fatal("ForgetRepo left the handle open")
 	}
-	if _, err := store.LoadStreamHead(ctx, stream); err == nil || err.Error() != "open git repo: repository does not exist" {
+	if _, _, err := store.LoadStreamHead(ctx, stream); err == nil || err.Error() != "open git repo: repository does not exist" {
 		t.Fatalf("LoadStreamHead after ForgetRepo: %v; want \"open git repo: repository does not exist\"", err)
 	}
 

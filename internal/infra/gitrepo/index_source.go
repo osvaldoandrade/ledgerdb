@@ -14,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/utils/merkletrie"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -89,7 +90,7 @@ func (s *Store) ListCommitHashes(ctx context.Context, sinceHash string) ([]strin
 // Concurrency: holds the cached handle while it reads.
 //
 // Time: see commitTxsForRoot.
-func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]indexapp.CommitTx, error) {
+func (s *Store) CommitTxs(ctx context.Context, commitHash string) ([]chain.TxBlob, error) {
 	return s.commitTxsForRoot(ctx, commitHash, domain.DocumentsRoot)
 }
 
@@ -271,7 +272,7 @@ func indexedStateTree(repo *git.Repository, state indexapp.State, headState plum
 
 // stateBatch is one batch stateStream.next read.
 type stateBatch struct {
-	txs []indexapp.CommitTx
+	txs []chain.TxBlob
 	// more reports that at least one changed tx follows this batch: the
 	// walker stands at it.
 	more bool
@@ -331,7 +332,7 @@ func (st *stateStream) next(ctx context.Context) (stateBatch, error) {
 		if err != nil {
 			return true, fmt.Errorf("read tx file %s: %w", relPath, err)
 		}
-		batch.txs = append(batch.txs, indexapp.CommitTx{Path: path.Join(domain.StateRoot, relPath), Bytes: data})
+		batch.txs = append(batch.txs, chain.TxBlob{Path: path.Join(domain.StateRoot, relPath), Bytes: data})
 		size += int64(len(data))
 		return false, nil
 	})
@@ -366,7 +367,7 @@ func readBlobBytes(repo *git.Repository, hash plumbing.Hash) ([]byte, error) {
 // Concurrency: holds the cached handle while it reads.
 //
 // Time: see commitTxFiles, plus the handle (take).
-func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) ([]indexapp.CommitTx, error) {
+func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) ([]chain.TxBlob, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -409,7 +410,7 @@ func (s *Store) commitTxsForRoot(ctx context.Context, commitHash, root string) (
 // Time: O(c + b) | Space: O(c + b), where c is the number of entries of the
 // trees the diff visits (of the whole tree without a single parent) and b
 // the bytes of the transactions returned.
-func commitTxFiles(ctx context.Context, repo *git.Repository, commit *object.Commit, root string) ([]indexapp.CommitTx, error) {
+func commitTxFiles(ctx context.Context, repo *git.Repository, commit *object.Commit, root string) ([]chain.TxBlob, error) {
 	tree, err := commit.Tree()
 	if err != nil {
 		return nil, fmt.Errorf("read commit tree: %w", err)
@@ -430,7 +431,7 @@ func commitTxFiles(ctx context.Context, repo *git.Repository, commit *object.Com
 	if err != nil {
 		return nil, fmt.Errorf("diff trees: %w", err)
 	}
-	var txs []indexapp.CommitTx
+	var txs []chain.TxBlob
 	for _, change := range changes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -446,7 +447,7 @@ func commitTxFiles(ctx context.Context, repo *git.Repository, commit *object.Com
 		if err != nil {
 			return nil, err
 		}
-		txs = append(txs, indexapp.CommitTx{Path: change.To.Name, Bytes: txBytes})
+		txs = append(txs, chain.TxBlob{Path: change.To.Name, Bytes: txBytes})
 	}
 	return txs, nil
 }
@@ -507,8 +508,8 @@ func changedFile(repo *git.Repository, tree *object.Tree, to object.ChangeEntry)
 // Time: O(c + b) | Space: O(c + b), where c is the number of entries of
 // tree, all of which the walk visits, and b the bytes of the transactions
 // returned.
-func treeTxFiles(ctx context.Context, repo *git.Repository, tree *object.Tree, root string) ([]indexapp.CommitTx, error) {
-	var txs []indexapp.CommitTx
+func treeTxFiles(ctx context.Context, repo *git.Repository, tree *object.Tree, root string) ([]chain.TxBlob, error) {
+	var txs []chain.TxBlob
 	walker := object.NewTreeWalker(tree, true, nil)
 	defer walker.Close()
 	for {
@@ -536,7 +537,7 @@ func treeTxFiles(ctx context.Context, repo *git.Repository, tree *object.Tree, r
 		if err != nil {
 			return nil, fmt.Errorf("read tx file %s: %w", name, err)
 		}
-		txs = append(txs, indexapp.CommitTx{Path: name, Bytes: data})
+		txs = append(txs, chain.TxBlob{Path: name, Bytes: data})
 	}
 }
 

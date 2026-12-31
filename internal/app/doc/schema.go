@@ -2,13 +2,15 @@ package doc
 
 import "context"
 
-// SchemaValidator checks a document against its collection's JSON schema when
-// the collection enforces one (opt-in per collection, see `collection apply
-// --enforce-schema`). It returns the schema version to record in the
+// DocumentValidator checks a document against its collection's JSON schema
+// when the collection enforces one (opt-in per collection, see `collection
+// apply --enforce-schema`). It returns the schema version to record in the
 // transaction ("" when the collection does not enforce a schema). Violations
 // are returned wrapped in ErrSchemaViolation. It reads the collections of
 // the repository it is bound to, the one the write services are bound to.
-type SchemaValidator interface {
+// It is not collection.SchemaValidator, which checks that a schema itself
+// compiles.
+type DocumentValidator interface {
 	ValidateDocument(ctx context.Context, collection string, document []byte) (string, error)
 }
 
@@ -22,7 +24,7 @@ type SchemaValidator interface {
 //
 // Time: O(1) | Space: O(1), plus the validator's, which reads the
 // collection's schema and walks the document.
-func validateDocument(ctx context.Context, validator SchemaValidator, collection string, document []byte) (string, error) {
+func validateDocument(ctx context.Context, validator DocumentValidator, collection string, document []byte) (string, error) {
 	if validator == nil {
 		return "", nil
 	}

@@ -162,7 +162,7 @@ func TestCharStatsResult(t *testing.T) {
 	}
 	repoPath := charAbs(t, "the/repo")
 
-	result, err := NewService(repoPath, store, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{})
+	result, err := NewService(repoPath, store, charTimestamps{}).Stats(context.Background(), Options{})
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestCharStatsResult(t *testing.T) {
 
 	// An empty repository: no collections (an empty list, not nil) and zeros.
 	empty := &charStatsStore{}
-	result, err = NewService(repoPath, empty, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{})
+	result, err = NewService(repoPath, empty, charTimestamps{}).Stats(context.Background(), Options{})
 	if err != nil || !reflect.DeepEqual(result, Result{RepoPath: repoPath, Collections: []CollectionStat{}, HasRemote: true}) {
 		t.Fatalf("Stats of an empty repository = %+v, %v", result, err)
 	}
@@ -221,7 +221,7 @@ func TestCharStatsErrors(t *testing.T) {
 			txs:      map[string][]chain.TxBlob{"documents/users/DOC_1": charBlobs("ts:1")},
 			failures: map[string]error{tc.failing: boom},
 		}
-		result, err := NewService("repo", store, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{})
+		result, err := NewService("repo", store, charTimestamps{}).Stats(context.Background(), Options{})
 		if err != boom || !reflect.DeepEqual(result, Result{}) {
 			t.Errorf("%s failing: Stats = %+v, %v", tc.failing, result, err)
 		}
@@ -232,7 +232,7 @@ func TestCharStatsErrors(t *testing.T) {
 
 	untouched := &charStatsStore{}
 	for _, repoPath := range []string{"", " \t"} {
-		if _, err := NewService(repoPath, untouched, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{}); err != domain.ErrRepoPathRequired {
+		if _, err := NewService(repoPath, untouched, charTimestamps{}).Stats(context.Background(), Options{}); err != domain.ErrRepoPathRequired {
 			t.Errorf("Stats bound to %q = %v", repoPath, err)
 		}
 	}
@@ -244,7 +244,7 @@ func TestCharStatsErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	listed := &charStatsStore{streams: []string{"documents/users/DOC_1"}}
-	if _, err := NewService("repo", listed, chain.Codecs{Decoder: charTimestamps{}}).Stats(ctx, Options{}); err != context.Canceled {
+	if _, err := NewService("repo", listed, charTimestamps{}).Stats(ctx, Options{}); err != context.Canceled {
 		t.Fatalf("Stats with a cancelled context = %v", err)
 	}
 	if last := listed.log[len(listed.log)-1]; last != "ListDocStreams" {
@@ -278,7 +278,7 @@ func TestCharStatsStopsWhenCancelledMidway(t *testing.T) {
 			streams: []string{"documents/users/DOC_1", "documents/users/DOC_2"},
 			txs:     map[string][]chain.TxBlob{"documents/users/DOC_1": firstStream, "documents/users/DOC_2": charBlobs("ts:2")},
 		}
-		result, err := NewService("repo", charCancellingStore{charStatsStore: store, cancel: cancel}, chain.Codecs{Decoder: charTimestamps{}}).Stats(ctx, Options{})
+		result, err := NewService("repo", charCancellingStore{charStatsStore: store, cancel: cancel}, charTimestamps{}).Stats(ctx, Options{})
 		cancel()
 		if err != context.Canceled || !reflect.DeepEqual(result, Result{}) {
 			t.Errorf("%s: Stats = %+v, %v", name, result, err)
@@ -348,7 +348,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 		{"sample beyond the collection", Options{Collection: "users", SampleStreams: 50}, all[3:]},
 	} {
 		s := store()
-		result, err := NewService("repo", s, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), tc.opts)
+		result, err := NewService("repo", s, charTimestamps{}).Stats(context.Background(), tc.opts)
 		if err != nil || !reflect.DeepEqual(result.Collections, tc.want) {
 			t.Errorf("%s: collections = %+v, %v; want %+v", tc.name, result.Collections, err, tc.want)
 		}
@@ -365,7 +365,7 @@ func TestCharStatsStreamRules(t *testing.T) {
 
 	// The sample bounds how many streams are read.
 	s := store()
-	if _, err := NewService("repo", s, chain.Codecs{Decoder: charTimestamps{}}).Stats(context.Background(), Options{Collection: "users", SampleStreams: 2}); err != nil {
+	if _, err := NewService("repo", s, charTimestamps{}).Stats(context.Background(), Options{Collection: "users", SampleStreams: 2}); err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
 	var read []string

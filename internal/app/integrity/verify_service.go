@@ -29,18 +29,17 @@ type VerifyService struct {
 	repoPath string
 	store    Store
 	decoder  chain.Decoder
-	hasher   chain.Hasher
 	// patcher may be nil: a deep verify then reports a stream that holds a
 	// patch as chain.IssueRehydrate.
 	patcher chain.Patcher
 }
 
 // NewVerifyService builds a VerifyService bound to the repository at
-// repoPath, over a store bound to the same repository and the codecs
-// (decoder, hasher, and the patcher a deep verify replays with). A blank
+// repoPath, over a store bound to the same repository, the decoder, and the
+// patcher a deep verify replays with (nil: see VerifyService). A blank
 // repoPath is kept as it is and refused by Verify.
-func NewVerifyService(repoPath string, store Store, codecs chain.Codecs) *VerifyService {
-	return &VerifyService{repoPath: repoPath, store: store, decoder: codecs.Decoder, hasher: codecs.Hasher, patcher: codecs.Patcher}
+func NewVerifyService(repoPath string, store Store, decoder chain.Decoder, patcher chain.Patcher) *VerifyService {
+	return &VerifyService{repoPath: repoPath, store: store, decoder: decoder, patcher: patcher}
 }
 
 // Verify checks every stream of the repository the service is bound to, or
@@ -323,7 +322,7 @@ func (s *VerifyService) verifyStream(ctx context.Context, data StreamData, deep 
 	// function, it stays on the stack, and the helper, which returns it,
 	// costs every stream an allocation (measured: 76,010 allocations against
 	// 74,010 for 2,000 streams of three transactions).
-	index := chain.NewIndex(s.decoder, s.hasher, chain.IndexOptions{Validate: true})
+	index := chain.NewIndex(s.decoder, chain.IndexOptions{Validate: true})
 	for _, blob := range data.Txs {
 		if _, err := index.Add(blob.Path, blob.Bytes); err != nil {
 			return []chain.Issue{chain.IssueOf(data.Path, err)}

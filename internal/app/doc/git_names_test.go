@@ -25,7 +25,7 @@ import (
 func TestPutRefusesACollectionNamedAsTheGitDirectory(t *testing.T) {
 	ctx := context.Background()
 	doc := []byte(`{"a":1}`)
-	untouched := NewPutService("repo", Ports{Write: charUntouchedStore{t}}, charPutCodecs(), domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
+	untouched := NewPutService("repo", putPorts(charUntouchedStore{t}, charPutCodecs()), domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 	for _, name := range []string{".git", ".GIT", " .git ", "git~1", ".git.", ".git . .", ".git:x", ".g\u200cit", "\ufeff.git"} {
 		if result, err := untouched.Put(ctx, name, "u1", doc); err != domain.ErrInvalidCollectionName || result != (chain.PutResult{}) {
 			t.Errorf("Put into %q = %+v, %v; want domain.ErrInvalidCollectionName", name, result, err)
@@ -41,14 +41,14 @@ func TestPutRefusesACollectionNamedAsTheGitDirectory(t *testing.T) {
 		{"repo", "u1", nil, domain.ErrMissingPayload},
 		{"", "u1", doc, domain.ErrRepoPathRequired},
 	} {
-		service := NewPutService(tc.repo, Ports{Write: charUntouchedStore{t}}, charPutCodecs(), "", "", Options{})
+		service := NewPutService(tc.repo, putPorts(charUntouchedStore{t}, charPutCodecs()), "", "", Options{})
 		if _, err := service.Put(ctx, ".git", tc.docID, tc.payload); err != tc.want {
 			t.Errorf("Put(%q, .git, %q, %q) = %v, want %v", tc.repo, tc.docID, tc.payload, err, tc.want)
 		}
 	}
 	for _, name := range []string{".gitx", ".github", "git", "git~2", ".git.x", "x.git", ".g\u200cit."} {
 		store := &charStore{}
-		service := NewPutService("repo", Ports{Write: store}, charPutCodecs(), domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
+		service := NewPutService("repo", putPorts(store, charPutCodecs()), domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 		if _, err := service.Put(ctx, name, "u1", doc); err != nil || len(store.written) != 1 || store.written[0].Tx.Collection != name {
 			t.Errorf("Put into %q = %v, %d write(s); want one write", name, err, len(store.written))
 		}
@@ -79,7 +79,7 @@ func TestOnlyAPutRefusesTheGitDirectoryName(t *testing.T) {
 			return err
 		},
 		"delete": func(store *memstore.Store) error {
-			_, err := NewDeleteService("repo", Ports{Read: store, Write: store}, charDeleteCodecs(), domain.StreamLayoutSharded, domain.HistoryModeAppend).Delete(ctx, ".git", "u1")
+			_, err := NewDeleteService("repo", deletePorts(store, store, charDeleteCodecs()), domain.StreamLayoutSharded, domain.HistoryModeAppend).Delete(ctx, ".git", "u1")
 			return err
 		},
 		"revert": func(store *memstore.Store) error {

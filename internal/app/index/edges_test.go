@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 )
 
 // The tests of this file hold the sync to what it must do at its edges, on
@@ -186,8 +184,7 @@ func TestAPanicInATransactionRollsItBack(t *testing.T) {
 	for _, mode := range []Mode{ModeHistory, ModeState} {
 		t.Run(string(mode), func(t *testing.T) {
 			f := newCharFixture(t)
-			f.service = NewSyncService(Ports{Commits: f.source, Store: f.store},
-				chain.Codecs{Canonicalizer: panicCanon{}, Decoder: f.decoder, Patcher: f.patcher, Hasher: testHasher{}, Clock: f.clock}, Options{Observer: f.observer})
+			f.service = NewSyncService(Ports{Commits: f.source, Store: f.store, Canonicalizer: panicCanon{}, Decoder: f.decoder, Patcher: f.patcher, Clock: f.clock}, Options{Observer: f.observer})
 			f.source.list = charCommits("c1")
 			f.commit("c1", charPut("tx1", 1, "users", "u1", `{}`))
 			f.source.state = func(_ int, _ State, fn StateBatchFunc) (StateTxsResult, error) {

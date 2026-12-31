@@ -15,7 +15,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
@@ -65,7 +64,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 				Op:         domain.TxOpPut,
 				Snapshot:   []byte(`{"v":1}`),
 			}
-			txBytes, err := txv3.Encode(tx)
+			txBytes, err := txv3.Encoder{}.Encode(tx)
 			if err != nil {
 				errs <- err
 				return
@@ -73,7 +72,7 @@ func TestAcquireRepoReusesHandleAndSerializes(t *testing.T) {
 			_, err = store.PutTx(ctx, chain.TxWrite{
 				StreamPath: domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 				TxBytes:    txBytes,
-				TxHash:     hash.SHA256{}.SumHex(txBytes),
+				TxHash:     domain.TxHash(txBytes),
 				Tx:         tx,
 			})
 			errs <- err

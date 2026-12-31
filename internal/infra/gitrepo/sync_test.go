@@ -23,7 +23,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
@@ -227,7 +226,7 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	mode, _ := recorded.(domain.HistoryMode)
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 	if mode != domain.HistoryModeAmend {
-		parent, err := store.LoadStreamHead(ctx, streamPath)
+		parent, _, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil {
 			return "", err
 		}
@@ -243,7 +242,7 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	txHash := hash.SHA256{}.SumHex(txBytes)
+	txHash := domain.TxHash(txBytes)
 	_, err = store.PutTx(ctx, chain.TxWrite{
 		StreamPath:   streamPath,
 		TxBytes:      txBytes,
@@ -252,7 +251,7 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 		HistoryMode:  mode,
 		StatePath:    domain.StatePath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 		StateTxBytes: stateBytes,
-		StateTxHash:  hash.SHA256{}.SumHex(stateBytes),
+		StateTxHash:  domain.TxHash(stateBytes),
 		StateTx:      stateTx,
 	})
 	if err != nil {
@@ -299,7 +298,7 @@ func syncTestSnapshot(tb testing.TB, store *Store, collection, docID string) []b
 	if err != nil {
 		tb.Fatalf("LoadHeadTx state %s/%s: %v", collection, docID, err)
 	}
-	tx, err := txv3.Decode(blob.Bytes)
+	tx, err := txv3.Decoder{}.Decode(blob.Bytes)
 	if err != nil {
 		tb.Fatalf("decode state %s/%s: %v", collection, docID, err)
 	}
@@ -408,11 +407,11 @@ func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (strin
 		reader, _ := file.Reader()
 		data, _ := io.ReadAll(reader)
 		_ = reader.Close()
-		tx, err := txv3.Decode(data)
+		tx, err := txv3.Decoder{}.Decode(data)
 		if err != nil {
 			tb.Fatalf("%s: decode %s: %v", dir, entry.Name, err)
 		}
-		byHash[hash.SHA256{}.SumHex(data)] = tx
+		byHash[domain.TxHash(data)] = tx
 	}
 	headTx, err := stream.File(path.Join(strings.TrimSpace(headContent)))
 	if err != nil {
@@ -421,7 +420,7 @@ func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (strin
 	headBytes, _ := headTx.Contents()
 	var chain []string
 	var key string
-	current := hash.SHA256{}.SumHex([]byte(headBytes))
+	current := domain.TxHash([]byte(headBytes))
 	for current != "" {
 		tx, ok := byHash[current]
 		if !ok {

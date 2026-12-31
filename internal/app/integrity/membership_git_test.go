@@ -8,7 +8,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -45,11 +44,11 @@ func (l *ledger) stream(docID string) string {
 // the encoded transaction.
 func (l *ledger) file(filedAs string, tx domain.Transaction) {
 	l.t.Helper()
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		l.t.Fatalf("encode: %v", err)
 	}
-	sum := hash.SHA256{}.SumHex(data)
+	sum := domain.TxHash(data)
 	if _, err := l.store.PutTx(l.ctx, chain.TxWrite{
 		StreamPath: l.stream(filedAs), TxBytes: data, TxHash: sum, Tx: tx, HistoryMode: l.mode,
 		StatePath: domain.StatePath(l.layout, "items", filedAs), StateTxBytes: data, StateTxHash: sum, StateTx: tx,
@@ -139,7 +138,7 @@ func TestVerifyDetectsAChainThatTakesInAnotherDocument(t *testing.T) {
 			l.put("a", `{"v":1}`)
 			l.patch("a", `[{"op":"replace","path":"/v","value":2}]`)
 			l.put("b", `{"v":1}`)
-			head, err := l.store.LoadStreamHead(l.ctx, l.stream("a"))
+			head, _, err := l.store.LoadStreamHead(l.ctx, l.stream("a"))
 			if err != nil {
 				t.Fatalf("head: %v", err)
 			}

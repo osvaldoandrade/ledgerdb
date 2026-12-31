@@ -33,9 +33,7 @@ func (r *recordingPatcher) Apply(ctx context.Context, doc, patch []byte) ([]byte
 // domain.ErrMissingPayload.
 func TestPatchRequiresPayload(t *testing.T) {
 	store := &fakeStore{}
-	service := NewPatchService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Patcher: &recordingPatcher{}, Hasher: fakes.Hasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}},
-		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
+	service := NewPatchService("repo", PatchPorts{Read: store, Write: store, Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Patcher: &recordingPatcher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}}, domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	_, err := service.Patch(context.Background(), "users", "doc", nil)
 	if !errors.Is(err, domain.ErrMissingPayload) {
@@ -49,7 +47,7 @@ func TestPatchRequiresPayload(t *testing.T) {
 // hash of the encoded write and the generated id.
 func TestPatchWritesTx(t *testing.T) {
 	store := &fakeStore{
-		head: "hash1",
+		head: hashOf("tx1"),
 		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
 	decoder := fakes.MapDecoder{
@@ -64,19 +62,13 @@ func TestPatchWritesTx(t *testing.T) {
 			},
 		},
 	}
-	hasher := fakes.MapHasher{Values: map[string]string{
-		"tx1":     "hash1",
-		"encoded": "hash2",
-	}}
 	encoder := &fakes.Encoder{Out: []byte("encoded")}
 	patcher := &recordingPatcher{out: []byte(`{"a":2}`)}
 	clock := fakes.Clock{At: time.Unix(2, 0).UTC()}
 	idGen := fakes.IDs{ID: "01HPATCH"}
 	canonicalizer := fakes.Canonicalizer{Out: []byte(`[{"op":"replace","path":"/a","value":2}]`)}
 
-	service := NewPatchService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Hasher: hasher, Clock: clock, IDs: idGen},
-		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
+	service := NewPatchService("repo", PatchPorts{Read: store, Write: store, Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Clock: clock, IDs: idGen}, domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)
@@ -88,7 +80,7 @@ func TestPatchWritesTx(t *testing.T) {
 	if string(store.received.Tx.Patch) == "" {
 		t.Fatalf("expected patch payload")
 	}
-	if result.TxHash != "hash2" || result.TxID != "01HPATCH" {
+	if result.TxHash != hashOf("encoded") || result.TxID != "01HPATCH" {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 	if len(patcher.lastDoc) == 0 {
@@ -101,7 +93,7 @@ func TestPatchWritesTx(t *testing.T) {
 // only the newest transaction.
 func TestPatchAmendWritesSnapshot(t *testing.T) {
 	store := &fakeStore{
-		head: "hash1",
+		head: hashOf("tx1"),
 		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
 	decoder := fakes.MapDecoder{
@@ -116,19 +108,13 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 			},
 		},
 	}
-	hasher := fakes.MapHasher{Values: map[string]string{
-		"tx1":     "hash1",
-		"encoded": "hash2",
-	}}
 	encoder := &fakes.Encoder{Out: []byte("encoded")}
 	patcher := &recordingPatcher{out: []byte(`{"a":2}`)}
 	clock := fakes.Clock{At: time.Unix(2, 0).UTC()}
 	idGen := fakes.IDs{ID: "01HPATCH"}
 	canonicalizer := fakes.Canonicalizer{Out: []byte(`{"a":2}`)}
 
-	service := NewPatchService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Hasher: hasher, Clock: clock, IDs: idGen},
-		domain.StreamLayoutFlat, domain.HistoryModeAmend, Options{})
+	service := NewPatchService("repo", PatchPorts{Read: store, Write: store, Canonicalizer: canonicalizer, Encoder: encoder, Decoder: decoder, Patcher: patcher, Clock: clock, IDs: idGen}, domain.StreamLayoutFlat, domain.HistoryModeAmend, Options{})
 	result, err := service.Patch(context.Background(), "users", "doc", []byte(`[]`))
 	if err != nil {
 		t.Fatalf("Patch returned error: %v", err)
@@ -143,7 +129,7 @@ func TestPatchAmendWritesSnapshot(t *testing.T) {
 	if len(store.received.Tx.Snapshot) == 0 {
 		t.Fatalf("expected snapshot payload")
 	}
-	if result.TxHash != "hash2" || result.TxID != "01HPATCH" {
+	if result.TxHash != hashOf("encoded") || result.TxID != "01HPATCH" {
 		t.Fatalf("unexpected result: %+v", result)
 	}
 }

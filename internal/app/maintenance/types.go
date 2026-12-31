@@ -22,6 +22,22 @@ type SnapshotOptions struct {
 	DryRun bool
 }
 
+// Validate checks the options a driver took from its user: the one rule of
+// a snapshot run's options, which Snapshot applies first and a driver that
+// has work of its own before the run (the CLI's fetch) applies before it.
+//
+// Errors, in this order: ErrInvalidThreshold, itself, for a Threshold below
+// one; ErrInvalidMax, itself, for a negative Max.
+func (o SnapshotOptions) Validate() error {
+	switch {
+	case o.Threshold <= 0:
+		return ErrInvalidThreshold
+	case o.Max < 0:
+		return ErrInvalidMax
+	}
+	return nil
+}
+
 // SnapshotResult counts what SnapshotService.Snapshot did. Every processed
 // stream counts once, in exactly one of Snapshotted, Planned, Skipped and
 // Issues.

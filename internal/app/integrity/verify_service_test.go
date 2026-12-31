@@ -23,10 +23,14 @@ const testStreamPath = "documents/users/DOC_e5abfc0c05036361ef9c4c077d58c52d961c
 // them into the Store of VerifyService, so a verify over them reads stream
 // by stream. They record nothing and no call changes them: VerifyService's
 // workers may call the codecs at once (those of internal/testutil/fakes:
-// a decoder and a hasher that look bytes up in a table, and a patcher that
-// fails). Like the git adapter's, the stores stand for ports bound to the
+// a decoder that looks bytes up in a table, and a patcher that fails). Like the git adapter's, the stores stand for ports bound to the
 // repository of the service, so no call names one; the services of this
 // file are bound to "repo", which they never read.
+
+// hashOf returns the content hash of blob, the bytes of a fake tx file: the
+// tests that decode by name (fakes.MapDecoder) link their chains with the
+// hashes a release computes.
+func hashOf(blob string) string { return domain.TxHash([]byte(blob)) }
 
 // fakeLister is a chain.StreamLister with scripted streams; it never fails.
 type fakeLister struct {
@@ -47,8 +51,8 @@ type fakeStore struct {
 }
 
 // LoadStreamHead returns the scripted head.
-func (f fakeStore) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
-	return f.head, nil
+func (f fakeStore) LoadStreamHead(ctx context.Context, streamPath string) (string, int64, error) {
+	return f.head, 0, nil
 }
 
 // LoadStreamTxs returns the scripted tx files.
@@ -108,7 +112,7 @@ func (e eachStream) ScanStreams(ctx context.Context, opts ScanOptions, fn func(S
 			return ScanResult{}, err
 		}
 		data := StreamData{Path: streamPath}
-		data.HeadHash, data.HeadErr = e.store.LoadStreamHead(ctx, streamPath)
+		data.HeadHash, _, data.HeadErr = e.store.LoadStreamHead(ctx, streamPath)
 		if data.HeadErr == nil && data.HeadHash != "" {
 			data.Txs, data.TxsErr = e.store.LoadStreamTxs(ctx, streamPath)
 		}
@@ -151,17 +155,10 @@ func statePathOf(streamPath string) string {
 // TestVerifyReportsMissingHead checks that a stream without a HEAD is
 // reported as head_missing, an issue and not an error of the call.
 func TestVerifyReportsMissingHead(t *testing.T) {
-	service := NewVerifyService(
-		"repo",
-		eachStream{
-			lister: fakeLister{streams: []string{testStreamPath}},
-			store:  fakeStore{head: ""},
-		},
-		chain.Codecs{
-			Decoder: fakes.MapDecoder{},
-			Hasher:  fakes.MapHasher{},
-		},
-	)
+	service := NewVerifyService("repo", eachStream{
+		lister: fakeLister{streams: []string{testStreamPath}},
+		store:  fakeStore{head: ""},
+	}, fakes.MapDecoder{}, nil)
 
 	result, err := service.Verify(context.Background(), VerifyOptions{})
 	if err != nil {
@@ -194,32 +191,22 @@ func TestVerifyAcceptsValidChain(t *testing.T) {
 		DocID:      "doc",
 		Op:         domain.TxOpPatch,
 		Patch:      []byte(`[{"op":"replace","path":"/a","value":2}]`),
-		ParentHash: "h1",
+		ParentHash: hashOf("tx1"),
 	}
 
-	service := NewVerifyService(
-		"repo",
-		eachStream{
-			lister: fakeLister{streams: []string{testStreamPath}},
-			store: fakeStore{
-				head: "h2",
-				txs: []chain.TxBlob{
-					{Bytes: []byte("tx1")},
-					{Bytes: []byte("tx2")},
-				},
+	service := NewVerifyService("repo", eachStream{
+		lister: fakeLister{streams: []string{testStreamPath}},
+		store: fakeStore{
+			head: hashOf("tx2"),
+			txs: []chain.TxBlob{
+				{Bytes: []byte("tx1")},
+				{Bytes: []byte("tx2")},
 			},
 		},
-		chain.Codecs{
-			Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{
-				"tx1": tx1,
-				"tx2": tx2,
-			}},
-			Hasher: fakes.MapHasher{Values: map[string]string{
-				"tx1": "h1",
-				"tx2": "h2",
-			}},
-		},
-	)
+	}, fakes.MapDecoder{Txs: map[string]domain.Transaction{
+		"tx1": tx1,
+		"tx2": tx2,
+	}}, nil)
 
 	result, err := service.Verify(context.Background(), VerifyOptions{})
 	if err != nil {
@@ -249,7 +236,7 @@ func TestVerifyDetectsOrphanTxs(t *testing.T) {
 		DocID:      "doc",
 		Op:         domain.TxOpPatch,
 		Patch:      []byte(`[{"op":"replace","path":"/a","value":2}]`),
-		ParentHash: "h1",
+		ParentHash: hashOf("tx1"),
 	}
 	tx3 := domain.Transaction{
 		TxID:       "t3",
@@ -260,32 +247,21 @@ func TestVerifyDetectsOrphanTxs(t *testing.T) {
 		Snapshot:   []byte(`{"a":3}`),
 	}
 
-	service := NewVerifyService(
-		"repo",
-		eachStream{
-			lister: fakeLister{streams: []string{testStreamPath}},
-			store: fakeStore{
-				head: "h2",
-				txs: []chain.TxBlob{
-					{Bytes: []byte("tx1")},
-					{Bytes: []byte("tx2")},
-					{Bytes: []byte("tx3")},
-				},
+	service := NewVerifyService("repo", eachStream{
+		lister: fakeLister{streams: []string{testStreamPath}},
+		store: fakeStore{
+			head: hashOf("tx2"),
+			txs: []chain.TxBlob{
+				{Bytes: []byte("tx1")},
+				{Bytes: []byte("tx2")},
+				{Bytes: []byte("tx3")},
 			},
 		},
-		chain.Codecs{
-			Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{
-				"tx1": tx1,
-				"tx2": tx2,
-				"tx3": tx3,
-			}},
-			Hasher: fakes.MapHasher{Values: map[string]string{
-				"tx1": "h1",
-				"tx2": "h2",
-				"tx3": "h3",
-			}},
-		},
-	)
+	}, fakes.MapDecoder{Txs: map[string]domain.Transaction{
+		"tx1": tx1,
+		"tx2": tx2,
+		"tx3": tx3,
+	}}, nil)
 
 	result, err := service.Verify(context.Background(), VerifyOptions{})
 	if err != nil {
@@ -317,34 +293,23 @@ func TestVerifyDeepReportsPatchFailure(t *testing.T) {
 		DocID:      "doc",
 		Op:         domain.TxOpPatch,
 		Patch:      []byte(`[{"op":"replace","path":"/a","value":2}]`),
-		ParentHash: "h1",
+		ParentHash: hashOf("tx1"),
 	}
 
 	patchErr := errors.New("patch failed")
-	service := NewVerifyService(
-		"repo",
-		eachStream{
-			lister: fakeLister{streams: []string{testStreamPath}},
-			store: fakeStore{
-				head: "h2",
-				txs: []chain.TxBlob{
-					{Bytes: []byte("tx1")},
-					{Bytes: []byte("tx2")},
-				},
+	service := NewVerifyService("repo", eachStream{
+		lister: fakeLister{streams: []string{testStreamPath}},
+		store: fakeStore{
+			head: hashOf("tx2"),
+			txs: []chain.TxBlob{
+				{Bytes: []byte("tx1")},
+				{Bytes: []byte("tx2")},
 			},
 		},
-		chain.Codecs{
-			Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{
-				"tx1": tx1,
-				"tx2": tx2,
-			}},
-			Hasher: fakes.MapHasher{Values: map[string]string{
-				"tx1": "h1",
-				"tx2": "h2",
-			}},
-			Patcher: fakes.Patcher{Err: patchErr},
-		},
-	)
+	}, fakes.MapDecoder{Txs: map[string]domain.Transaction{
+		"tx1": tx1,
+		"tx2": tx2,
+	}}, fakes.Patcher{Err: patchErr})
 
 	result, err := service.Verify(context.Background(), VerifyOptions{Deep: true})
 	if err != nil {

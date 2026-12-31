@@ -40,7 +40,7 @@ func syncTestState(tb testing.TB, store *Store, collection, docID string) domain
 	if err != nil {
 		tb.Fatalf("LoadHeadTx state %s/%s: %v", collection, docID, err)
 	}
-	tx, err := txv3.Decode(blob.Bytes)
+	tx, err := txv3.Decoder{}.Decode(blob.Bytes)
 	if err != nil {
 		tb.Fatalf("decode state %s/%s: %v", collection, docID, err)
 	}

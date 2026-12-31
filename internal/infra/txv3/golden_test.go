@@ -65,7 +65,7 @@ func goldenTransactions() []goldenTx {
 func TestEncodeMatchesPinnedBytes(t *testing.T) {
 	for _, tc := range goldenTransactions() {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := Encode(tc.tx)
+			got, err := Encoder{}.Encode(tc.tx)
 			if err != nil {
 				t.Fatalf("Encode: %v", err)
 			}
@@ -90,7 +90,7 @@ func TestDecodePinnedBytes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := Decode(data)
+			got, err := Decoder{}.Decode(data)
 			if err != nil {
 				t.Fatalf("Decode: %v", err)
 			}

@@ -23,7 +23,9 @@ type benchStore struct {
 }
 
 // LoadStreamHead returns the fixed head.
-func (s *benchStore) LoadStreamHead(context.Context, string) (string, error) { return s.head, nil }
+func (s *benchStore) LoadStreamHead(context.Context, string) (string, int64, error) {
+	return s.head, 0, nil
+}
 
 // LoadHeadTx returns the state entry for a path under state/, the stream's
 // head transaction otherwise.
@@ -64,13 +66,13 @@ func BenchmarkUseCases(b *testing.B) {
 	if err != nil {
 		b.Fatalf("encode: %v", err)
 	}
-	store := &benchStore{head: realHasher.SumHex(seed), state: chain.TxBlob{Bytes: seed}, stream: chain.TxBlob{Bytes: seed}}
-	ports := Ports{Read: store, Write: store}
+	store := &benchStore{head: domain.TxHash(seed), state: chain.TxBlob{Bytes: seed}, stream: chain.TxBlob{Bytes: seed}}
+	ports := stores{Read: store, Write: store}
 	doc := []byte(`{"title":"benchmark document","n":1,"tags":["a","b","c"]}`)
 	patch := []byte(`[{"op":"replace","path":"/n","value":1}]`)
 
 	b.Run("get", func(b *testing.B) {
-		service := NewGetService("repo", ports, charPatchCodecs(), domain.StreamLayoutSharded)
+		service := NewGetService("repo", getPorts(ports.Read, charPatchCodecs()), domain.StreamLayoutSharded)
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			if _, err := service.Get(ctx, "users", "u1"); err != nil {
@@ -80,7 +82,7 @@ func BenchmarkUseCases(b *testing.B) {
 	})
 	for _, mode := range []domain.HistoryMode{domain.HistoryModeAppend, domain.HistoryModeAmend} {
 		b.Run("put/"+string(mode), func(b *testing.B) {
-			service := NewPutService("repo", ports, charPutCodecs(), domain.StreamLayoutSharded, mode, Options{})
+			service := NewPutService("repo", putPorts(ports.Write, charPutCodecs()), domain.StreamLayoutSharded, mode, Options{})
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				if _, err := service.Put(ctx, "users", "u1", doc); err != nil {
@@ -89,7 +91,7 @@ func BenchmarkUseCases(b *testing.B) {
 			}
 		})
 		b.Run("patch/"+string(mode), func(b *testing.B) {
-			service := NewPatchService("repo", ports, charPatchCodecs(), domain.StreamLayoutSharded, mode, Options{})
+			service := NewPatchService("repo", patchPorts(ports.Read, ports.Write, charPatchCodecs()), domain.StreamLayoutSharded, mode, Options{})
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				if _, err := service.Patch(ctx, "users", "u1", patch); err != nil {
@@ -99,7 +101,7 @@ func BenchmarkUseCases(b *testing.B) {
 		})
 	}
 	b.Run("delete", func(b *testing.B) {
-		service := NewDeleteService("repo", ports, charDeleteCodecs(), domain.StreamLayoutSharded, domain.HistoryModeAppend)
+		service := NewDeleteService("repo", deletePorts(ports.Read, ports.Write, charDeleteCodecs()), domain.StreamLayoutSharded, domain.HistoryModeAppend)
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			if _, err := service.Delete(ctx, "users", "u1"); err != nil {

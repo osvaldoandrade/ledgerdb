@@ -1,4 +1,4 @@
-package hash
+package domain
 
 import (
 	"bytes"
@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// TestSHA256SumHexKnownVectors pins the hasher of the hash chain: SumHex is
+// TestSHA256SumHexKnownVectors pins the hash of the hash chain: TxHash is
 // the SHA-256 of the bytes as 64 lower-case hex digits, with nothing added
 // before or after and a nil slice hashed like an empty one. The digests are
 // the published test vectors of SHA-256 (FIPS 180-4 and the usual examples)
@@ -41,35 +41,34 @@ func TestSHA256SumHexKnownVectors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := (SHA256{}).SumHex(tc.data); got != tc.want {
-				t.Fatalf("SumHex = %s, want %s", got, tc.want)
+			if got := TxHash(tc.data); got != tc.want {
+				t.Fatalf("TxHash = %s, want %s", got, tc.want)
 			}
 		})
 	}
 }
 
-// TestSHA256SumHexIsPureAndStateless pins that the hasher keeps nothing
+// TestSHA256SumHexIsPureAndStateless pins that the hash keeps nothing
 // between calls and leaves its input alone: the same bytes give the same
-// digest whatever was hashed before, from any value of the type, and the
-// input slice is unchanged afterwards. Use cases share one hasher value for a
+// digest whatever was hashed before, and the input slice is unchanged
+// afterwards. Every use case and the git adapter call the one function for a
 // whole run, so a refactor that gave it a running state (a reused hash.Hash
 // that is not reset, say) would make a digest depend on the calls before it.
 func TestSHA256SumHexIsPureAndStateless(t *testing.T) {
 	const want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" // SHA-256 of "abc"
 	data := []byte("abc")
-	var hasher SHA256
 
-	if got := hasher.SumHex(data); got != want {
+	if got := TxHash(data); got != want {
 		t.Fatalf("first call = %s, want %s", got, want)
 	}
-	_ = hasher.SumHex([]byte("something else in between"))
-	if got := hasher.SumHex(data); got != want {
+	_ = TxHash([]byte("something else in between"))
+	if got := TxHash(data); got != want {
 		t.Fatalf("second call = %s, want %s", got, want)
 	}
-	if got := (SHA256{}).SumHex(data); got != want {
-		t.Fatalf("another value = %s, want %s", got, want)
+	if got := TxHash(data); got != want {
+		t.Fatalf("another call = %s, want %s", got, want)
 	}
 	if string(data) != "abc" {
-		t.Fatalf("SumHex changed its input to %q", data)
+		t.Fatalf("TxHash changed its input to %q", data)
 	}
 }

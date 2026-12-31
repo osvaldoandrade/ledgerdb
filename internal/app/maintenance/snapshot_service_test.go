@@ -49,11 +49,11 @@ type fakeSnapshotStore struct {
 }
 
 // LoadStreamHead returns head, or headErr when it is set.
-func (f *fakeSnapshotStore) LoadStreamHead(ctx context.Context, streamPath string) (string, error) {
+func (f *fakeSnapshotStore) LoadStreamHead(ctx context.Context, streamPath string) (string, int64, error) {
 	if f.headErr != nil {
-		return "", f.headErr
+		return "", 0, f.headErr
 	}
-	return f.head, nil
+	return f.head, 0, nil
 }
 
 // LoadStreamTxs returns blobs, or blobErr when it is set.
@@ -81,17 +81,24 @@ func (f *fakeSnapshotStore) PutTx(ctx context.Context, write chain.TxWrite) (cha
 	return chain.PutResult{}, nil
 }
 
-// fakeCodecs returns the codecs of a service that a test stops before any
-// stream is read: every member a zero fake.
-func fakeCodecs() chain.Codecs {
-	return chain.Codecs{Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Patcher: fakes.Patcher{}, Hasher: fakes.MapHasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}}
+// fakePorts returns the ports of a service that a test stops before any
+// of them is called but the lister: empty stores and fake codecs, over
+// streams.
+func fakePorts(streams chain.StreamLister) SnapshotPorts {
+	return SnapshotPorts{Streams: streams, Read: &fakeSnapshotStore{}, Write: &fakeSnapshotStore{},
+		Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Patcher: fakes.Patcher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}}
 }
+
+// hashOf returns the content hash of blob, the bytes of a fake tx file: the
+// tests that decode by name (fakes.MapDecoder) link their chains with the
+// hashes a release computes.
+func hashOf(blob string) string { return domain.TxHash([]byte(blob)) }
 
 // TestSnapshotInvalidThreshold checks that a threshold of zero is refused
 // with ErrInvalidThreshold: every read replays at least the head, so such a
 // threshold would snapshot every stream again on every run.
 func TestSnapshotInvalidThreshold(t *testing.T) {
-	service := NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{}, Read: &fakeSnapshotStore{}, Write: &fakeSnapshotStore{}}, fakeCodecs(), domain.HistoryModeAppend)
+	service := NewSnapshotService("repo", fakePorts(fakeStreamLister{}), domain.HistoryModeAppend)
 	_, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 0})
 	if !errors.Is(err, ErrInvalidThreshold) {
 		t.Fatalf("expected ErrInvalidThreshold, got %v", err)
@@ -101,7 +108,7 @@ func TestSnapshotInvalidThreshold(t *testing.T) {
 // TestSnapshotInvalidMax checks that a negative Max is refused with
 // ErrInvalidMax; zero means no limit.
 func TestSnapshotInvalidMax(t *testing.T) {
-	service := NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{}, Read: &fakeSnapshotStore{}, Write: &fakeSnapshotStore{}}, fakeCodecs(), domain.HistoryModeAppend)
+	service := NewSnapshotService("repo", fakePorts(fakeStreamLister{}), domain.HistoryModeAppend)
 	_, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, Max: -1})
 	if !errors.Is(err, ErrInvalidMax) {
 		t.Fatalf("expected ErrInvalidMax, got %v", err)
@@ -113,7 +120,7 @@ func TestSnapshotInvalidMax(t *testing.T) {
 // the head as its parent, the head's schema version and the generated id.
 func TestSnapshotCreatesMergeTx(t *testing.T) {
 	store := &fakeSnapshotStore{
-		head: "h2",
+		head: hashOf("tx2"),
 		blobs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
@@ -135,31 +142,13 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 			DocID:         "doc1",
 			Op:            domain.TxOpPatch,
 			Patch:         []byte(`[{"op":"replace","path":"/a","value":2}]`),
-			ParentHash:    "h1",
+			ParentHash:    hashOf("tx1"),
 			SchemaVersion: "v1",
 		},
 	}}
-	hasher := fakes.MapHasher{Values: map[string]string{
-		"tx1":     "h1",
-		"tx2":     "h2",
-		"encoded": "h3",
-	}}
 	encoder := &fakes.Encoder{Out: []byte("encoded")}
 
-	service := NewSnapshotService(
-		"repo",
-		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
-			Encoder:       encoder,
-			Decoder:       decoder,
-			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
-			Hasher:        hasher,
-			Clock:         fakes.Clock{At: time.Unix(0, 123)},
-			IDs:           fakes.IDs{ID: "01HSNAP"},
-		},
-		domain.HistoryModeAppend,
-	)
+	service := NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store, Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)}, Encoder: encoder, Decoder: decoder, Patcher: fakes.Patcher{Out: []byte(`{"a":2}`)}, Clock: fakes.Clock{At: time.Unix(0, 123)}, IDs: fakes.IDs{ID: "01HSNAP"}}, domain.HistoryModeAppend)
 
 	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1})
 	if err != nil {
@@ -174,7 +163,7 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 	if store.write.Tx.Op != domain.TxOpMerge {
 		t.Fatalf("expected merge op, got %v", store.write.Tx.Op)
 	}
-	if store.write.Tx.ParentHash != "h2" {
+	if store.write.Tx.ParentHash != hashOf("tx2") {
 		t.Fatalf("expected parent hash h2, got %s", store.write.Tx.ParentHash)
 	}
 	if store.write.Tx.SchemaVersion != "v1" {
@@ -189,7 +178,7 @@ func TestSnapshotCreatesMergeTx(t *testing.T) {
 // more transactions than the threshold is counted as skipped.
 func TestSnapshotSkipsShortChain(t *testing.T) {
 	store := &fakeSnapshotStore{
-		head: "h1",
+		head: hashOf("tx1"),
 		blobs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 		},
@@ -204,24 +193,8 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 			Snapshot:   []byte(`{"a":1}`),
 		},
 	}}
-	hasher := fakes.MapHasher{Values: map[string]string{
-		"tx1": "h1",
-	}}
 
-	service := NewSnapshotService(
-		"repo",
-		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":1}`)},
-			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
-			Decoder:       decoder,
-			Patcher:       fakes.Patcher{},
-			Hasher:        hasher,
-			Clock:         fakes.Clock{At: time.Unix(0, 123)},
-			IDs:           fakes.IDs{ID: "01HSNAP"},
-		},
-		domain.HistoryModeAppend,
-	)
+	service := NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store, Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":1}`)}, Encoder: &fakes.Encoder{Out: []byte("encoded")}, Decoder: decoder, Patcher: fakes.Patcher{}, Clock: fakes.Clock{At: time.Unix(0, 123)}, IDs: fakes.IDs{ID: "01HSNAP"}}, domain.HistoryModeAppend)
 
 	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 2})
 	if err != nil {
@@ -236,7 +209,7 @@ func TestSnapshotSkipsShortChain(t *testing.T) {
 // document is skipped, however long it is: there is no document to carry.
 func TestSnapshotSkipsDeletedHead(t *testing.T) {
 	store := &fakeSnapshotStore{
-		head: "h2",
+		head: hashOf("tx2"),
 		blobs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
@@ -257,28 +230,11 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 			Collection: "users",
 			DocID:      "doc1",
 			Op:         domain.TxOpDelete,
-			ParentHash: "h1",
+			ParentHash: hashOf("tx1"),
 		},
-	}}
-	hasher := fakes.MapHasher{Values: map[string]string{
-		"tx1": "h1",
-		"tx2": "h2",
 	}}
 
-	service := NewSnapshotService(
-		"repo",
-		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: fakes.Canonicalizer{},
-			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
-			Decoder:       decoder,
-			Patcher:       fakes.Patcher{},
-			Hasher:        hasher,
-			Clock:         fakes.Clock{At: time.Unix(0, 123)},
-			IDs:           fakes.IDs{ID: "01HSNAP"},
-		},
-		domain.HistoryModeAppend,
-	)
+	service := NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store, Canonicalizer: fakes.Canonicalizer{}, Encoder: &fakes.Encoder{Out: []byte("encoded")}, Decoder: decoder, Patcher: fakes.Patcher{}, Clock: fakes.Clock{At: time.Unix(0, 123)}, IDs: fakes.IDs{ID: "01HSNAP"}}, domain.HistoryModeAppend)
 
 	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1})
 	if err != nil {
@@ -293,7 +249,7 @@ func TestSnapshotSkipsDeletedHead(t *testing.T) {
 // would write as planned and writes nothing.
 func TestSnapshotDryRunPlansOnly(t *testing.T) {
 	store := &fakeSnapshotStore{
-		head: "h2",
+		head: hashOf("tx2"),
 		blobs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
@@ -315,29 +271,11 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 			DocID:      "doc1",
 			Op:         domain.TxOpPatch,
 			Patch:      []byte(`[{"op":"replace","path":"/a","value":2}]`),
-			ParentHash: "h1",
+			ParentHash: hashOf("tx1"),
 		},
-	}}
-	hasher := fakes.MapHasher{Values: map[string]string{
-		"tx1":     "h1",
-		"tx2":     "h2",
-		"encoded": "h3",
 	}}
 
-	service := NewSnapshotService(
-		"repo",
-		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
-			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
-			Decoder:       decoder,
-			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
-			Hasher:        hasher,
-			Clock:         fakes.Clock{At: time.Unix(0, 123)},
-			IDs:           fakes.IDs{ID: "01HSNAP"},
-		},
-		domain.HistoryModeAppend,
-	)
+	service := NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store, Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)}, Encoder: &fakes.Encoder{Out: []byte("encoded")}, Decoder: decoder, Patcher: fakes.Patcher{Out: []byte(`{"a":2}`)}, Clock: fakes.Clock{At: time.Unix(0, 123)}, IDs: fakes.IDs{ID: "01HSNAP"}}, domain.HistoryModeAppend)
 
 	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, DryRun: true})
 	if err != nil {
@@ -356,7 +294,7 @@ func TestSnapshotDryRunPlansOnly(t *testing.T) {
 // reported as truncated.
 func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 	store := &fakeSnapshotStore{
-		head: "h2",
+		head: hashOf("tx2"),
 		blobs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
@@ -378,29 +316,11 @@ func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 			DocID:      "doc1",
 			Op:         domain.TxOpPatch,
 			Patch:      []byte(`[{"op":"replace","path":"/a","value":2}]`),
-			ParentHash: "h1",
+			ParentHash: hashOf("tx1"),
 		},
-	}}
-	hasher := fakes.MapHasher{Values: map[string]string{
-		"tx1":     "h1",
-		"tx2":     "h2",
-		"encoded": "h3",
 	}}
 
-	service := NewSnapshotService(
-		"repo",
-		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream, testStream + "_2"}}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)},
-			Encoder:       &fakes.Encoder{Out: []byte("encoded")},
-			Decoder:       decoder,
-			Patcher:       fakes.Patcher{Out: []byte(`{"a":2}`)},
-			Hasher:        hasher,
-			Clock:         fakes.Clock{At: time.Unix(0, 123)},
-			IDs:           fakes.IDs{ID: "01HSNAP"},
-		},
-		domain.HistoryModeAppend,
-	)
+	service := NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream, testStream + "_2"}}, Read: store, Write: store, Canonicalizer: fakes.Canonicalizer{Out: []byte(`{"a":2}`)}, Encoder: &fakes.Encoder{Out: []byte("encoded")}, Decoder: decoder, Patcher: fakes.Patcher{Out: []byte(`{"a":2}`)}, Clock: fakes.Clock{At: time.Unix(0, 123)}, IDs: fakes.IDs{ID: "01HSNAP"}}, domain.HistoryModeAppend)
 
 	result, err := service.Snapshot(context.Background(), SnapshotOptions{Threshold: 1, Max: 1})
 	if err != nil {
@@ -408,5 +328,27 @@ func TestSnapshotMaxLimitsProcessing(t *testing.T) {
 	}
 	if result.Processed != 1 || result.Snapshotted != 1 || result.Truncated != true || result.Skipped != 0 || len(result.Issues) != 0 {
 		t.Fatalf("unexpected result: %+v", result)
+	}
+}
+
+// TestSnapshotOptionsValidate checks the one rule of a snapshot run's
+// options, which the service applies first and the CLI before its fetch: a
+// threshold below one is ErrInvalidThreshold, then a negative maximum is
+// ErrInvalidMax, each itself; zero is no maximum.
+func TestSnapshotOptionsValidate(t *testing.T) {
+	for _, tc := range []struct {
+		opts SnapshotOptions
+		want error
+	}{
+		{SnapshotOptions{Threshold: 1}, nil},
+		{SnapshotOptions{Threshold: 50, Max: 3, DryRun: true}, nil},
+		{SnapshotOptions{Threshold: 0}, ErrInvalidThreshold},
+		{SnapshotOptions{Threshold: -1, Max: 4}, ErrInvalidThreshold},
+		{SnapshotOptions{Threshold: 0, Max: -1}, ErrInvalidThreshold},
+		{SnapshotOptions{Threshold: 1, Max: -1}, ErrInvalidMax},
+	} {
+		if err := tc.opts.Validate(); err != tc.want {
+			t.Errorf("%+v: Validate = %v, want %v", tc.opts, err, tc.want)
+		}
 	}
 }

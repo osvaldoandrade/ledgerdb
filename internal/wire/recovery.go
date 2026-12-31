@@ -37,7 +37,7 @@ func (p *Process) BackupService(cfg cli.Config) cli.Backuper {
 func (p *Process) RestoreService(cfg cli.Config) cli.Restorer {
 	options := storeOptions(cfg)
 	verify := func(ctx context.Context, repoPath string, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error) {
-		return integrityapp.NewVerifyService(repoPath, p.Git.NewStore(repoPath, options), p.Codecs).Verify(ctx, opts)
+		return integrityapp.NewVerifyService(repoPath, p.Git.NewStore(repoPath, options), p.Codecs.Decoder, p.Codecs.Patcher).Verify(ctx, opts)
 	}
 	return drapp.NewRestoreService(drapp.RestorePorts{
 		Restorer: p.Git,
@@ -52,5 +52,5 @@ func (p *Process) RestoreService(cfg cli.Config) cli.Restorer {
 // and records the plan; the codecs of the process decode and link them.
 func (p *Process) TruncateService(cfg cli.Config) cli.Truncater {
 	store := p.repo(cfg).Store
-	return truncateapp.NewService(cfg.RepoPath, truncateapp.Ports{Streams: store, Read: store, Executor: store}, p.Codecs)
+	return truncateapp.NewService(cfg.RepoPath, truncateapp.Ports{Streams: store, Read: store, Executor: store}, p.Codecs.Decoder)
 }

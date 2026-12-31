@@ -84,7 +84,7 @@ func TestStatusReportsApplyAndPending(t *testing.T) {
 	writeMigration(t, filepath.Join(repo, "migrations"), "0002_orders.json", `{"collection":"orders","schema":{"type":"object"}}`)
 
 	manifest := &fakeManifest{manifest: domain.Manifest{AppliedMigrations: []string{"0001_users"}}}
-	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: &fakeApplier{}, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Status(context.Background())
 	if err != nil {
@@ -109,7 +109,7 @@ func TestApplyRunsInOrderAndUpdatesManifest(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{})
 	if err != nil {
@@ -141,7 +141,7 @@ func TestApplyIdempotent(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{manifest: domain.Manifest{AppliedMigrations: []string{"0001_users"}}}
-	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{})
 	if err != nil {
@@ -163,7 +163,7 @@ func TestApplyDryRunDoesNotMutate(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{DryRun: true})
 	if err != nil {
@@ -190,7 +190,7 @@ func TestApplyTargetTruncates(t *testing.T) {
 
 	applier := &fakeApplier{}
 	manifest := &fakeManifest{}
-	svc := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Apply(context.Background(), migrate.ApplyOptions{Target: 2})
 	if err != nil {
@@ -210,7 +210,7 @@ func TestApplyRejectsUnknownTarget(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "0001_a.json", `{"collection":"a","schema":{"type":"object"}}`)
 
-	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
 	_, err := svc.Apply(context.Background(), migrate.ApplyOptions{Target: 99})
 	if !errors.Is(err, migrate.ErrTargetNotFound) {
 		t.Fatalf("expected migrate.ErrTargetNotFound, got %v", err)
@@ -224,7 +224,7 @@ func TestDiscoverRejectsInvalidFilenames(t *testing.T) {
 	repo := t.TempDir()
 	writeMigration(t, filepath.Join(repo, "migrations"), "bogus.json", `{}`)
 
-	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
 	_, err := svc.Status(context.Background())
 	if !errors.Is(err, migrate.ErrInvalidMigrationName) {
 		t.Fatalf("expected migrate.ErrInvalidMigrationName, got %v", err)
@@ -235,7 +235,7 @@ func TestDiscoverRejectsInvalidFilenames(t *testing.T) {
 // migrations/ has nothing applied and nothing pending, rather than an error.
 func TestStatusOnMissingMigrationsDir(t *testing.T) {
 	repo := t.TempDir()
-	svc := migrate.NewService(repo, migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
+	svc := migrate.NewService(migrate.Ports{Applier: &fakeApplier{}, Manifest: &fakeManifest{}, Files: filesystem.MigrationFiles{RepoPath: repo}})
 
 	res, err := svc.Status(context.Background())
 	if err != nil {
@@ -265,7 +265,7 @@ func TestApplyKeepsWhatAnotherProcessWroteToTheManifest(t *testing.T) {
 			manifest.manifest.AppliedMigrations = []string{"0009_other"}
 		}
 	}
-	result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{Target: 2})
+	result, err := migrate.NewService(migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{Target: 2})
 	if err != nil || !reflect.DeepEqual(result, migrate.ApplyResult{Applied: []string{"0001_a", "0002_b"}}) {
 		t.Fatalf("Apply = %+v, %v", result, err)
 	}
@@ -288,7 +288,7 @@ func TestApplyRecordsAMigrationOnce(t *testing.T) {
 	repo := charRepo(t, map[string]string{"0001_a.json": charMigration("a")})
 	manifest := &charManifest{}
 	applier := &charApplier{before: func(int) { manifest.manifest.AppliedMigrations = []string{"0001_a"} }}
-	result, err := migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
+	result, err := migrate.NewService(migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 	if err != nil || !reflect.DeepEqual(result, migrate.ApplyResult{Applied: []string{"0001_a"}}) || len(manifest.writes) != 0 ||
 		!reflect.DeepEqual(manifest.manifest.AppliedMigrations, []string{"0001_a"}) {
 		t.Fatalf("Apply of a migration recorded meanwhile = %+v, %v, with %d write(s) and the manifest %v; want it applied and listed once",
@@ -298,7 +298,7 @@ func TestApplyRecordsAMigrationOnce(t *testing.T) {
 	gone := errors.New("read manifest: gone")
 	manifest = &charManifest{}
 	applier = &charApplier{before: func(int) { manifest.loadErr = gone }}
-	result, err = migrate.NewService(repo, migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
+	result, err = migrate.NewService(migrate.Ports{Applier: applier, Manifest: manifest, Files: filesystem.MigrationFiles{RepoPath: repo}}).Apply(context.Background(), migrate.ApplyOptions{})
 	if !errors.Is(err, gone) || err.Error() != "persist manifest after 0001_a: read manifest: gone" ||
 		!reflect.DeepEqual(result, migrate.ApplyResult{Applied: []string{"0001_a"}}) || len(manifest.writes) != 0 {
 		t.Fatalf("Apply with a manifest that cannot be read again = %+v, %v, with %d write(s)", result, err, len(manifest.writes))

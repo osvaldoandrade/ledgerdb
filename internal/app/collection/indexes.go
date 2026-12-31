@@ -18,10 +18,11 @@ import (
 // is decoded by DecodeIndexesJSON; any other text is split at its commas,
 // each part trimmed and blank ones dropped, into single-field specs named
 // after their field, an empty (not nil) list when every part is blank.
-// Nothing is normalized beyond that: NormalizeIndexSpecs does it. A JSON
-// object that is not wrapped in an array does not start with "[", so it is
-// cut at its commas like the legacy form instead of being refused.
-// Errors: those of DecodeIndexesJSON; the legacy form never fails.
+// Nothing is normalized beyond that: NormalizeIndexSpecs does it.
+// Errors: those of DecodeIndexesJSON; errBareObject for text that starts
+// with "{": a spec that is not wrapped in an array, which the legacy form
+// would cut at its commas into field names nobody meant. The rest of the
+// legacy form never fails.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(value).
@@ -30,8 +31,11 @@ func ParseIndexSpecs(value string) ([]domain.IndexSpec, error) {
 	if value == "" {
 		return nil, nil
 	}
-	if value[0] == '[' {
+	switch value[0] {
+	case '[':
 		return DecodeIndexesJSON([]byte(value))
+	case '{':
+		return nil, errBareObject
 	}
 	parts := strings.Split(value, ",")
 	specs := make([]domain.IndexSpec, 0, len(parts))
@@ -42,6 +46,10 @@ func ParseIndexSpecs(value string) ([]domain.IndexSpec, error) {
 	}
 	return specs, nil
 }
+
+// errBareObject refuses an index spec written as a JSON object outside an
+// array. No sentinel matches it, like the other errors of the parsers.
+var errBareObject = errors.New("decode indexes: expected a JSON array, got an object")
 
 // DecodeIndexesJSON parses a JSON array of index specs. Each element may
 // be a bare string (single-column index named after the field) or an

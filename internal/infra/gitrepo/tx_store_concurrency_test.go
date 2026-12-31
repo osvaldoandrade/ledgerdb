@@ -11,7 +11,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
@@ -292,7 +291,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 							// in addition to domain.ErrHeadChanged; the
 							// telemetry hook has already counted the retry.
 							ownErrors.Add(1)
-							if h, lerr := store.LoadStreamHead(ctx, streamPath); lerr == nil && h != "" {
+							if h, _, lerr := store.LoadStreamHead(ctx, streamPath); lerr == nil && h != "" {
 								currentParent = h
 							}
 							continue
@@ -342,7 +341,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 						res, err := store.PutTx(ctx, write)
 						if err != nil {
 							hotErrors.Add(1)
-							if h, lerr := store.LoadStreamHead(ctx, hotStreamPath); lerr == nil && h != "" {
+							if h, _, lerr := store.LoadStreamHead(ctx, hotStreamPath); lerr == nil && h != "" {
 								currentHot.Store(h)
 							}
 							continue
@@ -398,7 +397,7 @@ func TestCASRetryDistribution_Ramp(t *testing.T) {
 			for i, acked := range ownAcked {
 				rampStreamHolds(t, stored, ownStreams[i], ownParents[i], acked)
 				last := append([]string{ownParents[i]}, acked...)[len(acked)]
-				if head, err := stored.LoadStreamHead(ctx, ownStreams[i]); err != nil || head != last {
+				if head, _, err := stored.LoadStreamHead(ctx, ownStreams[i]); err != nil || head != last {
 					t.Fatalf("head of %s = %q (%v), want its last acknowledged write %q", ownStreams[i], head, err, last)
 				}
 			}
@@ -476,7 +475,7 @@ func BenchmarkCASContention(b *testing.B) {
 			res, err := store.PutTx(ctx, write)
 			if err != nil {
 				if errors.Is(err, domain.ErrHeadChanged) {
-					if newHead, lerr := store.LoadStreamHead(ctx, streamPath); lerr == nil {
+					if newHead, _, lerr := store.LoadStreamHead(ctx, streamPath); lerr == nil {
 						currentHead.Store(newHead)
 					}
 					continue
@@ -507,7 +506,7 @@ func rampStreamHolds(t *testing.T, store *Store, streamPath, seed string, acked 
 	}
 	stored := make(map[string]bool, len(blobs))
 	for _, blob := range blobs {
-		stored[hash.SHA256{}.SumHex(blob.Bytes)] = true
+		stored[domain.TxHash(blob.Bytes)] = true
 	}
 	for _, want := range append([]string{seed}, acked...) {
 		if !stored[want] {
@@ -536,7 +535,7 @@ func encodeTxWrite(streamPath string, tx domain.Transaction) (chain.TxWrite, err
 	if err != nil {
 		return chain.TxWrite{}, fmt.Errorf("encode %s: %w", tx.TxID, err)
 	}
-	return chain.TxWrite{StreamPath: streamPath, TxBytes: txBytes, TxHash: hash.SHA256{}.SumHex(txBytes), Tx: tx}, nil
+	return chain.TxWrite{StreamPath: streamPath, TxBytes: txBytes, TxHash: domain.TxHash(txBytes), Tx: tx}, nil
 }
 
 // buildTxWrite is encodeTxWrite for the goroutine of a test: it fails the

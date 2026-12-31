@@ -334,3 +334,27 @@ func TestDuePolicyMatchesServeOnRandomPeriods(t *testing.T) {
 		}
 	}
 }
+
+// TestDuePolicyBackoffSequence pins the wait after each failed run in a
+// row: one minute, doubled by every further failure and capped at one hour,
+// whatever the number of failures (a count that keeps growing must not
+// overflow the doubling), and the instant before which no run is attempted.
+func TestDuePolicyBackoffSequence(t *testing.T) {
+	clock := &fakes.Clock{At: dueStart}
+	p := DuePolicy{Enabled: true, Threshold: 1, Clock: clock}
+	m := time.Minute
+	want := []time.Duration{m, 2 * m, 4 * m, 8 * m, 16 * m, 32 * m, 60 * m, 60 * m, 60 * m}
+	for i := 0; i < 200; i++ {
+		wait := p.Ran(RunResult{}, errDueRun)
+		wantWait := 60 * m
+		if i < len(want) {
+			wantWait = want[i]
+		}
+		if wait != wantWait || p.Failures != i+1 || !p.NotBefore.Equal(dueStart.Add(wantWait)) {
+			t.Fatalf("failure %d: wait %v until %v, want %v until %v", i+1, wait, p.NotBefore, wantWait, dueStart.Add(wantWait))
+		}
+	}
+	if wait := p.Ran(RunResult{}, nil); wait != 0 || p.Failures != 0 || !p.NotBefore.IsZero() {
+		t.Fatalf("a clean run left wait %v, %d failures, not before %v", wait, p.Failures, p.NotBefore)
+	}
+}

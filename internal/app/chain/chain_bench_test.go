@@ -36,7 +36,7 @@ func BenchmarkRehydrate(b *testing.B) {
 			var visits, replayed int
 			for i := 0; i < b.N; i++ {
 				src := sourceFor(s)
-				entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+				entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 				if err != nil {
 					b.Fatalf("Load: %v", err)
 				}

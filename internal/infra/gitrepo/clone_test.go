@@ -32,7 +32,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	ctx := context.Background()
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
-	wantHead, err := NewStore(src).LoadStreamHead(ctx, domain.StreamPath(domain.StreamLayoutSharded, "users", "u1"))
+	wantHead, _, err := NewStore(src).LoadStreamHead(ctx, domain.StreamPath(domain.StreamLayoutSharded, "users", "u1"))
 	if err != nil || wantHead == "" {
 		t.Fatalf("source head: %q, %v", wantHead, err)
 	}
@@ -57,7 +57,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
-	gotHead, err := NewStore(dst).LoadStreamHead(ctx, domain.StreamPath(manifest.StreamLayout, "users", "u1"))
+	gotHead, _, err := NewStore(dst).LoadStreamHead(ctx, domain.StreamPath(manifest.StreamLayout, "users", "u1"))
 	if err != nil {
 		t.Fatalf("LoadStreamHead on clone: %v", err)
 	}
@@ -215,7 +215,7 @@ func TestCloneResolvesRelativeTarget(t *testing.T) {
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
-	wantHead, err := NewStore(src).LoadStreamHead(ctx, stream)
+	wantHead, _, err := NewStore(src).LoadStreamHead(ctx, stream)
 	if err != nil || wantHead == "" {
 		t.Fatalf("source head: %q, %v", wantHead, err)
 	}
@@ -233,7 +233,7 @@ func TestCloneResolvesRelativeTarget(t *testing.T) {
 		if file, err := ReadManifestFile(dst); err != nil || !file.Exists || file.Manifest.Name != tc.dir {
 			t.Fatalf("db.yaml of the clone into %q = %+v, %v; want one named %q in %s", tc.target, file, err, tc.dir, dst)
 		}
-		if got, err := NewStore(dst).LoadStreamHead(ctx, stream); err != nil || got != wantHead {
+		if got, _, err := NewStore(dst).LoadStreamHead(ctx, stream); err != nil || got != wantHead {
 			t.Fatalf("head read in %s = %q, %v; want %q", dst, got, err, wantHead)
 		}
 		if bundleTestHandleOpen(t, tc.target) {
@@ -436,7 +436,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 
 			if tc.docHead {
 				streamPath := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
-				wantHead, err := rt.NewStore(src, StoreOptions{}).LoadStreamHead(ctx, streamPath)
+				wantHead, _, err := rt.NewStore(src, StoreOptions{}).LoadStreamHead(ctx, streamPath)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -444,7 +444,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 				if err != nil || manifest.StreamLayout != domain.StreamLayoutSharded {
 					t.Fatalf("manifest %+v, %v", manifest, err)
 				}
-				gotHead, err := rt.NewStore(got, StoreOptions{}).LoadStreamHead(ctx, streamPath)
+				gotHead, _, err := rt.NewStore(got, StoreOptions{}).LoadStreamHead(ctx, streamPath)
 				if err != nil || gotHead != wantHead {
 					t.Fatalf("document head %q (%v), want %q", gotHead, err, wantHead)
 				}

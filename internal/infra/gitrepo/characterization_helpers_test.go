@@ -42,7 +42,6 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -104,19 +103,18 @@ func newCharWriter(t *testing.T, rt *Runtime, layout domain.StreamLayout, mode d
 	clock, ids := &fakes.Clock{}, &fakes.IDs{}
 	codecs := chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{},
-		Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: clock, IDs: ids,
+		Patcher: jsonpatch.Patcher{}, Clock: clock, IDs: ids,
 	}
-	ports := doc.Ports{Read: store, Write: store}
 	return &charWriter{
 		ctx:      ctx,
 		store:    store,
 		repo:     repo,
 		clock:    clock,
 		ids:      ids,
-		put:      doc.NewPutService(repo, ports, codecs, layout, mode, doc.Options{}),
-		patch:    doc.NewPatchService(repo, ports, codecs, layout, mode, doc.Options{}),
-		delete:   doc.NewDeleteService(repo, ports, codecs, layout, mode),
-		snapshot: maintenanceapp.NewSnapshotService(repo, maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}, codecs, mode),
+		put:      doc.NewPutService(repo, doc.PutPorts{Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode, doc.Options{}),
+		patch:    doc.NewPatchService(repo, doc.PatchPorts{Read: store, Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode, doc.Options{}),
+		delete:   doc.NewDeleteService(repo, doc.DeletePorts{Read: store, Write: store, Decoder: codecs.Decoder, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode),
+		snapshot: maintenanceapp.NewSnapshotService(repo, maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, mode),
 	}
 }
 
@@ -514,7 +512,7 @@ func charPut(t *testing.T, store *Store, id string, timestamp int64) string {
 	t.Helper()
 	ctx := context.Background()
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", id)
-	head, err := store.LoadStreamHead(ctx, stream)
+	head, _, err := store.LoadStreamHead(ctx, stream)
 	if err != nil {
 		t.Fatalf("LoadStreamHead(%s): %v", id, err)
 	}
@@ -536,7 +534,7 @@ func charPut(t *testing.T, store *Store, id string, timestamp int64) string {
 // Time: O(r) | Space: O(r), where r is the cost of one LoadStreamHead.
 func charHead(t *testing.T, store *Store, id string) string {
 	t.Helper()
-	head, err := store.LoadStreamHead(context.Background(), domain.StreamPath(domain.StreamLayoutSharded, "users", id))
+	head, _, err := store.LoadStreamHead(context.Background(), domain.StreamPath(domain.StreamLayoutSharded, "users", id))
 	if err != nil {
 		t.Fatalf("LoadStreamHead(%s): %v", id, err)
 	}

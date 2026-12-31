@@ -89,15 +89,36 @@ func isIO(imp string) bool {
 // forbiddenCalls are the functions of the standard library that do I/O
 // although their package does not count as an I/O package, because the rest
 // of it is pure and the inner rings use it: resolving a path against the
-// working directory, listing directories, and reading the wall clock. The
-// domain and the use cases may name none of them, called or not; the clock
-// comes from their Clock ports, and a repository path from the driver, which
-// resolved it once. The table maps an import path to the names refused in it.
-// Read-only.
+// working directory, listing directories, reading the wall clock, and
+// waiting on it. The domain and the use cases may name none of them, called
+// or not; the clock comes from their Clock port, a wait from their Sleeper
+// port (internal/app/chain), and a repository path from the driver, which
+// resolved it once. The table maps an import path to the names refused in
+// it. Read-only.
 var forbiddenCalls = map[string][]string{
 	"path/filepath": {"Abs", "Glob", "Walk", "WalkDir"},
-	"time":          {"Now", "Since", "Until"},
+	"time":          {"Now", "Since", "Until", "Sleep", "After", "AfterFunc", "Tick", "NewTimer", "NewTicker"},
 }
+
+// randomPackages are the packages a random number is drawn from (math/rand
+// and math/rand/v2; crypto/rand is an I/O package). The domain and the use
+// cases import none of them: what they draw, they draw through their
+// Sleeper port. Read-only.
+var randomPackages = []string{"math/rand"}
+
+// timerFiles are the files of the inner rings that may wait on a timer and
+// draw from a random source all the same, by name, each with the reason: a
+// timer is the right tool there, and nothing else of the ring may hold one.
+// The paths are relative to the module, slash-separated. Read-only.
+var timerFiles = map[string]string{
+	"internal/app/chain/sleeper.go": "chain.Timer is the Sleeper of a process, the one implementation of the port: " +
+		"a timer and a random source reach nothing outside the process, so no adapter would vary it, " +
+		"and a loop a driver builds as a literal (index.WatchLoop) waits on it when it is handed no Sleeper",
+}
+
+// timers are the names of forbiddenCalls that timerFiles allows: those that
+// wait. Read-only.
+var timers = []string{"Sleep", "After", "AfterFunc", "Tick", "NewTimer", "NewTicker"}
 
 // selectorViolation returns why a file of a package in ring from may not
 // name sel of the package imported as imp (the selector imp.sel), or "" when
@@ -107,7 +128,27 @@ var forbiddenCalls = map[string][]string{
 // forbiddenCalls.
 func selectorViolation(from ring, imp, sel string) string {
 	if (from == domain || from == usecase) && slices.Contains(forbiddenCalls[imp], sel) {
-		return "the domain and the use cases resolve no path, list no directory and read no clock but through a port"
+		return "the domain and the use cases resolve no path, list no directory, read no clock and wait on no timer but through a port"
+	}
+	return ""
+}
+
+// timerViolation returns why the file at path (relative to the module,
+// slash-separated) of a package in ring from may not import imp, a package
+// of randomPackages, or name sel of imp, a function that waits, or "" when
+// it may: the rule of selectorViolation and of the random sources, with the
+// files of timerFiles allowed both. sel is "" for the import itself.
+//
+// Time: O(n) | Space: O(1), where n is the length of the tables above.
+func timerViolation(from ring, path, imp, sel string) string {
+	if from != domain && from != usecase || timerFiles[path] != "" {
+		return ""
+	}
+	switch {
+	case sel == "" && hasPrefixIn(imp, randomPackages):
+		return "the domain and the use cases draw no random number but through a port (chain.Sleeper)"
+	case imp == "time" && slices.Contains(timers, sel):
+		return selectorViolation(from, imp, sel)
 	}
 	return ""
 }
@@ -415,8 +456,10 @@ func TestImportsPointInwards(t *testing.T) {
 // production files of the domain and the use cases and fails on each one
 // that names a function of forbiddenCalls (selectorViolation): a package
 // that is not an I/O package still has functions that resolve a path
-// against the working directory or read the clock, which the import rule
-// cannot see. A selector names such a function when its left side is the
+// against the working directory, read the clock or wait on it, which the
+// import rule cannot see. It fails too on each import of a random source
+// (timerViolation); the files of timerFiles alone may wait on a timer and
+// draw. A selector names such a function when its left side is the
 // name the file gives the import and nothing in the file redeclares that
 // name. A dot import of a package of forbiddenCalls is refused too, since
 // its functions would then be named without a selector.
@@ -437,6 +480,9 @@ func TestInnerRingsCallNoHiddenIO(t *testing.T) {
 			imp, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
 				t.Fatalf("%s: import %s: %v", f.path, spec.Path.Value, err)
+			}
+			if why := timerViolation(from, filepath.ToSlash(f.path), imp, ""); why != "" {
+				problems = append(problems, fset.Position(spec.Pos()).String()+": import of "+imp+": "+why)
 			}
 			if _, risky := forbiddenCalls[imp]; !risky {
 				continue
@@ -460,8 +506,13 @@ func TestInnerRingsCallNoHiddenIO(t *testing.T) {
 			// identifier stays unresolved (Obj == nil); a local variable of
 			// the same name is resolved and is not the package.
 			if x, ok := sel.X.(*ast.Ident); ok && x.Obj == nil {
-				if why := selectorViolation(from, names[x.Name], sel.Sel.Name); why != "" {
-					problems = append(problems, fset.Position(sel.Pos()).String()+": "+x.Name+"."+sel.Sel.Name+": "+why)
+				imp, name := names[x.Name], sel.Sel.Name
+				why := selectorViolation(from, imp, name)
+				if imp == "time" && slices.Contains(timers, name) {
+					why = timerViolation(from, filepath.ToSlash(f.path), imp, name)
+				}
+				if why != "" {
+					problems = append(problems, fset.Position(sel.Pos()).String()+": "+x.Name+"."+name+": "+why)
 				}
 			}
 			return true
@@ -696,6 +747,15 @@ func TestViolationRules(t *testing.T) {
 		{"internal/app/index", "time", "Until", true},
 		{"internal/app/index", "time", "Duration", false},
 		{"internal/app/index", "time", "Unix", false},
+		{"internal/app/index", "time", "NewTimer", true},
+		{"internal/app/index", "time", "NewTicker", true},
+		{"internal/app/index", "time", "After", true},
+		{"internal/app/index", "time", "AfterFunc", true},
+		{"internal/app/remote", "time", "Sleep", true},
+		{"internal/domain", "time", "Tick", true},
+		{"internal/app/index", "time", "Timer", false}, // the type alone waits on nothing
+		{"internal/infra/gitrepo", "time", "NewTimer", false},
+		{"internal/cli", "time", "Sleep", false},
 		{"internal/app/doc", "strings", "Abs", false},
 		{"internal/infra/gitrepo", "path/filepath", "Abs", false},
 		{"internal/cli", "time", "Now", false},
@@ -705,6 +765,34 @@ func TestViolationRules(t *testing.T) {
 		why := selectorViolation(ringOf(c.pkg), c.imp, c.sel)
 		if (why != "") != c.refused {
 			t.Errorf("%s naming %s.%s: violation %q, want refused=%v", c.pkg, c.imp, c.sel, why, c.refused)
+		}
+	}
+
+	timed := []struct {
+		path, imp, sel string
+		refused        bool
+	}{
+		{"internal/app/index/watch.go", "math/rand/v2", "", true},
+		{"internal/app/remote/service.go", "math/rand", "", true},
+		{"internal/domain/backoff.go", "math/rand/v2", "", true},
+		{"internal/app/index/watch.go", "time", "NewTimer", true},
+		{"internal/app/index/watch.go", "time", "Now", false},     // the clock's rule is selectorViolation's, for every file
+		{"internal/app/index/watch.go", "math/random", "", false}, // whole elements: not math/rand
+		{"internal/app/chain/sleeper.go", "math/rand/v2", "", false},
+		{"internal/app/chain/sleeper.go", "time", "NewTimer", false},
+		{"internal/app/chain/chain.go", "time", "NewTimer", true}, // the file is allowed, not its package
+		{"internal/infra/gitrepo/tx_store.go", "math/rand/v2", "", false},
+		{"internal/cli/cmd_serve.go", "time", "NewTimer", false},
+	}
+	for _, c := range timed {
+		why := timerViolation(ringOf(filepath.ToSlash(filepath.Dir(c.path))), c.path, c.imp, c.sel)
+		if (why != "") != c.refused {
+			t.Errorf("%s naming %s %s: violation %q, want refused=%v", c.path, c.imp, c.sel, why, c.refused)
+		}
+	}
+	for path, reason := range timerFiles {
+		if r := ringOf(filepath.ToSlash(filepath.Dir(path))); (r != domain && r != usecase) || reason == "" {
+			t.Errorf("timerFiles allows %s, which is no file of the inner rings or has no reason", path)
 		}
 	}
 

@@ -25,7 +25,8 @@
 //
 // The package does no I/O itself: git is reached through the Store of
 // ports.go, which the composition roots fill with the git adapter
-// (internal/infra/gitrepo), and the codecs through a chain.Codecs; the
+// (internal/infra/gitrepo), and the codecs (the decoder, and the patcher of
+// a deep verify) through the ports NewVerifyService takes; the
 // issues it reports are the chain.Issue that maintenance reports too. A
 // VerifyService is bound to one repository, the path NewVerifyService takes
 // first, which the driver resolved (for a restore, the composition root

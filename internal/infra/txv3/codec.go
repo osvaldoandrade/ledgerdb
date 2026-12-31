@@ -1,28 +1,3 @@
-// Package txv3 is the codec of TxV3, the stored form of a transaction: the
-// protobuf message ledgerdb.v3.Transaction of tx.proto. Encode turns a
-// domain.Transaction into the bytes LedgerDB writes to a document's stream
-// and state entry; Decode turns them back.
-//
-// Invariants: the bytes are part of the storage contract. A transaction's
-// hash is the SHA-256 of its TxV3 bytes, and the next transaction of the
-// document carries that hash as its ParentHash, so the field numbers and
-// types of tx.proto, and the bytes Encode writes for a given transaction,
-// never change: the golden and characterization tests pin them, and a
-// differential fuzz test holds Encode to protobuf-go's deterministic output.
-// tx.pb.go is generated from tx.proto by protoc-gen-go and is never edited by
-// hand.
-//
-// The two directions are deliberately unequal: Encode writes only what
-// domain.Transaction.Validate accepts, Decode reads whatever is stored and
-// checks only the operation, so a reader can open a damaged or foreign
-// transaction and judge it itself. Encode writes the fields itself
-// (protowire), in a fixed order; Decode parses with protobuf-go.
-//
-// Errors: Encode returns Validate's sentinels as they are; Decode wraps
-// protobuf's errors. See each function.
-//
-// Concurrency: nothing in the package holds state; every function and value
-// is safe for concurrent use.
 package txv3
 
 import (
@@ -34,30 +9,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Encoder is Encode as a value, for the use cases that take the encoder as a
-// port (chain.Encoder).
+// Encoder is the encoder of TxV3: the port of the use cases that write
+// transactions (chain.Encoder), and what the tests and the adapters that
+// make stored bytes call.
 //
 // Concurrency: the zero value is ready and holds nothing, so one value may
 // serve any number of goroutines.
-// Why both a type and a function: a port needs a value with a method, and
-// the git adapter, which is no use case, calls the function directly.
 type Encoder struct{}
 
-// Encode is the package function Encode, as a method of the port.
-//
-// Time: see the function Encode.
-func (Encoder) Encode(tx domain.Transaction) ([]byte, error) { return Encode(tx) }
-
-// Decoder is Decode as a value, for the use cases that take the decoder as a
-// port (chain.Decoder).
+// Decoder is the decoder of TxV3: the port of the use cases that read
+// transactions (chain.Decoder).
 //
 // Concurrency: as Encoder, it holds nothing and is safe for concurrent use.
 type Decoder struct{}
-
-// Decode is the package function Decode, as a method of the port.
-//
-// Time: see the function Decode.
-func (Decoder) Decode(data []byte) (domain.Transaction, error) { return Decode(data) }
 
 // Encode returns the TxV3 bytes of tx, the bytes LedgerDB stores and hashes.
 //
@@ -90,7 +54,7 @@ func (Decoder) Decode(data []byte) (domain.Transaction, error) { return Decode(d
 // of every write.
 //
 // Time: O(n) | Space: O(n), where n is the size of the encoded transaction.
-func Encode(tx domain.Transaction) ([]byte, error) {
+func (Encoder) Encode(tx domain.Transaction) ([]byte, error) {
 	if err := tx.Validate(); err != nil {
 		return nil, err
 	}
@@ -218,7 +182,7 @@ func (errInvalidUTF8) Unwrap() error { return proto.Error }
 // Concurrency: no shared state; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(data).
-func Decode(data []byte) (domain.Transaction, error) {
+func (Decoder) Decode(data []byte) (domain.Transaction, error) {
 	var pb Transaction
 	if err := proto.Unmarshal(data, &pb); err != nil {
 		return domain.Transaction{}, fmt.Errorf("decode txv3: %w", err)

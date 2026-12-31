@@ -14,7 +14,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
@@ -132,7 +131,7 @@ func TestVerifyTurnsAWorkerPanicIntoAnError(t *testing.T) {
 	good := newStreamBuilder(t, "good").put(`{"a":1}`).data(nil)
 	for _, workers := range []int{1, 4} {
 		store := &stoppingStore{first: bad, second: good}
-		svc := NewVerifyService(t.TempDir(), store, chain.Codecs{Decoder: panicDecoder{docID: "bad"}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+		svc := NewVerifyService(t.TempDir(), store, panicDecoder{docID: "bad"}, jsonpatch.Patcher{})
 		result, err := svc.Verify(context.Background(), VerifyOptions{Workers: workers})
 		if !errors.Is(err, ErrWorkerPanic) || !reflect.DeepEqual(result, VerifyResult{}) {
 			t.Fatalf("%d worker(s): Verify = %+v, %v; want a zero result and ErrWorkerPanic", workers, result, err)
@@ -159,7 +158,7 @@ func TestVerifyTurnsAWorkerPanicIntoAnError(t *testing.T) {
 func TestVerifyKeepsAnErrorAWorkerPanickedWith(t *testing.T) {
 	cause := errors.New("index out of range")
 	store := &scanStore{commit: "c1", streams: []StreamData{newStreamBuilder(t, "bad").put(`{"a":1}`).data(nil)}}
-	svc := NewVerifyService(t.TempDir(), store, chain.Codecs{Decoder: panicDecoder{docID: "bad", value: cause}, Hasher: hash.SHA256{}})
+	svc := NewVerifyService(t.TempDir(), store, panicDecoder{docID: "bad", value: cause}, nil)
 	_, err := svc.Verify(context.Background(), VerifyOptions{Workers: 2})
 	if !errors.Is(err, ErrWorkerPanic) || !errors.Is(err, cause) {
 		t.Fatalf("Verify = %v, want an error wrapping ErrWorkerPanic and the panic's error", err)
@@ -180,7 +179,7 @@ func TestVerifyReportsOnePanicOfMany(t *testing.T) {
 		data.Path = fmt.Sprintf("%s-%02d", data.Path, i)
 		store.streams = append(store.streams, data)
 	}
-	svc := NewVerifyService(t.TempDir(), store, chain.Codecs{Decoder: panicDecoder{docID: "bad"}, Hasher: hash.SHA256{}})
+	svc := NewVerifyService(t.TempDir(), store, panicDecoder{docID: "bad"}, nil)
 	_, err := svc.Verify(context.Background(), VerifyOptions{Workers: 8})
 	if !errors.Is(err, ErrWorkerPanic) || !strings.Contains(err.Error(), "decoder exploded on bad") {
 		t.Fatalf("Verify = %v, want one ErrWorkerPanic", err)
@@ -221,7 +220,7 @@ func (panickingStore) UpdateLedgerRef(context.Context, string, string, string) (
 // queue for the life of the process, one set per such call.
 func TestVerifyEndsItsWorkersWhenTheScanPanics(t *testing.T) {
 	store := panickingStore{streams: twoStreams(t)}
-	svc := NewVerifyService(t.TempDir(), store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+	svc := NewVerifyService(t.TempDir(), store, txv3.Decoder{}, jsonpatch.Patcher{})
 	func() {
 		defer func() {
 			if cause := recover(); cause != "scan exploded" {

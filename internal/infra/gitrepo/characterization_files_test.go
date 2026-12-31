@@ -16,13 +16,11 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
@@ -481,7 +479,7 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, testRuntime, "a", "b")
 	main := charReadMain(t, repo).hash.String()
-	verify := integrityapp.NewVerifyService(repo, store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+	verify := integrityapp.NewVerifyService(repo, store, txv3.Decoder{}, jsonpatch.Patcher{})
 
 	for _, run := range []struct {
 		deep bool

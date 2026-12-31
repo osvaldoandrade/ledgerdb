@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/memstore"
 )
@@ -23,7 +22,7 @@ import (
 // newGet returns a GetService over store with the production codecs, in the
 // sharded layout.
 func newGet(store ReadStore) *GetService {
-	return NewGetService("repo", Ports{Read: store}, chain.Codecs{Decoder: realDecoder, Hasher: realHasher, Patcher: realPatcher}, domain.StreamLayoutSharded)
+	return NewGetService("repo", GetPorts{Read: store, Decoder: realDecoder, Patcher: realPatcher}, domain.StreamLayoutSharded)
 }
 
 // seedLongStream writes a PUT, `before` patches, a MERGE snapshot and `after`
@@ -165,9 +164,7 @@ func TestGetDeletedAndCorruptChains(t *testing.T) {
 // production codecs, newTickClock and newSeqIDs, in the sharded layout and
 // append mode.
 func newPatch(store *memstore.Store) *PatchService {
-	return NewPatchService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()},
-		domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
+	return NewPatchService("repo", PatchPorts{Read: store, Write: store, Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Clock: newTickClock(), IDs: newSeqIDs()}, domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 }
 
 // TestPatchCurrentDocIsBoundedBySnapshot checks that a patch of a document
@@ -178,7 +175,7 @@ func newPatch(store *memstore.Store) *PatchService {
 func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
 	store := memstore.New()
 	w := seedLongStream(t, store, "doc", 30, 3)
-	head, err := store.LoadStreamHead(context.Background(), w.Stream)
+	head, _, err := store.LoadStreamHead(context.Background(), w.Stream)
 	if err != nil {
 		t.Fatalf("head: %v", err)
 	}
@@ -209,9 +206,7 @@ func TestPatchCurrentDocIsBoundedBySnapshot(t *testing.T) {
 // the sharded layout and append mode. Two stores, so a test can read through a
 // plainStore and still write to the memstore.Store under it.
 func newRevert(store ReadStore, write WriteStore) *RevertService {
-	return NewRevertService("repo", Ports{Read: store, Write: write},
-		chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()},
-		domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
+	return NewRevertService("repo", RevertPorts{Read: store, Write: write, Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Clock: newTickClock(), IDs: newSeqIDs()}, domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 }
 
 // revertedSnapshot decodes the head transaction of stream, the one a revert
@@ -344,7 +339,7 @@ func TestRevertAmbiguousTxIDOnTheWalkedChain(t *testing.T) {
 // newLog returns a LogService over store with the production codecs, in the
 // sharded layout.
 func newLog(store ReadStore) *LogService {
-	return NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: realDecoder, Hasher: realHasher}, domain.StreamLayoutSharded)
+	return NewLogService("repo", LogPorts{Read: store, Decoder: realDecoder}, domain.StreamLayoutSharded)
 }
 
 // TestLogPaginatedReadsOnePagePerCall checks that paging a log of 95

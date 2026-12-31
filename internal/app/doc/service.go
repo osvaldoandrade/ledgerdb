@@ -87,7 +87,7 @@ func required(payload []byte) error {
 }
 
 // writer is what the write use cases share: the repository path they are
-// bound to, the store they write through, the codecs, clock and id
+// bound to, the store they write through, the encoder, clock and id
 // generator that make a transaction, the stream layout and the history
 // mode; and the three steps every write repeats: newTx starts the
 // transaction, seal encodes and hashes it, commit hands it to the store.
@@ -103,25 +103,23 @@ type writer struct {
 	repoPath   string
 	writeStore WriteStore
 	encoder    chain.Encoder
-	hasher     chain.Hasher
 	clock      chain.Clock
 	ids        chain.IDGenerator
 	layout     domain.StreamLayout // flat or sharded
 	mode       domain.HistoryMode  // append or amend
 }
 
-// newWriter builds a writer bound to repoPath, over ports.Write and the
-// codecs a write needs. A layout or a history mode that is not valid falls
-// back to the default, sharded and append (domain.NormalizeStreamLayout,
-// domain.NormalizeHistoryMode).
-func newWriter(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout, mode domain.HistoryMode) writer {
+// newWriter builds a writer bound to repoPath, over store and the ports
+// that make a transaction. A layout or a history mode that is not valid
+// falls back to the default, sharded and append
+// (domain.NormalizeStreamLayout, domain.NormalizeHistoryMode).
+func newWriter(repoPath string, store WriteStore, encoder chain.Encoder, clock chain.Clock, ids chain.IDGenerator, layout domain.StreamLayout, mode domain.HistoryMode) writer {
 	return writer{
 		repoPath:   repoPath,
-		writeStore: ports.Write,
-		encoder:    codecs.Encoder,
-		hasher:     codecs.Hasher,
-		clock:      codecs.Clock,
-		ids:        codecs.IDs,
+		writeStore: store,
+		encoder:    encoder,
+		clock:      clock,
+		ids:        ids,
 		layout:     domain.NormalizeStreamLayout(layout),
 		mode:       domain.NormalizeHistoryMode(mode),
 	}
@@ -130,8 +128,9 @@ func newWriter(repoPath string, ports Ports, codecs chain.Codecs, layout domain.
 // newTx starts the transaction a write appends to ref's stream after head:
 // the document's collection and id, op and schemaVersion, completed by
 // domain.NextTx with a new id, the clock's time and, in append mode, head as
-// its parent. after is the timestamp of the transaction at head when the
-// writer holds it (or its copy in the state entry), 0 when it holds none.
+// its parent. after is the timestamp of the transaction at head: the one
+// the writer read (or its copy in the state entry), or the one the store
+// told a put with the head's hash; 0 when neither is known.
 //
 // Guarantees: in append mode the transaction is stamped later than after:
 // the clock's time, or one nanosecond past after when the clock has not
@@ -145,7 +144,9 @@ func newWriter(repoPath string, ports Ports, codecs chain.Codecs, layout domain.
 // head is would take the head's place in the stream, and one stamped
 // earlier would sort before it. The store refuses a write that would
 // replace a file (domain.ErrHeadChanged); a writer that knows the head's
-// time does not ask it to. It is the rule of the sync writer
+// time does not ask it to, and every writer knows it: a patch, a delete and
+// a revert read the head transaction, and a put is told its timestamp with
+// its hash (WriteStore.LoadStreamHead). It is the rule of the sync writer
 // (remote.laterThan), for the one head a document write reads.
 //
 // Time: O(1) | Space: O(1), plus the id generator's and the clock's.
@@ -173,7 +174,7 @@ type sealed struct {
 // seal encodes *tx and hashes the bytes.
 //
 // Errors: the encoder's, as it is.
-// Concurrency: as the encoder and the hasher.
+// Concurrency: as the encoder.
 // Why a pointer: a transaction is large, and seal is called on every write.
 // Measured alone, on the transaction of a put, the two forms cost the same
 // (335 ns through a pointer, 332 ns by value, 288 B and 3 allocations
@@ -186,7 +187,7 @@ func (w *writer) seal(tx *domain.Transaction) (sealed, error) {
 	if err != nil {
 		return sealed{}, err
 	}
-	return sealed{tx: *tx, data: data, hash: w.hasher.SumHex(data)}, nil
+	return sealed{tx: *tx, data: data, hash: domain.TxHash(data)}, nil
 }
 
 // commit hands the store one write to its repository, in the writer's
@@ -253,32 +254,35 @@ func (w *writer) commit(ctx context.Context, streamPath, statePath, head string,
 type PutService struct {
 	writer
 	canonicalizer chain.Canonicalizer
-	schema        SchemaValidator // nil: documents are not validated
+	schema        DocumentValidator // nil: documents are not validated
 	// after is the timestamp of the head transaction when whoever built the
 	// service holds it: a revert, which read the head on its way to its
-	// target. A put by itself reads only the hash of the head, and leaves
-	// it 0 (see writer.newTx).
+	// target. A put by itself leaves it 0 and stamps later than the
+	// timestamp the store tells with the head's hash (see writer.newTx).
 	after int64
 }
 
 // NewPutService builds a PutService bound to the repository at repoPath,
-// over ports.Write, which must be bound to the same repository, and the
-// codecs (canonicalizer, encoder, hasher, clock, ids); opts.Schema
+// over ports, whose store must be bound to the same repository; opts.Schema
 // validates the documents of the collections that enforce a schema. layout
 // and mode are the repository's; a value that is not valid falls back to
 // the default (sharded, append).
-func NewPutService(repoPath string, ports Ports, codecs chain.Codecs, layout domain.StreamLayout, mode domain.HistoryMode, opts Options) *PutService {
-	return &PutService{writer: newWriter(repoPath, ports, codecs, layout, mode), canonicalizer: codecs.Canonicalizer, schema: opts.Schema}
+func NewPutService(repoPath string, ports PutPorts, layout domain.StreamLayout, mode domain.HistoryMode, opts Options) *PutService {
+	return &PutService{
+		writer:        newWriter(repoPath, ports.Write, ports.Encoder, ports.Clock, ports.IDs, layout, mode),
+		canonicalizer: ports.Canonicalizer,
+		schema:        opts.Schema,
+	}
 }
 
 // Put writes payload, a JSON document, as the new version of the document
 // collection/docID of the repository the service is bound to.
 //
 // Guarantees: one commit appends a PUT carrying the canonical payload to the
-// stream (chained to the head it read, in append mode) and makes that same
-// transaction the state entry. The write is conditional on the stream's head
-// not having moved since it was read (chain.ExpectNoStream for a new
-// document).
+// stream (chained to the head it read and stamped later than it, in append
+// mode: see writer.newTx) and makes that same transaction the state entry.
+// The write is conditional on the stream's head not having moved since it
+// was read (chain.ExpectNoStream for a new document).
 // When the collection enforces a schema, its version is recorded.
 // Errors, in this order: those of locate, with domain.ErrMissingPayload as
 // its check; domain.ErrInvalidCollectionName for a collection named as git
@@ -287,9 +291,10 @@ func NewPutService(repoPath string, ports Ports, codecs chain.Codecs, layout dom
 // comes back as it is); the validator's (ErrSchemaViolation); the id
 // generator's; the encoder's; the store's write: domain.ErrHeadChanged when
 // the stream moved since its head was read, and when, in append mode, the
-// stream holds a PUT stamped in the same nanosecond (a put holds no head
-// transaction to stamp later than, so the store refuses it: see
-// writer.newTx); domain.ErrDurabilityUnknown, wrapped.
+// stream holds a PUT of the stamp this one got, which only a head whose
+// file name tells no timestamp leaves possible (the store then answers 0,
+// and the put is stamped as the clock says); domain.ErrDurabilityUnknown,
+// wrapped.
 // Nothing is written after an error, but for domain.ErrDurabilityUnknown,
 // which comes with the result of the write: the document is written and
 // committed, and only the flush that makes the commit durable failed.
@@ -317,7 +322,7 @@ func (s *PutService) Put(ctx context.Context, collection, docID string, payload 
 		return chain.PutResult{}, domain.ErrInvalidCollectionName
 	}
 	streamPath := ref.stream()
-	head, err := s.writeStore.LoadStreamHead(ctx, streamPath)
+	head, at, err := s.writeStore.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return chain.PutResult{}, err
 	}
@@ -329,7 +334,7 @@ func (s *PutService) Put(ctx context.Context, collection, docID string, payload 
 	if err != nil {
 		return chain.PutResult{}, err
 	}
-	tx, err := s.newTx(ref, domain.TxOpPut, head, s.after, version)
+	tx, err := s.newTx(ref, domain.TxOpPut, head, max(at, s.after), version)
 	if err != nil {
 		return chain.PutResult{}, err
 	}

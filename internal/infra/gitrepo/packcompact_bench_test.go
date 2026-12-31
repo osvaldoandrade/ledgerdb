@@ -12,7 +12,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -36,7 +35,7 @@ func compactionBenchWrite(tb testing.TB, n int) chain.TxWrite {
 	if err != nil {
 		tb.Fatalf("encode transaction %d: %v", n, err)
 	}
-	sum := hash.SHA256{}.SumHex(encoded)
+	sum := domain.TxHash(encoded)
 	return chain.TxWrite{
 		StreamPath: domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 		TxBytes:    encoded, TxHash: sum, Tx: tx,

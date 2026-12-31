@@ -404,7 +404,7 @@ func (r *charWriteRun) checkTree(t *testing.T, step charWriteStep, main charMain
 	}
 
 	headBytes := []byte(main.contents[headPath])
-	tx, err := txv3.Decode(headBytes)
+	tx, err := txv3.Decoder{}.Decode(headBytes)
 	if err != nil {
 		t.Fatalf("%s: decode %s: %v", step.op, step.headTx, err)
 	}
@@ -478,7 +478,7 @@ func (r *charWriteRun) checkReadBack(t *testing.T, step charWriteStep, main char
 	t.Helper()
 	w := r.w
 	headPath, statePath := r.stream+"/tx/"+step.headTx, r.state+"/tx/"+charCurrentTx
-	if got, err := w.store.LoadStreamHead(w.ctx, r.stream); err != nil || got != txHash {
+	if got, _, err := w.store.LoadStreamHead(w.ctx, r.stream); err != nil || got != txHash {
 		t.Fatalf("%s: LoadStreamHead = %q, %v; want %q", step.op, got, err, txHash)
 	}
 	for _, read := range []struct{ dir, path string }{{r.stream, headPath}, {r.state, statePath}} {
@@ -725,7 +725,7 @@ func TestCharacterizationPutTxStoresWhatItIsGiven(t *testing.T) {
 	}
 	sum := sha256.Sum256(raw)
 	for _, streamPath := range []string{"documents/raw/DOC_x", `documents\raw\DOC_x`, "./documents/raw/DOC_x"} {
-		head, err := store.LoadStreamHead(ctx, streamPath)
+		head, _, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil || head != hex.EncodeToString(sum[:]) {
 			t.Fatalf("LoadStreamHead(%q) = %q, %v; want the SHA-256 of the stored bytes", streamPath, head, err)
 		}

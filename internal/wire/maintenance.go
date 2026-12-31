@@ -36,8 +36,8 @@ func (p *Process) GCService(cfg cli.Config) cli.GarbageCollector {
 // process, and follows the history mode of cfg.
 func (p *Process) SnapshotService(cfg cli.Config) cli.Snapshotter {
 	store := p.repo(cfg).Store
-	ports := maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}
-	return maintenanceapp.NewSnapshotService(cfg.RepoPath, ports, p.Codecs, cfg.HistoryMode)
+	ports := maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store, Canonicalizer: p.Codecs.Canonicalizer, Encoder: p.Codecs.Encoder, Decoder: p.Codecs.Decoder, Patcher: p.Codecs.Patcher, Clock: p.Codecs.Clock, IDs: p.Codecs.IDs}
+	return maintenanceapp.NewSnapshotService(cfg.RepoPath, ports, cfg.HistoryMode)
 }
 
 // MainHead implements cli.Resident: refs/heads/main of the repository of

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -15,13 +16,6 @@ import (
 type State struct {
 	LastCommit    string
 	LastStateTree string
-}
-
-// CommitTx is one transaction file read from the repository: its path in the
-// tree and its bytes (TxV3), which the sidecar row names by their hash.
-type CommitTx struct {
-	Path  string
-	Bytes []byte
 }
 
 // StateTxsResult identifies the snapshot a state sync read from. Both hashes
@@ -40,7 +34,7 @@ type StateTxsResult struct {
 type StateBatch struct {
 	HeadHash  string
 	StateHash string
-	Txs       []CommitTx
+	Txs       []chain.TxBlob
 	Last      bool
 }
 

@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
@@ -39,7 +40,7 @@ import (
 // repository at repoPath, over the real archive and file adapter bound to the
 // same repository, recording the version of the running binary unless the
 // options override it. The fake bundler and snapshotter ignore the binding.
-func newBackupService(repoPath string, bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clock dr.Clock) *dr.BackupService {
+func newBackupService(repoPath string, bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clock chain.Clock) *dr.BackupService {
 	return dr.NewBackupService(repoPath, dr.BackupPorts{Bundler: bundler, Snapshotter: snapshotter, Files: backupfile.Files{RepoPath: repoPath}, Clock: clock}, buildinfo.ResolvedVersion())
 }
 

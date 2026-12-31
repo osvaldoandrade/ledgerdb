@@ -5,15 +5,13 @@
 // the compaction of the SQLite sidecar), with the record of each run that
 // `doctor` reads afterwards.
 //
-// The package does no I/O itself. Git, the sidecar and the clock are reached
-// through the ports of ports.go and ports_run.go and, for the steps of the
-// maintenance run, the small ports declared next to each step in
-// run_service.go; the codecs and the id generator of a snapshot through a
-// chain.Codecs; the composition roots fill them with the adapters of
-// internal/infra, the tests with fakes. Every
-// constructor takes the repository the service is bound to first, which the
-// driver resolved, then its port or its named ports, then the codecs and the
-// history mode of a snapshot; its git ports are bound to the same
+// The package does no I/O itself. Git, the sidecar, the clock, and the
+// codecs and the id generator of a snapshot are reached through the ports
+// of ports.go and ports_run.go; the composition roots fill them with the
+// adapters of internal/infra, the tests with fakes. Every constructor takes
+// the repository the service is bound to first, which the driver resolved,
+// then its port or its named ports, then the history mode of a snapshot;
+// its git ports are bound to the same
 // repository, so none of their methods takes a repository path, and a blank
 // path is refused (domain.ErrRepoPathRequired) when the service runs. What a
 // run counts and records (domain.ObjectStats, domain.MaintenanceRecord) and

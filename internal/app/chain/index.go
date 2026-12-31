@@ -1,6 +1,10 @@
 package chain
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+)
 
 // IndexOptions controls the checks Index applies to every transaction.
 //
@@ -22,7 +26,6 @@ type IndexOptions struct {
 // Concurrency: not safe for concurrent use; it belongs to one goroutine.
 type Index struct {
 	decoder Decoder
-	hasher  Hasher
 	opts    IndexOptions
 	byHash  map[string]Entry
 	order   []string
@@ -31,10 +34,9 @@ type Index struct {
 // NewIndex returns an empty index.
 //
 // Concurrency: safe from any goroutine; the Index it returns belongs to one.
-func NewIndex(decoder Decoder, hasher Hasher, opts IndexOptions) *Index {
+func NewIndex(decoder Decoder, opts IndexOptions) *Index {
 	return &Index{
 		decoder: decoder,
-		hasher:  hasher,
 		opts:    opts,
 		byHash:  make(map[string]Entry),
 	}
@@ -58,8 +60,8 @@ func NewIndex(decoder Decoder, hasher Hasher, opts IndexOptions) *Index {
 // goroutine.
 //
 // Time: O(b) | Space: O(b), where b is the bytes of blobs.
-func IndexBlobs(blobs []TxBlob, decoder Decoder, hasher Hasher, opts IndexOptions) (*Index, error) {
-	index := NewIndex(decoder, hasher, opts)
+func IndexBlobs(blobs []TxBlob, decoder Decoder, opts IndexOptions) (*Index, error) {
+	index := NewIndex(decoder, opts)
 	for i := range blobs {
 		if _, err := index.Add(blobs[i].Path, blobs[i].Bytes); err != nil {
 			return nil, err
@@ -84,7 +86,7 @@ func (x *Index) Add(path string, data []byte) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	hash := x.hasher.SumHex(data)
+	hash := domain.TxHash(data)
 	if _, exists := x.byHash[hash]; exists {
 		return Entry{}, fmt.Errorf("%w %s", ErrDuplicateHash, hash)
 	}

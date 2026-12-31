@@ -113,5 +113,5 @@ func BenchmarkSnapshotCompaction(b *testing.B) {
 // Time: O(1) | Space: O(1).
 func newSnapshotService(repoPath string, history domain.HistoryMode) *maintenanceapp.SnapshotService {
 	store := process.Repo(repoPath, gitrepo.StoreOptions{Durability: domain.DurabilityRelaxed}).Store
-	return maintenanceapp.NewSnapshotService(repoPath, maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}, process.Codecs, history)
+	return maintenanceapp.NewSnapshotService(repoPath, maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store, Canonicalizer: process.Codecs.Canonicalizer, Encoder: process.Codecs.Encoder, Decoder: process.Codecs.Decoder, Patcher: process.Codecs.Patcher, Clock: process.Codecs.Clock, IDs: process.Codecs.IDs}, history)
 }

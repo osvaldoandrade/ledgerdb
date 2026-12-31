@@ -378,13 +378,13 @@ func writeRevision(w *bufio.Writer, collection string, d *genDoc, i int, ts int6
 		Snapshot:   snapshot,
 		ParentHash: d.parent,
 	}
-	txBytes, err := txv3.Encode(tx)
+	txBytes, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		return err
 	}
 	stateTx := tx
 	stateTx.ParentHash = ""
-	stateBytes, err := txv3.Encode(stateTx)
+	stateBytes, err := txv3.Encoder{}.Encode(stateTx)
 	if err != nil {
 		return err
 	}

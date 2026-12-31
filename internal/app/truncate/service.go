@@ -2,6 +2,7 @@ package truncate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -45,19 +46,18 @@ type Service struct {
 	repoPath string
 	ports    Ports
 	decoder  chain.Decoder
-	hasher   chain.Hasher
 }
 
 // NewService builds a Service bound to the repository at repoPath, over
-// ports bound to the same repository and the codecs (decoder, hasher). A
-// blank repoPath is kept as it is and refused by Truncate. A dry run does not
-// call ports.Executor.
+// ports bound to the same repository and the decoder of the transactions it
+// plans on. A blank repoPath is kept as it is and refused by Truncate. A dry
+// run does not call ports.Executor.
 //
 // Why no stream layout: a truncate names streams by path and filters a
 // collection by the prefix documents/<collection>/, which both layouts
 // share.
-func NewService(repoPath string, ports Ports, codecs chain.Codecs) *Service {
-	return &Service{repoPath: repoPath, ports: ports, decoder: codecs.Decoder, hasher: codecs.Hasher}
+func NewService(repoPath string, ports Ports, decoder chain.Decoder) *Service {
+	return &Service{repoPath: repoPath, ports: ports, decoder: decoder}
 }
 
 // Truncate plans the truncation of the history of the repository the
@@ -76,8 +76,11 @@ func NewService(repoPath string, ports Ports, codecs chain.Codecs) *Service {
 // before any port is called; the errors of buildPlan; the executor's error
 // as it is, with the result holding the plan: among them one that matches
 // domain.ErrRefChanged when a write moved main meanwhile, after which
-// running the truncate again plans on the new main. Every other error comes
-// with a zero result.
+// running the truncate again plans on the new main, and
+// domain.ErrDurabilityUnknown, wrapped, whose result also holds the
+// execution: the plan is recorded where it says, and only the flush that
+// makes the record durable failed. Every other error comes with a zero
+// result.
 // Concurrency: see Service; the streams are planned one at a time.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), where S is the number of
@@ -103,11 +106,10 @@ func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateR
 		return result, nil
 	}
 	exec, err := s.ports.Executor.Truncate(ctx, plan, base)
-	if err != nil {
-		return result, err
+	if err == nil || errors.Is(err, domain.ErrDurabilityUnknown) {
+		result.Execution = &exec
 	}
-	result.Execution = &exec
-	return result, nil
+	return result, err
 }
 
 // buildPlan plans every stream the lister names, in its order, and keeps the
@@ -190,7 +192,7 @@ func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (plan Tru
 // Time: O(b + t) | Space: O(b), where b is the size of the stream's
 // transactions and t their number.
 func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
-	head, err := s.ports.Read.LoadStreamHead(ctx, streamPath)
+	head, _, err := s.ports.Read.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
@@ -201,7 +203,7 @@ func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
-	index, err := chain.IndexBlobs(blobs, s.decoder, s.hasher, chain.IndexOptions{})
+	index, err := chain.IndexBlobs(blobs, s.decoder, chain.IndexOptions{})
 	if err != nil {
 		return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
 	}

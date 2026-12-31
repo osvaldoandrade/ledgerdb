@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 )
 
@@ -56,7 +57,7 @@ type RestoreService struct {
 	restorer BundleRestorer
 	verifier IntegrityVerifier
 	files    RestoreFiles
-	clock    Clock
+	clock    chain.Clock
 }
 
 // NewRestoreService builds a RestoreService over its ports. Unlike

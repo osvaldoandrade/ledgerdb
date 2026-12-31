@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -377,7 +378,7 @@ func TestKeepDocBuildsTheNextTransaction(t *testing.T) {
 			t.Parallel()
 			in := &fakeIntegration{heads: map[Side]map[string]chain.TxBlob{Local: tc.local, Tip: tc.tip}, headErr: tc.headErr}
 			codec := fakeCodec{encodeErr: tc.encodeErr}
-			s := NewService(&fakeRepo{}, chain.Codecs{Encoder: codec, Decoder: codec, Hasher: codec, Clock: fakes.Clock{At: fakeNow}, IDs: &fakes.SeqIDs{Format: fakeIDFormat, Err: tc.idsErr}}, tc.mode)
+			s := NewService(Ports{Repo: &fakeRepo{}, Encoder: codec, Decoder: codec, Clock: fakes.Clock{At: fakeNow}, IDs: &fakes.SeqIDs{Format: fakeIDFormat, Err: tc.idsErr}}, tc.mode)
 			err := s.keepDoc(context.Background(), in, key)
 			if (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
 				t.Fatalf("error = %v, want %q", err, tc.wantErr)
@@ -526,6 +527,49 @@ func TestIntegrateStopsOnTheErrorsOfTheMechanics(t *testing.T) {
 		}
 		if want := in.relateErr; want != nil && err != want {
 			t.Errorf("%s: error = %v, want %v itself", name, err, want)
+		}
+	}
+}
+
+// TestIntegrateKeepsWhatMovedWhenItsFlushFailed checks the one error of the
+// mechanics that comes with a result: main moved, or the conflicts ref was
+// made, and only the flush that makes it durable failed
+// (domain.ErrDurabilityUnknown). The integration records what moved (the
+// new main, the fast-forward, the ref) and returns the error, with nothing
+// to push: a sync that reported main where it was would be answered by
+// running it again on a main that is no longer there. The result used to be
+// dropped with the error.
+func TestIntegrateKeepsWhatMovedWhenItsFlushFailed(t *testing.T) {
+	t.Parallel()
+	unknown := fmt.Errorf("update main ref: %w: flush refs/heads: device error", domain.ErrDurabilityUnknown)
+	conflict := Change{Unit: Unit{Key: "users/DOC_a"}}
+	for name, tc := range map[string]struct {
+		in     *fakeIntegration
+		policy domain.ConflictPolicy
+		want   domain.SyncResult
+	}{
+		"a fast-forward": {
+			in:   &fakeIntegration{local: "local", relation: Behind, moved: "tip", moveErr: unknown},
+			want: domain.SyncResult{LocalHead: "tip", FastForwarded: true},
+		},
+		"a replay": {
+			in:   &fakeIntegration{local: "local", relation: Diverged, changes: []Change{{Untouched: true}}, moved: "replayed", moveErr: unknown},
+			want: domain.SyncResult{LocalHead: "replayed", Replayed: 1},
+		},
+		"the conflicts ref": {
+			in:     &fakeIntegration{local: "local", relation: Diverged, changes: []Change{conflict}, saved: "refs/ledgerdb/conflicts/1", saveErr: unknown},
+			policy: domain.ConflictTheirs,
+			want:   domain.SyncResult{LocalHead: "local", ConflictsRef: "refs/ledgerdb/conflicts/1"},
+		},
+	} {
+		var result domain.SyncResult
+		push, err := newTestService(&fakeRepo{}, "").integrate(context.Background(), tc.in, "remote", tc.policy, &result)
+		if !errors.Is(err, domain.ErrDurabilityUnknown) || err != unknown || push != "" {
+			t.Errorf("%s: integrate = %q, %v; want the error of the flush itself and nothing to push", name, push, err)
+		}
+		result.Conflicts = nil // named after the fake heads, which another test pins
+		if !reflect.DeepEqual(result, tc.want) {
+			t.Errorf("%s: result = %+v, want %+v: what moved beside the error", name, result, tc.want)
 		}
 	}
 }

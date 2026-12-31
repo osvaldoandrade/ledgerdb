@@ -59,7 +59,7 @@ type blobReads struct {
 func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 	ctx := context.Background()
 	const before, after = 400, 5
-	codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()}
+	codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Clock: newTickClock(), IDs: newSeqIDs()}
 	layout, mode := domain.StreamLayoutSharded, domain.HistoryModeAppend
 
 	// seed writes the stream, and the state entry when asked, and returns
@@ -86,7 +86,6 @@ func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 		store.WalkVisits, store.FullLoads = 0, 0
 		return store, page.Entries[2], page.NextCursor
 	}
-	ports := func(store *countedStore) Ports { return Ports{Read: store, Write: store} }
 
 	cases := []struct {
 		name string
@@ -96,37 +95,37 @@ func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 	}{
 		{name: "get", stream: blobReads{walked: 6}, state: blobReads{entries: 1},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewGetService("repo", ports(store), codecs, layout).Get(ctx, "users", "doc")
+				_, err := NewGetService("repo", getPorts(store, codecs), layout).Get(ctx, "users", "doc")
 				return err
 			}},
 		{name: "put", stream: blobReads{}, state: blobReads{},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewPutService("repo", ports(store), codecs, layout, mode, Options{}).Put(ctx, "users", "doc", []byte(`{"n":-1}`))
+				_, err := NewPutService("repo", putPorts(store, codecs), layout, mode, Options{}).Put(ctx, "users", "doc", []byte(`{"n":-1}`))
 				return err
 			}},
 		{name: "patch", stream: blobReads{walked: 6}, state: blobReads{entries: 1},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewPatchService("repo", ports(store), codecs, layout, mode, Options{}).Patch(ctx, "users", "doc", []byte(`[{"op":"replace","path":"/n","value":-1}]`))
+				_, err := NewPatchService("repo", patchPorts(store, store, codecs), layout, mode, Options{}).Patch(ctx, "users", "doc", []byte(`[{"op":"replace","path":"/n","value":-1}]`))
 				return err
 			}},
 		{name: "delete", stream: blobReads{entries: 1}, state: blobReads{entries: 1},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewDeleteService("repo", ports(store), codecs, layout, mode).Delete(ctx, "users", "doc")
+				_, err := NewDeleteService("repo", deletePorts(store, store, codecs), layout, mode).Delete(ctx, "users", "doc")
 				return err
 			}},
 		{name: "revert by tx hash", stream: blobReads{walked: 6}, state: blobReads{walked: 6},
 			run: func(store *countedStore, third LogEntry, _ string) error {
-				_, err := NewRevertService("repo", ports(store), codecs, layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxHash: third.TxHash})
+				_, err := NewRevertService("repo", RevertPorts(patchPorts(store, store, codecs)), layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxHash: third.TxHash})
 				return err
 			}},
 		{name: "revert by tx id", stream: blobReads{walked: 6}, state: blobReads{walked: 6},
 			run: func(store *countedStore, third LogEntry, _ string) error {
-				_, err := NewRevertService("repo", ports(store), codecs, layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxID: third.TxID})
+				_, err := NewRevertService("repo", RevertPorts(patchPorts(store, store, codecs)), layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxID: third.TxID})
 				return err
 			}},
 		{name: "first log page", stream: blobReads{walked: 3}, state: blobReads{walked: 3},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				page, err := NewLogService("repo", ports(store), codecs, layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3})
+				page, err := NewLogService("repo", logPorts(store, codecs), layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3})
 				if err == nil && len(page.Entries) != 3 {
 					err = fmt.Errorf("a page of %d entries", len(page.Entries))
 				}
@@ -134,7 +133,7 @@ func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 			}},
 		{name: "resumed log page", stream: blobReads{walked: 4}, state: blobReads{walked: 4},
 			run: func(store *countedStore, _ LogEntry, cursor string) error {
-				page, err := NewLogService("repo", ports(store), codecs, layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3, Cursor: cursor})
+				page, err := NewLogService("repo", logPorts(store, codecs), layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3, Cursor: cursor})
 				if err == nil && len(page.Entries) != 3 {
 					err = fmt.Errorf("a page of %d entries", len(page.Entries))
 				}

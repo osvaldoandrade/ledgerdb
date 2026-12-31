@@ -68,6 +68,17 @@ var ErrRefChanged = errors.New("reference has changed concurrently")
 // never changes.
 var ErrDurabilityUnknown = errors.New("write committed, durability unknown: the ref moved but its flush to disk failed")
 
+// ErrHeadTxMissing is the class of a damaged stream or state entry: its
+// HEAD file names no transaction file of its own directory. The file is not
+// there, or what HEAD holds is not "tx/<file name>" and could name a file
+// of another stream. It is a fault of the repository, not of the caller's
+// input, and not a missing document: `integrity verify` reports the stream.
+//
+// The git adapter wraps it (errors.Is), each reader with the text it always
+// gave the failure; a read of a document whose state entry is damaged this
+// way still answers through the stream.
+var ErrHeadTxMissing = errors.New("stream tx missing")
+
 // ErrInvalidConflictPolicy rejects an unknown --on-conflict value.
 // ParseConflictPolicy returns it wrapped, with the value.
 var ErrInvalidConflictPolicy = errors.New("invalid conflict policy (use fail, theirs or ours)")

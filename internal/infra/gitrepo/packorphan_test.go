@@ -308,7 +308,7 @@ func TestCompactionMergesAgainPackItCouldNotDelete(t *testing.T) {
 	rt.invalidateRepo(repoDir)
 	for _, id := range ids {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "users", id)
-		if head, err := store.LoadStreamHead(ctx, stream); err != nil || head == "" {
+		if head, _, err := store.LoadStreamHead(ctx, stream); err != nil || head == "" {
 			t.Fatalf("%s lost: head=%q err=%v", id, head, err)
 		}
 	}

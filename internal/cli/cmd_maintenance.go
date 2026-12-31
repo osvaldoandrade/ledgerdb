@@ -108,11 +108,8 @@ afterwards (see --sync).`,
 		Args:        noArgs,
 		Annotations: opts.marks[roleMutating],
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			switch {
-			case f.Threshold <= 0:
-				return maintenanceapp.ErrInvalidThreshold
-			case f.Max < 0:
-				return maintenanceapp.ErrInvalidMax
+			if err := f.Validate(); err != nil {
+				return err
 			}
 			service := opts.deps.Maintenance.SnapshotService(opts.Config)
 			snapshot := func() error {

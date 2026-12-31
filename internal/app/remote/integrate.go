@@ -24,7 +24,9 @@ var errStateUnavailable = errors.New("document state cannot be materialized with
 //
 // Requires: in is the integration of remote; policy is a parsed policy.
 // Guarantees: result records local main as the integration read it, then
-// what moved it, also when an error is returned.
+// what moved it, also when an error is returned: a main that moved while
+// the flush that makes the move durable failed (domain.ErrDurabilityUnknown)
+// is recorded as moved, and nothing is pushed.
 // Errors: those of Relate, MoveMain and replay.
 // Concurrency: as Integration.
 //
@@ -46,11 +48,11 @@ func (s *Service) integrate(ctx context.Context, in Integration, remote string, 
 		return local, nil
 	case Behind:
 		head, err := in.MoveMain(ctx)
-		if err != nil {
+		if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 			return "", err
 		}
 		result.LocalHead, result.FastForwarded = head, true
-		return "", nil
+		return "", err
 	}
 	return s.replay(ctx, in, remote, policy, result)
 }
@@ -68,7 +70,8 @@ func (s *Service) integrate(ctx context.Context, in Integration, remote string, 
 // ref and their resolution, in that order, so a failure leaves in it what
 // was done.
 // Errors: those of Replay, settle and MoveMain; ErrMainMoved among them,
-// which Sync answers with another pass.
+// which Sync answers with another pass, and domain.ErrDurabilityUnknown,
+// wrapped, which comes with result.LocalHead at the main that moved.
 // Concurrency: as Integration.
 //
 // Time: O(r + k) | Space: O(r + k), where r is the cost of rewriting the
@@ -88,12 +91,12 @@ func (s *Service) replay(ctx context.Context, in Integration, remote string, pol
 		}
 	}
 	head, err := in.MoveMain(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 		return "", err
 	}
 	result.LocalHead = head
-	if head == remote {
-		return "", nil
+	if err != nil || head == remote {
+		return "", err
 	}
 	return head, nil
 }
@@ -170,7 +173,8 @@ func (s *Service) take(ctx context.Context, in Integration, met *conflicts, chan
 // Errors: under ConflictFail, the *domain.SyncConflictError (matching
 // domain.ErrSyncConflict) that names the conflicts, the ref and both heads,
 // and says whether the repository is in the amend mode; those of SaveLocal
-// and of keepOurs.
+// (domain.ErrDurabilityUnknown, wrapped, comes with the ref in result: it
+// is made, and only its flush failed) and of keepOurs.
 // Concurrency: as Integration.
 //
 // Time: O(c + k) | Space: O(c + k), where c is the cost of saving the ref
@@ -178,10 +182,13 @@ func (s *Service) take(ctx context.Context, in Integration, met *conflicts, chan
 func (s *Service) settle(ctx context.Context, in Integration, met *conflicts, remote string, policy domain.ConflictPolicy, result *domain.SyncResult) error {
 	result.Conflicts, result.ConflictsRef, result.Resolution = met.list, "", ""
 	ref, err := in.SaveLocal(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 		return err
 	}
 	result.ConflictsRef = ref
+	if err != nil {
+		return err
+	}
 	if policy == domain.ConflictFail {
 		return &domain.SyncConflictError{
 			Conflicts:  met.list,
@@ -298,7 +305,7 @@ func (s *Service) keepDoc(ctx context.Context, in Integration, key string) error
 	}
 	parent := ""
 	if found {
-		parent = s.hasher.SumHex(raw)
+		parent = domain.TxHash(raw)
 	}
 	tx = domain.NextTx(tx, id, laterThan(s.clock.Now(), local.tx.Timestamp, theirs.Timestamp), parent, s.mode)
 	data, err := s.encoder.Encode(tx)
@@ -308,7 +315,7 @@ func (s *Service) keepDoc(ctx context.Context, in Integration, key string) error
 	return in.WriteTx(ctx, chain.TxWrite{
 		StreamPath:   stream,
 		TxBytes:      data,
-		TxHash:       s.hasher.SumHex(data),
+		TxHash:       domain.TxHash(data),
 		Tx:           tx,
 		HistoryMode:  s.mode,
 		StatePath:    domain.StateRoot + "/" + key,

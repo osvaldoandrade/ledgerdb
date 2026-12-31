@@ -67,7 +67,7 @@ func (p *Process) PolicyService(cfg cli.Config) cli.SchemaEnforcer {
 // db.yaml.
 func (p *Process) MigrateService(cfg cli.Config) cli.Migrator {
 	store := p.repo(cfg).Store
-	return migrateapp.NewService(cfg.RepoPath, migrateapp.Ports{
+	return migrateapp.NewService(migrateapp.Ports{
 		Applier:  collectionService(cfg.RepoPath, store),
 		Manifest: store,
 		Files:    filesystem.MigrationFiles{RepoPath: cfg.RepoPath},

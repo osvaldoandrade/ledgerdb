@@ -27,8 +27,8 @@ import (
 // replayed (those since the newest self-contained one), b the bytes loaded
 // (those k when the walk links the chain, the whole stream otherwise) and d
 // the size of the document.
-func rebuild(ctx context.Context, store chain.StreamStore, decoder chain.Decoder, hasher chain.Hasher, patcher chain.Patcher, streamPath, head string) ([]byte, chain.Entry, error) {
-	entries, err := chain.Load(ctx, chain.NewStreamSource(store, streamPath), decoder, hasher, chain.LoadOptions{Head: head})
+func rebuild(ctx context.Context, store chain.StreamStore, decoder chain.Decoder, patcher chain.Patcher, streamPath, head string) ([]byte, chain.Entry, error) {
+	entries, err := chain.Load(ctx, store, streamPath, decoder, chain.LoadOptions{Head: head})
 	if err != nil {
 		return nil, chain.Entry{}, mapChainErr(err)
 	}
@@ -75,8 +75,8 @@ func rehydrateHead(ctx context.Context, entries []chain.Entry, patcher chain.Pat
 //
 // Time: O(b) | Space: O(b), where b is the bytes of the stream's
 // transactions.
-func loadStream(ctx context.Context, store chain.StreamReader, decoder chain.Decoder, hasher chain.Hasher, streamPath string) (*chain.Index, string, error) {
-	head, err := store.LoadStreamHead(ctx, streamPath)
+func loadStream(ctx context.Context, store chain.StreamReader, decoder chain.Decoder, streamPath string) (*chain.Index, string, error) {
+	head, _, err := store.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -87,7 +87,7 @@ func loadStream(ctx context.Context, store chain.StreamReader, decoder chain.Dec
 	if err != nil {
 		return nil, "", err
 	}
-	index, err := chain.IndexBlobs(blobs, decoder, hasher, chain.IndexOptions{})
+	index, err := chain.IndexBlobs(blobs, decoder, chain.IndexOptions{})
 	if err != nil {
 		return nil, "", err
 	}

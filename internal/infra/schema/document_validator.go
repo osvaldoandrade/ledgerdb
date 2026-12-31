@@ -39,7 +39,7 @@ type CollectionSource interface {
 	ReadCollectionSchema(ctx context.Context, collection string) ([]byte, error)
 }
 
-// DocumentValidator implements docapp.SchemaValidator: collections whose
+// DocumentValidator implements docapp.DocumentValidator: collections whose
 // policy enables enforce_schema have every written document validated
 // against their JSON schema, and each transaction records the version of
 // the schema that accepted it (see ValidateDocument).
@@ -95,7 +95,7 @@ func NewCache() *Cache {
 	return &Cache{}
 }
 
-// ValidateDocument implements docapp.SchemaValidator: it validates
+// ValidateDocument implements docapp.DocumentValidator: it validates
 // document, about to be written to collection in the repository the source
 // is bound to, when the collection enforces its schema, and returns the
 // version of the schema that accepted it, which the transaction records.

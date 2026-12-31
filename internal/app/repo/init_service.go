@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -18,7 +19,7 @@ import (
 type InitService struct {
 	repoPath string
 	store    Store
-	clock    Clock
+	clock    chain.Clock
 }
 
 // InitOptions configures InitService.Init; empty values take the defaults.

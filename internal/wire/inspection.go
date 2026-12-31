@@ -11,21 +11,21 @@ import (
 // repository of cfg, on a store of cfg, which decodes a transaction blob and
 // hashes its bytes with the codecs of the process.
 func (p *Process) InspectService(cfg cli.Config) cli.BlobInspector {
-	return inspectapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
+	return inspectapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs.Decoder)
 }
 
 // VerifyService implements cli.Inspection: `integrity verify` of the
 // repository of cfg, on a store of cfg, which scans the streams and keeps
 // the verified refs; the codecs of the process decode, link and replay.
 func (p *Process) VerifyService(cfg cli.Config) cli.IntegrityVerifier {
-	return integrityapp.NewVerifyService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
+	return integrityapp.NewVerifyService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs.Decoder, p.Codecs.Patcher)
 }
 
 // StatsService implements cli.Inspection: `ledgerdb stats` of the
 // repository of cfg, on a store of cfg, which decodes the transactions it
 // counts.
 func (p *Process) StatsService(cfg cli.Config) cli.StatsReader {
-	return statsapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
+	return statsapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs.Decoder)
 }
 
 // DiffService implements cli.Inspection: `ledgerdb diff` of the repository

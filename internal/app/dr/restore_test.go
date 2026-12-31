@@ -114,7 +114,7 @@ func (f *fakeVerifier) Verify(_ context.Context, _ string, opts integrityapp.Ver
 
 // newRestoreService builds a RestoreService the way the CLI does: over the
 // real archive and file adapter.
-func newRestoreService(restorer dr.BundleRestorer, verifier dr.IntegrityVerifier, clock dr.Clock) *dr.RestoreService {
+func newRestoreService(restorer dr.BundleRestorer, verifier dr.IntegrityVerifier, clock chain.Clock) *dr.RestoreService {
 	return dr.NewRestoreService(dr.RestorePorts{Restorer: restorer, Verifier: verifier, Files: backupfile.Files{}, Clock: clock})
 }
 

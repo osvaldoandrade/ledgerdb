@@ -1,6 +1,7 @@
 package core
 
 import (
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
@@ -17,5 +18,5 @@ import (
 // Requires: mode is the history mode the document writes of r are built
 // with.
 func (r Repo) RemoteService(mode domain.HistoryMode) *remoteapp.Service {
-	return remoteapp.NewService(r.Store, r.p.Codecs, mode)
+	return remoteapp.NewService(remoteapp.Ports{Repo: r.Store, Encoder: r.p.Codecs.Encoder, Decoder: r.p.Codecs.Decoder, Clock: r.p.Codecs.Clock, IDs: r.p.Codecs.IDs, Sleeper: chain.Timer{}}, mode)
 }

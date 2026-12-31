@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/backupfix"
@@ -30,7 +31,7 @@ import (
 // charBackupService builds the backup use case of the repository at
 // repoDir over files, which it binds to the same repository as a composition
 // root does, with a bundler that writes payload and no sidecar snapshotter.
-func charBackupService(repoDir string, payload []byte, files Files, clock dr.Clock) *dr.BackupService {
+func charBackupService(repoDir string, payload []byte, files Files, clock chain.Clock) *dr.BackupService {
 	files.RepoPath = repoDir
 	return dr.NewBackupService(repoDir, dr.BackupPorts{Bundler: &backupfix.Bundler{Payload: payload}, Files: files, Clock: clock}, buildinfo.ResolvedVersion())
 }

@@ -10,7 +10,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
@@ -36,14 +35,15 @@ func TestVerifyReportsTheFirstFailureOfAStream(t *testing.T) {
 	headErr := errors.New("read HEAD: permission denied")
 	txsErr := errors.New("read tx tree: object not found")
 	good := domain.Transaction{TxID: "t1", Timestamp: 1, Collection: "users", DocID: "doc", Op: domain.TxOpPut, Snapshot: []byte(`{"a":1}`)}
+	// The hash of a fake transaction is the real one, of its name.
+	h := func(name string) string { return domain.TxHash([]byte(name)) }
 	codecs := chain.Codecs{
 		// "garbage" is not in the table, so it does not decode; "no-id"
 		// decodes into a transaction without an id, which is not valid.
 		Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{"good": good, "no-id": {Timestamp: 1, Collection: "users", DocID: "bad", Op: domain.TxOpDelete}}},
-		Hasher:  fakes.MapHasher{Values: map[string]string{"good": "h-good", "no-id": "h-no-id", "garbage": "h-garbage"}},
 		Patcher: fakes.Patcher{},
 	}
-	valid := StreamData{Path: testStreamPath, HeadHash: "h-good", Txs: []chain.TxBlob{{Path: testStreamPath + "/tx/1_put.txpb", Bytes: []byte("good")}}}
+	valid := StreamData{Path: testStreamPath, HeadHash: h("good"), Txs: []chain.TxBlob{{Path: testStreamPath + "/tx/1_put.txpb", Bytes: []byte("good")}}}
 	cases := []struct {
 		name    string
 		data    StreamData
@@ -54,24 +54,24 @@ func TestVerifyReportsTheFirstFailureOfAStream(t *testing.T) {
 			chain.IssueHeadRead, "read HEAD: permission denied"},
 		{"HEAD cannot be read, nor the transactions", StreamData{HeadErr: headErr, TxsErr: txsErr},
 			chain.IssueHeadRead, "read HEAD: permission denied"},
-		{"the transactions cannot be read", StreamData{HeadHash: "h-no-id", TxsErr: txsErr},
+		{"the transactions cannot be read", StreamData{HeadHash: h("no-id"), TxsErr: txsErr},
 			chain.IssueTxRead, "read tx tree: object not found"},
-		{"the transactions cannot be read, though some came", StreamData{HeadHash: "h-no-id", TxsErr: txsErr, Txs: []chain.TxBlob{blob(1, "garbage")}},
+		{"the transactions cannot be read, though some came", StreamData{HeadHash: h("no-id"), TxsErr: txsErr, Txs: []chain.TxBlob{blob(1, "garbage")}},
 			chain.IssueTxRead, "read tx tree: object not found"},
-		{"HEAD names a stream without transactions", StreamData{HeadHash: "h-no-id"},
+		{"HEAD names a stream without transactions", StreamData{HeadHash: h("no-id")},
 			chain.IssueTxMissing, "no tx blobs found"},
-		{"a transaction does not decode", StreamData{HeadHash: "h-garbage", Txs: []chain.TxBlob{blob(1, "garbage")}},
+		{"a transaction does not decode", StreamData{HeadHash: h("garbage"), Txs: []chain.TxBlob{blob(1, "garbage")}},
 			chain.IssueTxDecode, "decode tx " + bad + "/tx/1_put.txpb: missing tx"},
-		{"a transaction decodes but is not valid", StreamData{HeadHash: "h-no-id", Txs: []chain.TxBlob{blob(1, "no-id")}},
+		{"a transaction decodes but is not valid", StreamData{HeadHash: h("no-id"), Txs: []chain.TxBlob{blob(1, "no-id")}},
 			chain.IssueTxInvalid, "invalid tx " + bad + "/tx/1_put.txpb: " + domain.ErrTxIDRequired.Error()},
-		{"the first transaction that fails ends the check", StreamData{HeadHash: "h-garbage", Txs: []chain.TxBlob{blob(1, "no-id"), blob(2, "garbage")}},
+		{"the first transaction that fails ends the check", StreamData{HeadHash: h("garbage"), Txs: []chain.TxBlob{blob(1, "no-id"), blob(2, "garbage")}},
 			chain.IssueTxInvalid, "invalid tx " + bad + "/tx/1_put.txpb: " + domain.ErrTxIDRequired.Error()},
 	}
 	for _, tc := range cases {
 		for _, deep := range []bool{false, true} {
 			tc.data.Path = bad
 			store := &scanStore{commit: "c1", streams: []StreamData{tc.data, valid}}
-			result, err := NewVerifyService(t.TempDir(), store, codecs).Verify(context.Background(), VerifyOptions{Deep: deep, Workers: 2})
+			result, err := NewVerifyService(t.TempDir(), store, codecs.Decoder, codecs.Patcher).Verify(context.Background(), VerifyOptions{Deep: deep, Workers: 2})
 			if err != nil {
 				t.Fatalf("%s (deep %v): Verify: %v", tc.name, deep, err)
 			}
@@ -180,7 +180,7 @@ func TestVerifyCancelledWhileItRuns(t *testing.T) {
 				}
 				store.streams = append(store.streams, data)
 			}
-			svc := NewVerifyService(t.TempDir(), store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+			svc := NewVerifyService(t.TempDir(), store, txv3.Decoder{}, jsonpatch.Patcher{})
 
 			result, err := svc.Verify(ctx, VerifyOptions{Incremental: true, Workers: 4})
 			if !errors.Is(err, context.Canceled) {
@@ -241,7 +241,7 @@ func TestDeepVerifyCancelledWhileItReplays(t *testing.T) {
 			store.streams = append(store.streams, b.data(nil))
 		}
 		patcher := cancellingPatcher{cancel: cancel, after: 6, calls: new(atomic.Int32)}
-		svc := NewVerifyService(t.TempDir(), store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: patcher})
+		svc := NewVerifyService(t.TempDir(), store, txv3.Decoder{}, patcher)
 
 		result, err := svc.Verify(ctx, VerifyOptions{Deep: true, Workers: workers})
 		cancel()

@@ -213,12 +213,18 @@ func applyRepoDefaults(repo *git.Repository) error {
 // with the path of s as both the resolved and the given path). With
 // WriteManifest it is the manifest port of the migrations.
 //
-// Errors and concurrency: those of Runtime.ResolveManifest; ctx ends a
-// detection between two collections.
+// Errors and concurrency: domain.ErrRepoPathRequired, itself, for a store
+// bound to a blank path, before anything is read: the migrations keep no
+// path of their own to check, and without this guard the blank path would
+// name the working directory, whose db.yaml would be read. Then those of
+// Runtime.ResolveManifest; ctx ends a detection between two collections.
 //
 // Time: O(m) | Space: O(m), where m is the size of db.yaml; without one,
 // the cost of detecting the format (see Runtime.ResolveManifest).
 func (s *Store) LoadManifest(ctx context.Context) (domain.Manifest, error) {
+	if err := domain.RequireRepoPath(s.repoPath); err != nil {
+		return domain.Manifest{}, err
+	}
 	manifest, _, err := s.rt.ResolveManifest(ctx, s.repoPath, s.repoPath)
 	return manifest, err
 }

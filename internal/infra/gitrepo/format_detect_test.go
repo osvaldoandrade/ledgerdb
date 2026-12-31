@@ -14,7 +14,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -42,7 +41,7 @@ func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout,
 
 	parent := ""
 	if mode != domain.HistoryModeAmend {
-		head, err := store.LoadStreamHead(ctx, streamPath)
+		head, _, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil {
 			t.Fatalf("LoadStreamHead: %v", err)
 		}
@@ -61,7 +60,7 @@ func putFormatTestDoc(t testing.TB, repoPath string, layout domain.StreamLayout,
 	if err != nil {
 		t.Fatalf("encode tx: %v", err)
 	}
-	txHash := hash.SHA256{}.SumHex(txBytes)
+	txHash := domain.TxHash(txBytes)
 	if _, err := store.PutTx(ctx, chain.TxWrite{
 		StreamPath:   streamPath,
 		TxBytes:      txBytes,

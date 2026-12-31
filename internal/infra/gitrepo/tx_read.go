@@ -29,9 +29,11 @@ const headTxDir = domain.TxDirName + "/"
 // errHeadTxMissing is the class of a HEAD file, of a stream or of a state
 // entry, that names no transaction file of its own directory: the file is
 // not there, or what HEAD holds is not "tx/<file name>" and could name a
-// file of another stream. Every reader wraps it (errors.Is), each with the
-// text it always gave the failure.
-var errHeadTxMissing = errors.New("stream tx missing")
+// file of another stream. It is the domain's sentinel
+// (domain.ErrHeadTxMissing), so that a use case and a driver can match it;
+// every reader wraps it (errors.Is), each with the text it always gave the
+// failure.
+var errHeadTxMissing = domain.ErrHeadTxMissing
 
 // headTxError is an error of the class errHeadTxMissing whose text is not
 // that of the class: the reader's own.

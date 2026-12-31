@@ -113,9 +113,7 @@ func TestStoreThatCannotWalkIsReadInFull(t *testing.T) {
 			t.Errorf("%s: reverted to %s (%s), want a PUT of {\"n\":2}", name, tx.Snapshot, tx.Op)
 		}
 		patched, _, _ := seedMixedStream(t)
-		patch := NewPatchService("repo", Ports{Read: reader(patched), Write: patched},
-			chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: newTickClock(), IDs: newSeqIDs()},
-			domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
+		patch := NewPatchService("repo", PatchPorts{Read: reader(patched), Write: patched, Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Clock: newTickClock(), IDs: newSeqIDs()}, domain.StreamLayoutSharded, domain.HistoryModeAppend, Options{})
 		if _, err := patch.Patch(ctx, "users", "doc", []byte(`[{"op":"add","path":"/x","value":true}]`)); err != nil {
 			t.Errorf("%s: Patch: %v", name, err)
 		} else if state, err := realDecoder.Decode(patched.Streams[domain.StatePath(domain.StreamLayoutSharded, "users", "doc")].Files[domain.TxCompactFile]); err != nil || string(state.Snapshot) != `{"n":4,"snap":true,"x":true}` {

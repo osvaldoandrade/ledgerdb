@@ -1,37 +1,9 @@
-// Package migrate hosts ordered schema migration use cases.
-//
-// A migration is a file NNNN_slug.json in the repository's migrations
-// directory that holds a collection, its JSON Schema and its indexes;
-// applying it is a `collection apply` of that collection, and the manifest
-// (db.yaml) records the names of the applied ones. The package decides which
-// files are migrations and in which order they apply, which are pending, and
-// what is recorded after each one.
-//
-// The package does no I/O itself: the migration files are reached through
-// MigrationFiles (internal/infra/filesystem implements it), the manifest and
-// the collection use case through ManifestStore and CollectionApplier, given
-// to NewService as named Ports. A Service is bound to one repository, the
-// path the driver resolved once, and so are its ports: no method or port
-// takes a repository path.
-//
-// Errors: the sentinels below can be matched with errors.Is. The CLI prints
-// their texts and reports them as invalid input, so the texts never change.
-//
-// Concurrency: a Service holds only its bound path and its ports and never
-// changes them, so it is safe for concurrent use whenever its ports are; two
-// applies on one repository are not coordinated here, and take no lock. An
-// apply changes of the manifest only the list of applied migrations, and
-// reads the manifest again right before each write (Service.record), so
-// what another process wrote there since the apply began (a repair, the
-// migration another apply recorded) is kept; only a write that lands in the
-// instant between that read and the write is still lost.
 package migrate
 
 import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -41,125 +13,23 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// Errors a caller can match with errors.Is; each comes wrapped with the
-// name or number it is about ("<sentinel>: <name>").
-var (
-	// ErrInvalidMigrationName is returned when a migration filename does
-	// not match NNNN_slug.json.
-	ErrInvalidMigrationName = errors.New("invalid migration filename (expected NNNN_slug.json)")
-	// ErrTargetNotFound is returned when --target references an unknown
-	// migration number.
-	ErrTargetNotFound = errors.New("target migration not found")
-	// ErrAppliedMissing is returned when a previously-applied migration is
-	// missing on disk.
-	ErrAppliedMissing = errors.New("applied migration missing from migrations directory")
-)
-
-// CollectionApplier executes a single migration step (collection apply) on
-// the repository it is bound to, the service's: it stores schema, byte for
-// byte as the migration holds it, as the schema of collection.
-type CollectionApplier interface {
-	Apply(ctx context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error
-}
-
-// ManifestStore reads and writes the manifest of the repository it is bound
-// to.
-type ManifestStore interface {
-	// LoadManifest returns the manifest: db.yaml, or, without it, the
-	// format the store detects from the documents, which ctx can end.
-	LoadManifest(ctx context.Context) (domain.Manifest, error)
-	// WriteManifest writes manifest as db.yaml.
-	WriteManifest(ctx context.Context, manifest domain.Manifest) error
-}
-
-// MigrationFiles is the file side of migrations: the migration files of the
-// repository it is bound to. An implementation must be safe for concurrent
-// use.
-type MigrationFiles interface {
-	// List returns the migrations directory of the repository and the
-	// names of the files in it, in name order; directories are left out,
-	// whatever their name. A repository without that directory has no
-	// files: no names and no error. The error of a directory that cannot be
-	// read is returned unwrapped.
-	List(ctx context.Context) (dir string, names []string, err error)
-	// Read returns the content of the migration file at path, a name List
-	// returned joined to its directory. Its error is unwrapped.
-	Read(ctx context.Context, path string) ([]byte, error)
-}
-
-// Ports are the ports of a Service, all bound to its repository: the
-// collection use case that applies a migration, the manifest that records
-// the applied ones, and the migration files.
-//
-// Why named fields: three ports of one constructor read better by name.
-type Ports struct {
-	Applier  CollectionApplier
-	Manifest ManifestStore
-	Files    MigrationFiles
-}
-
 // Service runs and reports on the ordered migrations of one repository.
 //
-// Invariants: repoPath is the repository the service is bound to, which the
-// driver resolved; the ports are bound to the same repository, so the
-// service only checks that it is not blank.
+// Invariants: the ports are bound to one repository, the path the driver
+// resolved, so the service holds no path: a blank one is refused by the
+// manifest store, the first port every call asks (ManifestStore).
 // Concurrency: the fields are set by NewService and never change; see the
 // package comment.
 type Service struct {
-	repoPath string
 	applier  CollectionApplier
 	manifest ManifestStore
 	files    MigrationFiles
 }
 
-// NewService constructs a migration Service bound to the repository at
-// repoPath, over ports bound to the same repository.
-func NewService(repoPath string, ports Ports) *Service {
-	return &Service{repoPath: repoPath, applier: ports.Applier, manifest: ports.Manifest, files: ports.Files}
-}
-
-// Migration is a single migration file descriptor. Name, the file name
-// without ".json", is what the manifest records. No code reads Slug: it
-// stays because TestCharDiscoveryOrderAndIgnoredEntries compares whole
-// Migration values.
-type Migration struct {
-	Name     string // e.g. "0001_users"
-	Number   int    // the leading digits as a number: 1
-	Slug     string // the rest of the name: "users"
-	FullPath string // the .json file: the directory List returned, joined with the name
-}
-
-// MigrationPayload is the on-disk shape for a migration file. Schema is kept
-// as the file holds it, byte for byte; each entry of Indexes is a field
-// that becomes a single-field index named after it. Unknown keys are
-// ignored.
-type MigrationPayload struct {
-	Collection string          `json:"collection"`
-	Schema     json.RawMessage `json:"schema"`
-	Indexes    []string        `json:"indexes,omitempty"`
-}
-
-// ApplyOptions controls Apply behaviour.
-type ApplyOptions struct {
-	Target int  // 0 or negative = apply all pending; else stop after number Target
-	DryRun bool // do not mutate state: report the plan in ApplyResult.Pending
-}
-
-// ApplyResult summarizes an Apply run. A list with nothing in it is nil, so
-// it encodes as null (the CLI prints its own [] instead). Only tests encode
-// it and StatusResult by their JSON tags: TestCharApplyRunsEachMigration,
-// TestCharApplyPlan and TestCharStatus pin that form.
-type ApplyResult struct {
-	Applied []string `json:"applied"` // the migrations applied, in order
-	Pending []string `json:"pending"` // a dry run's plan; nil otherwise
-	DryRun  bool     `json:"dry_run"`
-}
-
-// StatusResult summarizes migration status. Neither list is ever nil, so
-// both encode as [] when empty.
-type StatusResult struct {
-	Applied []string `json:"applied"` // the manifest's list, as it is
-	Pending []string `json:"pending"` // the migrations on disk it does not name
+// NewService constructs a migration Service over ports bound to one
+// repository.
+func NewService(ports Ports) *Service {
+	return &Service{applier: ports.Applier, manifest: ports.Manifest, files: ports.Files}
 }
 
 // Apply runs pending migrations in order: the migrations on disk that the
@@ -279,21 +149,18 @@ func (s *Service) Status(ctx context.Context) (StatusResult, error) {
 	return result, nil
 }
 
-// load checks the bound repository path and reads what Apply and Status
-// start from: the manifest, then the migrations on disk in the order they
-// apply.
+// load reads what Apply and Status start from: the manifest, then the
+// migrations on disk in the order they apply.
 //
-// Errors: domain.ErrRepoPathRequired for a blank bound path, before any
-// port is called; the manifest store's error as it is; those of
+// Errors: the manifest store's error as it is, domain.ErrRepoPathRequired
+// among them for a store bound to a blank path, which it answers before it
+// reads anything, so that nothing else is asked; those of
 // discoverMigrations.
 // Concurrency: see the package comment.
 //
 // Time: O(n + m·log m) | Space: O(n), plus the ports' costs, with n and m
 // as in discoverMigrations.
 func (s *Service) load(ctx context.Context) (domain.Manifest, []Migration, error) {
-	if err := domain.RequireRepoPath(s.repoPath); err != nil {
-		return domain.Manifest{}, nil, err
-	}
 	manifest, err := s.manifest.LoadManifest(ctx)
 	if err != nil {
 		return domain.Manifest{}, nil, err

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
@@ -24,39 +23,47 @@ const (
 	backoffDoublings = 6
 )
 
+// Ports are the ports of the Service: the repository it keeps in step with
+// its origin, what reads and makes the transactions of a resolution (TxV3,
+// the time, the id), and what a pass that lost a race waits through.
+type Ports struct {
+	Repo    Repository
+	Encoder chain.Encoder
+	Decoder chain.Decoder
+	Clock   chain.Clock
+	IDs     chain.IDGenerator
+	Sleeper chain.Sleeper
+}
+
 // Service keeps one repository in step with its origin: Fetch, Push, Sync
 // and WriteThenSync.
 //
 // Invariants: every field is set by NewService and never changed; mode is
-// append or amend. sleep and randInt64N are nil outside tests.
+// append or amend.
 // Concurrency: see the package comment.
 type Service struct {
 	repo    Repository
 	encoder chain.Encoder
 	decoder chain.Decoder
-	hasher  chain.Hasher
 	clock   chain.Clock
 	ids     chain.IDGenerator
+	sleeper chain.Sleeper
 	mode    domain.HistoryMode // the history mode of the commits a resolution writes
-
-	// sleep and randInt64N are replaced by tests.
-	sleep      func(ctx context.Context, d time.Duration) error
-	randInt64N func(n int64) int64
 }
 
-// NewService builds the service of the repository repo is bound to, with
-// the codecs of the process (encoder, decoder, hasher, clock, ids), whose
+// NewService builds the service of the repository ports.Repo is bound to,
+// with the codecs, the clock and the id generator of the process, whose
 // resolutions follow mode, the history mode the document writes of the
 // repository are built with; a mode that is not valid falls back to append
 // (domain.NormalizeHistoryMode).
-func NewService(repo Repository, codecs chain.Codecs, mode domain.HistoryMode) *Service {
+func NewService(ports Ports, mode domain.HistoryMode) *Service {
 	return &Service{
-		repo:    repo,
-		encoder: codecs.Encoder,
-		decoder: codecs.Decoder,
-		hasher:  codecs.Hasher,
-		clock:   codecs.Clock,
-		ids:     codecs.IDs,
+		repo:    ports.Repo,
+		encoder: ports.Encoder,
+		decoder: ports.Decoder,
+		clock:   ports.Clock,
+		ids:     ports.IDs,
+		sleeper: ports.Sleeper,
 		mode:    domain.NormalizeHistoryMode(mode),
 	}
 }
@@ -259,7 +266,7 @@ func (s *Service) pass(ctx context.Context, policy domain.ConflictPolicy, result
 
 // backoff waits before pass attempt for a random time of 1 ns to limit,
 // where limit is backoffBase doubled for each pass after the second, at
-// most backoffDoublings times.
+// most backoffDoublings times (domain.Backoff).
 //
 // Requires: attempt >= 2.
 // Errors: the context's error when it ends first.
@@ -270,23 +277,8 @@ func (s *Service) pass(ctx context.Context, policy domain.ConflictPolicy, result
 // doubling turns the twentieth pass into a wait of hours, and overflows
 // past the thirty-eighth.
 func (s *Service) backoff(ctx context.Context, attempt int) error {
-	limit := int64(backoffBase) << min(attempt-2, backoffDoublings)
-	random := s.randInt64N
-	if random == nil {
-		random = rand.Int64N
-	}
-	wait := time.Duration(random(limit) + 1)
-	if s.sleep != nil {
-		return s.sleep(ctx, wait)
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	limit := domain.Backoff(backoffBase, backoffBase<<backoffDoublings, attempt-2)
+	return s.sleeper.Sleep(ctx, time.Duration(s.sleeper.Jitter(int64(limit))+1))
 }
 
 // Stage names an exchange with origin of WriteThenSync, for a driver that

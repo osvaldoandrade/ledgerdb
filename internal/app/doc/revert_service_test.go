@@ -22,24 +22,11 @@ func (passCanonicalizer) Canonicalize(ctx context.Context, input []byte) ([]byte
 	return input, nil
 }
 
-// dataHasher hashes bytes to "hash:" followed by the bytes themselves, so a
-// test writes the parent links of its fake blobs by hand. It is not
-// fakes.MapHasher, which knows only the blobs a test lists: a revert hashes
-// the transaction it writes too.
-type dataHasher struct{}
-
-// SumHex returns "hash:" and data.
-func (dataHasher) SumHex(data []byte) string {
-	return "hash:" + string(data)
-}
-
 // TestRevertRequiresReference checks that a revert that names neither a tx
 // id nor a tx hash fails with ErrTxReferenceRequired.
 func TestRevertRequiresReference(t *testing.T) {
 	store := &fakeStore{}
-	service := NewRevertService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: passCanonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Hasher: dataHasher{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}},
-		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
+	service := NewRevertService("repo", RevertPorts{Read: store, Write: store, Canonicalizer: passCanonicalizer{}, Encoder: &fakes.Encoder{}, Decoder: fakes.MapDecoder{}, Clock: fakes.Clock{}, IDs: fakes.IDs{}}, domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{})
 	if !errors.Is(err, ErrTxReferenceRequired) {
@@ -53,7 +40,7 @@ func TestRevertRequiresReference(t *testing.T) {
 // nothing is replayed on top of it.
 func TestRevertUsesTargetSnapshot(t *testing.T) {
 	store := &fakeStore{
-		head: "hash:tx2",
+		head: hashOf("tx2"),
 		txs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
@@ -76,7 +63,7 @@ func TestRevertUsesTargetSnapshot(t *testing.T) {
 				DocID:      "u1",
 				Op:         domain.TxOpPatch,
 				Patch:      []byte(`[{"op":"replace","path":"/a","value":2}]`),
-				ParentHash: "hash:tx1",
+				ParentHash: hashOf("tx1"),
 			},
 		},
 	}
@@ -84,9 +71,7 @@ func TestRevertUsesTargetSnapshot(t *testing.T) {
 	clock := fakes.Clock{At: time.Unix(1, 0).UTC()}
 	idGen := fakes.IDs{ID: "01HREV"}
 
-	service := NewRevertService("repo", Ports{Read: store, Write: store},
-		chain.Codecs{Canonicalizer: passCanonicalizer{}, Encoder: encoder, Decoder: decoder, Hasher: dataHasher{}, Clock: clock, IDs: idGen},
-		domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
+	service := NewRevertService("repo", RevertPorts{Read: store, Write: store, Canonicalizer: passCanonicalizer{}, Encoder: encoder, Decoder: decoder, Clock: clock, IDs: idGen}, domain.StreamLayoutFlat, domain.HistoryModeAppend, Options{})
 
 	_, err := service.Revert(context.Background(), "users", "u1", RevertOptions{TxID: "tx1"})
 	if err != nil {

@@ -7,7 +7,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -39,12 +38,12 @@ func BenchmarkVerify(b *testing.B) {
 		} {
 			ts += 1000
 			tx.TxID, tx.Timestamp, tx.Collection, tx.DocID, tx.ParentHash = fmt.Sprintf("01TX%020d%02d", i, j), ts, "users", docID, head
-			encoded, err := txv3.Encode(tx)
+			encoded, err := txv3.Encoder{}.Encode(tx)
 			if err != nil {
 				b.Fatal(err)
 			}
 			data.Txs = append(data.Txs, chain.TxBlob{Path: fmt.Sprintf("%s/tx/%d_%s.txpb", data.Path, ts, tx.Op), Bytes: encoded})
-			head = hash.SHA256{}.SumHex(encoded)
+			head = domain.TxHash(encoded)
 		}
 		data.HeadHash = head
 		store.streams = append(store.streams, data)

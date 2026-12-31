@@ -12,10 +12,6 @@ import (
 const (
 	DueMinBackoff = time.Minute
 	DueMaxBackoff = time.Hour
-	// dueMaxDoublings is the number of doublings after which the wait has
-	// passed DueMaxBackoff (one minute doubled six times is 64 minutes). The
-	// doubling stops there, so that no number of failures overflows it.
-	dueMaxDoublings = 6
 )
 
 // DuePolicy decides when a process that stays resident on a repository and
@@ -96,7 +92,9 @@ func (p *DuePolicy) Due(stats domain.ObjectStats) bool {
 //
 // Guarantees: a failure counts in Failures and moves NotBefore to the
 // clock's time plus the wait, which is DueMinBackoff doubled by every
-// failure before it in a row, at most DueMaxBackoff, so that a missing git
+// failure before it in a row, at most DueMaxBackoff (domain.Backoff, whose
+// doubling stops at the cap, so no number of failures overflows it), so
+// that a missing git
 // binary or a busy repository does not cost every idle period; Baseline
 // stays. A clean run clears Failures and NotBefore and makes the pending
 // count it left (result.After) the Baseline.
@@ -109,7 +107,7 @@ func (p *DuePolicy) Ran(result RunResult, err error) time.Duration {
 		return 0
 	}
 	p.Failures++
-	wait := min(DueMinBackoff<<min(p.Failures-1, dueMaxDoublings), DueMaxBackoff)
+	wait := domain.Backoff(DueMinBackoff, DueMaxBackoff, p.Failures-1)
 	p.NotBefore = p.Clock.Now().Add(wait)
 	return wait
 }
