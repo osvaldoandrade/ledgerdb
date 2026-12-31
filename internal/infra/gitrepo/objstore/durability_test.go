@@ -15,10 +15,11 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // newTestBatch returns an object batch at durability over a new, empty bare
-// repository (newBareRepo) opened with go-git, with that repository and its
+// repository (gittest.NewBareRepo) opened with go-git, with that repository and its
 // git directory. The batch uses the flush primitives of the platform; tests
 // that count flushes replace batch.ops. Fails the test when the repository does
 // not open.
@@ -26,12 +27,12 @@ import (
 // Time: O(1) | Space: O(1): one git init and one open on disk.
 func newTestBatch(t *testing.T, durability domain.Durability) (*Batch, *git.Repository, string) {
 	t.Helper()
-	dir := newBareRepo(t)
+	dir := gittest.NewBareRepo(t)
 	repo, err := git.PlainOpen(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewBatch(repo.Storer, dir, durability, PlatformOps), repo, dir
+	return NewBatch(repo.Storer, dir, durability, PlatformOps()), repo, dir
 }
 
 // TestObjectBatchPublishesOnePack checks the publish protocol of a batch in
@@ -46,8 +47,8 @@ func newTestBatch(t *testing.T, durability domain.Durability) (*Batch, *git.Repo
 func TestObjectBatchPublishesOnePack(t *testing.T) {
 	t.Parallel()
 	batch, _, gitDir := newTestBatch(t, domain.DurabilityFull)
-	counter := &syncCounter{packDir: filepath.Join(gitDir, "objects", "pack")}
-	batch.Ops = counter.ops()
+	counter := &gittest.SyncCounter{PackDir: filepath.Join(gitDir, "objects", "pack")}
+	batch.Ops = syncOps(counter)
 
 	first, err := WriteBlob(batch, []byte("alpha"))
 	if err != nil {
@@ -63,25 +64,25 @@ func TestObjectBatchPublishesOnePack(t *testing.T) {
 	if got := len(batch.pending); got != 2 {
 		t.Fatalf("expected 2 staged objects (duplicate skipped), got %d", got)
 	}
-	if n := counter.writeouts.Load(); n != 0 || len(packFilesIn(t, gitDir, "*")) != 0 {
+	if n := counter.Writeouts.Load(); n != 0 || len(gittest.PackFilesIn(t, gitDir, "*")) != 0 {
 		t.Fatalf("objects reached the disk before publish (writeouts=%d)", n)
 	}
 
 	if err := batch.Publish(); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	if counter.writeouts.Load() != 2 || counter.barriers.Load() != 1 || counter.dirs.Load() != 1 {
+	if counter.Writeouts.Load() != 2 || counter.Barriers.Load() != 1 || counter.Dirs.Load() != 1 {
 		t.Fatalf("expected pack+index writeouts, one barrier and one directory sync; got writeouts=%d barriers=%d dirs=%d",
-			counter.writeouts.Load(), counter.barriers.Load(), counter.dirs.Load())
+			counter.Writeouts.Load(), counter.Barriers.Load(), counter.Dirs.Load())
 	}
-	if counter.visibleAtBarrier.Load() {
+	if counter.VisibleAtBarrier.Load() {
 		t.Fatal("pack visible before the barrier")
 	}
-	packs, idxs := packFilesIn(t, gitDir, "pack-*.pack"), packFilesIn(t, gitDir, "pack-*.idx")
+	packs, idxs := gittest.PackFilesIn(t, gitDir, "pack-*.pack"), gittest.PackFilesIn(t, gitDir, "pack-*.idx")
 	if len(packs) != 1 || len(idxs) != 1 || len(batch.packs) != 1 {
 		t.Fatalf("expected exactly one pack and index, got %v %v", packs, idxs)
 	}
-	if left := stagedTempFiles(t, gitDir); len(left) != 0 {
+	if left := gittest.StagedTempFiles(t, gitDir); len(left) != 0 {
 		t.Fatalf("temporary files left behind: %v", left)
 	}
 	if runtime.GOOS != "windows" {
@@ -114,8 +115,8 @@ func TestObjectBatchPublishesOnePack(t *testing.T) {
 	}
 
 	// Publishing again with nothing staged is a no-op.
-	if err := batch.Publish(); err != nil || counter.barriers.Load() != 1 || len(packFilesIn(t, gitDir, "pack-*.pack")) != 1 {
-		t.Fatalf("empty publish: err=%v barriers=%d", err, counter.barriers.Load())
+	if err := batch.Publish(); err != nil || counter.Barriers.Load() != 1 || len(gittest.PackFilesIn(t, gitDir, "pack-*.pack")) != 1 {
+		t.Fatalf("empty publish: err=%v barriers=%d", err, counter.Barriers.Load())
 	}
 }
 
@@ -140,7 +141,7 @@ func TestEncodePackIndexMatchesGitIndexPack(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		add(plumbing.BlobObject, fmt.Sprintf("blob number %d", i))
 	}
-	files, err := EncodePack(objects)
+	files, err := EncodePack(objects, PlatformOps())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,8 +202,8 @@ func TestEncodeEntryHeaderSizes(t *testing.T) {
 func TestObjectBatchRelaxedNeverSyncs(t *testing.T) {
 	t.Parallel()
 	batch, _, _ := newTestBatch(t, domain.DurabilityRelaxed)
-	counter := &syncCounter{}
-	batch.Ops = counter.ops()
+	counter := &gittest.SyncCounter{}
+	batch.Ops = syncOps(counter)
 	if _, err := WriteBlob(batch, []byte("gamma")); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +211,7 @@ func TestObjectBatchRelaxedNeverSyncs(t *testing.T) {
 	if err := batch.Publish(); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	if n := counter.writeouts.Load() + counter.barriers.Load() + counter.dirs.Load() + counter.externals.Load(); n != 0 {
+	if n := counter.Writeouts.Load() + counter.Barriers.Load() + counter.Dirs.Load() + counter.Externals.Load(); n != 0 {
 		t.Fatalf("relaxed durability synced %d times", n)
 	}
 }
@@ -243,7 +244,7 @@ func TestObjectBatchDiscardAndRollback(t *testing.T) {
 	if err := batch.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(packFilesIn(t, gitDir, "*")); n != 0 {
+	if n := len(gittest.PackFilesIn(t, gitDir, "*")); n != 0 {
 		t.Fatalf("discarded objects were published (%d pack files)", n)
 	}
 	_ = dropped
@@ -317,11 +318,11 @@ func TestBatchNamesItsObjectsItself(t *testing.T) {
 	if got, err := batch.SetEncodedObject(honest); err != nil || got != plumbing.ComputeHash(plumbing.BlobObject, []byte("from elsewhere")) {
 		t.Fatalf("an object of go-git's own: %s, %v", got, err)
 	}
-	lying := &lyingObject{claims: hashOf(9)}
+	lying := &lyingObject{claims: gittest.HashOf(9)}
 	lying.SetType(plumbing.BlobObject)
 	_, _ = lying.Write([]byte("something else"))
 	staged := len(batch.pending)
-	if _, err := batch.SetEncodedObject(lying); err == nil || err.Error() != "stage object "+hashOf(9).String()+": content does not match its hash" {
+	if _, err := batch.SetEncodedObject(lying); err == nil || err.Error() != "stage object "+gittest.HashOf(9).String()+": content does not match its hash" {
 		t.Fatalf("an object that claims another id: %v", err)
 	}
 	if len(batch.pending) != staged {

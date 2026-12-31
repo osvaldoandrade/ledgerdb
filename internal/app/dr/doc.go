@@ -11,7 +11,8 @@
 // Two invariants hold whatever happens meanwhile. An archive is one
 // consistent repository, also of a repository that is written while it is
 // backed up: its db.yaml never names a migration the rest of the archive
-// lacks, because the repository files are copied before the bundle is taken
+// lacks, because the repository files are copied before the bundle is
+// taken, and db.yaml before the files it names are listed
 // (BackupService.stageSources). A restore builds its repository in a private
 // directory of its own on the file system of the target, and moves it to the
 // target only once it is whole and verified: a target that did not exist

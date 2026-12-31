@@ -14,7 +14,9 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
@@ -30,7 +32,7 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	ctx := context.Background()
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
-	wantHead, err := NewStore(src).LoadStreamHead(ctx, domain.StreamPath(domain.StreamLayoutSharded, "users", "u1"))
+	wantHead, _, err := NewStore(src).LoadStreamHead(ctx, domain.StreamPath(domain.StreamLayoutSharded, "users", "u1"))
 	if err != nil || wantHead == "" {
 		t.Fatalf("source head: %q, %v", wantHead, err)
 	}
@@ -55,12 +57,61 @@ func TestCloneOfShardedRepositoryReadsDocuments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadManifest: %v", err)
 	}
-	gotHead, err := NewStore(dst).LoadStreamHead(ctx, domain.StreamPath(manifest.StreamLayout, "users", "u1"))
+	gotHead, _, err := NewStore(dst).LoadStreamHead(ctx, domain.StreamPath(manifest.StreamLayout, "users", "u1"))
 	if err != nil {
 		t.Fatalf("LoadStreamHead on clone: %v", err)
 	}
 	if gotHead != wantHead {
 		t.Fatalf("document not readable through the clone's manifest: head %q, want %q", gotHead, wantHead)
+	}
+}
+
+// TestCloneRefusesACollectionGitTakesForItsDirectory checks that a clone
+// refuses what a fetch and a sync refuse to bring into a repository
+// (TestSyncRefusesACollectionGitTakesForItsDirectory): an origin whose main
+// holds, under documents/ or under state/, a collection named as git names
+// its own directory, whose documents can never be read back and which
+// breaks `integrity verify` and `stats` for the whole repository. The clone
+// fails with the error of the fetch, and leaves nothing at its path, as a
+// clone whose copy fails does. Before, the clone copied such a main without
+// a look: the one way left to get the collection into a repository.
+func TestCloneRefusesACollectionGitTakesForItsDirectory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tc := range []struct{ path, name string }{
+		{"documents/.GIT/DOC_x/HEAD", ".GIT"},
+		{"state/.git/DOC_x/HEAD", ".git"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			t.Parallel()
+			src := initFormatTestRepo(t)
+			putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
+			repo, err := git.PlainOpen(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncTestCommitTree(t, src, []treeEdit{{Path: tc.path, Hash: blobFor(t, repo.Storer, "tx/current.txpb\n"), Mode: filemode.Regular}})
+
+			dst := filepath.Join(t.TempDir(), "clone")
+			err = testRuntime.Clone(ctx, src, dst)
+			want := fmt.Sprintf("origin's main holds the collection %q, which git takes for its own directory: invalid collection name", tc.name)
+			if !errors.Is(err, domain.ErrInvalidCollectionName) || err.Error() != want {
+				t.Fatalf("Clone of an origin with the collection: %v; want %q", err, want)
+			}
+			if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the refused clone left something at %s (%v)", dst, err)
+			}
+
+			// Nothing is in the way of a clone to the same path.
+			plain := initFormatTestRepo(t)
+			putFormatTestDoc(t, plain, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
+			if err := testRuntime.Clone(ctx, plain, dst); err != nil {
+				t.Fatalf("Clone of an origin without the collection, to the same path: %v", err)
+			}
+			if file, err := ReadManifestFile(dst); err != nil || !file.Exists {
+				t.Fatalf("db.yaml of the clone that followed: %+v, %v", file, err)
+			}
+		})
 	}
 }
 
@@ -164,7 +215,7 @@ func TestCloneResolvesRelativeTarget(t *testing.T) {
 	src := initFormatTestRepo(t)
 	putFormatTestDoc(t, src, domain.StreamLayoutSharded, domain.HistoryModeAppend, "users", "u1")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
-	wantHead, err := NewStore(src).LoadStreamHead(ctx, stream)
+	wantHead, _, err := NewStore(src).LoadStreamHead(ctx, stream)
 	if err != nil || wantHead == "" {
 		t.Fatalf("source head: %q, %v", wantHead, err)
 	}
@@ -182,14 +233,14 @@ func TestCloneResolvesRelativeTarget(t *testing.T) {
 		if file, err := ReadManifestFile(dst); err != nil || !file.Exists || file.Manifest.Name != tc.dir {
 			t.Fatalf("db.yaml of the clone into %q = %+v, %v; want one named %q in %s", tc.target, file, err, tc.dir, dst)
 		}
-		if got, err := NewStore(dst).LoadStreamHead(ctx, stream); err != nil || got != wantHead {
+		if got, _, err := NewStore(dst).LoadStreamHead(ctx, stream); err != nil || got != wantHead {
 			t.Fatalf("head read in %s = %q, %v; want %q", dst, got, err, wantHead)
 		}
 		if bundleTestHandleOpen(t, tc.target) {
 			t.Fatalf("Clone into %q cached a handle under the relative spelling", tc.target)
 		}
 	}
-	charEqualStrings(t, "working directory after the clones", cloneTestEntries(t, wd), []string{"clone/", "copy/"})
+	gittest.EqualStrings(t, "working directory after the clones", cloneTestEntries(t, wd), []string{"clone/", "copy/"})
 
 	for _, target := range []string{".", ".."} {
 		if err := testRuntime.Clone(ctx, src, target); !errors.Is(err, os.ErrExist) || err.Error() != "clone path already exists: file already exists" {
@@ -385,7 +436,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 
 			if tc.docHead {
 				streamPath := domain.StreamPath(domain.StreamLayoutSharded, "users", "u1")
-				wantHead, err := rt.NewStore(src, StoreOptions{}).LoadStreamHead(ctx, streamPath)
+				wantHead, _, err := rt.NewStore(src, StoreOptions{}).LoadStreamHead(ctx, streamPath)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -393,7 +444,7 @@ func TestCloneFallsBackToSystemGit(t *testing.T) {
 				if err != nil || manifest.StreamLayout != domain.StreamLayoutSharded {
 					t.Fatalf("manifest %+v, %v", manifest, err)
 				}
-				gotHead, err := rt.NewStore(got, StoreOptions{}).LoadStreamHead(ctx, streamPath)
+				gotHead, _, err := rt.NewStore(got, StoreOptions{}).LoadStreamHead(ctx, streamPath)
 				if err != nil || gotHead != wantHead {
 					t.Fatalf("document head %q (%v), want %q", gotHead, err, wantHead)
 				}

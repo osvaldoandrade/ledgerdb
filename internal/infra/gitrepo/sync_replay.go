@@ -19,16 +19,21 @@ import (
 //
 // Guarantees: the result is the number of commits rewritten, which the
 // reflog line of MoveMain repeats. After it, the side remoteapp.Local reads
-// local main.
+// local main. The rewritten commits and their trees are held, not written:
+// they reach the repository when MoveMain runs, and not at all when it
+// does not (recorder, which also says when it writes earlier).
 // Errors: the context's error; errNonLinearHistory (matching
 // domain.ErrSyncConflict) for a local merge commit; those of Relate, of
 // reading and writing trees and of writing the commits.
 // Concurrency: as integration; take runs on the same goroutine, and may
 // call HeadTx.
 //
-// Time: O(r·s·log s) | Space: O(r·s), where r is the number of local-only
-// commits and s the entries of the directories along the paths one of them
-// changes.
+// Time: O(r·(s·log s + u)) | Space: O(s + u + b), where r is the number of
+// local-only commits, u the units one of them changes, s the entries of
+// the directories along the paths of those units and b the objects held
+// for the write (at most maxHeldBytes), with what replayCommit says of
+// directories larger than the cache of the reader; plus Relate's, and
+// integratedTree's for a commit without parent.
 func (in *integration) Replay(ctx context.Context, take func(remoteapp.Change) bool) (int, error) {
 	if _, err := in.Relate(ctx); err != nil {
 		return 0, err
@@ -40,7 +45,7 @@ func (in *integration) Replay(ctx context.Context, take func(remoteapp.Change) b
 	if err != nil || len(commits) == 0 {
 		return 0, err
 	}
-	in.localTree = commits[len(commits)-1].TreeHash
+	in.chain, in.localTree = commits, commits[len(commits)-1].TreeHash
 	var previous *object.Commit
 	for _, commit := range commits {
 		if err := in.replayCommit(ctx, commit, previous, take); err != nil {
@@ -67,15 +72,23 @@ func (in *integration) Replay(ctx context.Context, take func(remoteapp.Change) b
 // main was built on, when the repository records one (integratedTree), so
 // that a document the local side did not touch since is no change of the
 // commit, and nothing it could conflict with or overwrite; a unit it does
-// change is still held against nothing, as a commit without parent always
-// was (Untouched means the tip has no such unit). Without a recorded tree
-// every unit the commit holds is a change, as before.
+// change is still held against nothing (Untouched means the tip has no such
+// unit). Without a recorded tree every unit the commit holds is a change.
 // Errors: the context's error; those of reading and writing trees and of
 // writing the commit.
 // Concurrency: as integration.
 //
-// Time: O(s·log s) | Space: O(s), where s is the entries of the directories
-// along the paths the commit changes, in the commit, its parent and the tip.
+// Time: O(s·log s + u) | Space: O(s + u), where u is the units the commit
+// changes and s the entries of the directories along their paths, in the
+// commit, its parent and the tip: each directory is decoded once, sorted
+// for the listing of the changes and for the tree written, and each unit
+// looked up in it in constant time once the directory has its index
+// (treeReader.find). That holds while those directories fit the cache of
+// the reader together (maxCachedTreeEntries, about 65,000 entries): past
+// it the cache is emptied and a directory is decoded again whenever the
+// lookups come back to it, O(u·s) at worst, for a commit that changes many
+// documents of two directories that large. Plus integratedTree's for a
+// commit without parent.
 func (in *integration) replayCommit(ctx context.Context, commit, previous *object.Commit, take func(remoteapp.Change) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -86,7 +99,7 @@ func (in *integration) replayCommit(ctx context.Context, commit, previous *objec
 	}
 	from := parent
 	if len(commit.ParentHashes) == 0 {
-		from = integratedTree(ctx, in.repo, in.gitDir, in.rel, in.remote, in.before)
+		from, in.builtOn = integratedTree(ctx, in.repo, in.gitDir, in.rel, in.remote, in.before)
 	}
 	units, err := in.trees.changedUnits(from, commit.TreeHash)
 	if err != nil {
@@ -140,7 +153,7 @@ func (in *integration) replayCommit(ctx context.Context, commit, previous *objec
 // tree. The parent is previous, the commit replayed before, for every
 // commit but the first, whose parent is read.
 //
-// Errors: "read commit <hash>: ..." wrapping go-git's error.
+// Errors: go-git's, wrapped with the hash of the parent.
 //
 // Time: O(1) | Space: O(1): one object read at most.
 func (in *integration) parentTree(commit, previous *object.Commit) (plumbing.Hash, error) {
@@ -184,8 +197,7 @@ func appendEdits(edits []treeEdit, paths [2]string, n int, version unitVersion) 
 // Errors: those of treeReader.headTx.
 // Concurrency: as integration.
 //
-// Time: O(s + x) | Space: O(x), where s is the entries of the directories
-// along the path and x the size of the transaction.
+// Time: see treeReader.headTx.
 func (in *integration) HeadTx(_ context.Context, side remoteapp.Side, dir string) (chain.TxBlob, bool, error) {
 	root := [...]plumbing.Hash{
 		remoteapp.Local:  in.localTree,
@@ -196,11 +208,11 @@ func (in *integration) HeadTx(_ context.Context, side remoteapp.Side, dir string
 	return in.trees.headTx(root, dir)
 }
 
-// edit writes the tree that is the tip's tree with edits applied and
+// edit builds the tree that is the tip's tree with edits applied and
 // returns its hash; the tip does not move. It is the tree editor of the
 // package with the policy of a replay: base trees from the reader of the
-// integration, what it writes recorded for the flush before main moves, and
-// a file standing where a directory is needed kept, the edit failing
+// integration, what it stores held by the recorder until main moves, and a
+// file standing where a directory is needed kept, the edit failing
 // instead.
 //
 // Errors: those of treeEditor.apply, worded as a replay reports them.
@@ -278,12 +290,21 @@ func (in *integration) commitResolution(ctx context.Context, tree plumbing.Hash,
 // own), message "ledgerdb tx <txID>", and records it among the objects
 // written.
 //
-// Errors: those of commitTree: the git program missing, or failing to sign.
+// Guarantees: what the integration holds is written first: git reads the
+// tree and the parent from the repository, and writes the commit there. So
+// a replay that signs leaves its objects in the repository also when main
+// does not move in the end; no ref names them, and gc prunes them.
+// Errors: those of recorder.flush; those of commitTree: the git program
+// missing, or failing to sign.
 // Concurrency: as integration; the git process writes the commit object
 // into the repository.
 //
-// Time: O(1) | Space: O(1): one git process.
+// Time: O(b) | Space: O(1), where b is the size of the objects held: their
+// write, and one git process.
 func (in *integration) signedCommit(ctx context.Context, tree plumbing.Hash, txID string, who commitIdentity) (plumbing.Hash, error) {
+	if err := in.wrote.flush(); err != nil {
+		return plumbing.ZeroHash, err
+	}
 	parent := plumbing.NewHashReference(plumbing.ReferenceName(mainRefName), in.tip)
 	hash, err := in.store.commitTree(ctx, tree, parent, txID, who, 0)
 	if err != nil {
@@ -293,24 +314,19 @@ func (in *integration) signedCommit(ctx context.Context, tree plumbing.Hash, txI
 	return hash, nil
 }
 
-// storeCommit encodes commit, stores it and records it among the objects
-// written.
+// storeCommit encodes commit and stores it with the other objects of the
+// integration, held until main moves (recorder).
 //
-// Errors: "encode commit: ..." and "write commit: ..." wrapping go-git's
-// errors.
+// Errors: go-git's, wrapped, for a commit that does not encode; those of
+// recorder.SetEncodedObject.
 //
 // Time: O(m) | Space: O(m), where m is the size of the encoded commit.
 func (in *integration) storeCommit(commit *object.Commit) (plumbing.Hash, error) {
-	obj := in.repo.Storer.NewEncodedObject()
+	obj := in.wrote.NewEncodedObject()
 	if err := commit.Encode(obj); err != nil {
 		return plumbing.ZeroHash, fmt.Errorf("encode commit: %w", err)
 	}
-	hash, err := in.repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("write commit: %w", err)
-	}
-	in.wrote.written = append(in.wrote.written, hash)
-	return hash, nil
+	return in.wrote.SetEncodedObject(obj)
 }
 
 // txIDFromMessage recovers the transaction id of a LedgerDB commit message

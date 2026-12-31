@@ -21,6 +21,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -89,7 +90,7 @@ func newCharHistory(t *testing.T, mode domain.HistoryMode) charHistory {
 // charTxPaths returns the paths of commit transactions, in the order given.
 //
 // Time: O(n) | Space: O(n), where n is len(txs).
-func charTxPaths(txs []indexapp.CommitTx) []string {
+func charTxPaths(txs []chain.TxBlob) []string {
 	paths := make([]string, 0, len(txs))
 	for _, tx := range txs {
 		paths = append(paths, tx.Path)
@@ -129,8 +130,8 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 		}
 		return commits
 	}
-	charEqualStrings(t, "ListCommitHashes from the start", list(""), c)
-	charEqualStrings(t, "ListCommitHashes after the second commit", list(c[1]), c[2:])
+	gittest.EqualStrings(t, "ListCommitHashes from the start", list(""), c)
+	gittest.EqualStrings(t, "ListCommitHashes after the second commit", list(c[1]), c[2:])
 	if got := list(c[3]); got != nil {
 		t.Fatalf("ListCommitHashes after the tip = %v, want nil", got)
 	}
@@ -143,8 +144,8 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 		}
 		return commits
 	}
-	charEqualStrings(t, "CommitsInRange up to the tip", inRange("", c[3]), []string{c[3], c[2], c[1], c[0]})
-	charEqualStrings(t, "CommitsInRange after the second commit", inRange(c[1], c[3]), []string{c[3], c[2]})
+	gittest.EqualStrings(t, "CommitsInRange up to the tip", inRange("", c[3]), []string{c[3], c[2], c[1], c[0]})
+	gittest.EqualStrings(t, "CommitsInRange after the second commit", inRange(c[1], c[3]), []string{c[3], c[2]})
 	if got := inRange(c[3], c[3]); got != nil {
 		t.Fatalf("CommitsInRange from the tip to itself = %v, want nil", got)
 	}
@@ -157,12 +158,12 @@ func TestCharacterizationCommitQueriesInAppendMode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CommitTxs(commit %d): %v", i+1, err)
 		}
-		charEqualStrings(t, "CommitTxs", charTxPaths(txs), []string{h.txPaths[i]})
+		gittest.EqualStrings(t, "CommitTxs", charTxPaths(txs), []string{h.txPaths[i]})
 		stateTxs, err := store.commitTxsForRoot(ctx, commit, domain.StateRoot)
 		if err != nil {
 			t.Fatalf("commitTxsForRoot(state, commit %d): %v", i+1, err)
 		}
-		charEqualStrings(t, "commitTxsForRoot(state)", charTxPaths(stateTxs), []string{h.statePaths[i]})
+		gittest.EqualStrings(t, "commitTxsForRoot(state)", charTxPaths(stateTxs), []string{h.statePaths[i]})
 		for _, tx := range append(txs, stateTxs...) {
 			// The trees of later commits still hold the file, except a state
 			// entry that a later write replaced: compare with this commit.
@@ -250,7 +251,7 @@ func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListCommitHashes: %v", err)
 	}
-	charEqualStrings(t, "ListCommitHashes", commits, []string{tip})
+	gittest.EqualStrings(t, "ListCommitHashes", commits, []string{tip})
 	if _, err := store.ListCommitHashes(ctx, c[2]); err != indexapp.ErrCommitNotFound {
 		t.Fatalf("ListCommitHashes after the commit main had before: %v; want index.ErrCommitNotFound itself", err)
 	}
@@ -258,7 +259,7 @@ func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CommitsInRange: %v", err)
 	}
-	charEqualStrings(t, "CommitsInRange after the commit main had before", inRange, []string{tip})
+	gittest.EqualStrings(t, "CommitsInRange after the commit main had before", inRange, []string{tip})
 	if ahead, behind, err := store.AheadBehind(ctx, tip, c[2]); err != nil || ahead != 1 || behind != 1 {
 		t.Fatalf("AheadBehind(tip, previous tip) = %d, %d, %v; want 1, 1: unrelated commits", ahead, behind, err)
 	}
@@ -270,17 +271,17 @@ func TestCharacterizationCommitQueriesInAmendMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CommitTxs: %v", err)
 	}
-	charEqualStrings(t, "CommitTxs of the tip", charTxPaths(txs), []string{"documents/" + orders, "documents/" + users})
+	gittest.EqualStrings(t, "CommitTxs of the tip", charTxPaths(txs), []string{"documents/" + orders, "documents/" + users})
 	stateTxs, err := store.commitTxsForRoot(ctx, tip, domain.StateRoot)
 	if err != nil {
 		t.Fatalf("commitTxsForRoot(state): %v", err)
 	}
-	charEqualStrings(t, "commitTxsForRoot(state) of the tip", charTxPaths(stateTxs), []string{"state/" + orders, "state/" + users})
+	gittest.EqualStrings(t, "commitTxsForRoot(state) of the tip", charTxPaths(stateTxs), []string{"state/" + orders, "state/" + users})
 	first, err := store.CommitTxs(ctx, c[0])
 	if err != nil {
 		t.Fatalf("CommitTxs of the first commit: %v", err)
 	}
-	charEqualStrings(t, "CommitTxs of the first commit", charTxPaths(first), []string{"documents/" + users})
+	gittest.EqualStrings(t, "CommitTxs of the first commit", charTxPaths(first), []string{"documents/" + users})
 }
 
 // TestCharacterizationStatsRecordsOfUnusualTransactions pins how
@@ -678,9 +679,9 @@ func TestCharacterizationSetRemote(t *testing.T) {
 		if err := store.SetRemote(ctx, tc.name, tc.url); err != nil {
 			t.Fatalf("SetRemote(%q, %q): %v", tc.name, tc.url, err)
 		}
-		charEqualStrings(t, "URLs of remote "+tc.remote+" after SetRemote("+tc.url+")", urls(tc.remote), []string{tc.stored})
+		gittest.EqualStrings(t, "URLs of remote "+tc.remote+" after SetRemote("+tc.url+")", urls(tc.remote), []string{tc.stored})
 	}
-	charEqualStrings(t, "URLs of origin after another remote was added", urls("origin"), []string{"/srv/git/ledger"})
+	gittest.EqualStrings(t, "URLs of origin after another remote was added", urls("origin"), []string{"/srv/git/ledger"})
 	if !strings.HasPrefix(charReadFile(t, repo, "config"), initial) {
 		t.Fatalf("SetRemote changed the settings of Init: %q", charReadFile(t, repo, "config"))
 	}
@@ -799,9 +800,9 @@ func TestCharacterizationWithoutGitProgram(t *testing.T) {
 			t.Errorf("%s without git: %v; want exec.ErrNotFound behind %q", tc.name, err, tc.prefix)
 		}
 	}
-	charEqualStrings(t, "what Bundle and RestoreBundle left behind", charListing(t, out), []string{"backups/", "backups/today/"})
+	gittest.EqualStrings(t, "what Bundle and RestoreBundle left behind", charListing(t, out), []string{"backups/", "backups/today/"})
 	// The repository itself is as it was, and still readable without git.
-	charEqualStrings(t, "repository directory after the failed calls", charListing(t, repo), charWrittenListing())
+	gittest.EqualStrings(t, "repository directory after the failed calls", charListing(t, repo), charWrittenListing())
 	if streams, err := store.ListDocStreams(ctx); err != nil || len(streams) != 1 {
 		t.Fatalf("ListDocStreams without git = %v, %v", streams, err)
 	}
@@ -847,7 +848,7 @@ func TestCharacterizationBundleCarriesEveryRefAndNothingElse(t *testing.T) {
 	if err := rt.RestoreBundle(ctx, bundle, restored); err != nil {
 		t.Fatalf("RestoreBundle: %v", err)
 	}
-	charEqualStrings(t, "refs of the restored repository", charRefs(t, restored), refs)
+	gittest.EqualStrings(t, "refs of the restored repository", charRefs(t, restored), refs)
 	if got := charReadFile(t, restored, "HEAD"); got != "ref: refs/heads/main\n" {
 		t.Fatalf("HEAD of the restored repository holds %q", got)
 	}

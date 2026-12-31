@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"strconv"
 	"time"
@@ -16,24 +15,16 @@ import (
 // many stream reads.
 const statsSampleStreams = 256
 
-// StatsReader is what `stats` calls on its use case, which is bound to the
-// repository of the invocation. statsapp.Service implements it.
-type StatsReader interface {
-	// Stats sums up the repository: disk use, objects, manifest and, per
-	// collection, documents and sampled chain depths.
-	Stats(ctx context.Context, opts statsapp.Options) (statsapp.Result, error)
-}
-
 // newStatsCmd builds `stats`, which sums up the repository
 // (statsapp.Service.Stats): disk use, git objects, the manifest, per
 // collection its documents and sampled chain depths, and how far main is
 // from origin's (writeStatsResult).
 //
-// Errors: domain.ErrRepoPathRequired, exit 2; the store's errors, exit 1.
+// Errors: domain.ErrRepoPathRequired; the store's errors.
 // Concurrency: see RootOptions.
 //
-// Time: O(c) | Space: O(c) for the command, where c is the number of
-// collections, plus the reads.
+// Time: O(1) | Space: O(1) to build. RunE: O(c) | O(c), where c is the number
+// of collections, plus the reads.
 func newStatsCmd(opts *RootOptions) *cobra.Command {
 	f := statsapp.Options{SampleStreams: statsSampleStreams}
 	cmd := &cobra.Command{
@@ -53,7 +44,7 @@ maintenance run"; "ledgerdb doctor" checks both.`,
 			if err != nil {
 				return err
 			}
-			return writeStatsResult(cmd, result, opts.JSONOutput)
+			return writeStatsResult(cmd, result, opts)
 		},
 	}
 	cmd.Flags().StringVar(&f.Collection, "collection", "", "Limit collection-level stats to one collection")
@@ -74,7 +65,8 @@ type statsCollectionOutput struct {
 }
 
 // statsCountObjectsOutput is git's object counts in the JSON of `stats`, the
-// loose size in bytes and the pack size in KiB, as git reports them.
+// loose size in bytes and the pack size in KiB, the units of
+// statsapp.CountObjects.
 //
 // Invariants: converted from statsapp.CountObjects, whose fields it has in
 // their order.
@@ -85,14 +77,6 @@ type statsCountObjectsOutput struct {
 	SizePackKB   int64 `json:"size_pack_kb"`
 }
 
-// statsManifestOutput is db.yaml in the JSON of `stats`.
-type statsManifestOutput struct {
-	Version      int    `json:"version"`
-	Name         string `json:"name"`
-	StreamLayout string `json:"stream_layout,omitempty"`
-	HistoryMode  string `json:"history_mode,omitempty"`
-}
-
 // statsOutput is the JSON of `stats`: Head is absent before the first write,
 // Manifest when db.yaml does not exist.
 //
@@ -101,7 +85,7 @@ type statsManifestOutput struct {
 type statsOutput struct {
 	Path        string                  `json:"path"`
 	Head        string                  `json:"head,omitempty"`
-	Manifest    *statsManifestOutput    `json:"manifest,omitempty"`
+	Manifest    *manifestOutput         `json:"manifest,omitempty"`
 	DiskBytes   int64                   `json:"disk_bytes"`
 	Objects     statsCountObjectsOutput `json:"objects"`
 	Collections []statsCollectionOutput `json:"collections"`
@@ -126,7 +110,7 @@ func toStatsOutput(result statsapp.Result) statsOutput {
 		Collections: make([]statsCollectionOutput, len(result.Collections)),
 	}
 	if result.HasManifest {
-		payload.Manifest = &statsManifestOutput{
+		payload.Manifest = &manifestOutput{
 			Version:      result.Manifest.Version,
 			Name:         result.Manifest.Name,
 			StreamLayout: string(result.Manifest.StreamLayout),
@@ -143,8 +127,8 @@ func toStatsOutput(result statsapp.Result) statsOutput {
 }
 
 // writeStatsResult prints the summary on the stdout of cmd: statsOutput with
-// asJSON, else four sections, Repo, Storage, Collections (a table) and
-// Replication, each a title and its lines indented by two spaces.
+// --json, else its sections, each a title and its lines indented by two
+// spaces.
 //
 // Guarantees: the text is buffered, so it reaches the stream in one write
 // per 4096 bytes, not one per line, however many collections it lists.
@@ -152,13 +136,13 @@ func toStatsOutput(result statsapp.Result) statsOutput {
 // Concurrency: see RootOptions.
 //
 // Time: O(c) | Space: O(c), where c is the number of collections.
-func writeStatsResult(cmd *cobra.Command, result statsapp.Result, asJSON bool) error {
+func writeStatsResult(cmd *cobra.Command, result statsapp.Result, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, toStatsOutput(result))
 	}
 	buffered := bufio.NewWriter(out)
-	w := lineWriter{out: buffered, ui: newRenderer(out, false)}
+	w := lineWriter{out: buffered, ui: newRenderer(out, false, opts.env)}
 	w.section("Repo", statsRepoRows(w.ui, result))
 	w.section("Storage", statsStorageRows(result))
 	w.statsCollections(result.Collections)

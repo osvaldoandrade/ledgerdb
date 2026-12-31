@@ -1,27 +1,12 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/spf13/cobra"
 )
-
-// Restorer is what `restore` and `backup verify` call on their use case,
-// which works on a target of its own, not on the repository of the
-// invocation: `restore` calls Restore and `backup verify` calls
-// VerifyBackup. drapp.RestoreService implements it.
-type Restorer interface {
-	// Restore restores the archive of opts into its target and verifies the
-	// result, unless opts skips the verify.
-	Restore(ctx context.Context, opts drapp.RestoreOptions) (drapp.RestoreResult, error)
-	// VerifyBackup restores the archive at inputPath into a temporary
-	// directory, verifies it and removes it. Its result is meaningful also
-	// with an error that wraps drapp.ErrIntegrityFailed.
-	VerifyBackup(ctx context.Context, inputPath string) (drapp.BackupVerifyResult, error)
-}
 
 // newRestoreCmd builds `restore`, which restores a repository from a backup
 // archive into --target (drapp.RestoreService.Restore) behind the spinner
@@ -30,18 +15,17 @@ type Restorer interface {
 // Guarantees: with --skip-verify a warning goes to stderr before anything
 // else.
 // Errors: a usage error (exit 2) without --input (requireFlags);
-// drapp.ErrInvalidBackup for an archive that fails a check, exit 2, before
-// the target is touched;
-// drapp.ErrIntegrityFailed when the restored repository fails the deep
-// verify, exit 4; the other errors of the restore, exit 1. On a failure
-// after the checks the restore removes what it created.
+// drapp.ErrInvalidBackup for an archive that fails a check, before the
+// repository is built; drapp.ErrIntegrityFailed when the restored
+// repository fails the deep verify; the other errors of the restore. On a
+// failure after the checks the restore removes what it created.
 // Concurrency: see RootOptions.
 // Why it has a pre-run of its own (configure, which neither resolves --repo
 // nor loads a manifest): it creates the repository, at --target.
 // Why the flags write into drapp.RestoreOptions: they are its fields.
 //
-// Time: O(f) | Space: O(f) for the command, where f is the number of files
-// restored, plus the restore.
+// Time: O(1) | Space: O(1) to build. RunE: O(f) | O(f), where f is the number
+// of files restored, plus the restore.
 func newRestoreCmd(opts *RootOptions) *cobra.Command {
 	var f drapp.RestoreOptions
 	cmd := &cobra.Command{
@@ -57,7 +41,6 @@ new --target directory and "integrity verify --deep" runs on the result unless
 The SQLite sidecar is never restored, even when the archive contains one:
 rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 		Args:              noArgs,
-		Annotations:       opts.marks[roleMutating],
 		PersistentPreRunE: opts.configure,
 		PreRunE:           requireFlags,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -66,14 +49,14 @@ rebuild it with "ledgerdb index sync --repo <target> --db <path>".`,
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --skip-verify disables post-restore integrity verification")
 			}
 			var result drapp.RestoreResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Restoring backup", func() (err error) {
+			err := spin(cmd, opts, renderer.accent, "Restoring backup", func() (err error) {
 				result, err = service.Restore(cmd.Context(), f)
 				return err
 			})
 			if err != nil {
 				return err
 			}
-			return writeRestoreResult(cmd, result, opts.JSONOutput)
+			return writeRestoreResult(cmd, result, opts)
 		},
 	}
 	flags := cmd.Flags()
@@ -125,7 +108,7 @@ func restoreNotes(result drapp.RestoreResult) []string {
 }
 
 // writeRestoreResult prints the outcome of a restore on the stdout of cmd:
-// restoreOutput with asJSON, else one "key: value" line per fact, then one
+// restoreOutput with --json, else one "key: value" line per fact, then one
 // "note:" line per note (restoreNotes).
 //
 // Errors: the writer's; no line is written after the first error.
@@ -133,9 +116,9 @@ func restoreNotes(result drapp.RestoreResult) []string {
 //
 // Time: O(p) | Space: O(p), where p is the length of the target path; the
 // JSON also lists the f restored files, in O(f).
-func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON bool) error {
+func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, restoreOutput{
 			TargetPath:       result.TargetPath,
 			BundleHash:       result.BundleHash,
@@ -150,7 +133,7 @@ func writeRestoreResult(cmd *cobra.Command, result drapp.RestoreResult, asJSON b
 		})
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	integrity := fmt.Sprintf("%d/%d valid", result.IntegrityValid, result.Streams)
 	if result.IntegritySkipped {
 		integrity = w.ui.warn("skipped")

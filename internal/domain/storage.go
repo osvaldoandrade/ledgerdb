@@ -37,7 +37,7 @@ const (
 	// run`; `doctor` reads it.
 	MaintenanceRecordFile = "ledgerdb-maintenance.json"
 	// RepoLockFile is the advisory lock. Writers hold it shared; maintenance
-	// (gc, repack, prune, restore, truncate) holds it exclusively, so pruning
-	// never races an in-flight write.
+	// (gc, repack, prune, truncate) holds it exclusively, so pruning never
+	// races an in-flight write.
 	RepoLockFile = "ledgerdb.lock"
 )

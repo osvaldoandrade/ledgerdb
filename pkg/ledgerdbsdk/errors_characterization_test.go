@@ -98,7 +98,7 @@ func TestHeadChangedMatchesTheWritePathError(t *testing.T) {
 	}
 }
 
-// TestSyncErrorsMapToExportedErrors pins how a failure of the git adapter's
+// TestSyncErrorsMapToExportedErrors pins how a failure of the use case's
 // sync becomes an SDK error: a list of conflicts becomes *SyncConflictError
 // (same conflicts, ref and heads; message "ledgerdb-sdk: " + the cause's;
 // matches ErrSyncConflict; unwraps to the cause); any other sync conflict, a
@@ -110,7 +110,7 @@ func TestHeadChangedMatchesTheWritePathError(t *testing.T) {
 // commits in the local history) cannot be produced deterministically through
 // the client, so the mapping function, mapSyncErr, is called directly here.
 // The sync vocabulary is the domain's (domain.SyncConflictError and the sync
-// sentinels), which the git adapter returns and mapSyncErr translates: the
+// sentinels), which the sync returns and mapSyncErr translates: the
 // wrapping, the texts and the *SyncConflictError fields must stay.
 func TestSyncErrorsMapToExportedErrors(t *testing.T) {
 	if err := mapSyncErr(nil); err != nil {

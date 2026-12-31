@@ -1,14 +1,105 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
 )
+
+// explainIndex is an Index whose query explain runs on itself: it records
+// the sidecar path and the query of every call, in order, and returns plan
+// and err, as the sidecar adapter does.
+//
+// Invariants: the embedded Index is nil, so the index commands panic.
+// Concurrency: one command at a time.
+type explainIndex struct {
+	Index // nil: only QueryExplainer is called
+
+	plan  []queryapp.PlanRow
+	err   error
+	calls [][2]string // dbPath and query of each call, in order
+}
+
+// QueryExplainer returns i as the adapter `query explain` asks.
+func (i *explainIndex) QueryExplainer() QueryExplainer { return i }
+
+// ExplainQueryPlan records dbPath and query and returns the plan and the
+// error held.
+func (i *explainIndex) ExplainQueryPlan(_ context.Context, dbPath, query string) ([]queryapp.PlanRow, error) {
+	i.calls = append(i.calls, [2]string{dbPath, query})
+	return i.plan, i.err
+}
+
+// runExplain runs `query explain --json` of query on the sidecar db, on
+// index, through invoke, and returns how it ended.
+func runExplain(index *explainIndex, db, query string) cliRun {
+	return invoke(context.Background(), invocation{
+		Args: []string{"--repo", "repo", "--json", "query", "explain", "--db", db, query},
+		Deps: Deps{Repo: portsRepo{}, Index: index},
+	})
+}
+
+// TestExplainRefusesABlankQueryBeforeThePort checks that a query that is
+// empty or only white space fails with queryapp.ErrQueryRequired itself,
+// whose text the CLI prints, and that the adapter is not called for it: the
+// sidecar must not be opened for a query that cannot be explained. (The
+// command checks the query itself, where a use case, queryapp.ExplainService,
+// stood between it and the adapter: this test and the next are the tests of
+// that use case, under the names they had.)
+func TestExplainRefusesABlankQueryBeforeThePort(t *testing.T) {
+	t.Parallel()
+	if got := queryapp.ErrQueryRequired.Error(); got != "sql query is required" {
+		t.Fatalf("ErrQueryRequired = %q; the CLI prints this text", got)
+	}
+	for _, query := range []string{"", " ", "\t\n "} {
+		port := &explainIndex{plan: []queryapp.PlanRow{{ID: 1}}}
+		run := runExplain(port, "index.db", query)
+		if run.Err != queryapp.ErrQueryRequired || run.Stdout != "" {
+			t.Errorf("explain %q printed %q and failed with %v; want no plan and ErrQueryRequired itself", query, run.Stdout, run.Err)
+		}
+		if len(port.calls) != 0 {
+			t.Errorf("explain %q called the adapter: %v", query, port.calls)
+		}
+	}
+}
+
+// TestExplainHandsThePortItsArgumentsAndReturnsItsAnswer checks that the
+// sidecar path and the query reach the adapter as given, untrimmed, and
+// that the plan and the error of the adapter come back as they are, so the
+// CLI can still match the sentinel an adapter wrapped. A blank --db never
+// reaches the adapter: the command reads it as not given, and asks for the
+// default sidecar of --repo (resolveSidecarPath); what the adapter does
+// with a blank path is pinned beside it.
+func TestExplainHandsThePortItsArgumentsAndReturnsItsAnswer(t *testing.T) {
+	t.Parallel()
+	want := []queryapp.PlanRow{{ID: 2, Parent: 0, Detail: "SCAN tasks"}, {ID: 5, Parent: 2, Detail: "USE TEMP B-TREE FOR ORDER BY"}}
+	port := &explainIndex{plan: want}
+	run := runExplain(port, " index.db ", " SELECT 1 ")
+	if plan := decodeJSON[[]queryapp.PlanRow](t, run.Stdout); run.Err != nil || !reflect.DeepEqual(plan, want) {
+		t.Fatalf("explain = %v, %v; want the plan of the adapter", plan, run.Err)
+	}
+	if got := [][2]string{{" index.db ", " SELECT 1 "}}; !reflect.DeepEqual(port.calls, got) {
+		t.Fatalf("the adapter was called with %q, want %q", port.calls, got)
+	}
+
+	port = &explainIndex{plan: want}
+	if run := runExplain(port, " ", "SELECT 1"); run.Err != nil || !reflect.DeepEqual(port.calls, [][2]string{{filepath.Join("repo", "index.db"), "SELECT 1"}}) {
+		t.Fatalf("explain with a blank --db: %v, adapter called with %q; want the default sidecar of --repo", run.Err, port.calls)
+	}
+
+	cause := errors.New("no such table")
+	port = &explainIndex{err: cause}
+	if run := runExplain(port, "index.db", "SELECT 1"); run.Err != cause || run.Stdout != "" {
+		t.Fatalf("explain printed %q and failed with %v; want the error of the adapter itself", run.Stdout, run.Err)
+	}
+}
 
 // explainSidecarForTest creates a SQLite file with one table, standing in for
 // a sidecar, in a new temporary directory of t, and returns its path.

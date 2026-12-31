@@ -2,8 +2,8 @@ package repo
 
 import (
 	"context"
-	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -20,13 +20,6 @@ type Store interface {
 	SetRemote(ctx context.Context, name, url string) error
 }
 
-// StatusStore reads the state of the repository it is bound to.
-type StatusStore interface {
-	// LoadStatus returns the HEAD and manifest of the repository, with Path
-	// left empty.
-	LoadStatus(ctx context.Context) (domain.RepoStatus, error)
-}
-
 // Cloner copies a remote repository. It is not bound to a repository: the
 // clone's target is an argument.
 type Cloner interface {
@@ -41,11 +34,6 @@ type Cloner interface {
 	Clone(ctx context.Context, url, path string) error
 }
 
-// Clock reports the current time; tests inject a fixed one.
-type Clock interface {
-	Now() time.Time
-}
-
 // InitPorts are the ports of an InitService: the store that creates the
 // repository and the clock that dates its manifest.
 //
@@ -53,7 +41,7 @@ type Clock interface {
 // by name.
 type InitPorts struct {
 	Store Store
-	Clock Clock
+	Clock chain.Clock
 }
 
 // ManifestRepairStore is the port RepairManifestService uses to inspect the

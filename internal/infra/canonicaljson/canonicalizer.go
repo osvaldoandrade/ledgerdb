@@ -19,11 +19,8 @@ import (
 	"github.com/go-json-experiment/json/jsontext"
 )
 
-// Canonicalizer produces the stable byte form of a JSON document that is
-// stored and hashed: RFC 8785 (JCS) object member ordering, minimal string
-// escaping and no insignificant whitespace. It implements the canonicalizer
-// ports of the use cases (doc.Canonicalizer, index.Canonicalizer,
-// maintenance.Canonicalizer).
+// Canonicalizer produces the canonical form the package comment describes.
+// It implements chain.Canonicalizer, the canonicalizer port of the use cases.
 //
 // Numbers are the one deliberate deviation from RFC 8785: JCS re-serializes
 // every number as an IEEE 754 double, which silently corrupts integers beyond
@@ -46,10 +43,9 @@ type Canonicalizer struct{}
 // canonical form of a canonical form is itself, so canonicalizing twice
 // never changes a hash.
 // Errors: ctx.Err() as it is when ctx has already ended, before any work;
-// "canonicalize json: <cause>", jsontext's error wrapped, for input that is
-// not one valid JSON value: malformed JSON or text after the value, a
-// member name given twice, invalid UTF-8 or a lone surrogate, a leading
-// byte order mark.
+// jsontext's error, wrapped, for input that is not one valid JSON value:
+// malformed JSON or text after the value, a member name given twice,
+// invalid UTF-8 or a lone surrogate, a leading byte order mark.
 // Concurrency: no shared state; safe from any goroutine.
 // Why the copy: jsontext rewrites a Value in place, and the caller still
 // holds input (the use cases store or hash it afterwards).

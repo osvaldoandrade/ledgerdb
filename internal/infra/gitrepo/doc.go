@@ -53,13 +53,13 @@
 // Every git process is started by gitexec, in the directory of its
 // repository and under a ceiling, in an environment that cannot point git
 // elsewhere; see that package. The five commands of maintenance (pack-refs,
-// reflog expire, repack, prune, fsck) named the git directory until they
-// needed git's ownership check. They are started like the others now, with
-// one thing kept: a git handed a git directory took a repository go-git
-// created for a checkout of its own directory, not for a bare one, and is
-// told to take it so still (asNamedGitDir), so that maintenance leaves the
-// files it left. The binary and the environment git starts from belong to
-// the Runtime, which is where a test gives git a configuration of its own.
+// reflog expire, repack, prune, fsck) are started like the others, so that
+// git's ownership check applies to them, with one option more: git is told
+// to take a repository go-git created for a checkout of its own directory,
+// not for a bare one, as a git handed the git directory by name takes it
+// (asNamedGitDir, which says why). The binary and the environment git
+// starts from belong to the Runtime, which is where a test gives git a
+// configuration of its own.
 //
 // # Repository paths
 //
@@ -68,12 +68,12 @@
 // driver (the CLI's pre-run, each serve request, the SDK's New) resolves the
 // path once, absolute and clean, and the composition root binds its stores
 // to it, so that one repository has one spelling in a process. A blank path
-// is passed on as it is and behaves as it always did: the handle cache
-// refuses it ("open git repo: empty path"), as do maintenance, the doctor's
-// inspection and ReadMainHead ("repository path is required"); what touches
-// the git directory before the cache (the lock a truncate takes first, the
-// network operations) reads the empty path as the working directory, as the
-// system does. Clone alone resolves its target, which no driver resolved.
+// is passed on as it is: the handle cache refuses it ("open git repo: empty
+// path"), as do maintenance, the doctor's inspection and ReadMainHead
+// ("repository path is required"); what touches the git directory before
+// the cache (the lock a truncate takes first, the network operations) reads
+// the empty path as the working directory, as the system does. Clone alone
+// resolves its target, which no driver resolved.
 //
 // # What it stores where
 //
@@ -116,8 +116,8 @@
 // maintenance record, is written whole (a temporary file renamed over it),
 // so that neither a reader nor a crash of the process finds half of one:
 // the policy, the record and a repaired or cloned db.yaml as a new file
-// with a fixed mode (platform.WriteFileAtomic), and db.yaml, the schema and
-// the indexes, which used to be written in place, with what the file there
+// with a fixed mode (platform.WriteFileAtomic), and db.yaml as init and the
+// migrations write it, the schema and the indexes with what the file there
 // has (platform.OverwriteFilesAtomic: its mode, the symbolic link in its
 // place). A flush is what such a write costs, so each file is flushed as
 // its purpose asks and no more (persist.go). The configuration a command
@@ -171,7 +171,7 @@
 // remote), so that no network wait holds the mutex.
 //
 // Across processes, the repository lock orders writers and maintenance:
-// writers hold it shared, maintenance (gc, repack, prune, restore, truncate)
+// writers hold it shared, maintenance (gc, repack, prune, truncate)
 // exclusively, so that maintenance never deletes the objects of a write that
 // has not published its ref. Writers race on refs/heads/main through the
 // compare-and-swap of the ref update, and the loser rebuilds its commit on

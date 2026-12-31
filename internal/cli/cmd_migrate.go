@@ -8,12 +8,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newMigrateCmd builds `migrate`, the group of the commands on the ordered
-// migrations of a repository.
-func newMigrateCmd(*RootOptions) *cobra.Command {
-	return groupCmd("migrate", "Run ordered schema migrations")
-}
-
 // Migrator is what the migrate commands call on their use case, which is
 // bound to the repository of the invocation: `migrate apply` calls Apply and
 // `migrate status` calls Status. migrateapp.Service implements it.
@@ -32,15 +26,24 @@ type Migrator interface {
 // (writeMigrateApplyResult), without any exchange with origin.
 //
 // Errors: migrateapp.ErrAppliedMissing (db.yaml names a migration without
-// its file), ErrTargetNotFound and ErrInvalidMigrationName, exit 2, before
-// anything is applied; "apply <name>: <cause>" with the cause of the
-// collection apply in its chain, its exit code the cause's; the errors of
-// the automatic fetch and sync.
+// its file), ErrTargetNotFound and ErrInvalidMigrationName, before anything
+// is applied; the failure of a migration, which names it and keeps the cause
+// of its collection apply in the chain, so that the cause classifies it; the
+// errors of the automatic fetch and sync.
 // Concurrency: see RootOptions.
 // Why the flags write into migrateapp.ApplyOptions: they are its fields.
+// Why a --target that names no migration is still found after the fetch of
+// auto-sync, where `maintenance snapshot` and `collection apply` find the
+// mistakes of their arguments before it: the target is checked against the
+// migrations on disk and the manifest, which the use case reads once, for
+// its plan, when it runs between the fetch and the sync. A check before
+// the fetch would read both a second time in every run with a valid
+// --target (measured: 65 µs and 50 allocations for five migrations, 135 µs
+// and 284 for fifty), and a plan made before the fetch and applied after
+// it would stand on a manifest read seconds earlier.
 //
-// Time: O(m) | Space: O(m) for the command, where m is the number of
-// migrations listed, plus the migrations and the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(m) | O(m), where m is the number
+// of migrations listed, plus the migrations and the sync.
 func newMigrateApplyCmd(opts *RootOptions) *cobra.Command {
 	var f migrateapp.ApplyOptions
 	cmd := &cobra.Command{
@@ -53,8 +56,7 @@ is a "ledgerdb collection apply" of that collection. The names of applied
 migrations are recorded in db.yaml (applied_migrations). --target stops
 after the migration with that number, and --dry-run only lists what would
 run.`,
-		Args:        noArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Collections.MigrateService(opts.Config)
 			apply := func() error {
@@ -62,7 +64,7 @@ run.`,
 				if err != nil {
 					return err
 				}
-				return writeMigrateApplyResult(cmd, result, opts.JSONOutput)
+				return writeMigrateApplyResult(cmd, result, opts)
 			}
 			if f.DryRun {
 				// A dry run writes nothing, so it has nothing to fetch for
@@ -81,12 +83,12 @@ run.`,
 // db.yaml records as applied and those still pending
 // (migrateapp.Service.Status, writeMigrateStatusResult). It writes nothing.
 //
-// Errors: those of reading the manifest and the migrations directory, exit
-// 1; migrateapp.ErrInvalidMigrationName, exit 2.
+// Errors: those of reading the manifest and the migrations directory;
+// migrateapp.ErrInvalidMigrationName.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(m), where m is the number of migrations, plus the
-// reads.
+// Time: O(1) | Space: O(1) to build. RunE: O(m) | O(m), where m is the number
+// of migrations, plus the reads.
 func newMigrateStatusCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
@@ -99,7 +101,7 @@ in the migrations/ directory that are still pending.`,
 			if err != nil {
 				return err
 			}
-			return writeMigrateStatusResult(cmd, result, opts.JSONOutput)
+			return writeMigrateStatusResult(cmd, result, opts)
 		},
 	}
 }
@@ -125,20 +127,21 @@ type migrateStatusOutput struct {
 }
 
 // writeMigrateApplyResult prints the outcome of an apply on the stdout of
-// cmd: migrateApplyOutput with asJSON; else, for a dry run, the count and
+// cmd: migrateApplyOutput with --json; else, for a dry run, the count and
 // names of the pending migrations; otherwise "nothing to apply" or the count
 // and names of the migrations applied.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(1), where m is the number of migrations listed.
-func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, asJSON bool) error {
+// Time: O(m) | Space: O(m) with --json, O(1) without, where m is the number
+// of migrations listed.
+func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, migrateApplyOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending), DryRun: result.DryRun})
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	switch {
 	case result.DryRun:
 		w.printf("%s: %d pending migration(s)\n", w.ui.warn("Dry run"), len(result.Pending))
@@ -153,19 +156,20 @@ func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, 
 }
 
 // writeMigrateStatusResult prints the status of the migrations on the stdout
-// of cmd: migrateStatusOutput with asJSON, else the count of applied
+// of cmd: migrateStatusOutput with --json, else the count of applied
 // migrations and their names, then the count of pending ones and theirs.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(1), where m is the number of migrations.
-func writeMigrateStatusResult(cmd *cobra.Command, result migrateapp.StatusResult, asJSON bool) error {
+// Time: O(m) | Space: O(m) with --json, O(1) without, where m is the number
+// of migrations.
+func writeMigrateStatusResult(cmd *cobra.Command, result migrateapp.StatusResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, migrateStatusOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending)})
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.rows([][2]string{{"Applied", strconv.Itoa(len(result.Applied))}})
 	w.names("  + ", result.Applied)
 	w.rows([][2]string{{"Pending", strconv.Itoa(len(result.Pending))}})

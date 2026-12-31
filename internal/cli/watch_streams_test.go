@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // Tests of the streams of index watch, on a fake Index: its stdout, which
@@ -29,17 +30,33 @@ type watchIndex struct {
 	Index // nil: query explain is not reached
 
 	closeErr error         // what closing the audit log returns
+	sidecar  io.Closer     // the sidecar of IndexSync; nil closes without an error
+	sleeper  chain.Sleeper // the sleeper of the watch; nil is the timer of a process
 	onSync   func(n int)   // called by every sync with its number, from 1
 	metrics  func(error)   // the error callback the metrics server was given
+	audit    func(error)   // the error callback the audit log was given
 	syncs    int           // the syncs run so far
 	stop     chan struct{} // closed to end the audit writer
 	wg       sync.WaitGroup
 }
 
-// IndexSync returns w as the sync and a sidecar that closes without an
-// error.
-func (w *watchIndex) IndexSync(context.Context, Config, string, bool) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
-	return func(indexapp.Observer) IndexSyncer { return w }, io.NopCloser(nil), nil
+// IndexSync returns w as the sync and its sidecar, which closes without an
+// error unless the test gave it one that does not.
+func (w *watchIndex) IndexSync(context.Context, Config, string, bool) (Sidecar, error) {
+	sidecar := w.sidecar
+	if sidecar == nil {
+		sidecar = io.NopCloser(nil)
+	}
+	return Sidecar{New: func(indexapp.Observer) IndexSyncer { return w }, Closer: sidecar}, nil
+}
+
+// Sleeper returns the sleeper of the test, or the timer of a process, as the
+// composition root does.
+func (w *watchIndex) Sleeper() chain.Sleeper {
+	if w.sleeper != nil {
+		return w.sleeper
+	}
+	return chain.Timer{}
 }
 
 // Sync counts the sync, tells the test, and reports one commit applied.
@@ -52,14 +69,17 @@ func (w *watchIndex) Sync(context.Context, indexapp.SyncOptions) (indexapp.SyncR
 }
 
 // ServeMetrics keeps the error callback and serves nothing.
-func (w *watchIndex) ServeMetrics(_ context.Context, addr string, _ bool, onError func(error)) (indexapp.Observer, string, func() error, error) {
+func (w *watchIndex) ServeMetrics(_ context.Context, addr string, _ bool, onError func(error)) (MetricsServer, error) {
 	w.metrics = onError
-	return indexapp.NewCombinedObserver(), addr, func() error { return nil }, nil
+	return MetricsServer{Observer: indexapp.NewCombinedObserver(), Addr: addr, Stop: func() error { return nil }}, nil
 }
 
-// OpenAuditLog starts a goroutine that writes one record after the other to
-// stdout until the log is closed, as the flusher of the audit log does.
-func (w *watchIndex) OpenAuditLog(_ context.Context, _ string, stdout io.Writer, _ time.Duration) (indexapp.Observer, io.Closer, error) {
+// OpenAuditLog keeps the error callback and starts a goroutine that writes
+// one record after the other to stdout until the log is closed, as the
+// flusher of the audit log does.
+func (w *watchIndex) OpenAuditLog(_ context.Context, opts AuditLogOptions) (AuditLog, error) {
+	stdout := opts.Stdout
+	w.audit = opts.OnError
 	w.stop = make(chan struct{})
 	w.wg.Add(1)
 	go func() {
@@ -73,7 +93,7 @@ func (w *watchIndex) OpenAuditLog(_ context.Context, _ string, stdout io.Writer,
 			}
 		}
 	}()
-	return indexapp.NewCombinedObserver(), watchAuditLog{w}, nil
+	return AuditLog{Observer: indexapp.NewCombinedObserver(), Closer: watchAuditLog{w}}, nil
 }
 
 // watchAuditLog is the audit log of a watchIndex, to close.
@@ -86,19 +106,15 @@ func (l watchAuditLog) Close() error {
 	return l.index.closeErr
 }
 
-// watchRun runs `index watch` with args on index, until ctx ends or the
-// watch does, and returns its exit code and what it wrote to stdout, a
-// buffer without a lock of its own, and to stderr.
+// watchRun runs `index watch` with args on index, through invoke, until ctx
+// ends or the watch does, and returns its exit code and what it wrote to
+// stdout, a buffer without a lock of its own, and to stderr.
 func watchRun(t *testing.T, ctx context.Context, index *watchIndex, args ...string) (int, string, string) {
 	t.Helper()
-	isolateCLIEnv(t)
-	var stdout bytes.Buffer
 	stderr := &serveLogBuffer{}
 	args = append([]string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db"}, args...)
-	code := runInvocation(ctx, invocation{
-		Args: args, Stdout: &stdout, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}},
-	}).Code
-	return code, stdout.String(), stderr.String()
+	run := invoke(ctx, invocation{Args: args, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index}})
+	return run.Code, run.Stdout, stderr.String()
 }
 
 // TestIndexWatchSharesOneLockedStdoutWithTheAuditLog checks that the result
@@ -156,17 +172,130 @@ func TestIndexWatchReportsAMetricsFailureFromItsLoop(t *testing.T) {
 			during = stderrSoFar()
 		}
 	}
-	isolateCLIEnv(t)
 	stderr := &serveLogBuffer{}
 	stderrSoFar = stderr.String
 	code := runInvocation(context.Background(), invocation{
-		Args:   []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--once", "--quiet", "--metrics-addr", "127.0.0.1:0"},
-		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}},
+		Env: noEnv, Args: []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--once", "--quiet", "--metrics-addr", "127.0.0.1:0"},
+		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index},
 	}).Code
 	if during != "" {
 		t.Errorf("the callback of the metrics server wrote %q to stderr itself; want it to leave the report to the loop", during)
 	}
 	if want := "metrics server error: accept tcp 127.0.0.1:9090: use of closed network connection\n"; code != 0 || stderr.String() != want {
 		t.Fatalf("index watch whose metrics server failed: exit %d, stderr %q; want exit 0 and %q", code, stderr.String(), want)
+	}
+}
+
+// TestIndexWatchReportsAFailedAuditFlushFromItsLoop checks how a flush of
+// the audit log that fails while the watch runs reaches the user. The log
+// reports it from the goroutine that flushed, a tick of its flusher or a
+// sync, at any time; the watch prints it from the goroutine of its loop, as
+// "audit log error: <cause>", the line the error of closing the log gets,
+// and prints a failure that repeats once: a destination that stays full
+// fails every tick the same way. A failure that reads otherwise is
+// reported, and so is the error of the close, whatever was said before.
+// Before, the log was given no callback: a flush that failed on a tick lost
+// its records and nothing was printed.
+func TestIndexWatchReportsAFailedAuditFlushFromItsLoop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	full := errors.New("write audit.jsonl: no space left on device")
+	index := &watchIndex{closeErr: full}
+	var during string
+	stderrSoFar := func() string { return "" }
+	index.onSync = func(n int) {
+		switch n {
+		case 1:
+			index.audit(full)
+			index.audit(errors.New("a second failure before the loop looks, which is dropped"))
+			during = stderrSoFar()
+		case 2, 3:
+			index.audit(full) // the same failure, a tick later
+		case 4:
+			index.audit(errors.New("write audit.jsonl: input/output error"))
+		case 5:
+			index.audit(full) // after another one: reported again
+			cancel()
+		}
+	}
+	stderr := &serveLogBuffer{}
+	stderrSoFar = stderr.String
+	code := runInvocation(ctx, invocation{
+		Env: noEnv, Args: []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--interval", "1ms", "--quiet", "--audit-log", "audit.jsonl"},
+		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index},
+	}).Code
+	if during != "" {
+		t.Errorf("the callback of the audit log wrote %q to stderr itself; want it to leave the report to the loop", during)
+	}
+	want := "audit log error: write audit.jsonl: no space left on device\n" + // sync 1, said before sync 2
+		"audit log error: write audit.jsonl: input/output error\n" + // sync 4
+		"audit log error: write audit.jsonl: no space left on device\n" + // sync 5, said when the loop ended
+		"audit log error: write audit.jsonl: no space left on device\n" // the close
+	if code != 0 || stderr.String() != want {
+		t.Fatalf("index watch whose audit log failed to flush: exit %d, stderr %q; want exit 0 and %q", code, stderr.String(), want)
+	}
+}
+
+// TestIndexWatchWaitsThroughTheSleeperOfItsProcess checks whose timer the
+// loop of index watch waits on: the sleeper the composition root hands the
+// command (Index.Sleeper), asked for the interval of the watch after a
+// sync that succeeded, with the jitter drawn from it too. Before, the
+// command handed its loop none, and the use case fell back to a timer of
+// its own: this watch, whose interval is an hour, would wait the hour.
+func TestIndexWatchWaitsThroughTheSleeperOfItsProcess(t *testing.T) {
+	var waits []time.Duration
+	var draws []int64
+	index := &watchIndex{sleeper: &fakes.Sleeper{
+		Wait: func(ctx context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			if len(waits) == 2 {
+				return context.Canceled // the wait a signal would end
+			}
+			return nil
+		},
+		Draw: func(n int64) int64 {
+			draws = append(draws, n)
+			return int64(time.Second)
+		},
+	}}
+	code, _, stderr := watchRun(t, context.Background(), index, "--interval", "1h", "--jitter", "1m", "--quiet")
+	if code != 0 || stderr != "" {
+		t.Fatalf("index watch: exit %d, stderr %q; want it to end with its second wait, without an error", code, stderr)
+	}
+	want := time.Hour + time.Second
+	if len(waits) != 2 || waits[0] != want || waits[1] != want || index.syncs != 2 {
+		t.Errorf("the watch waited %v through the sleeper of its process after %d sync(s); want two waits of %v, the interval and the jitter drawn, after two syncs", waits, index.syncs, want)
+	}
+	if len(draws) != 2 || draws[0] != int64(time.Minute) {
+		t.Errorf("the jitter was drawn %v through the sleeper; want one draw below a minute for every wait", draws)
+	}
+}
+
+// failingCloser is a sidecar that does not close.
+type failingCloser struct{ err error }
+
+// Close fails with the error of the closer.
+func (c failingCloser) Close() error { return c.err }
+
+// TestIndexCommandsReportASidecarThatDoesNotClose checks that the error of
+// closing the sidecar is the error of the command that synced it: index
+// sync prints no result and fails with it, where it reported a success, and
+// index watch, which a sync limit or a signal ends, fails with it too.
+// Before, both dropped it.
+func TestIndexCommandsReportASidecarThatDoesNotClose(t *testing.T) {
+	closeErr := errors.New("close sqlite index: disk full")
+	repo := filepath.Join(t.TempDir(), "repo")
+	for _, args := range [][]string{
+		{"index", "sync", "--db", "index.db"},
+		{"index", "watch", "--db", "index.db", "--once"},
+	} {
+		index := &watchIndex{sidecar: failingCloser{err: closeErr}}
+		run := invoke(context.Background(), invocation{Args: append([]string{"--repo", repo}, args...), Deps: Deps{Repo: portsRepo{}, Index: index}})
+		if run.Code != ExitInternal || !errors.Is(run.Err, closeErr) || !strings.Contains(run.Stderr, closeErr.Error()) || index.syncs != 1 {
+			t.Errorf("%q with a sidecar that does not close: exit %d, error %v, stderr %q after %d sync(s); want the error of the close, exit 1", args, run.Code, run.Err, run.Stderr, index.syncs)
+		}
+		if args[1] == "sync" && run.Stdout != "" {
+			t.Errorf("index sync printed a result for a sync whose sidecar did not close: %q", run.Stdout)
+		}
 	}
 }

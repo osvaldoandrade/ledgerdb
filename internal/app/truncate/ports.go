@@ -21,7 +21,9 @@ type Executor interface {
 	// history untouched. It records nothing when main is no longer at base,
 	// and fails with an error that matches domain.ErrRefChanged: the plan
 	// counts the transactions of another commit. An empty base binds the
-	// plan to no commit.
+	// plan to no commit. The execution comes beside
+	// domain.ErrDurabilityUnknown too: the plan is recorded, and only the
+	// flush that makes the record durable failed.
 	Truncate(ctx context.Context, plan TruncatePlan, base string) (TruncateExecution, error)
 }
 

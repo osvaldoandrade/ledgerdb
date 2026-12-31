@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,7 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // The characterization tests pin what the CLI does today, byte for byte: the
@@ -107,7 +109,7 @@ func charGitConfig(t *testing.T, settings ...string) {
 // major.minor. Commands that shell out to git (stats, backup, maintenance,
 // and every transport to a local remote) cannot run without it, and the
 // repack strategy "maintenance run" names in its output depends on the
-// version (geometric from 2.33, full-cruft from 2.37). requireGitForCLITest
+// version (geometric from 2.33, full-cruft from 2.37). testutil.RequireGitOnPath
 // is its counterpart for tests whose assertions do not depend on the
 // version.
 //
@@ -484,33 +486,6 @@ func (s *charScrubber) scrubJSONLine(line string, rules ...charRule) string {
 	return strings.ReplaceAll(s.scrub(marked, rules...), marker, "")
 }
 
-// charNextTick returns once the wall clock has moved on.
-//
-// A transaction is named after the wall clock reading of its write
-// (<unix nanoseconds>_<op>.txpb), and LedgerDB assumes two writes to a
-// document never share one. Where the clock is coarse (Windows advances it in
-// steps of up to 15 ms) two invocations of a test can fall into one step, so
-// every invocation waits for the clock to pass the previous one first.
-//
-// Time: O(g) | Space: O(1), where g is the step of the wall clock, waited
-// for in sleeps of 50 µs.
-func charNextTick() {
-	for start := time.Now().UnixNano(); time.Now().UnixNano() == start; {
-		time.Sleep(50 * time.Microsecond)
-	}
-}
-
-// charInvoke runs one CLI invocation in-process, like cliInvokeForTest, once
-// the clock has moved past the previous one.
-//
-// Time: O(g + c) | Space: O(o), where g is the step of the wall clock, c the
-// cost of the command and o the size of its output.
-func charInvoke(t *testing.T, args ...string) (int, string, string) {
-	t.Helper()
-	charNextTick()
-	return cliInvokeForTest(t, args...)
-}
-
 // charTranscript records the invocations of one test for its golden file.
 //
 // Concurrency: used from the goroutine of its test only.
@@ -532,11 +507,25 @@ func newCharTranscript(t *testing.T, name string) *charTranscript {
 	return tr
 }
 
+// charInvoke runs one invocation through invoke on testDeps, as
+// cliInvokeForTest does, but in the environment of the test process, where
+// the binary reads its own: the characterization tests pin what the
+// variables of a user do, and set them, with those of the git processes
+// their commands start, in the test process (charIsolate, t.Setenv).
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
+func charInvoke(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	run := invoke(context.Background(), invocation{Args: args, Env: os.Getenv, Deps: testDeps()})
+	return run.Code, run.Stdout, run.Stderr
+}
+
 // invoke runs one CLI invocation in-process (charInvoke) and records
 // nothing.
 //
-// Time: O(g + c) | Space: O(o), where g is the step of the wall clock, c the
-// cost of the command and o the size of its output.
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
 func (tr *charTranscript) invoke(args ...string) charResult {
 	tr.t.Helper()
 	code, stdout, stderr := charInvoke(tr.t, args...)
@@ -664,7 +653,7 @@ func (tr *charTranscript) attempt(fn func() bool) {
 // finish compares the transcript with its golden file (charCompareGolden).
 //
 // Time: O(n) | Space: O(n), where n is the size of the transcript, plus
-// charDiff's cost when it differs.
+// the cost of testutil.Diff when it differs.
 func (tr *charTranscript) finish() {
 	tr.t.Helper()
 	charCompareGolden(tr.t, tr.name+".golden", charTranscriptHeader+strings.Join(tr.steps, "\n"))
@@ -761,124 +750,21 @@ func charQuoteArg(arg string) string {
 }
 
 // charCompareGolden compares got with a golden file, or rewrites the file
-// when the tests run with -update. A difference fails the test with the
-// lines that changed (charDiff) and how to regenerate the file.
+// when the tests run with -update (testutil.CheckGolden). A difference fails
+// the test with the lines that changed, each group under the step it
+// belongs to (testutil.Diff), and how to regenerate the file.
 //
 // Time: O(n) | Space: O(n), where n is the size of got and of the golden
-// file, plus charDiff's cost when they differ.
+// file, plus the cost of the diff when they differ.
 func charCompareGolden(t *testing.T, name, got string) {
 	t.Helper()
-	path := filepath.Join(charGoldenDir, name)
-	if *updateGolden {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatalf("create golden dir: %v", err)
-		}
-		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-			t.Fatalf("write golden %s: %v", path, err)
-		}
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read golden (create it with -update): %v", err)
-	}
-	// A checkout may convert line endings (git autocrlf on Windows); the
-	// encoding of the transcripts leaves no carriage return of their own.
-	want := strings.ReplaceAll(string(data), "\r\n", "\n")
-	if got == want {
+	want, same := testutil.CheckGolden(t, filepath.Join(charGoldenDir, name), got, *updateGolden)
+	if same {
 		return
 	}
 	t.Errorf("testdata/characterization/%s: the CLI no longer behaves as pinned.\n%s\n"+
 		"If the change is intended, regenerate with: go test ./internal/cli -run TestCharacterization -update",
-		name, charDiff(want, got))
-}
-
-// charDiff lists the lines that differ between the pinned text and the
-// current one: "-" for a pinned line that is gone, "+" for a line that is new,
-// each group under the block (step) it belongs to. It lists at most 60
-// lines and says how many more changed.
-//
-// Time: O(n + a·b) | Space: O(n + a·b), where n is the number of lines of
-// want and got, and a and b those of each that lie between the prefix and
-// the suffix they share (the table of the longest common subsequence).
-func charDiff(want, got string) string {
-	pinned := strings.Split(want, "\n")
-	now := strings.Split(got, "\n")
-	// The lines both share at the start and at the end need no comparison.
-	start := 0
-	for start < len(pinned) && start < len(now) && pinned[start] == now[start] {
-		start++
-	}
-	endPinned, endNow := len(pinned), len(now)
-	for endPinned > start && endNow > start && pinned[endPinned-1] == now[endNow-1] {
-		endPinned--
-		endNow--
-	}
-	a, b := pinned[start:endPinned], now[start:endNow]
-
-	// lcs[i][j] is the length of the longest common subsequence of a[i:] and
-	// b[j:].
-	lcs := make([][]int32, len(a)+1)
-	for i := range lcs {
-		lcs[i] = make([]int32, len(b)+1)
-	}
-	for i := len(a) - 1; i >= 0; i-- {
-		for j := len(b) - 1; j >= 0; j-- {
-			switch {
-			case a[i] == b[j]:
-				lcs[i][j] = lcs[i+1][j+1] + 1
-			case lcs[i+1][j] >= lcs[i][j+1]:
-				lcs[i][j] = lcs[i+1][j]
-			default:
-				lcs[i][j] = lcs[i][j+1]
-			}
-		}
-	}
-
-	const limit = 60
-	var out strings.Builder
-	lines, lastBlock, inGroup := 0, "", false
-	emit := func(sign string, index int, text string) {
-		lines++
-		if lines > limit {
-			return
-		}
-		if !inGroup {
-			// The block this group of changes is in.
-			block := "the header"
-			for k := min(index, len(pinned)-1); k >= 0; k-- {
-				if strings.HasPrefix(pinned[k], "== ") {
-					block = pinned[k]
-					break
-				}
-			}
-			if block != lastBlock {
-				fmt.Fprintf(&out, "  %s (line %d)\n", block, index+1)
-				lastBlock = block
-			}
-			inGroup = true
-		}
-		fmt.Fprintf(&out, "    %s %s\n", sign, text)
-	}
-	i, j := 0, 0
-	for i < len(a) || j < len(b) {
-		switch {
-		case i < len(a) && j < len(b) && a[i] == b[j]:
-			inGroup = false
-			i++
-			j++
-		case j == len(b) || (i < len(a) && lcs[i+1][j] >= lcs[i][j+1]):
-			emit("-", start+i, a[i])
-			i++
-		default:
-			emit("+", start+i, b[j])
-			j++
-		}
-	}
-	if lines > limit {
-		fmt.Fprintf(&out, "    ... %d more changed line(s)\n", lines-limit)
-	}
-	return out.String()
+		name, testutil.Diff(want, got, func(line string) bool { return strings.HasPrefix(line, "== ") }))
 }
 
 // charWriteFile writes a fixture file, creating its directory, and returns

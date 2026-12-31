@@ -18,7 +18,7 @@ import (
 )
 
 // TestPushWithSystemGitNeverPromptsNorWritesProcessStdio checks how
-// pushWithSystemGit runs git: prompts off (GIT_TERMINAL_PROMPT=0,
+// PushWithSystemGit runs git: prompts off (GIT_TERMINAL_PROMPT=0,
 // GCM_INTERACTIVE=never, and for ssh an askpass that answers nothing even
 // when a desktop askpass is set), nothing read from this process's stdin or
 // written to its stdout, git's stderr in the error, an authentication

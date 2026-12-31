@@ -10,34 +10,26 @@ import (
 // InspectService implements cli.Inspection: `inspect blob` of the
 // repository of cfg, on a store of cfg, which decodes a transaction blob and
 // hashes its bytes with the codecs of the process.
-//
-// Time: O(1) | Space: O(1).
-func (p *Process) InspectService(cfg cli.Config) cli.BlobInspector {
-	return inspectapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
+func (p *Process) InspectService(cfg cli.Config) *inspectapp.Service {
+	return inspectapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Core.Codecs.Decoder)
 }
 
 // VerifyService implements cli.Inspection: `integrity verify` of the
 // repository of cfg, on a store of cfg, which scans the streams and keeps
 // the verified refs; the codecs of the process decode, link and replay.
-//
-// Time: O(1) | Space: O(1).
-func (p *Process) VerifyService(cfg cli.Config) cli.IntegrityVerifier {
-	return integrityapp.NewVerifyService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
+func (p *Process) VerifyService(cfg cli.Config) *integrityapp.VerifyService {
+	return integrityapp.NewVerifyService(cfg.RepoPath, p.repo(cfg).Store, p.Core.Codecs.Decoder, p.Core.Codecs.Patcher)
 }
 
 // StatsService implements cli.Inspection: `ledgerdb stats` of the
 // repository of cfg, on a store of cfg, which decodes the transactions it
 // counts.
-//
-// Time: O(1) | Space: O(1).
-func (p *Process) StatsService(cfg cli.Config) cli.StatsReader {
-	return statsapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Codecs)
+func (p *Process) StatsService(cfg cli.Config) *statsapp.Service {
+	return statsapp.NewService(cfg.RepoPath, p.repo(cfg).Store, p.Core.Codecs.Decoder)
 }
 
 // DiffService implements cli.Inspection: `ledgerdb diff` of the repository
 // of cfg, on a store of cfg.
-//
-// Time: O(1) | Space: O(1).
-func (p *Process) DiffService(cfg cli.Config) cli.Differ {
+func (p *Process) DiffService(cfg cli.Config) *statsapp.DiffService {
 	return statsapp.NewDiffService(cfg.RepoPath, p.repo(cfg).Store)
 }

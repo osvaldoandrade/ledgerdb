@@ -213,7 +213,7 @@ func prepareRepo(t *testing.T, ctx context.Context, p Profile) (string, GenStats
 			if json.Unmarshal(data, &ids) == nil && len(ids.Sample) > 0 && ids.Tip != "" {
 				gen.SampleIDs, gen.HotIDs = ids.Sample, ids.Hot
 				_ = json.Unmarshal(data, &gen)
-				resetToGenerated(t, dir, ids.Tip)
+				resetToGenerated(t, ctx, dir, ids.Tip)
 				t.Logf("reusing cached repository %s (reset to %s)", dir, ids.Tip[:12])
 				return dir, gen
 			}
@@ -228,7 +228,7 @@ func prepareRepo(t *testing.T, ctx context.Context, p Profile) (string, GenStats
 	}
 	t.Logf("generated %d commits / %d docs in %s", gen.Commits, gen.Docs, gen.Duration)
 	if cache != "" {
-		tip, err := exec.Command("git", "-C", dir, "rev-parse", "refs/heads/main").Output()
+		tip, err := gitCommand(ctx, dir, "rev-parse", "refs/heads/main").Output()
 		if err != nil {
 			t.Fatalf("read generated tip: %v", err)
 		}
@@ -491,35 +491,68 @@ func envOr(key, fallback string) string {
 }
 
 // resetToGenerated puts a cached repository back in the state the generator
-// left it (one pack, no loose objects), so every run measures the same thing:
-// writes from earlier runs would otherwise leave loose objects on the hot paths
-// and hide the pack index cost. It also deletes the refs under
-// refs/ledgerdb/ and the sidecar index.db that earlier runs left, and fails
-// the test with t.Fatalf when a git command fails.
+// left it: main at the generated tip, every object main reaches in one
+// pack, and nothing else. So every run measures the same thing: the packs
+// that the writes of earlier runs left, which no ref reaches once main is
+// back, would otherwise stay (git prune removes loose objects only), and
+// every lookup would search their indexes too. It also deletes the refs
+// under refs/ledgerdb/ and the sidecar index.db that earlier runs left.
 //
-// Time: O(r + l) | Space: O(r), where r is the number of refs and reflog
-// entries git walks and l the number of loose objects git prune examines.
-func resetToGenerated(t *testing.T, dir, tip string) {
+// The steps, in order: main back to tip; the refs of LedgerDB deleted; the
+// reflogs expired, which still reach the commits of earlier runs; `git
+// repack -a -d`, which writes one pack of what the refs reach and deletes
+// every other pack, and with them the objects nothing reaches; `git prune`
+// for a loose object a run may have left. git runs without the user's and
+// the system's configuration (gitCommand), and the repository is checked
+// afterwards: one pack, no loose object.
+//
+// Errors: t.Fatalf when a git command fails or the repository does not end
+// in that state.
+//
+// Time: O(o + r) | Space: O(r) here, where o is the number of objects main
+// reaches, which the repack copies into the new pack (it reuses their
+// deltas), and r the number of refs and reflog entries.
+func resetToGenerated(t *testing.T, ctx context.Context, dir, tip string) {
 	t.Helper()
-	steps := [][]string{
-		{"update-ref", "refs/heads/main", tip},
-		{"for-each-ref", "--format=delete %(refname)", "refs/ledgerdb/"},
-		{"reflog", "expire", "--expire=now", "--all"},
-		{"prune", "--expire=now"},
-	}
-	for _, args := range steps {
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	git := func(stdin string, args ...string) string {
+		cmd := gitCommand(ctx, dir, args...)
+		cmd.Stdin = strings.NewReader(stdin)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("reset cached repository (git %s): %v", strings.Join(args, " "), err)
+			t.Fatalf("reset cached repository (git %s): %v\n%s", strings.Join(args, " "), err, stderr.String())
 		}
-		if args[0] == "for-each-ref" && len(strings.TrimSpace(string(out))) > 0 {
-			update := exec.Command("git", "-C", dir, "update-ref", "--stdin")
-			update.Stdin = strings.NewReader(string(out))
-			if out, err := update.CombinedOutput(); err != nil {
-				t.Fatalf("delete ledgerdb refs: %v: %s", err, out)
-			}
-		}
+		return string(out)
+	}
+	git("", "update-ref", "refs/heads/main", tip)
+	if stale := git("", "for-each-ref", "--format=delete %(refname)", "refs/ledgerdb/"); strings.TrimSpace(stale) != "" {
+		git(stale, "update-ref", "--stdin")
+	}
+	git("", "reflog", "expire", "--expire=now", "--all")
+	git("", "repack", "-a", "-d", "-q")
+	git("", "prune", "--expire=now")
+	if packs, loose := countObjects(git("", "count-objects", "-v")); packs != 1 || loose != 0 {
+		t.Fatalf("reset cached repository: %d packs and %d loose objects, want one pack and none", packs, loose)
 	}
 	_ = os.Remove(filepath.Join(dir, "index.db"))
+}
+
+// countObjects reads the output of `git count-objects -v` and returns the
+// number of packs and of loose objects it reports ("packs" and "count"); a
+// line it does not find counts as zero.
+//
+// Time: O(n) | Space: O(n), where n is the size of the output.
+func countObjects(output string) (packs, loose int64) {
+	for _, line := range strings.Split(output, "\n") {
+		key, value, _ := strings.Cut(line, ":")
+		n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		switch strings.TrimSpace(key) {
+		case "packs":
+			packs = n
+		case "count":
+			loose = n
+		}
+	}
+	return packs, loose
 }

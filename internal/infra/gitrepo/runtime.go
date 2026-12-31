@@ -36,9 +36,9 @@ import (
 // repoHandle); two runtimes on one path behave like two processes. The
 // operations whose repository is an argument, not a bound path (Clone,
 // RestoreBundle, ForgetRepo, DetectStreamFormat, ResolveManifest), are
-// methods of the runtime itself. The state used to live in package
-// variables, which gave a store made anywhere in the process the same cache;
-// a runtime makes that sharing explicit and lets each test build the process
+// methods of the runtime itself. Why a value and not package variables:
+// those would give a store made anywhere in the process the same cache; a
+// runtime makes that sharing explicit and lets each test build the process
 // it needs.
 //
 // Invariants: a runtime comes from NewRuntime, which makes the map of its
@@ -50,8 +50,9 @@ import (
 // first synced write would call a nil flush primitive, and the first fetch
 // or push that needed git would find none. A runtime is not copied: its
 // origin points into it.
-// The map of handles is never nil. A handle, once cached, stays cached for
-// the life of the runtime (invalidateRepo empties it, never removes it).
+// The map of handles is never nil. Past maxCachedHandles the handles that
+// went idle are closed and dropped (dropIdleHandles); invalidateRepo
+// empties a handle, and Close closes its files, and both leave it cached.
 // Concurrency: every method may be called from any goroutine. The handle
 // cache, the compaction registry, the origin (its fetch locks) and the git
 // version have locks of their own, and the switches are atomic. The git
@@ -198,10 +199,10 @@ type testHooks struct {
 	// handed to go-git, with the direct reader's error.
 	goGitRetry func()
 	fallback   func(h plumbing.Hash, err error)
-	// beforePush is fired by nothing in production any more: the passes of
-	// a sync are the use case's (internal/app/remote), and the sync the
-	// tests of this package drive (sync_usecase_test.go) calls it between
-	// integrate and push, where tests move the remote. beforeMainMove runs
+	// beforePush is fired by nothing in production: the passes of a sync
+	// are the use case's (internal/app/remote), and the sync the tests of
+	// this package drive (sync_usecase_test.go) calls it between integrate
+	// and push, where tests move the remote. beforeMainMove runs
 	// after a fetch or a sync decided how to move local main and right
 	// before the compare-and-swap (tests land a concurrent local write
 	// there).
@@ -213,8 +214,8 @@ type testHooks struct {
 	// refs/heads/main moves.
 	casRetry        func(attempt int)
 	beforeRefUpdate func()
-	// uncached makes acquireRepo open an independent, unlocked handle per
-	// call, the only way concurrent writers of one test still race on
+	// uncached makes take open an independent handle per call, one nobody
+	// waits for: the only way concurrent writers of one test still race on
 	// refs/heads/main, as writers in separate processes do. goGitOnly turns
 	// the direct pack reader off, so that go-git reads every object, for
 	// tests that compare both paths.
@@ -222,25 +223,22 @@ type testHooks struct {
 	goGitOnly bool
 }
 
-// NewRuntime returns a runtime that behaves as the package did before the
-// runtime existed, with nothing changed: no handle cached yet, compaction
-// inline, pack files kept open between operations, writes that wait up to 30
-// seconds for maintenance and gc up to two minutes for writes, the git of
-// PATH in the environment of the process, the flush primitives of the
-// platform and no hook. options is optional: a root that has something to
-// choose passes one RuntimeOptions, and none is the zero value.
+// NewRuntime returns a runtime in its initial state: no handle cached yet,
+// compaction inline, pack files kept open between operations, writes that
+// wait up to 30 seconds for maintenance and gc up to two minutes for writes,
+// the git of PATH in the environment of the process, the flush primitives
+// of the platform and no hook. options is optional: a root that has
+// something to choose passes one RuntimeOptions, and none is the zero value.
 //
 // Concurrency: the result is not shared yet; the caller hands it to the
 // values it makes.
 // Why variadic: most runtimes (tests, benchmarks, tools) choose nothing, and
 // a constructor they call without arguments stays the one way to make one.
-//
-// Time: O(1) | Space: O(1).
 func NewRuntime(options ...RuntimeOptions) *Runtime {
 	rt := &Runtime{
 		writeLockTimeout: defaultWriteLockTimeout,
 		gcLockTimeout:    defaultGCLockTimeout,
-		durability:       objstore.PlatformOps,
+		durability:       objstore.PlatformOps(),
 	}
 	if len(options) > 0 {
 		rt.options = options[0]
@@ -272,8 +270,9 @@ func NewRuntime(options ...RuntimeOptions) *Runtime {
 // finish, not to stop, calls WaitBackgroundCompaction first, as serve does.
 //
 // Concurrency: takes the registry's lock to stop and await the compactions,
-// then the cache lock to list the handles, then each handle's lock in turn,
-// after the operation that holds it ends; never two at once.
+// then the cache lock to list the handles, then each handle in turn, after
+// the operation that holds it ends; never two at once. A handle the cache
+// dropped meanwhile (dropIdleHandles) holds no file, and is passed over.
 //
 // Time: O(h + f) | Space: O(h), where h is the number of cached handles and
 // f the number of files they keep open; plus the wait for each merge in

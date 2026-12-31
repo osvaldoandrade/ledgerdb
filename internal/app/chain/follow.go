@@ -1,6 +1,10 @@
 package chain
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+)
 
 // FollowOptions configures a Follow.
 //
@@ -36,7 +40,6 @@ type FollowOptions struct {
 // feeds it.
 type Follow struct {
 	decoder  Decoder
-	hasher   Hasher
 	validate bool
 	until    func([]Entry) bool
 
@@ -63,14 +66,13 @@ type pendingBlob struct {
 //
 // Concurrency: safe from any goroutine; the Follow it returns belongs to
 // one.
-func NewFollow(decoder Decoder, hasher Hasher, opts FollowOptions) *Follow {
+func NewFollow(decoder Decoder, opts FollowOptions) *Follow {
 	until := opts.Until
 	if until == nil {
 		until = StopAtSelfContained
 	}
 	return &Follow{
 		decoder:  decoder,
-		hasher:   hasher,
 		validate: opts.Validate,
 		until:    until,
 		started:  opts.Head != "",
@@ -96,14 +98,17 @@ func NewFollow(decoder Decoder, hasher Hasher, opts FollowOptions) *Follow {
 // to a linked hash. The Follow then stays unresolved.
 // Concurrency: as Follow.
 //
-// Time: O(b) amortized | Space: O(1) beyond the blob it may keep, where b is
-// len(data): over a walk each blob is hashed once and decoded at most once.
+// Time: O(b + u) amortized | Space: O(b), where b is len(data) and u the
+// cost of one call of Until: over a walk each blob is hashed once, decoded
+// at most once and, when it is linked, followed by at most one call of
+// Until. A linked blob leaves its decoded transaction in the chain; a
+// waiting one is kept without a copy.
 func (f *Follow) Visit(path string, data []byte) (bool, error) {
 	if f.complete {
 		return true, nil
 	}
 	f.visited++
-	hash := f.hasher.SumHex(data)
+	hash := domain.TxHash(data)
 	if !f.started {
 		f.started = true
 		f.expected = hash
@@ -139,8 +144,9 @@ func (f *Follow) Visit(path string, data []byte) (bool, error) {
 // Errors: ErrCycle when hash is already linked; decodeTx's errors.
 // Concurrency: as Follow.
 //
-// Time: O(b + u) | Space: O(1) amortized, where b is len(data) and u is the
-// cost of one call of Until.
+// Time: O(b + u) | Space: O(b), where b is len(data), the bound of the
+// decoded transaction the chain keeps, and u is the cost of one call of
+// Until.
 func (f *Follow) link(hash, path string, data []byte) error {
 	if _, seen := f.linked[hash]; seen {
 		return cycleErr(hash)
@@ -161,7 +167,8 @@ func (f *Follow) link(hash, path string, data []byte) error {
 }
 
 // Complete reports whether the chain was resolved: Until fired or the root
-// (a tx without parent) was linked.
+// (a tx without parent) was linked. Only tests call it (the use cases ask
+// Linked): TestCharFollowResultsOnAFixedChain and its siblings pin it.
 //
 // Concurrency: as Follow.
 func (f *Follow) Complete() bool {
@@ -211,7 +218,9 @@ func (f *Follow) Entries() []Entry {
 }
 
 // Visited returns how many blobs the walk delivered up to the one that
-// resolved the chain.
+// resolved the chain. Only tests call it, and nothing else reads the count:
+// TestCharFollowResultsOnAFixedChain, TestCharFollowKeepsUnlinkedBlobsAside
+// and TestCharFollowExpectedHead pin it.
 //
 // Concurrency: as Follow.
 func (f *Follow) Visited() int {

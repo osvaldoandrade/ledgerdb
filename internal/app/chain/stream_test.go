@@ -1,35 +1,38 @@
 package chain_test
 
-// Tests of NewStreamSource, the chain.Source that the use cases which read a
-// stream through Load (the doc reads, the snapshot run of maintenance) build
-// over their store: each method of the source is one call of one method of
-// the store, for the stream the source was built for, and every answer of
-// the store or of the visitor comes back as it is.
+// Tests of what Load asks of the store it reads a stream through (the doc
+// reads, the snapshot run of maintenance): each step of Load is one call of
+// one method of the store, for the stream Load was given, and every answer
+// of the store comes back as it is. They were the tests of the adapter that
+// stood between Load and the store, and keep their names.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// streamTestPath is the stream every source of these tests is built for.
+// streamTestPath is the stream every Load of these tests reads.
 const streamTestPath = "documents/users/DOC_x"
 
 // fakeStreamStore is a chain.StreamStore that answers from its fields and
 // logs every call as "<method> <stream path>", so a test sees which method
-// of the store each method of the source called, and for which stream;
+// of the store each step of Load called, and for which stream;
 // walkOpts keeps the options of every walk.
 //
 // WalkStreamTxs fails with walkErr before it delivers anything when that is
 // set; otherwise it delivers walk in order, as a store's walk does, until fn
 // asks to stop or fails, counts the blobs it delivered and returns fn's
 // error as it is. LoadStreamHead answers head and headErr; LoadStreamTxs
-// answers all and allErr.
+// answers all and allErr. It is not memstore.Store, which keeps what it is
+// given and never fails: these tests script every answer and every error,
+// and read the calls.
 // Concurrency: no lock; each test builds its own store and uses it from one
 // goroutine.
 type fakeStreamStore struct {
@@ -45,9 +48,9 @@ type fakeStreamStore struct {
 }
 
 // LoadStreamHead logs the call and returns the scripted head and error.
-func (f *fakeStreamStore) LoadStreamHead(_ context.Context, streamPath string) (string, error) {
+func (f *fakeStreamStore) LoadStreamHead(_ context.Context, streamPath string) (string, int64, error) {
 	f.calls = append(f.calls, "LoadStreamHead "+streamPath)
-	return f.head, f.headErr
+	return f.head, 0, f.headErr
 }
 
 // LoadStreamTxs logs the call and returns the scripted blobs and error.
@@ -90,29 +93,35 @@ func txBlobsOf(blobs []testBlob) []chain.TxBlob {
 	return out
 }
 
-// TestStreamSourceWalkDelegatesFromTheHead checks that Walk is one walk of
-// the store, for the source's stream and with no options, so that it starts
-// at the transaction the HEAD names; that visit gets the path and the bytes
-// of each blob the store delivers, in its order; and that the visitor's stop
-// reaches the store, which then delivers nothing more.
+// TestStreamSourceWalkDelegatesFromTheHead checks that the walk of Load is
+// one walk of the store, for the stream Load was given and with no options,
+// so that it starts at the transaction the HEAD names; that the chain gets
+// the path and the bytes of each blob the store delivers, in its order; and
+// that the stop of the chain reaches the store, which then delivers nothing
+// more.
 func TestStreamSourceWalkDelegatesFromTheHead(t *testing.T) {
 	t.Parallel()
-	blobs := []chain.TxBlob{
-		{Path: streamTestPath + "/tx/3_patch.txpb", Bytes: []byte("three")},
-		{Path: streamTestPath + "/tx/2_patch.txpb", Bytes: []byte("two")},
-		{Path: streamTestPath + "/tx/1_put.txpb", Bytes: []byte("one")},
-	}
-	store := &fakeStreamStore{walk: blobs, head: "head-hash", all: blobs}
+	s := newTestStream(t)
+	s.put(`{"a":0}`)
+	s.patch(`[{"op":"replace","path":"/a","value":1}]`)
+	s.patch(`[{"op":"replace","path":"/a","value":2}]`)
+	blobs := txBlobsOf(s.newestFirst())
+	store := &fakeStreamStore{walk: blobs, head: s.head, all: blobs}
+	two := func(entries []chain.Entry) bool { return len(entries) == 2 }
+	entries, err := chain.Load(context.Background(), store, streamTestPath, dec, chain.LoadOptions{Until: two})
 	var visited []chain.TxBlob
-	err := chain.NewStreamSource(store, streamTestPath).Walk(context.Background(), func(path string, data []byte) (bool, error) {
-		visited = append(visited, chain.TxBlob{Path: path, Bytes: data})
-		return len(visited) == 2, nil
-	})
+	for _, e := range entries {
+		for _, blob := range blobs {
+			if e.Path == blob.Path && e.Hash == domain.TxHash(blob.Bytes) {
+				visited = append(visited, blob)
+			}
+		}
+	}
 	if err != nil || !reflect.DeepEqual(visited, blobs[:2]) {
-		t.Fatalf("Walk visited %q, %v; want the first two blobs of the walk", visited, err)
+		t.Fatalf("Load linked %q, %v; want the first two blobs of the walk", visited, err)
 	}
 	if store.delivered != 2 {
-		t.Errorf("the store delivered %d blobs; the visitor's stop must end its walk at 2", store.delivered)
+		t.Errorf("the store delivered %d blobs; the stop of the chain must end its walk at 2", store.delivered)
 	}
 	if want := []string{"WalkStreamTxs " + streamTestPath}; !reflect.DeepEqual(store.calls, want) {
 		t.Errorf("store calls = %q, want %q", store.calls, want)
@@ -122,130 +131,138 @@ func TestStreamSourceWalkDelegatesFromTheHead(t *testing.T) {
 	}
 }
 
-// TestStreamSourceWalkReturnsWhatTheWalkReturns checks that Walk adds
+// TestStreamSourceWalkReturnsWhatTheWalkReturns checks that Load adds
 // nothing to the answer of the store's walk: the store's error, bare or
-// wrapped, chain.ErrWalkUnsupported and domain.ErrDocNotFound included
-// (Load and the doc services classify those by identity); the visitor's
-// error, which the store's walk returns as it is; and nil from a walk that
-// visits nothing, the walk of the doc tests' fakes, after which Load reads
-// the whole stream.
+// wrapped, domain.ErrDocNotFound included (the doc services classify it by
+// identity), comes back as it is and the stream is not read again; the
+// error of a blob the chain needed, which the store's walk returns as it
+// is, likewise; chain.ErrWalkUnsupported, and nil from a walk that visits
+// nothing, the walk of the doc tests' fakes, are followed by the read of
+// the whole stream, here one without HEAD.
 func TestStreamSourceWalkReturnsWhatTheWalkReturns(t *testing.T) {
 	t.Parallel()
-	errVisit := errors.New("visit failed")
 	wrapped := fmt.Errorf("walk %s: %w", streamTestPath, errBoom)
-	blob := chain.TxBlob{Path: streamTestPath + "/tx/1_put.txpb", Bytes: []byte("one")}
+	garbage := chain.TxBlob{Path: streamTestPath + "/tx/1_put.txpb", Bytes: []byte{0xff, 0xff, 0xff}}
+	walk := []string{"WalkStreamTxs " + streamTestPath}
+	full := append(append([]string{}, walk...), "LoadStreamHead "+streamTestPath)
 	for _, tc := range []struct {
 		name       string
 		store      fakeStreamStore
-		visitErr   error
-		want       error
+		want       error // the error of Load itself; nil with wantIs
+		wantIs     error
 		wantVisits int
+		wantCalls  []string
 	}{
-		{"the store fails", fakeStreamStore{walk: []chain.TxBlob{blob}, walkErr: errBoom}, nil, errBoom, 0},
-		{"the store fails, wrapped", fakeStreamStore{walkErr: wrapped}, nil, wrapped, 0},
-		{"the store cannot walk", fakeStreamStore{walkErr: chain.ErrWalkUnsupported}, nil, chain.ErrWalkUnsupported, 0},
-		{"the stream has no HEAD", fakeStreamStore{walkErr: domain.ErrDocNotFound}, nil, domain.ErrDocNotFound, 0},
-		{"the visitor fails", fakeStreamStore{walk: []chain.TxBlob{blob, blob}}, errVisit, errVisit, 1},
-		{"the walk visits nothing", fakeStreamStore{}, nil, nil, 0},
+		{"the store fails", fakeStreamStore{walk: []chain.TxBlob{garbage}, walkErr: errBoom}, errBoom, nil, 0, walk},
+		{"the store fails, wrapped", fakeStreamStore{walkErr: wrapped}, wrapped, nil, 0, walk},
+		{"the store cannot walk", fakeStreamStore{walkErr: chain.ErrWalkUnsupported}, chain.ErrStreamNotFound, nil, 0, full},
+		{"the stream has no HEAD", fakeStreamStore{walkErr: domain.ErrDocNotFound}, domain.ErrDocNotFound, nil, 0, walk},
+		{"the visitor fails", fakeStreamStore{walk: []chain.TxBlob{garbage, garbage}}, nil, chain.ErrDecode, 1, walk},
+		{"the walk visits nothing", fakeStreamStore{}, chain.ErrStreamNotFound, nil, 0, full},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			store := tc.store
-			visits := 0
-			err := chain.NewStreamSource(&store, streamTestPath).Walk(context.Background(), func(string, []byte) (bool, error) {
-				visits++
-				return false, tc.visitErr
-			})
-			if err != tc.want || visits != tc.wantVisits {
-				t.Fatalf("Walk = %v after %d visits, want %v after %d", err, visits, tc.want, tc.wantVisits)
+			_, err := chain.Load(context.Background(), &store, streamTestPath, dec, chain.LoadOptions{})
+			if (tc.wantIs == nil && err != tc.want) || (tc.wantIs != nil && !errors.Is(err, tc.wantIs)) || store.delivered != tc.wantVisits {
+				t.Fatalf("Load = %v after %d visits, want %v%v after %d", err, store.delivered, tc.want, tc.wantIs, tc.wantVisits)
 			}
-			if want := []string{"WalkStreamTxs " + streamTestPath}; !reflect.DeepEqual(store.calls, want) {
-				t.Errorf("store calls = %q, want %q", store.calls, want)
+			if !reflect.DeepEqual(store.calls, tc.wantCalls) {
+				t.Errorf("store calls = %q, want %q", store.calls, tc.wantCalls)
 			}
 		})
 	}
 }
 
-// TestStreamSourceHead checks that Head is one LoadStreamHead of the
-// source's stream whose answer comes back as it is: the hash, "" for a
-// stream without HEAD, the store's error.
+// TestStreamSourceHead checks that the full read of Load asks the head with
+// one LoadStreamHead of its stream and takes the answer as it is: the hash,
+// which the chain then starts at, "" for a stream without HEAD, the store's
+// error.
 func TestStreamSourceHead(t *testing.T) {
 	t.Parallel()
+	s := newTestStream(t)
+	put := s.put(`{"a":0}`)
 	for _, tc := range []struct {
 		name    string
 		store   fakeStreamStore
 		want    string
 		wantErr error
 	}{
-		{"a head", fakeStreamStore{head: "head-hash"}, "head-hash", nil},
-		{"no HEAD", fakeStreamStore{}, "", nil},
+		{"a head", fakeStreamStore{head: put.hash, all: txBlobsOf(s.blobs)}, put.hash, nil},
+		{"no HEAD", fakeStreamStore{}, "", chain.ErrStreamNotFound},
 		{"the store fails", fakeStreamStore{headErr: errBoom}, "", errBoom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			store := tc.store
-			head, err := chain.NewStreamSource(&store, streamTestPath).Head(context.Background())
-			if head != tc.want || err != tc.wantErr {
-				t.Fatalf("Head = %q, %v; want %q, %v", head, err, tc.want, tc.wantErr)
+			entries, err := chain.Load(context.Background(), &store, streamTestPath, dec, chain.LoadOptions{})
+			head := ""
+			if len(entries) > 0 {
+				head = entries[0].Hash
 			}
-			if want := []string{"LoadStreamHead " + streamTestPath}; !reflect.DeepEqual(store.calls, want) {
-				t.Errorf("store calls = %q, want %q", store.calls, want)
+			if head != tc.want || err != tc.wantErr {
+				t.Fatalf("Load from the head = %q, %v; want %q, %v", head, err, tc.want, tc.wantErr)
+			}
+			if want := []string{"WalkStreamTxs " + streamTestPath, "LoadStreamHead " + streamTestPath}; !reflect.DeepEqual(store.calls[:2], want) {
+				t.Errorf("store calls = %q, want %q first", store.calls, want)
 			}
 		})
 	}
 }
 
-// TestStreamSourceAll checks that All is one LoadStreamTxs of the source's
-// stream, whose blobs it hands to visit in the store's order (it neither
-// sorts nor links them); that it stops at the visitor's first error and
-// returns it as it is; and that the store's error comes back as it is,
-// before any visit.
+// TestStreamSourceAll checks that the full read of Load is one
+// LoadStreamTxs of its stream, whose blobs it takes in the store's order
+// (the chain links them by hash, whatever their order); that it stops at
+// the first blob that does not decode and returns its error; and that the
+// store's error comes back as it is, before any blob is decoded.
 func TestStreamSourceAll(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	// Not in chain order: the source must not reorder what the store returns.
-	blobs := []chain.TxBlob{
-		{Path: streamTestPath + "/tx/2_patch.txpb", Bytes: []byte("two")},
-		{Path: streamTestPath + "/tx/1_put.txpb", Bytes: []byte("one")},
-		{Path: streamTestPath + "/tx/3_patch.txpb", Bytes: []byte("three")},
+	s := newTestStream(t)
+	one := s.put(`{"a":0}`)
+	two := s.patch(`[{"op":"replace","path":"/a","value":1}]`)
+	three := s.patch(`[{"op":"replace","path":"/a","value":2}]`)
+	// Not in chain order: the full read must link what the store returns.
+	blobs := txBlobsOf([]testBlob{two, one, three})
+	never := func([]chain.Entry) bool { return false }
+
+	store := &fakeStreamStore{head: s.head, all: blobs}
+	entries, err := chain.Load(ctx, store, streamTestPath, dec, chain.LoadOptions{Until: never})
+	if want := []string{three.hash, two.hash, one.hash}; err != nil || !equalStrings(hashes(entries), want) {
+		t.Fatalf("Load read %q, %v; want every blob of the store, linked", hashes(entries), err)
+	}
+	garbage := chain.TxBlob{Path: streamTestPath + "/tx/9_put.txpb", Bytes: []byte{0xff, 0xff, 0xff}}
+	broken := &fakeStreamStore{head: s.head, all: []chain.TxBlob{blobs[0], garbage, blobs[1], garbage}}
+	if _, err := chain.Load(ctx, broken, streamTestPath, dec, chain.LoadOptions{Until: never}); !errors.Is(err, chain.ErrDecode) || !strings.Contains(err.Error(), garbage.Path) {
+		t.Fatalf("Load over a blob that does not decode = %v, want %v naming %s", err, chain.ErrDecode, garbage.Path)
+	}
+	if want := []string{"WalkStreamTxs " + streamTestPath, "LoadStreamHead " + streamTestPath, "LoadStreamTxs " + streamTestPath}; !reflect.DeepEqual(store.calls, want) || !reflect.DeepEqual(broken.calls, want) {
+		t.Errorf("store calls = %q and %q, want %q", store.calls, broken.calls, want)
 	}
 
-	store := &fakeStreamStore{all: blobs}
-	source := chain.NewStreamSource(store, streamTestPath)
-	var visited []chain.TxBlob
-	if err := source.All(ctx, func(path string, data []byte) error {
-		visited = append(visited, chain.TxBlob{Path: path, Bytes: data})
-		return nil
-	}); err != nil || !reflect.DeepEqual(visited, blobs) {
-		t.Fatalf("All visited %q, %v; want every blob in the store's order", visited, err)
-	}
-	errVisit := errors.New("visit failed")
-	visited = nil
-	if err := source.All(ctx, func(path string, data []byte) error {
-		visited = append(visited, chain.TxBlob{Path: path, Bytes: data})
-		if len(visited) == 2 {
-			return errVisit
-		}
-		return nil
-	}); err != errVisit || len(visited) != 2 {
-		t.Fatalf("All with a failing visitor = %v after %d visits, want %v after 2", err, len(visited), errVisit)
-	}
-	if want := []string{"LoadStreamTxs " + streamTestPath, "LoadStreamTxs " + streamTestPath}; !reflect.DeepEqual(store.calls, want) {
-		t.Errorf("store calls = %q, want %q", store.calls, want)
-	}
-
-	failing := &fakeStreamStore{all: blobs, allErr: errBoom}
-	visits := 0
-	if err := chain.NewStreamSource(failing, streamTestPath).All(ctx, func(string, []byte) error {
-		visits++
-		return nil
-	}); err != errBoom || visits != 0 {
-		t.Fatalf("All over a failing store = %v after %d visits, want %v before any", err, visits, errBoom)
+	failing := &fakeStreamStore{head: s.head, all: blobs, allErr: errBoom}
+	counting := &countingDecoder{inner: dec}
+	if _, err := chain.Load(ctx, failing, streamTestPath, counting, chain.LoadOptions{}); err != errBoom || counting.calls != 0 {
+		t.Fatalf("Load over a failing store = %v after %d decodes, want %v before any", err, counting.calls, errBoom)
 	}
 }
 
-// TestStreamSourceFeedsLoad checks NewStreamSource under Load, as the doc
-// reads use it: over a store that walks, Load links the chain from the walk
+// countingDecoder wraps a decoder and counts its calls.
+//
+// Concurrency: calls is a plain int; one goroutine per decoder.
+type countingDecoder struct {
+	inner chain.Decoder
+	calls int
+}
+
+// Decode counts the call and hands it to inner.
+func (d *countingDecoder) Decode(data []byte) (domain.Transaction, error) {
+	d.calls++
+	return d.inner.Decode(data)
+}
+
+// TestStreamSourceFeedsLoad checks a store under Load, as the doc reads use
+// it: over a store that walks, Load links the chain from the walk
 // alone; over a store whose walk visits nothing, it reads the HEAD and every
 // transaction file instead, and returns the same entries: the chain from the
 // head down to the newest self-contained transaction.
@@ -261,7 +278,7 @@ func TestStreamSourceFeedsLoad(t *testing.T) {
 	want := []string{p2.hash, p1.hash, snap.hash}
 
 	walking := &fakeStreamStore{walk: txBlobsOf(s.newestFirst()), head: s.head, all: txBlobsOf(s.blobs)}
-	lazy, err := chain.Load(ctx, chain.NewStreamSource(walking, streamTestPath), dec, sha, chain.LoadOptions{})
+	lazy, err := chain.Load(ctx, walking, streamTestPath, dec, chain.LoadOptions{})
 	if err != nil || !equalStrings(hashes(lazy), want) {
 		t.Fatalf("Load over a store that walks = %v, %v; want %v", hashes(lazy), err, want)
 	}
@@ -270,7 +287,7 @@ func TestStreamSourceFeedsLoad(t *testing.T) {
 	}
 
 	silent := &fakeStreamStore{head: s.head, all: txBlobsOf(s.blobs)}
-	full, err := chain.Load(ctx, chain.NewStreamSource(silent, streamTestPath), dec, sha, chain.LoadOptions{})
+	full, err := chain.Load(ctx, silent, streamTestPath, dec, chain.LoadOptions{})
 	if err != nil || !reflect.DeepEqual(full, lazy) {
 		t.Fatalf("Load over a store whose walk visits nothing = %v, %v; want %v", hashes(full), err, want)
 	}

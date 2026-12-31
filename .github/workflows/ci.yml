@@ -1,9 +1,10 @@
 # Continuous integration for pull requests and pushes to main.
 #
 #   lint         golangci-lint v2 with .golangci.yml over the whole module
-#                (`golangci-lint run ./...` is clean; keep it that way), and
-#                go.mod and go.sum tidy in every module (the main one and
-#                tools/benchgate and tools/release).
+#                (`golangci-lint run ./...` is clean; keep it that way) and
+#                over tools/benchgate, a module of its own that the first
+#                run does not see, and go.mod and go.sum tidy in every
+#                module (the main one and tools/benchgate and tools/release).
 #   test         build, vet and race-enabled tests, then the offline shell
 #                suites against a freshly built CLI, on Linux and macOS.
 #   windows      build, vet and tests on Windows, where file sharing rules differ
@@ -76,6 +77,13 @@ jobs:
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16
+      - name: golangci-lint (tools/benchgate)
+        # The performance gate's own module: the same linter with the same
+        # .golangci.yml, which it finds from the module's directory.
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16
+          working-directory: tools/benchgate
 
   test:
     name: test (${{ matrix.os }})

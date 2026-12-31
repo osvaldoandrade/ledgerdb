@@ -2,27 +2,6 @@ package chain
 
 import "context"
 
-// Source is the storage of one stream as seen by Load. Calling packages adapt
-// their store ports to it.
-//
-// Requires: the bytes a method hands to visit stay unchanged afterwards: a
-// Follow keeps the blobs it cannot link yet, and a decoder may keep slices of
-// them in the transaction.
-// Concurrency: Load calls one method at a time, from its caller's goroutine.
-type Source interface {
-	// Walk visits the stream's tx blobs newest first, starting with the tx
-	// HEAD points to, until visit returns stop=true. It returns
-	// ErrWalkUnsupported when the store cannot walk lazily, and visit's error
-	// as it is.
-	Walk(ctx context.Context, visit func(path string, data []byte) (stop bool, err error)) error
-	// Head returns the content hash of the tx HEAD points to, or "" when the
-	// stream has no HEAD.
-	Head(ctx context.Context) (string, error)
-	// All visits every tx blob of the stream, and returns visit's error as it
-	// is.
-	All(ctx context.Context, visit func(path string, data []byte) error) error
-}
-
 // LoadOptions selects how much of the chain Load returns.
 //
 // Concurrency: a plain value; Until is called from Load's goroutine.
@@ -37,42 +16,51 @@ type LoadOptions struct {
 	Validate bool
 }
 
-// Load returns the chain from the head, newest first, up to the entry for
-// which Until fires or up to the root.
+// Load returns the chain of the stream at streamPath of store from the head,
+// newest first, up to the entry for which Until fires or up to the root.
 //
 // It first walks the stream lazily (reading only the needed suffix) and falls
 // back to reading every transaction when the walk did not link the chain,
-// as Follow.Linked rules: the source cannot walk, or the walk ended first.
+// as Follow.Linked rules: the store cannot walk, or the walk ended first.
 // Both paths return the same entries for any stream the full path can load:
 // every link is verified by content hash. The full path cannot load a
 // stream the walk can: one with two files of the same content, or with a
 // file off the chain that does not decode (see loadAll).
 //
+// Requires: the bytes store hands to the walk stay unchanged afterwards: a
+// Follow keeps the blobs it cannot link yet, and a decoder may keep slices
+// of them in the transaction.
 // Errors: a walk that failed (Follow.Linked: any error but
 // ErrWalkUnsupported, the error of a blob the walk linked among them) comes
 // back as it is and is not retried by the full read. The full read returns
-// the source's errors as they are, ErrStreamNotFound for a stream without
+// the store's errors as they are, ErrStreamNotFound for a stream without
 // HEAD (an expected head spares that read), ErrNoTxs for a HEAD without tx
-// files, and the errors of Index.Add and Index.Chain.
-// Concurrency: no state of its own; as safe as src and the codecs.
+// files, and the errors of IndexBlobs and Index.Chain.
+// Concurrency: no state of its own; as safe as store and decoder, which it
+// calls one at a time, from its caller's goroutine.
+// Why the store itself and no adapter of it: the store is the one boundary
+// between a chain and its files, so a second interface over it would only
+// forward, and cost every read a value for the stream it names.
 //
 // Time: O(k·b) when the walk resolves the chain, O(n·b) otherwise | Space:
 // the same, where k is the number of blobs the walk delivered, n the number
 // of transactions of the stream and b their size, with an Until of constant
 // cost.
-func Load(ctx context.Context, src Source, decoder Decoder, hasher Hasher, opts LoadOptions) ([]Entry, error) {
+func Load(ctx context.Context, store StreamStore, streamPath string, decoder Decoder, opts LoadOptions) ([]Entry, error) {
 	if opts.Until == nil {
 		opts.Until = StopAtSelfContained
 	}
-	follow := NewFollow(decoder, hasher, FollowOptions(opts))
-	linked, err := follow.Linked(src.Walk(ctx, follow.Visit))
+	follow := NewFollow(decoder, FollowOptions(opts))
+	linked, err := follow.Linked(store.WalkStreamTxs(ctx, streamPath, WalkOptions{}, func(blob TxBlob) (bool, error) {
+		return follow.Visit(blob.Path, blob.Bytes)
+	}))
 	switch {
 	case err != nil:
 		return nil, err
 	case linked:
 		return follow.Entries(), nil
 	}
-	return loadAll(ctx, src, decoder, hasher, opts)
+	return loadAll(ctx, store, streamPath, decoder, opts)
 }
 
 // loadAll is the full read Load falls back to: it indexes every transaction
@@ -83,18 +71,14 @@ func Load(ctx context.Context, src Source, decoder Decoder, hasher Hasher, opts 
 // Requires: opts.Until is not nil.
 // Errors: as the full read of Load.
 // Concurrency: as Load.
-// Why the blobs go to Index.Add one by one, and not to IndexBlobs: a Source
-// hands them to a visitor, so that it need not hold the stream; collecting
-// them only to index them would cost a slice per full read, and would
-// report a read that fails late before a blob that does not decode.
 //
 // Time: O(n·b) | Space: O(n·b), where n is the number of transactions of the
-// stream and b their size.
-func loadAll(ctx context.Context, src Source, decoder Decoder, hasher Hasher, opts LoadOptions) ([]Entry, error) {
+// stream and b their size, with an Until of constant cost.
+func loadAll(ctx context.Context, store StreamStore, streamPath string, decoder Decoder, opts LoadOptions) ([]Entry, error) {
 	head := opts.Head
 	if head == "" {
 		var err error
-		head, err = src.Head(ctx)
+		head, _, err = store.LoadStreamHead(ctx, streamPath)
 		if err != nil {
 			return nil, err
 		}
@@ -103,11 +87,11 @@ func loadAll(ctx context.Context, src Source, decoder Decoder, hasher Hasher, op
 		}
 	}
 
-	index := NewIndex(decoder, hasher, IndexOptions{Validate: opts.Validate})
-	err := src.All(ctx, func(path string, data []byte) error {
-		_, err := index.Add(path, data)
-		return err
-	})
+	blobs, err := store.LoadStreamTxs(ctx, streamPath)
+	if err != nil {
+		return nil, err
+	}
+	index, err := IndexBlobs(blobs, decoder, IndexOptions{Validate: opts.Validate})
 	if err != nil {
 		return nil, err
 	}

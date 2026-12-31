@@ -29,12 +29,10 @@ import (
 // name the absolute paths.
 // Guarantees: a failed snapshot leaves no destination file, and a refused
 // one touches neither path.
-// Errors: the context's error, bare, before anything is done; "sqlite
-// snapshot source path required" and "sqlite snapshot destination path
-// required"; checkSnapshotPaths' (the source is checked before the
-// destination). Other errors name the failed step and the source ("open
-// sqlite <src>: ", "snapshot sqlite <src>: ", "close sqlite <src>: ") and
-// wrap the cause; backup prints them as they are.
+// Errors: the context's error, bare, before anything is done;
+// snapshotAbsPath's, the source's first; checkSnapshotPaths' (the source is
+// checked before the destination). Other errors name the failed step and
+// the source and wrap the cause; backup prints them as they are.
 // Concurrency: safe to call from any goroutine; it shares the source file
 // with its writers through SQLite's locks, and waits up to the busy timeout
 // for an exclusive one (rollback-journal databases only; WAL readers never
@@ -76,8 +74,8 @@ func SnapshotTo(ctx context.Context, srcPath, dstPath string) error {
 
 // snapshotAbsPath returns path made absolute; label names it in errors.
 //
-// Errors: "<label> path required" for a blank path; "resolve <label> path: "
-// and the cause when the working directory cannot be read.
+// Errors: one that wraps nothing for a blank path; filepath.Abs's, wrapped
+// under the name of the step, when the working directory cannot be read.
 //
 // Time: O(n) | Space: O(n), where n is the length of the path; a relative
 // path adds a system call for the working directory.
@@ -95,11 +93,10 @@ func snapshotAbsPath(path, label string) (string, error) {
 // checkSnapshotPaths checks that src is a regular file and that nothing,
 // not even a dangling link, is at dst.
 //
-// Errors: "sqlite snapshot source <src> does not exist: " and the cause,
-// which matches fs.ErrNotExist; "sqlite snapshot source <src> is not a
-// regular file"; "sqlite snapshot destination <dst> already exists"; "stat
-// sqlite snapshot source: " and "stat sqlite snapshot destination: " with
-// the cause.
+// Errors: one that matches fs.ErrNotExist for a missing source; errors that
+// wrap nothing for a source that is not a regular file and for a
+// destination that exists. Other errors name the failed step and wrap the
+// cause.
 // Why refuse any existing destination: a failed snapshot removes dst, which
 // must then be a partial file of its own, never a file the caller had.
 //

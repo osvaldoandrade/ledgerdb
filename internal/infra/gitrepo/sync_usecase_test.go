@@ -6,7 +6,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -24,9 +23,14 @@ import (
 var syncTestCodecs = chain.Codecs{
 	Encoder: txv3.Encoder{},
 	Decoder: txv3.Decoder{},
-	Hasher:  hash.SHA256{},
 	Clock:   platform.RealClock{},
 	IDs:     ident.NewULIDGenerator(),
+}
+
+// syncTestPorts returns the ports of a sync of repo: syncTestCodecs and the
+// timer of the process.
+func syncTestPorts(repo remoteapp.Repository) remoteapp.Ports {
+	return remoteapp.Ports{Repo: repo, Encoder: syncTestCodecs.Encoder, Decoder: syncTestCodecs.Decoder, Clock: syncTestCodecs.Clock, IDs: syncTestCodecs.IDs, Sleeper: chain.Timer{}}
 }
 
 // Sync runs remoteapp.Service.Sync on the repository of s, with resolutions
@@ -36,14 +40,14 @@ var syncTestCodecs = chain.Codecs{
 //
 // Errors and concurrency: those of remoteapp.Service.Sync.
 func (s *Store) Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncResult, error) {
-	return remoteapp.NewService(&passHooks{Store: s}, syncTestCodecs, opts.HistoryMode).Sync(ctx, opts)
+	return remoteapp.NewService(syncTestPorts(&passHooks{Store: s}), opts.HistoryMode).Sync(ctx, opts)
 }
 
 // Push runs remoteapp.Service.Push on the repository of s.
 //
 // Errors and concurrency: those of remoteapp.Service.Push.
 func (s *Store) Push(ctx context.Context) error {
-	return remoteapp.NewService(s, syncTestCodecs, domain.HistoryModeAppend).Push(ctx)
+	return remoteapp.NewService(syncTestPorts(s), domain.HistoryModeAppend).Push(ctx)
 }
 
 // passHooks is a store as one sync of the tests sees it: the store itself,

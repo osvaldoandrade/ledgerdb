@@ -25,18 +25,18 @@ type MaintenanceRunner interface {
 // the sidecar of --db (maintenanceapp.RunService.Run), behind the spinner,
 // and prints the outcome of every step (writeMaintenanceRunResult).
 //
-// Errors: maintenanceapp.ErrFsckFailed, a conflict (exit 4), after the
-// result is printed; domain.ErrRepoBusy in the chain when writers held the
-// lock past --lock-timeout, exit 4 and retryable; domain.ErrRepoPathRequired
-// for a blank --repo, exit 2; the first failure of a step, wrapped, exit 1.
+// Errors: maintenanceapp.ErrFsckFailed, after the result is printed;
+// domain.ErrRepoBusy in the chain when writers held the lock past
+// --lock-timeout; domain.ErrRepoPathRequired for a blank --repo; the first
+// failure of a step, wrapped.
 // Concurrency: see RootOptions; the lock makes writers of every process wait
 // for the git steps.
 // Why its own pre-run (bind): maintenance must run on a repository whose
 // db.yaml is damaged or missing, so it resolves --repo but does not load the
 // manifest.
 //
-// Time: O(s) | Space: O(s) for the command, where s is the number of steps,
-// plus the git commands.
+// Time: O(1) | Space: O(1) to build. RunE: O(s) | O(s), where s is the number
+// of steps, plus the run.
 func newMaintenanceRunCmd(opts *RootOptions) *cobra.Command {
 	var f maintenanceapp.RunOptions
 	cmd := &cobra.Command{
@@ -65,7 +65,7 @@ A failing fsck exits with code 4 after printing the result.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Maintenance.RunService(opts.Config)
 			var result maintenanceapp.RunResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running maintenance", func() (err error) {
+			err := spin(cmd, opts, renderer.accent, "Running maintenance", func() (err error) {
 				result, err = service.Run(cmd.Context(), f)
 				return err
 			})
@@ -75,7 +75,7 @@ A failing fsck exits with code 4 after printing the result.`,
 			if err != nil && !errors.Is(err, maintenanceapp.ErrFsckFailed) {
 				return err
 			}
-			if writeErr := writeMaintenanceRunResult(cmd, result, opts.JSONOutput); writeErr != nil {
+			if writeErr := writeMaintenanceRunResult(cmd, result, opts); writeErr != nil {
 				return writeErr
 			}
 			return err
@@ -193,28 +193,27 @@ func toMaintenanceRunOutput(result maintenanceapp.RunResult) maintenanceRunOutpu
 }
 
 // writeMaintenanceRunResult prints the outcome of a maintenance run on the
-// stdout of cmd: maintenanceRunOutput with asJSON, else its text report
+// stdout of cmd: maintenanceRunOutput with --json, else its text report
 // (lineWriter.maintenanceRun).
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(s) | Space: O(s) with asJSON, O(1) without, where s is the number
+// Time: O(s) | Space: O(s) with --json, O(1) without, where s is the number
 // of steps.
-func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResult, asJSON bool) error {
+func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, toMaintenanceRunOutput(result))
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.maintenanceRun(result)
 	return w.end()
 }
 
 // maintenanceRun adds the text report of a maintenance run: a status line,
 // the loose objects and packs before and after, and one line per step, its
-// status styled (wordStyles: ok, skipped dim, failed as an error) and its
-// detail.
+// status styled (wordStyles) and its detail.
 //
 // Guarantees: the status of a step is padded to its column before it is
 // styled, so the escape sequences of a terminal do not count as its width

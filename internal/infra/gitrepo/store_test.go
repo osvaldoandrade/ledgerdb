@@ -2,6 +2,7 @@ package gitrepo
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestInitConfiguresMaintenanceDefaults checks the git configuration Init
@@ -92,7 +95,7 @@ func TestInitPointsHEADAtMain(t *testing.T) {
 // does not gc a cloned replica on its own either.
 func TestCloneAppliesRepoDefaults(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	src := t.TempDir()
 	store := NewStore(src)
@@ -139,5 +142,76 @@ func TestStatusReportsMainWhenLegacyHEADPointsAtMaster(t *testing.T) {
 	}
 	if !status.HasHead || status.HeadHash == "" {
 		t.Fatalf("expected main to be reported as head, got %+v", status)
+	}
+}
+
+// TestInitThatFailsLeavesWhatASecondInitCompletes checks an init that fails
+// once go-git has written HEAD: here the configuration cannot be written,
+// config being a directory. It leaves no repository behind: the HEAD it
+// wrote is gone, so the directory is no repository to go-git, and a second
+// init, once the directory is out of the way, completes what the first
+// left, with HEAD at main and the configuration LedgerDB relies on. The
+// first init once left HEAD in place: the directory was then a repository
+// without that configuration (git free to gc on its own beside the
+// writers), and every later init answered that it already exists.
+//
+// A HEAD that was there before the init is another repository's: an init
+// that fails on it removes nothing.
+func TestInitThatFailsLeavesWhatASecondInitCompletes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	blocker := filepath.Join(repoDir, "config")
+	if err := os.MkdirAll(filepath.Join(blocker, "inside"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(repoDir)
+	err := store.Init(ctx)
+	if err == nil || errors.Is(err, git.ErrRepositoryAlreadyExists) || !strings.HasPrefix(err.Error(), "init git repo: ") {
+		t.Fatalf("Init over a configuration that cannot be written: %v; want the failure of the step", err)
+	}
+	if _, err := os.Lstat(filepath.Join(repoDir, "HEAD")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the init that failed left HEAD behind: %v", err)
+	}
+	if _, err := git.PlainOpen(repoDir); !errors.Is(err, git.ErrRepositoryNotExists) {
+		t.Fatalf("the directory of the init that failed opens as a repository: %v", err)
+	}
+
+	if err := os.RemoveAll(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Init(ctx); err != nil {
+		t.Fatalf("the second Init: %v", err)
+	}
+	repo, err := git.PlainOpen(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head, err := repo.Reference(plumbing.HEAD, false); err != nil || head.Target() != plumbing.ReferenceName(mainRefName) {
+		t.Fatalf("HEAD after the second Init = %v, %v; want it at %s", head, err, mainRefName)
+	}
+	cfg, err := repo.Config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range map[[2]string]string{{"gc", "auto"}: "0", {"receive", "autogc"}: "false", {"core", "logAllRefUpdates"}: "true", {"core", "bare"}: "true"} {
+		if got := cfg.Raw.Section(key[0]).Option(key[1]); got != value {
+			t.Errorf("after the second Init %s.%s = %q, want %q", key[0], key[1], got, value)
+		}
+	}
+	if err := store.Init(ctx); !errors.Is(err, git.ErrRepositoryAlreadyExists) {
+		t.Fatalf("a third Init: %v, want the repository reported as existing", err)
+	}
+
+	// A HEAD go-git cannot read is not a HEAD this init wrote.
+	foreign := filepath.Join(t.TempDir(), "foreign")
+	if err := os.MkdirAll(filepath.Join(foreign, "HEAD", "inside"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewStore(foreign).Init(ctx); err == nil || errors.Is(err, git.ErrRepositoryAlreadyExists) {
+		t.Fatalf("Init over a HEAD that cannot be read: %v; want a failure of the step", err)
+	}
+	if _, err := os.Stat(filepath.Join(foreign, "HEAD", "inside")); err != nil {
+		t.Fatalf("the init that failed touched a HEAD that was there before it: %v", err)
 	}
 }

@@ -18,8 +18,9 @@ import (
 // restore needs: the manifest (layout, history mode, applied migrations),
 // collection schemas and index specs, and migration files. Backup reads and
 // archives them in this order, the manifest first: a migration records
-// itself there last, so the manifest read first never names a migration
-// whose files the later reads miss (see BackupService.stageSources).
+// itself there last, so the manifest, read before the other roots are even
+// listed, never names a migration whose files the later listings miss (see
+// BackupService.stageSources).
 // Read-only: an array, so that no caller can grow or reslice it.
 var repoArchiveRoots = [...]string{domain.ManifestFileName, "collections", "migrations"}
 
@@ -51,10 +52,10 @@ func isRestorableRepoFile(rel string) bool {
 // Backup applies the same rule so it never writes an archive restore would
 // refuse.
 //
-// Errors: "unsafe entry name <name>" for a name the rule refuses on every
-// system; "entry name <name> is not a valid local path: <cause>" for one only
-// this system cannot represent. Neither wraps a sentinel: restore wraps them
-// in ErrInvalidBackup, backup reports them under the file they name.
+// Errors: one for a name the rule refuses on every system, another, which
+// wraps the cause, for a name only this system cannot represent; both quote
+// the name. Neither wraps a sentinel: restore wraps them in
+// ErrInvalidBackup, backup reports them under the file they name.
 //
 // Time: O(n) | Space: O(1), where n is the length of name.
 func checkEntryName(name string) error {
@@ -113,9 +114,24 @@ func sidecarEntryName(sidecarPath string) string {
 	return name
 }
 
-// invalidf returns ErrInvalidBackup wrapped with the formatted reason.
+// InvalidBackupf returns ErrInvalidBackup followed by the formatted reason,
+// "invalid backup archive: <reason>": the one form of every error about an
+// archive that fails a check, here and in the file adapter, which reports
+// the archives it cannot read with it.
+//
+// Guarantees: errors.Is matches ErrInvalidBackup, and the cause of the
+// reason as well when format wraps it with %w: an archive that cannot be
+// read because its file cannot (an I/O error of the medium) is still told
+// apart from one that is damaged. The text is the same with %w as with %v.
+// Concurrency: pure; safe from any goroutine.
+// Why the cause may stay in the chain: the CLI classes an error by the
+// first sentinel of its table the error matches, and none of the causes
+// formatted here (those of gzip, tar, JSON and the file system) is in a
+// class before this sentinel's own.
+// Why two calls of fmt.Errorf: the inner one takes format and args as they
+// are, so go vet checks every caller's verbs as it checks fmt.Errorf's.
 //
 // Time: O(n) | Space: O(n), where n is the length of the message.
-func invalidf(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidBackup, fmt.Sprintf(format, args...))
+func InvalidBackupf(format string, args ...any) error {
+	return fmt.Errorf("%w: %w", ErrInvalidBackup, fmt.Errorf(format, args...))
 }

@@ -43,11 +43,11 @@ import (
 // updates, a scrape only while gather copies the series, so neither waits
 // on I/O. The histogram takes no lock to observe (see histogram).
 // Why not client_golang: Go runs the init of every package a binary links,
-// and client_golang's ran in every CLI process, although only `index watch
-// --metrics` serves metrics: about 550 allocations and 117 KB at start, and
-// 0.4 ms and 1 MiB of peak memory per process, in a release build on
-// darwin/arm64. The one fix was not to link it, so this adapter implements
-// the little of it that it used.
+// so client_golang's would run in every CLI process, although only `index
+// watch --metrics-addr` serves metrics: about 550 allocations and 117 KB at
+// start, and 0.4 ms and 1 MiB of peak memory per process, in a release build
+// on darwin/arm64. So it is not linked, and this adapter implements the
+// little of it that the endpoint needs.
 type Metrics struct {
 	clock        func() time.Time // time.Now, or a manual clock in tests
 	gzips        sync.Pool        // *gzip.Writer, reused across compressed scrapes as promhttp did
@@ -157,15 +157,13 @@ type series struct {
 // syncDurationBuckets returns the upper bounds, in seconds, of the buckets
 // of ledgerdb_index_sync_duration_seconds: Prometheus' default buckets (5 ms
 // to 10 s) followed by longer ones. An initial sync or a catch-up after
-// downtime takes minutes, and with the default buckets every sync over 10 s
-// fell into +Inf, so an alert on slow syncs could never fire.
+// downtime takes minutes, and with the default buckets alone every sync over
+// 10 s would fall into +Inf, so an alert on slow syncs could never fire.
 //
 // Guarantees: a new slice on every call. The histogram keeps the slice it
 // is given, so each Metrics owns its bounds and no package-level slice can
 // change under a histogram. Dashboards and alerts are written against these
 // bounds, and the characterization tests pin them.
-//
-// Time: O(1) | Space: O(1), sixteen bounds.
 func syncDurationBuckets() []float64 {
 	return []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
 }
@@ -175,8 +173,6 @@ func syncDurationBuckets() []float64 {
 // (*Metrics).Server to obtain an HTTP server.
 //
 // Concurrency: safe from any goroutine; every call builds its own series.
-//
-// Time: O(1) | Space: O(1).
 func NewMetrics() *Metrics {
 	return newMetrics(time.Now)
 }
@@ -194,8 +190,6 @@ func NewMetrics() *Metrics {
 // Concurrency: safe from any goroutine.
 // Why the clock is a parameter: tests drive a manual clock, so the lag and
 // the timestamps can be pinned exactly; NewMetrics passes time.Now.
-//
-// Time: O(1) | Space: O(1).
 func newMetrics(clock func() time.Time) *Metrics {
 	now := clock()
 	bounds := syncDurationBuckets()
@@ -261,7 +255,7 @@ func (m *Metrics) OnSyncError(collection, reason string) {
 // Concurrency: takes mu.
 // Why the replacement: a collection name that is not UTF-8 is valid in
 // LedgerDB (domain.IsValidCollectionName), and Prometheus refuses such a
-// label value; client_golang panicked on it, which ended `index watch`.
+// label value; client_golang panics on it, which would end `index watch`.
 // Why only when the key is missing: only valid keys are stored, so a valid
 // key that exists is found at once, and an invalid one never is.
 //
@@ -476,14 +470,15 @@ var ErrPublicBindRefused = errors.New("metrics endpoint refusing to bind on non-
 // registers promhttp_metric_handler_errors_total, with its two series
 // created in promhttp's order (gathering, then encoding); later calls reuse
 // it, so every server of one Metrics counts into the same series.
-// Errors: "metrics addr is empty"; ErrPublicBindRefused; "invalid metrics
-// addr \"<addr>\": <cause>" (see assertLoopback). Nothing is bound in any
-// case.
+// Errors: a plain error, which matches no sentinel, for an empty address,
+// checked first; those of assertLoopback, ErrPublicBindRefused among them.
+// Nothing is bound in any case.
 // Concurrency: safe from any goroutine; it takes mu to register.
 // Why only a read-header timeout: it is the protection against a slow
 // client, while a write timeout would cut a slow scrape.
 //
-// Time: O(n) | Space: O(n), where n is len(cfg.Addr).
+// Time: O(n) | Space: O(n) to build, where n is len(cfg.Addr); see serve
+// for a scrape.
 func (m *Metrics) Server(cfg ServerConfig) (*http.Server, error) {
 	addr := strings.TrimSpace(cfg.Addr)
 	if strings.EqualFold(addr, "auto") {
@@ -517,10 +512,10 @@ func (m *Metrics) Server(cfg ServerConfig) (*http.Server, error) {
 // assertLoopback returns nil only when the host portion of addr is a loopback
 // address (127.0.0.0/8 or ::1) or the conventional "localhost".
 //
-// Errors: "invalid metrics addr \"<addr>\": <cause>", with the
-// *net.AddrError of net.SplitHostPort wrapped, for an address without a
-// port or with too many colons; ErrPublicBindRefused for any other host,
-// an empty one (every interface) included.
+// Errors: the *net.AddrError of net.SplitHostPort, wrapped behind the
+// address, for an address without a port or with too many colons;
+// ErrPublicBindRefused for any other host, an empty one (every interface)
+// included.
 // Concurrency: pure; safe from any goroutine.
 // Why names are not resolved: the check does no I/O, so a name other than
 // "localhost" ("localhost." too) is refused, and --metrics-allow-public is
@@ -547,27 +542,34 @@ func assertLoopback(addr string) error {
 //
 // Guarantees: when RunServer returns without an error the listener is bound,
 // so a scrape can connect at once. stop shuts the server down gracefully,
-// giving open scrapes up to 2 s, and returns the error of
-// http.Server.Shutdown (nil after a clean shutdown); it may be called again,
-// also after ctx already stopped the server. A shutdown is never reported
-// through onError.
-// Errors: those of Server, with nothing bound; "bind metrics endpoint:
-// <cause>" with the error of net.Listen wrapped. onError, when not nil,
-// receives the error Serve ends with when it is not http.ErrServerClosed,
-// on the serving goroutine.
-// Concurrency: stop may be called from any goroutine, any number of times.
-// Serve runs on a goroutine of its own, which ends when Serve returns: after
-// a shutdown, or on a failure of its own. A shutdown comes from stop, or
-// from the end of ctx, when context.AfterFunc runs one on another goroutine
-// that ends within the 2 s timeout. stop unregisters that trigger, so once
-// stop has returned nothing is left waiting on ctx.
+// giving open scrapes up to 2 s, waits for the serving goroutine to end,
+// and returns the error of http.Server.Shutdown (nil after a clean
+// shutdown); it may be called again, also after ctx already stopped the
+// server. A shutdown is never reported through onError.
+// Errors: those of Server, with nothing bound; the error of net.Listen,
+// wrapped behind the step that failed. onError, when not nil, receives the
+// error Serve ends with when it is not http.ErrServerClosed, on the serving
+// goroutine.
+// Concurrency: stop may be called from any goroutine, any number of times,
+// but not from onError, which the serving goroutine calls and stop waits
+// for. Serve runs on a goroutine of its own, which RunServer owns: it ends
+// when Serve returns, after a shutdown or on a failure of its own (and then
+// after onError), and stop returns only once it has. A shutdown comes from
+// stop, or from the end of ctx, when context.AfterFunc runs one on another
+// goroutine that ends within the 2 s timeout. stop unregisters that
+// trigger, so once stop has returned nothing of the server is left running
+// or waiting on ctx.
 // Why stop does not wait for a shutdown that ctx already started: both wait
 // for the same listener and connections, and the earlier one polls for idle
 // connections at longer intervals, so waiting for it could only make stop
-// return later than it always has.
+// return later.
+// Why waiting for the serving goroutine costs stop nothing: Serve returns
+// as soon as a shutdown closes its listener, before the shutdown is done
+// waiting for the scrapes that are open.
 //
-// Time: O(1) | Space: O(1), besides what the server and its connections
-// hold.
+// Time: O(n) | Space: O(n) to bind and launch, where n is len(cfg.Addr):
+// the cost of Server and of net.Listen, which resolves the host and binds;
+// see serve for a scrape. stop waits up to 2 s for the open scrapes.
 func (m *Metrics) RunServer(ctx context.Context, cfg ServerConfig, onError func(error)) (string, func() error, error) {
 	srv, err := m.Server(cfg)
 	if err != nil {
@@ -577,7 +579,9 @@ func (m *Metrics) RunServer(ctx context.Context, cfg ServerConfig, onError func(
 	if err != nil {
 		return "", nil, fmt.Errorf("bind metrics endpoint: %w", err)
 	}
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && onError != nil {
 			onError(err)
 		}
@@ -590,7 +594,9 @@ func (m *Metrics) RunServer(ctx context.Context, cfg ServerConfig, onError func(
 	unwatch := context.AfterFunc(ctx, func() { _ = shutdown() })
 	stop := func() error {
 		unwatch()
-		return shutdown()
+		err := shutdown()
+		<-served
+		return err
 	}
 	return listener.Addr().String(), stop, nil
 }

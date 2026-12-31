@@ -54,9 +54,9 @@ type maintenanceRecordJSON struct {
 // Guarantees: keys missing from the file read as empty and unknown keys are
 // ignored, so records of older and newer releases read; FsckRan reports that
 // the file has an fsck member.
-// Errors: "read maintenance record: <cause>"; "parse maintenance record:
-// <cause>" for a file that is not such a JSON object, an empty one included.
-// Each comes with a zero record and ok false.
+// Errors: each names the failed step, the read or the parse, and wraps its
+// cause; a file that is not such a JSON object, an empty one included, fails
+// the parse. Each comes with a zero record and ok false.
 // Concurrency: no lock: the writer replaces the file by renaming
 // (platform.WriteFileAtomic), so a reader sees the old record or the new
 // one, never a mix.
@@ -94,14 +94,20 @@ func ReadRecord(gitDir string) (domain.MaintenanceRecord, bool, error) {
 	return record, true, nil
 }
 
-// recordWriteTexts words a failed step of the record's write as its writer
-// always did, by platform.WriteStep. Read-only.
+// recordWriteTexts words a failed step of the record's write, by
+// platform.WriteStep; TestAtomicWritersKeepTheirTemporaryNames pins the
+// words of a failed create. Read-only.
+//
+// Invariants: every step platform.WriteFileAtomic can fail at has its
+// words (TestWriteRecordWordsEveryStep): a step without them would index
+// past the table, and a write that failed would panic instead of saying so.
 var recordWriteTexts = [...]string{
 	platform.WriteCreate: "create temp file",
 	platform.WriteData:   "write " + domain.MaintenanceRecordFile,
 	platform.WriteSync:   "sync " + domain.MaintenanceRecordFile,
 	platform.WriteClose:  "close " + domain.MaintenanceRecordFile,
 	platform.WriteRename: "replace " + domain.MaintenanceRecordFile,
+	platform.WriteDir:    "sync directory of " + domain.MaintenanceRecordFile,
 }
 
 // WriteRecord replaces the maintenance record of the git directory gitDir
@@ -113,10 +119,10 @@ var recordWriteTexts = [...]string{
 // platform.WriteFileAtomic says, with mode 0600: the file holds the old
 // record or the new one, and no temporary file (".<name>.<random>.tmp")
 // stays behind.
-// Errors: "encode maintenance record: <cause>", which no record causes;
-// "create temp file: <cause>"; "write <name>: ", "sync <name>: ", "close
-// <name>: " and "replace <name>: ", each with its cause, where name is
-// domain.MaintenanceRecordFile.
+// Errors: each names the failed step and wraps its cause: the encoding,
+// which no record fails, or a step of the write (recordWriteTexts). Only
+// the last step, the flush of the directory persist asks for, fails with
+// the new record already in place.
 // Concurrency: two writers race and the last rename wins, whole.
 //
 // Time: O(1) | Space: O(1): the record has a bounded size.

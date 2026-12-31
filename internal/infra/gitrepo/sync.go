@@ -42,9 +42,20 @@ import (
 // The names and bounds of a sync.
 const (
 	// conflictRefPrefix is the namespace of the refs that keep the local tip
-	// of a sync that met conflicts (saveConflictRef). Under refs/ledgerdb/
-	// they are no branch, and gc keeps the commits they name.
+	// of a sync that met conflicts (integration.SaveLocal). Under
+	// refs/ledgerdb/ they are no branch, and gc keeps the commits they name.
 	conflictRefPrefix = "refs/ledgerdb/conflicts/"
+	// builtOnFile is the name, in the git directory, of the file that keeps
+	// the commit of origin local main was built on, while local main holds a
+	// commit without parent (the amend mode) that a fetch or a sync could not
+	// integrate: the tracking ref has moved past that commit by then, and the
+	// reflog of main, the only other record of it, is cut after 90 days (30
+	// by a gc of git's own). keepBuiltOn writes it, builtOn reads it, and
+	// moveMain removes it with the next move of main by a fetch or a sync. A
+	// repository whose commits all have a parent never gets one. Like the
+	// other files of LedgerDB in the git directory it is outside git
+	// history: no clone and no backup carries it.
+	builtOnFile = "ledgerdb-built-on"
 	// syncLockTimeout bounds how long an integration or a fast-forward waits
 	// for the repository lock, which maintenance holds exclusively.
 	syncLockTimeout = 30 * time.Second
@@ -74,7 +85,8 @@ var (
 //
 // Errors and concurrency: as MainHead.
 //
-// Time: O(p) | Space: O(1), as MainHead.
+// Time: O(p) | Space: O(1), where p is the size of packed-refs, read when
+// the tracking ref is not a loose file.
 func (s *Store) TrackedMain(context.Context) (string, error) {
 	hash, err := objstore.ReadRef(objstore.ResolveGitDir(s.repoPath), plumbing.ReferenceName(domain.RemoteMainRef))
 	return hashString(hash), err
@@ -99,7 +111,8 @@ func (s *Store) FetchMain(ctx context.Context) (remoteapp.Fetched, error) {
 // to still be that commit (remote.Origin.PushMain). "" stands for local
 // main as it is when the push starts; a repository without origin is a
 // no-op. When go-git fails in a way the git binary may not
-// (remote.SystemGitMayRecover), the push runs again with git.
+// (remote.SystemGitMayRecover), the push runs again with git, which is
+// asked to require expected too when commit descends from it.
 //
 // Errors: remoteapp.ErrPushRejected, wrapped, when origin's main moved or
 // is not an ancestor of commit; the other errors of remote.Origin.PushMain.
@@ -154,11 +167,14 @@ func (s *Store) Integrate(ctx context.Context, fetched remoteapp.Fetched, fn fun
 // cached handle, reads local main, checks that the handle reads remote, and
 // runs fn on the integration.
 //
+// Guarantees: when fn fails and main stays, an integration that read from
+// the reflog what a local commit without parent was built on keeps that
+// commit for the next one (keepBuiltOn).
 // Errors: errStaleRepoView, before fn runs, when the handle cannot read
 // remote; the others of Integrate.
 // Concurrency: holds the handle until it returns.
 //
-// Time: O(f) | Space: O(f), as Integrate.
+// Time: see Integrate.
 func (s *Store) integrateOn(remote, before plumbing.Hash, fn func(remoteapp.Integration) error) error {
 	repo, release, err := s.rt.acquireRepo(s.repoPath)
 	if err != nil {
@@ -181,9 +197,9 @@ func (s *Store) integrateOn(remote, before plumbing.Hash, fn func(remoteapp.Inte
 		remote: remote,
 		before: before,
 		tip:    remote,
-		trees:  newTreeReader(repo.Storer),
 		wrote:  recorder{EncodedObjectStorer: repo.Storer},
 	}
+	in.trees = newTreeReader(&in.wrote)
 	if !remote.IsZero() && local != remote {
 		commit, err := requireCommit(repo, remote)
 		if err != nil {
@@ -191,14 +207,23 @@ func (s *Store) integrateOn(remote, before plumbing.Hash, fn func(remoteapp.Inte
 		}
 		in.tipTree = commit.TreeHash
 	}
-	return fn(in)
+	err = fn(in)
+	if err == nil || in.builtOn.IsZero() {
+		return err
+	}
+	// Main stays, on a commit without parent, while the fetch of this pass
+	// moved the tracking ref past what it was built on. Main is read again:
+	// a sync of another process may have moved it meanwhile, and then its
+	// parents tell.
+	if now, readErr := readMain(gitDir); readErr == nil && now == local {
+		keepBuiltOn(gitDir, in.builtOn)
+	}
+	return err
 }
 
 // hashString formats h as the use cases name commits: the empty string for
 // the zero hash (a branch that does not exist), the full hexadecimal hash
 // otherwise.
-//
-// Time: O(1) | Space: O(1): one 40-byte string.
 func hashString(h plumbing.Hash) string {
 	if h.IsZero() {
 		return ""

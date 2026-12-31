@@ -1,6 +1,10 @@
 package chain
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+)
 
 // IndexOptions controls the checks Index applies to every transaction.
 //
@@ -22,7 +26,6 @@ type IndexOptions struct {
 // Concurrency: not safe for concurrent use; it belongs to one goroutine.
 type Index struct {
 	decoder Decoder
-	hasher  Hasher
 	opts    IndexOptions
 	byHash  map[string]Entry
 	order   []string
@@ -31,10 +34,9 @@ type Index struct {
 // NewIndex returns an empty index.
 //
 // Concurrency: safe from any goroutine; the Index it returns belongs to one.
-func NewIndex(decoder Decoder, hasher Hasher, opts IndexOptions) *Index {
+func NewIndex(decoder Decoder, opts IndexOptions) *Index {
 	return &Index{
 		decoder: decoder,
-		hasher:  hasher,
 		opts:    opts,
 		byHash:  make(map[string]Entry),
 	}
@@ -44,9 +46,10 @@ func NewIndex(decoder Decoder, hasher Hasher, opts IndexOptions) *Index {
 // stream as a store read them at once: every one decoded, checked as opts
 // says and keyed by its content hash, in the order given. It is the one
 // assembly of an Index from the files of a stream for the full read of the
-// document use cases, which hand the index on. The verification of a stream
+// document use cases, which hand the index on, and for the plan of a
+// truncate (internal/app/truncate). The verification of a stream
 // (internal/app/integrity) assembles its own, which then stays on its
-// stack, and so, still, does the plan of a truncate (internal/app/truncate).
+// stack.
 //
 // Guarantees: the index holds len(blobs) transactions, in that order; no
 // blob gives an empty index.
@@ -57,8 +60,8 @@ func NewIndex(decoder Decoder, hasher Hasher, opts IndexOptions) *Index {
 // goroutine.
 //
 // Time: O(b) | Space: O(b), where b is the bytes of blobs.
-func IndexBlobs(blobs []TxBlob, decoder Decoder, hasher Hasher, opts IndexOptions) (*Index, error) {
-	index := NewIndex(decoder, hasher, opts)
+func IndexBlobs(blobs []TxBlob, decoder Decoder, opts IndexOptions) (*Index, error) {
+	index := NewIndex(decoder, opts)
 	for i := range blobs {
 		if _, err := index.Add(blobs[i].Path, blobs[i].Bytes); err != nil {
 			return nil, err
@@ -72,8 +75,8 @@ func IndexBlobs(blobs []TxBlob, decoder Decoder, hasher Hasher, opts IndexOption
 // Guarantees: a failed Add records nothing, and of two files with the same
 // content the first keeps its place.
 // Errors: decodeTx's errors (ErrDecode; ErrInvalidTx with Validate on),
-// checked before the hash; ErrDuplicateHash, "duplicate tx hash <hash>", for
-// a second file with the same content, which the chain could not tell apart
+// checked before the hash; ErrDuplicateHash, wrapped with the hash, for a
+// second file with the same content, which the chain could not tell apart
 // from the first.
 // Concurrency: as Index.
 //
@@ -83,7 +86,7 @@ func (x *Index) Add(path string, data []byte) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	hash := x.hasher.SumHex(data)
+	hash := domain.TxHash(data)
 	if _, exists := x.byHash[hash]; exists {
 		return Entry{}, fmt.Errorf("%w %s", ErrDuplicateHash, hash)
 	}
@@ -127,14 +130,13 @@ func (x *Index) Entries() []Entry {
 // can start at any indexed transaction; an empty head gives a nil chain and
 // no error.
 //
-// Errors: ErrMissingTx, "missing tx <hash>", naming the first hash that is
-// not indexed (a dangling parent, or the head itself); ErrCycle,
-// "cycle detected at <hash>", naming the hash at which the walk came back.
-// The chain is nil with any error.
+// Errors: ErrMissingTx, wrapped, naming the first hash that is not indexed
+// (a dangling parent, or the head itself); ErrCycle, wrapped, naming the
+// hash at which the walk came back. The chain is nil with any error.
 // Concurrency: as Index.
 //
-// Time: O(c) | Space: O(n), where c is the length of the chain and n the
-// number of indexed transactions, which the visited set is sized for.
+// Time: O(n) | Space: O(n), where n is the number of indexed transactions:
+// the visited set is sized for all of them, and no chain is longer.
 func (x *Index) Chain(head string) ([]Entry, error) {
 	var out []Entry
 	visited := make(map[string]struct{}, len(x.byHash))

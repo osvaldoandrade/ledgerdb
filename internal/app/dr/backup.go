@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -28,17 +29,16 @@ type BackupService struct {
 	bundler     Bundler
 	snapshotter SidecarSnapshotter // nil: sidecar backups fail
 	files       BackupFiles
-	clock       Clock
+	clock       chain.Clock
 	version     string // recorded in backup.json unless the options override it
 }
 
 // NewBackupService builds a BackupService bound to the repository at
 // repoPath, over ports bound to the same repository. A blank repoPath is
-// kept as it is and refused by Backup. ports.Snapshotter may be nil when
-// sidecar backups are not needed; requesting one then fails. version is what
-// backup.json records as ledgerdb_version: the composition root passes the
-// version of the running binary, so the use case does not read link-time
-// build information itself.
+// kept as it is and refused by Backup. ports.Snapshotter may be nil (see
+// BackupPorts). version is what backup.json records as ledgerdb_version: the
+// composition root passes the version of the running binary, so the use case
+// does not read link-time build information itself.
 func NewBackupService(repoPath string, ports BackupPorts, version string) *BackupService {
 	return &BackupService{repoPath: repoPath, bundler: ports.Bundler, snapshotter: ports.Snapshotter, files: ports.Files, clock: ports.Clock, version: version}
 }
@@ -66,24 +66,25 @@ func NewBackupService(repoPath string, ports BackupPorts, version string) *Backu
 // directory may be a small RAM disk. A backup that is killed leaves that
 // directory, ledgerdb-backup-<digits>, behind.
 // Errors: domain.ErrRepoPathRequired for a blank bound path,
-// ErrSidecarPathRequired and "sidecar snapshotter not configured" (no
-// composition root builds a backup without a snapshotter: the
-// characterization tests pin this error), tested in this order before
-// anything is touched; "resolve output path: <cause>";
-// "create staging dir: <cause>"; "snapshot sidecar: <cause>"; the error of
-// BackupFiles.RepoFiles as it is; the bundler's error as it is; the errors
-// of WriteArchive as they are, among them one wrapping ctx.Err() when ctx
-// ends while a file is archived. Every error comes with a zero result.
+// ErrSidecarPathRequired and an error for a sidecar asked of a service
+// without a snapshotter (no composition root builds a backup without a
+// snapshotter: the characterization tests pin this error), tested in this
+// order before anything is touched; the error of BackupFiles.RepoFiles as
+// it is; the bundler's error as it is; the errors of WriteArchive as they
+// are, among them one wrapping ctx.Err() when ctx ends while a file is
+// archived. Other errors name the failed step. Every error comes with a
+// zero result.
 // Concurrency: see BackupService.
 // Why the staging directory falls back to the system's: a directory that
 // cannot take it (read-only, or below a file) cannot take the archive
-// either, and the backup then fails at the output path, with the error it
-// always had; only a backup with no place to stage at all fails here.
+// either, and the backup then fails at the output path, with the error of
+// that path; only a backup with no place to stage at all fails here.
 //
-// Time: O(R + B) | Space: O(f + c), where R is the size of the repository the
-// bundler reads, B the bytes archived (bundle, repository files, snapshot),
-// f the number of archived files (backup.json lists them) and c the size of
-// the repository files, which are held in memory up to repoCopyLimit.
+// Time: O(R + B + f·log f) | Space: O(f + c), where R is the size of the
+// repository the bundler reads, B the bytes archived (bundle, repository
+// files, snapshot), f the number of archived files (backup.json lists them,
+// and the walk that finds them sorts each directory) and c the size of the
+// repository files, which are held in memory up to repoCopyLimit.
 func (s *BackupService) Backup(ctx context.Context, opts BackupOptions) (BackupResult, error) {
 	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return BackupResult{}, err
@@ -108,9 +109,9 @@ func (s *BackupService) Backup(ctx context.Context, opts BackupOptions) (BackupR
 		return BackupResult{}, err
 	}
 
-	stagingDir, removeStaging, err := s.files.Scratch(ctx, filepath.Dir(absOutput), "ledgerdb-backup-")
+	stagingDir, removeStaging, err := s.files.Scratch(filepath.Dir(absOutput), "ledgerdb-backup-")
 	if err != nil {
-		stagingDir, removeStaging, err = s.files.Scratch(ctx, "", "ledgerdb-backup-")
+		stagingDir, removeStaging, err = s.files.Scratch("", "ledgerdb-backup-")
 	}
 	if err != nil {
 		return BackupResult{}, fmt.Errorf("create staging dir: %w", err)
@@ -157,32 +158,42 @@ func (s *BackupService) Backup(ctx context.Context, opts BackupOptions) (BackupR
 // bundle.
 //
 // Invariant: the archive never records more than it holds. The repository
-// files are read once, in one pass and before the bundle, db.yaml first (up
-// to repoCopyLimit bytes in all, which no configuration reaches); a
-// migration writes the files of its collection first and its name into
-// db.yaml last, and main only moves forward. So every migration the archived
-// db.yaml names as applied has the files of its collection, as it left them
-// or newer, and its migration file in the archive, and the bundle holds
-// every transaction that was committed when db.yaml was read: db.yaml never
-// names a migration the bundle lacks. A migration applied while the backup
-// runs may be in the archive without its name in db.yaml, as after a
-// `migrate apply` that was interrupted: on the restored repository it is
-// pending and is applied again. The reverse, a name in db.yaml without its
-// files, would make `migrate apply` skip the migration for good, and cannot
-// happen. The sidecar comes first for the same reason: every commit the
-// snapshot has indexed is then also in the bundle.
+// files are read once, in one pass and before the bundle, db.yaml first and
+// whole before collections/ and migrations/ are so much as listed
+// (BackupFiles.RepoFiles takes its roots one after the other; up to
+// repoCopyLimit bytes in all, which no configuration reaches); a migration
+// writes the files of its collection first and its name into db.yaml last,
+// and main only moves forward. So every migration the archived db.yaml
+// names as applied was whole on disk when the other roots were listed: it
+// has the files of its collection, as it left them or newer, and its
+// migration file in the archive, and the bundle holds every transaction
+// that was committed when db.yaml was read: db.yaml never names a migration
+// the bundle lacks. A migration applied while the backup runs may be in the
+// archive without its name in db.yaml, as after a `migrate apply` that was
+// interrupted: on the restored repository it is pending and is applied
+// again. The reverse, a name in db.yaml without its files, would make
+// `migrate apply` skip the migration for good, and cannot happen. The
+// sidecar comes first for the same reason: every commit the snapshot has
+// indexed is then also in the bundle. Main only moves forward
+// in the append mode, which the two statements about the bundle assume: in
+// the amend mode every write is a new root commit that keeps only the
+// latest transaction of each document, so the bundle holds the state of
+// every document as it was when db.yaml was read, or a newer one, and may
+// lack the commit the snapshot indexed last.
 //
 // Requires: stagingDir is private to this backup; with includeSidecar, a
 // snapshotter and a non-blank sidecarPath.
-// Errors: "snapshot sidecar: <cause>"; the error of BackupFiles.RepoFiles as
-// it is; the bundler's error as it is.
+// Errors: the snapshotter's error, wrapped; the error of
+// BackupFiles.RepoFiles as it is, ctx.Err() among them when ctx ends while
+// the files are copied; the bundler's error as it is.
 // Why the files are copied and not only listed: read while the archive is
 // written, minutes after a large bundle, db.yaml could name a migration
 // applied meanwhile whose files the earlier listing did not have.
 //
-// Time: O(R + S + c) | Space: O(f + min(c, repoCopyLimit)), where R is the
-// size of the repository, S that of the sidecar, f the number of repository
-// files and c their total size.
+// Time: O(R + S + c + f·log f) | Space: O(f + min(c, repoCopyLimit)), where
+// R is the size of the repository, S that of the sidecar, f the number of
+// repository files (the walk that finds them sorts each directory) and c
+// their total size.
 func (s *BackupService) stageSources(ctx context.Context, stagingDir string, includeSidecar bool, sidecarPath string) ([]ArchiveSource, error) {
 	var sidecar *ArchiveSource
 	if includeSidecar {
@@ -214,7 +225,7 @@ func (s *BackupService) stageSources(ctx context.Context, stagingDir string, inc
 //
 // Guarantees: m.Files is files; m.BundleHash and m.BundleSize describe the
 // entry repo.bundle.
-// Errors: "encode backup manifest: <cause>".
+// Errors: the JSON encoder's error, wrapped.
 // Concurrency: it fills m, which only the Backup call that built it holds;
 // WriteArchive calls it once.
 //

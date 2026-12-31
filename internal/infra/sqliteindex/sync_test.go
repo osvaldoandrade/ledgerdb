@@ -16,6 +16,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // The tests of this file run the index sync (indexapp.SyncService) on real
@@ -39,7 +40,7 @@ import (
 // goroutine.
 type testLedger struct {
 	commits []string
-	txs     map[string][]indexapp.CommitTx
+	txs     map[string][]chain.TxBlob
 	states  map[string]map[string][]byte // state tree → "collection/doc" → its state transaction
 	docs    map[string]map[string]any    // "collection/doc" → the live document
 	specs   map[string][]domain.IndexSpec
@@ -54,7 +55,7 @@ type testLedger struct {
 // newTestLedger returns an empty repository: no commit, no state, no spec.
 func newTestLedger() *testLedger {
 	return &testLedger{
-		txs:    map[string][]indexapp.CommitTx{},
+		txs:    map[string][]chain.TxBlob{},
 		states: map[string]map[string][]byte{"": {}},
 		docs:   map[string]map[string]any{},
 		specs:  map[string][]domain.IndexSpec{},
@@ -112,7 +113,7 @@ func (l *testLedger) commit(writes ...ledgerTx) string {
 			tx.Op, tx.Snapshot = domain.TxOpPut, ledgerJSON(w.doc)
 			l.docs[key] = w.doc
 		}
-		l.txs[hash] = append(l.txs[hash], indexapp.CommitTx{Path: "documents/" + key + "/" + tx.TxID, Bytes: ledgerJSON(tx)})
+		l.txs[hash] = append(l.txs[hash], chain.TxBlob{Path: "documents/" + key + "/" + tx.TxID, Bytes: ledgerJSON(tx)})
 
 		whole := tx
 		whole.Patch = nil
@@ -153,7 +154,7 @@ func (l *testLedger) ListCommitHashes(_ context.Context, sinceHash string) ([]st
 }
 
 // CommitTxs implements indexapp.CommitSource.
-func (l *testLedger) CommitTxs(_ context.Context, commitHash string) ([]indexapp.CommitTx, error) {
+func (l *testLedger) CommitTxs(_ context.Context, commitHash string) ([]chain.TxBlob, error) {
 	return l.txs[commitHash], nil
 }
 
@@ -175,10 +176,10 @@ func (l *testLedger) StateTxsSince(_ context.Context, state indexapp.State, limi
 		}
 	}
 	result := indexapp.StateTxsResult{HeadHash: l.head(), StateHash: "s:" + l.head()}
-	var changed []indexapp.CommitTx
+	var changed []chain.TxBlob
 	for key, blob := range l.states[result.StateHash] {
 		if string(base[key]) != string(blob) {
-			changed = append(changed, indexapp.CommitTx{Path: "state/" + key, Bytes: blob})
+			changed = append(changed, chain.TxBlob{Path: "state/" + key, Bytes: blob})
 		}
 	}
 	sort.Slice(changed, func(i, j int) bool { return changed[i].Path < changed[j].Path })
@@ -198,7 +199,7 @@ func (l *testLedger) StateTxsSince(_ context.Context, state indexapp.State, limi
 	}
 }
 
-// ReadCollectionIndexes implements indexapp.IndexSpecReader.
+// ReadCollectionIndexes implements indexapp.SpecReader.
 func (l *testLedger) ReadCollectionIndexes(_ context.Context, collection string) ([]domain.IndexSpec, error) {
 	return l.specs[collection], nil
 }
@@ -242,8 +243,7 @@ func (testCodec) SumHex(data []byte) string {
 // ledgerSync returns the index sync of store from ledger, with its specs.
 func ledgerSync(ledger *testLedger, store indexapp.Store) *indexapp.SyncService {
 	codec := testCodec{}
-	return indexapp.NewSyncService(indexapp.Ports{Commits: ledger, Store: store},
-		chain.Codecs{Canonicalizer: codec, Decoder: codec, Patcher: codec, Hasher: codec}, indexapp.Options{IndexSpecs: ledger})
+	return indexapp.NewSyncService(indexapp.Ports{Commits: ledger, Store: store, Canonicalizer: codec, Decoder: codec, Patcher: codec}, indexapp.Options{IndexSpecs: ledger})
 }
 
 // sidecarDump returns what a sync leaves in a sidecar, as text: the state,
@@ -488,7 +488,7 @@ func TestHistorySyncAfterInterruptedStateSyncOnARealSidecar(t *testing.T) {
 	if _, err := ledgerSync(ledger, clean).Sync(ctx, indexapp.SyncOptions{}); err != nil {
 		t.Fatalf("clean history sync: %v", err)
 	}
-	charEqualText(t, "the sidecar after the interruption and the replay", sidecarDump(t, store), sidecarDump(t, clean))
+	testutil.EqualText(t, "the sidecar after the interruption and the replay", sidecarDump(t, store), sidecarDump(t, clean))
 }
 
 // refreshUnit runs what a sync runs in one transaction for the collection
@@ -628,13 +628,13 @@ func TestFullRefreshScansOnlyWhenTheStoreCannotVouch(t *testing.T) {
 	t.Run("a reset", func(t *testing.T) {
 		store, _ := open(t)
 		unique := fingerprint(byEmail)
-		if !store.vouches("users", unique, state(1)) {
+		if !store.vouch.vouches("users", unique, state(1)) {
 			t.Fatal("the Store does not vouch for the duplicates it left exact")
 		}
 		if err := store.Reset(ctx); err != nil {
 			t.Fatalf("Reset: %v", err)
 		}
-		if store.vouches("users", unique, state(1)) || store.vouches("users", unique, indexapp.State{}) {
+		if store.vouch.vouches("users", unique, state(1)) || store.vouch.vouches("users", unique, indexapp.State{}) {
 			t.Fatal("the Store vouches for duplicates of a sidecar it emptied")
 		}
 	})
@@ -642,16 +642,16 @@ func TestFullRefreshScansOnlyWhenTheStoreCannotVouch(t *testing.T) {
 	t.Run("a collection without unique specs", func(t *testing.T) {
 		store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
 		refreshUnit(t, store, nil, map[string]string{"u1": `{"email":"a"}`}, state(1))
-		if !store.vouches("users", "", state(1)) {
+		if !store.vouch.vouches("users", "", state(1)) {
 			t.Fatal("the Store does not vouch for a collection it left without violations")
 		}
 		// Rows written without a refresh leave nothing to check without
 		// unique specs: the Store still vouches after the next unit.
 		refreshUnit(t, store, nil, map[string]string{"u2": `{"email":"a"}`}, state(2))
-		if !store.vouches("users", "", state(2)) || store.vouches("users", "", state(1)) {
+		if !store.vouch.vouches("users", "", state(2)) || store.vouch.vouches("users", "", state(1)) {
 			t.Fatal("the Store vouches at the wrong state")
 		}
-		if store.vouches("users", fingerprint([]domain.IndexSpec{emailUnique()}), state(2)) {
+		if store.vouch.vouches("users", fingerprint([]domain.IndexSpec{emailUnique()}), state(2)) {
 			t.Fatal("the Store vouches for specs it never checked")
 		}
 	})
@@ -666,7 +666,7 @@ func TestFullRefreshScansOnlyWhenTheStoreCannotVouch(t *testing.T) {
 				t.Errorf("SetState: %v", err)
 			}
 		})
-		if store.vouches("users", fingerprint(byEmail), state(2)) {
+		if store.vouch.vouches("users", fingerprint(byEmail), state(2)) {
 			t.Fatal("the Store vouches for a collection whose rows a transaction wrote without refreshing its duplicates")
 		}
 	})
@@ -842,7 +842,7 @@ func TestSyncLeavesTheViolationsOfAFullScan(t *testing.T) {
 				store := handles[0]
 				before, _ := store.GetState(ctx)
 				for collection, specs := range ledger.specs {
-					if store.vouches(collection, fingerprint(uniqueOnly(specs)), before) {
+					if store.vouch.vouches(collection, fingerprint(uniqueOnly(specs)), before) {
 						vouched++
 					}
 				}

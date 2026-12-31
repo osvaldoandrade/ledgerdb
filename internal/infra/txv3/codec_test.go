@@ -20,12 +20,12 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		ParentHash: "abc",
 	}
 
-	data, err := Encode(tx)
+	data, err := Encoder{}.Encode(tx)
 	if err != nil {
 		t.Fatalf("Encode returned error: %v", err)
 	}
 
-	decoded, err := Decode(data)
+	decoded, err := Decoder{}.Decode(data)
 	if err != nil {
 		t.Fatalf("Decode returned error: %v", err)
 	}
@@ -56,12 +56,12 @@ func TestEncodeDeterministic(t *testing.T) {
 		Snapshot:   []byte(`{"name":"Ada"}`),
 	}
 
-	first, err := Encode(tx)
+	first, err := Encoder{}.Encode(tx)
 	if err != nil {
 		t.Fatalf("Encode returned error: %v", err)
 	}
 
-	second, err := Encode(tx)
+	second, err := Encoder{}.Encode(tx)
 	if err != nil {
 		t.Fatalf("Encode returned error: %v", err)
 	}
@@ -91,7 +91,7 @@ func BenchmarkEncode(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := Encode(tc.tx); err != nil {
+				if _, err := (Encoder{}).Encode(tc.tx); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -103,14 +103,14 @@ func BenchmarkEncode(b *testing.B) {
 // loads, on the bytes of each case of benchTransactions.
 func BenchmarkDecode(b *testing.B) {
 	for _, tc := range benchTransactions() {
-		data, err := Encode(tc.tx)
+		data, err := Encoder{}.Encode(tc.tx)
 		if err != nil {
 			b.Fatal(err)
 		}
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := Decode(data); err != nil {
+				if _, err := (Decoder{}).Decode(data); err != nil {
 					b.Fatal(err)
 				}
 			}

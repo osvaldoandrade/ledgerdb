@@ -1,6 +1,7 @@
 package wire
 
 import (
+	remoteapp "github.com/osvaldoandrade/ledgerdb/internal/app/remote"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 )
 
@@ -9,8 +10,6 @@ import (
 // on a store with the settings of cfg, so replayed commits are signed and
 // flushed like the writes of the invocation, in the history mode of cfg,
 // the one its document writes follow.
-//
-// Time: O(1) | Space: O(1).
-func (p *Process) RemoteService(cfg cli.Config) cli.RemoteService {
+func (p *Process) RemoteService(cfg cli.Config) *remoteapp.Service {
 	return p.repo(cfg).RemoteService(cfg.HistoryMode)
 }

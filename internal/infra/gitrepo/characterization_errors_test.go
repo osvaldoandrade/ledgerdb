@@ -20,6 +20,7 @@ import (
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // charCall is one call of the adapter on a repository path, reduced to the
@@ -45,7 +46,7 @@ func charStoreCalls() []charCall {
 	ctx := context.Background()
 	const stream = "documents/users/DOC_x"
 	return []charCall{
-		{"LoadStreamHead", func(p string) error { _, err := NewStore(p).LoadStreamHead(ctx, stream); return err }},
+		{"LoadStreamHead", func(p string) error { _, _, err := NewStore(p).LoadStreamHead(ctx, stream); return err }},
 		{"LoadHeadTx", func(p string) error { _, err := NewStore(p).LoadHeadTx(ctx, stream); return err }},
 		{"LoadStreamTxs", func(p string) error { _, err := NewStore(p).LoadStreamTxs(ctx, stream); return err }},
 		{"WalkStreamTxs", func(p string) error {
@@ -167,7 +168,7 @@ func TestCharacterizationMissingRepositoryErrors(t *testing.T) {
 			}
 		}
 	}
-	charEqualStrings(t, "directory the calls ran on", charListing(t, root), []string{"empty/"})
+	gittest.EqualStrings(t, "directory the calls ran on", charListing(t, root), []string{"empty/"})
 
 	// Two calls answer without looking for a repository at all.
 	store := NewStore(missing)
@@ -217,7 +218,7 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 	if err == nil || err.Error() != "open git repo: repository does not exist" || !errors.Is(err, git.ErrRepositoryNotExists) {
 		t.Fatalf("Truncate of a directory that is not a repository: %v", err)
 	}
-	charEqualStrings(t, "directory that is not a repository, after Truncate", charListing(t, notARepository), nil)
+	gittest.EqualStrings(t, "directory that is not a repository, after Truncate", charListing(t, notARepository), nil)
 
 	missing := filepath.Join(t.TempDir(), "missing")
 	_, err = NewStore(missing).Truncate(ctx, plan, unbound)
@@ -234,14 +235,14 @@ func TestCharacterizationTruncateOutsideRepository(t *testing.T) {
 	if err == nil || err.Error() != "open git repo: empty path" {
 		t.Fatalf("Truncate of an empty path: %v", err)
 	}
-	charEqualStrings(t, "working directory after Truncate of an empty path", charListing(t, workDir), nil)
+	gittest.EqualStrings(t, "working directory after Truncate of an empty path", charListing(t, workDir), nil)
 
-	emptyRepo := newBareRepo(t)
+	emptyRepo := gittest.NewBareRepo(t)
 	_, err = NewStore(emptyRepo).Truncate(ctx, plan, unbound)
 	if err == nil || err.Error() != "read main ref: reference not found" || !errors.Is(err, plumbing.ErrReferenceNotFound) {
 		t.Fatalf("Truncate of a repository without commits: %v", err)
 	}
-	charEqualStrings(t, "refs of a repository without commits, after Truncate", charRefs(t, emptyRepo), []string{"HEAD -> refs/heads/master"})
+	gittest.EqualStrings(t, "refs of a repository without commits, after Truncate", charRefs(t, emptyRepo), []string{"HEAD -> refs/heads/master"})
 }
 
 // TestCharacterizationMissingDocumentErrors pins how the store answers for
@@ -263,7 +264,7 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 
 	check := func(t *testing.T, store *Store) {
 		t.Helper()
-		if head, err := store.LoadStreamHead(ctx, absent); err != nil || head != "" {
+		if head, _, err := store.LoadStreamHead(ctx, absent); err != nil || head != "" {
 			t.Errorf("LoadStreamHead = %q, %v; want \"\" and no error", head, err)
 		}
 		if blob, err := store.LoadHeadTx(ctx, absent); err != domain.ErrDocNotFound || blob.Path != "" || blob.Bytes != nil {
@@ -359,7 +360,8 @@ func TestCharacterizationMissingDocumentErrors(t *testing.T) {
 //
 //   - HEAD names a file that is not there: LoadStreamHead and WalkStreamTxs
 //     fail with "stream tx missing at <path>", while LoadHeadTx says
-//     domain.ErrDocNotFound, as if there were no document.
+//     domain.ErrDocNotFound, as if there were no document (by its text and
+//     to errors.Is; the error is of the class errHeadTxMissing).
 //   - HEAD is empty: LoadStreamHead returns "" (no document yet), LoadHeadTx
 //     and WalkStreamTxs say domain.ErrDocNotFound; a write then proceeds as for
 //     a new stream.
@@ -379,21 +381,21 @@ func TestCharacterizationDanglingStreamHead(t *testing.T) {
 	visitNothing := func(chain.TxBlob) (bool, error) { return false, nil }
 	const missing = "stream tx missing at " + dangling + "/tx/9_put.txpb"
 
-	if head, err := store.LoadStreamHead(ctx, dangling); head != "" || err == nil || err.Error() != missing {
+	if head, _, err := store.LoadStreamHead(ctx, dangling); head != "" || err == nil || err.Error() != missing {
 		t.Errorf("LoadStreamHead of a dangling HEAD = %q, %v; want the error %q", head, err, missing)
 	}
 	if err := store.WalkStreamTxs(ctx, dangling, chain.WalkOptions{}, visitNothing); err == nil || err.Error() != missing {
 		t.Errorf("WalkStreamTxs of a dangling HEAD: %v; want the error %q", err, missing)
 	}
-	if _, err := store.LoadHeadTx(ctx, dangling); err != domain.ErrDocNotFound {
-		t.Errorf("LoadHeadTx of a dangling HEAD: %v; want domain.ErrDocNotFound itself", err)
+	if _, err := store.LoadHeadTx(ctx, dangling); !errors.Is(err, domain.ErrDocNotFound) || err.Error() != domain.ErrDocNotFound.Error() || !errors.Is(err, errHeadTxMissing) {
+		t.Errorf("LoadHeadTx of a dangling HEAD: %v; want the text and the match of domain.ErrDocNotFound, in the class of a missing head tx", err)
 	}
 	// The files of tx/ are still listed, whatever HEAD says.
 	if blobs, err := store.LoadStreamTxs(ctx, dangling); err != nil || len(blobs) != 1 || blobs[0].Path != dangling+"/tx/1_put.txpb" {
 		t.Errorf("LoadStreamTxs of a dangling HEAD = %+v, %v", blobs, err)
 	}
 
-	if head, err := store.LoadStreamHead(ctx, blank); head != "" || err != nil {
+	if head, _, err := store.LoadStreamHead(ctx, blank); head != "" || err != nil {
 		t.Errorf("LoadStreamHead of an empty HEAD = %q, %v; want \"\" and no error", head, err)
 	}
 	if _, err := store.LoadHeadTx(ctx, blank); err != domain.ErrDocNotFound {
@@ -441,7 +443,7 @@ func TestCharacterizationTornMainRef(t *testing.T) {
 	if head, err := ReadMainHead(repo); err != nil || head != "" {
 		t.Errorf("ReadMainHead of an empty main = %q, %v; want \"\" and no error", head, err)
 	}
-	if head, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
+	if head, _, err := store.LoadStreamHead(ctx, stream); err != nil || head != "" {
 		t.Errorf("LoadStreamHead with an empty main = %q, %v; want \"\" and no error", head, err)
 	}
 	if _, err := store.LoadHeadTx(ctx, stream); err != domain.ErrDocNotFound {
@@ -494,7 +496,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, testRuntime, "a")
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", "a")
-	head, err := store.LoadStreamHead(ctx, stream)
+	head, _, err := store.LoadStreamHead(ctx, stream)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +545,7 @@ func TestCharacterizationWriteConflictErrors(t *testing.T) {
 	if moves := charReflog(t, repo, "refs/heads/main", started); len(moves) != 1 {
 		t.Errorf("a write that lost wrote to the reflog of main: %+v", moves)
 	}
-	charEqualStrings(t, "repository directory after the lost writes", charListing(t, repo), charWrittenListing())
+	gittest.EqualStrings(t, "repository directory after the lost writes", charListing(t, repo), charWrittenListing())
 
 	// The same write goes through once nothing is in its way.
 	if _, err := store.PutTx(ctx, update(head)); err != nil {
@@ -602,7 +604,7 @@ func TestCharacterizationBusyRepositoryErrors(t *testing.T) {
 	if _, err := maintainer.LockExclusive(ctx, 20*time.Millisecond); err != domain.ErrRepoBusy {
 		t.Errorf("Maintainer.LockExclusive during a write: %v; want domain.ErrRepoBusy itself", err)
 	}
-	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: maintainer, Clock: &charTickingClock{step: time.Second}})
+	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: maintainer, Clock: charTickingClock(time.Second)})
 	_, err = service.Run(ctx, maintenanceapp.RunOptions{LockTimeout: 20 * time.Millisecond})
 	if !errors.Is(err, domain.ErrRepoBusy) || err.Error() != "lock repository for maintenance: "+busy {
 		t.Errorf("maintenance run during a write: %v", err)
@@ -734,7 +736,7 @@ func TestCharacterizationInvalidOptionErrors(t *testing.T) {
 	if _, err := store.UpdateLedgerRef(ctx, "refs/ledgerdb/verified", "main", main); err == nil || err.Error() != `invalid expected commit "main" for refs/ledgerdb/verified` {
 		t.Errorf("UpdateLedgerRef from something that is not an id: %v", err)
 	}
-	charEqualStrings(t, "refs after the refused updates", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + main})
+	gittest.EqualStrings(t, "refs after the refused updates", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + main})
 
 	lenient := buildTxWrite(t, stream, putTxDoc("b", 7))
 	lenient.HistoryMode = "rewrite"

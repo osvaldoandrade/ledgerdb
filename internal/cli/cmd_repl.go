@@ -25,10 +25,10 @@ const (
 // line in its own process: the lines of the standard input of the process,
 // interactively, or those of --script.
 //
-// Errors: "open script: " with the cause when --script cannot be opened (an
-// internal error); those of runRepl.
+// Errors: the cause, wrapped, when --script cannot be opened (an internal
+// error that names the failed step); those of runRepl.
 // Why the process's standard input and not the command's: it is what the
-// interactive REPL always read, pinned by a characterization test; serve,
+// interactive REPL reads, pinned by a characterization test; serve,
 // whose command input carries its requests, refuses repl for that reason.
 //
 // Time: O(1) | Space: O(1) to build; see runRepl to run.
@@ -43,8 +43,7 @@ given to repl, apply to every line that does not set them. Words can be
 quoted with double or single quotes. Type \h for help, and \q or exit to
 quit. With --script the lines come from a file, and the REPL ends at its
 end.`,
-		Args:        noArgs,
-		Annotations: opts.marks[roleUnsupported],
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(scriptPath) == "" {
 				return runRepl(cmd, opts, os.Stdin, true)
@@ -71,8 +70,9 @@ end.`,
 // Guarantees: a line that does not split is reported on stderr, a line
 // whose command fails renders its error as the CLI does (runReplLine), and
 // the REPL goes on.
-// Errors: the writer's for the banner or a prompt; "read input: " with the
-// cause when input fails, a line longer than 1 MiB included.
+// Errors: the writer's for the banner or a prompt, as it is; the cause,
+// wrapped, when input fails, a line longer than 1 MiB included, in an error
+// that names the failed step.
 // Concurrency: lines run one after the other, on the goroutine of the repl
 // command.
 //
@@ -121,7 +121,7 @@ lines:
 		if len(args) == 0 {
 			continue
 		}
-		runReplLine(cmd, opts.deps, given, args)
+		runReplLine(cmd, opts, given, args)
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("read input: %w", err)
@@ -131,10 +131,10 @@ lines:
 
 // runReplLine runs one REPL line, args, as an invocation of its own
 // (runInvocation): a fresh command tree on the dependencies of the repl
-// command, so that every line runs in the process of the REPL, with its
-// output streams and its context. given are the global flags the REPL
-// itself was started with (passedOn): each applies to the line unless the
-// line sets its own.
+// command, the tree of opts, so that every line runs in the process of the
+// REPL, with its output streams, its environment and its context. given are
+// the global flags the REPL itself was started with (passedOn): each
+// applies to the line unless the line sets its own.
 //
 // Guarantees: the line ends as the same command does outside the REPL: its
 // error is rendered on stderr, as JSON when the line asks for it, with
@@ -148,11 +148,12 @@ lines:
 // the tree of the line resolves it in its own pre-run, and what derives from
 // the flag (the advice of a damaged db.yaml) quotes it as the user wrote it.
 // Why the standard input is left to cobra's default, the process's: it is
-// what a line has always had.
+// what the REPL itself reads (see newReplCmd).
 //
-// Time: O(c + n) | Space: O(c + n), plus the command, where c is the size of
-// the command tree and n is len(args) plus len(given).
-func runReplLine(parent *cobra.Command, deps Deps, given, args []string) {
+// Time: O(c + g·a) | Space: O(c + g + a), plus the command, where c is the
+// size of the command tree, g is len(given) and a is len(args): every flag
+// of given is looked for in args (lineSetsFlag).
+func runReplLine(parent *cobra.Command, opts *RootOptions, given, args []string) {
 	line := make([]string, 0, len(given)+len(args))
 	for _, flag := range given {
 		if name, _, _ := strings.Cut(flag, "="); !lineSetsFlag(args, name) {
@@ -163,7 +164,8 @@ func runReplLine(parent *cobra.Command, deps Deps, given, args []string) {
 		Args:   append(line, args...),
 		Stdout: parent.OutOrStdout(),
 		Stderr: parent.ErrOrStderr(),
-		Deps:   deps,
+		Env:    opts.env,
+		Deps:   opts.deps,
 	})
 }
 
@@ -187,7 +189,7 @@ func lineSetsFlag(args []string, name string) bool {
 // trailing one is dropped). Quotes join the word they touch, and an empty
 // pair is an empty word.
 //
-// Errors: "unterminated quoted string" when a quote is left open.
+// Errors: one that no sentinel matches, when a quote is left open.
 //
 // Time: O(n) | Space: O(n), where n is len(line).
 func splitReplLine(line string) ([]string, error) {

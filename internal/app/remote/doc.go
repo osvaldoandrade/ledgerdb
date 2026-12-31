@@ -1,8 +1,8 @@
 // Package remote holds the use cases that keep a repository in step with
-// its origin: fetch origin's main (Service.Fetch), publish local main
-// (Service.Push), integrate both sides without discarding a commit
-// (Service.Sync), and run a write between a fetch and a sync
-// (Service.WriteThenSync).
+// its origin: publish local main (Service.Push), integrate both sides
+// without discarding a commit (Service.Sync), and run a write between a
+// fetch and a sync (Service.WriteThenSync). A fetch alone is no use case:
+// its command calls the repository.
 //
 // A sync is a number of passes. Each fetches origin's main, integrates it
 // into local main and pushes the result as a fast-forward; a pass that
@@ -25,9 +25,10 @@
 // for an integration, through Integration; the git adapter
 // (internal/infra/gitrepo) implements both, bound to one repository. The
 // codecs that read and make transactions, the clock and the id generator
-// come in a chain.Codecs, the one of the process, so a resolution takes its
-// id and its time where a document write takes them. Tests replace all of
-// them with fakes.
+// are those of the process (Ports), so a resolution takes its id and its
+// time where a document write takes them; the wait before a pass that lost
+// a race goes through a chain.Sleeper. Tests replace all of them with
+// fakes.
 //
 // What a sync writes (commits, trees, the conflicts ref, the lines of the
 // reflog) is the adapter's, and part of the format on disk; what it decides

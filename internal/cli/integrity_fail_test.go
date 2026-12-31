@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestIntegrityVerifyFailOnIssues checks --fail-on-issues on the error a
@@ -14,7 +16,7 @@ import (
 // (conflict). Scripts gate on that code; TestCharacterizationIntegrityIssues
 // pins the text and the streams.
 func TestIntegrityVerifyFailOnIssues(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	if _, err := runCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "t"); err != nil {
 		t.Fatalf("init: %v", err)

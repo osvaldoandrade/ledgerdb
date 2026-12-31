@@ -37,17 +37,18 @@ func colorOp(ui renderer, op string) string {
 // this?" suggestions, a usage error (exit 2). Like noArgs, it accepts empty
 // arguments.
 //
-// Errors: "unknown command <arg> for <command path>", with the suggestions
-// of cmd for arg when it has some, marked as a usage error.
+// Errors: that usage error, for the first argument that is not empty, with
+// the suggestions of cmd for it when it has some.
 // Concurrency: sets the suggestion distance of cmd when it has none, as cobra
 // does; a tree belongs to one goroutine.
-// Why: without it, `ledgerdb doc gte` printed the help of doc and exited 0,
+// Why: without it, `ledgerdb doc gte` prints the help of doc and exits 0,
 // as if it had worked. cobra checks Args before the root's pre-run, so the
 // mistake is reported even where db.yaml cannot be loaded.
 //
-// Time: O(c·l·k) | Space: O(l·k), where c is the number of subcommands of
-// cmd, l the length of the argument and k that of the longest subcommand
-// name: cobra computes the edit distance between the argument and each name.
+// Time: O(n + c·l·k) | Space: O(l·k), where n is len(args), c the number of
+// subcommands of cmd, l the length of the argument and k that of the longest
+// subcommand name: cobra computes the edit distance between the argument and
+// each name.
 func groupArgs(cmd *cobra.Command, args []string) error {
 	arg, ok := firstArg(args)
 	if !ok {
@@ -68,14 +69,14 @@ func groupArgs(cmd *cobra.Command, args []string) error {
 // with the error of cobra.NoArgs, a usage error, so that `ledgerdb init
 // ./data` fails instead of initializing --repo.
 //
-// Errors: "unknown command <arg> for <command path>" for the first argument
-// that is not empty, marked as a usage error.
+// Errors: that usage error, for the first argument that is not empty.
 // Why empty arguments pass: an empty argument is what a shell passes for an
 // empty variable or array, as "${flags[@]:-}" does in bash 3.2 (macOS's
-// /bin/bash) under set -u, and most commands accepted it before they checked
-// their arguments.
+// /bin/bash) under set -u, and scripts written for it pass one
+// (TestEmptyArgumentIsAccepted).
 //
-// Time: O(n) | Space: O(1) when args are empty, where n is len(args).
+// Time: O(n) | Space: O(1), where n is len(args), plus the text of the error
+// for an argument it rejects.
 func noArgs(cmd *cobra.Command, args []string) error {
 	if arg, ok := firstArg(args); ok {
 		return usageError{err: fmt.Errorf("unknown command %q for %q", arg, cmd.CommandPath())}

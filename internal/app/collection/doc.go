@@ -13,9 +13,8 @@
 // roots fill with the adapters of internal/infra. A service is bound to one
 // repository, the path the driver resolved once, and so are its stores.
 //
-// Errors: the sentinels of errors.go can be matched with errors.Is. The CLI
-// prints their texts and reports them as invalid input, so the texts never
-// change.
+// Errors: the sentinels of errors.go, which says how the use cases return
+// them and why their texts never change.
 //
 // Concurrency: a service holds only its bound path and its ports and never
 // changes them, so it is safe for concurrent use whenever they are; two

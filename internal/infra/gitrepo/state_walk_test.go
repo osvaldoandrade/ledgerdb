@@ -9,6 +9,7 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestStateBatchesGoOnWhereTheLastOneStopped reads the diff of a state in
@@ -66,7 +67,7 @@ func TestStateBatchesGoOnWhereTheLastOneStopped(t *testing.T) {
 			if batches != len(whole[0].paths) {
 				t.Fatalf("%d batches of one for %d transactions", batches, len(whole[0].paths))
 			}
-			charEqualStrings(t, "transactions in batches of one", got, whole[0].paths)
+			gittest.EqualStrings(t, "transactions in batches of one", got, whole[0].paths)
 		})
 	}
 }
@@ -98,7 +99,7 @@ func TestStateTxsSinceATreeWithoutACommit(t *testing.T) {
 // BenchmarkStateTxsSinceFlat reads the whole state of a flat collection of
 // 4,000 documents in batches of 64, the read of a first index sync. It
 // times what the batches cost besides the transactions themselves: the walk
-// to where each one starts. Not in bench/gate.conf.
+// to where each one starts. bench/gate.conf runs it (10x).
 func BenchmarkStateTxsSinceFlat(b *testing.B) {
 	repo := newSynthRepo(b, domain.StreamLayoutFlat)
 	repo.commit(usersState(4000, func(i int) string { return fmt.Sprintf(`{"n":%d}`, i) }))

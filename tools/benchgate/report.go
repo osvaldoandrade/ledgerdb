@@ -82,6 +82,9 @@ type printer struct {
 }
 
 // printf writes to p.w as fmt.Fprintf does, unless a write already failed.
+//
+// Time: O(n) | Space: O(n), where n is the size of the formatted text: one
+// write to p.w.
 func (p *printer) printf(format string, args ...any) {
 	if p.err == nil {
 		_, p.err = fmt.Fprintf(p.w, format, args...)
@@ -90,8 +93,8 @@ func (p *printer) printf(format string, args ...any) {
 
 // writeText writes the text report: a table aligned in columns (benchmark,
 // unit, base, head, delta, evidence, verdict) with a line per row, then the
-// geometric mean, the count of results not judged, the benchmarks measured
-// on one side only and the verdict line.
+// geometric mean, the count of results not judged, the benchmarks and the
+// metrics measured on one side only and the verdict line.
 //
 // Errors: the first error of a write, as it is.
 // Concurrency: one goroutine.
@@ -120,10 +123,10 @@ func writeText(w io.Writer, rep report, pol policy) error {
 		p.printf("not judged: %d results with fewer than %d samples on a side\n", n, pol.minSamples)
 	}
 	for _, k := range rep.added {
-		p.printf("new (no baseline): %s\n", k)
+		p.printf("new (no baseline): %s\n", k.oneSided())
 	}
 	for _, k := range rep.removed {
-		p.printf("removed: %s\n", k)
+		p.printf("removed: %s\n", k.oneSided())
 	}
 	p.printf("\nverdict: %s\n", verdictLine(rep, pol))
 	return p.err
@@ -132,14 +135,15 @@ func writeText(w io.Writer, rep report, pol policy) error {
 // writeMarkdown writes the Markdown report: a heading with the status and
 // the verdict line, the context line when there is one, the policy in words,
 // a table of the significant differences, the geometric mean, the results
-// not judged, the benchmarks measured on one side only, and every row in a
-// collapsed table.
+// not judged, the benchmarks and the metrics measured on one side only, and
+// every row in a collapsed table.
 //
 // Errors: the first error of a write, as it is.
 // Concurrency: one goroutine.
 //
-// Time: O(R) | Space: O(r), where R is the size of the report and r the
-// number of rows, for the list of the significant ones.
+// Time: O(R) | Space: O(r + l), where R is the size of the report, r the
+// number of rows, for the list of the significant ones, and l the length of
+// the longer of the two lists joinKeys builds.
 func writeMarkdown(w io.Writer, rep report, pol policy, title, context string) error {
 	p := &printer{w: w}
 	status := "✅"
@@ -200,14 +204,15 @@ func markdownTable(p *printer, rows []row) {
 	}
 }
 
-// joinKeys lists keys for a sentence of the Markdown report: each in code
-// quotes, separated by commas.
+// joinKeys lists keys, entries of report.added or report.removed, for a
+// sentence of the Markdown report: each in code quotes as oneSided names
+// it, separated by commas.
 //
 // Time: O(L) | Space: O(L), where L is the length of the list.
 func joinKeys(keys []key) string {
 	names := make([]string, len(keys))
 	for i, k := range keys {
-		names[i] = "`" + k.String() + "`"
+		names[i] = "`" + k.oneSided() + "`"
 	}
 	return strings.Join(names, ", ")
 }

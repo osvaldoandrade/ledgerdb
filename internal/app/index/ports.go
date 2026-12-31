@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -10,9 +11,9 @@ import (
 // implements the fetcher, the commit source and the spec reader, each bound
 // to the repository whose sidecar the service syncs, so none takes a
 // repository path; the SQLite adapter (internal/infra/sqliteindex) the
-// store; internal/infra/telemetry the observers. The codecs and the clock
-// come in a chain.Codecs that the composition root builds once per process.
-// An implementation must be safe for the concurrent use its caller makes of
+// store; internal/infra/telemetry the observers. The codecs are the ones
+// the composition root builds once per process, and the clock the one that
+// times a sync. An implementation must be safe for the concurrent use its caller makes of
 // the service; the codecs are pure. Every port's error reaches the caller of
 // Sync as it is, unless the method that calls it says otherwise.
 
@@ -38,7 +39,7 @@ type CommitSource interface {
 	// commit added or changed (all of them for a commit without parent), in
 	// any order. A commit with more than one parent fails with
 	// ErrMergeCommitUnsupported.
-	CommitTxs(ctx context.Context, commitHash string) ([]CommitTx, error)
+	CommitTxs(ctx context.Context, commitHash string) ([]chain.TxBlob, error)
 	// StateTxsSince streams the state transactions that changed between state
 	// and the head of main in batches bounded by limits, so memory does not
 	// grow with the size of the state. When main exists fn is called at least
@@ -49,10 +50,11 @@ type CommitSource interface {
 	StateTxsSince(ctx context.Context, state State, limits BatchLimits, fn StateBatchFunc) (StateTxsResult, error)
 }
 
-// IndexSpecReader loads the materialization specs for a collection from
-// the working tree of the repository it is bound to. Implementations should
-// return (nil, nil) when no spec is declared.
-type IndexSpecReader interface {
+// SpecReader loads the materialization specs for a collection from
+// the directory of the repository it is bound to, where they are files that
+// no commit holds. Implementations should return (nil, nil) when no spec is
+// declared.
+type SpecReader interface {
 	ReadCollectionIndexes(ctx context.Context, collection string) ([]domain.IndexSpec, error)
 }
 
@@ -144,9 +146,16 @@ type Observer interface {
 type Ports struct {
 	// Fetcher may be nil: SyncOptions.Fetch then fails with
 	// ErrFetchUnavailable.
-	Fetcher Fetcher
-	Commits CommitSource
-	Store   Store
+	Fetcher       Fetcher
+	Commits       CommitSource
+	Store         Store
+	Canonicalizer chain.Canonicalizer
+	Decoder       chain.Decoder
+	// Patcher may be nil: a patch then fails with ErrPatchUnsupported.
+	Patcher chain.Patcher
+	// Clock times a sync for the observer; nil: the observer gets syncs of
+	// 0 seconds.
+	Clock chain.Clock
 }
 
 // Options are the optional ports of a SyncService.
@@ -157,5 +166,5 @@ type Options struct {
 	// IndexSpecs reads the secondary indexes a collection declares, which
 	// the sync materializes and whose duplicate keys it re-checks; nil
 	// emits no index and re-checks nothing.
-	IndexSpecs IndexSpecReader
+	IndexSpecs SpecReader
 }

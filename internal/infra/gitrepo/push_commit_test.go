@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestSyncPushesTheCommitItIntegrated lands a local write between the
@@ -81,7 +82,7 @@ func TestSyncPushesTheCommitItIntegrated(t *testing.T) {
 // keeps the configuration of the machine out of the process environment and
 // does not run in parallel.
 func TestPushFallbackNamesTheCommit(t *testing.T) {
-	processGitEnv(t, gitIsolatedEnv...)
+	processGitEnv(t, testutil.IsolatedGitEnv...)
 	rt, record := syncTestFakeGit(t, "", "", 0)
 	ctx := context.Background()
 	store := syncTestRepo(t, rt, StoreOptions{}, t.TempDir()+"/nowhere.git")
@@ -119,7 +120,7 @@ func TestPushFallbackNamesTheCommit(t *testing.T) {
 // keeps the configuration of the machine out of the process environment and
 // does not run in parallel.
 func TestPushOfAMainThatDoesNotReadNamesTheBranch(t *testing.T) {
-	processGitEnv(t, gitIsolatedEnv...)
+	processGitEnv(t, testutil.IsolatedGitEnv...)
 	rt, record := syncTestFakeGit(t, "", "", 0)
 	store := syncTestRepo(t, rt, StoreOptions{}, t.TempDir()+"/nowhere.git")
 	syncTestPut(t, store, "users", "a", `{"v":1}`)

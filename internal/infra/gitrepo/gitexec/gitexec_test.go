@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestRunGitInBindsGitToTheRepository checks the command line and the
@@ -57,7 +59,7 @@ func TestRunGitInBindsGitToTheRepository(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []string{"-c", "core.fsync=loose-object", "-c", "core.fsyncMethod=fsync", "-C", filepath.Clean(tc.repo), "commit-tree", "-m", "two words"}
-		charEqualStrings(t, "arguments of git for "+tc.repo, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"), want)
+		gittest.EqualStrings(t, "arguments of git for "+tc.repo, strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"), want)
 		// On Windows variables match in any case; elsewhere the lower-case
 		// one is another variable, and is stripped all the same.
 		if got, want := strings.TrimSpace(out.Stdout), "dir=unset objects=unset prompt=0 who=ledgerdb ceiling="+tc.ceiling; got != want {
@@ -135,5 +137,63 @@ func TestRunnerDoesNotWaitForWhatGitLeftBehind(t *testing.T) {
 	plain.git.WaitDelay = time.Hour
 	if out, err := plain.git.Run(ctx, Call{}, "version"); err != nil || strings.TrimSpace(out.Stdout) != "plain" {
 		t.Fatalf("a plain git: %q, %v", out.Stdout, err)
+	}
+}
+
+// TestRunnerKeepsABoundedPartOfWhatGitWrites checks the bound on the output
+// of git the runner holds: of a git that writes 3 MiB on each stream, the
+// first maxCapture bytes of each come back, and its error quotes that much
+// of stderr and marks the cut, where both were kept whole, however much git
+// wrote. A call that cuts its errors (maintenance) quotes what it always
+// did, and an output below the bound comes back whole and unmarked.
+func TestRunnerKeepsABoundedPartOfWhatGitWrites(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	// 3 MiB of "o" on stdout and of "e" on stderr, then failure.
+	flood, _ := fakeGit(t, `head -c 3145728 /dev/zero | tr '\0' o; head -c 3145728 /dev/zero | tr '\0' e >&2; exit 3`)
+
+	out, err := flood.git.Run(ctx, Call{}, "fsck")
+	if out.Stdout != strings.Repeat("o", maxCapture) || out.Stderr != strings.Repeat("e", maxCapture) {
+		t.Fatalf("the runner kept %d bytes of stdout and %d of stderr, want the first %d of each", len(out.Stdout), len(out.Stderr), maxCapture)
+	}
+	if want := "git fsck: exit status 3: " + strings.Repeat("e", maxCapture) + "...(truncated)"; err == nil || err.Error() != want {
+		t.Fatalf("error of a git that floods stderr: %d bytes, want %d that end in the mark of the cut", len(err.Error()), len(want))
+	}
+
+	const cut = 8 << 10
+	_, err = flood.git.Run(ctx, Call{Cut: cut}, "fsck")
+	if want := "git fsck: exit status 3: " + strings.Repeat("e", cut) + "...(truncated)"; err == nil || err.Error() != want {
+		t.Fatalf("error of a call that cuts at %d bytes: %d bytes, want %d", cut, len(err.Error()), len(want))
+	}
+
+	whole, _ := fakeGit(t, `head -c 1048576 /dev/zero | tr '\0' e >&2; printf 'all of it'; exit 3`)
+	out, err = whole.git.Run(ctx, Call{}, "fsck")
+	if want := "git fsck: exit status 3: " + strings.Repeat("e", maxCapture); out.Stdout != "all of it" || err == nil || err.Error() != want {
+		t.Fatalf("a git that writes exactly the bound: stdout %q, error of %d bytes; want it whole and unmarked", out.Stdout, len(err.Error()))
+	}
+}
+
+// TestGitInheritsTheLockOfACall checks that the file a call names as its
+// lock is open in git as descriptor 3, the same open file, so that a lock
+// held on it lasts as long as git does: what git writes to its descriptor 3
+// lands in the file. A call without one hands git its three streams and no
+// more.
+func TestGitInheritsTheLockOfACall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	lockPath := filepath.Join(t.TempDir(), "ledgerdb.lock")
+	lock, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	writes, _ := fakeGit(t, `if (printf written >&3) 2>/dev/null; then echo inherited; else echo none; fi`)
+	if out, err := writes.git.Run(ctx, Call{}, "gc"); err != nil || strings.TrimSpace(out.Stdout) != "none" {
+		t.Fatalf("git of a call without a lock: %q, %v; want no descriptor 3", out.Stdout, err)
+	}
+	out, err := writes.git.Run(ctx, Call{Lock: lock}, "gc")
+	content, readErr := os.ReadFile(lockPath)
+	if err != nil || readErr != nil || strings.TrimSpace(out.Stdout) != "inherited" || string(content) != "written" {
+		t.Fatalf("git of a call with a lock: %q, %v; the lock file holds %q, %v; want what git wrote to its descriptor 3", out.Stdout, err, content, readErr)
 	}
 }

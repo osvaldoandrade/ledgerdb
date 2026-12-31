@@ -10,34 +10,37 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newQueryCmd builds `query`, the group of the commands on queries of the
-// SQLite sidecar.
-func newQueryCmd(*RootOptions) *cobra.Command {
-	return groupCmd("query", "Query the SQLite sidecar index")
-}
-
-// QueryExplainer is what `query explain` calls on its use case.
-// queryapp.ExplainService implements it.
+// QueryExplainer is what `query explain` reads the plan of a query through:
+// the sidecar adapter, which the composition root hands over as it is.
 type QueryExplainer interface {
-	// Explain returns the plan SQLite chooses for query on the sidecar at
-	// dbPath, without running the query. Errors: queryapp.ErrQueryRequired
-	// for a blank query; domain.ErrInvalidSQL, wrapped, for SQL the sidecar
-	// cannot run; any other error when the sidecar cannot be read.
-	Explain(ctx context.Context, dbPath, query string) ([]queryapp.PlanRow, error)
+	// ExplainQueryPlan returns the plan SQLite chooses for query on the
+	// sidecar at dbPath, in the order SQLite gives its steps, nil for a
+	// plan without steps. It runs nothing but the explanation, creates no
+	// file and writes none: a query that holds more than one statement is
+	// refused before the sidecar is opened, since SQLite would explain the
+	// first and run the others. Errors: domain.ErrInvalidSQL, wrapped, when
+	// SQLite rejects the query or the query holds more than one statement;
+	// any other error when the sidecar cannot be read.
+	ExplainQueryPlan(ctx context.Context, dbPath, query string) ([]queryapp.PlanRow, error)
 }
 
 // newQueryExplainCmd builds `query explain`, which shows how SQLite would
-// run a query on the sidecar (queryapp.ExplainService.Explain, on a
+// run a query on the sidecar (QueryExplainer.ExplainQueryPlan, on a
 // query-only connection) as a tree (writeExplainResult).
 //
-// Errors: queryapp.ErrQueryRequired for a blank query, a validation error
-// (exit 2), before the sidecar is opened; domain.ErrInvalidSQL, wrapped, for
-// SQL SQLite rejects or more than one statement, exit 2; a sidecar that
-// cannot be read, exit 1.
+// Guarantees: a blank query is refused before the adapter is called, so the
+// sidecar is not opened for it; the path of the sidecar (resolveSidecarPath)
+// and the query reach the adapter as given.
+// Errors: queryapp.ErrQueryRequired, itself, for a query that is empty or
+// only white space; the adapter's, as they are: domain.ErrInvalidSQL,
+// wrapped, for SQL SQLite rejects or more than one statement, any other
+// for a sidecar that cannot be read.
 // Concurrency: see RootOptions.
+// Why no use case: one would check the blank query and forward the call,
+// which is all the command does.
 //
-// Time: O(s) | Space: O(s) for the command, where s is the number of steps
-// of the plan, plus SQLite's planning.
+// Time: O(1) | Space: O(1) to build. RunE: O(s·d) | O(s), where s is the
+// number of steps of the plan and d its depth, plus SQLite's planning.
 func newQueryExplainCmd(opts *RootOptions) *cobra.Command {
 	var dbPath string
 	cmd := &cobra.Command{
@@ -49,11 +52,14 @@ Use it to check that a query uses the indexes declared with "ledgerdb
 collection apply".`,
 		Args: oneArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			plan, err := opts.deps.Index.ExplainService().Explain(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoFlag), args[0])
+			if strings.TrimSpace(args[0]) == "" {
+				return queryapp.ErrQueryRequired
+			}
+			plan, err := opts.deps.Index.QueryExplainer().ExplainQueryPlan(cmd.Context(), resolveSidecarPath(dbPath, opts.RepoFlag), args[0])
 			if err != nil {
 				return err
 			}
-			return writeExplainResult(cmd, plan, opts.JSONOutput)
+			return writeExplainResult(cmd, plan, opts)
 		},
 	}
 	cmd.Flags().StringVar(&dbPath, "db", "", "Path to SQLite index database (defaults to <repo>/index.db)")
@@ -78,26 +84,42 @@ func resolveSidecarPath(dbFlag, repoFlag string) string {
 	return filepath.Join(repoFlag, "index.db")
 }
 
-// writeExplainResult prints a query plan on the stdout of cmd: with asJSON
-// the rows as an array, [] for an empty plan; else "(empty plan)", or the
-// title QUERY PLAN and one "- <detail>" line per step, indented two spaces
-// per level below the top.
+// planRowOutput is one step of a plan in the JSON of `query explain`: its
+// id, the id of the step it belongs to (0 at the top level, and kept) and
+// what it does.
+//
+// Invariants: it has the fields of queryapp.PlanRow in their order, so it
+// converts from it.
+type planRowOutput struct {
+	ID     int    `json:"id"`
+	Parent int    `json:"parent"`
+	Detail string `json:"detail"`
+}
+
+// writeExplainResult prints a query plan on the stdout of cmd: with --json
+// the rows as an array of planRowOutput, [] for an empty plan; else "(empty
+// plan)", or the title QUERY PLAN and one "- <detail>" line per step,
+// indented two spaces per level below the top.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
 // Time: O(s·d) | Space: O(s), where s is the number of steps and d the depth
 // of the plan.
-func writeExplainResult(cmd *cobra.Command, plan []queryapp.PlanRow, asJSON bool) error {
+func writeExplainResult(cmd *cobra.Command, plan []queryapp.PlanRow, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
-		return writeJSON(out, orEmpty(plan))
+	if opts.JSONOutput {
+		rows := make([]planRowOutput, len(plan))
+		for i, row := range plan {
+			rows[i] = planRowOutput(row)
+		}
+		return writeJSON(out, rows)
 	}
 	if len(plan) == 0 {
 		_, err := fmt.Fprintln(out, "(empty plan)")
 		return err
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	depths := planDepths(plan)
 	w.printf("%s\n", w.ui.key("QUERY PLAN"))
 	for _, row := range plan {

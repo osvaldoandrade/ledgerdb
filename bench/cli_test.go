@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -96,8 +97,17 @@ func BenchmarkCLIDocGet(b *testing.B) {
 // repository, with relaxed durability: BenchmarkPutDurable covers flushes.
 // It reports the median latency of the writes (p50-ms) and the peak
 // resident memory (peak-rss-B/op), which the performance gate compares
-// (bench/gate.conf, 20 iterations, since a write costs more as the
+// (bench/gate.conf, 30 iterations, since a write costs more as the
 // repository grows).
+//
+// Why 30 iterations: every write adds a pack, and a one-shot process merges
+// the packs itself, before it exits, when its write leaves 24 of them. With
+// fewer writes no process of the benchmark ever merged, and the gate saw
+// neither the time nor the memory of the merge a client waits for. The
+// writes that merged are timed apart, as merge-put-ms (their median: one
+// write at 30 iterations), since one in 24 does not move the median of all;
+// peak-rss-B/op covers them with the others. A write merged when it left no
+// more packs than it found.
 func BenchmarkCLIDocPut(b *testing.B) {
 	bin := cliBinary(b)
 	repo := b.TempDir()
@@ -106,19 +116,33 @@ func BenchmarkCLIDocPut(b *testing.B) {
 	for i := range payloads {
 		payloads[i] = string(samplePayload(i))
 	}
+	packs := func() int {
+		names, err := filepath.Glob(filepath.Join(repo, "objects", "pack", "pack-*.pack"))
+		if err != nil {
+			b.Fatalf("list packs: %v", err)
+		}
+		return len(names)
+	}
 
 	var peak float64
-	lat := newLatency(b.N)
+	lat, merges := newLatency(b.N), newLatency(b.N)
+	before := packs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		lat.time(func() {
 			peak = max(peak, runCLI(b, bin, "--repo", repo, "--sync=false", "--durability", "relaxed", "--json",
 				"doc", "put", benchCollection, docKey(i), "--payload", payloads[i]))
 		})
+		after := packs()
+		if after <= before {
+			merges.samples = append(merges.samples, lat.samples[i])
+		}
+		before = after
 	}
 	b.StopTimer()
 	b.ReportMetric(peak, "peak-rss-B/op")
 	lat.report(b)
+	merges.reportAs(b, "merge-put-ms")
 }
 
 // BenchmarkServeDocGet sends `doc get` requests to one resident
@@ -126,7 +150,9 @@ func BenchmarkCLIDocPut(b *testing.B) {
 // the cost of a read once process start and the opening of the repository
 // are paid. A first request outside the timed loop opens the repository
 // handle. It is skipped for a binary without serve; the performance gate
-// compares it (bench/gate.conf).
+// compares it (bench/gate.conf). It does not ask for allocation figures:
+// the allocations of this process are those of the benchmark's own JSON
+// and pipe, not of serve, which runs in another process.
 func BenchmarkServeDocGet(b *testing.B) {
 	bin := cliBinary(b)
 	if err := exec.Command(bin, "serve", "--help").Run(); err != nil {
@@ -188,7 +214,6 @@ func BenchmarkServeDocGet(b *testing.B) {
 		reqs[i] = request(i, keys[i])
 	}
 
-	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		roundTrip(reqs[i])

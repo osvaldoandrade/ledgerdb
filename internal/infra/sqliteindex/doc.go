@@ -29,18 +29,24 @@
 // creates or migrates its schema) or an existing SQLite file without
 // touching its schema (OpenExisting, which every other connection to a
 // sidecar uses); schema.go holds the DDL and the migration; store.go the
-// Store's own calls, ReadDoc among them, which the SDK reads a row through;
+// Store's own calls, ReadDoc among them, which the SDK reads a row through,
+// and the two things it keeps between calls, the statements of ReadDoc
+// (readerCache) and what it knows of the recorded duplicates (vouching);
+// query.go its Query, through which the SDK reads its pages, and which
+// makes a Store, with ReadDoc, the port of those reads (query.Index);
 // tx.go its transactions, the indexapp.StoreTx port, with the collection
 // tables; indexes.go and violations.go the index specs and their duplicate
 // keys; snapshot.go copies a live sidecar into a standalone file for
 // backups; sidecar.go holds Sidecar, which maintains and probes a sidecar
-// that exists for the maintenance run and doctor, and explain.go its
-// ExplainQueryPlan, which shows the plan SQLite chooses for a query on a
-// query-only connection.
+// that exists for the maintenance run and doctor, and says whether there is
+// one at all, and explain.go its
+// ExplainQueryPlan, which shows the plan SQLite chooses for a query, of one
+// statement, on a query-only connection.
 //
 // Errors: ErrPathRequired for a blank sidecar path; ErrSchemaTooNew when a
-// newer release wrote the sidecar; domain.ErrInvalidSQL, wrapped in front of
-// SQLite's message, when ExplainQueryPlan gets SQL that SQLite cannot run.
+// newer release wrote the sidecar; domain.ErrInvalidSQL, wrapped, when
+// ExplainQueryPlan gets SQL that SQLite cannot run, in front of SQLite's
+// message, or more than one statement.
 // The other errors say what was being done and, when the driver failed, wrap
 // its error, which keeps sql.ErrTxDone and context errors matchable; the CLI
 // prints their texts, so they never change. A missing sidecar is not an
@@ -63,6 +69,6 @@
 // statements ReadDoc prepared, the text of the row statements of each table,
 // and which duplicates of unique specs it left exact at which recorded
 // state, so that the next sync of an unchanged collection does not scan
-// every key again (Store.remember, storeTx.vouchedFor). None of it is in the
+// every key again (vouching, storeTx.vouchedFor). None of it is in the
 // file: a Store opened later scans once and then remembers in its turn.
 package sqliteindex

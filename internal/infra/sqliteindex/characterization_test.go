@@ -18,6 +18,7 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // Characterization tests of the SQLite sidecar at the adapter's own API.
@@ -138,32 +139,6 @@ func charRows(t *testing.T, db *sql.DB, query string, args ...any) string {
 	return out.String()
 }
 
-// charEqualText compares two texts, got and want, of what and fails the
-// test with the first line that differs, and then the whole text got, which
-// reads better than two long texts side by side.
-//
-// Time: O(n) | Space: O(n), where n is the length of the texts.
-func charEqualText(t *testing.T, what, got, want string) {
-	t.Helper()
-	if got == want {
-		return
-	}
-	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want, "\n")
-	for i := 0; i < len(gotLines) || i < len(wantLines); i++ {
-		var g, w string
-		if i < len(gotLines) {
-			g = gotLines[i]
-		}
-		if i < len(wantLines) {
-			w = wantLines[i]
-		}
-		if g != w {
-			t.Fatalf("%s differs at line %d:\n got: %s\nwant: %s\n\nfull text:\n%s", what, i+1, g, w, got)
-		}
-	}
-	t.Fatalf("%s differs:\n%s", what, got)
-}
-
 // charMergeDumps puts the lines of several schema dumps in the order
 // charSchemaDump lists them: tables before indexes, each by name.
 //
@@ -243,7 +218,7 @@ index|sqlite_autoindex_collection_registry_2|collection_registry|(automatic)
 func TestCharFreshSidecarSchema(t *testing.T) {
 	store, _ := charOpen(t)
 	db := store.DB()
-	charEqualText(t, "sqlite_master of a fresh sidecar", charSchemaDump(t, db), charFreshSchema)
+	testutil.EqualText(t, "sqlite_master of a fresh sidecar", charSchemaDump(t, db), charFreshSchema)
 
 	for table, want := range map[string]string{
 		"ledger_index_state":      "0|id|INTEGER|0|-|1\n1|last_commit|TEXT|1|''|0\n2|last_state_tree|TEXT|1|''|0\n",
@@ -251,14 +226,14 @@ func TestCharFreshSidecarSchema(t *testing.T) {
 		"ledger_index_meta":       "0|key|TEXT|1|-|1\n1|value|TEXT|1|-|0\n",
 		"ledger_index_violations": "0|collection|TEXT|1|-|1\n1|index_name|TEXT|1|-|2\n2|key_json|TEXT|1|-|3\n3|doc_ids_json|TEXT|1|-|0\n4|detected_at|INTEGER|1|-|0\n",
 	} {
-		charEqualText(t, "columns of "+table, charColumns(t, db, table), want)
+		testutil.EqualText(t, "columns of "+table, charColumns(t, db, table), want)
 	}
 
 	if SchemaVersion != 2 {
 		t.Fatalf("SchemaVersion = %d", SchemaVersion)
 	}
-	charEqualText(t, "ledger_index_meta", charRows(t, db, "SELECT key, value, typeof(value) FROM ledger_index_meta"), "schema_version|2|text\n")
-	charEqualText(t, "ledger_index_state", charRows(t, db, "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1||\n")
+	testutil.EqualText(t, "ledger_index_meta", charRows(t, db, "SELECT key, value, typeof(value) FROM ledger_index_meta"), "schema_version|2|text\n")
+	testutil.EqualText(t, "ledger_index_state", charRows(t, db, "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1||\n")
 	for _, table := range []string{"collection_registry", "ledger_index_violations"} {
 		if n := queryInt(t, db, "SELECT COUNT(*) FROM "+table); n != 0 {
 			t.Fatalf("%s starts with %d row(s)", table, n)
@@ -447,12 +422,12 @@ index|idx_collection_users_by_email|collection_users|"CREATE INDEX \"idx_collect
 index|idx_collection_users_by_org_status|collection_users|"CREATE INDEX \"idx_collection_users_by_org_status\" ON \"collection_users\" (json_extract(payload, '$.org_id'), json_extract(payload, '$.status'))"
 index|sqlite_autoindex_collection_users_1|collection_users|(automatic)
 `
-	charEqualText(t, "sqlite_master with one collection", charSchemaDump(t, store.DB()), charMergeDumps(charFreshSchema, added))
+	testutil.EqualText(t, "sqlite_master with one collection", charSchemaDump(t, store.DB()), charMergeDumps(charFreshSchema, added))
 
-	charEqualText(t, "columns of collection_users", charColumns(t, store.DB(), "collection_users"),
+	testutil.EqualText(t, "columns of collection_users", charColumns(t, store.DB(), "collection_users"),
 		"0|doc_id|TEXT|0|-|1\n1|payload|BLOB|0|-|0\n2|tx_hash|TEXT|1|-|0\n3|tx_id|TEXT|1|-|0\n4|op|TEXT|1|-|0\n5|schema_version|TEXT|0|-|0\n6|updated_at|INTEGER|1|-|0\n7|deleted|INTEGER|1|-|0\n")
-	charEqualText(t, "collection_registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
-	charEqualText(t, "indexes of collection_users",
+	testutil.EqualText(t, "collection_registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
+	testutil.EqualText(t, "indexes of collection_users",
 		charRows(t, store.DB(), `SELECT name, "unique", origin FROM pragma_index_list('collection_users') ORDER BY name`),
 		"idx_collection_users_by_email|0|c\nidx_collection_users_by_org_status|0|c\nsqlite_autoindex_collection_users_1|1|pk\n")
 }
@@ -595,15 +570,15 @@ func TestCharCollectionsThatDifferOnlyInCaseGetTheirOwnTables(t *testing.T) {
 	})
 
 	db := store.DB()
-	charEqualText(t, "registry", charRows(t, db, "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
+	testutil.EqualText(t, "registry", charRows(t, db, "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
 		"Users|"+upper+"\nusers|collection_users\n")
-	charEqualText(t, "tables", charRows(t, db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'collection!_%' ESCAPE '!' AND name <> 'collection_registry' ORDER BY name"),
+	testutil.EqualText(t, "tables", charRows(t, db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'collection!_%' ESCAPE '!' AND name <> 'collection_registry' ORDER BY name"),
 		upper+"\ncollection_users\n")
-	charEqualText(t, "indexes", charRows(t, db, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx!_%' ESCAPE '!' ORDER BY name"),
+	testutil.EqualText(t, "indexes", charRows(t, db, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx!_%' ESCAPE '!' ORDER BY name"),
 		"idx_"+upper+"_by_email|"+upper+"\nidx_collection_users_by_email|collection_users\n")
-	charEqualText(t, "rows of collection_users", charRows(t, db, `SELECT doc_id, payload FROM "collection_users" ORDER BY doc_id`),
+	testutil.EqualText(t, "rows of collection_users", charRows(t, db, `SELECT doc_id, payload FROM "collection_users" ORDER BY doc_id`),
 		"only-lower|{}\nsame-id|{\"from\":\"users\"}\n")
-	charEqualText(t, "rows of "+upper, charRows(t, db, `SELECT doc_id, payload FROM `+QuoteIdent(upper)+` ORDER BY doc_id`),
+	testutil.EqualText(t, "rows of "+upper, charRows(t, db, `SELECT doc_id, payload FROM `+QuoteIdent(upper)+` ORDER BY doc_id`),
 		"same-id|{\"from\":\"Users\"}\n")
 }
 
@@ -662,7 +637,7 @@ func TestCharDocumentRows(t *testing.T) {
 		"gone|null|NULL|hash-7|tx-7|delete|text||7|1\n" +
 		"kept|blob|{\"b\":2, \"a\":1.50}|hash-1|tx-1|put|text|sha256:0123456789abcdef|1700000000000000001|0\n" +
 		"never-existed|null|NULL|hash-5|tx-5|delete|text||5|1\n"
-	charEqualText(t, "rows of collection_docs", charRows(t, store.DB(), columns), committed)
+	testutil.EqualText(t, "rows of collection_docs", charRows(t, store.DB(), columns), committed)
 
 	// A rolled back transaction leaves no trace, not even its new collection.
 	tx, err := store.Begin(ctx)
@@ -681,8 +656,8 @@ func TestCharDocumentRows(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	charEqualText(t, "rows after a rollback", charRows(t, store.DB(), columns), committed)
-	charEqualText(t, "registry after a rollback", charRows(t, store.DB(), "SELECT collection FROM collection_registry"), "docs\n")
+	testutil.EqualText(t, "rows after a rollback", charRows(t, store.DB(), columns), committed)
+	testutil.EqualText(t, "registry after a rollback", charRows(t, store.DB(), "SELECT collection FROM collection_registry"), "docs\n")
 	if state, err := store.GetState(ctx); err != nil || state != (indexapp.State{}) {
 		t.Fatalf("state after a rollback = %+v, %v", state, err)
 	}
@@ -869,7 +844,7 @@ func TestCharDamagedSidecarErrors(t *testing.T) {
 		expect("SetState without state table", tx.SetState(ctx, indexapp.State{}, indexapp.State{LastCommit: "c1"}), "update index state: ")
 	})
 	// A failed reset changes nothing: its transaction is rolled back.
-	charEqualText(t, "registry after a failed reset", charRows(t, noState.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
+	testutil.EqualText(t, "registry after a failed reset", charRows(t, noState.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
 }
 
 // TestCharCollectionNamedRegistryGetsATableOfItsOwn pins how the second
@@ -898,14 +873,14 @@ func TestCharCollectionNamedRegistryGetsATableOfItsOwn(t *testing.T) {
 			t.Errorf("GetDoc(registry) = %+v, %v, %v", got, found, err)
 		}
 	})
-	charEqualText(t, "registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
+	testutil.EqualText(t, "registry", charRows(t, store.DB(), "SELECT collection, table_name FROM collection_registry ORDER BY collection"),
 		"registry|"+table+"\nusers|collection_users\n")
-	charEqualText(t, "rows of "+table, charRows(t, store.DB(), "SELECT doc_id, payload FROM "+QuoteIdent(table)), "d1|{}\n")
+	testutil.EqualText(t, "rows of "+table, charRows(t, store.DB(), "SELECT doc_id, payload FROM "+QuoteIdent(table)), "d1|{}\n")
 
 	if err := store.Reset(ctx); err != nil {
 		t.Fatalf("Reset = %v", err)
 	}
-	charEqualText(t, "sqlite_master after the reset", charSchemaDump(t, store.DB()), charFreshSchema)
+	testutil.EqualText(t, "sqlite_master after the reset", charSchemaDump(t, store.DB()), charFreshSchema)
 }
 
 // TestCharIndexState pins the single row of ledger_index_state: a
@@ -923,7 +898,7 @@ func TestCharIndexState(t *testing.T) {
 			t.Errorf("SetState: %v", err)
 		}
 	})
-	charEqualText(t, "ledger_index_state", charRows(t, store.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|0123abcd|feed5678\n")
+	testutil.EqualText(t, "ledger_index_state", charRows(t, store.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|0123abcd|feed5678\n")
 
 	// History mode writes an empty state tree over the previous one.
 	charTx(t, store, func(ctx context.Context, tx indexapp.StoreTx) {
@@ -931,7 +906,7 @@ func TestCharIndexState(t *testing.T) {
 			t.Errorf("SetState: %v", err)
 		}
 	})
-	charEqualText(t, "ledger_index_state", charRows(t, store.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|9999|\n")
+	testutil.EqualText(t, "ledger_index_state", charRows(t, store.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|9999|\n")
 
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -952,7 +927,7 @@ func TestCharIndexState(t *testing.T) {
 			t.Errorf("SetState: %v", err)
 		}
 	})
-	charEqualText(t, "ledger_index_state", charRows(t, reopened.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|back|\n")
+	testutil.EqualText(t, "ledger_index_state", charRows(t, reopened.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|back|\n")
 }
 
 // TestCharSchemaVersionHandling pins what Open does for every value it can
@@ -1029,7 +1004,7 @@ func TestCharSchemaVersionHandling(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	stamped := openTestStore(t, path, OpenOptions{})
-	charEqualText(t, "ledger_index_meta", charRows(t, stamped.DB(), "SELECT key, value FROM ledger_index_meta"), "schema_version|2\n")
+	testutil.EqualText(t, "ledger_index_meta", charRows(t, stamped.DB(), "SELECT key, value FROM ledger_index_meta"), "schema_version|2\n")
 
 	// An up-to-date sidecar opens while another connection holds the write
 	// lock: Open only reads. If it wrote, it would wait five seconds and fail.
@@ -1096,13 +1071,13 @@ func TestCharLegacySidecarUpgradesInPlace(t *testing.T) {
 	upgraded := openTestStore(t, path, OpenOptions{})
 	fresh, _ := charOpen(t)
 	for _, table := range []string{"ledger_index_state", "collection_registry", "ledger_index_meta", "ledger_index_violations"} {
-		charEqualText(t, "columns of "+table+" after the upgrade", charColumns(t, upgraded.DB(), table), charColumns(t, fresh.DB(), table))
+		testutil.EqualText(t, "columns of "+table+" after the upgrade", charColumns(t, upgraded.DB(), table), charColumns(t, fresh.DB(), table))
 	}
-	charEqualText(t, "rows of the legacy collection", charRows(t, upgraded.DB(), rows), before)
-	charEqualText(t, "registry", charRows(t, upgraded.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
-	charEqualText(t, "ledger_index_state", charRows(t, upgraded.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|abc123|\n")
-	charEqualText(t, "ledger_index_meta", charRows(t, upgraded.DB(), "SELECT key, value FROM ledger_index_meta"), "schema_version|2\n")
-	charEqualText(t, "indexes of collection_users",
+	testutil.EqualText(t, "rows of the legacy collection", charRows(t, upgraded.DB(), rows), before)
+	testutil.EqualText(t, "registry", charRows(t, upgraded.DB(), "SELECT collection, table_name FROM collection_registry"), "users|collection_users\n")
+	testutil.EqualText(t, "ledger_index_state", charRows(t, upgraded.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1|abc123|\n")
+	testutil.EqualText(t, "ledger_index_meta", charRows(t, upgraded.DB(), "SELECT key, value FROM ledger_index_meta"), "schema_version|2\n")
+	testutil.EqualText(t, "indexes of collection_users",
 		charRows(t, upgraded.DB(), `SELECT name, "unique", origin FROM pragma_index_list('collection_users') ORDER BY name`),
 		"idx_collection_users_by_email|0|c\nsqlite_autoindex_collection_users_1|1|pk\n")
 	if mode := queryString(t, upgraded.DB(), "PRAGMA journal_mode"); mode != "wal" {
@@ -1182,9 +1157,9 @@ func TestCharResetReturnsToAFreshSchema(t *testing.T) {
 	if err := store.Reset(ctx); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
-	charEqualText(t, "sqlite_master after a reset", charSchemaDump(t, store.DB()), charFreshSchema)
-	charEqualText(t, "ledger_index_state", charRows(t, store.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1||\n")
-	charEqualText(t, "ledger_index_meta", charRows(t, store.DB(), "SELECT key, value FROM ledger_index_meta"), "schema_version|2\n")
+	testutil.EqualText(t, "sqlite_master after a reset", charSchemaDump(t, store.DB()), charFreshSchema)
+	testutil.EqualText(t, "ledger_index_state", charRows(t, store.DB(), "SELECT id, last_commit, last_state_tree FROM ledger_index_state"), "1||\n")
+	testutil.EqualText(t, "ledger_index_meta", charRows(t, store.DB(), "SELECT key, value FROM ledger_index_meta"), "schema_version|2\n")
 	for _, table := range []string{"collection_registry", "ledger_index_violations"} {
 		if n := queryInt(t, store.DB(), "SELECT COUNT(*) FROM "+table); n != 0 {
 			t.Fatalf("%s holds %d row(s) after a reset", table, n)
@@ -1195,7 +1170,7 @@ func TestCharResetReturnsToAFreshSchema(t *testing.T) {
 	if err := store.Reset(ctx); err != nil {
 		t.Fatalf("second Reset: %v", err)
 	}
-	charEqualText(t, "sqlite_master after the second reset", charSchemaDump(t, store.DB()), charFreshSchema)
+	testutil.EqualText(t, "sqlite_master after the second reset", charSchemaDump(t, store.DB()), charFreshSchema)
 }
 
 // TestCharUniqueViolationRows pins the rows of ledger_index_violations,
@@ -1231,7 +1206,7 @@ func TestCharUniqueViolationRows(t *testing.T) {
 	}, &indexapp.ViolationScope{Full: true})
 	after := time.Now().UnixNano()
 
-	charEqualText(t, "ledger_index_violations",
+	testutil.EqualText(t, "ledger_index_violations",
 		charRows(t, store.DB(), "SELECT collection, index_name, key_json, doc_ids_json FROM ledger_index_violations ORDER BY key_json"),
 		"m|by_n|[0]|[\"false\",\"zero\"]\n"+
 			"m|by_n|[1.0]|[\"exponent\",\"float\",\"int\",\"true\"]\n"+
@@ -1389,7 +1364,7 @@ func TestCharSnapshotOfALiveSidecar(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the snapshot: %v", err)
 	}
-	charEqualText(t, "sqlite_master of the snapshot", charSchemaDump(t, copyDB), charSchemaDump(t, store.DB()))
+	testutil.EqualText(t, "sqlite_master of the snapshot", charSchemaDump(t, copyDB), charSchemaDump(t, store.DB()))
 	for _, query := range []string{
 		"SELECT doc_id, payload, tx_hash, tx_id, op, schema_version, updated_at, deleted FROM collection_users ORDER BY doc_id",
 		"SELECT id, last_commit, last_state_tree FROM ledger_index_state",
@@ -1397,7 +1372,7 @@ func TestCharSnapshotOfALiveSidecar(t *testing.T) {
 		"SELECT collection, table_name FROM collection_registry",
 		"SELECT collection, index_name, key_json, doc_ids_json, detected_at FROM ledger_index_violations",
 	} {
-		charEqualText(t, query, charRows(t, copyDB, query), charRows(t, store.DB(), query))
+		testutil.EqualText(t, query, charRows(t, copyDB, query), charRows(t, store.DB(), query))
 	}
 	if err := copyDB.Close(); err != nil {
 		t.Fatalf("close the snapshot: %v", err)

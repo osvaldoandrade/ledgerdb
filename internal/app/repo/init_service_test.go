@@ -8,18 +8,8 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
-
-// fakeClock is a Clock that reports now, the creation time of the manifest
-// init writes.
-type fakeClock struct {
-	now time.Time
-}
-
-// Now returns the clock's instant.
-func (f fakeClock) Now() time.Time {
-	return f.now
-}
 
 // fakeRepoStore is a Store that logs the order of its calls ("init",
 // "manifest", "remote"), keeps the arguments of each, and fails a call
@@ -67,7 +57,7 @@ func TestInitDefaultsName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to build abs path: %v", err)
 	}
-	svc := NewInitService(repoPath, InitPorts{Store: store, Clock: fakeClock{now: now}})
+	svc := NewInitService(repoPath, InitPorts{Store: store, Clock: fakes.Clock{At: now}})
 
 	if err := svc.Init(context.Background(), InitOptions{}); err != nil {
 		t.Fatalf("Init returned error: %v", err)
@@ -87,7 +77,7 @@ func TestInitDefaultsName(t *testing.T) {
 func TestInitUsesProvidedName(t *testing.T) {
 	store := &fakeRepoStore{}
 	now := time.Date(2026, 1, 11, 9, 0, 0, 0, time.UTC)
-	svc := NewInitService("repo", InitPorts{Store: store, Clock: fakeClock{now: now}})
+	svc := NewInitService("repo", InitPorts{Store: store, Clock: fakes.Clock{At: now}})
 
 	if err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb"}); err != nil {
 		t.Fatalf("Init returned error: %v", err)
@@ -102,7 +92,7 @@ func TestInitUsesProvidedName(t *testing.T) {
 // it with domain.ErrRepoPathRequired.
 func TestInitRequiresPath(t *testing.T) {
 	store := &fakeRepoStore{}
-	svc := NewInitService("  ", InitPorts{Store: store, Clock: fakeClock{now: time.Now().UTC()}})
+	svc := NewInitService("  ", InitPorts{Store: store, Clock: fakes.Clock{At: time.Now().UTC()}})
 
 	err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb"})
 	if !errors.Is(err, domain.ErrRepoPathRequired) {
@@ -115,7 +105,7 @@ func TestInitRequiresPath(t *testing.T) {
 func TestInitStopsOnInitError(t *testing.T) {
 	initErr := errors.New("init failed")
 	store := &fakeRepoStore{initErr: initErr}
-	svc := NewInitService("repo", InitPorts{Store: store, Clock: fakeClock{now: time.Now().UTC()}})
+	svc := NewInitService("repo", InitPorts{Store: store, Clock: fakes.Clock{At: time.Now().UTC()}})
 
 	err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb"})
 	if !errors.Is(err, initErr) {
@@ -130,7 +120,7 @@ func TestInitStopsOnInitError(t *testing.T) {
 // the manifest, as the remote "origin".
 func TestInitSetsRemote(t *testing.T) {
 	store := &fakeRepoStore{}
-	svc := NewInitService("repo", InitPorts{Store: store, Clock: fakeClock{now: time.Now().UTC()}})
+	svc := NewInitService("repo", InitPorts{Store: store, Clock: fakes.Clock{At: time.Now().UTC()}})
 
 	err := svc.Init(context.Background(), InitOptions{Name: "ledgerdb", RemoteURL: "https://github.com/org/repo.git"})
 	if err != nil {

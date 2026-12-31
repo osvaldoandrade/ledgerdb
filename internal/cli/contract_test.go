@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -23,10 +22,11 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/spf13/pflag"
 
 	// The sidecar assertions read the SQLite index directly, like external consumers do.
 	_ "modernc.org/sqlite"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // The contract tests pin what external tools (desktop applications above all)
@@ -102,7 +102,6 @@ var (
 // queries. A tool that parses one of these outputs breaks when a key goes
 // or changes type.
 func TestCLIContract(t *testing.T) {
-	isolateCLIEnv(t)
 
 	work := t.TempDir()
 	c := &contractRunner{t: t, vars: map[string]string{
@@ -218,7 +217,7 @@ func TestCLIContract(t *testing.T) {
 
 	t.Run("clone", func(t *testing.T) {
 		// Cloning a local path goes through git-upload-pack.
-		requireGitForCLITest(t)
+		testutil.RequireGitOnPath(t)
 		// A clone follows the remote HEAD. Real remotes (GitHub) default to
 		// main, but `init` leaves HEAD on the unborn refs/heads/master, which
 		// clone rejects with "reference not found"; point it at main like a
@@ -232,10 +231,12 @@ func TestCLIContract(t *testing.T) {
 	})
 }
 
-// isolateCLIEnv clears, for the rest of the test, every LEDGERDB_* variable
-// the root command reads as the default of a global flag, so a developer's
-// shell (signing keys, auto-sync, log format, durability) cannot change what
-// a test observes. charIsolate builds on it.
+// isolateCLIEnv clears, in the test process and for the rest of the test,
+// every LEDGERDB_* variable the root command reads as the default of a
+// global flag, so a developer's shell (signing keys, auto-sync, log format,
+// durability) cannot change what a test that reads the environment of the
+// test process observes: charIsolate builds on it. A test whose invocations
+// carry their own environment (invoke) needs none of this.
 //
 // Requires: a test that is not parallel (t.Setenv panics in one).
 //
@@ -252,48 +253,6 @@ func isolateCLIEnv(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 	}
-}
-
-// invocationOutput is what a spawned `ledgerdb` process would have produced.
-type invocationOutput struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
-}
-
-// invokeCLI runs one invocation on a fresh command tree of a process of its
-// own (newTestRootCmd), with an empty stdin, and renders a failure the way
-// the executor does for these commands: NormalizeError's exit code, and the
-// error on stderr, as JSON when the --json flag of the tree is set. It fails
-// the test when the error cannot be written.
-//
-// How it differs from the executor (cliInvokeForTest): it reads --json only
-// from the parsed flag, where the executor also reads the arguments when
-// cobra stopped before the flags; it skips pflag.ErrHelp; and it renders an
-// exitStatusError as an error instead of exiting with its code in silence.
-// None of its callers reaches these cases. runBackupCLI decides on JSON
-// from the arguments instead.
-//
-// Time: O(c) | Space: O(o), where c is the cost of the command and o the
-// size of its output.
-func invokeCLI(t *testing.T, args ...string) invocationOutput {
-	t.Helper()
-	cmd := newTestRootCmd()
-	var stdout, stderr bytes.Buffer
-	cmd.SetArgs(args)
-	cmd.SetIn(strings.NewReader(""))
-	cmd.SetOut(&stdout)
-	cmd.SetErr(&stderr)
-
-	code := 0
-	if err := cmd.ExecuteContext(context.Background()); err != nil && !errors.Is(err, pflag.ErrHelp) {
-		exitErr := NormalizeError(err)
-		if writeErr := writeCLIError(cmd.ErrOrStderr(), exitErr, flagBool(cmd, "json")); writeErr != nil {
-			t.Fatalf("write CLI error: %v", writeErr)
-		}
-		code = exitErr.Code
-	}
-	return invocationOutput{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: code}
 }
 
 // contractGolden is the on-disk form of one pinned invocation. Stdout and
@@ -326,7 +285,7 @@ type contractRunner struct {
 }
 
 // step runs the invocation args, with its placeholders expanded, through
-// invokeCLI, compares the shape of its output and its exit code with the
+// invokeOwn, compares the shape of its output and its exit code with the
 // golden file name, and returns the decoded output for the checks of
 // values. It fails the test when a stream holds anything but one JSON
 // document, or nothing.
@@ -335,7 +294,7 @@ type contractRunner struct {
 // size of its output.
 func (c *contractRunner) step(name string, args ...string) contractResult {
 	c.t.Helper()
-	out := invokeCLI(c.t, c.expand(args)...)
+	out := invokeOwn(c.t, c.expand(args)...)
 
 	stdout, hasStdout, err := decodeOutputStream(out.Stdout)
 	if err != nil {
@@ -348,13 +307,13 @@ func (c *contractRunner) step(name string, args ...string) contractResult {
 
 	got := normalizeGolden(c.t, contractGolden{
 		Args:     args,
-		ExitCode: out.ExitCode,
+		ExitCode: out.Code,
 		Stdout:   streamShape(stdout, hasStdout),
 		Stderr:   streamShape(stderr, hasStderr),
 	})
 	c.compareGolden(name, got)
 
-	return contractResult{ExitCode: out.ExitCode, Stdout: asJSONObject(stdout), Stderr: asJSONObject(stderr)}
+	return contractResult{ExitCode: out.Code, Stdout: asJSONObject(stdout), Stderr: asJSONObject(stderr)}
 }
 
 // expand returns args with every argument that is a placeholder of c.vars

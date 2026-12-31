@@ -15,23 +15,16 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
-// requireGit skips the calling test or benchmark when git is not on PATH:
-// the fixtures that use it are written by git itself.
-//
-// Time: O(d) | Space: O(1), where d is the number of directories on PATH.
-func requireGit(t testing.TB) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-}
-
 // runGit runs git with args in dir, stdin as its input, and returns what it
-// printed on stdout. The system and global configuration are ignored and
-// the author and committer are fixed, so what git writes does not depend on
-// the machine. It fails the test, with git's stderr, when git fails.
+// printed on stdout. The system and global configuration are ignored
+// (testutil.GitEnv) and the author and committer are fixed, so what git
+// writes does not depend on the machine. Every git of the tests of this
+// package starts here, in an environment of its own, so they need no
+// isolation of the process. It fails the test, with git's stderr, when git fails.
 //
 // Time: O(g) | Space: O(o), where g is the work of the git command and o
 // the size of its output.
@@ -40,8 +33,7 @@ func runGit(t testing.TB, dir string, stdin io.Reader, args ...string) []byte {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Stdin = stdin
-	cmd.Env = append(os.Environ(),
-		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+	cmd.Env = append(testutil.GitEnv(),
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
 		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
 	var stderr bytes.Buffer
@@ -97,7 +89,7 @@ func fastImportHistory(t testing.TB, dir string, commits, docs int, from string)
 // Time: O(1) | Space: O(1), plus git init.
 func newRepo(t testing.TB) string {
 	t.Helper()
-	requireGit(t)
+	testutil.RequireGitOnPath(t)
 	dir := t.TempDir()
 	runGit(t, dir, nil, "init", "--quiet", "--bare", "-b", "main", ".")
 	return dir
@@ -766,7 +758,7 @@ func FuzzPackHeader(f *testing.F) {
 			return
 		}
 		if h.typ >= objCommit && h.typ <= objTag {
-			_, _ = pf.inflate(h)
+			_, _ = pf.inflate(new(inflater), h)
 		}
 	})
 }

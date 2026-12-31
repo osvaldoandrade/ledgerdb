@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -15,7 +14,7 @@ import (
 // UniqueViolationCount returns how many duplicate keys are recorded for
 // unique index specs.
 //
-// Errors: "count unique violations: " and the cause.
+// Errors: each names the failed step and wraps the cause.
 // Concurrency: waits for an open transaction of the Store.
 //
 // Time: O(v) | Space: O(1), where v is the number of recorded violations.
@@ -39,13 +38,18 @@ func (s *Store) UniqueViolationCount(ctx context.Context) (int, error) {
 // nothing, which is what a sync of a collection whose specs did not change
 // costs. An incremental scope re-evaluates the keys of scope.DocIDs and the
 // keys already recorded (see duplicateKeysQuery), and with no document it
-// does nothing. An unregistered collection has no keys to refresh.
+// does nothing. An unregistered collection has no keys to refresh. A key
+// seen colliding for the first time is stamped with the time of the Store's
+// clock.
 //
 // Guarantees: after a full refresh, scanned or vouched for, the recorded
 // duplicates are those a scan of every key finds; the transaction books the
-// refresh (settled), so the Store can vouch for the next one.
-// Errors: pruneViolations'; table's; "detect duplicates for index <spec>: "
-// and the cause, indexExpressions' errors among them; replaceViolations'.
+// refresh (settled), so the Store can vouch for the next one, and vouches
+// only for the specs a refresh covered: an incremental one counts for the
+// rows written before it when its specs are those of the full refresh the
+// Store vouches for, and for nothing otherwise.
+// Errors: pruneViolations'; table's; duplicateKeys', wrapped with the spec's
+// name, indexExpressions' errors among them; replaceViolations'.
 // Why detected_at is read here: one refresh stamps every key it finds with
 // one time, and keys that keep colliding keep the time they were first seen.
 //
@@ -63,7 +67,7 @@ func (s *storeTx) RefreshUniqueViolations(ctx context.Context, collection string
 	if scope.Full {
 		unique = fingerprint(specs)
 		if s.vouchedFor(collection, unique, scope.Recorded) {
-			s.settled(collection, true, unique)
+			s.settled(collection, true, specs, unique)
 			return nil
 		}
 		if err := s.pruneViolations(ctx, collection, specs); err != nil {
@@ -73,14 +77,14 @@ func (s *storeTx) RefreshUniqueViolations(ctx context.Context, collection string
 		return nil
 	}
 	if len(specs) == 0 {
-		s.settled(collection, scope.Full, unique)
+		s.settled(collection, scope.Full, specs, unique)
 		return nil
 	}
 	t, ok, err := s.table(ctx, collection)
 	if err != nil || !ok {
 		return err
 	}
-	detectedAt := time.Now().UnixNano()
+	detectedAt := s.store.clock.Now().UnixNano()
 	for _, spec := range specs {
 		found, err := s.duplicateKeys(ctx, collection, t.name, spec, scope)
 		if err != nil {
@@ -90,7 +94,7 @@ func (s *storeTx) RefreshUniqueViolations(ctx context.Context, collection string
 			return err
 		}
 	}
-	s.settled(collection, scope.Full, unique)
+	s.settled(collection, scope.Full, specs, unique)
 	return nil
 }
 
@@ -99,27 +103,53 @@ func (s *storeTx) RefreshUniqueViolations(ctx context.Context, collection string
 // duplicates was asked for, which the Store compares with the next one. No
 // spec renders as "".
 //
-// Why lengths before the texts: a name or a field may hold any byte, so no
-// separator alone tells two lists apart.
-//
 // Time: O(n) | Space: O(n), where n is the length of the names and fields;
-// nothing is allocated without specs.
+// nothing is allocated without specs, and one string otherwise, unless the
+// rendering is longer than the buffer it is built in.
 func fingerprint(specs []domain.IndexSpec) string {
 	if len(specs) == 0 {
 		return ""
 	}
-	var b strings.Builder
+	var buf [256]byte
+	return string(appendFingerprint(buf[:0], specs))
+}
+
+// isFingerprint reports whether unique is fingerprint(specs), without
+// building the string: an incremental refresh, which every transaction of a
+// collection with unique specs runs, compares its specs with those vouched
+// for and allocates nothing for it.
+//
+// Time: O(n) | Space: O(1), where n is the length of the names and fields,
+// unless the rendering is longer than the buffer it is built in.
+func isFingerprint(unique string, specs []domain.IndexSpec) bool {
+	var buf [256]byte
+	return string(appendFingerprint(buf[:0], specs)) == unique
+}
+
+// appendFingerprint appends to dst what fingerprint renders for specs: for
+// each spec the number of its fields, its name and its fields, each text
+// behind its length, and a ';'.
+//
+// Why lengths before the texts: a name or a field may hold any byte, so no
+// separator alone tells two lists apart.
+//
+// Time: O(n) | Space: O(1) amortized, where n is the length of the names
+// and fields.
+func appendFingerprint(dst []byte, specs []domain.IndexSpec) []byte {
 	for _, spec := range specs {
-		b.WriteString(strconv.Itoa(len(spec.Fields)))
-		for _, text := range append([]string{spec.Name}, spec.Fields...) {
-			b.WriteByte(' ')
-			b.WriteString(strconv.Itoa(len(text)))
-			b.WriteByte(':')
-			b.WriteString(text)
+		dst = appendSized(strconv.AppendInt(dst, int64(len(spec.Fields)), 10), spec.Name)
+		for _, field := range spec.Fields {
+			dst = appendSized(dst, field)
 		}
-		b.WriteByte(';')
+		dst = append(dst, ';')
 	}
-	return b.String()
+	return dst
+}
+
+// appendSized appends to dst a blank, the length of text, a colon and text.
+func appendSized(dst []byte, text string) []byte {
+	dst = strconv.AppendInt(append(dst, ' '), int64(len(text)), 10)
+	return append(append(dst, ':'), text...)
 }
 
 // vouchedFor reports whether a full refresh of collection for the unique
@@ -127,39 +157,61 @@ func fingerprint(specs []domain.IndexSpec) string {
 // collection up, rebuilt none of its indexes and wrote none of its rows
 // since the last refresh, the caller names the state it read the sidecar at
 // (recorded), and the Store made the duplicates exact for these specs in a
-// transaction that left that state (Store.vouches).
+// transaction that left that state (vouching.vouches).
 //
 // Why this is safe: the caller's transaction fails unless the sidecar still
 // records that state (SetState), and every transaction of a sync moves or
 // checks the state it finds, so nothing was written since the Store made
 // the duplicates exact, or this transaction is rolled back. What it cannot
-// see: a writer that changes rows and leaves the state as it was, which no
-// sync of this release does but a state sync of several transactions that
-// started from the same state (it keeps the duplicates exact itself) and a
-// tool that edits the file; a new process scans, since the Store of one
-// remembers nothing of another.
-//
-// Time: O(1) | Space: O(1).
+// see is a writer that changes rows and leaves the state as it was. A tool
+// that edits the file is one. The other is a state sync of several
+// transactions in another process, which leaves the state tree it diffs
+// from recorded until its last one, as a sync of this Store that started
+// from the same state does: it re-checks the rows it writes, for the specs
+// it read, so what is recorded stays exact unless the two syncs read
+// different specs. A new process scans, since the Store of one remembers
+// nothing of another.
 func (s *storeTx) vouchedFor(collection, unique string, recorded indexapp.State) bool {
 	t, ok := s.tables[collection]
-	return ok && !t.rebuilt && !t.dirty && recorded != (indexapp.State{}) && s.store.vouches(collection, unique, recorded)
+	return ok && !t.rebuilt && !t.dirty && recorded != (indexapp.State{}) && s.store.vouch.vouches(collection, unique, recorded)
 }
 
-// settled books a refresh of the duplicates of collection in the
-// transaction: its rows are covered again and, after a full one, the
-// recorded duplicates are exact for the unique specs of fingerprint unique.
-// A collection the transaction did not look up is not booked: the Store
-// then vouches for nothing about it.
+// settled books a refresh of the duplicates of collection for specs in the
+// transaction. After a full one the recorded duplicates are exact for the
+// unique specs of fingerprint unique, and every row is covered. An
+// incremental one covers the rows written before it when its specs are the
+// ones vouched for: those of the full refresh of this transaction, or, in a
+// transaction without one, those the Store vouches for. After an
+// incremental refresh for other specs the rows stay uncovered, whatever is
+// refreshed after, until a full refresh. A collection the transaction did
+// not look up is not booked: the Store then vouches for nothing about it.
 //
-// Time: O(1) | Space: O(1).
-func (s *storeTx) settled(collection string, full bool, unique string) {
+// Concurrency: takes the lock of the Store's vouching, once, for an
+// incremental refresh in a transaction without a full one, which has to ask
+// the Store what it vouches for; no other refresh takes a lock.
+// Why other specs leave the rows uncovered for good: the documents of that
+// refresh are not named again, so no later incremental refresh re-checks
+// them for the specs vouched for, and a spec of the same name with other
+// fields has replaced what was recorded under that name.
+//
+// Time: O(n) | Space: O(1), where n is the length of the names and fields
+// of specs, compared for an incremental refresh only.
+func (s *storeTx) settled(collection string, full bool, specs []domain.IndexSpec, unique string) {
 	t, ok := s.tables[collection]
 	if !ok {
 		return
 	}
-	t.dirty = false
-	if full {
-		t.exact, t.unique = true, unique
+	vouched, held := t.unique, t.exact
+	if !full && !held && !t.partial {
+		vouched, held = s.store.vouch.specs(collection)
+	}
+	switch {
+	case full:
+		t.exact, t.unique, t.dirty, t.partial = true, unique, false, false
+	case t.partial || held && !isFingerprint(vouched, specs):
+		t.partial, t.dirty = true, true
+	default:
+		t.dirty = false
 	}
 	s.tables[collection] = t
 }
@@ -167,7 +219,7 @@ func (s *storeTx) settled(collection string, full bool, unique string) {
 // pruneViolations drops the violations of index names that are no longer
 // unique specs of the collection.
 //
-// Errors: "prune unique violations: " and the cause.
+// Errors: each names the failed step and wraps the cause.
 //
 // Time: O(s + q·log t) | Space: O(s), where s is the number of specs, q the
 // number of violations of the collection and t the rows of the violations
@@ -233,9 +285,15 @@ func (s *storeTx) duplicateKeys(ctx context.Context, collection, tableName strin
 // A full scan groups the expression index (SQLite reads index entries, not
 // payloads) and then lists the non-deleted documents of each colliding key.
 // An incremental check only looks at the current keys of the given documents
-// plus the keys already recorded as violations: a key can only start or stop
-// colliding when one of its documents changes, so this keeps the recorded set
-// exact at O(changed documents) cost.
+// plus every key already recorded as a violation of the spec: a key can
+// only start or stop colliding when one of its documents changes, so this
+// keeps the recorded set exact, at the cost of the changed documents and of
+// the violations recorded, each an index probe, not of the table.
+// Why every recorded key and not only those of the changed documents: a key
+// that stopped colliding is found by evaluating it again, and the file does
+// not say which recorded key a document had before it changed; nor may
+// replaceViolations keep a row it was not given, since the rendering of a
+// key that still collides changes when a document joins it.
 //
 // Keys are grouped by their SQL values (UNIQUE semantics: 1 and 1.0 collide)
 // but key_json is rendered from the literal JSON text of the payload (->),
@@ -305,8 +363,7 @@ func duplicateKeysQuery(collection, tableName string, spec domain.IndexSpec, sco
 // keeping the stamp of a key already recorded, then deletes the keys not
 // found.
 //
-// Errors: "record unique violation: " and "clear resolved unique
-// violations: " with the cause.
+// Errors: each names the failed step and wraps the cause.
 //
 // Time: O((v + w)·log t) | Space: O(v), where v is the number of keys found,
 // w the number recorded before and t the rows of the violations table.

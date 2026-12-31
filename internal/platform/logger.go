@@ -34,7 +34,8 @@ const (
 // CLI through a method, and a method that named *slog.Logger would make the
 // linker keep every exported method of that type in every binary.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(n) | Space: O(n), where n is len(levelValue) + len(formatValue)
+// (see ParseLogLevel and ParseLogFormat).
 func NewLogHandler(levelValue, formatValue string, out io.Writer) (slog.Handler, error) {
 	level, err := ParseLogLevel(levelValue)
 	if err != nil {
@@ -71,7 +72,7 @@ func NewLogHandler(levelValue, formatValue string, out io.Writer) (slog.Handler,
 // hands it (RootOptions.logging of internal/cli), so no code of the module
 // calls this function but its tests, which pin that effect here.
 //
-// Time: O(1) | Space: O(1).
+// Time: see NewLogHandler.
 func ConfigureLogger(levelValue, formatValue string, out io.Writer) (*slog.Logger, error) {
 	handler, err := NewLogHandler(levelValue, formatValue, out)
 	if err != nil {
@@ -86,8 +87,8 @@ func ConfigureLogger(levelValue, formatValue string, out io.Writer) (*slog.Logge
 // (or warning) and error, in any case and with surrounding white space;
 // blank means info.
 //
-// Errors: `invalid log level "<value>"`, quoting value trimmed and in lower
-// case, together with the level info.
+// Errors: an error that quotes any other value, trimmed and in lower case,
+// together with the level info.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(value).
@@ -110,8 +111,8 @@ func ParseLogLevel(value string) (slog.Level, error) {
 // ParseLogFormat returns the format value names: text or json, in any case
 // and with surrounding white space; blank means text.
 //
-// Errors: `invalid log format "<value>"`, quoting value trimmed and in lower
-// case, together with the format text.
+// Errors: an error that quotes any other value, trimmed and in lower case,
+// together with the format text.
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(value).

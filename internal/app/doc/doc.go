@@ -24,18 +24,18 @@
 //
 // The package does no I/O itself. The repository is reached through the
 // stores of ports.go and the optional schema validator of schema.go; the
-// codecs (canonical JSON, TxV3, JSON Patch, SHA-256), the clock and the id
-// generator through a chain.Codecs. The composition roots fill them with
-// the adapters of internal/infra, tests with fakes. Every constructor takes,
-// in this order, the repository the service is bound to, its Ports, the
-// codecs, the stream layout, the history mode of a write and the Options of
-// a write that validates. A service is bound to one repository: its
+// codecs (canonical JSON, TxV3, JSON Patch), the clock and the id generator
+// are ports too, and a transaction is named by domain.TxHash. The
+// composition roots fill them with the adapters of internal/infra, tests
+// with fakes. Every constructor takes, in this order, the repository the
+// service is bound to, the ports its service calls (GetPorts to
+// RevertPorts), the stream layout, the history mode of a write and the
+// Options of a write that validates. A service is bound to one repository: its
 // constructor takes the path the driver resolved once, its stores are bound
 // to the same repository, and no method or port takes a repository path.
 //
 // Errors: the sentinels of errors.go and cursor.go, and those of the domain
-// that errors.go lists, can be matched with errors.Is. The CLI prints their
-// texts and maps them to exit codes, and the SDK re-exports some of them, so
+// that errors.go lists; errors.go says how the use cases return them and why
 // their texts never change.
 //
 // Concurrency: a service is complete once its constructor returns and only

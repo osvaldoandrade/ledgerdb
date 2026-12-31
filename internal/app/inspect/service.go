@@ -14,24 +14,23 @@ import (
 //
 // Invariants: built by NewService; it holds the repository path it is bound
 // to, which the driver resolved, its reader, bound to the same repository,
-// and the decoder and hasher of its codecs; nothing else.
+// and its decoder; nothing else.
 // Concurrency: safe for concurrent use when its ports are; it adds no lock.
 type Service struct {
 	repoPath string
 	reader   BlobReader
 	decoder  chain.Decoder
-	hasher   chain.Hasher
 }
 
 // NewService returns a Service bound to the repository at repoPath, over
-// reader and the codecs (decoder, hasher).
+// reader and decoder.
 //
-// Requires: reader, codecs.Decoder and codecs.Hasher are not nil; they are
-// not checked here, so a nil port panics at the first call that needs it.
-// reader is bound to the repository at repoPath.
+// Requires: reader and decoder are not nil; they are not checked here, so a
+// nil port panics at the first call that needs it. reader is bound to the
+// repository at repoPath.
 // Concurrency: safe from any goroutine.
-func NewService(repoPath string, reader BlobReader, codecs chain.Codecs) *Service {
-	return &Service{repoPath: repoPath, reader: reader, decoder: codecs.Decoder, hasher: codecs.Hasher}
+func NewService(repoPath string, reader BlobReader, decoder chain.Decoder) *Service {
+	return &Service{repoPath: repoPath, reader: reader, decoder: decoder}
 }
 
 // InspectBlob reads the blob objectHash names in the repository the service
@@ -45,8 +44,8 @@ func NewService(repoPath string, reader BlobReader, codecs chain.Codecs) *Servic
 // abbreviated and SHA-256 ids are refused.
 // Errors: ErrHashRequired, ErrInvalidHash, then domain.ErrRepoPathRequired
 // for a blank bound path; the reader's error unchanged (ErrBlobNotFound
-// keeps its identity); a decoder error wrapped as "decode tx: <cause>". The
-// result is the zero value with any error.
+// keeps its identity); the decoder's error, wrapped, which names the failed
+// step. The result is the zero value with any error.
 // Concurrency: as safe as the ports; it keeps no state.
 //
 // Time: O(b) | Space: O(b), where b is the size of the blob.
@@ -69,5 +68,5 @@ func (s *Service) InspectBlob(ctx context.Context, objectHash string) (BlobResul
 	if err != nil {
 		return BlobResult{}, fmt.Errorf("decode tx: %w", err)
 	}
-	return BlobResult{ObjectHash: objectHash, TxHash: s.hasher.SumHex(data), Tx: tx}, nil
+	return BlobResult{ObjectHash: objectHash, TxHash: domain.TxHash(data), Tx: tx}, nil
 }

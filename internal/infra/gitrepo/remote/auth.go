@@ -64,12 +64,11 @@ var tokenSources = [...]struct {
 // Guarantees: the token is sent as the environment holds it, blanks
 // included; only the test for a blank one trims it. The user name is
 // trimmed.
-// Errors: "parse remote URL: ..." wrapping go-git's error for a URL it
-// cannot read.
+// Errors: go-git's error, wrapped, for a URL it cannot read.
 // Concurrency: reads the environment only; safe from any goroutine.
-// Why the scope: these tokens used to go to whatever host origin named, in
-// clear text over http://, so a remote that was mistyped, or changed by
-// someone else, received the GitHub token of the CI job.
+// Why the scope: a token sent to whatever host origin names, in clear text
+// over http://, reaches a remote that was mistyped, or changed by someone
+// else, which then holds the GitHub token of the CI job.
 //
 // Time: O(n) | Space: O(n), where n is the length of the URL.
 func AuthForURL(rawURL string) (transport.AuthMethod, error) {

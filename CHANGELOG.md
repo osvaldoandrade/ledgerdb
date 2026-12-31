@@ -7,6 +7,165 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+### Security
+
+- **Tokens go only where they belong** (#171). No token is sent over plain
+  `http://`, except to a loopback address. `GITHUB_TOKEN` and `GH_TOKEN` go
+  only to GitHub hosts (github.com and its subdomains, `*.ghe.com`, the host
+  of `GITHUB_SERVER_URL` and `GH_HOST`); they were sent to any HTTPS remote.
+  `LEDGERDB_GIT_TOKEN` still serves any HTTPS host.
+- **An exported `GIT_DIR` no longer redirects LedgerDB's git commands**
+  (#171). With `GIT_DIR` or one of its kin in the environment, bundle,
+  restore, gc, truncate and signed commits acted on that other repository,
+  or failed.
+- **`query explain` runs one statement, and cannot write.** A query with a
+  second statement was answered with `explain takes one statement` after
+  SQLite had run what followed the first: `SELECT 1; PRAGMA query_only = 0;
+  DELETE FROM t` emptied the table, and an `ATTACH` created a file. Such a
+  query is now refused before the sidecar is opened.
+- **A restore refuses a sparse archive entry**: an archive of 2.5 kB could
+  expand to 1 TiB of zeros.
+
+### Fixed (data safety)
+
+- **Two index syncs that overlap apply each commit once** (#171). The state
+  a sync started from is a precondition of its SQLite transaction; the sync
+  that loses starts again, and after four lost passes fails with `index
+  state changed by another sync` (exit 4, retryable). An interrupted state
+  sync no longer makes a later history sync apply a commit twice.
+- **Collections whose names differ only in letter case have their own
+  tables** (#170, #171). SQLite compares table names without case, so
+  `Users` shared the table of `users` and each read the other's rows. A new
+  collection whose table name would collide gets `collection_<name>_<8
+  hex>`, recorded in `collection_registry`; every existing sidecar keeps its
+  tables. The SDK's `GetIndexed` and `ReadDoc` read the table the registry
+  names.
+- **A collection named as git's own directory is refused** (#171, #173):
+  `.git`, `.GIT`, `git~1` and their kin. A put into one succeeded, could
+  never be read back and broke `integrity verify` and `stats` for the whole
+  repository. Fetch and sync refuse an origin that holds one.
+- **A document write whose sync failed is not retried into a duplicate**
+  (#173). The CLI reported the failed sync as retryable although the write
+  was committed, and a client that retried wrote twice. The error now says
+  `retryable: false` and carries `committed`, `commit` and `tx_id` in its
+  details; the SDK returns the write's result with the error.
+- **Sync** (#171, #173): a torn `main` is refused instead of being replaced
+  by origin's tip; in amend mode a document only origin changed is no longer
+  a conflict, and `ours` no longer overwrites it; an `ours` resolution keeps
+  the schema version; a collection named `DOC_*` is no longer taken for one
+  stream; a signed replay keeps the original author and date; the backoff is
+  capped at 6.4 s.
+- **`sync --on-conflict ours` stops when it cannot read origin's version of
+  a document.** It wrote its resolution anyway, without knowing what it
+  replaced.
+- **`clone` refuses an origin whose `main` holds a collection named as git's
+  own directory**, with the error of a fetch, and leaves nothing at its
+  path.
+- **`sync` refuses a `--durability` that does not exist** (exit 2). A replay
+  flushed as under `full` and the flag was ignored.
+- **A restore never deletes what appeared at its target** (#173). It builds
+  next to the target, verifies there and publishes with one rename: a failed
+  restore leaves nothing at the target, and something that comes to be there
+  meanwhile is refused. On Windows the publish uses a move that refuses an
+  existing destination; a plain rename replaced a file there.
+- **A backup is consistent with itself** (#173). It copies `db.yaml`,
+  `collections/` and `migrations/` once, before the bundle, and archives
+  those copies: `db.yaml` could name a migration the archive lacked.
+- **`db.yaml`, `schema.json` and `indexes.json` are replaced, not rewritten
+  in place**, and flushed as the durability level says (#171, #173): file
+  and directory under `full`, written out under `ordered`, nothing under
+  `relaxed`. A crash could leave one half written.
+- **A flush that fails after `main` moved is reported** (#171): `update main
+  ref: write committed, durability unknown: …`. It was dropped.
+- **A stale ref lock is taken over by one writer at a time** (#171); a
+  writer whose lock was taken over fails with a retryable error.
+- **A truncate is bound to the commit its plan was computed on** (#173): it
+  is refused when `main` moved since, and its plan commit is flushed before
+  its branch.
+- **Go SDK** (#171, #173): `Close` leaves no watch behind and waits for the
+  compaction of its own repository only; several clients writing while one
+  closes no longer panic; racing `OpenIndex` calls keep one handle;
+  `QueryPaginated` pages a query that ends in a `--` comment, refuses a
+  limit above `MaxInt32` instead of panicking, and takes memory for its
+  rows, not for its limit; a client stays on the repository `New` resolved
+  when the program changes directory; an index sync builds the declared
+  indexes and counts violations as the CLI's does.
+- **A write never replaces a transaction file.** Two writes of the same
+  operation to one document within one nanosecond of the clock (a coarse
+  clock, as on Windows, or one that stepped back) left one file and a chain
+  that named a missing parent. A put, a patch, a delete and a revert now
+  stamp one nanosecond after the head they read, and the store refuses any
+  write that would still replace a file, a sync resolution among them, with
+  the retryable `stream head changed` (exit 4).
+- **A write that was committed while its last flush failed returns its
+  result.** The CLI prints the result and exits 1 with `retryable: false`
+  and `committed`, `commit` and `tx_id` in the details; the SDK returns the
+  result with the error. The CLI printed nothing, and a client that retried
+  wrote twice.
+- **A writer that stalled while it held the ref lock no longer renames
+  another writer's lock over `main`**: the ownership of the lock is checked
+  at the rename, and the stalled writer fails with `ref lock was taken over
+  as stale`.
+- **What a stream's `HEAD` file holds never leads a read out of the
+  stream.** A damaged `HEAD` that held a path was followed, also into
+  another document: the read returned that document's transaction. A `HEAD`
+  is now followed only when it holds `tx/<file name>`; otherwise the
+  document reads as not found and `integrity verify` reports the stream's
+  head as unreadable.
+- **Sync**: a directory flush that fails before `main` moves fails the
+  operation (`sync object directory: …`, `sync pack directory: …`) instead
+  of being dropped; a sync refused for conflicts writes no object and names
+  the conflicts ref of the earlier attempt instead of making one per
+  attempt; in amend mode the base of a sync is the commit `main` was built
+  on, where `--on-conflict ours` could publish a stale document after an
+  earlier fetch or refused sync had moved the tracking ref; two processes
+  that fetch into one repository take turns (not on Windows), where a pack
+  index written by one and read half-made by the other broke every later
+  fetch; a push through the system git is refused when origin moved
+  elsewhere, as the built-in push already was.
+- **A pack compaction verifies what it copies**: the index against its
+  checksum, each entry against the end of its pack, each object against its
+  id. A panic inside a compaction is reported as a warning instead of
+  ending the process.
+- **A backup holds what its `db.yaml` names**: each directory is read
+  before the next is listed, `db.yaml` first, and a file that shrank or grew
+  while it was archived fails the backup (`archive <name>: source shrank
+  while being archived (n of m bytes)`).
+- **`migrate apply` reads `db.yaml` again before each write.** It wrote back
+  the copy it read at start, losing what another command had changed
+  meanwhile; a migration another `migrate apply` recorded is skipped.
+- **`truncate`**: a truncate that fails removes the safety branch it made;
+  a threshold outside the years a nanosecond timestamp holds (1678 to 2262)
+  is refused with exit 2, where `3000-01-01` was read as a date in 1830 and
+  planned on.
+- **A failed `init` can be run again**: it removes the `HEAD` it wrote.
+- **`maintenance gc` and `maintenance run` keep the repository locked while
+  their git runs, also when `ledgerdb` is killed** (not on Windows). The
+  lock ended with the process, and a writer could run beside a `git gc`
+  that was still pruning.
+- **An index sync that loses a race while it patches a row is retried**, or
+  ends with `index state changed by another sync`; it failed with a missing
+  document.
+- **Go SDK**: an index in history mode is rebuilt after the client's own
+  sync replayed local commits. It failed for good with `last indexed commit
+  not found in repo`.
+- **Windows**: a reader of `db.yaml`, `schema.json` or `indexes.json` no
+  longer fails the write that replaces the file.
+- **Go SDK: a `RepoPath` with blanks around it opens the repository in its
+  own format.** `db.yaml` was read through the path as given, was not
+  found, and a repository without documents was opened as sharded and
+  append whatever its `db.yaml` said, and written into.
+- **`collection apply --indexes` refuses a JSON object** (`decode indexes:
+  expected a JSON array, got an object`). It was cut at its commas and
+  written as indexes that named nothing.
+- **`maintenance run` fails when its sidecar step fails.** A step that
+  reported itself skipped together with an error was recorded as skipped,
+  and the error was dropped.
+- **`index sync` and `index watch` report a sidecar that does not close**
+  (exit 1; `index sync` prints no result then). They exited 0.
+- **`schema scaffold --force` replaces its file as a whole**: a crash, or a
+  reader at the wrong moment, found a file cut short.
+
 ### Fixed
 
 - **The npm package can be published again** (#162). Since v0.3.1 the
@@ -37,6 +196,88 @@ is called out under **Storage contract**.
 - The error for a path that is not a repository says `open git repo:` once.
   Reads and writes said it twice (#164).
 
+- **`integrity verify`** reports a stream filed under another document's
+  name, or mixing two documents, with the new issue code `stream_mismatch`,
+  and a panic of one of its workers ends the command with an error instead
+  of killing the process (#171).
+- **`doctor`** returns the error of a cancelled context instead of grading
+  it as damage, and advises `repair manifest` only for an ambiguous format
+  (#171).
+- **`serve` and `repl` apply their global flags to every request and
+  line** (#173). `--sign-key`, `--sync=false`, `--durability`, `--json` and
+  the log flags given to the process were dropped, all but `--repo`: a
+  `--durability <typo> serve` accepted writes, and `--json serve` answered a
+  request without `--json` in text. A request or line that sets a flag
+  itself still wins.
+- **`doc put` and `doc patch` read `--file -` from standard input** (#173),
+  which inside `serve` is the `"stdin"` of the request, as the advice of
+  `serve` already said. It failed with `open -: no such file or directory`.
+- **A dry run exchanges nothing with origin** (#173): `migrate apply
+  --dry-run` and `maintenance snapshot --dry-run` fetched and synced.
+- **`serve`** (#173): a request line is limited to 2 GiB and a longer one is
+  answered with a validation error, where the process grew without bound;
+  after a failed write-through of `--index-db`, requests that changed
+  nothing repeat the failure until a backoff ends (1 s, doubling, at most 1
+  minute) instead of running the failing sync again, and a write retries at
+  once; library log records written during a request go to the standard
+  error of `serve`, not into that response.
+- **`index watch`** (#173): with `--audit-log -` results and audit records
+  no longer interleave on standard output; the error of closing the audit
+  log is printed; a failure of the metrics server is reported from the watch
+  loop. A flush of the audit log that fails while the watch runs is printed
+  (`audit log error: …`), once per distinct failure; only the error of
+  closing it was. A collection name that is not valid UTF-8 no longer
+  panics the metrics observer and ends the watch (#166).
+- **A usage mistake is reported before anything is fetched**: the
+  `--threshold` and `--max` of `maintenance snapshot`, and the collection
+  name and schema file of `collection apply`, were checked only after the
+  automatic sync with origin.
+- **`schema scaffold`** no longer writes through a dangling symbolic link
+  (#173).
+- **A pack compaction that fails is reported**, once, as a warning on
+  standard error (the default `slog` logger for the Go SDK), and the packs
+  that failed are not merged again while they are unchanged (#173). It
+  failed silently on every write.
+- **`init`, `collection apply` and `migrate apply` refuse a `--durability`
+  that does not exist** (#173), as a document write does. They ignored it.
+- **The audit log keeps writing after a write that failed** (#166): it
+  loses the batch that write held, not every later record.
+- **`diff --limit` lists the same documents on every run**: those with the
+  smallest ids of each kind. It listed an arbitrary subset.
+- **A read that waits for another operation on the same repository, in one
+  process, ends with its context** (Go SDK, `serve`). It waited without
+  end.
+- **Reads go on while `maintenance gc` or `maintenance run` runs git, and
+  between two documents of an integrity scan**, in the same process (Go
+  SDK, `serve`; not on Windows). They waited for the whole run.
+- **A process that works on many repositories closes the ones it has not
+  used for a minute**, once it holds more than 64. It kept every repository
+  it had ever opened.
+- **`clone`** reports the error of removing what a failed clone left
+  (`… (remove failed clone: …)`).
+- A git command that writes without end no longer fills the memory of the
+  process: 1 MiB of each of its streams is kept.
+- **`serve`**: told to stop with requests already sent, it answers the one
+  in flight and no other (it answered more about half the time); a panic of
+  its idle maintenance is logged and `serve` goes on, where the process
+  died; the write-through of `--index-db` follows a mutating command
+  however it ended, since a write can be committed and still exit 1; a
+  request that names the standard output of the process (`/dev/stdout`,
+  `/dev/fd/1`, `CONOUT$`) is refused like one that names its standard
+  input, where its output landed between two responses.
+- **A panic inside a command is reported as an internal error** (exit 1,
+  as JSON with `--json`, the stack in a log line). The Go runtime printed
+  its trace and exited 2, the code of a mistake of the caller.
+- **`index watch`** ends at once on a second SIGINT or SIGTERM; it ignored
+  every signal after the first while it wound down.
+- **Go SDK**: a client made before its repository exists reads the
+  repository's format the first time an operation finds one, and is held
+  to its configured format as `New` holds it (it kept the defaults for
+  life); a sidecar read that a concurrent `Close` overtakes returns
+  `ErrIndexNotOpen`, not the driver's `sql: database is closed`; the pack
+  files a process keeps open are closed a minute after its last client
+  closed.
+
 ### Added
 
 - **TypeScript SDK: log entries have `timestamp_ns`** (#165). A
@@ -55,12 +296,117 @@ is called out under **Storage contract**.
 - `scripts/npm-publish.sh` holds the publish logic, and CI tests it against
   a fake npm (`scripts/npm-publish.test.js`).
 
+### Changed
+
+- **The CLI starts faster and uses less memory** (#166). The binary links
+  no Prometheus package: `version` and `doc get` take about 0.45 ms less and
+  a process peaks 1 MiB lower. `/metrics` answers byte for byte as before.
+- **`init`, `collection apply` and `migrate apply` cost one device flush
+  under `full`** (#173), the price of the durability fix above: on macOS
+  `init` +9.9 ms, a `collection apply` that changes its files +8.3 ms,
+  `migrate apply` of two migrations +33.7 ms; +1.2 to +5.2 ms under
+  `ordered`; nothing under `relaxed` or for an apply that changes nothing.
+  `truncate --yes` costs about 7 ms more.
+- **Reads and writes do less work** (#173): Go SDK document reads on a
+  quiet repository are 18% to 60% faster, document writes allocate 10% to
+  20% less, and a state sync of 4,000 documents in batches takes 22 ms
+  instead of 64 ms.
+- **A sync replay flushes what a document write flushes at the same
+  durability level** (#173). It flushed every object and the ref to the
+  device at every level. Under `full` the guarantee is the same with fewer
+  flushes; under `ordered` and `relaxed` a replay is now as durable as any
+  other write there. A sync that replays 10 commits takes 168 ms instead of
+  1,317 ms.
+- A write that finds `main` locked waits for the lock to go instead of
+  sleeping a random time: same attempts, same total wait (#173).
+- **Reading a document decodes the one entry it needs of each directory**,
+  not every entry: in a flat collection a Go SDK read takes 161 µs instead
+  of 322 µs and allocates 19 KiB instead of 306 KiB; in a sharded one,
+  21 µs instead of 76 µs; a `doc get` through `serve`, 301 µs instead of
+  405 µs.
+- **A write repeats less work**: under `relaxed` a put allocates 191 KiB
+  instead of 556 KiB, and the put that merges packs 0.6 MiB instead of
+  6.9 MiB, in 5.5 ms instead of 6.6 ms.
+- **A sync that replays many commits into one directory** searches its
+  trees through an index: the lookups of a replay of 20,000 documents take
+  11 ms where they took 849 ms.
+- **The date of a commit is the timestamp of its transaction.** It was the
+  wall clock at the moment of the commit.
+- No regular expression is compiled when the CLI starts: about 150
+  allocations less per process.
+- `migrate apply` reads `db.yaml` once more per migration it records, 15 to
+  20 µs each.
+- **`serve --index-db` keeps its sidecar open** instead of opening and
+  closing it around every write: a put with its write-through takes 2.4 ms
+  instead of 3.6 ms. The sidecar is closed when a sync fails and when
+  `serve` ends, and opened again when its file is removed or replaced.
+  Until the next checkpoint a power loss can cost the sidecar more of its
+  last transactions than before; it stays consistent, and the next sync
+  brings it to `main`, as for `index watch`. On Windows the file cannot be
+  removed while `serve` holds it.
+- **A put no longer fails when the clock has not passed the last write of
+  its document**: it is stamped one nanosecond later, as the other writes
+  are.
+
 ### Storage contract
 
 - Two more mistakes of the caller exit 2 with kind `validation` instead of 1
   (`internal`): SQL that `query explain` cannot run, whose message now
   starts with `invalid SQL: `, and a `maintenance gc --prune` value that is
   not a date (#164).
+- New sidecar tables may be named `collection_<name>_<8 hex>` (#170): only
+  for a new collection whose plain table name would collide, ignoring case,
+  with an existing table or registry entry. `collection_registry` gives the
+  table of every collection; existing sidecars are unchanged.
+- `integrity verify` has a new issue code, `stream_mismatch` (#171).
+- The error of a document write whose sync failed after the commit has
+  `retryable: false` and `details` with `committed`, `commit` and `tx_id`
+  (#173). Exit code, kind and message are unchanged.
+- Exit codes that changed (#171, #173): an index sync that keeps losing to
+  another sync exits 4 (`conflict`, retryable); `integrity verify --since`
+  with a base that exists and cannot be read exits 1 with the cause, where
+  it exited 2 and said the base was missing; a restore whose archive is
+  invalid and whose target cannot be written exits 1, where it exited 2;
+  `init`, `collection apply` and `migrate apply` with an unknown
+  `--durability` exit 2, where they succeeded.
+- Three error messages of `restore` name its staging directory, next to the
+  target, where they named the target (#173).
+- `GITHUB_TOKEN` and `GH_TOKEN` authenticate GitHub hosts only (#171); set
+  `LEDGERDB_GIT_TOKEN` for any other HTTPS remote.
+- In amend mode a repository can hold a new file in its git directory,
+  `ledgerdb-built-on` (41 bytes): the commit `main` was built on, written
+  when a fetch cannot fast-forward or a sync fails, removed when `main`
+  moves. Older releases ignore it.
+- The committer date of a commit equals its transaction's timestamp.
+- A write committed with unknown durability exits 1 with kind `internal`,
+  `retryable: false` and `details` holding `committed`, `commit` and
+  `tx_id`, and prints its result. Where the same error also matched a
+  retryable failure it exited 4.
+- `query explain` with anything after its first statement exits 2 with
+  `explain takes one statement`, also where the second statement was a
+  syntax error (SQLite's message, exit 2) or a write (`attempt to write a
+  readonly database`, exit 1).
+- A `truncate` threshold outside 1678 to 2262 exits 2.
+- A backup archive with a sparse entry is refused: `invalid backup archive:
+  entry … is not a regular file (type sparse)`.
+- New error texts for failures that had none or were dropped: `sync object
+  directory: …`, `sync pack directory: …`, `archive <name>: source shrank
+  while being archived (…)` and `… source grew while being archived`,
+  `stream tx missing: HEAD of <dir> names "<content>", which is no file of
+  its tx directory`, `compaction panicked: …`, and the pack errors now say
+  what failed (`list packs: `, `lock compaction: `, `read pack <name>: `,
+  `pack object <id>: `, `write pack file: `).
+- A sync that is refused again names the conflicts ref of the earlier
+  attempt.
+- A command that panics exits 1 (`internal`), where the runtime exited 2.
+- A `serve` response to a mutating command that exited non-zero carries
+  `index_sync` when `--index-db` is set.
+- New error texts: `decode indexes: expected a JSON array, got an object`
+  (exit 1, as the other errors of `--indexes`); `invalid request: <name>
+  would write to the serve protocol stream; name a file` (exit 2).
+- `schema scaffold --force` needs a writable directory (it renames a new
+  file into place), and another hard link to the old file keeps the old
+  content.
 
 ## v0.3.2 — 2026-12-25
 

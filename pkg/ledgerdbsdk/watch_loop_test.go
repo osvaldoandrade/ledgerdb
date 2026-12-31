@@ -11,6 +11,7 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // watchLoopConfig is what a test gives the loop of a watch: its schedule,
@@ -77,8 +78,9 @@ func (f *scriptedWatchSync) count() int {
 // startScriptedWatchLoop runs the loop of a watch (watchState.run) with cfg
 // and sync on a goroutine of its own, as StartIndexWatch does, and returns
 // the watch's state and the cancel of its context. When the test ends the
-// loop is canceled and its end awaited, so it never outlives the test; a
-// test may cancel it earlier and wait on done itself.
+// loop is canceled and its end awaited (watchReceive, so a loop that does
+// not end fails the test), so it never outlives the test; a test may cancel
+// it earlier and wait on done itself.
 func startScriptedWatchLoop(t *testing.T, cfg watchLoopConfig, sync func(context.Context) (indexapp.SyncResult, error)) (*watchState, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -86,7 +88,7 @@ func startScriptedWatchLoop(t *testing.T, cfg watchLoopConfig, sync func(context
 	go w.run(ctx, cfg.loop(sync), cfg.emit, cfg.onlyChanges)
 	t.Cleanup(func() {
 		cancel()
-		<-w.done
+		watchReceive(t, "the end of the watch loop", w.done)
 	})
 	return w, cancel
 }
@@ -134,20 +136,14 @@ func TestWatchLoopNeverBlocksOnUnreadErrors(t *testing.T) {
 	fake := &scriptedWatchSync{results: failures}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, maxBackoff: time.Microsecond}, fake.sync)
 
-	deadline := time.Now().Add(watchTestTimeout)
-	for fake.count() < 20 {
-		if time.Now().After(deadline) {
-			t.Fatalf("loop stalled after %d syncs with unread errors", fake.count())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "twenty syncs of a loop whose errors nobody reads", func() bool { return fake.count() >= 20 })
 	cancel()
 	if err := watchReturnsWithin(t, "loop shutdown", func() error { <-w.done; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := <-w.errs; ok {
+	if _, ok := watchReceive(t, "a pending error, or the end of the errors", w.errs); ok {
 		// One pending error may remain buffered; the channel must still close.
-		if _, ok := <-w.errs; ok {
+		if _, ok := watchReceive(t, "the end of the errors", w.errs); ok {
 			t.Fatal("expected at most one pending error")
 		}
 	}
@@ -161,23 +157,17 @@ func TestWatchLoopCoalescesUnreadResults(t *testing.T) {
 	fake := &scriptedWatchSync{changed: true}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, emit: true}, fake.sync)
 
-	deadline := time.Now().Add(watchTestTimeout)
-	for fake.count() < 10 {
-		if time.Now().After(deadline) {
-			t.Fatalf("loop stalled after %d syncs with unread results", fake.count())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "ten syncs of a loop whose results nobody reads", func() bool { return fake.count() >= 10 })
 	cancel()
-	<-w.done
-	merged, ok := <-w.results
+	watchReceive(t, "the end of the loop", w.done)
+	merged, ok := watchReceive(t, "the pending merged result", w.results)
 	if !ok {
 		t.Fatal("expected a pending merged result")
 	}
 	if merged.Commits < 2 || merged.TxsApplied != 2*merged.Commits || merged.LastCommit != "c" || merged.Collections != 1 {
 		t.Fatalf("expected results merged across syncs, got %+v", merged)
 	}
-	if _, ok := <-w.results; ok {
+	if _, ok := watchReceive(t, "the end of the results", w.results); ok {
 		t.Fatal("expected exactly one pending result")
 	}
 }
@@ -187,16 +177,10 @@ func TestWatchLoopCoalescesUnreadResults(t *testing.T) {
 func TestWatchLoopOnlyChangesSkipsEmptySyncs(t *testing.T) {
 	fake := &scriptedWatchSync{}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Microsecond, emit: true, onlyChanges: true}, fake.sync)
-	deadline := time.Now().Add(watchTestTimeout)
-	for fake.count() < 5 {
-		if time.Now().After(deadline) {
-			t.Fatal("loop stalled")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "five syncs of the loop", func() bool { return fake.count() >= 5 })
 	cancel()
-	<-w.done
-	if result, ok := <-w.results; ok {
+	watchReceive(t, "the end of the loop", w.done)
+	if result, ok := watchReceive(t, "the end of the results", w.results); ok {
 		t.Fatalf("expected no result for syncs without changes, got %+v", result)
 	}
 }
@@ -217,12 +201,10 @@ func TestWatchLoopDoesNotReportCancellation(t *testing.T) {
 		}
 	}
 	w, cancel := startScriptedWatchLoop(t, watchLoopConfig{interval: time.Millisecond}, blocking)
-	for !started.Load() {
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "the first sync of the loop", started.Load)
 	cancel()
-	<-w.done
-	if err, ok := <-w.errs; ok {
+	watchReceive(t, "the end of the loop", w.done)
+	if err, ok := watchReceive(t, "the end of the errors", w.errs); ok {
 		t.Fatalf("expected no reported error, got %v", err)
 	}
 	close(release)

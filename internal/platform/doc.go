@@ -6,7 +6,9 @@
 // commands; and the file primitives the adapters that write files share
 // (atomicfile.go): WriteFileAtomic and OverwriteFilesAtomic, which replace a
 // file, or several, by rename, SyncDir, and Persist, which says at which
-// moments such a write flushes.
+// moments such a write flushes; and the retry of a file operation that
+// Windows refuses while another handle holds the file (sharing.go:
+// RetrySharing and the helpers over it).
 //
 // Invariants: the package keeps no state of its own. Its one effect on the
 // process is ConfigureLogger's: the logger it builds becomes log/slog's
@@ -20,6 +22,14 @@
 // replaces process-wide defaults, so it belongs at start-up, before the
 // goroutines that log. The file primitives share no state; two writers of
 // one file are serialized by their callers.
+//
+// Contexts: the file primitives take none, and that is the one exemption
+// from the rule that I/O takes a context. Each is a bounded number of
+// system calls on one small file or one directory, and the retry of a
+// sharing violation sleeps 631 ms at most, on Windows only: there is no
+// point in the middle of one at which stopping would leave less behind than
+// finishing. A caller that must stop consults its context between two of
+// them.
 //
 // Why apart from internal/infra: what is here belongs to no adapter of one
 // port. The composition roots hand the clock and the logger to whoever asks

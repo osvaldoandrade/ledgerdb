@@ -3,13 +3,9 @@
 // (pkg/ledgerdbsdk). Each wires a use case the same way only because both
 // build it here.
 //
-// A Process holds what one process shares between its stores, maintainers,
-// inspectors, schema validators and use cases: the git runtime, the cache of
-// compiled schemas, and the codecs, the wall clock and the one id generator
-// every use case is built with. A Repo is a store of a process bound to one
-// repository, with the settings of one SDK client or one CLI invocation, and
-// builds the document use cases and the index sync on it, bound to the same
-// repository.
+// A Process holds what one process shares, and a Repo is a store of a
+// process bound to one repository, on which it builds the document use
+// cases, the index sync and the exchanges with origin (see each type).
 //
 // Invariants: everything is built on the git runtime of its Process, so two
 // clients or invocations of one process share repository handles,
@@ -33,13 +29,13 @@ package core
 
 import (
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/schema"
@@ -48,33 +44,65 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
+// Codecs are the pure codecs, the wall clock and the id generator of a
+// process: the value its composition root builds once (InitProcess) and
+// hands, member by member, to the constructors of the use cases, each of
+// which takes the ports it calls and no other.
+//
+// Concurrency: every member is safe for concurrent use, so one value serves
+// any number of use cases and goroutines.
+// Why one struct, when no use case takes it: the codecs of a process must
+// agree (the encoder of the writes with the decoder of the reads, one id
+// generator), so the root builds them once, in one place.
+// Why here and not beside the ports: it is a value of the roots alone; a
+// use case names the ports it calls, never this.
+type Codecs struct {
+	Canonicalizer chain.Canonicalizer
+	Encoder       chain.Encoder
+	Decoder       chain.Decoder
+	Patcher       chain.Patcher
+	Clock         chain.Clock
+	IDs           chain.IDGenerator
+}
+
 // Process is what the stores, maintainers, inspectors, schema validators and
 // use cases of one process share: the git runtime (repository handles,
 // background compaction, fetch locks, the version of git), the cache of
-// compiled schemas, and the codecs, the wall clock and the id generator.
+// compiled schemas, the codecs, the wall clock and the id generator, and
+// the logger of what no operation reports.
 //
 // Invariants: NewProcess, or InitProcess in place, makes one per process
 // (the CLI per invocation it executes, shared by the requests of serve; the
 // SDK one for its whole process); every store of the process comes from
-// Repo, and every use case is built with Codecs, whose IDs is ids. A Process
-// is used through its pointer only, and never copied: ids holds a lock, and
-// Codecs.IDs points to it.
+// Git (through Repo, but for the one the CLI verifies a restored repository
+// with), and every use case is built with Codecs, whose IDs is ids unless a
+// test replaced it (wire.WithIDs). A Process is used through its pointer
+// only, and never copied: ids and schemas hold locks, Codecs.IDs points to
+// ids, and the runtime holds the hook that reads logger.
 // Concurrency: safe for use from any number of goroutines.
 type Process struct {
-	// Git is the git runtime of the process. Its owner calls its switches
-	// and its methods that build no use case: background compaction for a
-	// resident process, the manifest of a repository, and, in tests, the
-	// closing of pack files between operations.
+	// Git is the git runtime of the process. Its owner uses it for what
+	// this package does not build: background compaction for a resident
+	// process, the manifest and the object counts of a repository, the
+	// adapters of the use cases only the CLI builds (clone, restore, the
+	// manifest repair), and, in tests, the closing of pack files between
+	// operations.
 	Git *gitrepo.Runtime
 	// Codecs are the codecs, the wall clock and the id generator of every
 	// use case of the process: built once here, so that the roots do not
 	// list them at every constructor, and so that every write of the
-	// process takes its ids from one generator. Never written after
-	// InitProcess.
-	Codecs chain.Codecs
+	// process takes its ids from one generator. Never written once the
+	// process is in use: the options of a root replace members before.
+	Codecs Codecs
 	// schemas keeps the JSON Schemas the writes of every Repo of the process
 	// compiled, so that a collection's schema compiles once per process.
-	schemas *schema.Cache
+	// Held by value: its zero value is an empty cache, so it costs the
+	// process no allocation of its own.
+	schemas schema.Cache
+	// logger is where the process logs what no operation reports (a merge
+	// of packs that failed): the logger its owner handed it (SetLogger),
+	// nil until then.
+	logger atomic.Pointer[slog.Logger]
 	// ids is the id generator of Codecs: one per process, safe for
 	// concurrent use, held by value so that it costs no allocation of its
 	// own, and reading no randomness before the first write.
@@ -83,11 +111,9 @@ type Process struct {
 
 // NewProcess returns a process with a new git runtime, which behaves as the
 // git adapter does with nothing switched (see gitrepo.NewRuntime) and logs
-// the pack compactions that fail (logCompactionFailure), an empty schema
+// the pack compactions that fail (Process.compactionFailed), an empty schema
 // cache, and its codecs: canonical JSON, TxV3, JSON Patch, SHA-256, the wall
 // clock and its id generator.
-//
-// Time: O(1) | Space: O(1).
 func NewProcess() *Process {
 	p := new(Process)
 	InitProcess(p)
@@ -96,22 +122,19 @@ func NewProcess() *Process {
 
 // InitProcess makes *p the process NewProcess returns, in place, for an
 // owner that holds the Process inside a value of its own: the CLI's root
-// embeds it, so the two cost one allocation.
+// holds it by value, so the two cost one allocation.
 //
 // Requires: p points to a zero Process at the address it keeps for its
-// whole life, which nothing uses yet: Codecs.IDs points into it.
+// whole life, which nothing uses yet: Codecs.IDs and the compaction hook of
+// its runtime point into it.
 // Concurrency: the caller's alone until it returns.
-//
-// Time: O(1) | Space: O(1).
 func InitProcess(p *Process) {
-	p.Git = gitrepo.NewRuntime(gitrepo.RuntimeOptions{CompactionFailed: logCompactionFailure})
-	p.schemas = schema.NewCache()
-	p.Codecs = chain.Codecs{
+	p.Git = gitrepo.NewRuntime(gitrepo.RuntimeOptions{CompactionFailed: p.compactionFailed})
+	p.Codecs = Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{},
 		Encoder:       txv3.Encoder{},
 		Decoder:       txv3.Decoder{},
 		Patcher:       jsonpatch.Patcher{},
-		Hasher:        hash.SHA256{},
 		Clock:         platform.RealClock{},
 		IDs:           &p.ids,
 	}
@@ -131,22 +154,41 @@ func (p *Process) Close() {
 	p.Git.Close()
 }
 
-// logCompactionFailure is the hook both roots give their git runtime: it
-// logs, as a warning of the default logger, a merge of the packs of a
-// repository that failed. A write never fails for it and never reports it,
-// so without the line nobody would learn that the packs of the repository
-// no longer merge and that every lookup searches more of them. The runtime
-// calls it once per failure, not once per write (see
-// gitrepo.RuntimeOptions.CompactionFailed).
+// SetLogger makes logger the one p logs through what no operation reports
+// (compactionFailed). The owner of a process that has a logger of its own
+// hands it over once, before its first write: the CLI the logger of the
+// invocation the process was started for, in its pre-run.
+//
+// Requires: logger is not nil.
+// Concurrency: safe from any goroutine; a failure reported afterwards is
+// logged through logger.
+func (p *Process) SetLogger(logger *slog.Logger) {
+	p.logger.Store(logger)
+}
+
+// compactionFailed is the hook the git runtime of p calls with a merge of
+// the packs of a repository that failed: it logs the failure as a warning,
+// through the logger p was handed (SetLogger) and, while it was handed
+// none, through the default logger of log/slog. A write never fails for a
+// merge and never reports it, so without the line nobody would learn that
+// the packs of the repository no longer merge and that every lookup
+// searches more of them. The runtime calls it once per failure, not once
+// per write (see gitrepo.RuntimeOptions.CompactionFailed).
 //
 // Concurrency: called from the goroutine of the compaction; slog is safe
 // for concurrent use.
-// Why the default logger: the CLI configures it per invocation, on stderr,
-// and a program that embeds the SDK gives it the handler it wants.
+// Why the default logger is the fallback: a program that embeds the SDK has
+// no other way to say where its client logs, so it gives log/slog the
+// handler it wants; the CLI hands its process the logger of its invocation
+// and relies on no default.
 //
 // Time: O(e) | Space: O(e), where e is the length of the error: one record.
-func logCompactionFailure(repoPath string, err error) {
-	slog.Warn("pack compaction failed", "repo", repoPath, "error", err)
+func (p *Process) compactionFailed(repoPath string, err error) {
+	logger := p.logger.Load()
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("pack compaction failed", "repo", repoPath, "error", err)
 }
 
 // RunService returns the maintenance run (`ledgerdb maintenance run`,
@@ -156,8 +198,6 @@ func logCompactionFailure(repoPath string, err error) {
 //
 // Requires: repoPath is the path the driver resolved, or a blank one, which
 // the run rejects with domain.ErrRepoPathRequired.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
 	return maintenanceapp.NewRunService(repoPath, maintenanceapp.RunPorts{Repo: p.Git.NewMaintainer(repoPath), Sidecar: sqliteindex.Sidecar{}, Clock: p.Codecs.Clock})
 }
@@ -168,8 +208,6 @@ func (p *Process) RunService(repoPath string) *maintenanceapp.RunService {
 // sqliteindex.Sidecar, which never creates one.
 //
 // Requires: as RunService.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) DoctorService(repoPath string) *doctorapp.Service {
 	return doctorapp.NewService(repoPath, doctorapp.Ports{Inspector: p.Git.NewInspector(repoPath), Sidecar: sqliteindex.Sidecar{}, Clock: p.Codecs.Clock})
 }

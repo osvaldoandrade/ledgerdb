@@ -19,9 +19,10 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // maintTestWriteDocs writes count documents through PutTx, into the
@@ -47,7 +48,7 @@ func maintTestWriteDocs(t *testing.T, store *Store, collection string, from, cou
 			Op:         domain.TxOpPut,
 			Snapshot:   []byte(fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, strings.Repeat("x", i%50))),
 		}
-		txBytes, err := txv3.Encode(tx)
+		txBytes, err := txv3.Encoder{}.Encode(tx)
 		if err != nil {
 			t.Fatalf("encode: %v", err)
 		}
@@ -55,7 +56,7 @@ func maintTestWriteDocs(t *testing.T, store *Store, collection string, from, cou
 		if _, err := store.PutTx(context.Background(), chain.TxWrite{
 			StreamPath: streamPath,
 			TxBytes:    txBytes,
-			TxHash:     hash.SHA256{}.SumHex(txBytes),
+			TxHash:     domain.TxHash(txBytes),
 			Tx:         tx,
 		}); err != nil {
 			t.Fatalf("PutTx %d: %v", i, err)
@@ -160,7 +161,7 @@ func maintTestReadViaCache(t *testing.T, rt *Runtime, repoPath string, want map[
 // runs; a handle that kept stale pack indexes would fail every read after it.
 func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	store := NewStore(repoDir)
@@ -235,7 +236,7 @@ func TestMaintenanceRunPacksLooseObjectsWithWarmHandle(t *testing.T) {
 func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	repoDir := newBareRepo(t)
+	repoDir := gittest.NewBareRepo(t)
 	m := testRuntime.NewMaintainer(repoDir)
 
 	unlock, err := m.LockExclusive(ctx, time.Second)
@@ -265,7 +266,7 @@ func TestMaintainerLockExclusiveBlocksWriters(t *testing.T) {
 // maintain that one instead.
 func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	// A plain directory inside another repository must not be resolved to the
 	// enclosing repository by git's discovery.
 	outer := t.TempDir()
@@ -295,14 +296,14 @@ func TestMaintainerRejectsNonRepositoryWithoutSideEffects(t *testing.T) {
 // ledgerdb may have them exported; obeying them would maintain the wrong
 // repository.
 func TestMaintenanceGitIgnoresRedirectingEnvironment(t *testing.T) {
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	target := t.TempDir()
 	store := NewStore(target)
 	if err := store.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	maintTestWriteDocs(t, store, "env", 0, 1)
-	other := newBareRepo(t)
+	other := gittest.NewBareRepo(t)
 	t.Setenv("GIT_DIR", other)
 	t.Setenv("GIT_OBJECT_DIRECTORY", filepath.Join(other, "objects"))
 
@@ -326,7 +327,7 @@ func TestMaintenanceGitIgnoresRedirectingEnvironment(t *testing.T) {
 // would misreport the state of maintenance.
 func TestMaintenanceRecordRoundTrip(t *testing.T) {
 	t.Parallel()
-	repoDir := newBareRepo(t)
+	repoDir := gittest.NewBareRepo(t)
 	m := testRuntime.NewMaintainer(repoDir)
 	if _, ok, err := m.ReadRecord(context.Background()); err != nil || ok {
 		t.Fatalf("expected no record yet, ok=%v err=%v", ok, err)

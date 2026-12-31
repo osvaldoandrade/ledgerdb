@@ -42,7 +42,7 @@ func TestFollowLinkedRulesWhatAWalkLeaves(t *testing.T) {
 		{"the walk failed", []testBlob{head}, failed, false, failed},
 		{"the walk failed after the chain was linked", []testBlob{head, root}, errBoom, false, errBoom},
 	} {
-		f := chain.NewFollow(dec, sha, chain.FollowOptions{})
+		f := chain.NewFollow(dec, chain.FollowOptions{})
 		for _, b := range tc.visit {
 			if _, err := f.Visit(b.path, b.data); err != nil {
 				t.Fatalf("%s: Visit: %v", tc.name, err)
@@ -67,19 +67,19 @@ func TestLoadEndsItsWalkWithLinked(t *testing.T) {
 	s.patch(`[{"op":"replace","path":"/a","value":2}]`)
 	never := func([]chain.Entry) bool { return false }
 
-	walked, err := chain.Load(ctx, sourceFor(s), dec, sha, chain.LoadOptions{Until: never})
+	walked, err := chain.Load(ctx, sourceFor(s), streamTestPath, dec, chain.LoadOptions{Until: never})
 	if err != nil || len(walked) != 3 {
 		t.Fatalf("Load over a walk = %d entries, %v", len(walked), err)
 	}
 	for name, walkErr := range map[string]error{"bare": chain.ErrWalkUnsupported, "wrapped": fmt.Errorf("store: %w", chain.ErrWalkUnsupported)} {
 		src := &charSource{walk: func(func(string, []byte) (bool, error)) error { return walkErr }, head: s.head, all: s.blobs}
-		full, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{Until: never})
+		full, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{Until: never})
 		if err != nil || !reflect.DeepEqual(full, walked) || src.allCalls != 1 {
 			t.Errorf("%s: Load over a source that cannot walk = %v, %v after %d full read(s); want the walk's entries after 1", name, hashes(full), err, src.allCalls)
 		}
 	}
 	src := &charSource{walk: func(func(string, []byte) (bool, error)) error { return errBoom }, head: s.head, all: s.blobs}
-	if entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{}); !errors.Is(err, errBoom) || entries != nil || src.allCalls != 0 {
+	if entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{}); !errors.Is(err, errBoom) || entries != nil || src.allCalls != 0 {
 		t.Fatalf("Load over a failing walk = %v, %v after %d full read(s)", hashes(entries), err, src.allCalls)
 	}
 }
@@ -98,7 +98,7 @@ func TestIndexBlobsIndexesEveryFileInOrder(t *testing.T) {
 		blobs[i] = chain.TxBlob{Path: b.path, Bytes: b.data}
 	}
 
-	index, err := chain.IndexBlobs(blobs, dec, sha, chain.IndexOptions{Validate: true})
+	index, err := chain.IndexBlobs(blobs, dec, chain.IndexOptions{Validate: true})
 	if err != nil {
 		t.Fatalf("IndexBlobs: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestIndexBlobsIndexesEveryFileInOrder(t *testing.T) {
 		t.Fatalf("Chain of the index = %d entries, %v", len(linked), err)
 	}
 
-	empty, err := chain.IndexBlobs(nil, dec, sha, chain.IndexOptions{})
+	empty, err := chain.IndexBlobs(nil, dec, chain.IndexOptions{})
 	if err != nil || empty == nil || empty.Len() != 0 {
 		t.Fatalf("IndexBlobs of no blob = %v, %v", empty, err)
 	}
@@ -129,21 +129,21 @@ func TestIndexBlobsStopsAtTheFirstBlobItRefuses(t *testing.T) {
 	garbage := chain.TxBlob{Path: "tx/garbage.txpb", Bytes: []byte{0xff, 0xff, 0xff}}
 	copyOfRoot := chain.TxBlob{Path: "tx/copy.txpb", Bytes: root.data}
 
-	index, err := chain.IndexBlobs([]chain.TxBlob{good, garbage, copyOfRoot}, dec, sha, chain.IndexOptions{})
+	index, err := chain.IndexBlobs([]chain.TxBlob{good, garbage, copyOfRoot}, dec, chain.IndexOptions{})
 	if !errors.Is(err, chain.ErrDecode) || index != nil {
 		t.Fatalf("IndexBlobs over a file that does not decode = %v, %v; want ErrDecode and no index", index, err)
 	}
-	index, err = chain.IndexBlobs([]chain.TxBlob{good, copyOfRoot, garbage}, dec, sha, chain.IndexOptions{})
+	index, err = chain.IndexBlobs([]chain.TxBlob{good, copyOfRoot, garbage}, dec, chain.IndexOptions{})
 	if !errors.Is(err, chain.ErrDuplicateHash) || err.Error() != "duplicate tx hash "+root.hash || index != nil {
 		t.Fatalf("IndexBlobs over two files of one content = %v, %v", index, err)
 	}
 
 	codec := charCycleCodec()
 	noID := []chain.TxBlob{{Path: "tx/4.txpb", Bytes: []byte("noid")}}
-	if _, err := chain.IndexBlobs(noID, codec, codec, chain.IndexOptions{Validate: true}); !errors.Is(err, chain.ErrInvalidTx) {
+	if _, err := chain.IndexBlobs(noID, codec, chain.IndexOptions{Validate: true}); !errors.Is(err, chain.ErrInvalidTx) {
 		t.Fatalf("IndexBlobs with Validate over a tx without id = %v, want ErrInvalidTx", err)
 	}
-	if index, err := chain.IndexBlobs(noID, codec, codec, chain.IndexOptions{}); err != nil || index.Len() != 1 {
+	if index, err := chain.IndexBlobs(noID, codec, chain.IndexOptions{}); err != nil || index.Len() != 1 {
 		t.Fatalf("IndexBlobs without Validate over a tx without id = %v, %v", index, err)
 	}
 }

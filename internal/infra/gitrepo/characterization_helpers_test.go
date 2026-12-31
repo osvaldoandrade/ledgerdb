@@ -42,24 +42,10 @@ import (
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
-
-// charClock is a clock that shows the time it was set to, however often it
-// is read. Not safe for concurrent use: charWriter.at sets it between writes.
-type charClock struct{ now time.Time }
-
-// Now returns the time the test set last.
-func (c *charClock) Now() time.Time { return c.now }
-
-// charIDs is a transaction id generator that returns the id it was set to.
-// Not safe for concurrent use, like charClock.
-type charIDs struct{ next string }
-
-// NewID returns the id the test set last, and never an error.
-func (g *charIDs) NewID() (string, error) { return g.next, nil }
 
 // charTxNanos is the timestamp of the n-th transaction of a charWriter:
 // 2023-11-14T22:13:20Z plus n microseconds.
@@ -72,19 +58,12 @@ func charTxID(n int) string {
 	return fmt.Sprintf("01CHARTX%018d", n)
 }
 
-// charTickingClock advances by step every time it is read, starting one step
-// after 2023-11-14T22:13:20Z; calls counts the readings, so a test can bound
-// a time the service derived from them. Not safe for concurrent use: the
-// maintenance run reads its clock from one goroutine.
-type charTickingClock struct {
-	step  time.Duration
-	calls int
-}
-
-// Now counts one more reading and returns the time it stands for, in UTC.
-func (c *charTickingClock) Now() time.Time {
-	c.calls++
-	return time.Unix(1_700_000_000, 0).Add(time.Duration(c.calls) * c.step).UTC()
+// charTickingClock returns a clock that advances by step every time it is
+// read, starting one step after 2023-11-14T22:13:20Z, in UTC; its Readings
+// counts the readings, so a test can bound a time the service derived from
+// them.
+func charTickingClock(step time.Duration) *fakes.TickClock {
+	return &fakes.TickClock{Start: time.Unix(1_700_000_000, 0).UTC(), Step: step}
 }
 
 // charWriter writes one repository through the real use cases (put, patch,
@@ -96,8 +75,8 @@ type charWriter struct {
 	ctx      context.Context
 	store    *Store
 	repo     string
-	clock    *charClock
-	ids      *charIDs
+	clock    *fakes.Clock
+	ids      *fakes.IDs
 	put      *doc.PutService
 	patch    *doc.PatchService
 	delete   *doc.DeleteService
@@ -121,51 +100,29 @@ func newCharWriter(t *testing.T, rt *Runtime, layout domain.StreamLayout, mode d
 	if err := store.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	clock, ids := &charClock{}, &charIDs{}
+	clock, ids := &fakes.Clock{}, &fakes.IDs{}
 	codecs := chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{},
-		Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: clock, IDs: ids,
+		Patcher: jsonpatch.Patcher{}, Clock: clock, IDs: ids,
 	}
-	ports := doc.Ports{Read: store, Write: store}
 	return &charWriter{
 		ctx:      ctx,
 		store:    store,
 		repo:     repo,
 		clock:    clock,
 		ids:      ids,
-		put:      doc.NewPutService(repo, ports, codecs, layout, mode, doc.Options{}),
-		patch:    doc.NewPatchService(repo, ports, codecs, layout, mode, doc.Options{}),
-		delete:   doc.NewDeleteService(repo, ports, codecs, layout, mode),
-		snapshot: maintenanceapp.NewSnapshotService(repo, maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store}, codecs, mode),
+		put:      doc.NewPutService(repo, doc.PutPorts{Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode, doc.Options{}),
+		patch:    doc.NewPatchService(repo, doc.PatchPorts{Read: store, Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode, doc.Options{}),
+		delete:   doc.NewDeleteService(repo, doc.DeletePorts{Read: store, Write: store, Decoder: codecs.Decoder, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, layout, mode),
+		snapshot: maintenanceapp.NewSnapshotService(repo, maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, mode),
 	}
 }
 
 // at makes the next use case write the n-th transaction of the repository:
 // timestamp charTxNanos(n), id charTxID(n).
 func (w *charWriter) at(n int) {
-	w.clock.now = time.Unix(0, charTxNanos(n)).UTC()
-	w.ids.next = charTxID(n)
-}
-
-// charEqualStrings fails the test when got and want differ, showing both one
-// item per line under what. A nil list equals an empty one.
-//
-// Time: O(n) | Space: O(1) when they match, where n is len(want).
-func charEqualStrings(t *testing.T, what string, got, want []string) {
-	t.Helper()
-	if len(got) == len(want) {
-		same := true
-		for i := range got {
-			if got[i] != want[i] {
-				same = false
-				break
-			}
-		}
-		if same {
-			return
-		}
-	}
-	t.Fatalf("%s:\n got:\n  %s\nwant:\n  %s", what, strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	w.clock.At = time.Unix(0, charTxNanos(n)).UTC()
+	w.ids.ID = charTxID(n)
 }
 
 // charListing returns every directory and file below root, slash separated
@@ -555,7 +512,7 @@ func charPut(t *testing.T, store *Store, id string, timestamp int64) string {
 	t.Helper()
 	ctx := context.Background()
 	stream := domain.StreamPath(domain.StreamLayoutSharded, "users", id)
-	head, err := store.LoadStreamHead(ctx, stream)
+	head, _, err := store.LoadStreamHead(ctx, stream)
 	if err != nil {
 		t.Fatalf("LoadStreamHead(%s): %v", id, err)
 	}
@@ -577,7 +534,7 @@ func charPut(t *testing.T, store *Store, id string, timestamp int64) string {
 // Time: O(r) | Space: O(r), where r is the cost of one LoadStreamHead.
 func charHead(t *testing.T, store *Store, id string) string {
 	t.Helper()
-	head, err := store.LoadStreamHead(context.Background(), domain.StreamPath(domain.StreamLayoutSharded, "users", id))
+	head, _, err := store.LoadStreamHead(context.Background(), domain.StreamPath(domain.StreamLayoutSharded, "users", id))
 	if err != nil {
 		t.Fatalf("LoadStreamHead(%s): %v", id, err)
 	}

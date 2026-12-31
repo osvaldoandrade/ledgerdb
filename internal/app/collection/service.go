@@ -32,20 +32,18 @@ func NewService(repoPath string, store Store, opts Options) *Service {
 
 // Apply is `collection apply` and every step of a migration: it writes
 // schema, a JSON Schema, with indexes, as the definition of collection in
-// the repository the service is bound to. The checks run in this order, the
-// first failure winning: the collection (trimmed; required, then a valid
-// name), the repository path; then the schema, trimmed, is checked to be
-// JSON, the validator checks it, and the index specs are normalized.
+// the repository the service is bound to.
 //
 // Guarantees: the store gets the trimmed collection, the schema with only
 // the surrounding whitespace removed (the key order and inner spacing are
 // the author's, and end up in the repository), and the index specs
 // normalized, an empty list when there are none. Nothing is written unless
 // every check passed.
-// Errors: ErrCollectionRequired, domain.ErrInvalidCollectionName, then
-// domain.ErrRepoPathRequired for a blank bound path; ErrSchemaInvalidJSON;
-// the validator's error as it is; "index[<i>]: <cause>" from
-// NormalizeIndexSpecs; the store's error as it is.
+// Errors, in this order, the first failure winning: ErrCollectionRequired
+// and domain.ErrInvalidCollectionName for the trimmed collection;
+// domain.ErrRepoPathRequired for a blank bound path; ErrSchemaInvalidJSON
+// for a schema that, trimmed, is not JSON; the validator's error as it is;
+// that of NormalizeIndexSpecs as it is; the store's error as it is.
 // Concurrency: see Service.
 // Why the schema comes as bytes: the CLI reads it from the file --schema
 // names, and a migration carries it inline; neither is the use case's I/O.
@@ -135,7 +133,7 @@ func (s *PolicyService) SetSchemaEnforcement(ctx context.Context, collection str
 // name. It is the first check of every use case of the package, which a
 // driver that reads input of its own before it calls one (the CLI reads the
 // schema file of `collection apply`) makes first too, so that a caller with
-// several mistakes sees the one it always saw.
+// several mistakes is told of the same one first, whichever driver it uses.
 //
 // Errors: ErrCollectionRequired for a blank name;
 // domain.ErrInvalidCollectionName.

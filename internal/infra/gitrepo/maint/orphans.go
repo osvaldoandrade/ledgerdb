@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,14 +14,23 @@ import (
 )
 
 // orphanKinds are the files RemoveOrphanPacks deletes when the counterpart
-// file of their pack is missing, with the companion files of the same pack
-// it deletes after them. Read-only.
-var orphanKinds = map[string]struct {
-	counterpart string
-	companions  []string
-}{
-	".pack": {".idx", []string{".rev", ".bitmap", ".mtimes", ".promisor"}},
-	".idx":  {".pack", []string{".rev", ".bitmap", ".mtimes"}},
+// file of their pack is missing, by extension, with the companion files of
+// the same pack it deletes after them. Read-only.
+//
+// Why an array and not a map: the linker lays an array of constants out,
+// while a map is built when the process starts, by every process, for a
+// table only a maintenance run reads.
+var orphanKinds = [...]orphanKind{
+	{".pack", ".idx", []string{".rev", ".bitmap", ".mtimes", ".promisor"}},
+	{".idx", ".pack", []string{".rev", ".bitmap", ".mtimes"}},
+}
+
+// orphanKind is a row of orphanKinds: the extension of a file of a pack,
+// that of the file it is useless without, and those of the files that go
+// with it.
+type orphanKind struct {
+	ext, counterpart string
+	companions       []string
 }
 
 // RemoveOrphanPacks deletes the files packs left under packDir without their
@@ -52,14 +62,15 @@ var orphanKinds = map[string]struct {
 // is anything that is not a regular file; a counterpart renamed into place
 // after the listing is seen (each candidate is checked again just before it
 // is deleted).
-// Errors: "read pack directory: <cause>"; a missing directory deletes
+// Errors: that of listing packDir, wrapped; a missing directory deletes
 // nothing and is not an error, nor is a file that cannot be deleted: it is
 // left for the next run.
 // Concurrency: runs under the exclusive repository lock, like every deletion
 // of maintenance; the age floor protects the writers that take no lock.
 //
-// Time: O(n) | Space: O(n), where n is the number of entries in packDir: one
-// listing, a set of the names, and two stats per candidate.
+// Time: O(n·log n) | Space: O(n), where n is the number of entries in
+// packDir: one sorted listing, a set of the names, and two stats per
+// candidate.
 func RemoveOrphanPacks(packDir string, cutoff time.Time, remove func(path string) error) (int, error) {
 	entries, err := os.ReadDir(packDir)
 	if err != nil {
@@ -76,10 +87,11 @@ func RemoveOrphanPacks(packDir string, cutoff time.Time, remove func(path string
 	for _, entry := range entries {
 		ext := filepath.Ext(entry.Name())
 		name := strings.TrimSuffix(entry.Name(), ext)
-		kind, ok := orphanKinds[ext]
-		if !ok || !objstore.IsPackBaseName(name) || names[name+kind.counterpart] || names[name+".keep"] {
+		at := slices.IndexFunc(orphanKinds[:], func(k orphanKind) bool { return k.ext == ext })
+		if at < 0 || !objstore.IsPackBaseName(name) || names[name+orphanKinds[at].counterpart] || names[name+".keep"] {
 			continue
 		}
+		kind := orphanKinds[at]
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
 			continue // removed since the listing, not a file, or recent

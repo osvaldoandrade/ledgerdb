@@ -83,15 +83,16 @@ func oneOrTwoArgs(cmd *cobra.Command, args []string) error {
 // or flags that go together: it runs the two checks cobra runs right after
 // it, in cobra's order, and marks what they refuse as a usage error.
 //
-// Errors: cobra's, marked: `required flag(s) "<name>" not set`, and the
-// error of a group of flags of which only some are set.
+// Errors: cobra's, marked: that of a required flag that is not set, and
+// that of a group of flags of which only some are set.
 // Why the checks run here, and then again in cobra: cobra returns their
 // errors with no type and no hook, between the pre-run of a command and its
 // RunE; running them one step earlier is the only place where the CLI can
 // mark them, and keeps their order after the pre-run (a repository that
 // cannot be loaded is still reported first).
 //
-// Time: O(f) | Space: O(f), where f is the number of flags of cmd.
+// Time: O(f·log f) | Space: O(f), where f is the number of flags of cmd,
+// which pflag sorts by name the first time it lists them.
 func requireFlags(cmd *cobra.Command, _ []string) error {
 	if err := cmd.ValidateRequiredFlags(); err != nil {
 		return usageError{err: err}

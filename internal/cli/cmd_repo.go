@@ -11,27 +11,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Initializer is what `init` calls on its use case, which is bound to the
-// repository to create. repoapp.InitService implements it; a test of the
-// command passes a fake.
-type Initializer interface {
-	// Init creates the repository and writes its db.yaml as opts says.
-	Init(ctx context.Context, opts repoapp.InitOptions) error
-}
-
 // newInitCmd builds `init`, which creates a bare repository at --repo with
 // its db.yaml and, with --remote, its origin (repoapp.InitService.Init). It
 // prints nothing.
 //
 // Errors: a validation error (exit 2) for a --layout or --history-mode that
 // does not exist, before anything is created; domain.ErrRepoPathRequired for an
-// empty --repo, exit 2; the store's errors, exit 1 ("repository already
-// exists" among them, as the characterization pins).
+// empty --repo; the store's errors, exit 1 (that of a repository that
+// already exists among them, as the characterization pins).
 // Concurrency: see RootOptions.
 // Why it has a pre-run of its own (bind, without the manifest load): it is
 // the command that writes the manifest.
 //
-// Time: O(1) | Space: O(1) for the command, plus the writes.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the writes.
 func newInitCmd(opts *RootOptions) *cobra.Command {
 	var f struct{ name, layout, historyMode, remote string }
 	cmd := &cobra.Command{
@@ -82,28 +74,21 @@ origin is configured, and writes then fetch from it and push to it (see
 	return cmd
 }
 
-// Cloner is what `clone` calls on its use case. repoapp.CloneService
-// implements it.
-type Cloner interface {
-	// Clone copies the repository at url into the directory path, which it
-	// resolves, and writes the db.yaml the copy needs.
-	Clone(ctx context.Context, url, path string) error
-}
-
 // newCloneCmd builds `clone`, which clones a repository as a bare one into
 // path, by default the last part of the URL, and writes its db.yaml
 // (repoapp.CloneService.Clone). It prints nothing.
 //
 // Errors: repoapp.ErrRepoURLRequired for a blank URL and
-// ErrClonePathRequired when no directory follows from it, exit 2; the
-// cloner's errors, exit 1, among them the one asking for `repair manifest`
-// when the documents do not settle the format (the clone is kept).
+// ErrClonePathRequired when no directory follows from it; the cloner's
+// errors, among them one wrapping domain.ErrFormatAmbiguous, which asks for
+// `repair manifest`, when the documents do not settle the format (the clone
+// is kept).
 // Concurrency: see RootOptions.
 // Why it has a pre-run of its own (configure, which neither resolves --repo
 // nor loads a manifest): the repository it creates is at path, not at
 // --repo, and does not exist yet.
 //
-// Time: O(1) | Space: O(1) for the command, plus the clone.
+// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the clone.
 func newCloneCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "clone <url> [path]",
@@ -134,23 +119,30 @@ which never prompts.`,
 	}
 }
 
-// StatusReader is what `status` calls on its use case, which is bound to
-// the repository it reads. repoapp.StatusService implements it.
+// StatusReader is what `status` reads the repository of the invocation
+// through: its store, which the composition root hands over as it is.
 type StatusReader interface {
-	// Status returns where the repository is, its HEAD and its manifest.
-	Status(ctx context.Context) (domain.RepoStatus, error)
+	// LoadStatus returns whether the repository is bare, its HEAD and its
+	// manifest, with Path left empty.
+	LoadStatus(ctx context.Context) (domain.RepoStatus, error)
 }
 
 // newStatusCmd builds `status`, which prints where the repository is,
 // whether it is bare, the commit of main and its manifest
-// (repoapp.StatusService.Status, writeStatus).
+// (StatusReader.LoadStatus, writeStatus).
 //
+// Guarantees: the path printed is the one the pre-run resolved --repo to,
+// whatever the store said.
 // Errors: those of loading the manifest in the root's pre-run (an empty
-// --repo fails there, exit 1, as the characterization pins); the store's,
-// exit 1.
+// --repo fails there, exit 1, as the characterization pins);
+// domain.ErrRepoPathRequired for a blank repository that got past it,
+// before the store is asked; the store's, as they are.
 // Concurrency: see RootOptions.
+// Why no use case: one would check the blank path, forward the read and
+// set the path, which is all the command does.
 //
-// Time: O(1) | Space: O(1) for the command, plus the read.
+// Time: O(p) | Space: O(1) to run, plus the read, where p is the length of
+// the path; O(1) | O(1) to build.
 func newStatusCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
@@ -161,11 +153,15 @@ There is no head before the first write, and the manifest is reported
 missing when db.yaml does not exist.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			status, err := opts.deps.Repo.StatusService(opts.Config).Status(cmd.Context())
+			if err := domain.RequireRepoPath(opts.RepoPath); err != nil {
+				return err
+			}
+			status, err := opts.deps.Repo.StatusReader(opts.Config).LoadStatus(cmd.Context())
 			if err != nil {
 				return err
 			}
-			return writeStatus(cmd, status, opts.JSONOutput)
+			status.Path = opts.RepoPath
+			return writeStatus(cmd, status, opts)
 		},
 	}
 }
@@ -173,13 +169,12 @@ missing when db.yaml does not exist.`,
 // newPushCmd builds `push`, which pushes local main to origin as a
 // fast-forward behind the spinner (autoPush). It prints nothing.
 //
-// Errors: domain.ErrSyncConflict when origin's main has moved, exit 4 and
-// not retryable as is (`ledgerdb sync` integrates both sides); the
-// transport's errors, exit 1. Without an origin there is nothing to do and
-// no error.
+// Errors: domain.ErrSyncConflict when origin's main has moved (`ledgerdb
+// sync` integrates both sides); the transport's errors. Without an origin
+// there is nothing to do and no error.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1) for the command, plus the push.
+// Time: O(1) | Space: O(1) to build; see autoPush to run.
 func newPushCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "push",
@@ -205,9 +200,9 @@ type statusOutput struct {
 	Manifest *manifestOutput `json:"manifest,omitempty"`
 }
 
-// manifestOutput is db.yaml in the JSON of `status`, its creation time
-// RFC 3339 with nanoseconds, in the zone it was written in, absent when
-// unknown.
+// manifestOutput is db.yaml in the JSON of `status` and of `stats`. Its
+// creation time, which only status prints, is RFC 3339 with nanoseconds, in
+// the zone it was written in, absent when unknown.
 type manifestOutput struct {
 	Version      int    `json:"version"`
 	Name         string `json:"name"`
@@ -216,23 +211,21 @@ type manifestOutput struct {
 	CreatedAt    string `json:"created_at,omitempty"`
 }
 
-// writeStatus prints status on the stdout of cmd: statusOutput with asJSON,
-// else one "key: value" line per fact, "(none)" for a head before the first
-// write, "(missing)" for an absent db.yaml, and each manifest field only
-// when it is set.
+// writeStatus prints status on the stdout of cmd: statusOutput with --json,
+// else one "key: value" line per fact, a manifest field only when it is set.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1).
-func writeStatus(cmd *cobra.Command, status domain.RepoStatus, asJSON bool) error {
+// Time: O(1) | Space: O(1), plus the writes.
+func writeStatus(cmd *cobra.Command, status domain.RepoStatus, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
 	manifest := status.Manifest
 	created := ""
 	if !manifest.CreatedAt.IsZero() {
 		created = manifest.CreatedAt.Format(time.RFC3339Nano)
 	}
-	if asJSON {
+	if opts.JSONOutput {
 		output := statusOutput{Path: status.Path, Bare: status.IsBare}
 		if status.HasHead {
 			output.Head = status.HeadHash
@@ -249,7 +242,7 @@ func writeStatus(cmd *cobra.Command, status domain.RepoStatus, asJSON bool) erro
 		return writeJSON(out, output)
 	}
 
-	ui := newRenderer(out, false)
+	ui := newRenderer(out, false, opts.env)
 	head := status.HeadHash
 	if !status.HasHead {
 		head = ui.dim("(none)")

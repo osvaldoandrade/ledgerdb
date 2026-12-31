@@ -14,18 +14,17 @@ import (
 // outcome (writeSyncResult).
 //
 // Errors: an error wrapping domain.ErrInvalidConflictPolicy for an
-// --on-conflict that does not exist, exit 2, before the repository is
-// touched; domain.ErrSyncConflict (a *domain.SyncConflictError with the
-// documents, in the error JSON's details) under the policy fail, exit 4;
-// domain.ErrRemoteChanged when origin kept moving, exit 4 and retryable;
-// the transport's errors, exit 1.
+// --on-conflict that does not exist, before the repository is touched;
+// domain.ErrSyncConflict (a *domain.SyncConflictError with the documents,
+// in the error JSON's details) under the policy fail;
+// domain.ErrRemoteChanged when origin kept moving; the transport's errors.
 // Concurrency: see RootOptions.
 // Why the label of its spinner is dim: a sync is an exchange with origin,
 // like the automatic fetch and sync around writes, whose labels are dim;
 // the step of a command itself gets an accent label (spin).
 //
-// Time: O(c) | Space: O(c) for the command, where c is the number of
-// conflicting documents, plus the sync.
+// Time: O(1) | Space: O(1) to build. RunE: O(c) | O(c), where c is the number
+// of conflicting documents, plus the sync.
 func newSyncCmd(opts *RootOptions) *cobra.Command {
 	var onConflict string
 	cmd := &cobra.Command{
@@ -43,22 +42,21 @@ unchanged. A document changed on both sides is a conflict:
 
 Before any resolution the local tip is saved under refs/ledgerdb/conflicts/,
 so local commits are never lost.`,
-		Args:        noArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			policy, err := domain.ParseConflictPolicy(onConflict)
 			if err != nil {
 				return err
 			}
 			var result domain.SyncResult
-			err = spin(cmd, opts.JSONOutput, renderer.dim, "Syncing origin", func() (err error) {
+			err = spin(cmd, opts, renderer.dim, "Syncing origin", func() (err error) {
 				result, err = opts.deps.Remote.RemoteService(opts.Config).Sync(cmd.Context(), domain.SyncOptions{OnConflict: policy})
 				return err
 			})
 			if err != nil {
 				return err
 			}
-			return writeSyncResult(cmd, result, policy, opts.JSONOutput)
+			return writeSyncResult(cmd, result, policy, opts)
 		},
 	}
 	cmd.Flags().StringVar(&onConflict, "on-conflict", string(domain.ConflictFail), "Documents changed locally and remotely: fail, theirs or ours")
@@ -87,7 +85,7 @@ type syncOutput struct {
 }
 
 // writeSyncResult prints the outcome of a sync run with policy on the stdout
-// of cmd: syncOutput with asJSON; else "(no origin configured)" alone
+// of cmd: syncOutput with --json; else "(no origin configured)" alone
 // without an origin, otherwise one "key: value" line per step and, after
 // conflicts were resolved, a summary with the ref that keeps the local
 // commits and one line per document.
@@ -95,11 +93,11 @@ type syncOutput struct {
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(c) | Space: O(c) with asJSON, O(1) without, where c is the number
+// Time: O(c) | Space: O(c) with --json, O(1) without, where c is the number
 // of conflicting documents.
-func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain.ConflictPolicy, asJSON bool) error {
+func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain.ConflictPolicy, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, syncOutput{
 			Remote:          result.Remote,
 			Fetched:         result.Fetched,
@@ -117,7 +115,7 @@ func writeSyncResult(cmd *cobra.Command, result domain.SyncResult, policy domain
 		})
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	if !result.Remote {
 		w.rows([][2]string{{"Remote", w.ui.dim("(no origin configured)")}})
 		return w.end()

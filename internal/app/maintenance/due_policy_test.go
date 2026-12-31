@@ -8,14 +8,15 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
-// The tests of DuePolicy reproduce the decisions `ledgerdb serve` makes
-// today about idle maintenance (maybeMaintain, internal/cli/cmd_serve.go):
-// serveScheduler transcribes that function, duePeriod drives the policy the
-// way a driver does, and the tests compare the two, on the script serve's
-// own test runs, on a table with a row per branch and on random sequences
-// of idle periods.
+// The tests of DuePolicy compare it with serveScheduler, the same rules of
+// idle maintenance written as one function that keeps its own state:
+// duePeriod drives the policy the way its driver does (maybeMaintain of
+// `ledgerdb serve`, internal/cli/cmd_serve.go), and the tests compare the
+// two, on the script serve's own test runs, on a table with a row per branch
+// and on random sequences of idle periods.
 
 // dueStart is the instant the clocks of these tests start at; nothing
 // writes it.
@@ -24,10 +25,10 @@ var dueStart = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 // errDueRun is the failure of a scripted maintenance run.
 var errDueRun = errors.New("repository is busy")
 
-// serveScheduler is the scheduling state of serve and its decision,
-// transcribed statement by statement from maybeMaintain: the fields and the
-// constants keep serve's names, the count of pending objects and the run
-// come as arguments instead of ports, and what serve logs is returned.
+// serveScheduler is the reference the policy is compared with: the
+// scheduling state of idle maintenance and its decision in one function.
+// The count of pending objects and the run come as arguments instead of
+// ports, and what a driver logs is returned.
 //
 // Concurrency: owned by one test.
 type serveScheduler struct {
@@ -46,8 +47,8 @@ type period struct {
 	backoff      time.Duration
 }
 
-// maybeMaintain is serve's function: pending and countErr are what counting
-// the objects returned, run runs maintenance.
+// maybeMaintain is one idle period of the reference: pending and countErr
+// are what counting the objects returned, run runs maintenance.
 func (s *serveScheduler) maybeMaintain(pending int64, countErr error, run func() (RunResult, error)) period {
 	const (
 		autoMaintenanceMinBackoff = time.Minute
@@ -76,11 +77,12 @@ func (s *serveScheduler) maybeMaintain(pending int64, countErr error, run func()
 	return period{counted: true, ran: true}
 }
 
-// dueNow returns the reading of clock as the function serve keeps for its
-// clock. Not clock.Now: fakeClock.Now has a value receiver, so that method
-// value would read a copy of the clock made here, stopped at this instant.
-func dueNow(clock *fakeClock) func() time.Time {
-	return func() time.Time { return clock.now }
+// dueNow returns the reading of clock as the function serveScheduler keeps
+// for its clock. Not clock.Now: fakes.Clock.Now has a value receiver, so
+// that method value would read a copy of the clock made here, stopped at
+// this instant.
+func dueNow(clock *fakes.Clock) func() time.Time {
+	return func() time.Time { return clock.At }
 }
 
 // duePeriod is one idle period of a driver of p: Ready before the count,
@@ -100,7 +102,8 @@ func duePeriod(p *DuePolicy, pending int64, countErr error, run func() (RunResul
 }
 
 // TestDuePolicyConstants pins the two bounds of the backoff at the values
-// serve uses today (autoMaintenanceMinBackoff, autoMaintenanceMaxBackoff).
+// serveScheduler states (autoMaintenanceMinBackoff,
+// autoMaintenanceMaxBackoff).
 func TestDuePolicyConstants(t *testing.T) {
 	if DueMinBackoff != time.Minute || DueMaxBackoff != time.Hour {
 		t.Fatalf("backoff from %v to %v, want 1m0s to 1h0m0s", DueMinBackoff, DueMaxBackoff)
@@ -115,7 +118,7 @@ func TestDuePolicyConstants(t *testing.T) {
 // lower count (another process packed) lowers the baseline; a policy that
 // is not enabled runs nothing.
 func TestDuePolicyServeScript(t *testing.T) {
-	clock := &fakeClock{now: dueStart}
+	clock := &fakes.Clock{At: dueStart}
 	pending := int64(0)
 	runs := 0
 	var nextErr error
@@ -150,26 +153,26 @@ func TestDuePolicyServeScript(t *testing.T) {
 	pending = 160
 	nextErr = errDueRun
 	idle()
-	if runs != 2 || !p.NotBefore.Equal(clock.now.Add(DueMinBackoff)) {
+	if runs != 2 || !p.NotBefore.Equal(clock.At.Add(DueMinBackoff)) {
 		t.Fatalf("a failure must back off, runs=%d next=%v", runs, p.NotBefore)
 	}
 	idle()
 	if runs != 2 {
 		t.Fatal("no attempt during the backoff")
 	}
-	clock.now = clock.now.Add(DueMinBackoff)
+	clock.At = clock.At.Add(DueMinBackoff)
 	idle()
-	if runs != 3 || !p.NotBefore.Equal(clock.now.Add(2*DueMinBackoff)) {
+	if runs != 3 || !p.NotBefore.Equal(clock.At.Add(2*DueMinBackoff)) {
 		t.Fatalf("the backoff must double, runs=%d next=%v", runs, p.NotBefore)
 	}
 	for range 10 {
-		clock.now = p.NotBefore
+		clock.At = p.NotBefore
 		idle()
 	}
-	if got := p.NotBefore.Sub(clock.now); got != DueMaxBackoff {
+	if got := p.NotBefore.Sub(clock.At); got != DueMaxBackoff {
 		t.Fatalf("the backoff must be capped, got %v", got)
 	}
-	clock.now = p.NotBefore
+	clock.At = p.NotBefore
 	nextErr = nil
 	idle()
 	if p.Failures != 0 || !p.NotBefore.IsZero() || p.Baseline != 60 {
@@ -192,7 +195,7 @@ func TestDuePolicyServeScript(t *testing.T) {
 // TestDuePolicyDecisions has a row per branch of serve's decision: the
 // state the period starts in, what the count and the run return, and what
 // the period must do and leave. Each row is checked on the policy and on
-// the transcription of serve, so the table also says what serve does.
+// serveScheduler, so the table also says what serve does.
 func TestDuePolicyDecisions(t *testing.T) {
 	inBackoff := dueStart.Add(time.Minute)
 	cases := []struct {
@@ -257,7 +260,7 @@ func TestDuePolicyDecisions(t *testing.T) {
 			run := func() (RunResult, error) {
 				return RunResult{After: domain.ObjectStats{PendingObjects: tc.after}}, tc.runErr
 			}
-			clock := &fakeClock{now: dueStart}
+			clock := &fakes.Clock{At: dueStart}
 			p := &DuePolicy{Enabled: !tc.disabled, Threshold: 100, Clock: clock, Baseline: tc.baseline, Failures: tc.failures, NotBefore: tc.notBefore}
 			if got := duePeriod(p, tc.pending, tc.countErr, run); got != tc.want {
 				t.Fatalf("policy: period %+v, want %+v", got, tc.want)
@@ -278,16 +281,16 @@ func TestDuePolicyDecisions(t *testing.T) {
 }
 
 // TestDuePolicyNotEnabledNeverReadsTheClock checks that a policy that is
-// not enabled answers without its clock, as serve does: a driver may build
-// one without a clock when maintenance is switched off.
+// not enabled answers without its clock: a driver may build one without a
+// clock when maintenance is switched off.
 func TestDuePolicyNotEnabledNeverReadsTheClock(t *testing.T) {
 	if (&DuePolicy{Threshold: 1}).Ready() {
 		t.Fatal("a policy that is not enabled is never ready")
 	}
 }
 
-// TestDuePolicyMatchesServeOnRandomPeriods drives the policy and the
-// transcription of serve through the same random sequences of idle periods
+// TestDuePolicyMatchesServeOnRandomPeriods drives the policy and
+// serveScheduler through the same random sequences of idle periods
 // (time passing or standing still, counts that rise, fall and fail, runs
 // that fail and succeed, the policy switched off and on) and requires the
 // same decision and the same state after every period. The sequences come
@@ -299,12 +302,12 @@ func TestDuePolicyMatchesServeOnRandomPeriods(t *testing.T) {
 	steps := []time.Duration{0, 0, time.Second, 30 * time.Second, time.Minute, 5 * time.Minute, time.Hour}
 	for seed := uint64(1); seed <= 200; seed++ {
 		rng := rand.New(rand.NewPCG(seed, 0))
-		clock := &fakeClock{now: dueStart}
+		clock := &fakes.Clock{At: dueStart}
 		threshold := int64(1 + rng.IntN(200))
 		p := &DuePolicy{Enabled: true, Threshold: threshold, Clock: clock}
 		serve := &serveScheduler{autoMaintain: true, looseThreshold: threshold, now: dueNow(clock)}
 		for i := range 300 {
-			clock.now = clock.now.Add(steps[rng.IntN(len(steps))])
+			clock.At = clock.At.Add(steps[rng.IntN(len(steps))])
 			if rng.IntN(40) == 0 {
 				p.Enabled = !p.Enabled
 				serve.autoMaintain = p.Enabled
@@ -329,5 +332,29 @@ func TestDuePolicyMatchesServeOnRandomPeriods(t *testing.T) {
 				t.Fatalf("seed %d, period %d (pending %d, threshold %d):\npolicy %+v, %s\n serve %+v, %s", seed, i, pending, threshold, got, state, want, wantState)
 			}
 		}
+	}
+}
+
+// TestDuePolicyBackoffSequence pins the wait after each failed run in a
+// row: one minute, doubled by every further failure and capped at one hour,
+// whatever the number of failures (a count that keeps growing must not
+// overflow the doubling), and the instant before which no run is attempted.
+func TestDuePolicyBackoffSequence(t *testing.T) {
+	clock := &fakes.Clock{At: dueStart}
+	p := DuePolicy{Enabled: true, Threshold: 1, Clock: clock}
+	m := time.Minute
+	want := []time.Duration{m, 2 * m, 4 * m, 8 * m, 16 * m, 32 * m, 60 * m, 60 * m, 60 * m}
+	for i := 0; i < 200; i++ {
+		wait := p.Ran(RunResult{}, errDueRun)
+		wantWait := 60 * m
+		if i < len(want) {
+			wantWait = want[i]
+		}
+		if wait != wantWait || p.Failures != i+1 || !p.NotBefore.Equal(dueStart.Add(wantWait)) {
+			t.Fatalf("failure %d: wait %v until %v, want %v until %v", i+1, wait, p.NotBefore, wantWait, dueStart.Add(wantWait))
+		}
+	}
+	if wait := p.Ran(RunResult{}, nil); wait != 0 || p.Failures != 0 || !p.NotBefore.IsZero() {
+		t.Fatalf("a clean run left wait %v, %d failures, not before %v", wait, p.Failures, p.NotBefore)
 	}
 }

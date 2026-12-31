@@ -13,6 +13,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // cliSyncIndexForTest fills the sidecar db from repo with index sync, in
@@ -39,7 +40,7 @@ func cliSyncIndexForTest(t *testing.T, repo, db string) {
 // before the repack, and new writes, keep working: serve repacks under
 // handles that stay open.
 func TestMaintenanceRunCommandPacksAndKeepsReadsWorking(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := cliInitRepoForTest(t)
 	for i := 0; i < 20; i++ {
 		cliPutDocForTest(t, repo, "notes", fmt.Sprintf("n%02d", i), fmt.Sprintf(`{"i":%d}`, i))
@@ -120,7 +121,7 @@ func TestMaintenanceRunCommandPacksAndKeepsReadsWorking(t *testing.T) {
 // repository lock, and fails on a directory that is no repository without
 // creating a lock file there.
 func TestMaintenanceRunIgnoresBrokenManifestAndReportsBusy(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := cliInitRepoForTest(t)
 	cliPutDocForTest(t, repo, "c", "d", `{"x":1}`)
 	if err := os.WriteFile(filepath.Join(repo, "db.yaml"), []byte("version: not-a-number\n"), 0o644); err != nil {

@@ -23,8 +23,11 @@ import (
 // (p.Repo(...).PutService(...)), without a variable to take the address of.
 type Repo struct {
 	// Store is the git adapter of the use cases, bound to the repository.
-	// Its owner calls it directly for what has no use case: fetch, sync and
-	// push.
+	// Its owner gives it to the use cases only that root builds (the CLI's)
+	// and calls it directly for what has no use case: the status of the
+	// repository and git gc (the CLI), a fetch of origin and the wait for
+	// the pack compaction of the repository (the SDK's Client.Fetch and
+	// Client.Close). Sync and push go through RemoteService.
 	Store *gitrepo.Store
 	// repoPath is the repository of Store, as its driver resolved it; every
 	// use case r builds is bound to it.
@@ -43,74 +46,50 @@ type Repo struct {
 // that two clients or invocations of one repository share its handle), or a
 // blank one, which the use cases reject with domain.ErrRepoPathRequired
 // where they check their arguments.
-//
-// Time: O(1) | Space: O(1).
 func (p *Process) Repo(repoPath string, options gitrepo.StoreOptions) Repo {
 	return Repo{Store: p.Git.NewStore(repoPath, options), repoPath: repoPath, p: p}
 }
 
-// docPorts returns the stores of the document use cases of r: the one store,
-// which reads and writes.
-//
-// Time: O(1) | Space: O(1).
-func (r Repo) docPorts() docapp.Ports {
-	return docapp.Ports{Read: r.Store, Write: r.Store}
-}
-
 // GetService returns the read of a document, in a repository with layout.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) GetService(layout domain.StreamLayout) *docapp.GetService {
-	return docapp.NewGetService(r.repoPath, r.docPorts(), r.p.Codecs, layout)
+	return docapp.NewGetService(r.repoPath, docapp.GetPorts{Read: r.Store, Decoder: r.p.Codecs.Decoder, Patcher: r.p.Codecs.Patcher}, layout)
 }
 
 // LogService returns the history of a document, in a repository with layout.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) LogService(layout domain.StreamLayout) *docapp.LogService {
-	return docapp.NewLogService(r.repoPath, r.docPorts(), r.p.Codecs, layout)
+	return docapp.NewLogService(r.repoPath, docapp.LogPorts{Read: r.Store, Decoder: r.p.Codecs.Decoder}, layout)
 }
 
 // PutService returns the write of a whole document, in a repository with
 // layout and mode, whose collections validate what they enforce.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) PutService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PutService {
-	return docapp.NewPutService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode, docapp.Options{Schema: r.validator()})
+	return docapp.NewPutService(r.repoPath, docapp.PutPorts{Write: r.Store, Canonicalizer: r.p.Codecs.Canonicalizer, Encoder: r.p.Codecs.Encoder, Clock: r.p.Codecs.Clock, IDs: r.p.Codecs.IDs}, layout, mode, docapp.Options{Schema: r.validator()})
 }
 
 // PatchService returns the JSON Patch of a document, in a repository with
 // layout and mode, whose collections validate what they enforce.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) PatchService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.PatchService {
-	return docapp.NewPatchService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode, docapp.Options{Schema: r.validator()})
+	return docapp.NewPatchService(r.repoPath, docapp.PatchPorts{Read: r.Store, Write: r.Store, Canonicalizer: r.p.Codecs.Canonicalizer, Encoder: r.p.Codecs.Encoder, Decoder: r.p.Codecs.Decoder, Patcher: r.p.Codecs.Patcher, Clock: r.p.Codecs.Clock, IDs: r.p.Codecs.IDs}, layout, mode, docapp.Options{Schema: r.validator()})
 }
 
 // DeleteService returns the deletion of a document (a tombstone), in a
 // repository with layout and mode.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) DeleteService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.DeleteService {
-	return docapp.NewDeleteService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode)
+	return docapp.NewDeleteService(r.repoPath, docapp.DeletePorts{Read: r.Store, Write: r.Store, Decoder: r.p.Codecs.Decoder, Encoder: r.p.Codecs.Encoder, Clock: r.p.Codecs.Clock, IDs: r.p.Codecs.IDs}, layout, mode)
 }
 
 // RevertService returns the revert of a document to an earlier transaction,
 // in a repository with layout and mode, whose collections validate what they
 // enforce.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) RevertService(layout domain.StreamLayout, mode domain.HistoryMode) *docapp.RevertService {
-	return docapp.NewRevertService(r.repoPath, r.docPorts(), r.p.Codecs, layout, mode, docapp.Options{Schema: r.validator()})
+	return docapp.NewRevertService(r.repoPath, docapp.RevertPorts{Read: r.Store, Write: r.Store, Canonicalizer: r.p.Codecs.Canonicalizer, Encoder: r.p.Codecs.Encoder, Decoder: r.p.Codecs.Decoder, Patcher: r.p.Codecs.Patcher, Clock: r.p.Codecs.Clock, IDs: r.p.Codecs.IDs}, layout, mode, docapp.Options{Schema: r.validator()})
 }
 
 // validator returns the schema validator of the writes of r: it reads the
 // policy and the schema of a collection from the store, and keeps what it
 // compiles in the cache of the process. Put, patch and revert share it.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) validator() *schema.DocumentValidator {
-	return schema.NewDocumentValidator(r.Store, r.p.schemas)
+	return schema.NewDocumentValidator(r.Store, &r.p.schemas)
 }
 
 // IndexSyncService returns the sync of sidecar from the repository: the
@@ -131,10 +110,6 @@ func (r Repo) validator() *schema.DocumentValidator {
 // the repository only through the store, which is bound to it.
 // Why the monotonic clock: the sync's clock only times syncs for the
 // observer, and a duration must not follow changes of the wall clock.
-//
-// Time: O(1) | Space: O(1).
 func (r Repo) IndexSyncService(sidecar indexapp.Store, observer indexapp.Observer) *indexapp.SyncService {
-	codecs := r.p.Codecs
-	codecs.Clock = platform.MonotonicClock{}
-	return indexapp.NewSyncService(indexapp.Ports{Fetcher: r.Store, Commits: r.Store, Store: sidecar}, codecs, indexapp.Options{Observer: observer, IndexSpecs: r.Store})
+	return indexapp.NewSyncService(indexapp.Ports{Fetcher: r.Store, Commits: r.Store, Store: sidecar, Canonicalizer: r.p.Codecs.Canonicalizer, Decoder: r.p.Codecs.Decoder, Patcher: r.p.Codecs.Patcher, Clock: platform.MonotonicClock{}}, indexapp.Options{Observer: observer, IndexSpecs: r.Store})
 }

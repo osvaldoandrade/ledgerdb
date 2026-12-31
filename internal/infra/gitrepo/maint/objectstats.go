@@ -23,8 +23,9 @@ import (
 // with the error, and callers discard them.
 // Concurrency: reads only; safe beside any other operation.
 //
-// Time: O(n) | Space: O(d), where n is the number of entries below objects/
-// and d the number of entries of its largest directory.
+// Time: O(n·log d) | Space: O(d), where n is the number of entries below
+// objects/ and d the number of entries of its largest directory, each
+// listing being sorted.
 func ObjectStats(ctx context.Context, gitDir string) (domain.ObjectStats, error) {
 	var stats domain.ObjectStats
 	objectsDir := filepath.Join(gitDir, "objects")
@@ -46,11 +47,12 @@ func ObjectStats(ctx context.Context, gitDir string) (domain.ObjectStats, error)
 // directories named by the rest of an object id, 38 hex digits for SHA-1 or
 // 62 for SHA-256, which leaves out git's tmp_obj_* files.
 //
-// Errors: ctx.Err() itself, checked before each fan-out directory; "read
-// objects directory: <cause>"; "stat loose object: <cause>".
+// Errors: ctx.Err() itself, checked before each fan-out directory. Other
+// errors name the failed step.
 //
-// Time: O(n) | Space: O(d), where n is the number of entries below
-// objectsDir and d the number of entries of its largest directory.
+// Time: O(n·log d) | Space: O(d), where n is the number of entries below
+// objectsDir and d the number of entries of its largest directory, each
+// listing being sorted.
 func countLooseObjects(ctx context.Context, objectsDir string, stats *domain.ObjectStats) error {
 	fanout, err := os.ReadDir(objectsDir)
 	if err != nil {
@@ -94,12 +96,13 @@ func countLooseObjects(ctx context.Context, objectsDir string, stats *domain.Obj
 // counts, and returns the object count of the largest pack. A missing
 // directory holds no pack.
 //
-// Errors: "read pack directory: <cause>"; "stat pack file: <cause>". An
-// index that cannot be read (removed or replaced while listing, or not of
-// version 2) adds its bytes but no objects.
+// Errors: each names the failed step and wraps its cause. An index that
+// cannot be read (removed or replaced while listing, or not of version 2)
+// adds its bytes but no objects.
 //
-// Time: O(p) | Space: O(p), where p is the number of entries in packDir;
-// each index costs two reads of 4 bytes.
+// Time: O(p·log p) | Space: O(p), where p is the number of entries in
+// packDir, listed sorted; each index costs an open and two reads, of 8 and
+// of 4 bytes.
 func countPacks(packDir string, stats *domain.ObjectStats) (int64, error) {
 	entries, err := os.ReadDir(packDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -136,11 +139,11 @@ func countPacks(packDir string, stats *domain.ObjectStats) (int64, error) {
 // without loading it: the last entry of its fan-out table, which counts the
 // objects whose id starts with a byte up to 0xff, that is all of them.
 //
-// Errors: the operating system's, unwrapped (io.EOF for a short file);
-// "<name>: unsupported pack index version" for a file that does not start
-// with the version 2 magic "\377tOc".
+// Errors: the operating system's, unwrapped (io.EOF for a short file); one
+// that names the file when it does not start with the version 2 magic
+// "\377tOc".
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1): an open, a read of 8 bytes and one of 4.
 func packIndexObjectCount(path string) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {

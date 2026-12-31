@@ -7,3 +7,7 @@ package migrate
 // idiom). Read-only: assigned once at initialisation and never written; it
 // holds a function and no state, so the tests share it safely.
 var DiscoverMigrations = discoverMigrations
+
+// SplitMigrationName lets the external tests compare the rule of a
+// migration's file name with the regular expression it replaced.
+var SplitMigrationName = splitMigrationName

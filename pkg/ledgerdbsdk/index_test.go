@@ -2,13 +2,18 @@ package ledgerdbsdk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
+	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestConcurrentOpenIndexKeepsOneHandle calls OpenIndex from eight
@@ -46,7 +51,7 @@ func TestConcurrentOpenIndexKeepsOneHandle(t *testing.T) {
 		}
 		close(begin)
 		for i := 0; i < callers; i++ {
-			if err := <-errs; err != nil {
+			if err := testutil.Receive(t, "the return of every OpenIndex call", errs); err != nil {
 				t.Fatalf("round %d: OpenIndex: %v", round, err)
 			}
 		}
@@ -109,6 +114,81 @@ func TestGetIndexedReadsTheTableOfItsOwnCollection(t *testing.T) {
 				if indexed, err := client.GetIndexed(ctx, miss[0], miss[1]); err != ErrNotFound {
 					t.Errorf("GetIndexed(%s, %s) = %+v, %v; want ErrNotFound: the document belongs to the other collection", miss[0], miss[1], indexed, err)
 				}
+			}
+		})
+	}
+}
+
+// TestGetIndexedIntoDecodesThePayloadOfTheRow checks GetIndexedInto, the read
+// of the sidecar that also decodes: it returns the row GetIndexed returns
+// and decodes its payload into the target; the empty payload of a deleted
+// document leaves the target as it was, with Deleted set; and every failure
+// comes back as it is, with a zero row: ErrNotFound for an id the sidecar
+// does not hold, the decoding error for a target the payload does not fit,
+// and ErrIndexNotOpen once the sidecar is closed.
+//
+// No test called the function: a change of the decoding, or of what happens
+// to the target of a deleted document, changed what programs read without
+// any test noticing.
+func TestGetIndexedIntoDecodesThePayloadOfTheRow(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []IndexMode{IndexModeState, IndexModeHistory} {
+		t.Run(string(mode), func(t *testing.T) {
+			cfg := offlineTestConfig(newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend))
+			cfg.Index.Mode = mode
+			client := newFormatTestClient(t, cfg)
+			for id, payload := range map[string]string{"kept": `{"name":"Ana","age":7}`, "gone": `{"name":"Bia","age":8}`} {
+				if _, err := client.Put(ctx, "users", id, []byte(payload)); err != nil {
+					t.Fatalf("Put users/%s: %v", id, err)
+				}
+			}
+			if _, err := client.Delete(ctx, "users", "gone"); err != nil {
+				t.Fatalf("Delete users/gone: %v", err)
+			}
+			if err := client.OpenIndex(ctx); err != nil {
+				t.Fatalf("OpenIndex: %v", err)
+			}
+			if _, err := client.SyncIndex(ctx); err != nil {
+				t.Fatalf("SyncIndex: %v", err)
+			}
+			type user struct {
+				Name string `json:"name"`
+				Age  int    `json:"age"`
+			}
+
+			var kept user
+			row, err := client.GetIndexedInto(ctx, "users", "kept", &kept)
+			if err != nil || kept != (user{Name: "Ana", Age: 7}) {
+				t.Fatalf("GetIndexedInto(users, kept) decoded %+v, %v; want Ana, 7", kept, err)
+			}
+			plain, err := client.GetIndexed(ctx, "users", "kept")
+			if err != nil || !reflect.DeepEqual(row, plain) || row.DocID != "kept" || row.Deleted {
+				t.Errorf("GetIndexedInto(users, kept) = %+v; want the row of GetIndexed, %+v (%v)", row, plain, err)
+			}
+
+			untouched := user{Name: "as it was", Age: -1}
+			gone := untouched
+			row, err = client.GetIndexedInto(ctx, "users", "gone", &gone)
+			if err != nil || !row.Deleted || len(row.Payload) != 0 || gone != untouched {
+				t.Errorf("GetIndexedInto(users, gone) = %+v (payload %q), %v, target %+v; want the deleted row without payload and the target untouched",
+					row, row.Payload, err, gone)
+			}
+
+			missing := untouched
+			if row, err := client.GetIndexedInto(ctx, "users", "never", &missing); err != ErrNotFound || !reflect.DeepEqual(row, IndexedDoc{}) || missing != untouched {
+				t.Errorf("GetIndexedInto(users, never) = %+v, %v, target %+v; want a zero row, ErrNotFound and the target untouched", row, err, missing)
+			}
+			var number int
+			var typeErr *json.UnmarshalTypeError
+			if row, err := client.GetIndexedInto(ctx, "users", "kept", &number); !errors.As(err, &typeErr) || !reflect.DeepEqual(row, IndexedDoc{}) {
+				t.Errorf("GetIndexedInto(users, kept) into an int = %+v, %v; want a zero row and the decoding error", row, err)
+			}
+
+			if err := client.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if row, err := client.GetIndexedInto(ctx, "users", "kept", &kept); err != ErrIndexNotOpen || !reflect.DeepEqual(row, IndexedDoc{}) {
+				t.Errorf("GetIndexedInto after Close = %+v, %v; want a zero row and ErrIndexNotOpen", row, err)
 			}
 		})
 	}
@@ -183,5 +263,126 @@ func TestSyncIndexBuildsDeclaredIndexesAndCountsViolations(t *testing.T) {
 				t.Errorf("SyncIndex after the duplicate was resolved = %+v, %v; want no unique violation", result, err)
 			}
 		})
+	}
+}
+
+// TestHistoryIndexSurvivesTheReplayOfItsCommit checks a history-mode
+// sidecar of an append repository against the client's own Sync. The clone
+// writes a document and patches it, without publishing, and indexes both
+// commits; another clone publishes a document; Sync then replays the two
+// local commits on top of origin's, so the commit the sidecar recorded is
+// no longer in the history of main. The next index sync used to fail with
+// "last indexed commit not found in repo", and so did every one after it:
+// the SDK has no call that rebuilds a sidecar. It must rebuild the sidecar
+// from main instead, say so, and leave each row as main has it, the patch
+// applied once. With ConflictTheirs the local version of a document that
+// both sides wrote leaves main altogether, and the rebuilt row is origin's.
+func TestHistoryIndexSurvivesTheReplayOfItsCommit(t *testing.T) {
+	remote := sdkSyncRemote(t)
+	ctx := context.Background()
+	a, b := sdkSyncRepos(t, remote)
+	clientB := sdkSyncClient(t, b, true)
+	cfg := DefaultConfig(a)
+	cfg.AutoSync = false
+	cfg.Index.Mode = IndexModeHistory
+	clientA := newFormatTestClient(t, cfg)
+	indexed := func(docID string) string {
+		t.Helper()
+		doc, err := clientA.GetIndexed(ctx, "users", docID)
+		if err != nil {
+			t.Fatalf("GetIndexed users/%s: %v", docID, err)
+		}
+		return string(doc.Payload)
+	}
+
+	if _, err := clientA.PutJSON(ctx, "users", "alice", map[string]any{"n": []int{1}}); err != nil {
+		t.Fatalf("local put: %v", err)
+	}
+	if _, err := clientA.Patch(ctx, "users", "alice", []byte(`[{"op":"add","path":"/n/-","value":2}]`)); err != nil {
+		t.Fatalf("local patch: %v", err)
+	}
+	if err := clientA.OpenIndex(ctx); err != nil {
+		t.Fatalf("OpenIndex: %v", err)
+	}
+	first, err := clientA.SyncIndex(ctx)
+	if err != nil || first.Reset || first.LastCommit != sdkMainHead(t, a) {
+		t.Fatalf("index sync of the local commits = %+v, %v", first, err)
+	}
+	if _, err := clientB.PutJSON(ctx, "users", "bob", map[string]any{"v": "b"}); err != nil {
+		t.Fatalf("remote put: %v", err)
+	}
+	synced, err := clientA.Sync(ctx, SyncOptions{})
+	if err != nil || synced.Replayed != 2 || !synced.Pushed {
+		t.Fatalf("Sync = %+v, %v; want the two local commits replayed and pushed", synced, err)
+	}
+
+	second, err := clientA.SyncIndex(ctx)
+	if err != nil {
+		t.Fatalf("index sync after the replay: %v", err)
+	}
+	if !second.Reset || second.LastCommit != synced.LocalHead || second.DocsUpserted != 4 {
+		t.Errorf("index sync after the replay = %+v; want a rebuild of the four transactions of main, at %s", second, synced.LocalHead)
+	}
+	if got := indexed("alice"); got != `{"n":[1,2]}` {
+		t.Errorf("alice = %s, want the patch applied once: {\"n\":[1,2]}", got)
+	}
+	if got := indexed("bob"); got != `{"v":"b"}` {
+		t.Errorf("bob = %s, want the document origin had", got)
+	}
+	if third, err := clientA.SyncIndex(ctx); err != nil || third.Reset || third.TxsApplied != 0 {
+		t.Errorf("the index sync after the rebuild = %+v, %v; want nothing left to do", third, err)
+	}
+
+	// The local version of a document both sides wrote, indexed, then set
+	// aside by the sync: the rebuilt row is the one main has.
+	if _, err := clientA.PutJSON(ctx, "users", "bob", map[string]any{"v": "local"}); err != nil {
+		t.Fatalf("local put of bob: %v", err)
+	}
+	if _, err := clientA.SyncIndex(ctx); err != nil || indexed("bob") != `{"v":"local"}` {
+		t.Fatalf("index sync of the local version: %v, bob = %s", err, indexed("bob"))
+	}
+	if _, err := clientB.PutJSON(ctx, "users", "bob", map[string]any{"v": "remote"}); err != nil {
+		t.Fatalf("remote put of bob: %v", err)
+	}
+	if resolved, err := clientA.Sync(ctx, SyncOptions{OnConflict: ConflictTheirs}); err != nil || len(resolved.Conflicts) != 1 {
+		t.Fatalf("Sync with theirs = %+v, %v", resolved, err)
+	}
+	if fourth, err := clientA.SyncIndex(ctx); err != nil || !fourth.Reset || indexed("bob") != `{"v":"remote"}` {
+		t.Errorf("index sync after the resolution = %+v, %v, bob = %s; want a rebuild and origin's version", fourth, err, indexed("bob"))
+	}
+}
+
+// TestHistoryIndexOfACommitTheRepositoryLacksStillFails checks the error
+// that remains: a history sidecar whose recorded commit the repository does
+// not hold at all, as the sidecar of another repository, is not rebuilt.
+// The sync fails with "last indexed commit not found in repo", every time,
+// and leaves the rows alone.
+func TestHistoryIndexOfACommitTheRepositoryLacksStillFails(t *testing.T) {
+	ctx := context.Background()
+	cfg := offlineTestConfig(newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend))
+	cfg.Index.Mode = IndexModeHistory
+	client := newFormatTestClient(t, cfg)
+	putFormatTestDocs(t, client, "users", "u1")
+	if err := client.OpenIndex(ctx); err != nil {
+		t.Fatalf("OpenIndex: %v", err)
+	}
+	if _, err := client.SyncIndex(ctx); err != nil {
+		t.Fatalf("SyncIndex: %v", err)
+	}
+	db, err := client.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE ledger_index_state SET last_commit = ?", strings.Repeat("ab", 20)); err != nil {
+		t.Fatalf("record a commit of another repository: %v", err)
+	}
+	for range 2 {
+		result, err := client.SyncIndex(ctx)
+		if !errors.Is(err, indexapp.ErrCommitNotFound) || err.Error() != "last indexed commit not found in repo" || result != (IndexSyncResult{}) {
+			t.Fatalf("SyncIndex = %+v, %v; want \"last indexed commit not found in repo\"", result, err)
+		}
+	}
+	if doc, err := client.GetIndexed(ctx, "users", "u1"); err != nil || string(doc.Payload) != `{"id":"u1"}` {
+		t.Fatalf("the row of u1 after the failed syncs = %s, %v", doc.Payload, err)
 	}
 }

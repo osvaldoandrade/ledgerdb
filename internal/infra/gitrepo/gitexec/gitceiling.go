@@ -23,8 +23,7 @@ import (
 // resolves itself.
 // A ceiling is one entry of a list and git has no way to quote the
 // separator: a parent whose path contains it (":" on POSIX) gives no
-// ceiling, and git then climbs from a directory that is not a repository,
-// as it did before there was one.
+// ceiling, and git then climbs from a directory that is not a repository.
 //
 // Time: O(d) | Space: O(d), where d is the length of dir: a few system
 // calls (see physicalDir).

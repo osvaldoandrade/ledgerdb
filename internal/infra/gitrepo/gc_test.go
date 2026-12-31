@@ -11,6 +11,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // shortenLockTimeout sets the lock timeout at target, a field of a runtime
@@ -135,7 +136,7 @@ func TestRunGCOutsideRepositoryCreatesNoLockFile(t *testing.T) {
 // gc, which failed with exit status 128 after gc had waited for the lock. It
 // is now the caller's mistake, found before the lock is taken.
 func TestRunGCRejectsAPruneGitCannotRead(t *testing.T) {
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	store, repoDir := newRepoWithDoc(t, testRuntime)
 	ctx := context.Background()
 

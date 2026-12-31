@@ -1,10 +1,10 @@
 // Package repo holds the use cases of a repository's lifecycle: create one
-// (InitService), clone one (CloneService), report its state (StatusService)
-// and write its manifest, db.yaml, when it is missing, damaged or wrong
-// (RepairManifestService).
+// (InitService), clone one (CloneService) and write its manifest, db.yaml,
+// when it is missing, damaged or wrong (RepairManifestService). Reporting
+// its state is no use case: `status` prints what the store reads.
 //
 // The package does no I/O itself: the git adapter implements the ports of
-// ports.go. InitService, StatusService and RepairManifestService are bound
+// ports.go. InitService and RepairManifestService are bound
 // to one repository, the path the driver resolved once, and so are their
 // stores; each checks that the path is not blank (domain.RequireRepoPath)
 // before it calls a port. CloneService is not bound: its target is an

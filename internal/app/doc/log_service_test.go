@@ -7,40 +7,13 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
-
-// mapHasher hashes bytes by looking them up in values ("" for bytes it does
-// not know), so a test chooses the hash of every fake blob, and with it the
-// parent links of its chain.
-type mapHasher struct {
-	values map[string]string
-}
-
-// SumHex returns the hash scripted for data.
-func (m mapHasher) SumHex(data []byte) string {
-	return m.values[string(data)]
-}
-
-// mapDecoder decodes bytes by looking them up in values and fails with
-// "missing tx" for bytes it does not know. Together with mapHasher it lets a
-// test build a chain of short fake blobs instead of encoded transactions.
-type mapDecoder struct {
-	values map[string]domain.Transaction
-}
-
-// Decode returns the transaction scripted for data.
-func (m mapDecoder) Decode(data []byte) (domain.Transaction, error) {
-	tx, ok := m.values[string(data)]
-	if !ok {
-		return domain.Transaction{}, errors.New("missing tx")
-	}
-	return tx, nil
-}
 
 // TestLogRequiresCollection checks that a log with a blank collection fails
 // with domain.ErrCollectionRequired.
 func TestLogRequiresCollection(t *testing.T) {
-	service := NewLogService("repo", Ports{Read: &fakeStore{}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", LogPorts{Read: &fakeStore{}, Decoder: fakes.MapDecoder{}}, domain.StreamLayoutFlat)
 	_, err := service.Log(context.Background(), " ", "doc")
 	if !errors.Is(err, domain.ErrCollectionRequired) {
 		t.Fatalf("expected ErrCollectionRequired, got %v", err)
@@ -50,7 +23,7 @@ func TestLogRequiresCollection(t *testing.T) {
 // TestLogNotFound checks that the log of a document whose stream has no head
 // is domain.ErrDocNotFound.
 func TestLogNotFound(t *testing.T) {
-	service := NewLogService("repo", Ports{Read: &fakeStore{head: ""}}, chain.Codecs{Decoder: mapDecoder{}, Hasher: mapHasher{}}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", LogPorts{Read: &fakeStore{head: ""}, Decoder: fakes.MapDecoder{}}, domain.StreamLayoutFlat)
 	_, err := service.Log(context.Background(), "users", "doc")
 	if !errors.Is(err, domain.ErrDocNotFound) {
 		t.Fatalf("expected ErrDocNotFound, got %v", err)
@@ -62,25 +35,24 @@ func TestLogNotFound(t *testing.T) {
 // on each full page and none on the last. The store's walk visits nothing,
 // so each page is cut from the full chain.
 func TestLogPaginatedRoundTrip(t *testing.T) {
-	// Build a chain of 5 txs: hash1 -> hash2 -> hash3 -> hash4 -> hash5 (head).
+	// Build a chain of 5 txs, tx1 to tx5 (the head), each named by the hash
+	// of its fake bytes.
 	txs := []domain.Transaction{
 		{TxID: "a", ParentHash: "", Timestamp: 1, Op: domain.TxOpPut},
-		{TxID: "b", ParentHash: "hash1", Timestamp: 2, Op: domain.TxOpPatch},
-		{TxID: "c", ParentHash: "hash2", Timestamp: 3, Op: domain.TxOpPatch},
-		{TxID: "d", ParentHash: "hash3", Timestamp: 4, Op: domain.TxOpPatch},
-		{TxID: "e", ParentHash: "hash4", Timestamp: 5, Op: domain.TxOpPatch},
+		{TxID: "b", ParentHash: hashOf("tx1"), Timestamp: 2, Op: domain.TxOpPatch},
+		{TxID: "c", ParentHash: hashOf("tx2"), Timestamp: 3, Op: domain.TxOpPatch},
+		{TxID: "d", ParentHash: hashOf("tx3"), Timestamp: 4, Op: domain.TxOpPatch},
+		{TxID: "e", ParentHash: hashOf("tx4"), Timestamp: 5, Op: domain.TxOpPatch},
 	}
 	decoderValues := map[string]domain.Transaction{}
-	hasherValues := map[string]string{}
 	blobs := make([]chain.TxBlob, len(txs))
 	for i, tx := range txs {
 		key := "tx" + string(rune('1'+i))
 		decoderValues[key] = tx
-		hasherValues[key] = "hash" + string(rune('1'+i))
 		blobs[i] = chain.TxBlob{Bytes: []byte(key)}
 	}
-	store := &fakeStore{head: "hash5", txs: blobs}
-	service := NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: mapDecoder{values: decoderValues}, Hasher: mapHasher{values: hasherValues}}, domain.StreamLayoutFlat)
+	store := &fakeStore{head: hashOf("tx5"), txs: blobs}
+	service := NewLogService("repo", LogPorts{Read: store, Decoder: fakes.MapDecoder{Txs: decoderValues}}, domain.StreamLayoutFlat)
 
 	// Page 1 of 2 (limit 2, expect 2 entries + next cursor).
 	page, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Limit: 2})
@@ -90,7 +62,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	if len(page.Entries) != 2 {
 		t.Fatalf("page1: expected 2 entries, got %d", len(page.Entries))
 	}
-	if page.Entries[0].TxHash != "hash5" || page.Entries[1].TxHash != "hash4" {
+	if page.Entries[0].TxHash != hashOf("tx5") || page.Entries[1].TxHash != hashOf("tx4") {
 		t.Fatalf("page1: unexpected order: %+v", page.Entries)
 	}
 	if page.NextCursor == "" {
@@ -105,7 +77,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	if len(page2.Entries) != 2 {
 		t.Fatalf("page2: expected 2 entries, got %d", len(page2.Entries))
 	}
-	if page2.Entries[0].TxHash != "hash3" || page2.Entries[1].TxHash != "hash2" {
+	if page2.Entries[0].TxHash != hashOf("tx3") || page2.Entries[1].TxHash != hashOf("tx2") {
 		t.Fatalf("page2: unexpected order: %+v", page2.Entries)
 	}
 	if page2.NextCursor == "" {
@@ -120,7 +92,7 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 	if len(page3.Entries) != 1 {
 		t.Fatalf("page3: expected 1 entry, got %d", len(page3.Entries))
 	}
-	if page3.Entries[0].TxHash != "hash1" {
+	if page3.Entries[0].TxHash != hashOf("tx1") {
 		t.Fatalf("page3: unexpected entry: %+v", page3.Entries)
 	}
 	if page3.NextCursor != "" {
@@ -133,16 +105,10 @@ func TestLogPaginatedRoundTrip(t *testing.T) {
 func TestLogPaginatedRejectsInvalidCursor(t *testing.T) {
 	tx1 := domain.Transaction{TxID: "a", ParentHash: "", Timestamp: 1, Op: domain.TxOpPut}
 	store := &fakeStore{
-		head: "hash1",
+		head: hashOf("tx1"),
 		txs:  []chain.TxBlob{{Bytes: []byte("tx1")}},
 	}
-	service := NewLogService("repo", Ports{Read: store},
-		chain.Codecs{
-			Decoder: mapDecoder{values: map[string]domain.Transaction{"tx1": tx1}},
-			Hasher:  mapHasher{values: map[string]string{"tx1": "hash1"}},
-		},
-		domain.StreamLayoutFlat,
-	)
+	service := NewLogService("repo", LogPorts{Read: store, Decoder: fakes.MapDecoder{Txs: map[string]domain.Transaction{"tx1": tx1}}}, domain.StreamLayoutFlat)
 
 	_, err := service.LogPaginated(context.Background(), "users", "doc", LogOptions{Cursor: "not-a-cursor!"})
 	if !errors.Is(err, ErrInvalidCursor) {
@@ -155,32 +121,25 @@ func TestLogPaginatedRejectsInvalidCursor(t *testing.T) {
 // and the log lists them from the head down.
 func TestLogOrdersByParentChain(t *testing.T) {
 	tx1 := domain.Transaction{TxID: "a", ParentHash: "", Timestamp: 1, Op: domain.TxOpPut}
-	tx2 := domain.Transaction{TxID: "b", ParentHash: "hash1", Timestamp: 2, Op: domain.TxOpPatch}
-	tx3 := domain.Transaction{TxID: "c", ParentHash: "hash2", Timestamp: 3, Op: domain.TxOpPut}
+	tx2 := domain.Transaction{TxID: "b", ParentHash: hashOf("tx1"), Timestamp: 2, Op: domain.TxOpPatch}
+	tx3 := domain.Transaction{TxID: "c", ParentHash: hashOf("tx2"), Timestamp: 3, Op: domain.TxOpPut}
 
-	decoder := mapDecoder{
-		values: map[string]domain.Transaction{
+	decoder := fakes.MapDecoder{
+		Txs: map[string]domain.Transaction{
 			"tx1": tx1,
 			"tx2": tx2,
 			"tx3": tx3,
 		},
 	}
-	hasher := mapHasher{
-		values: map[string]string{
-			"tx1": "hash1",
-			"tx2": "hash2",
-			"tx3": "hash3",
-		},
-	}
 	store := &fakeStore{
-		head: "hash3",
+		head: hashOf("tx3"),
 		txs: []chain.TxBlob{
 			{Bytes: []byte("tx1")},
 			{Bytes: []byte("tx2")},
 			{Bytes: []byte("tx3")},
 		},
 	}
-	service := NewLogService("repo", Ports{Read: store}, chain.Codecs{Decoder: decoder, Hasher: hasher}, domain.StreamLayoutFlat)
+	service := NewLogService("repo", LogPorts{Read: store, Decoder: decoder}, domain.StreamLayoutFlat)
 
 	entries, err := service.Log(context.Background(), "users", "doc")
 	if err != nil {
@@ -189,7 +148,7 @@ func TestLogOrdersByParentChain(t *testing.T) {
 	if len(entries) != 3 {
 		t.Fatalf("expected 3 entries, got %d", len(entries))
 	}
-	if entries[0].TxHash != "hash3" || entries[1].TxHash != "hash2" || entries[2].TxHash != "hash1" {
+	if entries[0].TxHash != hashOf("tx3") || entries[1].TxHash != hashOf("tx2") || entries[2].TxHash != hashOf("tx1") {
 		t.Fatalf("unexpected order: %+v", entries)
 	}
 }

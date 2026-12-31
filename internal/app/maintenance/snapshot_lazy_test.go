@@ -10,9 +10,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -23,6 +23,11 @@ import (
 // which lets tests run the service repeatedly. It counts the files a walk
 // visits and the full loads, so a test sees what a run read. Unlike
 // charStore, no test pins the bytes it writes. Not safe for concurrent use.
+// Why it is not memstore.Store: that store keeps any number of streams by
+// path, with a writer apart from it. These tests work on one stream through
+// one value: they read its files in write order (names), take its clock (ts)
+// and its head to forge a transaction, and add one that does not validate
+// (store), which a memstore.Writer, that encodes what it stores, cannot.
 type walkStore struct {
 	t      *testing.T
 	stream string
@@ -50,7 +55,7 @@ func (w *walkStore) head() string {
 	if len(w.names) == 0 {
 		return ""
 	}
-	return hash.SHA256{}.SumHex(w.files[w.names[len(w.names)-1]])
+	return domain.TxHash(w.files[w.names[len(w.names)-1]])
 }
 
 // append encodes tx as the next transaction of the stream: an id (unless tx
@@ -68,7 +73,7 @@ func (w *walkStore) append(tx domain.Transaction) {
 	tx.Timestamp = w.ts
 	tx.Collection, tx.DocID = "users", "doc1"
 	tx.ParentHash = w.head()
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		w.t.Fatalf("encode: %v", err)
 	}
@@ -87,8 +92,8 @@ func (w *walkStore) store(tx domain.Transaction, data []byte) {
 // LoadStreamHead returns the head; it never fails.
 //
 // Time: O(s) | Space: O(1), as head.
-func (w *walkStore) LoadStreamHead(context.Context, string) (string, error) {
-	return w.head(), nil
+func (w *walkStore) LoadStreamHead(context.Context, string) (string, int64, error) {
+	return w.head(), 0, nil
 }
 
 // LoadStreamTxs returns every file of the stream, oldest first, and counts
@@ -135,38 +140,16 @@ func (w *walkStore) PutTx(_ context.Context, write chain.TxWrite) (chain.PutResu
 	return chain.PutResult{TxHash: write.TxHash, TxID: write.Tx.TxID}, nil
 }
 
-// ticker is a chain.Clock that moves one nanosecond forward on every reading,
-// from 1.8e18 ns, so every snapshot gets a time, and so a file name in
-// walkStore, of its own, later than the seeded transactions. That is why it
-// is neither fakeClock, which stands still, nor runTestClock, which counts
-// seconds from the zero time. Not safe for concurrent use.
-type ticker struct{ n int64 }
-
-// Now advances the clock by one nanosecond and returns the new time.
-func (c *ticker) Now() time.Time {
-	c.n++
-	return time.Unix(0, 1_800_000_000_000_000_000+c.n)
-}
-
 // newLazySnapshotService wires the production codecs around store, in
-// append mode, with a ticker and a fixed id generator, in a service bound to
+// append mode, with a fixed id generator and a clock that moves one
+// nanosecond forward on every reading, from 1.8e18 ns, in a service bound to
 // "repo", which neither it nor its fakes read. Its lister lists testStream
 // alone.
+// Why that clock: every snapshot gets a time, and so a file name in
+// walkStore, of its own, later than the seeded transactions, which a clock
+// that stands still, or one that counts from the zero time, would not give.
 func newLazySnapshotService(store *walkStore) *SnapshotService {
-	return NewSnapshotService(
-		"repo",
-		SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store},
-		chain.Codecs{
-			Canonicalizer: canonicaljson.Canonicalizer{},
-			Encoder:       txv3.Encoder{},
-			Decoder:       txv3.Decoder{},
-			Patcher:       jsonpatch.Patcher{},
-			Hasher:        hash.SHA256{},
-			Clock:         &ticker{},
-			IDs:           fakeIDGen{id: "01HSNAPSHOT000000000000000"},
-		},
-		domain.HistoryModeAppend,
-	)
+	return NewSnapshotService("repo", SnapshotPorts{Streams: fakeStreamLister{streams: []string{testStream}}, Read: store, Write: store, Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}, Clock: &fakes.TickClock{Start: time.Unix(0, 1_800_000_000_000_000_000), Step: time.Nanosecond}, IDs: fakes.IDs{ID: "01HSNAPSHOT000000000000000"}}, domain.HistoryModeAppend)
 }
 
 // patchN appends n patches that set /n to from, from+1, ..., from+n-1.
@@ -196,7 +179,7 @@ func TestSnapshotIsNotRepeatedOnceTheChainIsShort(t *testing.T) {
 	if store.fullLoads != 0 {
 		t.Fatal("the snapshot service must read the stream lazily")
 	}
-	headTx, err := txv3.Decode(store.files[store.names[len(store.names)-1]])
+	headTx, err := txv3.Decoder{}.Decode(store.files[store.names[len(store.names)-1]])
 	if err != nil || headTx.Op != domain.TxOpMerge || string(headTx.Snapshot) != `{"n":20}` {
 		t.Fatalf("unexpected snapshot tx %+v (%v)", headTx, err)
 	}
@@ -253,7 +236,7 @@ func TestSnapshotHandlesDocumentRecreatedAfterDelete(t *testing.T) {
 	if err != nil || result.Snapshotted != 1 || len(result.Issues) != 0 {
 		t.Fatalf("a re-created document must be snapshotted: %+v %v", result, err)
 	}
-	headTx, err := txv3.Decode(store.files[store.names[len(store.names)-1]])
+	headTx, err := txv3.Decoder{}.Decode(store.files[store.names[len(store.names)-1]])
 	if err != nil || string(headTx.Snapshot) != `{"n":4}` {
 		t.Fatalf("unexpected snapshot %s (%v)", headTx.Snapshot, err)
 	}

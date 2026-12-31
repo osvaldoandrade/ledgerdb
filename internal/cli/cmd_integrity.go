@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 
@@ -9,21 +8,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
-
-// newIntegrityCmd builds `integrity`, the group of the commands that check
-// the hash chains.
-func newIntegrityCmd(*RootOptions) *cobra.Command {
-	return groupCmd("integrity", "Verify ledger integrity")
-}
-
-// IntegrityVerifier is what `integrity verify` calls on its use case, which
-// is bound to the repository of the invocation. integrityapp.VerifyService
-// implements it.
-type IntegrityVerifier interface {
-	// Verify checks the streams opts selects and reports their problems as
-	// issues, not as an error.
-	Verify(ctx context.Context, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error)
-}
 
 // integrityFlags are the flags of `integrity verify`: the options of the
 // verify, which the flags write into, and --fail-on-issues, which only the
@@ -40,14 +24,13 @@ type integrityFlags struct {
 //
 // Errors: those of integrityFlags.check, before the repository is touched;
 // integrityapp.ErrBaseCommitNotFound, wrapped, for a --since commit that
-// does not resolve, exit 2; those of integrityFlags.verdict, after the
-// report is printed; the other errors of the verify, exit 1. Issues alone
-// are no error.
+// does not resolve; those of integrityFlags.verdict, after the report is
+// printed; the other errors of the verify. Issues alone are no error.
 // Concurrency: see RootOptions; the verify runs its own workers, which have
 // ended when it returns.
 //
-// Time: O(i) | Space: O(i) for the command, where i is the number of issues,
-// plus the verify.
+// Time: O(1) | Space: O(1) to build. RunE: O(i) | O(i), where i is the number
+// of issues, plus the verify.
 func newIntegrityVerifyCmd(opts *RootOptions) *cobra.Command {
 	var f integrityFlags
 	cmd := &cobra.Command{
@@ -78,14 +61,14 @@ and alerting can act on the exit code.`,
 			}
 			service := opts.deps.Inspect.VerifyService(opts.Config)
 			var result integrityapp.VerifyResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Verifying integrity", func() (err error) {
+			err := spin(cmd, opts, renderer.accent, "Verifying integrity", func() (err error) {
 				result, err = service.Verify(cmd.Context(), f.VerifyOptions)
 				return err
 			})
 			if err != nil {
 				return err
 			}
-			if err := writeIntegrityResult(cmd, result, opts.JSONOutput); err != nil {
+			if err := writeIntegrityResult(cmd, result, opts); err != nil {
 				return err
 			}
 			return f.verdict(result)
@@ -134,7 +117,8 @@ func (f *integrityFlags) verdict(result integrityapp.VerifyResult) error {
 //
 // Invariants: Issues is absent when there is none; the scope fields are set
 // only by --incremental and --since, and the ref fields only by
-// --incremental, so the default (full) output keeps its historical shape.
+// --incremental, so the default (full) output is the counts and the issues
+// alone, the shape its clients read.
 type integrityOutput struct {
 	Streams     int           `json:"streams"`
 	Valid       int           `json:"valid"`
@@ -147,22 +131,22 @@ type integrityOutput struct {
 }
 
 // writeIntegrityResult prints the report of a verify on the stdout of cmd:
-// integrityOutput with asJSON (toIntegrityOutput), else the scope of a
+// integrityOutput with --json (toIntegrityOutput), else the scope of a
 // partial verify (integrityScope), a bar of the valid share of the streams,
 // and "OK" or the issues, one line each.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(i) | Space: O(i) with asJSON, O(1) without, where i is the number
+// Time: O(i) | Space: O(i) with --json, O(1) without, where i is the number
 // of issues.
-func writeIntegrityResult(cmd *cobra.Command, result integrityapp.VerifyResult, asJSON bool) error {
+func writeIntegrityResult(cmd *cobra.Command, result integrityapp.VerifyResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, toIntegrityOutput(result))
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.integrityScope(result)
 	if result.Streams > 0 {
 		ratio := float64(result.Valid) / float64(result.Streams)
@@ -200,6 +184,8 @@ func toIntegrityOutput(result integrityapp.VerifyResult) integrityOutput {
 // --since, the line Mode with the commit the changes were computed from (all
 // streams on a first incremental run), and for --incremental the line
 // Verified with the ref and whether it advanced. A full verify adds nothing.
+//
+// Time: O(1) | Space: O(1), plus at most two writes.
 func (w *lineWriter) integrityScope(result integrityapp.VerifyResult) {
 	if result.Mode != integrityapp.ModeIncremental && result.Mode != integrityapp.ModeSince {
 		return

@@ -35,33 +35,37 @@ type renderer struct {
 }
 
 // newRenderer returns the renderer of the output stream out, in colour when
-// colorEnabled says so.
+// colorEnabled says so, in the environment env reads.
 //
 // Time: O(1) | Space: O(1), plus one stat system call when out is a file.
-func newRenderer(out io.Writer, asJSON bool) renderer {
-	return renderer{color: colorEnabled(out, asJSON)}
+func newRenderer(out io.Writer, asJSON bool, env func(string) string) renderer {
+	return renderer{color: colorEnabled(out, asJSON, env)}
 }
 
 // colorEnabled reports whether the text written to out is coloured: only
 // when out is a terminal (a file that is a character device, with TERM set
 // and not "dumb"), never with --json, and never when NO_COLOR is set to
-// anything but blanks (https://no-color.org).
+// anything but blanks (https://no-color.org). env reads the two variables:
+// the environment of the invocation (invocation.Env).
 //
-// Concurrency: reads the environment; safe from any goroutine.
+// Requires: env is not nil when out is a file and asJSON is false; it is
+// not called otherwise.
+// Concurrency: as safe as env; safe from any goroutine for the environment
+// of a process.
 // Why only a terminal: a pipe, a file or a buffer (serve, the tests) is read
 // by a program, which escape sequences would confuse.
 //
 // Time: O(1) | Space: O(1), plus one stat system call when out is a file.
-func colorEnabled(out io.Writer, asJSON bool) bool {
+func colorEnabled(out io.Writer, asJSON bool, env func(string) string) bool {
 	file, ok := out.(*os.File)
-	if asJSON || !ok || strings.TrimSpace(os.Getenv("NO_COLOR")) != "" {
+	if asJSON || !ok || strings.TrimSpace(env("NO_COLOR")) != "" {
 		return false
 	}
 	info, err := file.Stat()
 	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
-	term := strings.TrimSpace(os.Getenv("TERM"))
+	term := strings.TrimSpace(env("TERM"))
 	return term != "" && term != "dumb"
 }
 
@@ -73,8 +77,8 @@ func colorEnabled(out io.Writer, asJSON bool) bool {
 // separately, which keeps either rule free to change alone.
 //
 // Time: O(1) | Space: O(1), plus one stat system call when out is a file.
-func spinnerEnabled(out io.Writer, asJSON bool) bool {
-	return colorEnabled(out, asJSON)
+func spinnerEnabled(out io.Writer, asJSON bool, env func(string) string) bool {
+	return colorEnabled(out, asJSON, env)
 }
 
 // wrap returns value between the escape sequence code and the reset

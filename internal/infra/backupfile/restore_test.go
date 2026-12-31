@@ -8,17 +8,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/backupfix"
 )
 
 // Tests of Files on its own, for the parts the moved use case tests do not
@@ -81,9 +83,7 @@ func digest(data string) string {
 // TestTargetStatesAndScratchCleanup pins the state Target reports for each
 // kind of path and what is left there once a restore that worked next to it
 // cleaned up: nothing at a path that was absent, an empty directory where
-// one was, and everything that was there otherwise. It is the test of
-// Target's undo (TestTargetStatesAndUndo) moved to what replaced it: a
-// restore no longer writes at its target and undoes that, it writes in the
+// one was, and everything that was there otherwise. A restore writes in the
 // scratch directory Scratch makes near the target and removes that
 // directory, so its cleanup cannot delete what was at the target, nor what
 // another process put there meanwhile.
@@ -96,8 +96,8 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	charWriteFile(t, filepath.Join(full, "keep"), "x")
-	charWriteFile(t, file, "x")
+	backupfix.WriteFile(t, filepath.Join(full, "keep"), "x")
+	backupfix.WriteFile(t, file, "x")
 
 	cases := []struct {
 		path  string
@@ -114,15 +114,15 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 		{full, dr.TargetNotEmpty, full, []string{"keep"}},
 	}
 	for _, tc := range cases {
-		state, err := Files{}.Target(context.Background(), tc.path)
+		state, err := Files{}.Target(tc.path)
 		if err != nil || state != tc.state {
 			t.Fatalf("Target(%s) = %v, %v; want %v", tc.path, state, err, tc.state)
 		}
-		scratch, remove, err := Files{}.Scratch(context.Background(), tc.path, "ledgerdb-restore-")
+		scratch, remove, err := Files{}.Scratch(tc.path, "ledgerdb-restore-")
 		if err != nil || filepath.Dir(scratch) != tc.scratchIn {
 			t.Fatalf("Scratch near %s = %s, %v; want a directory of %s", tc.path, scratch, err, tc.scratchIn)
 		}
-		charWriteFile(t, filepath.Join(scratch, "restored", "objects", "pack"), "x")
+		backupfix.WriteFile(t, filepath.Join(scratch, "restored", "objects", "pack"), "x")
 		remove()
 		entries, err := os.ReadDir(tc.path)
 		if tc.afterCleanup == nil {
@@ -139,11 +139,11 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 			t.Fatalf("after the cleanup %s holds %q (%v), want %q", tc.path, names, err, tc.afterCleanup)
 		}
 	}
-	if names := backupDirEntries(t, base); !reflect.DeepEqual(names, []string{"empty", "file", "full"}) {
+	if names := backupfix.DirEntries(t, base); !reflect.DeepEqual(names, []string{"empty", "file", "full"}) {
 		t.Fatalf("after the cleanups %s holds %q", base, names)
 	}
 
-	state, err := Files{}.Target(context.Background(), file)
+	state, err := Files{}.Target(file)
 	if err != nil || state != dr.TargetNotDir {
 		t.Fatalf("Target(file) = %v, %v", state, err)
 	}
@@ -153,7 +153,7 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 	// path is an absent target, and a restore to it must still leave the
 	// file alone: nothing can be published below a file.
 	below := filepath.Join(file, "child")
-	state, err = Files{}.Target(context.Background(), below)
+	state, err = Files{}.Target(below)
 	if runtime.GOOS == "windows" {
 		if err != nil || state != dr.TargetAbsent {
 			t.Fatalf("Target below a file (Windows) = %v, %v; want an absent target", state, err)
@@ -165,8 +165,8 @@ func TestTargetStatesAndScratchCleanup(t *testing.T) {
 		}
 	}
 	build := filepath.Join(base, "ledgerdb-restore-1", "restored")
-	charWriteFile(t, filepath.Join(build, "HEAD"), "ref: refs/heads/main\n")
-	if state, err := (Files{}).Publish(context.Background(), build, below); err == nil && state != dr.TargetNotDir && state != dr.TargetNotEmpty {
+	backupfix.WriteFile(t, filepath.Join(build, "HEAD"), "ref: refs/heads/main\n")
+	if state, err := (Files{}).Publish(build, below); err == nil && state != dr.TargetNotDir && state != dr.TargetNotEmpty {
 		t.Fatalf("Publish below a file = %v, %v; want it refused", state, err)
 	}
 	if data, err := os.ReadFile(file); err != nil || string(data) != "x" {
@@ -185,7 +185,7 @@ func TestTargetUnreadableDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-	_, err := Files{}.Target(context.Background(), locked)
+	_, err := Files{}.Target(locked)
 	var pathErr *fs.PathError
 	if !errors.As(err, &pathErr) || err.Error() != "read target dir: "+pathErr.Error() || !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("Target of an unreadable directory = %v", err)
@@ -313,6 +313,172 @@ func TestExtractRefusals(t *testing.T) {
 	}
 }
 
+// sparseArchive writes, as a gzip-compressed tar at a new path, one entry
+// name that is a regular file by its type code and sparse by its extended
+// header (the format 0.1 of GNU tar): the archive stores none of its bytes
+// and declares size of them, all holes, which a tar reader hands out as
+// zeros. The blocks are written by hand: archive/tar writes no such entry.
+//
+// Time: O(1) | Space: O(1): three blocks, whatever size is.
+func sparseArchive(t *testing.T, name string, size int64) string {
+	t.Helper()
+	record := func(key, value string) string {
+		body := " " + key + "=" + value + "\n"
+		n := len(body) + 1
+		for len(strconv.Itoa(n))+len(body) != n {
+			n = len(strconv.Itoa(n)) + len(body)
+		}
+		return strconv.Itoa(n) + body
+	}
+	block := func(name string, typeflag byte, size int) []byte {
+		b := make([]byte, 512)
+		copy(b[0:], name)
+		copy(b[100:], "0000644\x000000000\x000000000\x00")
+		copy(b[124:], fmt.Sprintf("%011o\x00", size))
+		copy(b[136:], "00000000000\x00        ")
+		b[156] = typeflag
+		copy(b[257:], "ustar\x0000")
+		sum := 0
+		for _, c := range b {
+			sum += int(c)
+		}
+		copy(b[148:], fmt.Sprintf("%06o\x00 ", sum))
+		return b
+	}
+	declared := strconv.FormatInt(size, 10)
+	records := record("GNU.sparse.major", "0") + record("GNU.sparse.minor", "1") + record("GNU.sparse.name", name) +
+		record("GNU.sparse.size", declared) + record("GNU.sparse.numblocks", "1") + record("GNU.sparse.map", declared+",0")
+	raw := block("PaxHeaders/"+name, tar.TypeXHeader, len(records))
+	raw = append(raw, records...)
+	raw = append(raw, make([]byte, 512-len(records)%512)...)
+	raw = append(raw, block(name, tar.TypeReg, 0)...)
+	raw = append(raw, make([]byte, 1024)...)
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "sparse.tgz")
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestExtractReportsASparseEntryToThePlan pins the bound of what a restore
+// stages: the bytes the archive stores for an entry. A sparse entry, which
+// is a regular file by its type code, stores less than the size it
+// declares, here nothing of a megabyte, in an archive of a few hundred
+// bytes (and as well of any size); the tar reader would hand out the
+// declared size in zeros. Extract tells the plan that the entry is sparse
+// before it reads a byte of it, so the plan refuses it as it refuses a link,
+// and nothing is staged. An entry the archive stores in full, extended
+// header or not, stays a regular file to the plan.
+func TestExtractReportsASparseEntryToThePlan(t *testing.T) {
+	const declared = 1 << 20
+	archive := sparseArchive(t, "repo.bundle", declared)
+	if info, err := os.Stat(archive); err != nil || info.Size() > 1024 {
+		t.Fatalf("the sparse archive weighs %v bytes (%v), want a few hundred", info.Size(), err)
+	}
+	staged := filepath.Join(t.TempDir(), "repo.bundle")
+	refused := errors.New("refused by the plan")
+	var kinds []string
+	_, err := Files{}.Extract(context.Background(), archive, func(name, kind string) (dr.EntryPlan, error) {
+		kinds = append(kinds, name+"|"+kind)
+		if kind != "" {
+			return dr.EntryPlan{}, refused
+		}
+		return dr.EntryPlan{Stage: staged}, nil
+	})
+	if err != refused || !reflect.DeepEqual(kinds, []string{"repo.bundle|sparse"}) {
+		t.Fatalf("Extract of a sparse entry = %v after the plan saw %q; want the plan's refusal of repo.bundle|sparse", err, kinds)
+	}
+	if info, err := os.Stat(staged); err == nil {
+		t.Fatalf("%d bytes were staged from an archive that stores none of them", info.Size())
+	}
+
+	// A long name gives a regular entry an extended header too: it is no
+	// sparse one.
+	long := strings.Repeat("d/", 60) + "file"
+	plain := writeTestArchive(t, testEntry{name: long, data: "stored"})
+	kinds = nil
+	entries, err := Files{}.Extract(context.Background(), plain, func(name, kind string) (dr.EntryPlan, error) {
+		kinds = append(kinds, kind)
+		return dr.EntryPlan{}, nil
+	})
+	if err != nil || len(entries) != 1 || entries[0].Size != 6 || !reflect.DeepEqual(kinds, []string{""}) {
+		t.Fatalf("Extract of an entry with a long name = %+v, %v with kinds %q; want a regular file of 6 bytes", entries, err, kinds)
+	}
+}
+
+// TestExtractKeepsTheCauseOfAnArchiveItCannotRead checks that an archive
+// that cannot be read is still an invalid backup with the text it always
+// had, and now carries why behind it: errors.Is finds the error of the gzip
+// or tar reader, which the reason once held only as text.
+func TestExtractKeepsTheCauseOfAnArchiveItCannotRead(t *testing.T) {
+	hashAll := func(string, string) (dr.EntryPlan, error) { return dr.EntryPlan{}, nil }
+	notGzip := filepath.Join(t.TempDir(), "plain.txt")
+	if err := os.WriteFile(notGzip, []byte("not an archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(writeTestArchive(t, testEntry{name: "a", data: strings.Repeat("0123456789", 100)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated := filepath.Join(t.TempDir(), "truncated.tgz")
+	if err := os.WriteFile(truncated, raw[:len(raw)-12], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var notTar bytes.Buffer
+	gz := gzip.NewWriter(&notTar)
+	if _, err := gz.Write(bytes.Repeat([]byte("not a tar stream"), 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	garbage := filepath.Join(t.TempDir(), "garbage.tgz")
+	if err := os.WriteFile(garbage, notTar.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, archive string
+		cause         error
+		text          string
+	}{
+		{"not a gzip stream", notGzip, gzip.ErrHeader, "invalid backup archive: not a gzip stream: gzip: invalid header"},
+		{"a gzip stream cut short", truncated, io.ErrUnexpectedEOF, ""},
+		{"not a tar stream", garbage, tar.ErrHeader, "invalid backup archive: read tar: archive/tar: invalid tar header"},
+	} {
+		_, err := Files{}.Extract(context.Background(), tc.archive, hashAll)
+		if !errors.Is(err, dr.ErrInvalidBackup) || !errors.Is(err, tc.cause) || (tc.text != "" && err.Error() != tc.text) {
+			t.Errorf("%s: Extract = %v; want an invalid backup that wraps %v, with the text %q", tc.name, err, tc.cause, tc.text)
+		}
+	}
+}
+
+// TestInstallStopsWhenItsContextEnds checks that Install honours its context
+// between two files: with a context that has ended it copies nothing and
+// fails with the context's error itself.
+func TestInstallStopsWhenItsContextEnds(t *testing.T) {
+	staged := filepath.Join(t.TempDir(), "staged")
+	if err := os.WriteFile(staged, []byte("version: 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := Files{}.Install(ctx, target, []dr.StagedFile{{Rel: "db.yaml", Path: staged}, {Rel: "migrations/0001_a.json", Path: staged}})
+	if err != context.Canceled {
+		t.Fatalf("Install with a canceled context = %v, want context.Canceled itself", err)
+	}
+	backupfix.AssertDir(t, target)
+}
+
 // TestInstallCopiesStagedFiles pins that Install writes every staged file at
 // its Rel under the target, creating directories and replacing what is
 // there, and the errors it reports.
@@ -368,7 +534,7 @@ func TestScratchAndAbs(t *testing.T) {
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
 		t.Setenv(key, tmp)
 	}
-	dir, remove, err := Files{}.Scratch(context.Background(), "", "ledgerdb-test-")
+	dir, remove, err := Files{}.Scratch("", "ledgerdb-test-")
 	if err != nil {
 		t.Fatalf("Scratch: %v", err)
 	}
@@ -391,7 +557,7 @@ func TestScratchAndAbs(t *testing.T) {
 		t.Setenv(key, missing)
 	}
 	if filepath.Clean(os.TempDir()) == missing {
-		_, _, err = Files{}.Scratch(context.Background(), "", "ledgerdb-test-")
+		_, _, err = Files{}.Scratch("", "ledgerdb-test-")
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("Scratch without a temporary directory = %v", err)
@@ -426,7 +592,7 @@ func TestScratchNearAPath(t *testing.T) {
 		{"a directory that does not exist", filepath.Join(base, "new")},
 		{"a directory several levels below what exists", filepath.Join(base, "a", "b", "c")},
 	} {
-		dir, remove, err := Files{}.Scratch(context.Background(), tc.near, "ledgerdb-test-")
+		dir, remove, err := Files{}.Scratch(tc.near, "ledgerdb-test-")
 		if err != nil {
 			t.Fatalf("%s: Scratch: %v", tc.name, err)
 		}
@@ -440,7 +606,7 @@ func TestScratchNearAPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		remove()
-		if names := backupDirEntries(t, base); len(names) != 0 {
+		if names := backupfix.DirEntries(t, base); len(names) != 0 {
 			t.Fatalf("%s: %s holds %q after remove", tc.name, base, names)
 		}
 	}
@@ -449,15 +615,15 @@ func TestScratchNearAPath(t *testing.T) {
 		return // a path below a file reads as one that does not exist there
 	}
 	file := filepath.Join(base, "file")
-	charWriteFile(t, file, "x")
+	backupfix.WriteFile(t, file, "x")
 	for _, near := range []string{file, filepath.Join(file, "below")} {
-		_, _, err := Files{}.Scratch(context.Background(), near, "ledgerdb-test-")
+		_, _, err := Files{}.Scratch(near, "ledgerdb-test-")
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || err.Error() != pathErr.Error() || errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("Scratch near %s = %v, want the error of a file where a directory was expected", near, err)
 		}
 	}
-	if names := backupDirEntries(t, base); !reflect.DeepEqual(names, []string{"file"}) {
+	if names := backupfix.DirEntries(t, base); !reflect.DeepEqual(names, []string{"file"}) {
 		t.Fatalf("%s holds %q after the refused calls", base, names)
 	}
 }
@@ -468,19 +634,19 @@ func TestScratchNearAPath(t *testing.T) {
 // them.
 func builtRepository(t *testing.T, target string) (build string, remove func()) {
 	t.Helper()
-	scratch, remove, err := Files{}.Scratch(context.Background(), target, "ledgerdb-restore-")
+	scratch, remove, err := Files{}.Scratch(target, "ledgerdb-restore-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	build = filepath.Join(scratch, "restored")
-	for _, file := range []charFile{
-		{"HEAD", "ref: refs/heads/main\n"},
-		{"config", "[core]\n\tbare = true\n"},
-		{"db.yaml", "version: 2\n"},
-		{"objects/pack/pack-1.pack", "PACK"},
-		{"refs/heads/main", "0000000000000000000000000000000000000000\n"},
+	for _, file := range []backupfix.File{
+		{Name: "HEAD", Content: "ref: refs/heads/main\n"},
+		{Name: "config", Content: "[core]\n\tbare = true\n"},
+		{Name: "db.yaml", Content: "version: 2\n"},
+		{Name: "objects/pack/pack-1.pack", Content: "PACK"},
+		{Name: "refs/heads/main", Content: "0000000000000000000000000000000000000000\n"},
 	} {
-		charWriteFile(t, filepath.Join(build, filepath.FromSlash(file.name)), file.content)
+		backupfix.WriteFile(t, filepath.Join(build, filepath.FromSlash(file.Name)), file.Content)
 	}
 	return build, remove
 }
@@ -514,12 +680,12 @@ func TestPublishMovesTheRepositoryToItsTarget(t *testing.T) {
 				before, _ = os.Stat(tc.target)
 			}
 			build, remove := builtRepository(t, tc.target)
-			state, err := Files{}.Publish(context.Background(), build, tc.target)
+			state, err := Files{}.Publish(build, tc.target)
 			if err != nil || state != tc.state {
 				t.Fatalf("Publish = %v, %v; want %v", state, err, tc.state)
 			}
 			remove()
-			charAssertDir(t, tc.target, builtEntries...)
+			backupfix.AssertDir(t, tc.target, builtEntries...)
 			if data, err := os.ReadFile(filepath.Join(tc.target, "objects", "pack", "pack-1.pack")); err != nil || string(data) != "PACK" {
 				t.Fatalf("the pack was published as %q (%v)", data, err)
 			}
@@ -531,8 +697,8 @@ func TestPublishMovesTheRepositoryToItsTarget(t *testing.T) {
 			}
 		})
 	}
-	charAssertDir(t, base, "a", "empty", "restored")
-	charAssertDir(t, filepath.Join(base, "a", "b"), "restored")
+	backupfix.AssertDir(t, base, "a", "empty", "restored")
+	backupfix.AssertDir(t, filepath.Join(base, "a", "b"), "restored")
 }
 
 // TestPublishRefusesATargetThatWasTaken pins what Publish does when the
@@ -563,21 +729,21 @@ func TestPublishRefusesATargetThatWasTaken(t *testing.T) {
 			if tc.file {
 				theirs = target
 			}
-			charWriteFile(t, theirs, "theirs")
+			backupfix.WriteFile(t, theirs, "theirs")
 
-			state, err := Files{}.Publish(context.Background(), build, target)
+			state, err := Files{}.Publish(build, target)
 			if err != nil || state != tc.state {
 				t.Fatalf("Publish = %v, %v; want %v and no error", state, err, tc.state)
 			}
 			if data, err := os.ReadFile(theirs); err != nil || string(data) != "theirs" {
 				t.Fatalf("what appeared at the target was touched: %q (%v)", data, err)
 			}
-			charAssertDir(t, build, builtEntries...)
+			backupfix.AssertDir(t, build, builtEntries...)
 			remove()
 			if !tc.file {
-				charAssertDir(t, target, "config")
+				backupfix.AssertDir(t, target, "config")
 			}
-			charAssertDir(t, base, "restored")
+			backupfix.AssertDir(t, base, "restored")
 		})
 	}
 }
@@ -603,13 +769,13 @@ func TestPublishIntoADirectoryMovesEverythingOrNothing(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(stuck, 0o755) })
 
-	state, err := Files{}.Publish(context.Background(), build, target)
+	state, err := Files{}.Publish(build, target)
 	var linkErr *os.LinkError
 	if !errors.As(err, &linkErr) || linkErr.Old != stuck || err.Error() != "move restored repository into place: "+linkErr.Error() || errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("Publish = %v, %v; want the rename error of %s", state, err, stuck)
 	}
-	charAssertDir(t, target, filepath.Base(filepath.Dir(build)))
-	charAssertDir(t, build, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
+	backupfix.AssertDir(t, target, filepath.Base(filepath.Dir(build)))
+	backupfix.AssertDir(t, build, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
 	if data, err := os.ReadFile(filepath.Join(build, "objects", "pack", "pack-1.pack")); err != nil || string(data) != "PACK" {
 		t.Fatalf("the pack was not moved back: %q (%v)", data, err)
 	}
@@ -617,11 +783,11 @@ func TestPublishIntoADirectoryMovesEverythingOrNothing(t *testing.T) {
 	if err := os.Chmod(stuck, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if state, err := (Files{}).Publish(context.Background(), build, target); err != nil || state != dr.TargetEmpty {
+	if state, err := (Files{}).Publish(build, target); err != nil || state != dr.TargetEmpty {
 		t.Fatalf("Publish = %v, %v; want the repository in place", state, err)
 	}
 	remove()
-	charAssertDir(t, target, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
+	backupfix.AssertDir(t, target, "HEAD", "config", "db.yaml", "logs", "objects", "refs")
 }
 
 // TestPublishReportsAMoveThatFails pins the error of a publish that fails
@@ -632,48 +798,10 @@ func TestPublishReportsAMoveThatFails(t *testing.T) {
 	base := t.TempDir()
 	target := filepath.Join(base, "restored")
 	build := filepath.Join(base, "ledgerdb-restore-1", "restored")
-	state, err := Files{}.Publish(context.Background(), build, target)
+	state, err := Files{}.Publish(build, target)
 	var linkErr *os.LinkError
 	if !errors.As(err, &linkErr) || err.Error() != "move restored repository into place: "+linkErr.Error() || !errors.Is(err, fs.ErrNotExist) || errors.Is(err, dr.ErrInvalidBackup) {
 		t.Fatalf("Publish of a missing directory = %v, %v", state, err)
 	}
-	charAssertDir(t, base)
-}
-
-// TestHeldOpen pins which failures of a rename are tried again: the three
-// ways Windows refuses to move what another handle keeps open, also wrapped
-// as os.Rename wraps them, and nothing on any other system, where the same
-// numbers mean an I/O error or a broken pipe and waiting helps nothing.
-func TestHeldOpen(t *testing.T) {
-	wrapped := func(errno syscall.Errno) error {
-		return &os.LinkError{Op: "rename", Old: "a", New: "b", Err: errno}
-	}
-	for _, tc := range []struct {
-		goos string
-		err  error
-		want bool
-	}{
-		{"windows", wrapped(5), true},
-		{"windows", wrapped(32), true},
-		{"windows", wrapped(33), true},
-		{"windows", syscall.Errno(32), true},
-		{"windows", wrapped(2), false},
-		{"windows", wrapped(145), false}, // ERROR_DIR_NOT_EMPTY
-		{"windows", errors.New("rename a b: access is denied"), false},
-		{"windows", nil, false},
-		{"linux", wrapped(5), false},
-		{"darwin", wrapped(32), false},
-		{"linux", nil, false},
-	} {
-		if got := heldOpen(tc.goos, tc.err); got != tc.want {
-			t.Errorf("heldOpen(%s, %v) = %v, want %v", tc.goos, tc.err, got, tc.want)
-		}
-	}
-	var total time.Duration
-	for _, delay := range heldRetryDelays {
-		total += delay
-	}
-	if total != 631*time.Millisecond {
-		t.Errorf("the waits add up to %v, want 631ms, as the git adapter's", total)
-	}
+	backupfix.AssertDir(t, base)
 }

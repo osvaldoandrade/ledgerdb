@@ -21,37 +21,19 @@ import (
 // conditional on the HEAD it read, and the second fails with
 // chain.IssueWriteSnapshot.
 type SnapshotService struct {
-	repoPath      string
-	ports         SnapshotPorts
-	canonicalizer chain.Canonicalizer
-	encoder       chain.Encoder
-	decoder       chain.Decoder
-	patcher       chain.Patcher
-	hasher        chain.Hasher
-	clock         chain.Clock
-	ids           chain.IDGenerator
-	mode          domain.HistoryMode
+	repoPath string
+	ports    SnapshotPorts
+	mode     domain.HistoryMode
 }
 
 // NewSnapshotService builds a SnapshotService bound to the repository at
-// repoPath, over ports bound to the same repository and the codecs
-// (canonicalizer, encoder, decoder, patcher, hasher, clock, ids). A blank
-// repoPath is kept as it is and refused by Snapshot. mode is the history
-// mode of the repository: in amend mode a snapshot names no parent, and any
-// value but append and amend counts as append (domain.NormalizeHistoryMode).
-func NewSnapshotService(repoPath string, ports SnapshotPorts, codecs chain.Codecs, mode domain.HistoryMode) *SnapshotService {
-	return &SnapshotService{
-		repoPath:      repoPath,
-		ports:         ports,
-		canonicalizer: codecs.Canonicalizer,
-		encoder:       codecs.Encoder,
-		decoder:       codecs.Decoder,
-		patcher:       codecs.Patcher,
-		hasher:        codecs.Hasher,
-		clock:         codecs.Clock,
-		ids:           codecs.IDs,
-		mode:          domain.NormalizeHistoryMode(mode),
-	}
+// repoPath, over ports whose stores are bound to the same repository. A
+// blank repoPath is kept as it is and refused by Snapshot. mode is the
+// history mode of the repository: in amend mode a snapshot names no parent,
+// and any value but append and amend counts as append
+// (domain.NormalizeHistoryMode).
+func NewSnapshotService(repoPath string, ports SnapshotPorts, mode domain.HistoryMode) *SnapshotService {
+	return &SnapshotService{repoPath: repoPath, ports: ports, mode: domain.NormalizeHistoryMode(mode)}
 }
 
 // Snapshot visits the document streams of the repository the service is
@@ -59,14 +41,15 @@ func NewSnapshotService(repoPath string, ports SnapshotPorts, codecs chain.Codec
 // more than opts.Threshold transactions, until opts.Max snapshots are
 // written (or planned, in a dry run).
 //
-// Requires: opts.Threshold >= 1 and opts.Max >= 0.
 // Guarantees: a stream that fails is reported in Issues and the run goes on
-// with the next one; snapshots written before an error stay written.
-// Errors: ErrInvalidThreshold, ErrInvalidMax and domain.ErrRepoPathRequired
-// for a blank bound path, tested in this order before any port is called;
-// the lister's error as it is; ctx.Err() when the context ends, noticed
-// between two streams. Every error comes with a zero result, even after
-// snapshots were written.
+// with the next one; snapshots written before an error stay written, and
+// the result that comes with ctx.Err() counts them and the streams visited
+// until then, so a caller can say what an interrupted run did.
+// Errors: those of opts.Validate (ErrInvalidThreshold, ErrInvalidMax), then
+// domain.ErrRepoPathRequired for a blank bound path, before any port is
+// called, and the lister's error as it is, each with a zero result;
+// ctx.Err() when the context ends, noticed between two streams, with the
+// result so far.
 // Concurrency: see SnapshotService; the streams are visited one at a time.
 //
 // Time: O(S + Σ(b + k·d)) | Space: O(S + b + d), where S is the number of
@@ -75,11 +58,8 @@ func NewSnapshotService(repoPath string, ports SnapshotPorts, codecs chain.Codec
 // transactions loaded (the k replayed ones when the store can walk, all of
 // them otherwise) and d the size of the document.
 func (s *SnapshotService) Snapshot(ctx context.Context, opts SnapshotOptions) (SnapshotResult, error) {
-	if opts.Threshold <= 0 {
-		return SnapshotResult{}, ErrInvalidThreshold
-	}
-	if opts.Max < 0 {
-		return SnapshotResult{}, ErrInvalidMax
+	if err := opts.Validate(); err != nil {
+		return SnapshotResult{}, err
 	}
 	if err := domain.RequireRepoPath(s.repoPath); err != nil {
 		return SnapshotResult{}, err
@@ -92,7 +72,7 @@ func (s *SnapshotService) Snapshot(ctx context.Context, opts SnapshotOptions) (S
 	result := SnapshotResult{Streams: len(streams), DryRun: opts.DryRun}
 	for _, streamPath := range streams {
 		if err := ctx.Err(); err != nil {
-			return SnapshotResult{}, err
+			return result, err
 		}
 		if opts.Max > 0 && result.Snapshotted+result.Planned >= opts.Max {
 			result.Truncated = true
@@ -147,7 +127,7 @@ const (
 //
 // Time: O(b + k·d) | Space: O(b + d), with k, b and d as in Snapshot.
 func (s *SnapshotService) snapshotStream(ctx context.Context, streamPath string, opts SnapshotOptions) (snapshotAction, chain.Issue) {
-	entries, err := chain.Load(ctx, chain.NewStreamSource(s.ports.Read, streamPath), s.decoder, s.hasher, chain.LoadOptions{Validate: true})
+	entries, err := chain.Load(ctx, s.ports.Read, streamPath, s.ports.Decoder, chain.LoadOptions{Validate: true})
 	if err != nil {
 		return snapshotFailed, chain.IssueOf(streamPath, err)
 	}
@@ -155,7 +135,7 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, streamPath string,
 		return snapshotSkipped, chain.Issue{}
 	}
 
-	state, err := chain.Rehydrate(ctx, entries, s.patcher)
+	state, err := chain.Rehydrate(ctx, entries, s.ports.Patcher)
 	switch {
 	case err != nil:
 		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueRehydrate, err.Error())
@@ -164,11 +144,11 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, streamPath string,
 	case state.Doc == nil:
 		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueRehydrate, domain.ErrDocNotFound.Error())
 	}
-	canonical, err := s.canonicalizer.Canonicalize(ctx, state.Doc)
+	canonical, err := s.ports.Canonicalizer.Canonicalize(ctx, state.Doc)
 	if err != nil {
 		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueCanonicalize, err.Error())
 	}
-	txID, err := s.ids.NewID()
+	txID, err := s.ports.IDs.NewID()
 	if err != nil {
 		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueWriteSnapshot, err.Error())
 	}
@@ -180,8 +160,8 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, streamPath string,
 		Op:            domain.TxOpMerge,
 		Snapshot:      canonical,
 		SchemaVersion: head.Tx.SchemaVersion,
-	}, txID, s.clock.Now(), head.Hash, s.mode)
-	encoded, err := s.encoder.Encode(tx)
+	}, txID, s.ports.Clock.Now(), head.Hash, s.mode)
+	encoded, err := s.ports.Encoder.Encode(tx)
 	if err != nil {
 		return snapshotFailed, chain.NewIssue(streamPath, chain.IssueWriteSnapshot, err.Error())
 	}
@@ -191,7 +171,7 @@ func (s *SnapshotService) snapshotStream(ctx context.Context, streamPath string,
 	_, err = s.ports.Write.PutTx(ctx, chain.TxWrite{
 		StreamPath:         streamPath,
 		TxBytes:            encoded,
-		TxHash:             s.hasher.SumHex(encoded),
+		TxHash:             domain.TxHash(encoded),
 		Tx:                 tx,
 		HistoryMode:        s.mode,
 		ExpectedStreamHead: head.Hash,

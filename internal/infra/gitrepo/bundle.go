@@ -22,9 +22,12 @@ import (
 // Guarantees: the parent directory of bundlePath is created (0755) when
 // missing; a relative bundlePath is resolved against the working directory
 // of this process, not the repository.
-// Errors: ctx.Err() itself; "resolve bundle path: <cause>"; "create bundle
-// dir: <cause>"; "git binary not available for bundle: <cause>", wrapping
-// exec.ErrNotFound; gitexec.Program.RunIn's "git bundle: <cause>: <stderr>".
+// Errors: ctx.Err() itself; exec.ErrNotFound, wrapped, when the git binary
+// is not available; gitexec.Program.RunIn's. Other errors name the failed
+// step. A repository without a ref (one `init` created and nothing was
+// written to) is refused by git, which makes no empty bundle, and the error
+// is git's as RunIn words it, "git bundle: exit status 128: " and git's own
+// sentence: a backup of such a repository fails with it, and leaves nothing.
 // Concurrency: no lock and no handle: git reads the repository as another
 // process would, and refs move atomically, so a write that lands meanwhile
 // is in the bundle whole or not at all.
@@ -72,12 +75,11 @@ func (s *Store) Bundle(ctx context.Context, bundlePath string) error {
 // LedgerDB reads main by name and HEAD only matters to plain git tools. git
 // works on repoPath alone, whatever GIT_DIR the environment exports
 // (gitexec.Program.RunIn).
-// Errors: ctx.Err() itself; "git binary not available for restore: <cause>",
-// wrapping exec.ErrNotFound; "resolve bundle path: <cause>"; "init restore
-// repo: <cause>", for any error of initRepo but an existing repository;
-// "verify bundle: <cause>: <stderr>" for a damaged bundle; "fetch from
-// bundle: <cause>: <stderr>"; each of the last two "<label>: <ctx.Err()>"
-// when ctx ended while git ran.
+// Errors: ctx.Err() itself; exec.ErrNotFound, wrapped, when the git binary
+// is not available; any error of initRepo but an existing repository,
+// wrapped; gitexec.Program.RunIn's for the verification, which a damaged
+// bundle fails, and for the fetch, each wrapping ctx.Err() when ctx ended
+// while git ran. Other errors name the failed step.
 // Concurrency: no lock: the directory belongs to the restore until it
 // returns.
 // Why on the runtime: the repository is the target of the operation, which

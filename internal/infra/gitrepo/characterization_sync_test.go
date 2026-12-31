@@ -20,6 +20,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // charConflictsRef matches the ref a sync saves the local tip under:
@@ -87,7 +88,7 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 	if err := rt.Clone(ctx, remote, clone); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
-	charEqualStrings(t, "directory of the clone", charListing(t, clone), []string{
+	gittest.EqualStrings(t, "directory of the clone", charListing(t, clone), []string{
 		"HEAD",
 		"config",
 		"db.yaml",
@@ -107,10 +108,10 @@ func TestCharacterizationCloneOnDisk(t *testing.T) {
 		"refs/heads/main " + tip,
 		"refs/remotes/origin/main " + tip,
 	}
-	charEqualStrings(t, "refs of the clone", charRefs(t, clone), cloned)
+	gittest.EqualStrings(t, "refs of the clone", charRefs(t, clone), cloned)
 	// The repository whose push made that remote has the same refs: the
 	// push recorded where origin's main is.
-	charEqualStrings(t, "refs of the repository that pushed", charRefs(t, source.repoPath), cloned)
+	gittest.EqualStrings(t, "refs of the repository that pushed", charRefs(t, source.repoPath), cloned)
 	if got := charReadFile(t, clone, "db.yaml"); got != "version: 2\nname: team ledger\nstream_layout: sharded\nhistory_mode: append\n" {
 		t.Fatalf("db.yaml of the clone holds %q", got)
 	}
@@ -165,8 +166,8 @@ func TestCharacterizationRepositoryWithoutRemote(t *testing.T) {
 			t.Fatalf("Sync(%+v) without origin = %+v, %v; want %+v", options, result, err, want)
 		}
 	}
-	charEqualStrings(t, "refs after fetch, push and sync without origin", charRefs(t, repo), refs)
-	charEqualStrings(t, "repository directory after fetch, push and sync without origin", charListing(t, repo), listing)
+	gittest.EqualStrings(t, "refs after fetch, push and sync without origin", charRefs(t, repo), refs)
+	gittest.EqualStrings(t, "repository directory after fetch, push and sync without origin", charListing(t, repo), listing)
 }
 
 // TestCharacterizationRemoteThatCannotBeUsed pins the errors for an origin
@@ -217,7 +218,7 @@ func TestCharacterizationRemoteThatCannotBeUsed(t *testing.T) {
 	if want := (domain.SyncResult{LocalHeadBefore: tip, LocalHead: tip, Attempts: 1}); !reflect.DeepEqual(result, want) {
 		t.Fatalf("result of a sync that could not fetch = %+v; want %+v", result, want)
 	}
-	charEqualStrings(t, "refs after the failed operations", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + tip})
+	gittest.EqualStrings(t, "refs after the failed operations", charRefs(t, repo), []string{"HEAD -> refs/heads/main", "refs/heads/main " + tip})
 }
 
 // TestCharacterizationSyncMovesOfMainOnDisk pins every way fetch and sync
@@ -303,7 +304,7 @@ func TestCharacterizationSyncMovesOfMainOnDisk(t *testing.T) {
 	if got := charLastMove(t, a.repoPath, "refs/heads/main", started); got != wantMove {
 		t.Fatalf("reflog after a replay: %+v, want %+v", got, wantMove)
 	}
-	charEqualStrings(t, "refs after the syncs", charRefs(t, a.repoPath), []string{
+	gittest.EqualStrings(t, "refs after the syncs", charRefs(t, a.repoPath), []string{
 		"HEAD -> refs/heads/main",
 		"refs/heads/main " + replayed.hash.String(),
 		"refs/remotes/origin/main " + replayed.hash.String(),
@@ -415,7 +416,7 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 		conflict.Ref + " " + localTip,
 		"refs/remotes/origin/main " + remoteTip,
 	}
-	charEqualStrings(t, "refs after a sync with a conflict", charRefs(t, a.repoPath), refs)
+	gittest.EqualStrings(t, "refs after a sync with a conflict", charRefs(t, a.repoPath), refs)
 	if got := charReadFile(t, a.repoPath, conflict.Ref); got != localTip+"\n" {
 		t.Fatalf("%s holds %q", conflict.Ref, got)
 	}
@@ -432,7 +433,7 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	if err == nil || err.Error() != wantText {
 		t.Fatalf("second sync with the conflict: %v; want the same error", err)
 	}
-	charEqualStrings(t, "refs after a second sync with the conflict", charRefs(t, a.repoPath), refs)
+	gittest.EqualStrings(t, "refs after a second sync with the conflict", charRefs(t, a.repoPath), refs)
 
 	// Ours.
 	result, err = a.Sync(ctx, domain.SyncOptions{OnConflict: domain.ConflictOurs})
@@ -458,7 +459,7 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 	if got := charLastMove(t, a.repoPath, "refs/heads/main", started); got != wantMove {
 		t.Fatalf("reflog after keeping ours: %+v, want %+v", got, wantMove)
 	}
-	charEqualStrings(t, "refs after keeping ours", charRefs(t, a.repoPath), []string{
+	gittest.EqualStrings(t, "refs after keeping ours", charRefs(t, a.repoPath), []string{
 		"HEAD -> refs/heads/main",
 		"refs/heads/main " + resolved.hash.String(),
 		conflict.Ref + " " + localTip,
@@ -474,7 +475,8 @@ func TestCharacterizationPushRejectedAndSyncConflict(t *testing.T) {
 
 // TestCharacterizationSyncConflictInAmendMode pins the conflict of a
 // repository in amend history mode: the error says so in its AmendMode field,
-// taken from the options of the sync (domain.SyncOptions.HistoryMode), and
+// taken from the history mode of the service that runs the sync (the Sync
+// helper of these tests builds it from domain.SyncOptions.HistoryMode), and
 // its text ends with the advice to use append mode.
 func TestCharacterizationSyncConflictInAmendMode(t *testing.T) {
 	rt := charRequireGitForSync(t)
@@ -616,7 +618,7 @@ func TestCharacterizationSyncConflictOutsideDocuments(t *testing.T) {
 	if got := resolved.contents["NOTES.txt"]; got != "local\n" {
 		t.Fatalf("NOTES.txt after keeping ours holds %q", got)
 	}
-	charEqualStrings(t, "root tree after keeping ours", resolved.roots, []string{"0100644 NOTES.txt", "0040000 documents", "0040000 state"})
+	gittest.EqualStrings(t, "root tree after keeping ours", resolved.roots, []string{"0100644 NOTES.txt", "0040000 documents", "0040000 state"})
 	if got := syncTestMain(t, remote).String(); got != resolved.hash.String() {
 		t.Fatalf("the remote is at %s, want the resolution %s", got, resolved.hash)
 	}

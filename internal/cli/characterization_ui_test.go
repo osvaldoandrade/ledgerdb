@@ -19,7 +19,7 @@ import (
 // The golden copy of the CLI reference (internal/tools/clidoc) pins the text
 // of every command and flag; this pins how the CLI itself presents them. The
 // order of the list is cobra's (by name), whatever the order of the table
-// the commands are built from (newRootCmd).
+// the commands are built from (CommandTree).
 func TestCharacterizationHelp(t *testing.T) {
 	charIsolate(t)
 	// The help shows the defaults of a user with no variable set.
@@ -268,39 +268,38 @@ func TestCharacterizationColors(t *testing.T) {
 	}
 	defer func() { _ = device.Close() }()
 
-	t.Setenv("NO_COLOR", "")
-	t.Setenv("TERM", "xterm-256color")
-	if colorEnabled(&buffer, false) || spinnerEnabled(&buffer, false) {
+	// The environment of each check holds the variables it names and no
+	// other: nothing is set in the test process.
+	env := testEnv{"TERM": "xterm-256color"}.get
+	if colorEnabled(&buffer, false, env) || spinnerEnabled(&buffer, false, env) {
 		t.Error("a buffer is not a terminal: no colour, no spinner")
 	}
-	if colorEnabled(file, false) || spinnerEnabled(file, false) {
+	if colorEnabled(file, false, env) || spinnerEnabled(file, false, env) {
 		t.Error("a file is not a terminal: no colour, no spinner")
 	}
 	info, err := device.Stat()
 	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
 		t.Skipf("%s is not reported as a character device here (%v), so nothing stands in for a terminal", os.DevNull, err)
 	}
-	if !colorEnabled(device, false) || !spinnerEnabled(device, false) {
+	if !colorEnabled(device, false, env) || !spinnerEnabled(device, false, env) {
 		t.Error("a character device with TERM set is a terminal: colour and spinner")
 	}
-	if colorEnabled(device, true) || spinnerEnabled(device, true) {
+	if colorEnabled(device, true, env) || spinnerEnabled(device, true, env) {
 		t.Error("--json turns colour and the spinner off")
 	}
-	t.Setenv("TERM", "dumb")
-	if colorEnabled(device, false) || spinnerEnabled(device, false) {
+	env = testEnv{"TERM": "dumb"}.get
+	if colorEnabled(device, false, env) || spinnerEnabled(device, false, env) {
 		t.Error("TERM=dumb turns colour and the spinner off")
 	}
-	t.Setenv("TERM", "")
-	if colorEnabled(device, false) || spinnerEnabled(device, false) {
+	if colorEnabled(device, false, noEnv) || spinnerEnabled(device, false, noEnv) {
 		t.Error("an empty TERM turns colour and the spinner off")
 	}
-	t.Setenv("TERM", "xterm-256color")
-	t.Setenv("NO_COLOR", "0")
-	if colorEnabled(device, false) || spinnerEnabled(device, false) {
+	env = testEnv{"TERM": "xterm-256color", "NO_COLOR": "0"}.get
+	if colorEnabled(device, false, env) || spinnerEnabled(device, false, env) {
 		t.Error("NO_COLOR set to anything, even 0, turns colour and the spinner off")
 	}
-	t.Setenv("NO_COLOR", "  ")
-	if !colorEnabled(device, false) || !spinnerEnabled(device, false) {
+	env = testEnv{"TERM": "xterm-256color", "NO_COLOR": "  "}.get
+	if !colorEnabled(device, false, env) || !spinnerEnabled(device, false, env) {
 		t.Error("a blank NO_COLOR counts as not set")
 	}
 }

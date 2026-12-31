@@ -2,9 +2,6 @@ package ledgerdb
 
 import (
 	"flag"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/testutil/apirender"
@@ -35,32 +32,11 @@ func charAPIVariableType(string) (string, bool) {
 // with pkg/ledgerdbsdk (internal/testutil/apirender), whose own test checks
 // that it sees every kind of declaration.
 //
-// cmd/ledgerdb and any program that embeds the CLI compile against it. The
-// refactor makes this package the composition root that hands internal/wire
-// to the CLI, so Execute is rewritten: its signature must stay, and nothing
-// that belongs to the wiring may become exported by accident. Any difference
-// fails here; run the test with -update only when the API change is intended.
+// cmd/ledgerdb and any program that embeds the CLI compile against it. This
+// package is the composition root that hands internal/wire to the CLI: the
+// signature of Execute must stay, and nothing that belongs to the wiring may
+// become exported by accident. Any difference fails here; run the test with
+// -update only when the API change is intended.
 func TestExportedAPIMatchesGolden(t *testing.T) {
-	got, err := apirender.Render(".", charAPIVariableType)
-	if err != nil {
-		t.Fatalf("render the exported API: %v", err)
-	}
-	if *updateAPIGolden {
-		if err := os.MkdirAll(filepath.Dir(charAPIGoldenPath), 0o755); err != nil {
-			t.Fatalf("create testdata: %v", err)
-		}
-		if err := os.WriteFile(charAPIGoldenPath, []byte(got), 0o644); err != nil {
-			t.Fatalf("write %s: %v", charAPIGoldenPath, err)
-		}
-		return
-	}
-	raw, err := os.ReadFile(charAPIGoldenPath)
-	if err != nil {
-		t.Fatalf("read the golden file (create it with -update): %v", err)
-	}
-	// A Windows checkout may convert the golden file to CRLF line endings.
-	want := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	if got != want {
-		t.Fatalf("the exported API of pkg/ledgerdb changed (%s):\n%s", charAPIGoldenPath, apirender.Diff(want, got))
-	}
+	apirender.Check(t, "pkg/ledgerdb", charAPIGoldenPath, *updateAPIGolden, charAPIVariableType)
 }

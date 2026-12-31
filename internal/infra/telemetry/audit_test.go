@@ -13,12 +13,12 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
-// Tests of how the audit log survives a destination that fails (review
-// C21): the errors reach a caller or OnError, the records written after a
-// failure reach the destination as whole lines, and Close always closes the
-// file.
+// Tests of how the audit log survives a destination that fails: the errors
+// reach a caller or OnError, the records written after a failure reach the
+// destination as whole lines, and Close always closes the file.
 
 // flakyWriter is a destination that lets its first ok writes through, then
 // fails the next fail writes, each after accepting at most accept bytes,
@@ -132,7 +132,7 @@ func TestAuditFlushErrorDropsOnlyItsRecords(t *testing.T) {
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close = %v", err)
 	}
-	charEqualText(t, "destination", dest.String(), auditLine("t2"))
+	testutil.EqualText(t, "destination", dest.String(), auditLine("t2"))
 	if errs := reported.all(); len(errs) != 0 {
 		t.Fatalf("OnError received %v, which Flush returned", errs)
 	}
@@ -160,7 +160,7 @@ func TestAuditSpillErrorGoesToOnError(t *testing.T) {
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close = %v", err)
 	}
-	charEqualText(t, "destination", dest.String(), auditLine("t034")+auditLine("t035"))
+	testutil.EqualText(t, "destination", dest.String(), auditLine("t034")+auditLine("t035"))
 }
 
 // TestAuditFlusherErrorGoesToOnError checks the error of a flush on a tick
@@ -175,16 +175,16 @@ func TestAuditFlusherErrorGoesToOnError(t *testing.T) {
 	logger.Start(context.Background(), time.Millisecond)
 
 	logger.OnTxApplied(auditEvent("t1"))
-	charWaitFor(t, "the flusher's error", func() bool { return len(reported.all()) > 0 })
+	testutil.WaitFor(t, "the flusher's error", func() bool { return len(reported.all()) > 0 })
 	logger.OnTxApplied(auditEvent("t2"))
-	charWaitFor(t, "the next tick to write t2", func() bool { return dest.String() != "" })
+	testutil.WaitFor(t, "the next tick to write t2", func() bool { return dest.String() != "" })
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close = %v", err)
 	}
 	if errs := reported.all(); len(errs) != 1 || errs[0] != full {
 		t.Fatalf("OnError received %v, want the destination's error once", errs)
 	}
-	charEqualText(t, "destination", dest.String(), auditLine("t2"))
+	testutil.EqualText(t, "destination", dest.String(), auditLine("t2"))
 }
 
 // TestAuditFailureEndsTheCutLine checks what follows a failure that leaves
@@ -206,7 +206,7 @@ func TestAuditFailureEndsTheCutLine(t *testing.T) {
 		if err := logger.Close(); err != nil {
 			t.Fatalf("Close = %v", err)
 		}
-		charEqualText(t, "destination", dest.String(), auditLine("t1")[:10]+"\n"+auditLine("t2"))
+		testutil.EqualText(t, "destination", dest.String(), auditLine("t1")[:10]+"\n"+auditLine("t2"))
 	})
 	t.Run("a spill that cut a record, then a failed flush", func(t *testing.T) {
 		dest := &flakyWriter{ok: 1, fail: 1, err: full}
@@ -224,7 +224,7 @@ func TestAuditFailureEndsTheCutLine(t *testing.T) {
 		if err := logger.Close(); err != nil {
 			t.Fatalf("Close = %v", err)
 		}
-		charEqualText(t, "destination", dest.String(), all.String()[:4096]+"\n"+auditLine("t040"))
+		testutil.EqualText(t, "destination", dest.String(), all.String()[:4096]+"\n"+auditLine("t040"))
 	})
 }
 

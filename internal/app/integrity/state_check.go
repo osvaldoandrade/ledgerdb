@@ -93,8 +93,8 @@ func jsonEqual(a, b []byte) (bool, error) {
 // decodeJSON parses data as exactly one JSON value, with every number kept
 // as its text (json.Number): float64 would merge distinct big numbers.
 //
-// Errors: the decoder's error; "trailing data after JSON value" when
-// anything but white space follows the value.
+// Errors: the decoder's error, as it is; an error of its own when anything
+// but white space follows the value.
 //
 // Time: O(n) | Space: O(n), where n is len(data).
 func decodeJSON(data []byte) (any, error) {
@@ -115,8 +115,10 @@ func decodeJSON(data []byte) (any, error) {
 // key in any order, and nil, booleans and strings by ==, which is false for
 // values of two different types.
 //
-// Time: O(n) | Space: O(h), where n is the number of values in a and b and h
-// the depth of their nesting (the recursion).
+// Time: O(n) | Space: O(h + m), where n is the size of a and b (their
+// values, with the text of every string and number), h the depth of their
+// nesting (the recursion) and m the length of their longest number
+// (jsonNumbersEqual).
 func jsonValuesEqual(a, b any) bool {
 	switch x := a.(type) {
 	case json.Number:

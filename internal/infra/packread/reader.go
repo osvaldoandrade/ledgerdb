@@ -122,10 +122,8 @@ func (o *Object) Size() int64 { return int64(len(o.data)) }
 // SetSize does nothing: a packed object keeps its size.
 func (o *Object) SetSize(int64) {}
 
-// Reader returns a new reader at the first byte of the content. It never
-// fails, and its Close does nothing.
-//
-// Time: O(1) | Space: O(1): the reader shares the content.
+// Reader returns a new reader at the first byte of the content, which it
+// shares. It never fails, and its Close does nothing.
 func (o *Object) Reader() (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(o.data)), nil
 }
@@ -156,8 +154,8 @@ func (o *Object) Bytes() []byte { return o.data }
 // run, so the lookups of one Reader are serialized.
 // Why one mutex: a lookup takes microseconds, and almost every lookup
 // changes the state it reads (the recency order, the open files, the
-// caches, the scratch buffers of the indexes and the zlib reader of each
-// pack).
+// caches, the scratch buffers of the indexes and the zlib state the packs
+// share).
 // Why no context: go-git's object storer interface, which the git adapter
 // implements with this reader, passes none; the bounds on objects and
 // delta chains bound a lookup instead.
@@ -171,6 +169,7 @@ type Reader struct {
 	open    int        // packs whose index is open
 	tick    uint64     // use counter; openIndex stamps a pack's lastUse with it
 	bases   *baseCache // inflated delta bases, shared by every pack
+	zlib    inflater   // the zlib state every entry of every pack is inflated through
 
 	// The pack directory's modification time at the last listing, and when
 	// that listing ran: an unchanged directory is not listed again (see
@@ -223,8 +222,8 @@ func NewReader(objectsDir string) *Reader {
 // Errors: ErrNotFound, bare, when no pack holds h, even after listing the
 // directory again because it changed; locate's other errors, as they are
 // (listing the directory; opening an index, ErrUnsupported for a version 1
-// index; reading one, "search <pack>: ..."); ErrUnsupported or a corruption
-// error of h's entry, wrapped as "read <h> from <pack>: ...".
+// index; reading one, which search wraps); ErrUnsupported or a corruption
+// error of h's entry, wrapped with h and the pack's name.
 // Concurrency: holds r.mu for the whole lookup.
 // Why it retries: a repack or a compaction can delete a pack after a listing
 // and before its files are opened. The object is then in the pack that
@@ -235,7 +234,8 @@ func NewReader(objectsDir string) *Reader {
 // searched, n the number of objects of the largest, k the deltas walked
 // before a whole object or a cached base, and d the largest size of the
 // object and its bases; a REF_DELTA adds a search, a changed directory a
-// listing (see rescan).
+// listing (see rescan); see search for what a pack found deleted and an
+// index opened while maxOpenPacks are open add.
 func (r *Reader) Object(h plumbing.Hash) (*Object, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -273,7 +273,8 @@ func (r *Reader) Object(h plumbing.Hash) (*Object, error) {
 //
 // Time: O(p·log n) | Space: O(1), where p is the number of packs searched
 // and n the number of objects of the largest; a miss in a changed directory
-// adds a listing.
+// adds a listing (see rescan); see search for what a pack found deleted and
+// an index opened while maxOpenPacks are open add.
 func (r *Reader) Has(h plumbing.Hash) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -284,9 +285,9 @@ func (r *Reader) Has(h plumbing.Hash) (bool, error) {
 	return err == nil, err
 }
 
-// Close closes every open file and forgets the listing and the cached bases.
-// The reader stays usable: the next lookup lists the directory again and
-// reopens what it needs.
+// Close closes every open file and forgets the listing, the cached bases
+// and the zlib state. The reader stays usable: the next lookup lists the
+// directory again, reopens what it needs and makes a zlib state again.
 //
 // Errors: the first error closing a file; every file is closed regardless.
 // Concurrency: holds r.mu, so it waits for a lookup in progress.
@@ -306,6 +307,7 @@ func (r *Reader) Close() error {
 	r.stamp = ""
 	r.dirModTime = time.Time{}
 	r.bases.clear()
+	r.zlib = inflater{}
 	return first
 }
 
@@ -319,13 +321,14 @@ func (r *Reader) Close() error {
 // Why more than one rescan: a compaction publishes the merged pack before it
 // deletes the packs it merged, so an object never leaves the directory. A
 // lookup that races two compactions can still find the pack it listed
-// deleted before it opens it, twice in a row: a single rescan then reported
-// an object that was there all along as missing.
+// deleted before it opens it, twice in a row: a single rescan would then
+// report an object that was there all along as missing.
 //
-// Time: O(r·p·log n), plus each rescan's listing (see rescan) and the walk
-// of the base cache for each pack found deleted (see search) | Space: O(1)
-// besides the listings, where r ≤ maxRescans+1 is the number of searches,
-// p the number of packs and n the number of objects of the largest.
+// Time: O(r·p·log n), plus each rescan's listing (see rescan) and search's
+// terms for a pack found deleted and for an index opened while maxOpenPacks
+// are open | Space: O(1) besides the listings, where r ≤ maxRescans+1 is
+// the number of searches, p the number of packs and n the number of objects
+// of the largest.
 func (r *Reader) locate(h plumbing.Hash) (*pack, int64, error) {
 	if !r.scanned {
 		if _, err := r.rescan(); err != nil {
@@ -355,14 +358,15 @@ func (r *Reader) locate(h plumbing.Hash) (*pack, int64, error) {
 // and dropped from the list, and the search goes on.
 // Errors: ErrNotFound, bare, when no listed pack holds h; an error opening an
 // index, as it is (ErrUnsupported, corruption); an error reading one,
-// wrapped as "search <pack>: ...".
+// wrapped with the pack's name.
 // Requires: r.mu held.
 // Why recency order: consecutive lookups mostly hit the pack the last one
 // hit, so the front pack answers most of them with one index search.
 //
-// Time: O(p·log n + q·b) | Space: O(1), where p is the number of packs, n
-// the number of objects of the largest, q the number of packs found deleted
-// and b the number of cached bases (forget's walk).
+// Time: O(p·log n + q·b + e·p) | Space: O(1), where p is the number of
+// packs, n the number of objects of the largest, q the number of packs found
+// deleted, b the number of cached bases (forget's walk) and e the number of
+// indexes opened while maxOpenPacks are open (openIndex's eviction).
 func (r *Reader) search(h plumbing.Hash) (*pack, int64, error) {
 	for i := 0; i < len(r.packs); i++ {
 		p := r.packs[i]
@@ -419,8 +423,8 @@ func (r *Reader) Refresh() error {
 // and stays listed, closed); a pack no longer listed is forgotten, files and
 // bases; a new pack joins unopened. A changed list is ordered largest index
 // first.
-// Errors: "list packs: " and the error reading the directory; a missing
-// directory lists no pack.
+// Errors: the error reading the directory, wrapped; a missing directory
+// lists no pack.
 // Requires: r.mu held.
 // Why the modification time: a lookup that misses lists the directory, and
 // most misses are objects stored nowhere, which a stat keeps cheap. A
@@ -554,7 +558,8 @@ func listPacks(dir string) ([]listedPack, string, error) {
 // Requires: r.mu held.
 //
 // Time: O(1) when the index is open; otherwise O(p) for the eviction, where
-// p is the number of packs, plus openPackIndex's open, stat and 1 KiB read.
+// p is the number of packs, plus openPackIndex's open, stat and 1 KiB read |
+// Space: O(1).
 func (r *Reader) openIndex(p *pack) error {
 	r.tick++
 	p.lastUse = r.tick
@@ -580,7 +585,8 @@ func (r *Reader) openIndex(p *pack) error {
 // gone, ErrUnsupported, corruption.
 // Requires: r.mu held.
 //
-// Time: as openIndex, plus openPackFile's open, stat and 12-byte read.
+// Time: as openIndex, plus openPackFile's open, stat and 12-byte read |
+// Space: O(1).
 func (r *Reader) openData(p *pack) error {
 	if p.data != nil {
 		return nil
@@ -690,9 +696,8 @@ type link struct {
 //
 // Guarantees: a whole entry met below at least one delta is offered to the
 // base cache; nothing else is cached on the way down.
-// Errors: corruption "delta chain deeper than 10000" once the walk has
-// passed maxDeltaDepth deltas without meeting a base; ErrUnsupported
-// "delta base <id> is not packed" when a REF_DELTA's base is in no pack (a
+// Errors: corruption once the walk has passed maxDeltaDepth deltas without
+// meeting a base; ErrUnsupported when a REF_DELTA's base is in no pack (a
 // thin pack's base kept loose); openData's (os.ErrNotExist when a pack was
 // deleted), header's, inflate's and search's errors.
 // Requires: r.mu held.
@@ -720,7 +725,7 @@ func (r *Reader) descend(p *pack, offset int64, chain []link) ([]link, int, []by
 			return nil, 0, nil, err
 		}
 		if h.typ != objOfsDelta && h.typ != objRefDelta {
-			data, err := p.data.inflate(h)
+			data, err := p.data.inflate(&r.zlib, h)
 			if err != nil {
 				return nil, 0, nil, err
 			}
@@ -755,14 +760,15 @@ func (r *Reader) descend(p *pack, offset int64, chain []link) ([]link, int, []by
 // Requires: r.mu held; chain and data as descend returned them.
 //
 // Time: O(k·d) | Space: O(d), where k is len(chain) and d the largest size
-// of the object and its bases.
+// of the object and its bases; a pack of the chain that a search closed is
+// opened again at openData's cost.
 func (r *Reader) ascend(chain []link, typ int, data []byte) ([]byte, error) {
 	for i := len(chain) - 1; i >= 0; i-- {
 		l := &chain[i]
 		if err := r.openData(l.pack); err != nil {
 			return nil, err
 		}
-		delta, err := l.pack.data.inflate(l.header)
+		delta, err := l.pack.data.inflate(&r.zlib, l.header)
 		if err != nil {
 			return nil, err
 		}

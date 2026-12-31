@@ -99,7 +99,7 @@ func FuzzEncodeMatchesProtoMarshal(f *testing.F) {
 	f.Fuzz(func(t *testing.T, txID string, ts int64, collection, docID string, op int, snapshot, patch []byte, parentHash, schemaVersion string) {
 		tx := domain.Transaction{TxID: txID, Timestamp: ts, Collection: collection, DocID: docID, Op: domain.TxOp(op),
 			Snapshot: snapshot, Patch: patch, ParentHash: parentHash, SchemaVersion: schemaVersion}
-		got, gotErr := Encode(tx)
+		got, gotErr := Encoder{}.Encode(tx)
 		want, wantErr := protoMarshal(tx)
 		if !bytes.Equal(got, want) || (got == nil) != (want == nil) {
 			t.Fatalf("Encode =\n%x\nprotobuf-go wrote\n%x\nfor %#v", got, want, tx)

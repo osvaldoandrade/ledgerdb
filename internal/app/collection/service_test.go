@@ -10,8 +10,9 @@ import (
 )
 
 // Unit tests of Service.Apply, which takes the schema as bytes. The check of
-// the schema path went to the CLI with the reading of the file, and
-// TestServiceRequiresSchemaPath with it, to internal/cli/cmd_collection_test.go.
+// the schema path is the CLI's, which reads the file:
+// TestApplySchemaRequiresSchemaPath pins it, in
+// internal/cli/cmd_collection_test.go.
 
 // fakeCollectionStore is a Store that keeps the collection, the schema and
 // the index specs of the last write and returns the scripted error;

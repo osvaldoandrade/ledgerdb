@@ -30,13 +30,20 @@
 # benchmark cannot pass for a change in performance. Benchmarks inside other
 # packages run each side's own copy.
 #
+# Allocations: the gate compares the B/op and allocs/op of the benchmarks that
+# ask for them (b.ReportAllocs), and of no other. It does not pass -benchmem:
+# a benchmark that runs ledgerdb as another process would then report the
+# allocations of its own loop, which say nothing about LedgerDB and differ
+# whenever the two sides run different benchmark code.
+#
 # Toolchain: each side is built with the Go toolchain named by the toolchain
 # line of its go.mod, the one its release binaries are built with. The go
 # command downloads it when needed. A toolchain upgrade is therefore measured
 # like any other change.
 #
 # Exit status: 0 no significant regression, 1 regression, 2 error (a build
-# failed, or a benchmark failed on the head).
+# failed, a benchmark failed on the head, or a line of bench/gate.conf ran no
+# benchmark on the head).
 set -euo pipefail
 
 usage() {
@@ -222,18 +229,26 @@ for side in base head; do
   : >"$work/$side.err"
 done
 
-run_side() { # <side> <tree> <round>; returns 1 when a benchmark failed
-  local side="$1" tree="$2" i testbin status=0
+run_side() { # <side> <tree> <round>; returns 1 when a benchmark failed, or a line ran none on the head
+  local side="$1" tree="$2" i testbin status=0 run="$work/$side.run"
   for i in "${!spec_pkg[@]}"; do
     testbin="$(test_bin "$side" "${spec_pkg[$i]}")"
     [ -x "$testbin" ] || continue # absent on this side: reported as new or removed
     if ! (cd "$tree/${spec_pkg[$i]}" &&
       LEDGERDB_BENCH_BIN="$bin/$side/ledgerdb" LEDGERDB_BENCH_FIXTURES="$work/fixtures/$side" \
         "$testbin" -test.run '^$' -test.bench "${spec_regex[$i]}" -test.benchtime "${spec_time[$i]}" \
-        -test.benchmem -test.count 1 -test.timeout 30m) >>"$work/$side.txt" 2>>"$work/$side.err"; then
+        -test.count 1 -test.timeout 30m) >"$run" 2>>"$work/$side.err"; then
       echo "bench-gate: ${spec_pkg[$i]} ${spec_regex[$i]} failed on the $side in round $3" >&2
       status=1
+    elif [ "$side" = head ] && ! grep -q '^Benchmark' "$run"; then
+      # gate.conf is the head's: a line of it whose pattern matches no
+      # benchmark there (a sub-benchmark renamed, a typing error) would
+      # compare nothing, and the test binary exits with success.
+      echo "bench-gate: ${spec_pkg[$i]} ${spec_regex[$i]} ran no benchmark on the head in round $3" >&2
+      echo "bench-gate: ${spec_pkg[$i]} ${spec_regex[$i]} ran no benchmark: the pattern matches nothing" >>"$work/$side.err"
+      status=1
     fi
+    cat "$run" >>"$work/$side.txt"
   done
   return $status
 }

@@ -18,19 +18,23 @@ import (
 // rules of the fetch and push fallbacks (gitexec.Program.RunRemote: no
 // prompts, stdin closed, output captured into the error), then gives the
 // clone the layout of a go-git clone. When it fails, nothing is left at
-// path. The clone of the adapter (gitrepo.Runtime.Clone) calls it when
+// path, or the error says what could not be removed. The clone of the
+// adapter (gitrepo.Runtime.Clone) calls it when
 // go-git's own clone failed in a way git may recover (SystemGitMayRecover).
 //
 // path did not exist when the clone started, so whatever is there now was
 // left by the failed go-git attempt; it is removed first, as git refuses to
 // clone into a directory that is not empty.
 //
-// Errors: "remove failed clone: ..." wrapping the error of removing what the
-// go-git attempt left; those of RunRemote and adoptGoGitCloneLayout.
+// Errors: the error of removing what the go-git attempt left, wrapped;
+// those of RunRemote and adoptGoGitCloneLayout, with the error of removing
+// the clone that failed joined to them ("... (remove failed clone: ...)")
+// when it could not be removed: path then still holds what is left of it.
 // Concurrency: as RunRemote.
 //
 // Time: O(t) | Space: O(o), where t is the size of the repository
-// transferred and o the size of git's output.
+// transferred and o the size of git's output; plus the cost of
+// adoptGoGitCloneLayout.
 func (o *Origin) CloneWithSystemGit(ctx context.Context, url, path string) error {
 	if err := platform.RetrySharing(func() error { return os.RemoveAll(path) }); err != nil {
 		return fmt.Errorf("remove failed clone: %w", err)
@@ -42,12 +46,14 @@ func (o *Origin) CloneWithSystemGit(ctx context.Context, url, path string) error
 	if err == nil {
 		err = adoptGoGitCloneLayout(path)
 	}
-	if err != nil {
-		// git removes a clone that fails, but not one it is killed in.
-		_ = platform.RetrySharing(func() error { return os.RemoveAll(path) })
-		return err
+	if err == nil {
+		return nil
 	}
-	return nil
+	// git removes a clone that fails, but not one it is killed in.
+	if removeErr := platform.RetrySharing(func() error { return os.RemoveAll(path) }); removeErr != nil {
+		return fmt.Errorf("%w (remove failed clone: %w)", err, removeErr)
+	}
+	return err
 }
 
 // adoptGoGitCloneLayout gives a repository cloned by `git clone --bare` the
@@ -61,10 +67,12 @@ func (o *Origin) CloneWithSystemGit(ctx context.Context, url, path string) error
 // the others into tracking refs (trackClonedBranches), and write the
 // configuration of origin (configureClonedOrigin).
 //
-// Errors: "open cloned repo: ..." wrapping go-git's error; those of the
-// four steps.
+// Errors: go-git's error of opening the clone, wrapped; those of the four
+// steps.
 //
-// Time: O(b) | Space: O(b), where b is the number of branches.
+// Time: O(r + b·p + c) | Space: O(r + c), where r is the number of refs of
+// the clone, b the number of its branches, p the size of its packed-refs
+// and c the size of its configuration: the costs of the four steps.
 func adoptGoGitCloneLayout(path string) error {
 	repo, err := git.PlainOpen(path)
 	if err != nil {
@@ -88,12 +96,11 @@ func adoptGoGitCloneLayout(path string) error {
 // just cloned bare, each with the commit it points to: one for every branch
 // of the remote.
 //
-// Errors: "read cloned refs: ..." wrapping go-git's error;
-// transport.ErrEmptyRemoteRepository for a remote without branches, as
-// go-git's clone fails.
+// Errors: transport.ErrEmptyRemoteRepository for a remote without branches,
+// as go-git's clone fails. Other errors name the failed step.
 //
-// Time: O(r) | Space: O(b), where r is the number of refs and b the number
-// of branches among them.
+// Time: O(r) | Space: O(r), where r is the number of refs, which go-git
+// lists whole before the branches are picked.
 func clonedBranches(repo *git.Repository) (map[plumbing.ReferenceName]plumbing.Hash, error) {
 	refs, err := repo.References()
 	if err != nil {
@@ -118,11 +125,10 @@ func clonedBranches(repo *git.Repository) (map[plumbing.ReferenceName]plumbing.H
 // clonedLocalBranch returns the one branch a go-git clone keeps local: main
 // when the remote has it, else the branch the remote's HEAD names.
 //
-// Errors: plumbing.ErrReferenceNotFound, wrapped ("remote HEAD: ..." or
-// "remote HEAD <branch>: ..."), for a remote without main whose HEAD names
-// no branch, as go-git's clone fails.
+// Errors: plumbing.ErrReferenceNotFound, wrapped, for a remote without main
+// whose HEAD names no branch, as go-git's clone fails.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1): one read of HEAD, when the remote has no main.
 func clonedLocalBranch(repo *git.Repository, branches map[plumbing.ReferenceName]plumbing.Hash) (plumbing.ReferenceName, error) {
 	local := plumbing.ReferenceName(domain.MainRef)
 	if _, ok := branches[local]; ok {
@@ -143,10 +149,12 @@ func clonedLocalBranch(repo *git.Repository, branches map[plumbing.ReferenceName
 // ref under refs/remotes/origin/, removes the local branches but local, and
 // points HEAD at local.
 //
-// Errors: "set <ref>: ...", "remove <ref>: ..." and "set HEAD: ..."
-// wrapping go-git's errors; the refs written before one stay.
+// Errors: go-git's, wrapped, each naming the failed step and its ref; the
+// refs written before one stay.
 //
-// Time: O(b) | Space: O(1), where b is len(branches).
+// Time: O(b·p) | Space: O(1), where b is len(branches) and p the size of
+// packed-refs, which go-git scans, and rewrites when it lists the branch,
+// for every branch it removes.
 func trackClonedBranches(repo *git.Repository, branches map[plumbing.ReferenceName]plumbing.Hash, local plumbing.ReferenceName) error {
 	for name, hash := range branches {
 		tracking := plumbing.NewRemoteReferenceName(OriginName, strings.TrimPrefix(name.String(), "refs/heads/"))
@@ -170,8 +178,8 @@ func trackClonedBranches(repo *git.Repository, branches map[plumbing.ReferenceNa
 // configuration: the fetch refspec that maps origin's branches under
 // refs/remotes/origin/, and the branch local as one that tracks origin.
 //
-// Errors: "read git config: ..." and "write git config: ..." wrapping
-// go-git's errors; "cloned repository has no origin remote".
+// Errors: go-git's, wrapped under the failed step, the read or the write;
+// one without a cause for a clone whose configuration has no origin.
 //
 // Time: O(c) | Space: O(c), where c is the size of the configuration.
 func configureClonedOrigin(repo *git.Repository, local plumbing.ReferenceName) error {

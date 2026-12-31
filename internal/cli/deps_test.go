@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -19,17 +20,15 @@ import (
 // (runCLI, a process of its own) in a new temporary directory of t, and
 // returns its path. It fails the test when init fails.
 //
-// Unlike cliInitRepoForTest it clears LEDGERDB_DURABILITY and sets
-// LEDGERDB_AUTO_SYNC=false for the rest of the test (t.Setenv, so the test
-// must not be parallel), so that the developer's shell cannot change what
-// the later writes of the test do: TestDurabilityFlagIsValidatedOnWrite
-// checks the durability they get and sets the variable itself.
+// The invocations of runCLI carry the environment of a user who set no
+// variable, so the developer's shell cannot change what the later writes of
+// the test do: TestDurabilityFlagIsValidatedOnWrite checks the durability
+// they get, and gives the one invocation that reads a variable its own
+// environment.
 //
 // Time: O(1) | Space: O(1): one init, which writes a fixed set of files.
 func initCLIRepo(t *testing.T) string {
 	t.Helper()
-	t.Setenv("LEDGERDB_DURABILITY", "")
-	t.Setenv("LEDGERDB_AUTO_SYNC", "false")
 	repo := filepath.Join(t.TempDir(), "repo")
 	if _, err := runCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--layout", "sharded", "--history-mode", "append"); err != nil {
 		t.Fatalf("init: %v", err)
@@ -47,7 +46,7 @@ func initCLIRepo(t *testing.T) string {
 // Concurrency: mu guards repos, so the probe may be shared by goroutines.
 type probeDeps struct {
 	Repository // nil: only LoadManifest is called
-	Resident   // nil: only the compaction switches are called
+	Resident   // nil: only DuePolicy is called
 
 	mu    sync.Mutex
 	repos []string // the base names of the repositories loaded, in order
@@ -69,11 +68,15 @@ func (p *probeDeps) LoadManifest(_ context.Context, cfg Config, _ string) (domai
 	return domain.Manifest{}, fmt.Errorf("probe deps loaded %s", name)
 }
 
-// CompactInBackground does nothing; serve calls it when it starts.
-func (*probeDeps) CompactInBackground() {}
+// DuePolicy returns a policy that never runs maintenance; serve asks for it
+// when it starts.
+func (*probeDeps) DuePolicy(bool, int64) maintenanceapp.DuePolicy { return maintenanceapp.DuePolicy{} }
 
-// WaitCompaction does nothing; serve calls it when it ends.
-func (*probeDeps) WaitCompaction() {}
+// SetBackgroundCompaction does nothing; serve calls it when it starts.
+func (*probeDeps) SetBackgroundCompaction(bool) {}
+
+// WaitBackgroundCompaction does nothing; serve calls it when it ends.
+func (*probeDeps) WaitBackgroundCompaction() {}
 
 // TestCommandsRunInTheProcessOfTheirInvocation pins how the dependencies of
 // the composition root reach the commands: runInvocation hands the Deps of
@@ -84,12 +87,12 @@ func (*probeDeps) WaitCompaction() {}
 func TestCommandsRunInTheProcessOfTheirInvocation(t *testing.T) {
 	dir := t.TempDir()
 	probe := &probeDeps{}
-	deps := Deps{Repo: probe, Resident: probe, Logging: plainLogging{}}
+	deps := Deps{Repo: probe, Resident: probe, Compaction: probe}
 	run := func(stdin string, args ...string) (int, string, string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
 		code := runInvocation(context.Background(), invocation{
-			Args: args, Stdin: strings.NewReader(stdin), Stdout: &stdout, Stderr: &stderr, Deps: deps,
+			Env: noEnv, Args: args, Stdin: strings.NewReader(stdin), Stdout: &stdout, Stderr: &stderr, Deps: deps,
 		}).Code
 		return code, stdout.String(), stderr.String()
 	}
@@ -148,9 +151,12 @@ func TestDurabilityFlagIsValidatedOnWrite(t *testing.T) {
 		}
 	}
 
-	t.Setenv("LEDGERDB_DURABILITY", "relaxed")
-	if _, err := runCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "u2", "--payload", `{"b":1}`); err != nil {
-		t.Fatalf("LEDGERDB_DURABILITY=relaxed: %v", err)
+	fromEnv := invoke(context.Background(), invocation{
+		Args: []string{"--repo", repo, "--sync=false", "doc", "put", "users", "u2", "--payload", `{"b":1}`},
+		Env:  testEnv{"LEDGERDB_DURABILITY": "relaxed"}.get, Deps: ownTestDeps(),
+	})
+	if fromEnv.Err != nil {
+		t.Fatalf("LEDGERDB_DURABILITY=relaxed: %v", fromEnv.Err)
 	}
 }
 

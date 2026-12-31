@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/spf13/cobra"
@@ -24,21 +28,68 @@ import (
 //
 // Guarantees: a new command on every call, without flags of its own and
 // without Long, so its help shows short.
-// Errors: of the command it returns, called alone: the writer's.
+// Errors: of the command it returns, called alone: none; cobra reports a
+// failed write of the help on stderr and returns nil.
 // Concurrency: builds a value its caller owns.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1) to build. RunE: O(h + n·log n) | O(h), where h
+// is the size of the help it writes and n the number of subcommands and
+// flags the help lists, which cobra sorts.
 func groupCmd(use, short string) *cobra.Command {
 	return &cobra.Command{Use: use, Short: short, Args: groupArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return cmd.Help()
 	}}
 }
 
+// untilSignal makes the context of cmd end when the process is told to stop
+// (SIGINT, SIGTERM), from now until the function it returns is called, when
+// on is set; without it, it does nothing. index watch, which a signal is
+// meant to end, calls it first in its RunE, with on set, wherever it runs:
+// the sync in flight then ends as its context ends, and the watch ends
+// with success.
+//
+// Guarantees: the handler is gone when the returned function returns, and
+// already once the first signal came: a second one ends the process at
+// once, as the operating system ends it, should the command take too long
+// to wind down.
+// Concurrency: the signal reaches every command of the process that asked
+// for it; cmd is the command's own, on the goroutine of its invocation.
+// Why a call in the RunE and not a wrapper around it: a wrapper is a
+// closure for every command it wraps, made whenever a tree is built, which
+// every invocation would pay, the ones of version and of a document write
+// too. And why no other command asks: to be told of a signal, a Go process
+// starts a thread and a goroutine (see Execute), which costs a command
+// that runs once between 1.2% and 3.3% of its instructions; every other
+// command is left to the operating system, and what it was writing is left
+// as a crash leaves it, which every write is built to survive.
+// Why on is a parameter: a command that asks only in the invocation a
+// process was started for passes that (a signal is sent to a process, and
+// inside serve or the REPL the command is one of many the process runs).
+// Windows: os.Interrupt is Ctrl+C and Ctrl+Break of the console, which the
+// runtime turns into it; SIGTERM is what the runtime makes of the console
+// being closed, of a logoff and of a shutdown, after which the system ends
+// the process within seconds whatever it does. A process ended by
+// TerminateProcess (taskkill /F, the Task Manager) is told nothing, there
+// as with SIGKILL elsewhere.
+//
+// Time: O(1) | Space: O(1): the registration of the handler, and the first
+// time in a process the thread that waits for signals.
+func untilSignal(cmd *cobra.Command, on bool) (release func()) {
+	if !on {
+		return func() {}
+	}
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	cmd.SetContext(ctx)
+	return stop
+}
+
 // spin runs step, the use case of a long command or an exchange with origin,
-// behind a spinner on the stderr of cmd, its label drawn in style
-// (renderer.accent for the step of the command itself, renderer.dim for the
-// automatic sync around it). The spinner draws only on a terminal and never
-// with --json (spinnerEnabled), so stdout carries nothing but the result.
+// behind a spinner on the stderr of cmd, a command of the tree of opts, its
+// label drawn in style (renderer.accent for the step of the command itself,
+// renderer.dim for the automatic sync around it). The spinner draws only on
+// a terminal and never with --json (spinnerEnabled), so stdout carries
+// nothing but the result.
 //
 // Guarantees: step has returned when spin returns, and the spinner line is
 // erased (withSpinner).
@@ -46,18 +97,17 @@ func groupCmd(use, short string) *cobra.Command {
 // Concurrency: with the spinner on, step runs on a goroutine of its own
 // while this one draws; step may read the options of the command, which
 // nothing else touches meanwhile, but must not write to stderr.
-// Why asJSON and not the options: the spinner depends on the output mode
-// alone. index watch calls withSpinner itself: --quiet also turns its
-// spinner off, and it draws one per sync of its loop.
+// Why index watch calls withSpinner itself: --quiet also turns its spinner
+// off, and it draws one per sync of its loop.
 // Why a command keeps the result of its step in a variable of its own, and
-// no generic variant of spin returns it: one instance per result type put
+// no generic variant of spin returns it: one instance per result type puts
 // 36 KiB of types, dictionaries and tables into the binary, and every
 // process pays for the size of the binary when it starts.
 //
 // Time: O(1) | Space: O(1), plus step's and two stat system calls of stderr.
-func spin(cmd *cobra.Command, asJSON bool, style func(renderer, string) string, label string, step func() error) error {
+func spin(cmd *cobra.Command, opts *RootOptions, style func(renderer, string) string, label string, step func() error) error {
 	stderr := cmd.ErrOrStderr()
-	return withSpinner(stderr, spinnerEnabled(stderr, asJSON), style(newRenderer(stderr, asJSON), label), step)
+	return withSpinner(stderr, spinnerEnabled(stderr, opts.JSONOutput, opts.env), style(newRenderer(stderr, opts.JSONOutput, opts.env), label), step)
 }
 
 // lineWriter writes the text report of a command line by line and keeps the
@@ -69,10 +119,9 @@ func spin(cmd *cobra.Command, asJSON bool, style func(renderer, string) string, 
 // first error of out, nil while every write succeeded.
 // Concurrency: not safe for concurrent use: one per report, on the
 // goroutine that prints it.
-// Why it does not buffer: a line is one write, as it always was, and a
-// report costs no allocation of its own; the reports that must reach their
-// stream in one piece hand it a buffer (writeStatsResult,
-// writeIndexSyncResult).
+// Why it does not buffer: a line is one write, and a report costs no
+// allocation of its own; a report that must reach its stream in fewer
+// writes hands it a buffered writer (writeStatsResult).
 type lineWriter struct {
 	out io.Writer
 	ui  renderer
@@ -80,11 +129,11 @@ type lineWriter struct {
 }
 
 // newLineWriter returns the lineWriter of a report on out, styled as out
-// is: in colour on a terminal (newRenderer).
+// is: in colour on a terminal, in the environment env reads (newRenderer).
 //
 // Time: O(1) | Space: O(1), plus one stat system call when out is a file.
-func newLineWriter(out io.Writer) *lineWriter {
-	return &lineWriter{out: out, ui: newRenderer(out, false)}
+func newLineWriter(out io.Writer, env func(string) string) *lineWriter {
+	return &lineWriter{out: out, ui: newRenderer(out, false, env)}
 }
 
 // printf writes the text format and args make (fmt.Fprintf), newlines
@@ -108,7 +157,7 @@ func (w *lineWriter) line(text string) {
 
 // rows writes rows as "key: value" lines, the keys styled (writeRows).
 //
-// Time: O(r) | Space: O(1), where r is the length of the rows.
+// Time: see writeRows.
 func (w *lineWriter) rows(rows [][2]string) {
 	if w.err == nil {
 		w.err = writeRows(w.out, w.ui, rows)
@@ -137,7 +186,8 @@ func (w *lineWriter) end() error {
 // Errors: the first error of the writer; no row is written after it.
 // Concurrency: as safe as out; rows is only read.
 //
-// Time: O(r) | Space: O(1), where r is the length of the rows.
+// Time: O(r) | Space: O(m), where r is the total length of the rows and m
+// that of the longest, which writeKV builds as one string.
 func writeRows(out io.Writer, ui renderer, rows [][2]string) error {
 	for _, row := range rows {
 		if err := writeKV(out, ui, row[0], row[1]); err != nil {
@@ -196,7 +246,7 @@ func writeIssues(out io.Writer, ui renderer, issues []chain.Issue) error {
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(log size) | Space: O(1), where size is the argument; an int64
-// takes at most five divisions.
+// takes at most five turns of the loop.
 func humanBytes(size int64) string {
 	if size <= 0 {
 		return "0 B"

@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,13 +14,15 @@ import (
 )
 
 // RootOptions is the state one command tree shares between its commands: the
-// global flags, the Config they and the manifest decide, the dependencies of
-// the invocation, and the logger its pre-run configured. Every command reads
-// it through the pointer its constructor received.
+// global flags, the Config they and the manifest decide, the dependencies
+// and the environment of the invocation, and the logger its pre-run
+// configured. Every command reads it through the pointer its constructor
+// received.
 //
-// Invariants: newTree makes one per tree and sets deps and process, which
-// never change; Config is final once the pre-run of the command that runs
-// returned; log is nil until a pre-run configured logging.
+// Invariants: commandTree makes one per tree and sets deps, env and process,
+// which never change; Config is final once the pre-run of the command that
+// runs returned; log is nil until a pre-run configured logging; manifest is
+// set by preRun alone, once it loaded the manifest of RepoPath.
 // Concurrency: a tree runs one command at a time, from one goroutine, which
 // owns its options.
 // Why RepoFlag apart from Config.RepoPath: the use cases work on the path
@@ -42,46 +43,80 @@ type RootOptions struct {
 
 	deps Deps         // the dependencies of the invocation
 	log  *slog.Logger // the logger configure set up
+	// env reads a variable of the environment of the invocation
+	// (invocation.Env): the defaults of the global flags were read through
+	// it, and the colour of every stream is decided through it
+	// (colorEnabled).
+	env func(string) string
 	// process says that the tree is the one of the invocation the process
 	// was started for (invocation.Process): its logger becomes the default
-	// logger of the process.
+	// logger of the process, and the logger of what the process itself
+	// logs (Deps.Log).
 	process bool
-	// marks holds, by role, the annotations the constructors give the
-	// commands serve treats apart (serveMarks): nil maps, and so no
-	// annotation, in every tree but those of the requests of serve.
-	marks serveMarks
+	// manifest says that the pre-run of the command that ran loaded the
+	// manifest of RepoPath (preRun), so StreamLayout and HistoryMode are
+	// those of that repository and not the defaults. serve reads it after a
+	// request: its write-through then needs no load of its own.
+	manifest bool
 }
 
-// commandNode is one command of the CLI in the table of newTree: the
-// constructor that builds it on the options of its tree, and the commands
-// below it.
+// constructor builds one command of the CLI on the options of its tree.
+type constructor = func(*RootOptions) *cobra.Command
+
+// subcommands are the constructors of the commands below a command of the
+// root, in the order cobra adds them; the first nil ends them.
+//
+// Why an array, with room for the commands of the largest group (doc), and
+// not a slice: the names of a group go from the table of CommandTree into
+// its command, on the heap, and a table that pointed to slices would then
+// have to allocate each of them for every tree that is built.
+type subcommands [6]constructor
+
+// commandNode is one command of the root in the table of CommandTree, and
+// the commands below it: either the constructor that builds it, or, for a
+// command that only groups others and needs nothing else, its name and the
+// line its help shows (groupCmd).
+//
+// Invariants: the commands below a command have none below them: the CLI is
+// at most one group deep.
 type commandNode struct {
-	build func(*RootOptions) *cobra.Command
-	sub   []commandNode
+	build      constructor // nil: a group of use and short
+	use, short string
+	sub        subcommands
 }
 
-// newRootCmd builds a command tree on deps that is neither the tree of the
-// invocation of a process nor the tree of a request of serve (newTree): the
-// tree of a test, or of the CLI reference (CommandTree).
+// CommandTree is commandTree without the options of the tree: the command
+// tree of one invocation on deps, in the environment env reads. The CLI
+// reference generator (internal/tools/clidoc) builds one on the zero Deps,
+// with the environment whose defaults it documents, and never runs it; the
+// ledgerdb binary builds none but through the executor, which keeps the
+// options (runInvocation).
 //
-// Time: O(c) | Space: O(c), where c is the number of commands and flags.
-func newRootCmd(deps Deps) *cobra.Command {
-	return newTree(deps, false, serveMarks{})
+// Requires, guarantees, concurrency and cost: see commandTree.
+func CommandTree(deps Deps, env func(string) string, process bool) *cobra.Command {
+	root, _ := commandTree(deps, env, process)
+	return root
 }
 
-// newTree builds the command tree of one invocation on deps: the root
+// commandTree builds the command tree of one invocation on deps: the root
 // command with the global flags, whose defaults come from the LEDGERDB_*
-// variables, and below it every command of the table. The root's pre-run
-// (preRun) configures logging, resolves --repo and loads its manifest into
-// the Config of the tree. process says that the invocation is the one the
-// process was started for (invocation.Process), and marks are the
-// annotations its constructors give the commands serve treats apart
-// (invocation.Marks).
+// variables of env, and below it every command of the table. The root's
+// pre-run (preRun) configures logging, resolves --repo and loads its
+// manifest into the Config of the tree. env reads a variable of the
+// environment of the invocation (invocation.Env), and process says that the
+// invocation is the one the process was started for (invocation.Process).
+// It returns the root with the options its commands share, which the
+// executor reads once the command ran (invocationResult.Options).
 //
-// Guarantees: building calls no member of deps; every flag error of any
-// command is a usage error (exit 2); the environment is read now, so --help
-// shows the defaults every command of the tree gets.
-// Concurrency: the tree belongs to the goroutine that runs it.
+// The executor builds one per invocation (runInvocation).
+//
+// Requires: env is not nil.
+// Guarantees: building calls no member of deps, so a tree built on the zero
+// Deps renders its help, and a command of it that ran would panic; every
+// flag error of any command is a usage error (exit 2); the environment is
+// read now, so --help shows the defaults every command of the tree gets.
+// Concurrency: each call builds a tree of its own, which belongs to the
+// goroutine that runs it.
 // Why a table: it is the one place that lists the whole CLI, each group
 // with its commands below it. The order of the entries of a level is the
 // order cobra adds the commands in, which decides the order of "Did you mean
@@ -91,21 +126,21 @@ func newRootCmd(deps Deps) *cobra.Command {
 // rejects that as an initialization cycle.
 //
 // Time: O(c) | Space: O(c), where c is the number of commands and flags.
-func newTree(deps Deps, process bool, marks serveMarks) *cobra.Command {
+func commandTree(deps Deps, env func(string) string, process bool) (*cobra.Command, *RootOptions) {
 	opts := &RootOptions{
-		LogLevel:  envDefault("LEDGERDB_LOG_LEVEL", "info"),
-		LogFormat: envDefault("LEDGERDB_LOG_FORMAT", "text"),
-		AutoSync:  envBoolDefault("LEDGERDB_AUTO_SYNC", true),
+		LogLevel:  envDefault(env, "LEDGERDB_LOG_LEVEL", "info"),
+		LogFormat: envDefault(env, "LEDGERDB_LOG_FORMAT", "text"),
+		AutoSync:  envBoolDefault(env, "LEDGERDB_AUTO_SYNC", true),
 		Config: Config{
-			SignCommits:  envBoolDefault("LEDGERDB_GIT_SIGN", false),
-			SignKey:      envDefault("LEDGERDB_GIT_SIGN_KEY", ""),
+			SignCommits:  envBoolDefault(env, "LEDGERDB_GIT_SIGN", false),
+			SignKey:      envDefault(env, "LEDGERDB_GIT_SIGN_KEY", ""),
 			StreamLayout: domain.DefaultStreamLayout,
 			HistoryMode:  domain.HistoryModeAppend,
-			Durability:   domain.Durability(envDefault("LEDGERDB_DURABILITY", "full")),
+			Durability:   domain.Durability(envDefault(env, "LEDGERDB_DURABILITY", "full")),
 		},
 		deps:    deps,
+		env:     env,
 		process: process,
-		marks:   marks,
 	}
 	cmd := &cobra.Command{
 		Use:               "ledgerdb",
@@ -133,60 +168,64 @@ func newTree(deps Deps, process bool, marks serveMarks) *cobra.Command {
 		{build: newInitCmd},
 		{build: newStatusCmd},
 		{build: newPushCmd},
-		{newCollectionCmd, []commandNode{{build: newCollectionApplyCmd}}},
-		{newSchemaCmd, []commandNode{{build: newSchemaScaffoldCmd}}},
-		{newMigrateCmd, []commandNode{{build: newMigrateApplyCmd}, {build: newMigrateStatusCmd}}},
-		{newDocCmd, []commandNode{
-			{build: newDocPutCmd},
-			{build: newDocGetCmd},
-			{build: newDocPatchCmd},
-			{build: newDocDeleteCmd},
-			{build: newDocRevertCmd},
-			{build: newDocLogCmd},
+		{use: "collection", short: "Manage collections and schemas", sub: subcommands{newCollectionApplyCmd}},
+		{use: "schema", short: "Manage JSON Schema files", sub: subcommands{newSchemaScaffoldCmd}},
+		{use: "migrate", short: "Run ordered schema migrations", sub: subcommands{newMigrateApplyCmd, newMigrateStatusCmd}},
+		{use: "doc", short: "Operate on documents", sub: subcommands{
+			newDocPutCmd, newDocGetCmd, newDocPatchCmd, newDocDeleteCmd, newDocRevertCmd, newDocLogCmd,
 		}},
-		{newIndexCmd, []commandNode{{build: newIndexSyncCmd}, {build: newIndexWatchCmd}}},
-		{newInspectCmd, []commandNode{{build: newInspectBlobCmd}}},
-		{newMaintenanceCmd, []commandNode{
-			{build: newMaintenanceGCCmd},
-			{build: newMaintenanceSnapshotCmd},
-			{build: newMaintenanceRunCmd},
+		{use: "index", short: "External index operations", sub: subcommands{newIndexSyncCmd, newIndexWatchCmd}},
+		{use: "inspect", short: "Decode internal blobs", sub: subcommands{newInspectBlobCmd}},
+		{use: "maintenance", short: "Repository maintenance operations", sub: subcommands{
+			newMaintenanceGCCmd, newMaintenanceSnapshotCmd, newMaintenanceRunCmd,
 		}},
-		{newIntegrityCmd, []commandNode{{build: newIntegrityVerifyCmd}}},
+		{use: "integrity", short: "Verify ledger integrity", sub: subcommands{newIntegrityVerifyCmd}},
 		{build: newStatsCmd},
 		{build: newDiffCmd},
-		{newBackupCmd, []commandNode{{build: newBackupVerifyCmd}}},
+		{build: newBackupCmd, sub: subcommands{newBackupVerifyCmd}},
 		{build: newRestoreCmd},
 		{build: newTruncateCmd},
-		{newQueryCmd, []commandNode{{build: newQueryExplainCmd}}},
+		{use: "query", short: "Query the SQLite sidecar index", sub: subcommands{newQueryExplainCmd}},
 		{build: newReplCmd},
 		{build: newDoctorCmd},
-		{newRepairCmd, []commandNode{{build: newRepairManifestCmd}}},
+		{build: newRepairCmd, sub: subcommands{newRepairManifestCmd}},
 		{build: newServeCmd},
 		{build: newSyncCmd},
 		{build: newVersionCmd},
 	})
-	// Flag errors of every subcommand become validation errors (exit 2).
 	cmd.SetFlagErrorFunc(markUsageError)
-	return cmd
+	return cmd, opts
 }
 
-// addCommands builds every command of nodes on opts, with the commands
-// below each one, and adds them to parent in the order of nodes.
+// addCommands builds every command of nodes on opts (a group without a
+// constructor by groupCmd), with the commands below each one, and adds them
+// to root in the order of nodes.
 //
 // Guarantees: each command lists its children in table order.
-// Why a command gets its children before it goes under its parent: cobra
+// Why a command gets its children before it goes under the root: cobra
 // computes the path of every command it adds, one concatenation per level
 // above it, so the children of a group cost one each, not two.
 // Why it never calls Commands: cobra sorts the children of a parent in place
-// when they are listed, and the insertion order must survive (newTree).
+// when they are listed, and the insertion order must survive (CommandTree).
 //
-// Time: O(n) | Space: O(d), where n is the number of commands of nodes and
-// below, and d the depth of the table, which the recursion follows.
-func addCommands(parent *cobra.Command, opts *RootOptions, nodes []commandNode) {
+// Time: O(n) | Space: O(n), where n is the number of commands of nodes and
+// below, with their flags, which it builds.
+func addCommands(root *cobra.Command, opts *RootOptions, nodes []commandNode) {
 	for i := range nodes {
-		cmd := nodes[i].build(opts)
-		addCommands(cmd, opts, nodes[i].sub)
-		parent.AddCommand(cmd)
+		node := &nodes[i]
+		var cmd *cobra.Command
+		if node.build != nil {
+			cmd = node.build(opts)
+		} else {
+			cmd = groupCmd(node.use, node.short)
+		}
+		for _, build := range node.sub {
+			if build == nil {
+				break
+			}
+			cmd.AddCommand(build(opts))
+		}
+		root.AddCommand(cmd)
 	}
 }
 
@@ -200,11 +239,10 @@ type commandEntry struct {
 
 // attachCommands builds every command of table on opts and adds it below
 // root: under root when its parent is "", else under the top-level command
-// of that name. The command tree is no longer built with it: newTree nests
-// its table (addCommands), where a command cannot name a parent that does
-// not exist. It stays because TestCommandTableAttachesUnderParent and
+// of that name. Only tests call it: TestCommandTableAttachesUnderParent and
 // TestCommandTableUnknownParentPanics pin what it does with a parent given
-// by name.
+// by name. CommandTree builds the command tree from a nested table
+// (addCommands), where a command cannot name a parent that does not exist.
 //
 // Requires: the top-level commands come first in table, then the
 // subcommands, a run of entries per parent.
@@ -297,7 +335,7 @@ func (o *RootOptions) preRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	o.StreamLayout, o.HistoryMode = manifest.StreamLayout, manifest.HistoryMode
+	o.StreamLayout, o.HistoryMode, o.manifest = manifest.StreamLayout, manifest.HistoryMode, true
 	return nil
 }
 
@@ -339,32 +377,60 @@ func (o *RootOptions) configure(cmd *cobra.Command, args []string) error {
 	return o.logging(cmd, args)
 }
 
-// logging sets up logging from --log-level and --log-format, on the stderr
-// of cmd, and keeps the logger in the options for the commands that log
-// (serve). In the tree of the invocation of the process it also installs
-// the logger as the default logger of the process, once: the standard log
-// package then writes through it, and net/http (the metrics endpoint of
-// index watch), golang.org/x/crypto/ssh and the hook of a failed pack
-// compaction log there. It is the last step of configure, and the whole
-// pre-run of backup verify, which works on no repository.
+// logging sets up logging from --log-level (debug, info, warn or warning,
+// error) and --log-format (text, json), each read in any case and without
+// the white space around it, a blank one as its default (info, text), on
+// the stderr of cmd, and keeps the logger in the options for the commands
+// that log (serve). In the tree of the invocation of the process it also
+// hands the logger to the process (Deps.Log), which logs through it what no
+// command reports (a merge of packs that failed), and installs it as the
+// default logger of the process, once: the standard log package then
+// writes through it, and net/http (the metrics endpoint of index watch) and
+// golang.org/x/crypto/ssh log there. It is the last step of configure, and
+// the whole pre-run of backup verify, which works on no repository.
 //
-// Guarantees: the tree of a request of serve or of a line of the REPL never
-// replaces the default logger of the process it runs in; its logger writes
-// to the stderr of that request or line.
-// Errors: a level or format Logging.LogHandler does not know, as a
-// validation error (exit 2), like any flag value a command refuses.
+// Guarantees: the records of the logger carry the keys time, level and msg
+// first, then their attributes, without the source location. The tree of a
+// request of serve or of a line of the REPL never replaces the logger of
+// the process it runs in; its logger writes to the stderr of that request
+// or line.
+// Errors: `invalid log level "<value>"`, then `invalid log format
+// "<value>"`, each quoting the value trimmed and in lower case, as a
+// validation error (exit 2), like any flag value a command refuses; the
+// level is checked first.
 // Concurrency: see RootOptions; the default logger is the process's, and
 // only the one invocation of the process writes it.
+// Why the default logger is still installed: programs that embed the CLI,
+// and the libraries above, find their logger there.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(n) | Space: O(n), where n is the length of the two values.
 func (o *RootOptions) logging(cmd *cobra.Command, _ []string) error {
-	handler, err := o.deps.Logging.LogHandler(o.LogLevel, o.LogFormat, cmd.ErrOrStderr())
-	if err != nil {
-		return validationError(err)
+	options := &slog.HandlerOptions{}
+	switch level := strings.TrimSpace(strings.ToLower(o.LogLevel)); level {
+	case "", "info":
+		options.Level = slog.LevelInfo
+	case "debug":
+		options.Level = slog.LevelDebug
+	case "warn", "warning":
+		options.Level = slog.LevelWarn
+	case "error":
+		options.Level = slog.LevelError
+	default:
+		return validationError(fmt.Errorf("invalid log level %q", level))
+	}
+	var handler slog.Handler
+	switch format := strings.TrimSpace(strings.ToLower(o.LogFormat)); format {
+	case "", "text":
+		handler = slog.NewTextHandler(cmd.ErrOrStderr(), options)
+	case "json":
+		handler = slog.NewJSONHandler(cmd.ErrOrStderr(), options)
+	default:
+		return validationError(fmt.Errorf("invalid log format %q", format))
 	}
 	o.log = slog.New(handler)
 	if o.process {
 		slog.SetDefault(o.log)
+		o.deps.Log.SetLogger(o.log)
 	}
 	return nil
 }
@@ -379,14 +445,16 @@ func (o *RootOptions) logging(cmd *cobra.Command, _ []string) error {
 // path need not exist, and a symbolic link is kept, not resolved: the result
 // is used as text further on (the git adapter keys its repository handles
 // and its locks on it), so two spellings of one path reach it as one string.
-// Errors: "resolve repo path: <cause>", wrapping the failure to name the
-// working directory, which only a relative path needs; the path is then "".
+// Errors: the failure to name the working directory, wrapped, which only a
+// relative path needs; the path is then "". The error names the failed
+// step.
 // Concurrency: safe from any goroutine, as long as the process does not
 // change its working directory meanwhile.
 // Why a blank flag is not resolved: filepath.Abs("") is the working
-// directory, and a blank --repo must fail as it always has: the use case
-// bound to it returns domain.ErrRepoPathRequired (init, exit 2), and the
-// load of the manifest fails on the empty path (status, exit 1).
+// directory, and a blank --repo must fail as the characterization of the
+// CLI pins it: the use case bound to it returns domain.ErrRepoPathRequired
+// (init, exit 2), and the load of the manifest fails on the empty path
+// (status, exit 1).
 // Why no context: the only I/O is naming the working directory for a
 // relative path, a short local system call that a context could not
 // interrupt.
@@ -405,30 +473,31 @@ func resolveRepoPath(flag string) (string, error) {
 	return repoPath, nil
 }
 
-// envDefault returns the value of the environment variable key, trimmed, or
+// envDefault returns the value of the variable key of env, trimmed, or
 // fallback when it is unset or blank.
 //
-// Concurrency: reads the environment of the process; safe from any goroutine.
+// Concurrency: as safe as env; the environment of a process is safe to read
+// from any goroutine.
 //
 // Time: O(v) | Space: O(1), where v is the length of the value.
-func envDefault(key, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+func envDefault(env func(string) string, key, fallback string) string {
+	if value := strings.TrimSpace(env(key)); value != "" {
 		return value
 	}
 	return fallback
 }
 
-// envBoolDefault returns the boolean the environment variable key holds, as
+// envBoolDefault returns the boolean the variable key of env holds, as
 // strconv.ParseBool reads it after trimming, or fallback when it is unset,
 // blank or not a boolean ("off" is not one, and is ignored).
 //
-// Concurrency: reads the environment of the process; safe from any goroutine.
+// Concurrency: as envDefault.
 // Why a blank value never reaches ParseBool: its error is allocated, and
 // every tree reads two variables that are usually unset.
 //
 // Time: O(v) | Space: O(1), where v is the length of the value.
-func envBoolDefault(key string, fallback bool) bool {
-	if value := envDefault(key, ""); value != "" {
+func envBoolDefault(env func(string) string, key string, fallback bool) bool {
+	if value := envDefault(env, key, ""); value != "" {
 		if parsed, err := strconv.ParseBool(value); err == nil {
 			return parsed
 		}

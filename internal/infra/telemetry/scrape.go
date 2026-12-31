@@ -60,8 +60,10 @@ var formats = [...]struct{ contentType, encoding string }{
 // UTF-8, a collector that panics), which these never were, so promhttp's
 // 500 and its cause="gathering" count never happened; that series stays 0.
 //
-// Time: O(s·log s + o) | Space: O(s + o), where s is the number of series
-// and o the size of the response.
+// Time: O(s·log s + o + r·log r) | Space: O(s + o + r), where s is the
+// number of series, o the size of the response and r the size of the
+// request's Accept and Accept-Encoding headers and of its query (negotiate
+// sorts the clauses of Accept).
 func (m *Metrics) serve(w http.ResponseWriter, r *http.Request) {
 	fams := m.gather()
 	f, escaping := negotiate(r.Header.Get("Accept"))
@@ -195,10 +197,10 @@ func (c *clause) matches(f format) bool {
 // clauses sorts the clauses of an Accept header with goautoneg's order.
 type clauses []clause
 
-// Len is the number of clauses.
+// Len implements sort.Interface.
 func (cs clauses) Len() int { return len(cs) }
 
-// Swap exchanges two clauses.
+// Swap implements sort.Interface.
 func (cs clauses) Swap(i, j int) { cs[i], cs[j] = cs[j], cs[i] }
 
 // Less puts i first when its quality is higher, or when its type, or its

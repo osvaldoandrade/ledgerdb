@@ -51,8 +51,9 @@ var ErrInvalidDurability = errors.New("invalid durability")
 // Errors: anything else fails with an error that wraps ErrInvalidDurability,
 // quotes the value as given and lists the accepted ones.
 // Concurrency: pure; safe from any goroutine.
-// Why it stays cheap: the git store parses its durability on every write, and
-// a value that is already lower case is neither copied nor allocated.
+// The git store parses its durability when it is built (Runtime.NewStore of
+// package gitrepo) and keeps the level: no document write parses it. A
+// value that is already lower case is neither copied nor allocated.
 //
 // Time: O(n) | Space: O(1), O(n) when value holds an upper-case letter (case
 // folding copies it) or on error, where n is len(value).

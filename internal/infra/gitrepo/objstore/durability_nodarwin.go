@@ -17,8 +17,6 @@ func syncWriteout(f *os.File) error {
 }
 
 // syncBarrier is a no-op: every syncWriteout was already a full flush.
-//
-// Time: O(1) | Space: O(1).
 func syncBarrier(string) error {
 	return nil
 }

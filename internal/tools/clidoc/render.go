@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
-	"os"
 	"regexp"
 	"strings"
 	"text/template"
@@ -35,22 +34,17 @@ var flagEnvironment = map[string]string{
 }
 
 // commandTree returns the CLI's command tree with the defaults a user gets
-// from a clean environment: LEDGERDB_* variables would otherwise leak into the
-// flag defaults on the page.
+// from a clean environment: it is built in an environment where no variable
+// is set, so no LEDGERDB_* variable of the machine that renders the page
+// shows in the flag defaults on it.
 //
-// Guarantees: every LEDGERDB_* variable of the process is unset, for good;
+// Guarantees: the environment of the process is neither read nor changed;
 // the tree is built with the zero cli.Deps, which building calls nothing of.
-// Concurrency: not safe while another goroutine reads the environment.
+// Concurrency: builds a tree its caller owns.
 //
-// Time: O(e + n) | Space: O(n), where e is the number of environment
-// variables and n the number of commands.
+// Time: O(n) | Space: O(n), where n is the number of commands and flags.
 func commandTree() *cobra.Command {
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "LEDGERDB_") {
-			_ = os.Unsetenv(name)
-		}
-	}
-	root := cli.CommandTree()
+	root := cli.CommandTree(cli.Deps{}, func(string) string { return "" }, false)
 	// cobra adds the completion command when the CLI runs, and
 	// `ledgerdb --help` lists it, so the page lists it too.
 	root.InitDefaultCompletionCmd()
@@ -80,11 +74,15 @@ type errorKinds struct{ Internal, Validation, NotFound, Conflict string }
 // render writes to w the page that documents the command tree of root as
 // release version.
 //
-// Errors: "parse page template: <cause>"; those of executing the template,
-// which fails on a field pageData lacks (missingkey=error), and of w.
+// Errors: that of parsing the page template, wrapped; those of executing the
+// template, which fails on a field pageData lacks (missingkey=error), and of
+// w, as they are.
 // Concurrency: one goroutine; it builds a renderer of its own.
 //
-// Time: O(P) | Space: O(P), where P is the size of the page.
+// Time: O(P·c) | Space: O(P), where P is the size of the page and c the most
+// lines one list item of a help text spans (see textBlocks), plus the sorts
+// of the commands and of their flags (see availableCommands and
+// commandSection).
 func render(w io.Writer, root *cobra.Command, version string) error {
 	tmpl, err := template.New("page").Option("missingkey=error").Parse(pageTemplate)
 	if err != nil {
@@ -109,8 +107,9 @@ func render(w io.Writer, root *cobra.Command, version string) error {
 // availableCommands lists every command `--help` shows, depth first, in
 // cobra's order (sorted by name), without the root itself.
 //
-// Time: O(n) | Space: O(n + d), where n is the number of commands of the
-// tree and d its depth, that of the recursion.
+// Time: O(n·log n) | Space: O(n + d), where n is the number of commands of
+// the tree, whose lists of subcommands cobra sorts the first time they are
+// read, and d its depth, that of the recursion.
 func availableCommands(root *cobra.Command) []*cobra.Command {
 	var out []*cobra.Command
 	var walk func(*cobra.Command)
@@ -172,7 +171,8 @@ type renderer struct {
 
 // newRenderer returns the renderer of the tree of root.
 //
-// Time: O(t) | Space: O(t), where t is the number of top-level commands.
+// Time: O(t·log t) | Space: O(t), where t is the number of top-level
+// commands, which cobra sorts the first time they are read.
 func newRenderer(root *cobra.Command) *renderer {
 	words := map[string]bool{root.Name(): true}
 	for _, c := range root.Commands() {
@@ -213,7 +213,9 @@ func (r *renderer) commandIndex(commands []*cobra.Command) string {
 // commandSections renders the section of every command, in the order of
 // commands.
 //
-// Time: O(S) | Space: O(S), where S is the size of the sections.
+// Time: O(S·c) | Space: O(S), where S is the size of the sections and c the
+// most lines one list item of a description spans (see textBlocks), plus
+// the sort of the flags of each command (see commandSection).
 func (r *renderer) commandSections(commands []*cobra.Command) string {
 	sections := make([]string, len(commands))
 	for i, c := range commands {
@@ -227,7 +229,9 @@ func (r *renderer) commandSections(commands []*cobra.Command) string {
 // (the long help, else the summary), its usage lines, aliases, examples, own
 // flags, the flags it inherits below the root, and its subcommands.
 //
-// Time: O(s) | Space: O(s), where s is the size of the section.
+// Time: O(s·c) | Space: O(s), where s is the size of the section and c the
+// most lines one list item of its description spans (see textBlocks), plus
+// the sort of its flags (see inheritedBelowRoot and flagTable).
 func (r *renderer) commandSection(c *cobra.Command) string {
 	// cobra merges the parents' persistent flags into a command when it runs;
 	// merge them now so that UseLine shows "[flags]" as `--help` does.
@@ -282,7 +286,9 @@ func (r *renderer) commandSection(c *cobra.Command) string {
 // the root and c. The root's own persistent flags are the global flags, listed
 // once at the top of the page.
 //
-// Time: O(f) | Space: O(f), where f is the number of flags c inherits.
+// Time: O(f·log f) | Space: O(f), where f is the number of flags c has or
+// inherits, which cobra merges and pflag sorts the first time it visits a
+// set.
 func (r *renderer) inheritedBelowRoot(c *cobra.Command) *pflag.FlagSet {
 	out := pflag.NewFlagSet(c.Name(), pflag.ContinueOnError)
 	c.InheritedFlags().VisitAll(func(f *pflag.Flag) {
@@ -298,7 +304,9 @@ func (r *renderer) inheritedBelowRoot(c *cobra.Command) *pflag.FlagSet {
 // with withEnvironment, the default when it is not a zero value, and the
 // usage, marked "(required)" when cobra requires the flag.
 //
-// Time: O(T) | Space: O(T), where T is the size of the table.
+// Time: O(T + f·log f) | Space: O(T + f), where T is the size of the table
+// and f the number of flags of fs, which pflag sorts the first time it
+// visits a set.
 func (r *renderer) flagTable(fs *pflag.FlagSet, withEnvironment bool) string {
 	var rows []string
 	fs.VisitAll(func(f *pflag.Flag) {
@@ -366,7 +374,8 @@ func isZeroDefault(f *pflag.Flag) bool {
 //     their layout in a text block;
 //   - a Markdown heading becomes a bold line.
 //
-// Time: O(n) | Space: O(n), where n is len(text).
+// Time: O(n·c) | Space: O(n), where n is len(text) and c the most lines one
+// list item spans: each line that continues an item copies the item so far.
 func (r *renderer) textBlocks(text string) string {
 	var out, paragraph, indented, items []string
 	flush := func() {

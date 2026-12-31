@@ -18,21 +18,20 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
-// The values every test of the package shares. dec and sha are the
-// production TxV3 decoder and SHA-256 hasher that the chains of testStream
-// are linked with, shared by the tests and BenchmarkRehydrate so that both
-// decode and hash as a release does. errBoom is the failure a fake returns
+// The values every test of the package shares. dec is the production TxV3
+// decoder that the chains of testStream are read with, shared by the tests
+// and BenchmarkRehydrate so that both decode as a release does (the hash is
+// domain.TxHash, as in a release). errBoom is the failure a fake returns
 // where a test only checks that it comes back unchanged (errors.Is, ==, its
 // text "boom"). They are stateless and nothing writes them after
 // initialisation.
 var (
 	dec     = txv3.Decoder{}
-	sha     = hash.SHA256{}
 	errBoom = errors.New("boom")
 )
 
@@ -43,7 +42,7 @@ var (
 // their size.
 func indexOf(t *testing.T, s *testStream, opts chain.IndexOptions) *chain.Index {
 	t.Helper()
-	index := chain.NewIndex(dec, sha, opts)
+	index := chain.NewIndex(dec, opts)
 	for _, b := range s.blobs {
 		if _, err := index.Add(b.path, b.data); err != nil {
 			t.Fatalf("Add: %v", err)
@@ -80,7 +79,7 @@ func TestIndexChainLinksNewestFirst(t *testing.T) {
 func TestIndexRejectsDuplicateContent(t *testing.T) {
 	s := newTestStream(t)
 	b := s.put(`{"a":1}`)
-	index := chain.NewIndex(dec, sha, chain.IndexOptions{})
+	index := chain.NewIndex(dec, chain.IndexOptions{})
 	if _, err := index.Add(b.path, b.data); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -99,7 +98,7 @@ func TestIndexChainMissingParent(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":1}`)
 	s.patch(`[{"op":"replace","path":"/a","value":2}]`)
-	index := chain.NewIndex(dec, sha, chain.IndexOptions{})
+	index := chain.NewIndex(dec, chain.IndexOptions{})
 	if _, err := index.Add(s.blobs[1].path, s.blobs[1].data); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -120,13 +119,13 @@ func TestIndexChainDetectsCycle(t *testing.T) {
 		},
 		hashes: map[string]string{"a": "ha", "b": "hb"},
 	}
-	index := chain.NewIndex(codec, codec, chain.IndexOptions{})
+	index := chain.NewIndex(codec, chain.IndexOptions{})
 	for _, raw := range []string{"a", "b"} {
 		if _, err := index.Add(raw, []byte(raw)); err != nil {
 			t.Fatalf("Add: %v", err)
 		}
 	}
-	if _, err := index.Chain("ha"); !errors.Is(err, chain.ErrCycle) {
+	if _, err := index.Chain(codec.real("ha")); !errors.Is(err, chain.ErrCycle) {
 		t.Fatalf("expected ErrCycle, got %v", err)
 	}
 }
@@ -136,21 +135,20 @@ func TestIndexChainDetectsCycle(t *testing.T) {
 // decodes but fails domain validation (no timestamp) is ErrInvalidTx,
 // wrapping the validation error.
 func TestIndexDecodeAndValidateErrors(t *testing.T) {
-	index := chain.NewIndex(dec, sha, chain.IndexOptions{Validate: true})
+	index := chain.NewIndex(dec, chain.IndexOptions{Validate: true})
 	_, err := index.Add("tx/garbage.txpb", []byte{0xff, 0xff, 0xff})
 	if !errors.Is(err, chain.ErrDecode) || !strings.Contains(err.Error(), "tx/garbage.txpb") {
 		t.Fatalf("expected ErrDecode naming the file, got %v", err)
 	}
 
 	// A tx without timestamp decodes but is invalid.
-	data, err := txv3.Encode(domain.Transaction{TxID: "x", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte(`{}`)})
+	data, err := txv3.Encoder{}.Encode(domain.Transaction{TxID: "x", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte(`{}`)})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	invalid := chain.NewIndex(mapCodec{
-		txs:    map[string]domain.Transaction{string(data): {TxID: "x", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}},
-		hashes: map[string]string{string(data): "h"},
-	}, sha, chain.IndexOptions{Validate: true})
+		txs: map[string]domain.Transaction{string(data): {TxID: "x", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}},
+	}, chain.IndexOptions{Validate: true})
 	_, err = invalid.Add("tx/1_put.txpb", data)
 	if !errors.Is(err, chain.ErrInvalidTx) || !errors.Is(err, domain.ErrTimestampRequired) {
 		t.Fatalf("expected ErrInvalidTx wrapping the validation error, got %v", err)
@@ -257,7 +255,7 @@ func TestRehydrateErrors(t *testing.T) {
 		{"patcher required", []chain.Entry{entry("h2", patch), entry("h1", put)}, nil, chain.ErrPatcherRequired},
 		{"empty merge", []chain.Entry{entry("h2", domain.Transaction{Op: domain.TxOpMerge}), entry("h1", put)}, appendPatcher{}, domain.ErrMissingPayload},
 		{"unknown op", []chain.Entry{entry("h2", domain.Transaction{Op: domain.TxOpUnknown}), entry("h1", put)}, appendPatcher{}, domain.ErrInvalidOp},
-		{"patch failure", []chain.Entry{entry("h2", patch), entry("h1", put)}, failingPatcher{err: errBoom}, errBoom},
+		{"patch failure", []chain.Entry{entry("h2", patch), entry("h1", put)}, fakes.Patcher{Err: errBoom}, errBoom},
 		{"empty chain", nil, appendPatcher{}, chain.ErrNoTxs},
 	}
 	for _, tc := range cases {
@@ -315,7 +313,7 @@ func TestFollowStopsAtNewestSnapshot(t *testing.T) {
 	s.patch(`[{"op":"replace","path":"/a","value":3}]`)
 
 	src := sourceFor(s)
-	entries, err := chain.Load(context.Background(), src, dec, sha, chain.LoadOptions{})
+	entries, err := chain.Load(context.Background(), src, streamTestPath, dec, chain.LoadOptions{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -339,7 +337,7 @@ func TestFollowLinksOutOfOrderNames(t *testing.T) {
 
 	// b2 sorts before b3 (writer clock skew): head first, then b2, b3, b1.
 	src := &memSource{walk: []testBlob{b4, b2, b3, b1}, all: s.blobs, head: s.head}
-	entries, err := chain.Load(context.Background(), src, dec, sha, chain.LoadOptions{})
+	entries, err := chain.Load(context.Background(), src, streamTestPath, dec, chain.LoadOptions{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -362,7 +360,7 @@ func TestFollowSkipsOrphans(t *testing.T) {
 	o1 := orphan.put(`{"other":true}`)
 
 	src := &memSource{walk: []testBlob{b2, o1, {path: "tx/junk.txpb", data: []byte("junk")}, b1}, all: s.blobs, head: s.head}
-	entries, err := chain.Load(context.Background(), src, dec, sha, chain.LoadOptions{})
+	entries, err := chain.Load(context.Background(), src, streamTestPath, dec, chain.LoadOptions{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -383,7 +381,7 @@ func TestLoadFallsBackWhenParentIsNeverVisited(t *testing.T) {
 	// The walker never delivers b2 (it sorts newer than the head): the lazy
 	// walk cannot prove the chain and Load must read everything.
 	src := &memSource{walk: []testBlob{b3, b1}, all: s.blobs, head: s.head}
-	entries, err := chain.Load(context.Background(), src, dec, sha, chain.LoadOptions{})
+	entries, err := chain.Load(context.Background(), src, streamTestPath, dec, chain.LoadOptions{})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -406,7 +404,7 @@ func TestLoadWithExpectedHead(t *testing.T) {
 	b3 := s.patch(`[{"op":"replace","path":"/a","value":2}]`) // written after the caller read the head
 
 	src := &memSource{walk: []testBlob{b3, b2, b1}, all: s.blobs, head: s.head}
-	entries, err := chain.Load(context.Background(), src, dec, sha, chain.LoadOptions{Head: expected})
+	entries, err := chain.Load(context.Background(), src, streamTestPath, dec, chain.LoadOptions{Head: expected})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -424,7 +422,7 @@ func TestLoadUnsupportedWalkReadsEverything(t *testing.T) {
 	src := sourceFor(s)
 	src.noWalk = true
 
-	entries, err := chain.Load(context.Background(), src, dec, sha, chain.LoadOptions{})
+	entries, err := chain.Load(context.Background(), src, streamTestPath, dec, chain.LoadOptions{})
 	if err != nil || len(entries) != 2 || src.allCalls != 1 {
 		t.Fatalf("entries=%v err=%v all=%d", hashes(entries), err, src.allCalls)
 	}
@@ -435,13 +433,13 @@ func TestLoadUnsupportedWalkReadsEverything(t *testing.T) {
 // linked blob that does not decode is ErrDecode.
 func TestLoadErrors(t *testing.T) {
 	ctx := context.Background()
-	if _, err := chain.Load(ctx, &memSource{noWalk: true}, dec, sha, chain.LoadOptions{}); !errors.Is(err, chain.ErrStreamNotFound) {
+	if _, err := chain.Load(ctx, &memSource{noWalk: true}, streamTestPath, dec, chain.LoadOptions{}); !errors.Is(err, chain.ErrStreamNotFound) {
 		t.Fatalf("expected ErrStreamNotFound, got %v", err)
 	}
-	if _, err := chain.Load(ctx, &memSource{noWalk: true, head: "abc"}, dec, sha, chain.LoadOptions{}); !errors.Is(err, chain.ErrNoTxs) {
+	if _, err := chain.Load(ctx, &memSource{noWalk: true, head: "abc"}, streamTestPath, dec, chain.LoadOptions{}); !errors.Is(err, chain.ErrNoTxs) {
 		t.Fatalf("expected ErrNoTxs, got %v", err)
 	}
-	if _, err := chain.Load(ctx, &memSource{walkErr: errBoom}, dec, sha, chain.LoadOptions{}); !errors.Is(err, errBoom) {
+	if _, err := chain.Load(ctx, &memSource{walkErr: errBoom}, streamTestPath, dec, chain.LoadOptions{}); !errors.Is(err, errBoom) {
 		t.Fatalf("walk errors must propagate, got %v", err)
 	}
 
@@ -449,9 +447,9 @@ func TestLoadErrors(t *testing.T) {
 	s := newTestStream(t)
 	s.put(`{"a":0}`)
 	garbage := testBlob{path: "tx/9_put.txpb", data: []byte{0xff, 0xff}}
-	garbage.hash = sha.SumHex(garbage.data)
+	garbage.hash = domain.TxHash(garbage.data)
 	src := &memSource{walk: []testBlob{garbage}}
-	if _, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{}); !errors.Is(err, chain.ErrDecode) {
+	if _, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{}); !errors.Is(err, chain.ErrDecode) {
 		t.Fatalf("expected ErrDecode, got %v", err)
 	}
 }
@@ -468,14 +466,14 @@ func TestLoadUntilLimitsTheChain(t *testing.T) {
 	limit := func(entries []chain.Entry) bool { return len(entries) >= 4 }
 
 	lazy := sourceFor(s)
-	got, err := chain.Load(context.Background(), lazy, dec, sha, chain.LoadOptions{Until: limit})
+	got, err := chain.Load(context.Background(), lazy, streamTestPath, dec, chain.LoadOptions{Until: limit})
 	if err != nil || len(got) != 4 || lazy.visits != 4 {
 		t.Fatalf("lazy: entries=%d visits=%d err=%v", len(got), lazy.visits, err)
 	}
 
 	full := sourceFor(s)
 	full.noWalk = true
-	gotFull, err := chain.Load(context.Background(), full, dec, sha, chain.LoadOptions{Until: limit})
+	gotFull, err := chain.Load(context.Background(), full, streamTestPath, dec, chain.LoadOptions{Until: limit})
 	if err != nil || !equalStrings(hashes(got), hashes(gotFull)) {
 		t.Fatalf("full path disagrees: %v vs %v (%v)", hashes(got), hashes(gotFull), err)
 	}
@@ -512,7 +510,7 @@ func TestLoadAgreesWithFullIndexUnderAnyOrder(t *testing.T) {
 		}
 
 		src := &memSource{walk: walk, all: s.blobs, head: s.head}
-		got, err := chain.Load(context.Background(), src, dec, sha, chain.LoadOptions{Head: s.head})
+		got, err := chain.Load(context.Background(), src, streamTestPath, dec, chain.LoadOptions{Head: s.head})
 		if err != nil {
 			t.Fatalf("round %d: Load: %v", round, err)
 		}

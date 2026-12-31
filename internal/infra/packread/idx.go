@@ -2,8 +2,10 @@ package packread
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 
@@ -90,10 +92,7 @@ type packIndex struct {
 //
 // Guarantees: the file is closed unless an index is returned.
 // Errors: os.Open's and Stat's, as they are (os.ErrNotExist when the index
-// was deleted); ErrUnsupported, bare, for a version 1 index (it has no
-// magic; git has not written one since 2007) or a version other than 2;
-// corruption for a short header, a decreasing fan-out, or a size that does
-// not fit the object count.
+// was deleted); corruption for a short header; those of load.
 //
 // Time: O(1) | Space: O(1): one open, one stat and one 1 KiB read.
 func openPackIndex(path string) (_ *packIndex, err error) {
@@ -112,24 +111,44 @@ func openPackIndex(path string) (_ *packIndex, err error) {
 	}
 	head := make([]byte, idxNamesStart)
 	if _, err := f.ReadAt(head, 0); err != nil {
-		return nil, fmt.Errorf("%w: read index header: %v", errCorrupt, err)
-	}
-	if string(head[:4]) != idxMagic || binary.BigEndian.Uint32(head[4:8]) != 2 {
-		return nil, ErrUnsupported
+		return nil, fmt.Errorf("%w: read index header: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	idx := &packIndex{f: f, size: st.Size(), modTime: st.ModTime().UnixNano()}
-	for i := range idx.fanout {
-		idx.fanout[i] = binary.BigEndian.Uint32(head[idxHeaderLen+4*i:])
-		if i > 0 && idx.fanout[i] < idx.fanout[i-1] {
-			return nil, fmt.Errorf("%w: index fan-out is not monotonic", errCorrupt)
-		}
-	}
-	idx.count = idx.fanout[255]
-	minSize := int64(idxNamesStart) + int64(idx.count)*idxEntryFixed + idxTrailerLen
-	if idx.size < minSize || (idx.size-minSize)%8 != 0 {
-		return nil, fmt.Errorf("%w: index size %d does not match %d objects", errCorrupt, idx.size, idx.count)
+	if err := idx.load(head); err != nil {
+		return nil, err
 	}
 	return idx, nil
+}
+
+// load reads the header and the fan-out of an index from head, its first
+// idxNamesStart bytes, into x, and checks them against the size of the
+// file: the checks of an index that both of its readers make, a lookup
+// (openPackIndex) and a merge (ReadIndexEntries).
+//
+// Requires: x.size is the size of the file; len(head) >= idxNamesStart.
+// Guarantees: x.fanout and x.count are set when it returns nil.
+// Errors, in this order: ErrUnsupported, bare, for a version 1 index (it
+// has no magic; git has not written one since 2007) or a version other than
+// 2; corruption for a decreasing fan-out, then for a size that does not fit
+// the object count.
+//
+// Time: O(1) | Space: O(1): 256 numbers.
+func (x *packIndex) load(head []byte) error {
+	if string(head[:4]) != idxMagic || binary.BigEndian.Uint32(head[4:8]) != 2 {
+		return ErrUnsupported
+	}
+	for i := range x.fanout {
+		x.fanout[i] = binary.BigEndian.Uint32(head[idxHeaderLen+4*i:])
+		if i > 0 && x.fanout[i] < x.fanout[i-1] {
+			return fmt.Errorf("%w: index fan-out is not monotonic", errCorrupt)
+		}
+	}
+	x.count = x.fanout[255]
+	minSize := int64(idxNamesStart) + int64(x.count)*idxEntryFixed + idxTrailerLen
+	if x.size < minSize || (x.size-minSize)%8 != 0 {
+		return fmt.Errorf("%w: index size %d does not match %d objects", errCorrupt, x.size, x.count)
+	}
+	return nil
 }
 
 // matches reports whether the file at path is still the one this index was
@@ -180,7 +199,7 @@ func (x *packIndex) largeCount() int64 {
 // Time: O(len(p)) | Space: O(1): one positioned read.
 func (x *packIndex) readAt(p []byte, off int64, what string) error {
 	if _, err := x.f.ReadAt(p, off); err != nil {
-		return fmt.Errorf("%w: read index %s: %v", errCorrupt, what, err)
+		return fmt.Errorf("%w: read index %s: %v", errCorrupt, what, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	return nil
 }
@@ -220,8 +239,7 @@ func (x *packIndex) offsetAt(pos uint32) (int64, error) {
 // to read the one entry from the file (a lookup).
 //
 // Requires: large is nil or holds the largeCount() entries of the table.
-// Errors: corruption "large offset entry <i> out of range" for a position
-// beyond the table, "large offset <v> out of range" for an offset of
+// Errors: corruption for a position beyond the table and for an offset of
 // maxLargeOffset or more; readAt's when the entry is read from the file.
 // Concurrency: it reads only fields fixed at open, into a buffer of its
 // own, so it adds nothing to the index's rule (see packIndex).
@@ -383,46 +401,61 @@ type IndexEntry struct {
 
 // ReadIndexEntries returns every entry of the version 2 pack index at path,
 // sorted by id, and the pack checksum the index records. It reads the whole
-// index into memory: pack compaction uses it; lookups use a Reader.
+// index into memory, in one read, and is the one reader that verifies it:
+// pack compaction uses it, which copies what the index says into a new pack
+// with checksums of its own; lookups use a Reader.
 //
-// Errors: openPackIndex's (ErrUnsupported, bare, for a version 1 index);
-// corruption for a truncated table, ids out of order, or a 64-bit offset
-// whose position or value is out of range (decodeOffset's). The entries are
-// checked in index order, the id before the offset, so the first damaged
-// entry names the error.
+// Guarantees: the index is whole: its last 20 bytes are the SHA-1 of
+// everything before them, so no id, CRC-32 or offset returned was damaged
+// since the index was written.
+// Errors, in the order of the checks: os.Open's and Stat's, as they are;
+// corruption for a header that cannot be read or is cut short; load's
+// (ErrUnsupported, bare, for a version 1 index); corruption for a read that
+// failed past the header, which names the table it ended in (tableAt), for
+// ids out of order or a 64-bit offset whose position or value is out of
+// range (decodeOffset's), the entries checked in index order, the id before
+// the offset, so the first damaged entry names the error; then corruption
+// for an index that does not match its own checksum.
 // Concurrency: opens its own file; safe to call from any goroutine.
+// Why the checksum is compared last: an index that fails an older check
+// keeps the error that check always gave it; the checksum catches the
+// damage none of them sees, such as an id that still sorts.
+// Why one read: the tables are the whole file but its first kilobyte, and
+// the checksum covers every byte, so the file is read once and hashed
+// where it lies, without a buffer per table.
 //
-// Time: O(n) | Space: O(n), where n is the number of objects: a few large
-// reads.
+// Time: O(n) | Space: O(n), where n is the number of objects: one read and
+// one SHA-1 of the file, 1072 bytes and 28 more an object.
 func ReadIndexEntries(path string) ([]IndexEntry, plumbing.Hash, error) {
-	idx, err := openPackIndex(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, plumbing.ZeroHash, err
 	}
-	defer func() { _ = idx.close() }()
-	count := int64(idx.count)
-	names := make([]byte, count*hashLen)
-	if err := idx.readAt(names, idxNamesStart, "names"); err != nil {
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
 		return nil, plumbing.ZeroHash, err
 	}
-	crcs := make([]byte, count*4)
-	if err := idx.readAt(crcs, idxNamesStart+count*hashLen, "crc32"); err != nil {
-		return nil, plumbing.ZeroHash, err
-	}
-	off32 := make([]byte, count*4)
-	if err := idx.readAt(off32, idx.off32Start(), "offsets"); err != nil {
-		return nil, plumbing.ZeroHash, err
-	}
-	off64 := make([]byte, idx.largeCount()*8)
-	if len(off64) > 0 {
-		if err := idx.readAt(off64, idx.off64Start(), "large offsets"); err != nil {
-			return nil, plumbing.ZeroHash, err
+	idx := packIndex{size: st.Size()}
+	raw := make([]byte, idx.size)
+	n, readErr := f.ReadAt(raw, 0)
+	if n < idxNamesStart {
+		if readErr == nil {
+			readErr = io.EOF // the file ends inside its header
 		}
+		return nil, plumbing.ZeroHash, fmt.Errorf("%w: read index header: %v", errCorrupt, readErr) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
-	var checksum plumbing.Hash
-	if err := idx.readAt(checksum[:], idx.size-idxTrailerLen, "pack checksum"); err != nil {
+	if err := idx.load(raw); err != nil {
 		return nil, plumbing.ZeroHash, err
 	}
+	if readErr != nil {
+		return nil, plumbing.ZeroHash, fmt.Errorf("%w: read index %s: %v", errCorrupt, idx.tableAt(int64(n)), readErr) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
+	}
+	count := int64(idx.count)
+	names := raw[idxNamesStart : idxNamesStart+count*hashLen]
+	crcs := raw[idxNamesStart+count*hashLen : idx.off32Start()]
+	off32 := raw[idx.off32Start():idx.off64Start()]
+	off64 := raw[idx.off64Start() : idx.size-idxTrailerLen]
 	entries := make([]IndexEntry, count)
 	for i := int64(0); i < count; i++ {
 		e := &entries[i]
@@ -436,5 +469,32 @@ func ReadIndexEntries(path string) ([]IndexEntry, plumbing.Hash, error) {
 			return nil, plumbing.ZeroHash, err
 		}
 	}
-	return entries, checksum, nil
+	if sum := sha1.Sum(raw[:idx.size-hashLen]); !bytes.Equal(sum[:], raw[idx.size-hashLen:]) {
+		return nil, plumbing.ZeroHash, fmt.Errorf("%w: index does not match its checksum", errCorrupt)
+	}
+	return entries, plumbing.Hash(raw[idx.size-idxTrailerLen : idx.size-hashLen]), nil
+}
+
+// tableAt names the table of the index that holds offset at: the one a
+// read of the whole file that ended there did not finish, which
+// ReadIndexEntries reports as the reads of one table at a time reported it.
+//
+// Requires: load succeeded, and at >= idxNamesStart.
+//
+// Time: O(1) | Space: O(1).
+func (x *packIndex) tableAt(at int64) string {
+	for _, table := range [...]struct {
+		end  int64
+		name string
+	}{
+		{idxNamesStart + int64(x.count)*hashLen, "names"},
+		{x.off32Start(), "crc32"},
+		{x.off64Start(), "offsets"},
+		{x.size - idxTrailerLen, "large offsets"},
+	} {
+		if at < table.end {
+			return table.name
+		}
+	}
+	return "pack checksum"
 }

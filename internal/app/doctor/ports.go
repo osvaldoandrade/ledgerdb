@@ -2,8 +2,8 @@ package doctor
 
 import (
 	"context"
-	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -36,11 +36,6 @@ type SidecarProbe interface {
 	IndexHead(ctx context.Context, dbPath string) (SidecarHead, error)
 }
 
-// Clock reports the current time; tests inject a fixed one.
-type Clock interface {
-	Now() time.Time
-}
-
 // Ports are the ports of a Service: the inspector of its repository, the
 // probe of the sidecar and the clock that dates the report and ages the
 // lock files.
@@ -52,12 +47,11 @@ type Ports struct {
 	// Sidecar may be nil when Options.DBPath is never set (the sidecar check
 	// then warns that no probe is configured).
 	Sidecar SidecarProbe
-	Clock   Clock
+	Clock   chain.Clock
 }
 
 // RepoFacts are the local facts returned by RepoInspector.Inspect.
 type RepoFacts struct {
-	GitDir   string
 	Main     MainFacts
 	Manifest ManifestFacts
 	Objects  domain.ObjectStats

@@ -26,8 +26,8 @@ type versionOutput struct {
 // repository and never fail because a manifest is missing or unreadable;
 // cobra runs only the nearest persistent pre-run, so the root's is skipped.
 //
-// Time: O(s) | Space: O(s), where s is the size of the build information
-// (buildinfo.Get).
+// Time: O(1) | Space: O(1) to build; see writeVersion and buildinfo.Get to
+// run.
 func newVersionCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
@@ -38,25 +38,26 @@ binary. With --json it prints {"version", "commit", "date"}. "ledgerdb
 		Args:              noArgs,
 		PersistentPreRunE: func(*cobra.Command, []string) error { return nil },
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return writeVersion(cmd, buildinfo.Get(), opts.JSONOutput)
+			return writeVersion(cmd, buildinfo.Get(), opts)
 		},
 	}
 }
 
-// writeVersion prints info on the stdout of cmd: versionOutput with asJSON,
+// writeVersion prints info on the stdout of cmd: versionOutput with --json,
 // else the lines Version, Commit and Date, "(unknown)" for an empty commit
 // or date.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
-// Time: O(1) | Space: O(1).
-func writeVersion(cmd *cobra.Command, info buildinfo.Info, asJSON bool) error {
+// Time: O(v) | Space: O(v), where v is the length of the fields of info,
+// plus one stat system call for the text when stdout is a file.
+func writeVersion(cmd *cobra.Command, info buildinfo.Info, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, versionOutput(info))
 	}
-	ui := newRenderer(out, false)
+	ui := newRenderer(out, false, opts.env)
 	return writeRows(out, ui, [][2]string{
 		{"Version", info.Version},
 		{"Commit", valueOrUnknown(ui, info.Commit)},

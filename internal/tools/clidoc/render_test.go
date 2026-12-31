@@ -22,13 +22,12 @@ const testVersion = "v0.0.0-test"
 // returns it with the tree it documents. It fails the test with t.Fatalf
 // when rendering fails.
 //
-// Like commandTree, which builds the tree, it unsets every LEDGERDB_*
-// variable of the test process for good: a test that needs one set builds
-// the tree with cli.CommandTree instead (TestGlobalFlagEnvironment).
+// The tree is built in an environment where no variable is set
+// (commandTree), whatever the test process holds: a test that needs one set
+// builds the tree with cli.CommandTree instead (TestGlobalFlagEnvironment).
 //
-// Time: O(e + p) | Space: O(p), where e is the number of environment
-// variables and p the size of the page, which grows with the commands and
-// flags it documents.
+// Time: O(p) | Space: O(p), where p is the size of the page, which grows
+// with the commands and flags it documents.
 func renderPage(t *testing.T) (string, *cobra.Command) {
 	t.Helper()
 	root := commandTree()
@@ -188,12 +187,15 @@ func TestPageDoesNotDependOnTheEnvironment(t *testing.T) {
 
 // TestGlobalFlagEnvironment checks that each entry of flagEnvironment names
 // a global flag and the variable that really sets that flag's default. It
-// builds the tree with cli.CommandTree, not commandTree, which would unset
-// the variable the test sets.
+// builds the tree with cli.CommandTree, not commandTree, in an environment
+// of its own that holds the one variable: nothing is set in the test
+// process, so the cases run in parallel.
 func TestGlobalFlagEnvironment(t *testing.T) {
+	t.Parallel()
 	for name, env := range flagEnvironment {
 		t.Run(name, func(t *testing.T) {
-			before := cli.CommandTree().PersistentFlags().Lookup(name)
+			t.Parallel()
+			before := cli.CommandTree(cli.Deps{}, func(string) string { return "" }, false).PersistentFlags().Lookup(name)
 			if before == nil {
 				t.Fatalf("flagEnvironment names --%s, which is not a global flag", name)
 			}
@@ -204,8 +206,13 @@ func TestGlobalFlagEnvironment(t *testing.T) {
 					want = "false"
 				}
 			}
-			t.Setenv(env, want)
-			after := cli.CommandTree().PersistentFlags().Lookup(name)
+			set := func(key string) string {
+				if key == env {
+					return want
+				}
+				return ""
+			}
+			after := cli.CommandTree(cli.Deps{}, set, false).PersistentFlags().Lookup(name)
 			if after.DefValue != want {
 				t.Fatalf("with %s=%s the default of --%s is %q, want %q", env, want, name, after.DefValue, want)
 			}

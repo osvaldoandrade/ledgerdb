@@ -13,26 +13,26 @@ import (
 // Service computes the summary of `ledgerdb stats`.
 //
 // Invariants: built by NewService; it holds the repository path it is bound
-// to, its store, bound to the same repository, and the decoder of its
-// codecs, and nothing else.
+// to, its store, bound to the same repository, and its decoder, and nothing
+// else.
 // Concurrency: safe for concurrent use when its ports are; it adds no lock.
 type Service struct {
 	repoPath string
-	store    StatsStore
+	store    Store
 	// decoder reads only the timestamp of a tx file; a file that does not
 	// decode is skipped, not reported.
 	decoder chain.Decoder
 }
 
 // NewService returns a Service bound to the repository at repoPath, over a
-// store bound to the same repository and the decoder of codecs. A blank
-// repoPath is kept as it is and refused by Stats.
+// store bound to the same repository and decoder. A blank repoPath is kept
+// as it is and refused by Stats.
 //
-// Requires: store and codecs.Decoder are not nil; they are not checked here,
-// so a nil port panics at the first call that needs it.
+// Requires: store and decoder are not nil; they are not checked here, so a
+// nil port panics at the first call that needs it.
 // Concurrency: safe from any goroutine.
-func NewService(repoPath string, store StatsStore, codecs chain.Codecs) *Service {
-	return &Service{repoPath: repoPath, store: store, decoder: codecs.Decoder}
+func NewService(repoPath string, store Store, decoder chain.Decoder) *Service {
+	return &Service{repoPath: repoPath, store: store, decoder: decoder}
 }
 
 // Options narrows what a Stats call looks at.
@@ -59,7 +59,8 @@ type Options struct {
 // error. HasRemote is always true, also without a remote: AheadBehind
 // returns zeros both when origin's main is missing and when the branches
 // match, so Stats cannot tell, and the renderer prints the zeros. That is
-// kept on purpose, for compatibility.
+// kept on purpose, for the compatibility of the JSON of `ledgerdb stats`,
+// which prints it as has_remote.
 // Errors: domain.ErrRepoPathRequired for a blank bound path, before the
 // store is reached; any port's error, unchanged; the context's error when it
 // ends while the streams are grouped or read. The result is the zero value
@@ -112,7 +113,8 @@ func (s *Service) Stats(ctx context.Context, opts Options) (Result, error) {
 // Errors: ListDocStreams's and LoadStreamTxs's, unchanged; the context's
 // error, checked at every stream while grouping.
 //
-// Time: O(n + c·log c + B) | Space: O(n + b), as Stats.
+// Time: O(n + c·log c + B) | Space: O(n + b), with n, c, B and b as in
+// Stats.
 func (s *Service) collectionStats(ctx context.Context, opts Options) ([]CollectionStat, error) {
 	streams, err := s.store.ListDocStreams(ctx)
 	if err != nil {

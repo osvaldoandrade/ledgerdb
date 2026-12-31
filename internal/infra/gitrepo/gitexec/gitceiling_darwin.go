@@ -13,8 +13,9 @@ import (
 // entry in GIT_CEILING_DIRECTORIES tells git that the entries after it hold
 // no symbolic link, so git compares them as they are instead of resolving
 // each one again. What the kernel itself named may be passed that way.
-// Exported for the tests of package gitrepo that run git through a store
-// and say which ceiling they expect; Ceiling is its one user in production.
+// Ceiling is its one user in production; it is exported for a test of
+// package gitrepo, TestGitLooksForItsRepositoryNoFurtherUp, which pins the
+// ceiling of the root of a file system.
 const PhysicalCeiling = ":"
 
 // physicalDir returns the path the kernel gives the directory at dir: every

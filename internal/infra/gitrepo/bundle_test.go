@@ -2,13 +2,17 @@ package gitrepo
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // newBundleTestRepo creates a repository in a temporary directory, with a
@@ -53,7 +57,7 @@ func newBundleTestRepo(t *testing.T, docs ...string) (*Store, string) {
 // restore.
 func TestBundleRestoreRoundTrip(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	store, _ := newBundleTestRepo(t, "alice", "bob")
 
@@ -79,8 +83,8 @@ func TestBundleRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("restored streams %v, want %v", dstStreams, srcStreams)
 	}
 	for _, stream := range srcStreams {
-		want, _ := store.LoadStreamHead(ctx, stream)
-		got, err := restored.LoadStreamHead(ctx, stream)
+		want, _, _ := store.LoadStreamHead(ctx, stream)
+		got, _, err := restored.LoadStreamHead(ctx, stream)
 		if err != nil || got != want {
 			t.Fatalf("stream %s head %q (%v), want %q", stream, got, err, want)
 		}
@@ -91,10 +95,41 @@ func TestBundleRestoreRoundTrip(t *testing.T) {
 	}
 }
 
+// TestBundleOfARepositoryWithoutCommitsIsRefused pins what a backup of a
+// repository nothing was written to meets: git makes no bundle of a
+// repository without refs, and Bundle returns git's refusal as the runner
+// words it, unchanged: "git bundle: exit status 128: " and git's own
+// sentence, with the exit of git in the chain. The CLI prints that text, so
+// it is pinned. Nothing is left where the bundle would be written.
+//
+// LedgerDB's part of the text is compared exactly: the label of the call,
+// and the exit status, which git gives every fatal error and os/exec words.
+// git's own sentence is not: the runner does not choose git's language, so
+// the test gives its git the C locale, in which git translates nothing, and
+// looks only for the two words that sentence has had in every release,
+// "empty bundle", behind git's "fatal: ".
+func TestBundleOfARepositoryWithoutCommitsIsRefused(t *testing.T) {
+	t.Parallel()
+	rt := requireGit(t)
+	gitSetenv(rt, "LC_ALL=C")
+	out := t.TempDir()
+	bundle := filepath.Join(out, "repo.bundle")
+	err := rt.NewStore(gittest.NewBareRepo(t), StoreOptions{}).Bundle(context.Background(), bundle)
+	const ours, gits = "git bundle: exit status 128: ", "fatal: "
+	var exit *exec.ExitError
+	if err == nil || !strings.HasPrefix(err.Error(), ours+gits) || !strings.Contains(err.Error(), "empty bundle") ||
+		!errors.As(err, &exit) || exit.ExitCode() != 128 {
+		t.Fatalf("Bundle of a repository without commits: %v; want %q, then git's refusal of an empty bundle, with git's exit in the chain", err, ours+gits)
+	}
+	if left, readErr := os.ReadDir(out); readErr != nil || len(left) != 0 {
+		t.Fatalf("the refused bundle left %v (%v) in its directory, want nothing", left, readErr)
+	}
+}
+
 // git resolves a relative bundle path against -C; Bundle must not drop the
 // bundle inside the repository when the caller passes a relative path.
 func TestBundleResolvesRelativePathAgainstWorkingDirectory(t *testing.T) {
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	store, src := newBundleTestRepo(t, "alice")
 	wd := t.TempDir()
 	t.Chdir(wd)
@@ -114,7 +149,7 @@ func TestBundleResolvesRelativePathAgainstWorkingDirectory(t *testing.T) {
 // example a repository that lived there before). RestoreBundle must drop it.
 func TestRestoreBundleDropsCachedHandle(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	ctx := context.Background()
 	source, _ := newBundleTestRepo(t, "alice", "bob")
 	bundle := filepath.Join(t.TempDir(), "repo.bundle")
@@ -192,7 +227,7 @@ func bundleTestHandleOpen(t *testing.T, repoPath string) bool {
 // would look like a successful restore.
 func TestRestoreBundleRejectsCorruptBundle(t *testing.T) {
 	t.Parallel()
-	requireGitOnPath(t)
+	testutil.RequireGitOnPath(t)
 	bundle := filepath.Join(t.TempDir(), "repo.bundle")
 	if err := os.WriteFile(bundle, []byte("# v2 git bundle\nnot really\n"), 0o644); err != nil {
 		t.Fatal(err)

@@ -7,14 +7,14 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
-// StatsStore is what Service reads of the repository it is bound to, the
+// Store is what Service reads of the repository it is bound to, the
 // one the Service is bound to; the git adapter (internal/infra/gitrepo)
 // implements it.
 //
 // Errors: Service returns every error of these methods unchanged.
 // Concurrency: Service calls it from the caller's goroutine, one call at a
 // time; an implementation shared by concurrent Stats calls must allow that.
-type StatsStore interface {
+type Store interface {
 	// LoadStatus returns the repository's manifest and head.
 	LoadStatus(ctx context.Context) (domain.RepoStatus, error)
 	// ListDocStreams returns the path of every document stream,
@@ -43,7 +43,7 @@ type StatsStore interface {
 // CollectCommitTxs the same whichever ref it was reached from, since a diff
 // reads a commit both refs reach once and uses the answer for both sides.
 // Errors: DiffService returns every error of these methods unchanged.
-// Concurrency: as StatsStore, for concurrent Diff calls.
+// Concurrency: as Store, for concurrent Diff calls.
 type DiffStore interface {
 	// ResolveRefHash returns the commit ref names (a branch, a tag, HEAD or
 	// a hash); "" makes that side of the diff empty.

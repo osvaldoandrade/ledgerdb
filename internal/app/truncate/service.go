@@ -2,6 +2,7 @@ package truncate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -34,12 +35,8 @@ var unixUnits = [...]struct {
 }
 
 // Service plans the truncation of the history older than a threshold and
-// has the plan recorded. Per stream, the plan keeps the transactions from
-// the oldest one at or after the threshold to the head, and at least the
-// head; it counts the older ones as dropped, and names the first kept one as
-// the new base when it carries the whole document. Nothing is removed: the
-// Executor records the plan beside main, on the commit it was computed on,
-// for an operator or a future history compaction to act on.
+// has the plan recorded; the package comment says what a plan keeps and
+// where it is recorded.
 //
 // Invariants: the ports are bound to repoPath too; the composition root
 // builds them from the path the driver resolved.
@@ -49,19 +46,18 @@ type Service struct {
 	repoPath string
 	ports    Ports
 	decoder  chain.Decoder
-	hasher   chain.Hasher
 }
 
 // NewService builds a Service bound to the repository at repoPath, over
-// ports bound to the same repository and the codecs (decoder, hasher). A
-// blank repoPath is kept as it is and refused by Truncate. A dry run does not
-// call ports.Executor.
+// ports bound to the same repository and the decoder of the transactions it
+// plans on. A blank repoPath is kept as it is and refused by Truncate. A dry
+// run does not call ports.Executor.
 //
 // Why no stream layout: a truncate names streams by path and filters a
 // collection by the prefix documents/<collection>/, which both layouts
 // share.
-func NewService(repoPath string, ports Ports, codecs chain.Codecs) *Service {
-	return &Service{repoPath: repoPath, ports: ports, decoder: codecs.Decoder, hasher: codecs.Hasher}
+func NewService(repoPath string, ports Ports, decoder chain.Decoder) *Service {
+	return &Service{repoPath: repoPath, ports: ports, decoder: decoder}
 }
 
 // Truncate plans the truncation of the history of the repository the
@@ -80,8 +76,11 @@ func NewService(repoPath string, ports Ports, codecs chain.Codecs) *Service {
 // before any port is called; the errors of buildPlan; the executor's error
 // as it is, with the result holding the plan: among them one that matches
 // domain.ErrRefChanged when a write moved main meanwhile, after which
-// running the truncate again plans on the new main. Every other error comes
-// with a zero result.
+// running the truncate again plans on the new main, and
+// domain.ErrDurabilityUnknown, wrapped, whose result also holds the
+// execution: the plan is recorded where it says, and only the flush that
+// makes the record durable failed. Every other error comes with a zero
+// result.
 // Concurrency: see Service; the streams are planned one at a time.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), where S is the number of
@@ -107,11 +106,10 @@ func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateR
 		return result, nil
 	}
 	exec, err := s.ports.Executor.Truncate(ctx, plan, base)
-	if err != nil {
-		return result, err
+	if err == nil || errors.Is(err, domain.ErrDurabilityUnknown) {
+		result.Execution = &exec
 	}
-	result.Execution = &exec
-	return result, nil
+	return result, err
 }
 
 // buildPlan plans every stream the lister names, in its order, and keeps the
@@ -124,9 +122,9 @@ func (s *Service) Truncate(ctx context.Context, opts TruncateOptions) (TruncateR
 // executor, and in a repository without commits.
 // Errors: those of parseThreshold for opts.Before; the executor's, for the
 // head of main, and the lister's, each as it is; ErrInvalidThreshold,
-// "invalid collection name", for an invalid opts.Collection, checked only
-// after the listing, as it always has been; ctx.Err() when ctx ends, noticed
-// between two streams; the errors of planStream.
+// wrapped, for an invalid opts.Collection, checked only after the listing;
+// ctx.Err() when ctx ends, noticed between two streams; the errors of
+// planStream.
 //
 // Time: O(S + Σb + P·log P) | Space: O(S + B + P), with S, b, B and P as in
 // Truncate.
@@ -185,7 +183,7 @@ func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (plan Tru
 // document.
 // Errors: the store's errors as they are; a stream that does not decode or
 // link from HEAD (chain.ErrDecode, chain.ErrDuplicateHash, chain.ErrCycle,
-// chain.ErrMissingTx) as "<streamPath>: <cause>".
+// chain.ErrMissingTx), wrapped with the path of the stream.
 // Why it reads every transaction: a truncate reasons about the whole
 // history, and chain.IndexBlobs, the one assembly of an index from the files
 // of a stream, applies the same link checks (duplicate content, cycles,
@@ -194,7 +192,7 @@ func (s *Service) buildPlan(ctx context.Context, opts TruncateOptions) (plan Tru
 // Time: O(b + t) | Space: O(b), where b is the size of the stream's
 // transactions and t their number.
 func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs int64, thresholdTxID string) (TruncateStreamPlan, error) {
-	head, err := s.ports.Read.LoadStreamHead(ctx, streamPath)
+	head, _, err := s.ports.Read.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
@@ -205,7 +203,7 @@ func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs
 	if err != nil {
 		return TruncateStreamPlan{}, err
 	}
-	index, err := chain.IndexBlobs(blobs, s.decoder, s.hasher, chain.IndexOptions{})
+	index, err := chain.IndexBlobs(blobs, s.decoder, chain.IndexOptions{})
 	if err != nil {
 		return TruncateStreamPlan{}, fmt.Errorf("%s: %w", streamPath, err)
 	}
@@ -237,15 +235,16 @@ func (s *Service) planStream(ctx context.Context, streamPath string, thresholdTs
 // transaction id, never both.
 //
 // Errors: ErrTruncateThresholdRequired for a blank value; ErrInvalidThreshold
-// as "<sentinel>: <quoted value> is out of range (after year 2262)" for a
-// Unix time whose nanoseconds overflow int64, and as "<sentinel>: <quoted
-// value>" for anything that is none of the three forms. An integer that is
-// zero or negative is not a Unix time and is read as the other forms.
-// Pinned as is: a time before 1678 or after 2262 is not refused, and its
-// nanoseconds wrap around (time.Time.UnixNano): 3000-01-01 reads as a time
-// in 1830.
+// wrapped with the quoted value, for a time whose Unix nanoseconds do not
+// fit an int64, given as a Unix time or in a layout (after year 2262, or
+// before year 1678, which only a layout can name), and for anything that is
+// none of the three forms. An integer that is zero or negative is not a
+// Unix time and is read as the other forms.
+// Why a time out of range is refused: its nanoseconds would wrap around
+// (time.Time.UnixNano), and 3000-01-01 would cut the history in 1830.
 //
-// Time: O(n) | Space: O(1), where n is the length of before.
+// Time: O(n) | Space: O(n), where n is the length of before, which a layout
+// that does not match and the error copy.
 func parseThreshold(before string) (int64, string, error) {
 	before = strings.TrimSpace(before)
 	if before == "" {
@@ -259,9 +258,16 @@ func parseThreshold(before string) (int64, string, error) {
 		return nanos, "", nil
 	}
 	for _, layout := range thresholdLayouts {
-		if t, err := time.Parse(layout, before); err == nil {
-			return t.UnixNano(), "", nil
+		t, err := time.Parse(layout, before)
+		switch {
+		case err != nil:
+			continue
+		case t.After(time.Unix(0, math.MaxInt64)):
+			return 0, "", fmt.Errorf("%w: %q is out of range (after year 2262)", ErrInvalidThreshold, before)
+		case t.Before(time.Unix(0, math.MinInt64)):
+			return 0, "", fmt.Errorf("%w: %q is out of range (before year 1678)", ErrInvalidThreshold, before)
 		}
+		return t.UnixNano(), "", nil
 	}
 	if looksLikeULID(before) {
 		return 0, before, nil
@@ -290,8 +296,7 @@ func unixToNanos(v int64) (nanos int64, ok bool) {
 
 // looksLikeULID reports whether value has the shape of a transaction id: 26
 // characters, each an ASCII digit or upper-case letter. It checks the shape
-// only, not the Crockford alphabet of a ULID: I, L, O and U pass, as they
-// always have.
+// only, not the Crockford alphabet of a ULID: I, L, O and U pass.
 //
 // Time: O(n) | Space: O(1), where n is len(value), at most 26 past the
 // length check.

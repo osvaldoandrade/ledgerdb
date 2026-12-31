@@ -2,17 +2,17 @@
 // of santhosh-tekuri/jsonschema v5 (internal/thirdparty/jsonschema).
 // JSONSchemaValidator (collection.SchemaValidator) checks that the schema
 // `collection apply` is given compiles. DocumentValidator
-// (doc.SchemaValidator) validates every document written to a collection
+// (doc.DocumentValidator) validates every document written to a collection
 // that enforces its schema and names the schema that accepted it; Cache
 // keeps what the document validators of a process compile, so each schema
 // content is compiled once per process.
 //
 // Invariants: both validators compile a schema the same way, so a schema
-// that can be applied can be enforced. The version a transaction records,
-// "sha256:" and the first 16 hex digits of the SHA-256 of the stored schema
-// bytes, is part of the stored format and never changes. The error texts
-// are what the CLI prints; the characterization tests pin them, the
-// versions, and how often a schema is compiled.
+// that can be applied can be enforced. The version a transaction records
+// (see DocumentValidator.ValidateDocument) is part of the stored format and
+// never changes. The error texts are what the CLI prints; the
+// characterization tests pin them, the versions, and how often a schema is
+// compiled.
 //
 // Deliberate compatibility, kept as it is: the library names every schema
 // "schema.json" and resolves that name against the working directory of the

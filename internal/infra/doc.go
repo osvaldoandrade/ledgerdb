@@ -15,24 +15,26 @@
 //     in; jsonpatch, RFC 6902 patches; hash, the SHA-256 that names a
 //     transaction; ident, the ULIDs that identify one; schema, JSON Schema
 //     validation.
-//   - files outside git's data: filesystem (schema and migration files) and
-//     backupfile (backup archives and what a restore stages).
+//   - files outside git's data: filesystem (migration files) and backupfile
+//     (backup archives and what a restore stages).
 //   - operators: telemetry, the metrics and the audit log of `index watch`.
 //
-// The clock and the logger are driven adapters too, kept in
-// internal/platform because the CLI may import that package and none of
-// these.
+// The clock, the logger and the file primitives the adapters share are
+// driven adapters too, kept in internal/platform because they serve the
+// whole process and no single port; the CLI imports neither that package nor
+// any of these.
 //
 // How they relate to the use cases: a use case package declares every port
-// it calls as a small interface of its own and does all its I/O through
-// them. An adapter satisfies those interfaces structurally, importing a use
-// case package only for the types in their signatures, and a use case never
-// imports an adapter. A composition root, the only kind of package that
-// names both, builds the adapters and hands them to the use cases'
-// constructors; tests hand fakes to the same ports instead. An adapter
-// imports the domain, the use case packages whose ports it implements,
-// other adapters and other modules, never a driving adapter or a
-// composition root.
+// it calls as a small interface, its own or one of those internal/app/chain
+// declares for all of them (the codecs, the clock, the id generator, the
+// readers of a stream), and does all its I/O through them. An adapter
+// satisfies those interfaces structurally, importing a use case package only
+// for the types in their signatures, and a use case never imports an
+// adapter. A composition root, the only kind of package that names both,
+// builds the adapters and hands them to the use cases' constructors; tests
+// hand fakes to the same ports instead. An adapter imports the domain, the
+// use case packages whose ports it implements, other adapters and other
+// modules, never a driving adapter or a composition root.
 //
 // Invariants: a failure that callers tell apart matches, with errors.Is, a
 // domain or use case sentinel; the adapter wraps its own error for that and

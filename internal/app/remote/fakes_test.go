@@ -3,13 +3,13 @@ package remote
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // The fakes of the tests of this package: a scripted repository, a scripted
@@ -136,6 +136,7 @@ type fakeIntegration struct {
 	replayErr error
 	heads     map[Side]map[string]chain.TxBlob // HeadTx, by side and directory
 	headErr   map[string]error                 // HeadTx fails for these directories
+	tipErr    map[string]error                 // HeadTx fails for these directories of the tip
 	saved     string                           // SaveLocal
 	saveErr   error
 	writeErr  error // WriteTx
@@ -179,6 +180,9 @@ func (in *fakeIntegration) HeadTx(_ context.Context, side Side, dir string) (cha
 	if err := in.headErr[dir]; err != nil {
 		return chain.TxBlob{}, false, err
 	}
+	if err := in.tipErr[dir]; err != nil && side == Tip {
+		return chain.TxBlob{}, false, err
+	}
 	blob, ok := in.heads[side][dir]
 	return blob, ok, nil
 }
@@ -203,9 +207,15 @@ func (in *fakeIntegration) KeepLocal(_ context.Context, unit Unit) error {
 	return in.keepErr
 }
 
-// MoveMain returns moved, or local when the script moves nothing.
+// MoveMain returns moved, or local when the script moves nothing. With
+// moveErr nothing moved, unless the error says that only the flush failed
+// (domain.ErrDurabilityUnknown): the new main then comes beside it, as the
+// git store returns it.
 func (in *fakeIntegration) MoveMain(context.Context) (string, error) {
 	in.log = append(in.log, "move")
+	if errors.Is(in.moveErr, domain.ErrDurabilityUnknown) {
+		return in.moved, in.moveErr
+	}
 	if in.moveErr != nil {
 		return "", in.moveErr
 	}
@@ -224,15 +234,17 @@ func fakeTx(tx domain.Transaction) []byte {
 	}, "|"))
 }
 
-// fakeHash is the hash of the fake codecs: "h(<data>)" with the separator of
-// fakeTx turned into "/", so that a parent link shows what it names and
-// still fits in one field of a fake transaction.
+// fakeHash is the hash of the bytes of a fake transaction: the real one
+// (domain.TxHash), whose hex digits hold no separator of fakeTx, so a parent
+// link fits in one field of a fake transaction.
 func fakeHash(data []byte) string {
-	return "h(" + strings.ReplaceAll(string(data), "|", "/") + ")"
+	return domain.TxHash(data)
 }
 
-// fakeCodec encodes and decodes transactions as fakeTx writes them, and
-// hashes bytes with fakeHash.
+// fakeCodec encodes and decodes transactions as fakeTx writes them. It is
+// not one of the shared fakes (internal/testutil/fakes) on purpose: those
+// script a result, and these tests read what a replay wrote, so the codec
+// must be a round trip whose bytes show the transaction.
 type fakeCodec struct {
 	encodeErr error
 }
@@ -266,38 +278,17 @@ func (fakeCodec) Decode(data []byte) (domain.Transaction, error) {
 	return tx, nil
 }
 
-// SumHex returns fakeHash of data.
-func (fakeCodec) SumHex(data []byte) string { return fakeHash(data) }
-
-// fakeClock tells one fixed time.
-type fakeClock struct{ now time.Time }
-
-// Now returns the fixed time.
-func (c fakeClock) Now() time.Time { return c.now }
-
-// fakeIDs hands out "id-1", "id-2", ..., or fails with err.
-type fakeIDs struct {
-	n   int
-	err error
-}
-
-// NewID returns the next id of the sequence, or err.
-func (g *fakeIDs) NewID() (string, error) {
-	if g.err != nil {
-		return "", g.err
-	}
-	g.n++
-	return fmt.Sprintf("id-%d", g.n), nil
-}
-
-// fakeNow is the time of the fake clock of newTestService.
+// fakeNow is the time the clock of the services of these tests is stopped
+// at (fakes.Clock).
 var fakeNow = time.Unix(0, 1_000_000)
+
+// fakeIDFormat is the sequence of the id generator of these tests
+// (fakes.SeqIDs): "id-1", "id-2", ...
+const fakeIDFormat = "id-%d"
 
 // newTestService returns a service over repo in mode with the fake codecs,
 // a clock at fakeNow, ids from "id-1" and waits that return at once.
 func newTestService(repo Repository, mode domain.HistoryMode) *Service {
 	codec := fakeCodec{}
-	s := NewService(repo, chain.Codecs{Encoder: codec, Decoder: codec, Hasher: codec, Clock: fakeClock{fakeNow}, IDs: &fakeIDs{}}, mode)
-	s.sleep = func(context.Context, time.Duration) error { return nil }
-	return s
+	return NewService(Ports{Repo: repo, Encoder: codec, Decoder: codec, Clock: fakes.Clock{At: fakeNow}, IDs: &fakes.SeqIDs{Format: fakeIDFormat}, Sleeper: &fakes.Sleeper{}}, mode)
 }

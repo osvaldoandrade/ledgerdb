@@ -12,9 +12,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // Characterization tests of the audit log (audit.go). They pin the bytes
@@ -24,9 +27,9 @@ import (
 
 // charAuditClock starts in a zone that is not UTC, on an instant with
 // nanoseconds, so the conversion and the precision of "ts" both show. Each
-// call returns a clock of its own.
-func charAuditClock() *fakeClock {
-	return &fakeClock{now: time.Date(2023, 11, 14, 22, 13, 20, 123456789, time.FixedZone("UTC+3", 3*60*60))}
+// call returns a clock of its own, which a test moves with Advance.
+func charAuditClock() *fakes.ManualClock {
+	return fakes.NewManualClock(time.Date(2023, 11, 14, 22, 13, 20, 123456789, time.FixedZone("UTC+3", 3*60*60)))
 }
 
 // charAuditFile opens an audit logger on a new file under t.TempDir and
@@ -56,30 +59,6 @@ func charReadFile(t *testing.T, path string) string {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(data)
-}
-
-// charWaitFor polls until done reports true. It fails after ten seconds, far
-// more than any condition here needs, so a slow machine does not fail it;
-// and when the time is up it looks once more after a pause, in case the
-// whole process was stalled and the goroutine it waits for is only now
-// getting to run.
-//
-// Time: O(w/δ · c) | Space: O(1), where w is the time until done reports
-// true (ten seconds and a pause at most), δ the polling interval of 2 ms
-// and c the cost of one call of done.
-func charWaitFor(t *testing.T, what string, done func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !done() {
-		if time.Now().After(deadline) {
-			time.Sleep(100 * time.Millisecond)
-			if done() {
-				return
-			}
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
 }
 
 // charFlusherStopped reports whether the background flusher has ended.
@@ -122,7 +101,7 @@ func TestCharAuditRecordBytes(t *testing.T) {
 	want := `{"ts":"2023-11-14T19:13:20.123456789Z","tx_id":"01HZX3Y7Q8RM5W2N4T6V8B0C1D","collection":"users","doc_id":"u1","op":"put","actor":"index-watch"}` + "\n" +
 		`{"ts":"2023-11-14T19:13:21Z","tx_id":"t2","collection":"a\u003cb\u003e\u0026\"c\"","doc_id":"línea\u2028dos\\","op":"delete","actor":"index-watch"}` + "\n" +
 		`{"ts":"2023-11-14T19:13:21.5Z","tx_id":"","collection":"","doc_id":"","op":"","actor":"index-watch"}` + "\n"
-	charEqualText(t, "audit log", out.String(), want)
+	testutil.EqualText(t, "audit log", out.String(), want)
 
 	// The exported record type renders the same keys.
 	if got := fmt.Sprintf("%+v", AuditRecord{Timestamp: "a", TxID: "b", Collection: "c", DocID: "d", Op: "e", Actor: "f"}); got != "{Timestamp:a TxID:b Collection:c DocID:d Op:e Actor:f}" {
@@ -154,14 +133,14 @@ func TestCharAuditRecordsAreBufferedUntilFlushOrClose(t *testing.T) {
 	if err := logger.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	charEqualText(t, "file after Flush", charReadFile(t, path), first)
+	testutil.EqualText(t, "file after Flush", charReadFile(t, path), first)
 
 	logger.OnTxApplied(indexapp.TxEvent{TxID: "t2", Collection: "users", DocID: "u2", Op: "put"})
-	charEqualText(t, "file before Close", charReadFile(t, path), first)
+	testutil.EqualText(t, "file before Close", charReadFile(t, path), first)
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	charEqualText(t, "file after Close", charReadFile(t, path), first+second)
+	testutil.EqualText(t, "file after Close", charReadFile(t, path), first+second)
 }
 
 // TestCharAuditBufferSpillsInBlocksOf4096Bytes pins what happens when
@@ -207,7 +186,7 @@ func TestCharAuditBufferSpillsInBlocksOf4096Bytes(t *testing.T) {
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	charEqualText(t, "file after Close", charReadFile(t, path), all)
+	testutil.EqualText(t, "file after Close", charReadFile(t, path), all)
 }
 
 // TestCharAuditFlushesOnTheInterval pins the background flusher: after
@@ -220,7 +199,7 @@ func TestCharAuditFlushesOnTheInterval(t *testing.T) {
 	logger.Start(context.Background(), 5*time.Millisecond)
 	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
 
-	charWaitFor(t, "the interval flush", func() bool {
+	testutil.WaitFor(t, "the interval flush", func() bool {
 		return strings.Contains(charReadFile(t, path), `"tx_id":"t1"`)
 	})
 	if charFlusherStopped(logger) {
@@ -239,21 +218,33 @@ func TestCharAuditFlushesOnTheInterval(t *testing.T) {
 // test waits for the first flush and checks it did not come earlier. Without
 // the default, time.NewTicker would panic on a zero interval, so a refactor
 // that moves the default elsewhere must keep it.
+//
+// It runs on the fake clock of a synctest bubble, which moves only while
+// the test and the flusher both wait: the second passes at once, and the
+// time the test measures is the flusher's interval, not the machine's load.
 func TestCharAuditStartDefaultsToOneSecond(t *testing.T) {
 	t.Parallel()
-	logger, path := charAuditFile(t)
-	logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
+	synctest.Test(t, func(t *testing.T) {
+		logger, path := charAuditFile(t)
+		logger.OnTxApplied(indexapp.TxEvent{TxID: "t1", Collection: "users", DocID: "u1", Op: "put"})
 
-	started := time.Now()
-	logger.Start(context.Background(), 0)
-	charWaitFor(t, "the first flush of the default interval", func() bool {
-		return charReadFile(t, path) != ""
+		started := time.Now()
+		logger.Start(context.Background(), 0)
+		testutil.WaitFor(t, "the first flush of the default interval", func() bool {
+			return charReadFile(t, path) != ""
+		})
+		// The flush cannot be seen before it happened, so this bound holds on
+		// any machine, however slow.
+		if waited := time.Since(started); waited < time.Second {
+			t.Fatalf("the first flush came after %v, before the default interval of 1 s", waited)
+		}
+		// The wait of this test used to give up after ten seconds, so a
+		// default far above a second failed it too; the shared wait is more
+		// patient, and the bound is kept here.
+		if waited := time.Since(started); waited > 10*time.Second {
+			t.Fatalf("the first flush came after %v, long after the default interval of 1 s", waited)
+		}
 	})
-	// The flush cannot be seen before it happened, so this bound holds on
-	// any machine, however slow.
-	if waited := time.Since(started); waited < time.Second {
-		t.Fatalf("the first flush came after %v, before the default interval of 1 s", waited)
-	}
 }
 
 // TestCharAuditFlushIntervalComesOnlyFromStart pins two things about the
@@ -261,39 +252,47 @@ func TestCharAuditStartDefaultsToOneSecond(t *testing.T) {
 // never read: a logger that was not started does not flush by itself,
 // whatever the option says. And only the first Start counts: a second call
 // with a shorter interval changes nothing. Both are negative checks, so they
-// wait a fixed 150 ms, during which a flusher at 1 ms would have fired a
-// hundred times. A refactor that wires the option, or lets Start restart the
-// flusher, would change when records reach the file.
+// let 150 ms pass, during which a flusher at 1 ms fires 150 times. A
+// refactor that wires the option, or lets Start restart the flusher, would
+// change when records reach the file.
+//
+// The 150 ms pass on the fake clock of a synctest bubble: it moves only
+// while the test sleeps and every flusher waits for its ticker, and fires
+// every tick that falls in between. On the wall clock a stalled machine
+// could let the sleep end before a wrong flusher had run once, and the
+// checks would pass for no reason.
 func TestCharAuditFlushIntervalComesOnlyFromStart(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
-	optionOnly, err := NewAuditLogger(AuditOptions{Path: filepath.Join(dir, "option.jsonl"), FlushInterval: time.Millisecond})
-	if err != nil {
-		t.Fatalf("NewAuditLogger: %v", err)
-	}
-	t.Cleanup(func() { _ = optionOnly.Close() })
-	optionOnly.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
+	synctest.Test(t, func(t *testing.T) {
+		optionOnly, err := NewAuditLogger(AuditOptions{Path: filepath.Join(dir, "option.jsonl"), FlushInterval: time.Millisecond})
+		if err != nil {
+			t.Fatalf("NewAuditLogger: %v", err)
+		}
+		t.Cleanup(func() { _ = optionOnly.Close() })
+		optionOnly.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
 
-	startedTwice, err := NewAuditLogger(AuditOptions{Path: filepath.Join(dir, "twice.jsonl")})
-	if err != nil {
-		t.Fatalf("NewAuditLogger: %v", err)
-	}
-	t.Cleanup(func() { _ = startedTwice.Close() })
-	startedTwice.Start(context.Background(), time.Hour)
-	startedTwice.Start(context.Background(), time.Millisecond)
-	startedTwice.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
+		startedTwice, err := NewAuditLogger(AuditOptions{Path: filepath.Join(dir, "twice.jsonl")})
+		if err != nil {
+			t.Fatalf("NewAuditLogger: %v", err)
+		}
+		t.Cleanup(func() { _ = startedTwice.Close() })
+		startedTwice.Start(context.Background(), time.Hour)
+		startedTwice.Start(context.Background(), time.Millisecond)
+		startedTwice.OnTxApplied(indexapp.TxEvent{TxID: "t1"})
 
-	time.Sleep(150 * time.Millisecond)
-	if got := charReadFile(t, filepath.Join(dir, "option.jsonl")); got != "" {
-		t.Fatalf("a logger that was never started flushed %q", got)
-	}
-	if got := charReadFile(t, filepath.Join(dir, "twice.jsonl")); got != "" {
-		t.Fatalf("the second Start replaced the interval of the first: %q", got)
-	}
-	if optionOnly.started.Load() || !startedTwice.started.Load() {
-		t.Fatal("only Start marks the logger as started")
-	}
+		time.Sleep(150 * time.Millisecond)
+		if got := charReadFile(t, filepath.Join(dir, "option.jsonl")); got != "" {
+			t.Fatalf("a logger that was never started flushed %q", got)
+		}
+		if got := charReadFile(t, filepath.Join(dir, "twice.jsonl")); got != "" {
+			t.Fatalf("the second Start replaced the interval of the first: %q", got)
+		}
+		if optionOnly.started.Load() || !startedTwice.started.Load() {
+			t.Fatal("only Start marks the logger as started")
+		}
+	})
 }
 
 // TestCharAuditContextStopsTheFlusherNotTheLog pins the shutdown order of
@@ -309,7 +308,7 @@ func TestCharAuditContextStopsTheFlusherNotTheLog(t *testing.T) {
 	logger.Start(ctx, time.Hour)
 
 	cancel()
-	charWaitFor(t, "the flusher to stop with its context", func() bool { return charFlusherStopped(logger) })
+	testutil.WaitFor(t, "the flusher to stop with its context", func() bool { return charFlusherStopped(logger) })
 
 	logger.OnTxApplied(indexapp.TxEvent{TxID: "late", Collection: "users", DocID: "u1", Op: "put"})
 	if got := charReadFile(t, path); got != "" {
@@ -336,10 +335,8 @@ func (w charFailingWriter) Write([]byte) (int, error) { return 0, w.err }
 // record never reports it, because the record only goes to the buffer; Flush
 // and Close return the error of the destination as it is, for the records
 // they failed to write. Those records are dropped with the error, so a
-// second Close, with nothing left to write, returns nil. (It used to return
-// the first error again: the buffer kept the error and dropped every record
-// written after it, review C21.) A refactor must not turn the error into a
-// panic or a retry loop.
+// second Close, with nothing left to write, returns nil. A refactor must not
+// turn the error into a panic or a retry loop.
 func TestCharAuditWriteErrorsSurfaceOnFlushAndClose(t *testing.T) {
 	full := errors.New("no space left on device")
 	logger, err := NewAuditLogger(AuditOptions{Path: "-", Stdout: charFailingWriter{err: full}})
@@ -560,7 +557,7 @@ func TestCharAuditRecordsStayWholeUnderConcurrentFlushes(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the writers of the audit log", &wg)
 	if err := logger.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // The tests of what a report says beyond its messages: an ended context is
@@ -17,7 +18,7 @@ import (
 // to documents that disagree, Report.Consistent is the verdict the CLI
 // computes from the facts, and every check names its remedy by a code whose
 // hint its message holds. They build on the fakes of the two other test
-// files (charInspector, charProbe, charHealthy, fixedClock).
+// files (charInspector, charProbe, charHealthy, testNow).
 
 // endingInspector is a charInspector whose port named at ends ctx (end)
 // before it returns what the charInspector returns, as a port does that a
@@ -122,7 +123,7 @@ func TestDiagnoseReturnsContextErrorAfterEachPort(t *testing.T) {
 				ports := Ports{
 					Inspector: &endingInspector{charInspector: inner, at: tc.at, end: cancel},
 					Sidecar:   probe,
-					Clock:     fixedClock{},
+					Clock:     fakes.Clock{At: testNow},
 				}
 				if tc.at == "probe" {
 					ports.Sidecar = &endingProbe{charProbe: probe, end: cancel}
@@ -155,7 +156,7 @@ func TestDiagnoseReturnsDeadlineError(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
 	defer cancel()
 	inspector := charHealthy()
-	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Clock: fixedClock{}}).Diagnose(ctx, Options{})
+	report, err := NewService(t.TempDir(), Ports{Inspector: inspector, Clock: fakes.Clock{At: testNow}}).Diagnose(ctx, Options{})
 	if err != context.DeadlineExceeded || !reflect.DeepEqual(report, Report{}) {
 		t.Fatalf("err %v, report %+v; want context.DeadlineExceeded and no report", err, report)
 	}
@@ -259,7 +260,7 @@ func TestReportConsistentIsTheCLIVerdict(t *testing.T) {
 							format := FormatFacts{Found: found, Layout: layouts[i/9%3], HistoryMode: modes[i/27%3], Error: formatErr}
 							inspector := charHealthy()
 							inspector.facts.Manifest, inspector.format, inspector.formatErr = manifest, format, portErr
-							report, err := NewService("/repo", Ports{Inspector: inspector, Clock: fixedClock{}}).Diagnose(context.Background(), Options{})
+							report, err := NewService("/repo", Ports{Inspector: inspector, Clock: fakes.Clock{At: testNow}}).Diagnose(context.Background(), Options{})
 							if err != nil {
 								t.Fatalf("Diagnose: %v", err)
 							}

@@ -53,8 +53,7 @@ func TestSyncSentinelTexts(t *testing.T) {
 // prints it (`ledgerdb init --repo ""` ends with "repo path is required") and
 // picks the exit code by matching the value with errors.Is. A refactor that
 // reworded it, or replaced it by an error of another package, would change
-// the output and the exit code. (Moved here, with the sentinel, from the
-// removed internal/app/paths.)
+// the output and the exit code.
 func TestErrRepoPathRequiredText(t *testing.T) {
 	if got, want := ErrRepoPathRequired.Error(), "repo path is required"; got != want {
 		t.Fatalf("ErrRepoPathRequired = %q, want %q", got, want)

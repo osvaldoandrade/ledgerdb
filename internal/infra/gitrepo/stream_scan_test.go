@@ -139,12 +139,12 @@ func TestScanStreamsSinceVisitsOnlyChangedStreams(t *testing.T) {
 	// unrelated stream) is visible only when state is part of the scan.
 	dummy := domain.StreamPath(domain.StreamLayoutSharded, "users", "dummy")
 	stale := domain.Transaction{TxID: "01STALE00000000000000000000", Timestamp: 5, Collection: "users", DocID: "b", Op: domain.TxOpPut, Snapshot: []byte(`{"v":"tampered"}`)}
-	staleBytes, err := txv3.Encode(stale)
+	staleBytes, err := txv3.Encoder{}.Encode(stale)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	dummyTx := domain.Transaction{TxID: "01DUMMY00000000000000000000", Timestamp: 6, Collection: "users", DocID: "dummy", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
-	dummyBytes, err := txv3.Encode(dummyTx)
+	dummyBytes, err := txv3.Encoder{}.Encode(dummyTx)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestScanStreamsReportsDanglingHead(t *testing.T) {
 	f := newWalkFixture(t, "a")
 	stream := "documents/users/DOC_" + strings.Repeat("0", 64)
 	tx := domain.Transaction{TxID: "01X", Timestamp: 1, Collection: "users", DocID: "a", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}

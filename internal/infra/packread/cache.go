@@ -40,15 +40,11 @@ type baseEntry struct {
 }
 
 // newBaseCache returns an empty cache bounded to limit bytes.
-//
-// Time: O(1) | Space: O(1).
 func newBaseCache(limit int) *baseCache {
 	return &baseCache{limit: limit, lru: list.New(), entries: make(map[baseKey]*list.Element)}
 }
 
 // get returns the base at offset in p and marks it most recently used.
-//
-// Time: O(1) | Space: O(1).
 func (c *baseCache) get(p *pack, offset int64) (int, []byte, bool) {
 	el, ok := c.entries[baseKey{p, offset}]
 	if !ok {
@@ -84,8 +80,6 @@ func (c *baseCache) put(p *pack, offset int64, typ int, data []byte) {
 }
 
 // remove forgets the entry of el and gives its capacity back to the bound.
-//
-// Time: O(1) | Space: O(1).
 func (c *baseCache) remove(el *list.Element) {
 	e := el.Value.(*baseEntry)
 	c.lru.Remove(el)
@@ -110,9 +104,7 @@ func (c *baseCache) dropPack(p *pack) {
 	}
 }
 
-// clear forgets every base.
-//
-// Time: O(1) | Space: O(1): the old entries are left to the collector.
+// clear forgets every base; the old entries are left to the collector.
 func (c *baseCache) clear() {
 	c.lru.Init()
 	c.entries = make(map[baseKey]*list.Element)

@@ -28,6 +28,11 @@ payload sizes), `year` (365 days, ~6.5M objects), `three-years` (~19.5M
 objects). `LEDGERDB_SCALE_PAYLOAD_SCALE` overrides the payload size factor.
 Generation streams commits into `git fast-import`, so a year takes minutes.
 
+A repository reused from `LEDGERDB_SCALE_CACHE` is reset before it is
+measured: `main` goes back to the generated tip and `git repack -a -d` leaves
+every object it reaches in one pack, so the packs that the writes of earlier
+runs left do not make a later run search more pack indexes.
+
 ## Metrics
 
 | Metric | Meaning |

@@ -105,11 +105,11 @@ func NewRepairManifestService(repoPath string, store ManifestRepairStore) *Repai
 // still returns the planned result, without Action, so the caller can show
 // what would have been written.
 // Errors, in the order they are tested: domain.ErrRepoPathRequired for a
-// blank bound path, then
-// "invalid stream layout: <value>" and "invalid history mode: <value>"
-// (plain texts, not sentinels: the CLI validates its flags first), each
-// before the store is called and with a zero result; the store's errors as
-// they are, with a zero result when the repository could not be read;
+// blank bound path, then an invalid stream layout and an invalid history
+// mode (plain texts that name the value, not sentinels: the CLI validates
+// its flags first), each before the store is called and with a zero result;
+// the store's errors as they are, with a zero result when the repository
+// could not be read;
 // ErrRepairNeedsFormat when the documents mix formats and a value fell back
 // to the default, even when forced; ErrRepairNeedsForce when the manifest
 // contradicts the documents or a readable db.yaml and opts.Force is not

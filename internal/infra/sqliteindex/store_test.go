@@ -15,6 +15,7 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // emailUnique returns the unique spec by_email over the field email, which
@@ -425,8 +426,12 @@ func TestUniqueViolationsAreTrackedIncrementally(t *testing.T) {
 	}
 	detectedAt := got[0].detectedAt
 
-	// A third document joins the collision: detected_at is kept.
-	time.Sleep(time.Millisecond)
+	// A third document joins the collision: detected_at is kept. A new
+	// detection would read the wall clock, so the clock must first move past
+	// the time recorded, however coarse its steps are.
+	for time.Now().UnixNano() <= detectedAt {
+		time.Sleep(50 * time.Microsecond)
+	}
 	writeDocs(t, store, "users", specs, map[string]string{"u3": `{"email":"a@x"}`}, &indexapp.ViolationScope{DocIDs: []string{"u3"}})
 	got = violations(t, store, "users")
 	if len(got) != 1 || got[0].docs != `["u1","u2","u3"]` || got[0].detectedAt != detectedAt {
@@ -674,7 +679,7 @@ func TestWriterWaitsForAConcurrentWriter(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	<-released
+	testutil.Receive(t, "the commit of the other writer", released)
 }
 
 // TestUniqueViolationKeysRoundTripExactly guards the incremental refresh,
@@ -851,6 +856,13 @@ func readDocFill(t *testing.T, store *Store, collections ...string) {
 	})
 }
 
+// keptReaders returns how many statements ReadDoc keeps prepared in store.
+func keptReaders(store *Store) int {
+	store.readers.mu.Lock()
+	defer store.readers.mu.Unlock()
+	return len(store.readers.readers)
+}
+
 // readDocOwn checks that ReadDoc gives each of collections its own document
 // "d", the one readDocFill wrote it.
 func readDocOwn(t *testing.T, store *Store, when string, collections ...string) {
@@ -881,9 +893,7 @@ func TestReadDocFollowsTheRegistryWhenTablesChangeHands(t *testing.T) {
 	readDocFill(t, store, "users", "Users")
 	readDocOwn(t, store, "users registered first", "users", "Users")
 	readDocOwn(t, store, "read again, statements kept", "users", "Users")
-	store.readMu.Lock()
-	kept := len(store.readers)
-	store.readMu.Unlock()
+	kept := keptReaders(store)
 	if kept != 2 {
 		t.Fatalf("ReadDoc keeps %d statements after reading 2 collections, want 2", kept)
 	}
@@ -892,9 +902,7 @@ func TestReadDocFollowsTheRegistryWhenTablesChangeHands(t *testing.T) {
 	if err := store.Reset(ctx); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
-	store.readMu.Lock()
-	kept = len(store.readers)
-	store.readMu.Unlock()
+	kept = keptReaders(store)
 	if kept != 0 {
 		t.Fatalf("Reset left %d statements of dropped tables", kept)
 	}
@@ -960,8 +968,11 @@ func TestReadDocOfOddNames(t *testing.T) {
 // (SQLite compares names ignoring case), and not the suffixed table of a
 // collection, whose name is the derived name of another. Such a read fails
 // as the read of any collection without a table does, and keeps no
-// statement. The table of a sidecar written before the registry, which the
-// registry gives to no one, still reads, under its exact name only.
+// statement. A table the registry gives to no one, which no release ever
+// wrote (each registers a collection in the transaction that creates its
+// table), is no collection's either, under any spelling of its name: reads
+// used to adopt one under its exact name while a sync took that name for
+// taken and gave the collection another table.
 func TestReadDocNeverReadsAnotherCollectionsTable(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t, filepath.Join(t.TempDir(), "index.db"), OpenOptions{Fast: true})
@@ -981,9 +992,7 @@ func TestReadDocNeverReadsAnotherCollectionsTable(t *testing.T) {
 		noTable(spelling)
 	}
 	readDocOwn(t, store, "after its other spellings", "plain")
-	store.readMu.Lock()
-	kept := len(store.readers)
-	store.readMu.Unlock()
+	kept := keptReaders(store)
 	if kept != 1 {
 		t.Errorf("ReadDoc keeps %d statements, want the one of the collection it read", kept)
 	}
@@ -998,19 +1007,29 @@ func TestReadDocNeverReadsAnotherCollectionsTable(t *testing.T) {
 	noTable(strings.TrimPrefix(suffixed, "collection_"))
 	readDocOwn(t, store, "after the read of its table's name", "x", "X")
 
-	// A table of a sidecar written before the registry.
+	// A table the registry does not know: reads and writes agree that it
+	// is no collection's. A sync of that collection then gets a table of its
+	// own, which the reads follow.
 	if _, err := store.DB().Exec(fmt.Sprintf(collectionTableDDL, QuoteIdent("collection_legacy"))); err != nil {
 		t.Fatalf("create the legacy table: %v", err)
 	}
-	if _, err := store.DB().Exec(`INSERT INTO collection_legacy VALUES ('d', CAST('{"of":"legacy"}' AS BLOB), 'h', 't', 'put', NULL, 1, 0)`); err != nil {
+	if _, err := store.DB().Exec(`INSERT INTO collection_legacy VALUES ('d', CAST('{"of":"another tool"}' AS BLOB), 'h', 't', 'put', NULL, 1, 0)`); err != nil {
 		t.Fatalf("fill the legacy table: %v", err)
 	}
-	for range 2 { // the second read runs the statement the first kept
-		readDocOwn(t, store, "a table the registry does not know", "legacy")
+	for range 2 { // a second read finds no statement kept by the first
+		noTable("legacy")
 	}
 	noTable("LEGACY")
 	noTable("Legacy")
-	readDocOwn(t, store, "after its other spellings", "legacy")
+	if kept := keptReaders(store); kept != 3 {
+		t.Errorf("ReadDoc keeps %d statements, want those of plain, X and x", kept)
+	}
+	readDocFill(t, store, "legacy")
+	if table := queryString(t, store.DB(), "SELECT table_name FROM collection_registry WHERE collection = 'legacy'"); table == "collection_legacy" {
+		t.Fatalf("the sync registered the table it did not make: %s", table)
+	}
+	readDocOwn(t, store, "once a sync registered it", "legacy")
+	noTable("LEGACY")
 }
 
 // TestReadDocKeepsABoundedNumberOfStatements checks the bound of the
@@ -1033,9 +1052,7 @@ func TestReadDocKeepsABoundedNumberOfStatements(t *testing.T) {
 			t.Fatalf("ReadDoc(%s/d) = %s, %v, %v", name, got.Payload, found, err)
 		}
 	}
-	store.readMu.Lock()
-	kept := len(store.readers)
-	store.readMu.Unlock()
+	kept := keptReaders(store)
 	if kept != maxReaders {
 		t.Fatalf("ReadDoc keeps %d statements after %d collections, want the bound, %d", kept, len(names), maxReaders)
 	}
@@ -1045,8 +1062,8 @@ func TestReadDocKeepsABoundedNumberOfStatements(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	if len(store.readers) != 0 {
-		t.Fatalf("Close left %d statements", len(store.readers))
+	if kept := keptReaders(store); kept != 0 {
+		t.Fatalf("Close left %d statements", kept)
 	}
 }
 
@@ -1090,7 +1107,7 @@ func TestReadDocConcurrentWithResetAndClose(t *testing.T) {
 	_ = store.Close()
 	close(stop)
 	for range 4 {
-		if err := <-done; err != nil {
+		if err := testutil.Receive(t, "the end of every reader", done); err != nil {
 			t.Error(err)
 		}
 	}

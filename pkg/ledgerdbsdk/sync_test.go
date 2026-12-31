@@ -3,7 +3,6 @@ package ledgerdbsdk
 import (
 	"context"
 	"errors"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,20 +11,22 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // sdkSyncRemote creates the bare team remote, with main as its default
 // branch, in a temporary directory of the test and returns its path; pushes
 // to a local path use the system git-receive-pack. It skips the test without
-// git on PATH, and sets GIT_TERMINAL_PROMPT=0 with t.Setenv, so that git
-// never waits for credentials (and the calling test cannot be parallel).
+// git on PATH, keeps the developer's git configuration out of the git
+// processes the test starts (testutil.RequireGit: the two ends of every
+// fetch and push run in the environment of the test process), and sets
+// GIT_TERMINAL_PROMPT=0, so that git never waits for credentials. All of it
+// with t.Setenv, so the calling test cannot be parallel.
 //
 // Time: O(1) | Space: O(1): a fixed set of directories and files.
 func sdkSyncRemote(t *testing.T) string {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git CLI not available")
-	}
+	testutil.RequireGit(t)
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 	remote := filepath.Join(t.TempDir(), "remote.git")
 	_, err := git.PlainInitWithOptions(remote, &git.PlainInitOptions{

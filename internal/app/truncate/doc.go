@@ -13,9 +13,9 @@
 //
 // The package does no I/O itself: the streams are listed and read through
 // the stream ports of package chain, the plan is recorded through the
-// Executor of ports.go, and the transactions are decoded and linked with the
-// codecs of a chain.Codecs; the composition roots fill them with the git
-// adapter (internal/infra/gitrepo) and the codecs of internal/infra. A
+// Executor of ports.go, and the transactions are decoded through the
+// decoder port and linked by package chain; the composition roots fill them
+// with the git adapter (internal/infra/gitrepo) and the TxV3 codec. A
 // Service is bound to one repository, the path NewService takes first,
 // which the driver resolved; its ports are bound to the same repository, and
 // a blank path is refused (domain.ErrRepoPathRequired) when the service

@@ -53,8 +53,8 @@ func StreamPath(layout StreamLayout, collection, key string) string {
 }
 
 // HDSPath returns the flat stream path of a document: StreamPath in the flat
-// layout, whatever the repository's layout. No production code calls it; it
-// stays because it is exported and its result is pinned.
+// layout, whatever the repository's layout. Only tests call it:
+// TestStreamAndStatePathsForEveryLayout pins its result.
 //
 // Concurrency: pure; safe from any goroutine.
 //

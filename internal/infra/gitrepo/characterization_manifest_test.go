@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // charSameManifest compares two manifests field by field. Dates must be the
@@ -141,7 +142,7 @@ func TestCharacterizationManifestBytes(t *testing.T) {
 				if got := charReadFile(t, dir, "db.yaml"); got != tc.bytes {
 					t.Fatalf("db.yaml holds %q, want %q", got, tc.bytes)
 				}
-				charEqualStrings(t, "directory of db.yaml", charListing(t, dir), []string{"db.yaml"})
+				gittest.EqualStrings(t, "directory of db.yaml", charListing(t, dir), []string{"db.yaml"})
 			}
 			file, err := ReadManifestFile(byStore)
 			if err != nil || !file.Exists || !charSameManifest(file.Manifest, tc.readBack) {

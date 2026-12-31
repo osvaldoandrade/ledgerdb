@@ -66,15 +66,30 @@ const (
 // Invariants: the file starts with a version 2 or 3 header whose object
 // count is its index's, and size is its size when opened, so an entry lies
 // before size - packTrailerLen.
-// Concurrency: not safe for concurrent use (inflate reuses sec, br, zr and
-// extra); the Reader's mutex serializes it.
+// Concurrency: positioned reads only, and no state of its own between two
+// calls; the Reader's mutex serializes the inflater its entries go through.
 type packFile struct {
-	f     *os.File
-	size  int64
-	sec   io.SectionReader // the stream inflate reads, from the entry's data to the trailer
-	br    *bufio.Reader    // buffers sec for zr; made by the first inflate
-	zr    io.ReadCloser    // the zlib reader; made by the first inflate, reset by the others
-	extra [1]byte          // inflate's probe for data past the declared size
+	f    *os.File
+	size int64
+}
+
+// inflater is the zlib state the packs of one Reader share: every entry of
+// every pack is inflated through it, one at a time.
+//
+// Invariants: the zero value is ready; br and zr are made by the first
+// inflate and reset by the others, whatever pack they read.
+// Concurrency: not safe for concurrent use; the Reader's mutex serializes
+// it.
+// Why it belongs to the Reader and not to a pack: a zlib reader holds a
+// 32 KiB window and its tables, and the buffer in front of it 16 KiB. A
+// write adds a pack, so a state kept per pack was made again for the first
+// entry read from each new one: about 60 KiB on every write of a resident
+// process, and on every pack a one-shot process read from.
+type inflater struct {
+	sec   io.SectionReader // the stream being inflated, from the entry's data to the trailer of its pack
+	br    *bufio.Reader    // buffers sec for zr
+	zr    io.ReadCloser    // the zlib reader
+	extra [1]byte          // the probe for data past the declared size
 }
 
 // openPackFile opens the pack at path and checks its header against idx.
@@ -103,7 +118,7 @@ func openPackFile(path string, idx *packIndex) (_ *packFile, err error) {
 	}
 	var head [packHeaderLen]byte
 	if _, err := f.ReadAt(head[:], 0); err != nil {
-		return nil, fmt.Errorf("%w: read pack header: %v", errCorrupt, err)
+		return nil, fmt.Errorf("%w: read pack header: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	if string(head[:4]) != "PACK" {
 		return nil, fmt.Errorf("%w: bad pack signature", errCorrupt)
@@ -156,7 +171,7 @@ type entryHeader struct {
 // (its cause in the text, out of the chain: see errCorrupt), a truncated
 // header or a size that overflows 64 bits; ErrUnsupported for a size above
 // maxObjectSize; corruption for an unknown type, a truncated or overflowing
-// distance, a base before the pack header or after the entry, a truncated
+// distance, a base at the entry itself or before the first entry, a truncated
 // base id, or data that starts at the trailer.
 // Why every bound: the offset comes from an index or from another entry, so
 // a damaged pack can point anywhere, and nothing after this re-checks it.
@@ -170,7 +185,7 @@ func (p *packFile) header(offset int64) (entryHeader, error) {
 	var buf [maxHeaderLen]byte
 	n, err := p.f.ReadAt(buf[:], offset)
 	if n == 0 && err != nil {
-		return entryHeader{}, fmt.Errorf("%w: read object header: %v", errCorrupt, err)
+		return entryHeader{}, fmt.Errorf("%w: read object header: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	// ReadAt fails whenever it reads less than asked, so b holds a byte at
 	// least; the entry may end before the buffer does.
@@ -234,7 +249,7 @@ func (p *packFile) header(offset int64) (entryHeader, error) {
 // read, pays no call for it (a call cost about 4 ns an entry, half of the
 // decoding).
 //
-// Time: O(1) | Space: O(1): at most 11 bytes are read.
+// Time: O(1) | Space: O(1): at most 10 bytes are read.
 func entrySize(b []byte) (uint64, int, error) {
 	c, pos := b[0], 1
 	size := uint64(c & 0x0f)
@@ -259,11 +274,12 @@ func entrySize(b []byte) (uint64, int, error) {
 // distance and the position after it.
 //
 // Errors: errTruncatedHeader when b ends while the top bit is set,
-// errDistanceOverflows when the distance would pass 2^63 (on a ninth byte).
+// errDistanceOverflows when the distance would pass 2^63 (on a ninth or a
+// tenth byte).
 // Concurrency: pure; safe from any goroutine.
 // Why constant errors: as for entrySize, header inlines it.
 //
-// Time: O(1) | Space: O(1): at most 9 bytes are read.
+// Time: O(1) | Space: O(1): at most 10 bytes are read.
 func ofsDistance(b []byte, pos int) (uint64, int, error) {
 	var rel uint64
 	for i := pos; i < len(b); i++ {
@@ -283,19 +299,17 @@ func ofsDistance(b []byte, pos int) (uint64, int, error) {
 }
 
 // inflate decompresses the zlib stream at h.dataStart into exactly h.size
-// bytes, and checks that the stream ends there, which also verifies its
-// Adler-32 checksum.
+// bytes, through z, and checks that the stream ends there, which also
+// verifies its Adler-32 checksum.
 //
 // Guarantees: the result's capacity is its length, so whoever keeps it (the
 // base cache, the caller's object cache) holds what it counts.
 // Errors: corruption for a bad zlib header, a stream shorter or longer than
 // h.size, or a checksum mismatch; the cause stays in the text, out of the
 // chain (see errCorrupt). A checksum error that comes with the last bytes
-// is reported by the final probe, as "inflate: ...".
-// Why the readers are reused: a zlib reader holds a 32 KiB window and its
-// tables, so making one per entry would dominate the cost of small objects;
-// keeping the section reader and the probe byte in p spares two more heap
-// allocations per entry.
+// is reported by the final probe.
+// Why the readers are reused: see inflater; keeping the section reader and
+// the probe byte in z spares two more heap allocations per entry.
 // Why two ways to fill the result: up to exactAllocLimit it has its declared
 // size from the start; above, it grows with the data actually inflated
 // (inflateLarge), so that a corrupt size field cannot allocate hundreds of
@@ -303,53 +317,53 @@ func ofsDistance(b []byte, pos int) (uint64, int, error) {
 //
 // Time: O(c + e) | Space: O(e), where c is the compressed size and e is
 // h.size.
-func (p *packFile) inflate(h entryHeader) ([]byte, error) {
-	p.sec = *io.NewSectionReader(p.f, h.dataStart, p.size-packTrailerLen-h.dataStart)
-	if p.br == nil {
-		p.br = bufio.NewReaderSize(&p.sec, 16<<10)
+func (p *packFile) inflate(z *inflater, h entryHeader) ([]byte, error) {
+	z.sec = *io.NewSectionReader(p.f, h.dataStart, p.size-packTrailerLen-h.dataStart)
+	if z.br == nil {
+		z.br = bufio.NewReaderSize(&z.sec, 16<<10)
 	} else {
-		p.br.Reset(&p.sec)
+		z.br.Reset(&z.sec)
 	}
-	if p.zr == nil {
-		zr, err := zlib.NewReader(p.br)
+	if z.zr == nil {
+		zr, err := zlib.NewReader(z.br)
 		if err != nil {
-			return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err)
+			return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 		}
-		p.zr = zr
-	} else if err := p.zr.(zlib.Resetter).Reset(p.br, nil); err != nil {
-		return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err)
+		z.zr = zr
+	} else if err := z.zr.(zlib.Resetter).Reset(z.br, nil); err != nil {
+		return nil, fmt.Errorf("%w: zlib: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	var out []byte
 	if h.size <= exactAllocLimit {
 		out = make([]byte, h.size)
-		if _, err := io.ReadFull(p.zr, out); err != nil {
-			return nil, fmt.Errorf("%w: inflate %d bytes: %v", errCorrupt, h.size, err)
+		if _, err := io.ReadFull(z.zr, out); err != nil {
+			return nil, fmt.Errorf("%w: inflate %d bytes: %v", errCorrupt, h.size, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 		}
 	} else {
 		var err error
-		if out, err = p.inflateLarge(h.size); err != nil {
+		if out, err = z.inflateLarge(h.size); err != nil {
 			return nil, err
 		}
 	}
-	if n, err := p.zr.Read(p.extra[:]); n != 0 || !errors.Is(err, io.EOF) {
+	if n, err := z.zr.Read(z.extra[:]); n != 0 || !errors.Is(err, io.EOF) {
 		if err == nil || errors.Is(err, io.EOF) {
 			err = errors.New("stream longer than declared size")
 		}
-		return nil, fmt.Errorf("%w: inflate: %v", errCorrupt, err)
+		return nil, fmt.Errorf("%w: inflate: %v", errCorrupt, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 	}
 	return out, nil
 }
 
-// inflateLarge reads the first size bytes of p's zlib stream into a buffer
+// inflateLarge reads the first size bytes of z's zlib stream into a buffer
 // that starts at exactAllocLimit bytes and doubles each time it fills, but
 // never beyond size.
 //
-// Requires: size > exactAllocLimit, and inflate positioned p.zr.
+// Requires: size > exactAllocLimit, and inflate positioned z.zr.
 // Guarantees: the result has length and capacity size.
-// Errors: corruption "inflate <n> of <size> bytes: ..." when the stream ends
-// (EOF) or fails before size bytes, with n the bytes inflated by then. An
-// error that comes with the last byte is left to inflate's probe, which
-// reads it again: zlib keeps its error.
+// Errors: corruption when the stream ends (EOF) or fails before size bytes;
+// its text gives the bytes inflated by then. An error that comes with the
+// last byte is left to inflate's probe, which reads it again: zlib keeps
+// its error.
 // Concurrency: as inflate, whose zlib reader it drains; the Reader's mutex
 // serializes it.
 // Why the buffer stops at size: a buffer that doubles past it would hold up
@@ -359,7 +373,7 @@ func (p *packFile) inflate(h entryHeader) ([]byte, error) {
 // Time: O(e) | Space: O(e), where e is size: the doublings copy fewer than
 // 2·e bytes in all, and at most two buffers, together under 2·e bytes, are
 // alive at once.
-func (p *packFile) inflateLarge(size int64) ([]byte, error) {
+func (z *inflater) inflateLarge(size int64) ([]byte, error) {
 	out := make([]byte, exactAllocLimit)
 	n := 0 // bytes inflated into out
 	for int64(n) < size {
@@ -368,10 +382,10 @@ func (p *packFile) inflateLarge(size int64) ([]byte, error) {
 			copy(grown, out)
 			out = grown
 		}
-		m, err := p.zr.Read(out[n:])
+		m, err := z.zr.Read(out[n:])
 		n += m
 		if err != nil && int64(n) < size {
-			return nil, fmt.Errorf("%w: inflate %d of %d bytes: %v", errCorrupt, n, size, err)
+			return nil, fmt.Errorf("%w: inflate %d of %d bytes: %v", errCorrupt, n, size, err) //nolint:errorlint // the cause stays text, out of the chain: see errCorrupt
 		}
 	}
 	return out, nil
@@ -473,11 +487,10 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 // returns the target size and the position of the first instruction.
 //
 // Guarantees: the target size is at most maxObjectSize.
-// Errors: corruption "truncated delta header" when delta ends inside a
-// size, "delta size overflows" on a size's eleventh byte, "delta base size
-// <s>, have <len(base)>" for a base of another size, checked before the
-// target size is read; ErrUnsupported for a target above maxObjectSize,
-// refused before anything is allocated for it.
+// Errors: corruption when delta ends inside a size, on a size's eleventh
+// byte, and for a base of another size, checked before the target size is
+// read; ErrUnsupported for a target above maxObjectSize, refused before
+// anything is allocated for it.
 // Known gap, pinned by a test: a size's tenth byte shifts by 63 and loses
 // its bits above bit 63, so a base size of 2^64 or more passes for its low
 // bits.

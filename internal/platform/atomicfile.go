@@ -25,10 +25,13 @@ import (
 // every fsync). A write therefore flushes when its caller says and with what
 // its caller hands it (Persist), and in no other way: the caller counts the
 // device flushes, and a test counts the calls.
+//
+// None of them takes a context (see the package comment): a write is a
+// bounded number of system calls on a small file.
 
 // WriteStep names a step of WriteFileAtomic, in the order the steps run. A
-// caller words a failure by the step that failed, as its file's writer
-// always did ("sync collection policy: ...", "replace <name>: ...").
+// caller words a failure by the step that failed ("replace <name>: ...",
+// "sync collection policy: ...").
 type WriteStep int
 
 // The steps of WriteFileAtomic.
@@ -89,16 +92,15 @@ const linkDepth = 40
 
 // WriteFileAtomic replaces the file at path with data without ever exposing
 // a torn file: it writes data to a temporary file in the same directory and
-// renames it over path, flushing as persist says and in no other way. It is
-// the writer of the files that always were a new file renamed into place:
-// the file it leaves is a new one, with the mode asked for.
+// renames it over path, flushing as persist says and in no other way. The
+// file it leaves is a new one, with the mode asked for; OverwriteFilesAtomic
+// is the writer that keeps what the file there has.
 //
 // Requires: temp is the base name of the temporary file, in which "*"
 // stands for a random number, as os.CreateTemp reads a pattern. Each file
-// keeps the pattern its writer always had, since the name shows in the
-// errors of the file system. persist is what the writer of that file
-// flushes: a flush added there costs every write of the file a wait for the
-// device.
+// has a pattern of its own, since the name shows in the errors of the file
+// system. persist is what the writer of that file flushes: a flush added
+// there costs every write of the file a wait for the device.
 // Guarantees: path holds data, whole, or keeps the content it had; a reader
 // that opens path at any moment, in any process, reads one or the other. The
 // file gets the permission bits perm, less the umask of the process; the
@@ -113,12 +115,15 @@ const linkDepth = 40
 // exist. Only WriteDir fails with the file already in place. The step means
 // nothing when the error is nil.
 // Concurrency: safe from any goroutine and any process: writers of one path
-// race and the last rename wins, whole.
+// race and the last rename wins, whole. A reader that has path open does not
+// fail the write: where the system refuses to rename over an open file
+// (Windows), the rename waits for the reader to let go (RenameShared).
 // Why a rename: it is the only way POSIX and NTFS offer to replace the
 // content of a file in one step.
 //
 // Time: O(n) | Space: O(1), where n is len(data): one create, one write,
-// one rename, and the flushes of persist.
+// one rename, and the flushes of persist; on Windows, the waits of
+// RenameShared while a reader holds path.
 func WriteFileAtomic(path, temp string, data []byte, perm os.FileMode, persist Persist) (WriteStep, error) {
 	dir := filepath.Dir(path)
 	name, step, err := stage(dir, temp, data, perm, false, persist.File)
@@ -126,11 +131,11 @@ func WriteFileAtomic(path, temp string, data []byte, perm os.FileMode, persist P
 		step, err = WriteSync, persist.Barrier(name)
 	}
 	if err == nil {
-		step, err = WriteRename, os.Rename(name, path)
+		step, err = WriteRename, RenameShared(name, path)
 	}
 	if err != nil {
 		if name != "" {
-			_ = os.Remove(name)
+			_ = RemoveShared(name)
 		}
 		return step, err
 	}
@@ -164,10 +169,10 @@ type staged struct {
 
 // OverwriteFilesAtomic is os.WriteFile for each of files, and os.Remove for
 // the ones marked so, without the torn file and with the flushes of persist
-// shared by all of them: for the files that used to be written in place
-// (db.yaml, the schema and the indexes of a collection), it keeps everything
-// an in-place write gave them but the window in which a reader finds half a
-// file, and makes several of them durable for the price of one.
+// shared by all of them: for the files that keep what the file in their
+// place has (db.yaml, the schema and the indexes of a collection), it keeps
+// everything an in-place write gives them but the window in which a reader
+// finds half a file, and makes several of them durable for the price of one.
 //
 // Guarantees: a reader sees the old file or the new one, never a partial
 // one, and so does whoever reads after the process crashed at any step. As
@@ -187,13 +192,16 @@ type staged struct {
 // write: the modification time of the file does not move, since nothing
 // touched it. When no file of the call changes, no function of persist
 // runs.
-// The order: every file that changes is written to its temporary file and
-// flushed (persist.File); then persist.Barrier runs, once; then the files
-// are renamed, in the order given, and the files to remove removed; then
-// persist.Dir runs once for each directory in which something changed. So a
-// failure before the first rename leaves every file as it was, and the
-// device is flushed once for the whole call, not once for each file.
-// What an in-place write gave and this cannot: the directory of a file must
+// The order, one step after the other (stageFiles, renameStaged,
+// removeMarked, syncDirs): every file that changes is written to its
+// temporary file and flushed (persist.File), and persist.Barrier runs,
+// once; then the files are renamed, in the order given; then the files to
+// remove are removed; then persist.Dir runs once for each directory in
+// which something changed. So a failure before the first rename leaves
+// every file as it was, and the device is flushed once for the whole call,
+// not once for each file. A rename and a removal wait for a reader of the
+// file to let go where the system makes them (RenameShared, RetrySharing).
+// What an in-place write gives and this cannot: the directory of a file must
 // be writable, since the new content arrives as a new file; other hard
 // links to the old file keep the old content; and the new file belongs to
 // the user of this process, whoever owned the old one. The files of one
@@ -210,106 +218,193 @@ type staged struct {
 // Concurrency: as WriteFileAtomic. The check that a file is writable and its
 // rename are two steps: a mode changed in between is not seen.
 //
-// Time: O(n) | Space: O(n), where n is the total size of the data, plus one
-// lstat per link followed. The space is the copy of each file of the same
-// size as its data, read to be compared.
+// Time: O(n + f·log f) | Space: O(n + f), where n is the total size of the
+// data and f is len(files) (the directories that changed are sorted), plus
+// one lstat per link followed. The space is the copy of each file of the
+// same size as its data, read to be compared, and the list of what was
+// staged.
 func OverwriteFilesAtomic(files []Overwrite, persist Persist) (int, error) {
-	var ready []staged
-	discard := func() {
-		for _, file := range ready {
-			_ = os.Remove(file.temp)
-		}
+	ready, at, err := stageFiles(files, persist)
+	if err != nil {
+		return at, err
 	}
+	changed, at, err := renameStaged(ready)
+	if err == nil {
+		changed, at, err = removeMarked(files, changed)
+	}
+	if err != nil {
+		return at, err
+	}
+	return syncDirs(changed, persist.Dir, len(files))
+}
+
+// stageFiles is the first step of OverwriteFilesAtomic: it writes every file
+// of files that changes to a temporary file next to it, flushed with
+// persist.File, and then runs persist.Barrier once, with the last of them.
+// A file marked Remove, and one that holds its data already, take no part;
+// what is not a regular file is written here, in place.
+//
+// Guarantees: on error no temporary file is left, and no file of the call
+// was replaced (but the ones written in place before the failure).
+// Errors: the position of the file and the error, as OverwriteFilesAtomic
+// words them.
+//
+// Time: O(n) | Space: O(n + f), where n is the total size of the data and f
+// is len(files).
+func stageFiles(files []Overwrite, persist Persist) ([]staged, int, error) {
+	var ready []staged
 	for i, file := range files {
 		if file.Remove {
 			continue
 		}
-		perm, keep, write, err := probe(file)
-		if err != nil || !write {
-			if err != nil {
-				discard()
-				return i, err
-			}
+		at, err := probe(file)
+		if err == nil && at.inPlace {
+			err = os.WriteFile(file.Path, file.Data, file.Perm)
+		}
+		if err != nil {
+			discard(ready)
+			return nil, i, err
+		}
+		if at.inPlace || at.same {
 			continue
 		}
 		target := followLinks(file.Path)
-		temp, _, err := stage(filepath.Dir(target), "."+filepath.Base(target)+".*.tmp", file.Data, perm, keep, persist.File)
+		temp, _, err := stage(filepath.Dir(target), "."+filepath.Base(target)+".*.tmp", file.Data, at.perm, at.keepMode, persist.File)
 		if err != nil {
 			if temp != "" {
-				_ = os.Remove(temp)
+				_ = RemoveShared(temp)
 			}
-			discard()
-			return i, named(err, file.Path)
+			discard(ready)
+			return nil, i, named(err, file.Path)
 		}
 		ready = append(ready, staged{index: i, path: file.Path, target: target, temp: temp})
 	}
 	if len(ready) > 0 && persist.Barrier != nil {
 		last := ready[len(ready)-1]
 		if err := persist.Barrier(last.temp); err != nil {
-			discard()
-			return last.index, named(err, last.path)
+			discard(ready)
+			return nil, last.index, named(err, last.path)
 		}
 	}
-	var changed []string
+	return ready, 0, nil
+}
+
+// discard removes the temporary files of ready: what a step that fails
+// leaves of the files it did not get to. A file that cannot be removed
+// stays; the step already has its error.
+//
+// Time: O(s) | Space: O(1), where s is len(ready).
+func discard(ready []staged) {
+	for _, file := range ready {
+		_ = RemoveShared(file.temp)
+	}
+}
+
+// renameStaged is the second step of OverwriteFilesAtomic: it renames every
+// temporary file of ready over its target, in order, and returns the
+// directories in which it replaced a file.
+//
+// Guarantees: a rename that fails ends the step: the files before it are
+// replaced, and the temporary files of it and of the ones after it removed.
+// Errors: the position of the file and the *os.LinkError of its rename.
+//
+// Time: O(s) | Space: O(s), where s is len(ready).
+func renameStaged(ready []staged) (changed []string, at int, err error) {
 	for n, file := range ready {
-		if err := os.Rename(file.temp, file.target); err != nil {
-			ready = ready[n:]
-			discard()
-			return file.index, err
+		if err := RenameShared(file.temp, file.target); err != nil {
+			discard(ready[n:])
+			return nil, file.index, err
 		}
 		changed = append(changed, filepath.Dir(file.target))
 	}
+	return changed, 0, nil
+}
+
+// removeMarked is the third step of OverwriteFilesAtomic: it removes the
+// files of files marked Remove and adds the directories it removed one
+// from to changed. A file that is not there is left out.
+//
+// Errors: the position of the file and the error of os.Remove.
+// Why not RemoveShared: that one does not say whether the file was there,
+// and a directory nothing was removed from is not flushed.
+//
+// Time: O(f) | Space: O(f), where f is len(files).
+func removeMarked(files []Overwrite, changed []string) ([]string, int, error) {
 	for i, file := range files {
 		if !file.Remove {
 			continue
 		}
-		switch err := os.Remove(file.Path); {
+		switch err := RetrySharing(func() error { return os.Remove(file.Path) }); {
 		case err == nil:
 			changed = append(changed, filepath.Dir(file.Path))
 		case !errors.Is(err, fs.ErrNotExist):
-			return i, err
+			return nil, i, err
 		}
 	}
-	if persist.Dir != nil {
-		slices.Sort(changed)
-		for _, dir := range slices.Compact(changed) {
-			if err := persist.Dir(dir); err != nil {
-				return len(files), named(err, dir)
-			}
+	return changed, 0, nil
+}
+
+// syncDirs is the last step of OverwriteFilesAtomic: it runs flush once for
+// each directory of changed, in name order, and nothing without a flush.
+//
+// Errors: failed, the position OverwriteFilesAtomic gives a directory, and
+// the error of flush as "sync <directory>: ...".
+//
+// Time: O(c·log c) | Space: O(1), where c is len(changed), sorted in place.
+func syncDirs(changed []string, flush func(dir string) error, failed int) (int, error) {
+	if flush == nil {
+		return 0, nil
+	}
+	slices.Sort(changed)
+	for _, dir := range slices.Compact(changed) {
+		if err := flush(dir); err != nil {
+			return failed, named(err, dir)
 		}
 	}
 	return 0, nil
 }
 
+// found is what probe learns of the file an Overwrite replaces: what is
+// left to do for it, and with which mode.
+type found struct {
+	// perm is the mode the new file is created with: that of the file
+	// there, which keepMode says is to be given exactly, whatever the umask,
+	// or the Perm of the Overwrite for a file that does not exist.
+	perm     os.FileMode
+	keepMode bool
+	// same: the file holds the data already, and nothing is left to do.
+	same bool
+	// inPlace: what is there is not a regular file, and is written where it
+	// is, as os.WriteFile writes it.
+	inPlace bool
+}
+
 // probe looks at the file an Overwrite replaces, as os.WriteFile would open
-// it: perm is the mode of the new file and keep says that it is the mode of
-// the file there, to be given exactly; write is false when nothing is left
-// to do, the file holding the data already or having been written in place.
+// it, and says what is left to do for it (found). It writes nothing.
 //
 // Guarantees: a file that exists and may not be opened for writing is an
-// error, also when it holds the data; a file that is not regular is written
-// in place here, by os.WriteFile, and reported as done.
-// Errors: those of os.WriteFile, as they are.
+// error, also when it holds the data.
+// Errors: those of opening the file for writing, as they are.
 //
 // Time: O(n) | Space: O(n), where n is len(file.Data), read only for a file
 // of exactly that size.
-func probe(file Overwrite) (perm os.FileMode, keep, write bool, err error) {
+func probe(file Overwrite) (found, error) {
 	opened, err := os.OpenFile(file.Path, os.O_WRONLY, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return found{perm: file.Perm}, nil
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return file.Perm, false, true, nil
-		}
-		return 0, false, false, err
+		return found{}, err
 	}
 	info, statErr := opened.Stat()
 	_ = opened.Close()
 	if statErr != nil || !info.Mode().IsRegular() {
-		return 0, false, false, os.WriteFile(file.Path, file.Data, file.Perm)
+		return found{inPlace: true}, nil
 	}
 	if info.Size() == int64(len(file.Data)) && holds(file.Path, file.Data) {
-		return 0, false, false, nil
+		return found{same: true}, nil
 	}
-	return info.Mode(), true, true, nil
+	return found{perm: info.Mode(), keepMode: true}, nil
 }
 
 // named returns err as an error about path: an *fs.PathError keeps its
@@ -318,7 +413,7 @@ func probe(file Overwrite) (perm os.FileMode, keep, write bool, err error) {
 // cause of "sync <path>". The caller asked for path to be written: the
 // error names it.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(d) | Space: O(1), where d is the depth of err's chain.
 func named(err error, path string) error {
 	var failed *fs.PathError
 	if errors.As(err, &failed) {

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestParseDurability pins how a durability setting is read: blank means
@@ -50,62 +50,19 @@ func TestParseDurability(t *testing.T) {
 	}
 }
 
-// syncCounter replaces the flush primitives to observe the protocol.
+// syncOps returns the flush primitives of counter as the table a runtime, a
+// batch or a compaction takes: each counts its calls into counter instead of
+// flushing (see gittest.SyncCounter, which cannot name objstore.Ops itself:
+// the tests of objstore import it). The primitives read the fields of
+// counter when they run, so fields set after the table was installed still
+// apply. The table is the platform's with its primitives replaced, so it
+// has deflate states of its own, as every table has.
 //
-// It counts the calls of each primitive; with packDir and lockPath set it
-// also records, at each barrier, whether a pack was already visible and
-// whether the ref lock already held a 40-hex value, and at each full flush
-// whether the lock was gone (the ref had moved). Nothing is flushed, so a
-// test with it proves the order and the number of flushes, not durability.
-// Concurrency: the counters and flags are atomic, so concurrent writes may
-// share one; packDir and lockPath are set before the writes start.
-type syncCounter struct {
-	writeouts, barriers, dirs, externals, fullDirs atomic.Int64
-	// packDir, when set, is checked at every barrier: no published pack may
-	// be visible yet, and the ref lock (lockPath) must already hold its new
-	// value.
-	packDir          string
-	lockPath         string
-	visibleAtBarrier atomic.Bool
-	lockAtBarrier    atomic.Bool
-	fullDirAfterRef  atomic.Bool
-}
-
-// ops returns flush primitives that count their calls into c instead of
-// flushing. They read c's fields when they run, so fields set after the
-// table was installed still apply.
-//
-// Time: O(1) | Space: O(1) to build the table; a barrier lists packDir and
-// reads lockPath when they are set, a full flush stats lockPath.
-func (c *syncCounter) ops() objstore.Ops {
-	return objstore.Ops{
-		Writeout: func(*os.File) error { c.writeouts.Add(1); return nil },
-		Barrier: func(string) error {
-			c.barriers.Add(1)
-			if c.packDir != "" {
-				if packs, _ := filepath.Glob(filepath.Join(c.packDir, "pack-*.pack")); len(packs) > 0 {
-					c.visibleAtBarrier.Store(true)
-				}
-			}
-			if c.lockPath != "" {
-				if data, err := os.ReadFile(c.lockPath); err == nil && len(strings.TrimSpace(string(data))) == 40 {
-					c.lockAtBarrier.Store(true)
-				}
-			}
-			return nil
-		},
-		Dir:      func(string) error { c.dirs.Add(1); return nil },
-		External: func(string) error { c.externals.Add(1); return nil },
-		FullDir: func(string) error {
-			c.fullDirs.Add(1)
-			if c.lockPath != "" {
-				if _, err := os.Stat(c.lockPath); os.IsNotExist(err) {
-					c.fullDirAfterRef.Store(true)
-				}
-			}
-			return nil
-		},
-	}
+// Time: O(1) | Space: O(1).
+func syncOps(counter *gittest.SyncCounter) objstore.Ops {
+	ops := objstore.PlatformOps()
+	ops.Writeout, ops.Barrier, ops.Dir, ops.External, ops.FullDir = counter.Writeout, counter.Barrier, counter.Dir, counter.External, counter.FullDir
+	return ops
 }
 
 // installSyncCounter makes every batch created by PutTx (through a store of
@@ -115,45 +72,13 @@ func (c *syncCounter) ops() objstore.Ops {
 // compactions and ref updates alike) until the test ends, when the previous
 // ones come back. It returns the counter, with no field set.
 // Requires: no write of rt runs while it swaps the table (a plain field).
-func installSyncCounter(tb testing.TB, rt *Runtime) *syncCounter {
+func installSyncCounter(tb testing.TB, rt *Runtime) *gittest.SyncCounter {
 	tb.Helper()
-	counter := &syncCounter{}
+	counter := &gittest.SyncCounter{}
 	previous := rt.durability
-	rt.durability = counter.ops()
+	rt.durability = syncOps(counter)
 	tb.Cleanup(func() { rt.durability = previous })
 	return counter
-}
-
-// packFilesIn returns the paths of the files of objects/pack under gitDir
-// whose names match pattern, a filepath.Match pattern such as "pack-*.pack"
-// or "tmp_*". Fails the test on a malformed pattern.
-//
-// Time: O(e) | Space: O(m), where e is the number of entries in objects/pack
-// and m the number that match.
-func packFilesIn(t *testing.T, gitDir, pattern string) []string {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", pattern))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return matches
-}
-
-// stagedTempFiles lists temporary files a batch may leave behind.
-//
-// They are the temporary loose objects (objects/??/tmp_obj_*) and the
-// temporary pack files (objects/pack/tmp_*); a write that ended, well or
-// not, leaves none.
-//
-// Time: O(e) | Space: O(m), where e is the number of entries of objects/ and
-// its subdirectories and m the number of temporary files.
-func stagedTempFiles(t *testing.T, gitDir string) []string {
-	t.Helper()
-	loose, err := filepath.Glob(filepath.Join(gitDir, "objects", "*", "tmp_obj_*"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return append(loose, packFilesIn(t, gitDir, "tmp_*")...)
 }
 
 // TestObjectBatchStoresObjectsAgain covers objects that already exist, packed
@@ -163,7 +88,7 @@ func stagedTempFiles(t *testing.T, gitDir string) []string {
 func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 	t.Parallel()
 	rt := requireGit(t)
-	gitDir := newBareRepo(t)
+	gitDir := gittest.NewBareRepo(t)
 	cmd := gitCommand(rt, "-C", gitDir, "hash-object", "-w", "--stdin")
 	cmd.Stdin = strings.NewReader("packed content")
 	out, err := cmd.Output()
@@ -200,7 +125,7 @@ func TestObjectBatchStoresObjectsAgain(t *testing.T) {
 	if err := batch.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(packFilesIn(t, gitDir, "pack-*.pack")); n != 2 {
+	if n := len(gittest.PackFilesIn(t, gitDir, "pack-*.pack")); n != 2 {
 		t.Fatalf("expected the object stored again in a second pack, have %d packs", n)
 	}
 	gitFsck(t, rt, gitDir, "--full", "--strict")
@@ -319,7 +244,7 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 			runDocLifecycle(t, ctx, store)
 
 			gitFsck(t, rt, repoDir, "--full", "--strict")
-			if left := stagedTempFiles(t, repoDir); len(left) != 0 {
+			if left := gittest.StagedTempFiles(t, repoDir); len(left) != 0 {
 				t.Fatalf("temporary objects left behind: %v", left)
 			}
 			const writes = 7
@@ -336,17 +261,17 @@ func TestPutTxDurabilityModesKeepRepositoryConsistent(t *testing.T) {
 			case domain.DurabilityFull:
 				// Per write: pack, index and ref lock written out, one
 				// barrier, one pack directory sync, one full flush.
-				if counter.barriers.Load() != writes || counter.writeouts.Load() != 3*writes ||
-					counter.dirs.Load() != writes || counter.fullDirs.Load() != writes {
-					t.Fatalf("full durability: barriers=%d writeouts=%d dirs=%d full=%d", counter.barriers.Load(),
-						counter.writeouts.Load(), counter.dirs.Load(), counter.fullDirs.Load())
+				if counter.Barriers.Load() != writes || counter.Writeouts.Load() != 3*writes ||
+					counter.Dirs.Load() != writes || counter.FullDirs.Load() != writes {
+					t.Fatalf("full durability: barriers=%d writeouts=%d dirs=%d full=%d", counter.Barriers.Load(),
+						counter.Writeouts.Load(), counter.Dirs.Load(), counter.FullDirs.Load())
 				}
-				if n := len(packFilesIn(t, repoDir, "pack-*.pack")); n != writes {
+				if n := len(gittest.PackFilesIn(t, repoDir, "pack-*.pack")); n != writes {
 					t.Fatalf("expected one pack per write, have %d", n)
 				}
 			case domain.DurabilityRelaxed:
-				if counter.barriers.Load() != 0 || counter.writeouts.Load() != 0 || counter.fullDirs.Load() != 0 {
-					t.Fatalf("relaxed durability synced: barriers=%d writeouts=%d", counter.barriers.Load(), counter.writeouts.Load())
+				if counter.Barriers.Load() != 0 || counter.Writeouts.Load() != 0 || counter.FullDirs.Load() != 0 {
+					t.Fatalf("relaxed durability synced: barriers=%d writeouts=%d", counter.Barriers.Load(), counter.Writeouts.Load())
 				}
 			}
 		})
@@ -364,9 +289,9 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	counter := installSyncCounter(t, testRuntime)
-	counter.packDir = filepath.Join(repoDir, "objects", "pack")
-	counter.lockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
-	testRuntime.durability = counter.ops()
+	counter.PackDir = filepath.Join(repoDir, "objects", "pack")
+	counter.LockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
+	testRuntime.durability = syncOps(counter)
 
 	tx := domain.Transaction{TxID: "01HORDER", Timestamp: 1, Collection: "users", DocID: "o", Op: domain.TxOpPut, Snapshot: []byte(`{"o":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
@@ -376,14 +301,14 @@ func TestPutTxFullDurabilityProtocolOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	switch {
-	case counter.barriers.Load() != 1:
-		t.Fatalf("expected one barrier, got %d", counter.barriers.Load())
-	case !counter.lockAtBarrier.Load():
+	case counter.Barriers.Load() != 1:
+		t.Fatalf("expected one barrier, got %d", counter.Barriers.Load())
+	case !counter.LockAtBarrier.Load():
 		t.Fatal("the ref value was not written out before the barrier")
-	case counter.visibleAtBarrier.Load():
+	case counter.VisibleAtBarrier.Load():
 		t.Fatal("the pack was visible before the barrier")
-	case counter.fullDirs.Load() != 1 || !counter.fullDirAfterRef.Load():
-		t.Fatalf("expected one full flush after the ref moved (got %d)", counter.fullDirs.Load())
+	case counter.FullDirs.Load() != 1 || !counter.FullDirAfterRef.Load():
+		t.Fatalf("expected one full flush after the ref moved (got %d)", counter.FullDirs.Load())
 	}
 }
 
@@ -397,23 +322,23 @@ func TestPutTxOrderedDurabilityProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	counter := installSyncCounter(t, testRuntime)
-	counter.packDir = filepath.Join(repoDir, "objects", "pack")
-	counter.lockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
-	testRuntime.durability = counter.ops()
+	counter.PackDir = filepath.Join(repoDir, "objects", "pack")
+	counter.LockPath = filepath.Join(repoDir, "refs", "heads", "main.lock")
+	testRuntime.durability = syncOps(counter)
 	tx := domain.Transaction{TxID: "01HORDERED", Timestamp: 1, Collection: "users", DocID: "o", Op: domain.TxOpPut, Snapshot: []byte(`{"o":1}`)}
 	stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 	if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil {
 		t.Fatal(err)
 	}
 	switch {
-	case counter.barriers.Load() != 1 || !counter.lockAtBarrier.Load() || counter.visibleAtBarrier.Load():
-		t.Fatalf("ordered durability must keep the barrier protocol (barriers=%d)", counter.barriers.Load())
-	case counter.writeouts.Load() != 3:
-		t.Fatalf("expected pack, index and lock writeouts, got %d", counter.writeouts.Load())
-	case counter.fullDirs.Load() != 0:
+	case counter.Barriers.Load() != 1 || !counter.LockAtBarrier.Load() || counter.VisibleAtBarrier.Load():
+		t.Fatalf("ordered durability must keep the barrier protocol (barriers=%d)", counter.Barriers.Load())
+	case counter.Writeouts.Load() != 3:
+		t.Fatalf("expected pack, index and lock writeouts, got %d", counter.Writeouts.Load())
+	case counter.FullDirs.Load() != 0:
 		t.Fatal("ordered durability issued a full device flush")
-	case counter.dirs.Load() != 2:
-		t.Fatalf("expected the pack and ref directories written out, got %d", counter.dirs.Load())
+	case counter.Dirs.Load() != 2:
+		t.Fatalf("expected the pack and ref directories written out, got %d", counter.Dirs.Load())
 	}
 	gitFsck(t, testRuntime, repoDir, "--full", "--strict")
 }
@@ -477,8 +402,8 @@ func TestPutTxSignedCommitIsDurable(t *testing.T) {
 	if err != nil || !strings.Contains(string(out), "gpgsig") {
 		t.Fatalf("commit is not signed: %s (%v)", out, err)
 	}
-	if counter.externals.Load() != 1 {
-		t.Fatalf("expected the signed commit object to be flushed once, got %d", counter.externals.Load())
+	if counter.Externals.Load() != 1 {
+		t.Fatalf("expected the signed commit object to be flushed once, got %d", counter.Externals.Load())
 	}
 	gitFsck(t, rt, repoDir, "--full")
 }

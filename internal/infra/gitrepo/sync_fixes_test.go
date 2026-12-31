@@ -40,7 +40,7 @@ func syncTestState(tb testing.TB, store *Store, collection, docID string) domain
 	if err != nil {
 		tb.Fatalf("LoadHeadTx state %s/%s: %v", collection, docID, err)
 	}
-	tx, err := txv3.Decode(blob.Bytes)
+	tx, err := txv3.Decoder{}.Decode(blob.Bytes)
 	if err != nil {
 		tb.Fatalf("decode state %s/%s: %v", collection, docID, err)
 	}
@@ -231,6 +231,17 @@ func TestSyncOfACollectionNamedLikeAStreamDirectory(t *testing.T) {
 	}
 	if got := string(syncTestSnapshot(t, a, "DOC_orders", "o-1")); got != `{"total":11}` {
 		t.Fatalf("DOC_orders/o-1 after keeping ours = %s", got)
+	}
+
+	// On origin as on the clone, the two documents are two streams whose
+	// transactions link without a gap (syncTestVerifyChains fails the test
+	// otherwise, and tells a document from the collection by its level, as
+	// the sync does).
+	for _, repo := range []string{remote, a.repoPath} {
+		chains := syncTestVerifyChains(t, repo).chains
+		if len(chains["DOC_orders/o-1"]) == 0 || len(chains["DOC_orders/o-2"]) == 0 {
+			t.Fatalf("streams of %s = %v, want one chain for each document of DOC_orders", repo, chains)
+		}
 	}
 }
 
@@ -548,6 +559,47 @@ func TestSyncFlushesThroughTheRuntimeAsItsDurabilitySays(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAReplayRefusesADurabilityThatDoesNotExist checks that a sync with
+// local commits to replay, run through a store whose durability nobody can
+// read, fails with the error of the parser, as a document write through
+// that store does, and leaves main where it was. Before, the move of main
+// read the durability a second time and took one it did not know for full:
+// the same store refused a put and flushed a replay. A sync that only
+// fast-forwards asks its store for no durability, and still goes through.
+func TestAReplayRefusesADurabilityThatDoesNotExist(t *testing.T) {
+	ctx := context.Background()
+	rt := syncTestRequireGit(t)
+	_, a, b := syncTestSeededPair(t, rt, StoreOptions{Durability: domain.DurabilityRelaxed}, domain.HistoryModeAppend)
+	syncTestPut(t, b, "users", "from-b", `{"v":1}`)
+	if err := b.Push(ctx); err != nil {
+		t.Fatalf("push of the other clone: %v", err)
+	}
+	syncTestPut(t, a, "users", "from-a", `{"v":2}`)
+	main := syncTestMain(t, a.repoPath)
+
+	const text = `invalid durability "fsync-always": expected "full", "ordered" or "relaxed"`
+	careless := StoreOptions{Durability: "fsync-always"}
+	result, err := rt.NewStore(a.repoPath, careless).Sync(ctx, domain.SyncOptions{})
+	if !errors.Is(err, domain.ErrInvalidDurability) || err.Error() != text {
+		t.Fatalf("a sync that replays through a store with a durability that does not exist = %+v, %v; want %q", result, err, text)
+	}
+	if got := syncTestMain(t, a.repoPath); got != main {
+		t.Fatalf("main moved from %s to %s although the replay was refused", main, got)
+	}
+
+	// The same repository syncs through a store whose durability is one.
+	if result, err := a.Sync(ctx, domain.SyncOptions{}); err != nil || result.Replayed != 1 || !result.Pushed {
+		t.Fatalf("the sync that followed = %+v, %v; want one commit replayed and pushed", result, err)
+	}
+	// The other clone is behind now: its sync writes nothing of its own.
+	if result, err := rt.NewStore(b.repoPath, careless).Sync(ctx, domain.SyncOptions{}); err != nil || !result.FastForwarded {
+		t.Fatalf("a sync that only fast-forwards, through the same kind of store = %+v, %v; want a fast-forward", result, err)
+	}
+	if got, want := syncTestMain(t, b.repoPath), syncTestMain(t, a.repoPath); got != want {
+		t.Fatalf("main of the clone that fast-forwarded = %s, want %s", got, want)
 	}
 }
 

@@ -16,26 +16,28 @@ import (
 // Guarantees: HasHead is false, without error, when neither HEAD nor
 // refs/heads/main resolves (a repository without commits, or with an empty
 // main); HasManifest is false when db.yaml is missing. Path is left empty:
-// the status use case fills in the path it is bound to.
-// Errors: ctx.Err() itself; the handle cache's ("open git repo: repository
-// does not exist" wraps git.ErrRepositoryNotExists); "open worktree:
-// <cause>"; "read HEAD: <cause>"; ReadManifestFile's; the first problem of a
-// db.yaml that does not read, as parseManifestFields words it.
+// `status` fills in the path it was given.
+// Errors: ctx.Err() itself; the handle cache's (git.ErrRepositoryNotExists,
+// wrapped, for a path without a repository); ReadManifestFile's; the first
+// problem of a db.yaml that does not read, as parseManifestFields words it.
+// Other errors name the failed step and wrap its cause.
 // Concurrency: holds the handle of the repository for the whole call.
 // Why HEAD falls back to main: repositories created by older releases point
 // HEAD at a refs/heads/master that never exists; the ledger lives on main.
 //
-// Time: O(r + m) | Space: O(m), where r is the size of packed-refs, which
-// resolving a ref may scan, and m the size of db.yaml.
+// Time: O(p + r + m) | Space: O(m), where p is the cost of taking the
+// handle (see take), r the size of packed-refs, which resolving a
+// ref may scan, and m the size of db.yaml.
 func (s *Store) LoadStatus(ctx context.Context) (domain.RepoStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.RepoStatus{}, err
 	}
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	h, err := s.rt.take(ctx, s.repoPath)
 	if err != nil {
 		return domain.RepoStatus{}, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	_, err = repo.Worktree()
 	status := domain.RepoStatus{IsBare: errors.Is(err, git.ErrIsBareRepository)}

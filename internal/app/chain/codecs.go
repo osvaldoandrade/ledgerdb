@@ -46,25 +46,21 @@ type IDGenerator interface {
 	NewID() (string, error)
 }
 
-// Codecs are the pure codecs, the clock and the id generator that the use
-// cases make and read transactions with. A composition root builds one value
-// per process and hands it to every constructor that needs one; a use case
-// keeps only the members it calls.
+// Codecs are the pure codecs, the clock and the id generator of a process:
+// the value a composition root builds once and hands, member by member, to
+// the constructors of the use cases, each of which takes the ports it calls
+// and no other.
 //
-// Invariants: a member a use case calls is not nil, unless its constructor
-// says what nil means for it.
 // Concurrency: every member is safe for concurrent use, so one value serves
 // any number of use cases and goroutines.
-// Why one struct for every use case: the same seven values used to be listed
-// at every constructor of the roots, and the codecs of a process must agree
-// (the encoder of the writes with the decoder of the reads, one id
-// generator), so they are built once.
+// Why one struct, when no use case takes it: the codecs of a process must
+// agree (the encoder of the writes with the decoder of the reads, one id
+// generator), so a root builds them once, in one place.
 type Codecs struct {
 	Canonicalizer Canonicalizer
 	Encoder       Encoder
 	Decoder       Decoder
 	Patcher       Patcher
-	Hasher        Hasher
 	Clock         Clock
 	IDs           IDGenerator
 }

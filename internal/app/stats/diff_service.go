@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
@@ -63,12 +64,12 @@ type DiffOptions struct {
 // reachable from both refs is read once when refA's whole history is part of
 // refB's (refA is an ancestor of refB, or the same commit: the usual diff,
 // from an older ref to a newer one); see collectState.
-// Collections are sorted by name and every list by document id.
-// Deliberate compatibility, kept as it is: the limit is applied while a map
-// is walked, before the lists are sorted, so a capped list holds an
-// arbitrary subset of its kind, which may differ from run to run; and when
-// refA has a commit refB lacks (refB is the older ref, or the two diverged),
-// a commit reachable from both is read once for each side.
+// Collections are sorted by name and every list by document id; a list the
+// limit caps holds the documents of its kind with the smallest ids, the
+// same ones on every run.
+// What a caller must not rely on: when refA has a commit refB lacks (refB
+// is the older ref, or the two diverged), a commit reachable from both is
+// read once for each side.
 // Errors: ErrRefRequired, ErrInvalidLimit, then domain.ErrRepoPathRequired
 // for a blank bound path, all before the store is reached; any port's error,
 // unchanged; the context's error, checked before the records of each commit
@@ -79,7 +80,8 @@ type DiffOptions struct {
 // commits reachable from the two refs, r the number of records of the
 // commits read (each commit once, or once per side: see above), d the
 // number of documents of the two sides and t the most records of one
-// commit; plus what the port costs.
+// commit; plus what the port costs. A limit bounds what is sorted, and
+// kept, of each kind (see record).
 func (s *DiffService) Diff(ctx context.Context, refA, refB string, opts DiffOptions) (DiffResult, error) {
 	refA, refB = strings.TrimSpace(refA), strings.TrimSpace(refB)
 	if refA == "" || refB == "" {
@@ -145,8 +147,9 @@ type side struct {
 // keeping the records of each commit to fold them again would hold the
 // whole history in memory.
 //
-// Time: O(k + r) | Space: O(k + d + t), for this side, as in Diff, where r
-// counts the records of the commits read.
+// Time: O(k + r + d) | Space: O(k + d + t), with k, d and t as in Diff, for
+// this side, where r counts the records of the commits read; the d of the
+// time is the copy of base's state.
 func (s *DiffService) collectState(ctx context.Context, commit string, base side) (side, error) {
 	if commit == "" {
 		return side{state: map[docKey]TxRecord{}}, nil
@@ -222,10 +225,13 @@ func isNewer(a, b TxRecord) bool {
 // it is empty), each kind capped at limit (none when zero), and returns them
 // sorted by collection with every list sorted by document id.
 //
-// Guarantees: never nil; a list with nothing in it stays nil.
+// Guarantees: never nil; a list with nothing in it stays nil; a capped list
+// holds the documents of its kind with the smallest ids, whatever order the
+// maps are walked in (record).
 //
 // Time: O(d·log d) | Space: O(d), where d is the number of documents of the
-// two sides.
+// two sides; with a limit l, O(d + c·l·log l) and O(c·l) for the lists,
+// where c is the number of collections: record keeps l of a kind.
 func summarize(a, b map[docKey]TxRecord, filter string, limit int) []DiffCollectionSummary {
 	byName := make(map[string]*DiffCollectionSummary)
 	summary := func(name string) *DiffCollectionSummary {
@@ -265,13 +271,12 @@ func summarize(a, b map[docKey]TxRecord, filter string, limit int) []DiffCollect
 			record(&sum.Removed, &sum.RemovedAll, DiffEntry{Collection: key.collection, DocID: key.id, FromHash: ta.TxHash}, limit)
 		}
 	}
-	byID := func(x, y DiffEntry) int { return strings.Compare(x.DocID, y.DocID) }
 	out := make([]DiffCollectionSummary, 0, len(byName))
 	for _, name := range slices.Sorted(maps.Keys(byName)) {
 		sum := byName[name]
-		slices.SortFunc(sum.Added, byID)
-		slices.SortFunc(sum.Changed, byID)
-		slices.SortFunc(sum.Removed, byID)
+		slices.SortFunc(sum.Added, byDocID)
+		slices.SortFunc(sum.Changed, byDocID)
+		slices.SortFunc(sum.Removed, byDocID)
 		out = append(out, *sum)
 	}
 	return out
@@ -282,13 +287,42 @@ func isTombstone(tx TxRecord) bool {
 	return tx.Op == domain.TxOpDelete
 }
 
-// record counts one document of a kind in *total and lists it in *list
-// while the list is shorter than limit; a zero limit lists every document.
+// record counts one document of a kind in *total and keeps it in *list when
+// it is among the limit documents of the kind with the smallest ids seen so
+// far; a zero limit keeps every document.
 //
-// Time: O(1) amortized | Space: O(1) amortized.
+// Guarantees: with a limit the list is sorted by document id and never
+// longer than limit, so once every document of the kind was recorded it
+// holds the first limit of them in id order, in whatever order they came:
+// what sorting them all and cutting the list at limit gives. Without a
+// limit the list is in the order of the calls, and summarize sorts it.
+// Requires: no two entries of one list have the same document id (a kind
+// lists a document of a collection once).
+// Why not collect, sort and cut: a diff of a large repository under the
+// default limit would keep, and sort, every document that differs to print
+// fifty of each kind; a document that is not among those costs one
+// comparison here.
+//
+// Time: O(1) for a document past the limit, O(log l + l) for one that is
+// kept, where l is limit | Space: O(1) amortized.
 func record(list *[]DiffEntry, total *int, entry DiffEntry, limit int) {
 	*total++
-	if limit == 0 || len(*list) < limit {
-		*list = append(*list, entry)
+	kept := *list
+	if limit == 0 {
+		*list = append(kept, entry)
+		return
 	}
+	if len(kept) == limit && entry.DocID >= kept[limit-1].DocID {
+		return
+	}
+	at := sort.Search(len(kept), func(i int) bool { return kept[i].DocID >= entry.DocID })
+	if len(kept) < limit {
+		kept = append(kept, DiffEntry{})
+	}
+	copy(kept[at+1:], kept[at:])
+	kept[at] = entry
+	*list = kept
 }
+
+// byDocID orders two entries of one list by document id.
+func byDocID(x, y DiffEntry) int { return strings.Compare(x.DocID, y.DocID) }

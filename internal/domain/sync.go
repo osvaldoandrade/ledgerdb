@@ -67,12 +67,11 @@ type SyncOptions struct {
 	// fetched right before writing are usually one commit ahead of origin, so
 	// this saves a round trip; a rejected push falls back to the full cycle.
 	PushFirst bool
-	// HistoryMode is the history mode of the repository, which the commits a
-	// sync writes follow: an "ours" resolution names the remote head as its
-	// parent and a file of its own only in the append mode, and a conflict
-	// error explains the amend mode. Any value but HistoryModeAmend is
-	// append. The composition root sets it from the same setting it builds
-	// the document writes with.
+	// HistoryMode is read by no production code: the commits a sync writes
+	// follow the history mode of the service that runs it
+	// (remote.NewService), whatever this field says, and no composition root
+	// sets it. Only tests set it: the Sync helper of the gitrepo tests
+	// (sync_usecase_test.go) builds its service with it.
 	HistoryMode HistoryMode
 }
 

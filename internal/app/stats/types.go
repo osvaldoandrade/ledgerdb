@@ -80,8 +80,8 @@ type DiffEntry struct {
 // Invariants: AddedTotal, ChangedAll and RemovedAll count every document of
 // their kind. Added, Changed and Removed list at most DiffOptions.Limit
 // documents each (all of them for a zero limit), sorted by DocID, and are
-// nil when empty. Which documents a capped list holds is not determined
-// (see DiffService.Diff).
+// nil when empty. A capped list holds the documents of its kind with the
+// smallest ids.
 type DiffCollectionSummary struct {
 	Collection string
 	Added      []DiffEntry

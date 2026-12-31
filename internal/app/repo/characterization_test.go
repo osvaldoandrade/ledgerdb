@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // charAbs is the absolute form a driver makes of a path before it binds the
@@ -68,7 +69,7 @@ func TestCharInitWritesTheDefaultManifest(t *testing.T) {
 	store := &fakeRepoStore{}
 	target := filepath.Join(t.TempDir(), "ledger-repo")
 
-	if err := NewInitService(charAbs(t, target), InitPorts{Store: store, Clock: fakeClock{now: local}}).Init(context.Background(), InitOptions{}); err != nil {
+	if err := NewInitService(charAbs(t, target), InitPorts{Store: store, Clock: fakes.Clock{At: local}}).Init(context.Background(), InitOptions{}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	want := domain.Manifest{
@@ -134,7 +135,7 @@ func TestCharInitOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeRepoStore{}
 			target := filepath.Join(t.TempDir(), "ledger-repo")
-			if err := NewInitService(target, InitPorts{Store: store, Clock: fakeClock{now: now}}).Init(context.Background(), tc.opts); err != nil {
+			if err := NewInitService(target, InitPorts{Store: store, Clock: fakes.Clock{At: now}}).Init(context.Background(), tc.opts); err != nil {
 				t.Fatalf("Init: %v", err)
 			}
 			if !reflect.DeepEqual(store.manifest, tc.want) {
@@ -171,7 +172,7 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := NewInitService(t.TempDir(), InitPorts{Store: tc.store, Clock: fakeClock{now: time.Unix(0, 0)}}).Init(context.Background(), opts)
+			err := NewInitService(t.TempDir(), InitPorts{Store: tc.store, Clock: fakes.Clock{At: time.Unix(0, 0)}}).Init(context.Background(), opts)
 			if err != boom {
 				t.Fatalf("error %v, want the store's error", err)
 			}
@@ -182,7 +183,7 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 	}
 
 	store := &fakeRepoStore{}
-	if err := NewInitService(" \t", InitPorts{Store: store, Clock: fakeClock{}}).Init(context.Background(), opts); err != domain.ErrRepoPathRequired || len(store.calls) != 0 {
+	if err := NewInitService(" \t", InitPorts{Store: store, Clock: fakes.Clock{}}).Init(context.Background(), opts); err != domain.ErrRepoPathRequired || len(store.calls) != 0 {
 		t.Fatalf("blank path: error %v, calls %v", err, store.calls)
 	}
 }
@@ -194,9 +195,10 @@ func TestCharInitStopsAtTheFirstStoreError(t *testing.T) {
 // working directory); and which URLs have no usable last component.
 //
 // Two results look like bugs and are pinned as they are: a URL ending in
-// "/.." (or "/.") clones into the parent (or current) directory, and a URL
-// with two trailing slashes is rejected with the whole URL quoted as an
-// "invalid clone dir".
+// "/.." (or "/.") names the parent (or current) directory, which the git
+// adapter's cloner then refuses because it exists, and a URL with two
+// trailing slashes is rejected with the whole URL quoted as an "invalid
+// clone dir".
 func TestCharCloneDefaultDirectory(t *testing.T) {
 	cases := []struct {
 		url     string
@@ -277,45 +279,6 @@ func TestCharCloneArguments(t *testing.T) {
 	boom := errors.New("authentication required")
 	if err := NewCloneService(&fakeCloner{err: boom}).Clone(ctx, "https://example.com/org/repo.git", target); err != boom {
 		t.Fatalf("error %v, want the cloner's error", err)
-	}
-}
-
-// TestCharStatusResult pins that Status returns the store's status unchanged
-// except for Path, which is always the path the service is bound to (the
-// absolute path a driver makes of the one asked about), and that a store
-// error comes back as it is with a zero status.
-func TestCharStatusResult(t *testing.T) {
-	created := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
-	stored := domain.RepoStatus{
-		Path:        "/somewhere/else",
-		IsBare:      true,
-		HasHead:     true,
-		HeadHash:    "0123456789abcdef0123456789abcdef01234567",
-		HasManifest: true,
-		Manifest:    domain.Manifest{Version: 2, Name: "shop", CreatedAt: created, StreamLayout: domain.StreamLayoutFlat, HistoryMode: domain.HistoryModeAmend, AppliedMigrations: []string{"0001_init"}},
-	}
-	target := charAbs(t, t.TempDir())
-	store := &fakeStatusStore{status: stored}
-
-	got, err := NewStatusService(target, store).Status(context.Background())
-	if err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-	want := stored
-	want.Path = target
-	if !reflect.DeepEqual(got, want) || store.calls != 1 {
-		t.Fatalf("status\n got %+v\nwant %+v\n(store asked %d times)", got, want, store.calls)
-	}
-
-	boom := errors.New("not a git repository")
-	got, err = NewStatusService(target, &fakeStatusStore{status: stored, err: boom}).Status(context.Background())
-	if err != boom || !reflect.DeepEqual(got, domain.RepoStatus{}) {
-		t.Fatalf("store error: status %+v, err %v", got, err)
-	}
-
-	got, err = NewStatusService("", store).Status(context.Background())
-	if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(got, domain.RepoStatus{}) {
-		t.Fatalf("blank path: status %+v, err %v", got, err)
 	}
 }
 

@@ -10,10 +10,9 @@ import (
 // The read of local main from the files of a git directory, without
 // opening the repository, and its two fronts: ReadMainHead, which first
 // asks that the path hold a repository, and Store.MainHead, which does not.
-// They differ only outside a repository, and each keeps the answer it
-// always gave there: the callers of the first (serve around every request,
-// the due policy of maintenance) report a path that is no repository; those
-// of the second (a sync, a truncate) leave that to the call that opens the
+// They differ only outside a repository: the caller of the first (serve,
+// around every request) reports a path that is no repository; those of the
+// second (a sync, a truncate) leave that to the call that opens the
 // repository next.
 
 // readMain returns local main of the git directory gitDir, or the zero hash
@@ -24,7 +23,7 @@ import (
 // torn main is the zero hash here, and Inspector.Inspect is what reports
 // it.
 // Errors: those of objstore.ReadRef (an unreadable, symbolic or invalid
-// ref, "ref refs/heads/main holds an invalid value" among them).
+// ref).
 // Concurrency: no lock and no handle, so it never waits for an operation: a
 // ref is replaced atomically, so the value is one main had.
 //
@@ -45,8 +44,8 @@ func readMain(gitDir string) (plumbing.Hash, error) {
 // Why it formats the hash itself, where MainHead calls hashString: serve
 // calls it around every request, and here the formatting is inlined.
 //
-// Time: O(1) | Space: O(1), plus a scan of packed-refs when main is not a
-// loose ref.
+// Time: O(l + p) | Space: O(l), where l is len(repoPath), for the three
+// stats of requireGitDir, and p is as in readMain.
 func ReadMainHead(repoPath string) (string, error) {
 	gitDir, err := requireGitDir(repoPath)
 	if err != nil {
@@ -70,7 +69,7 @@ func ReadMainHead(repoPath string) (string, error) {
 // Guarantees: a path that holds no repository has no main, so the answer
 // there is "" and no error: saying what is wrong with the path is left to
 // the call that opens the repository next (the listing of the streams, for
-// a truncate), which says it as it always did.
+// a truncate).
 // Errors: those of readMain.
 // Concurrency: as readMain.
 //

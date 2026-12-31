@@ -2,13 +2,6 @@ package maintenance
 
 import "github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 
-// GCOptions configures GCService.GC.
-type GCOptions struct {
-	// Prune is the expiry git gc gives unreachable objects: a git date such
-	// as "now" or "2.weeks.ago". Blank keeps git's default (two weeks).
-	Prune string
-}
-
 // SnapshotOptions configures SnapshotService.Snapshot.
 type SnapshotOptions struct {
 	// Threshold is how many transactions a read may replay before its stream
@@ -20,6 +13,22 @@ type SnapshotOptions struct {
 	Max int
 	// DryRun counts the snapshots as Planned instead of writing them.
 	DryRun bool
+}
+
+// Validate checks the options a driver took from its user: the one rule of
+// a snapshot run's options, which Snapshot applies first and a driver that
+// has work of its own before the run (the CLI's fetch) applies before it.
+//
+// Errors, in this order: ErrInvalidThreshold, itself, for a Threshold below
+// one; ErrInvalidMax, itself, for a negative Max.
+func (o SnapshotOptions) Validate() error {
+	switch {
+	case o.Threshold <= 0:
+		return ErrInvalidThreshold
+	case o.Max < 0:
+		return ErrInvalidMax
+	}
+	return nil
 }
 
 // SnapshotResult counts what SnapshotService.Snapshot did. Every processed

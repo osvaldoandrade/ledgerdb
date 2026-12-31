@@ -24,8 +24,12 @@
 //     library without its I/O packages: it does I/O through its ports.
 //   - Neither the domain nor a use case names a standard function that does
 //     I/O from a package that is otherwise pure: no filepath.Abs, Glob, Walk
-//     or WalkDir (a repository path is resolved by the driver, once), and no
-//     time.Now, Since or Until (the clock is a port).
+//     or WalkDir (a repository path is resolved by the driver, once), no
+//     time.Now, Since or Until (the clock is a port), and no time.Sleep,
+//     After, AfterFunc, Tick, NewTimer or NewTicker, nor an import of
+//     math/rand (waiting and jitter are a port, chain.Sleeper). The one
+//     file that holds the timer of that port is allowed by name, with the
+//     reason.
 //   - An adapter imports neither the CLI nor a composition root.
 //   - The CLI imports the domain, the use cases, internal/buildinfo (the
 //     only leaf it may import), and cobra and pflag among the modules; it

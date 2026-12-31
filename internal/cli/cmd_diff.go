@@ -2,7 +2,6 @@ package cli
 
 import (
 	"cmp"
-	"context"
 	"fmt"
 
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
@@ -10,25 +9,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Differ is what `diff` calls on its use case, which is bound to the
-// repository of the invocation. statsapp.DiffService implements it.
-type Differ interface {
-	// Diff compares the documents of the refs refA and refB.
-	Diff(ctx context.Context, refA, refB string, opts statsapp.DiffOptions) (statsapp.DiffResult, error)
-}
-
 // newDiffCmd builds `diff`, which compares the documents of two refs
 // (statsapp.DiffService.Diff) and prints, per collection, what was added,
 // changed and removed (writeDiffResult).
 //
 // Errors: statsapp.ErrRefRequired for a blank ref and
-// statsapp.ErrInvalidLimit for a negative --limit, exit 2; a ref that does
-// not resolve, exit 1; the other errors of the diff, exit 1.
+// statsapp.ErrInvalidLimit for a negative --limit; the other errors of the
+// diff, that of a ref that does not resolve among them.
 // Concurrency: see RootOptions.
 // Why the flags write into statsapp.DiffOptions: they are its fields.
 //
-// Time: O(c + e) | Space: O(c + e) for the command, where c is the number of
-// collections and e the number of documents listed, plus the diff.
+// Time: O(1) | Space: O(1) to build. RunE: O(c + e) | O(c + e), where c is
+// the number of collections and e the number of documents listed, plus the
+// diff.
 func newDiffCmd(opts *RootOptions) *cobra.Command {
 	var f statsapp.DiffOptions
 	cmd := &cobra.Command{
@@ -45,7 +38,7 @@ listed per category and collection.`,
 			if err != nil {
 				return err
 			}
-			return writeDiffResult(cmd, result, opts.JSONOutput)
+			return writeDiffResult(cmd, result, opts)
 		},
 	}
 	cmd.Flags().StringVar(&f.Collection, "collection", "", "Limit results to one collection")
@@ -88,7 +81,7 @@ type diffOutput struct {
 }
 
 // writeDiffResult prints a diff on the stdout of cmd: diffOutput with
-// asJSON, else the two commits abbreviated (the ref when a side is empty), a
+// --json, else the two commits abbreviated (the ref when a side is empty), a
 // table of the counts of the collections that changed, "(no changes)"
 // without any, and then, per collection, the documents listed of each kind.
 //
@@ -99,9 +92,9 @@ type diffOutput struct {
 //
 // Time: O(c + e) | Space: O(c + e), where c is the number of collections and
 // e the number of documents listed.
-func writeDiffResult(cmd *cobra.Command, result statsapp.DiffResult, asJSON bool) error {
+func writeDiffResult(cmd *cobra.Command, result statsapp.DiffResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		collections := make([]diffCollectionOutput, len(result.Collections))
 		for i, col := range result.Collections {
 			collections[i] = diffCollectionOutput{
@@ -117,7 +110,7 @@ func writeDiffResult(cmd *cobra.Command, result statsapp.DiffResult, asJSON bool
 		return writeJSON(out, diffOutput{RefA: result.RefA, RefB: result.RefB, HashA: result.HashA, HashB: result.HashB, Limit: result.Limit, Collections: collections})
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.printf("%s %s..%s\n", w.ui.key("Diff"), cmp.Or(domain.ShortHash(result.HashA), result.RefA), cmp.Or(domain.ShortHash(result.HashB), result.RefB))
 	changed := make([]statsapp.DiffCollectionSummary, 0, len(result.Collections))
 	for _, col := range result.Collections {

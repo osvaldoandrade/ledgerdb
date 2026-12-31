@@ -7,20 +7,21 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/memstore"
 )
 
-// countedStore is a memStore that also counts the transactions LoadHeadTx
-// and LoadStreamTxs hand out; the memStore counts those its walk hands out
-// (walkVisits) and its full loads (fullLoads).
+// countedStore is a memstore.Store that also counts the transactions
+// LoadHeadTx and LoadStreamTxs hand out; the memstore.Store counts those its
+// walk hands out (WalkVisits) and its full loads (FullLoads).
 type countedStore struct {
-	*memStore
+	*memstore.Store
 	entries int // transactions LoadHeadTx returned: a state entry, or the head of a stream
 	loaded  int // transactions LoadStreamTxs returned
 }
 
 // LoadHeadTx counts the transaction it returns.
 func (c *countedStore) LoadHeadTx(ctx context.Context, streamPath string) (chain.TxBlob, error) {
-	blob, err := c.memStore.LoadHeadTx(ctx, streamPath)
+	blob, err := c.Store.LoadHeadTx(ctx, streamPath)
 	if err == nil {
 		c.entries++
 	}
@@ -29,7 +30,7 @@ func (c *countedStore) LoadHeadTx(ctx context.Context, streamPath string) (chain
 
 // LoadStreamTxs counts the transactions it returns.
 func (c *countedStore) LoadStreamTxs(ctx context.Context, streamPath string) ([]chain.TxBlob, error) {
-	blobs, err := c.memStore.LoadStreamTxs(ctx, streamPath)
+	blobs, err := c.Store.LoadStreamTxs(ctx, streamPath)
 	c.loaded += len(blobs)
 	return blobs, err
 }
@@ -58,7 +59,7 @@ type blobReads struct {
 func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 	ctx := context.Background()
 	const before, after = 400, 5
-	codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Hasher: realHasher, Clock: &tickClock{}, IDs: &seqIDs{}}
+	codecs := chain.Codecs{Canonicalizer: realCanon, Encoder: realEncoder, Decoder: realDecoder, Patcher: realPatcher, Clock: newTickClock(), IDs: newSeqIDs()}
 	layout, mode := domain.StreamLayoutSharded, domain.HistoryModeAppend
 
 	// seed writes the stream, and the state entry when asked, and returns
@@ -66,26 +67,25 @@ func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 	// the reverts name, and the cursor a first page of three ends with.
 	seed := func(t *testing.T, state bool) (*countedStore, LogEntry, string) {
 		t.Helper()
-		store := &countedStore{memStore: newMemStore()}
-		w := seedLongStream(t, store.memStore, "doc", before, after)
+		store := &countedStore{Store: memstore.New()}
+		w := seedLongStream(t, store.Store, "doc", before, after)
 		if state {
 			doc := fmt.Sprintf(`{"n":%d,"snap":true}`, before+after)
 			entry, err := realEncoder.Encode(domain.Transaction{
-				TxID: "01STATE", Timestamp: w.ts, Collection: "users", DocID: "doc", Op: domain.TxOpMerge, Snapshot: []byte(doc),
+				TxID: "01STATE", Timestamp: w.TS, Collection: "users", DocID: "doc", Op: domain.TxOpMerge, Snapshot: []byte(doc),
 			})
 			if err != nil {
 				t.Fatalf("encode the state entry: %v", err)
 			}
-			store.put(domain.StatePath(layout, "users", "doc"), domain.TxCompactFile, entry)
+			store.Put(domain.StatePath(layout, "users", "doc"), domain.TxCompactFile, entry)
 		}
-		page, err := newLog(store.memStore).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3})
+		page, err := newLog(store.Store).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3})
 		if err != nil || len(page.Entries) != 3 || page.NextCursor == "" {
 			t.Fatalf("first page of the seed: %+v, %v", page, err)
 		}
-		store.walkVisits, store.fullLoads = 0, 0
+		store.WalkVisits, store.FullLoads = 0, 0
 		return store, page.Entries[2], page.NextCursor
 	}
-	ports := func(store *countedStore) Ports { return Ports{Read: store, Write: store} }
 
 	cases := []struct {
 		name string
@@ -95,37 +95,37 @@ func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 	}{
 		{name: "get", stream: blobReads{walked: 6}, state: blobReads{entries: 1},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewGetService("repo", ports(store), codecs, layout).Get(ctx, "users", "doc")
+				_, err := NewGetService("repo", getPorts(store, codecs), layout).Get(ctx, "users", "doc")
 				return err
 			}},
 		{name: "put", stream: blobReads{}, state: blobReads{},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewPutService("repo", ports(store), codecs, layout, mode, Options{}).Put(ctx, "users", "doc", []byte(`{"n":-1}`))
+				_, err := NewPutService("repo", putPorts(store, codecs), layout, mode, Options{}).Put(ctx, "users", "doc", []byte(`{"n":-1}`))
 				return err
 			}},
 		{name: "patch", stream: blobReads{walked: 6}, state: blobReads{entries: 1},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewPatchService("repo", ports(store), codecs, layout, mode, Options{}).Patch(ctx, "users", "doc", []byte(`[{"op":"replace","path":"/n","value":-1}]`))
+				_, err := NewPatchService("repo", patchPorts(store, store, codecs), layout, mode, Options{}).Patch(ctx, "users", "doc", []byte(`[{"op":"replace","path":"/n","value":-1}]`))
 				return err
 			}},
 		{name: "delete", stream: blobReads{entries: 1}, state: blobReads{entries: 1},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				_, err := NewDeleteService("repo", ports(store), codecs, layout, mode).Delete(ctx, "users", "doc")
+				_, err := NewDeleteService("repo", deletePorts(store, store, codecs), layout, mode).Delete(ctx, "users", "doc")
 				return err
 			}},
 		{name: "revert by tx hash", stream: blobReads{walked: 6}, state: blobReads{walked: 6},
 			run: func(store *countedStore, third LogEntry, _ string) error {
-				_, err := NewRevertService("repo", ports(store), codecs, layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxHash: third.TxHash})
+				_, err := NewRevertService("repo", RevertPorts(patchPorts(store, store, codecs)), layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxHash: third.TxHash})
 				return err
 			}},
 		{name: "revert by tx id", stream: blobReads{walked: 6}, state: blobReads{walked: 6},
 			run: func(store *countedStore, third LogEntry, _ string) error {
-				_, err := NewRevertService("repo", ports(store), codecs, layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxID: third.TxID})
+				_, err := NewRevertService("repo", RevertPorts(patchPorts(store, store, codecs)), layout, mode, Options{}).Revert(ctx, "users", "doc", RevertOptions{TxID: third.TxID})
 				return err
 			}},
 		{name: "first log page", stream: blobReads{walked: 3}, state: blobReads{walked: 3},
 			run: func(store *countedStore, _ LogEntry, _ string) error {
-				page, err := NewLogService("repo", ports(store), codecs, layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3})
+				page, err := NewLogService("repo", logPorts(store, codecs), layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3})
 				if err == nil && len(page.Entries) != 3 {
 					err = fmt.Errorf("a page of %d entries", len(page.Entries))
 				}
@@ -133,7 +133,7 @@ func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 			}},
 		{name: "resumed log page", stream: blobReads{walked: 4}, state: blobReads{walked: 4},
 			run: func(store *countedStore, _ LogEntry, cursor string) error {
-				page, err := NewLogService("repo", ports(store), codecs, layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3, Cursor: cursor})
+				page, err := NewLogService("repo", logPorts(store, codecs), layout).LogPaginated(ctx, "users", "doc", LogOptions{Limit: 3, Cursor: cursor})
 				if err == nil && len(page.Entries) != 3 {
 					err = fmt.Errorf("a page of %d entries", len(page.Entries))
 				}
@@ -151,8 +151,8 @@ func TestUseCasesReadOnlyWhatTheyNeed(t *testing.T) {
 				t.Errorf("%s, %s: %v", tc.name, where, err)
 				continue
 			}
-			got := blobReads{walked: store.walkVisits, entries: store.entries, loaded: store.loaded}
-			t.Logf("%-18s %-20s walked %d, entries %d, loaded %d (full loads %d)", tc.name, where, got.walked, got.entries, got.loaded, store.fullLoads)
+			got := blobReads{walked: store.WalkVisits, entries: store.entries, loaded: store.loaded}
+			t.Logf("%-18s %-20s walked %d, entries %d, loaded %d (full loads %d)", tc.name, where, got.walked, got.entries, got.loaded, store.FullLoads)
 			if got != want {
 				t.Errorf("%s, %s: read %+v, want %+v (of %d transactions in the stream)", tc.name, where, got, want, before+after+2)
 			}

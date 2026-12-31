@@ -115,6 +115,15 @@ type errorClass struct {
 // for the same reason: index specs that do not parse, a repository that
 // already exists, a metrics address that is not loopback.
 //
+// The first class is the write that is committed although it failed: its
+// last flush to the device did not succeed. It reports as a fault, exit 1
+// and kind internal, as it did before it had a class, and is never
+// retryable: running the command again would apply the write a second
+// time. Its details say that it is committed, and carry the commit and the
+// transaction id when the error brings them (committedDetails). It is
+// listed first so that whatever the flush failed with, no other class
+// reports the write as something a second run can settle.
+//
 // Invariants: never written.
 // Why only sentinels: the adapters wrap their failures so that errors.Is
 // matches a domain error (a lost compare-and-swap on a ref matches
@@ -124,10 +133,13 @@ type errorClass struct {
 // address is known when the program is linked, so the linker writes the
 // whole table into the binary and nothing runs for it at start-up. Values
 // would be copied by an init function that reads the sentinels of a dozen
-// packages on every run, failing or not, which raised the peak memory of
+// packages on every run, failing or not, which raises the peak memory of
 // one-shot commands. The values are read when an error is classified, after
 // every package has initialized its sentinels.
 var errorClasses = []errorClass{
+	{code: ExitInternal, kind: KindInternal, details: committedDetails, sentinels: []*error{
+		&domain.ErrDurabilityUnknown,
+	}},
 	{code: ExitNotFound, kind: KindNotFound, sentinels: []*error{
 		&domain.ErrDocNotFound,
 		&docapp.ErrDocDeleted,
@@ -182,8 +194,8 @@ var errorClasses = []errorClass{
 		&migrateapp.ErrInvalidMigrationName,
 		&migrateapp.ErrTargetNotFound,
 		&migrateapp.ErrAppliedMissing,
-		&ErrScaffoldFileExists,
-		&ErrInvalidScaffoldName,
+		&collectionapp.ErrScaffoldFileExists,
+		&collectionapp.ErrInvalidScaffoldName,
 		&drapp.ErrInvalidBackup,
 		&truncateapp.ErrTruncateThresholdRequired,
 		&truncateapp.ErrTruncateConfirmation,
@@ -216,10 +228,8 @@ var errorClasses = []errorClass{
 }
 
 // NormalizeError returns how the CLI reports err: the ExitError err is or
-// wraps (with a Code of 0 read as ExitInternal), else the class of the first
-// sentinel of errorClasses that err matches, else a validation error for an
-// invocation mistake (isUsageError), else an internal error. The zero
-// ExitError, with Code 0, stands for a nil err.
+// wraps (with a Code of 0 read as ExitInternal), else the class classify
+// gives it. The zero ExitError, with Code 0, stands for a nil err.
 //
 // An error of a write that is committed while the sync after it failed (a
 // *remoteapp.UnpublishedError) keeps the exit code and the kind of the
@@ -232,7 +242,7 @@ var errorClasses = []errorClass{
 // Concurrency: pure; safe from any goroutine.
 //
 // Time: O(s·w) | Space: O(1), plus the details of a sync conflict, where s is
-// the number of sentinels of the table and w the depth of err's wrapping,
+// the number of sentinels of errorClasses and w the depth of err's wrapping,
 // which each errors.Is walks.
 func NormalizeError(err error) ExitError {
 	if err == nil {
@@ -262,7 +272,9 @@ func NormalizeError(err error) ExitError {
 // the error for its flags sets it on the result.
 // Concurrency: pure; safe from any goroutine.
 //
-// Time: O(s·w) | Space: O(1), as NormalizeError.
+// Time: O(s·w) | Space: O(1), plus the details of a sync conflict, where s
+// is the number of sentinels of errorClasses and w the depth of err's
+// wrapping, which each errors.Is walks.
 func classify(err error) ExitError {
 	for _, class := range errorClasses {
 		for _, sentinel := range class.sentinels {
@@ -297,9 +309,9 @@ func validationError(err error) ExitError {
 	return ExitError{Code: ExitInvalid, Kind: KindValidation, Err: err}
 }
 
-// ExitCode returns the exit code the CLI ends with for err, 0 for nil. No
-// command calls it: it is exported for the tests, which pin it
-// (TestExitCode) and read the code of an error through it.
+// ExitCode returns the exit code the CLI ends with for err, 0 for nil. Only
+// tests call it: TestExitCode pins it, and they read the code of an error
+// through it.
 //
 // Concurrency: pure; safe from any goroutine.
 //
@@ -311,15 +323,17 @@ func ExitCode(err error) int {
 // writeCLIError writes exitErr to w the way the CLI reports a failure: with
 // asJSON one indented JSON object {"code", "kind", "message", "retryable",
 // "details"} (details only when set), else the line "Error (<kind>):
-// <message>", whose prefix is red on a terminal. A Code of 0 writes nothing.
+// <message>", whose prefix is red on a terminal, in the environment env
+// reads (colorEnabled). A Code of 0 writes nothing.
 //
+// Requires: env is not nil unless asJSON is set.
 // Guarantees: one write to w.
 // Errors: the writer's; encoding/json's for details it cannot encode.
 //
 // Time: O(m + d) | Space: O(m + d), plus a stat system call for a text line
 // to a file, where m is the length of the message and d the size of the
 // details.
-func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
+func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool, env func(string) string) error {
 	if exitErr.Code == 0 {
 		return nil
 	}
@@ -343,7 +357,7 @@ func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 	if exitErr.Kind != "" {
 		prefix += " (" + string(exitErr.Kind) + ")"
 	}
-	_, err := io.WriteString(w, newRenderer(w, false).err(prefix)+": "+message+"\n")
+	_, err := io.WriteString(w, newRenderer(w, false, env).err(prefix)+": "+message+"\n")
 	return err
 }
 
@@ -409,8 +423,9 @@ func syncConflictDetails(err error) any {
 }
 
 // unpublishedDetailsOutput is the "details" of the error JSON of a write
-// that is committed locally while the sync after it failed: that it is
-// committed, the commit, the id of its transaction, and, when the sync
+// that is committed locally although its command failed: the sync after it
+// failed, or its own last flush to the device did. It says that the write
+// is committed, the commit, the id of its transaction, and, when the sync
 // stopped on a conflict, the fields of that conflict as the error of `sync`
 // reports them.
 type unpublishedDetailsOutput struct {
@@ -418,6 +433,23 @@ type unpublishedDetailsOutput struct {
 	Commit    string `json:"commit,omitempty"`
 	TxID      string `json:"tx_id,omitempty"`
 	*syncConflictDetailsOutput
+}
+
+// committedDetails returns the "details" of err, the error of a write that
+// is committed while its last flush to the device failed
+// (domain.ErrDurabilityUnknown): {"committed": true}, with "commit" and
+// "tx_id" when the error carries the result of the write (*committedError:
+// the write of one document), in the fields a write that is committed and
+// not published reports them in (unpublishedDetailsOutput).
+//
+// Time: O(w) | Space: O(1), where w is the depth of err's wrapping.
+func committedDetails(err error) any {
+	out := unpublishedDetailsOutput{Committed: true}
+	var committed *committedError
+	if errors.As(err, &committed) {
+		out.Commit, out.TxID = committed.result.CommitHash, committed.result.TxID
+	}
+	return out
 }
 
 // unpublishedDetails returns the "details" of err, the error of a write

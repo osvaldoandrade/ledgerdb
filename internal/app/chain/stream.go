@@ -111,8 +111,12 @@ type StreamLister interface {
 // StreamReader reads the transaction files of one stream of its repository.
 type StreamReader interface {
 	// LoadStreamHead returns the content hash of the transaction the stream's
-	// HEAD names, or "" when the stream has no HEAD.
-	LoadStreamHead(ctx context.Context, streamPath string) (string, error)
+	// HEAD names, or "" when the stream has no HEAD, and the timestamp of
+	// that transaction when the name of its file tells it: an append-mode
+	// transaction file is named after its timestamp, so the store answers
+	// without reading more. at is 0 when the name tells none (the one file
+	// of an amend-mode stream, no HEAD).
+	LoadStreamHead(ctx context.Context, streamPath string) (hash string, at int64, err error)
 	// LoadStreamTxs returns every transaction file of the stream in the
 	// store's order (callers link them by content hash, not by order);
 	// domain.ErrDocNotFound when the stream does not exist.
@@ -141,67 +145,9 @@ type StreamWalker interface {
 	WalkStreamTxs(ctx context.Context, streamPath string, opts WalkOptions, fn func(blob TxBlob) (stop bool, err error)) error
 }
 
-// StreamStore is what Load reads a stream through (see NewStreamSource):
-// the head, every file, and the newest-first walk that spares the files a
-// chain does not need.
+// StreamStore is what Load reads a stream through: the head, every file,
+// and the newest-first walk that spares the files a chain does not need.
 type StreamStore interface {
 	StreamReader
 	StreamWalker
-}
-
-// NewStreamSource adapts store to Source for the stream at streamPath of the
-// repository store is bound to: Walk walks the stream, Head and All read it.
-//
-// Concurrency: the source keeps only its arguments, so it is as safe for
-// concurrent use as store.
-//
-// Time: O(1) | Space: O(1).
-func NewStreamSource(store StreamStore, streamPath string) Source {
-	return streamSource{store: store, streamPath: streamPath}
-}
-
-// streamSource is the Source of the stream at streamPath of a store.
-type streamSource struct {
-	store      StreamStore
-	streamPath string
-}
-
-// Walk visits the stream's blobs newest first from the transaction its HEAD
-// names, until visit asks to stop.
-//
-// Errors: the walker's and visit's, as they are (domain.ErrDocNotFound for a
-// stream without HEAD).
-//
-// Time: O(b) | Space: O(1), plus what the store reads, where b is the bytes
-// of the blobs visited.
-func (s streamSource) Walk(ctx context.Context, visit func(path string, data []byte) (bool, error)) error {
-	return s.store.WalkStreamTxs(ctx, s.streamPath, WalkOptions{}, func(blob TxBlob) (bool, error) {
-		return visit(blob.Path, blob.Bytes)
-	})
-}
-
-// Head returns the content hash of the transaction the stream's HEAD names,
-// "" when there is none, or the store's error as it is.
-//
-// Time: O(1) | Space: O(1), plus what the store reads.
-func (s streamSource) Head(ctx context.Context) (string, error) {
-	return s.store.LoadStreamHead(ctx, s.streamPath)
-}
-
-// All visits every transaction of the stream in the store's order, and stops
-// at the first error, visit's or the store's, which it returns as it is.
-//
-// Time: O(b) | Space: O(b), where b is the bytes of the stream's
-// transactions, which the store loads at once.
-func (s streamSource) All(ctx context.Context, visit func(path string, data []byte) error) error {
-	blobs, err := s.store.LoadStreamTxs(ctx, s.streamPath)
-	if err != nil {
-		return err
-	}
-	for _, blob := range blobs {
-		if err := visit(blob.Path, blob.Bytes); err != nil {
-			return err
-		}
-	}
-	return nil
 }

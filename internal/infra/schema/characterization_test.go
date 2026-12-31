@@ -19,6 +19,7 @@ import (
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // Characterization tests of JSON Schema validation: the validator behind
@@ -211,8 +212,8 @@ func TestCharDocumentValidationResults(t *testing.T) {
 // and the parser's message. But only the first value is read: anything
 // after it, even a second document that breaks the schema, is ignored and
 // the input is accepted. The document services only pass canonical JSON,
-// so this is not reachable through them; it is pinned because the validator
-// is exported and other callers could rely on it either way.
+// so this is not reachable through them, and no other production code calls
+// the validator: this test is what pins it.
 func TestCharDocumentsThatAreNotOneJSONValue(t *testing.T) {
 	validator := NewDocumentValidator(charEnforcing(charRichSchema), testCache)
 	for _, tc := range []struct {
@@ -617,7 +618,7 @@ func TestCharConcurrentValidationsAgree(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the validating goroutines", &wg)
 	close(errs)
 	for err := range errs {
 		t.Error(err)

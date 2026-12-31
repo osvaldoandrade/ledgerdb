@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
@@ -49,17 +51,26 @@ const maxFsckOutput = 8 << 10
 // its path (the path the driver resolved). A maintainer serves one run:
 // every composition root makes one for each `maintenance run`.
 // Concurrency: a Maintainer never changes after NewMaintainer, but for
-// start, which its first git command fills, once (sync.Once), and its
-// methods may be called from any goroutine. As the port requires, every
-// method but LockExclusive, ReadRecord and WriteRecord runs while its
-// caller holds the lock LockExclusive returned: repack and prune delete
-// files that concurrent writers and readers could still use.
+// start, which its first git command fills, once (sync.Once), and held,
+// which LockExclusive and Unlock set (atomic), and its
+// methods may be called from any goroutine. As the port requires, the
+// methods of the steps of a run (PackRefs, ExpireReflogs, Repack,
+// RemoveOrphanPacks, PruneLoose, CheckConnectivity) run while their caller
+// holds the lock LockExclusive returned: repack and prune delete files
+// that concurrent writers and readers could still use. ReadRecord,
+// WriteRecord and ObjectStats need no lock: the record is replaced whole,
+// and the count only reads (serve asks it between requests, without the
+// lock, whether maintenance is due).
 type Maintainer struct {
-	// rt holds the handles LockExclusive takes, the git version Repack
-	// reads and the hooks the deletions honor.
+	// rt holds the handle LockExclusive closes the pack files of, the git
+	// version Repack reads and the hooks the deletions honor.
 	rt *Runtime
 	// repoPath is the repository every method works on.
 	repoPath string
+	// held is the lock file of the repository while the lock LockExclusive
+	// returned is held, nil otherwise: every git of the maintainer inherits
+	// it (gitexec.Call.Lock).
+	held atomic.Pointer[os.File]
 	// start is how the git commands of this maintainer are started: what
 	// does not change during a run and costs system calls to find, asked
 	// once, by the first command, for the four or five a run makes.
@@ -68,8 +79,8 @@ type Maintainer struct {
 		// found is the git binary as PATH gives it and the ceiling that
 		// keeps git's discovery in repoPath (gitexec.Found).
 		found gitexec.Found
-		// options make git take the repository for what it took it for
-		// when maintenance named the git directory (asNamedGitDir).
+		// options make git take the repository for what a git handed the
+		// git directory by name takes it for (asNamedGitDir).
 		options []string
 	}
 }
@@ -77,55 +88,70 @@ type Maintainer struct {
 // NewMaintainer returns the git maintenance adapter of rt for the
 // repository at repoPath, which shares the handle of the stores of rt bound
 // to the same path.
-//
-// Time: O(1) | Space: O(1).
 func (rt *Runtime) NewMaintainer(repoPath string) *Maintainer {
 	return &Maintainer{rt: rt, repoPath: repoPath}
 }
 
 // maintenanceLock is what LockExclusive returns: the exclusive repository
-// lock and the runtime's handle of the repository, held together.
+// lock and, on Windows, the runtime's handle of the repository, held
+// together.
 //
 // Concurrency: Unlock may be called from any goroutine, any number of
 // times; once makes the first call the only one that releases.
 type maintenanceLock struct {
-	once    sync.Once
-	lock    *objstore.RepoLock
-	release func()
+	once sync.Once
+	m    *Maintainer
+	lock *objstore.RepoLock
+	// resume gives the handle back where LockExclusive kept it
+	// (Runtime.closeForGit).
+	resume func()
 }
 
-// Unlock releases the handle, then the repository lock (the reverse of the
-// order LockExclusive took them in), and returns the lock's error. Only the
-// first call releases anything; every later one returns nil.
+// Unlock gives the handle back, then releases the repository lock (the
+// reverse of the order LockExclusive took them in), and returns the lock's
+// error. Only the first call releases anything; every later one returns
+// nil.
+//
+// Guarantees: the git commands of the maintainer no longer inherit the
+// lock file once Unlock began.
 //
 // Time: O(1) | Space: O(1): an unlock and a close of the lock file.
 func (l *maintenanceLock) Unlock() error {
 	var err error
 	l.once.Do(func() {
-		l.release()
+		l.m.held.Store(nil)
+		l.resume()
 		err = l.lock.Unlock()
 	})
 	return err
 }
 
 // LockExclusive takes the cross-process lock of the repository of m
-// exclusively and then the go-git handle of the runtime, and holds both
-// until Unlock. The handle keeps readers in this process (Go SDK goroutines)
-// from reading a pack that repack is about to delete; the order (file lock
-// first, handle second) matches writers, so the two locks cannot deadlock.
+// exclusively and holds it until Unlock: no LedgerDB writer, of any
+// process, writes while repack and prune delete files. The order (file lock
+// first, handle second) matches writers, so the two cannot deadlock.
 //
-// Guarantees: the pack files the handle keeps open are closed, so that
-// Windows lets repack and prune replace them; nothing is created in a path
-// that is not a repository, since requireGitDir runs before the lock file is
+// Guarantees: the pack files the handle of the runtime keeps open are
+// closed, so that Windows lets repack and prune replace them, and on
+// Windows the handle is held until Unlock, so that no reader of this
+// process opens one meanwhile; elsewhere the handle is free again when
+// LockExclusive returns, and the readers of the process go on beside the
+// run as those of another process do (Runtime.closeForGit). Until Unlock,
+// every git the maintainer starts inherits the lock file, so the lock
+// lasts for as long as one of them runs, also when this process is killed
+// (gitexec.Call.Lock; not on Windows). Nothing is created in a path that
+// is not a repository, since requireGitDir runs before the lock file is
 // opened.
 // Errors: requireGitDir's; domain.ErrRepoBusy itself when writers keep the
-// lock past timeout; ctx.Err() itself when ctx ends first; "open repository
-// lock: <cause>" and "lock repository: <cause>"; the handle cache's "open
-// git repo: <cause>", after which the lock is released again.
+// lock past timeout; ctx.Err() itself when ctx ends first, also while it
+// waits for the handle; the other errors of objstore.LockRepoExclusive; the
+// handle cache's (take), after which the lock is released again.
 // Concurrency: until Unlock, blocks the LedgerDB writers of the repository
-// in every process and every operation of the runtime on it.
+// in every process and, on Windows, every operation of the runtime on it.
 //
-// Time: O(1) | Space: O(1), plus the wait for the lock, at most timeout.
+// Time: O(p + f) | Space: O(1), where p is the cost of taking the handle
+// (see take) and f the number of pack files the handle keeps open,
+// which are closed; plus the wait for the lock, at most timeout.
 func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (maintenanceapp.Unlocker, error) {
 	if _, err := requireGitDir(m.repoPath); err != nil {
 		return nil, err
@@ -134,23 +160,28 @@ func (m *Maintainer) LockExclusive(ctx context.Context, timeout time.Duration) (
 	if err != nil {
 		return nil, err
 	}
-	repo, release, err := m.rt.acquireRepo(m.repoPath)
+	resume, err := m.rt.closeForGit(ctx, m.repoPath)
 	if err != nil {
 		_ = lock.Unlock()
 		return nil, err
 	}
-	// Repack and prune replace packfiles; open descriptors would keep
-	// Windows from deleting them.
-	closePackDescriptors(repo)
-	return &maintenanceLock{lock: lock, release: release}, nil
+	m.held.Store(lock.File())
+	return &maintenanceLock{m: m, lock: lock, resume: resume}, nil
 }
 
 // ObjectStats counts the loose objects and pack files of the repository of
 // m on disk, without git; see maint.ObjectStats.
 //
 // Errors: requireGitDir's; maint.ObjectStats'.
+// Concurrency: takes no lock and no handle, and needs neither: it lists
+// directories and reads twelve bytes of each pack index, and passes over a
+// file that goes away meanwhile. Under the exclusive lock (a maintenance
+// run) the counts are exact; without it (serve's check of whether
+// maintenance is due) a write or a repack under way makes them
+// approximate, which is all those callers need (doctor counts the same
+// way, through maint.ObjectStats).
 //
-// Time: O(n) | Space: O(d), with n and d as in maint.ObjectStats.
+// Time: see maint.ObjectStats; requireGitDir adds three stat calls.
 func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error) {
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
@@ -173,30 +204,29 @@ func (m *Maintainer) ObjectStats(ctx context.Context) (domain.ObjectStats, error
 // stderr, each trimmed, joined by a newline and trimmed again. Because git
 // discovers the repository, it decides whether to trust it: one another user
 // owns is refused ("detected dubious ownership", unless safe.directory lists
-// it) before git reads its configuration or runs one of its hooks. Everything
-// else is as it was while maintenance named the git directory (asNamedGitDir):
-// git takes a repository for bare, or for a checkout of its own directory,
-// exactly as it did then. With the configuration of `ledgerdb init` that is a
+// it) before git reads its configuration or runs one of its hooks. In
+// everything else git takes the repository as a git handed the git directory
+// by name does (asNamedGitDir): for bare, or for a checkout of its own
+// directory. With the configuration of `ledgerdb init` that is a
 // checkout, so a full repack writes no bitmap; with the one git's own clone
 // writes it is bare, and the repack writes one.
-// Errors: requireGitDir's; gitexec.Program.RunIn's: "git <cmd>: <ctx.Err()>"
-// when ctx ended, which killed git; otherwise "git <cmd>: <cause>: <stderr>",
-// with stderr cut at maxFsckOutput (gitexec.Call.Cut), git's refusal of a
-// repository it does not trust among them.
+// Errors: requireGitDir's; gitexec.Program.RunIn's, which name the command
+// and wrap ctx.Err() when ctx ended, which killed git, and otherwise the
+// error of running git, followed by its stderr cut at maxFsckOutput
+// (gitexec.Call.Cut), git's refusal of a repository it does not trust among
+// them.
 // Concurrency: safe from any goroutine; the first call fills m.start, the
 // others read it. Git has exited when it returns.
-// Why not --git-dir, which these commands passed until they needed the
-// check: a git directory given by name is one git trusts without looking.
-// pack-refs, reflog expire, repack, prune and fsck ran on a repository
-// another user owns, obeyed its configuration and ran its hooks
-// (reference-transaction, when pack-refs moves the refs), where every
-// other git of the package was refused.
+// Why not --git-dir: a git directory given by name is one git trusts
+// without looking. With it pack-refs, reflog expire, repack, prune and fsck
+// would run on a repository another user owns, obey its configuration and
+// run its hooks (reference-transaction, when pack-refs moves the refs),
+// where every other git of the package is refused.
 // Why m.start: the ceiling asks the kernel for the name of the directory
 // and the options read the configuration, which is two files opened for
-// each command. Asked once, and with the search of PATH for git, which
-// every command used to repeat, asked once as well, a run does less work
-// than it did before git had to find the repository. The path is still
-// checked before each command.
+// each command. Asked once, and with the search of PATH for git asked once
+// as well, a run does that work once, not once for each of its commands.
+// The path is still checked before each command.
 //
 // Time: O(g) | Space: O(e), where g is the work of the git command and e the
 // size of its output.
@@ -216,7 +246,7 @@ func (m *Maintainer) git(ctx context.Context, args ...string) (string, error) {
 	})
 	// The options go before the command, so the label is set here:
 	// RunIn would name the call after its first argument.
-	call := gitexec.Call{Label: "git " + args[0], Cut: maxFsckOutput, Found: m.start.found}
+	call := gitexec.Call{Label: "git " + args[0], Cut: maxFsckOutput, Found: m.start.found, Lock: m.held.Load()}
 	out, err := m.rt.git.RunIn(ctx, m.repoPath, call, append(slices.Clip(m.start.options), args...)...)
 	return out.Combined(), err
 }
@@ -271,7 +301,7 @@ func (m *Maintainer) Repack(ctx context.Context, full bool, unreachableExpire st
 //
 // Errors: requireGitDir's; ctx.Err() itself; maint.RemoveOrphanPacks'.
 //
-// Time: O(n) | Space: O(n), with n as in maint.RemoveOrphanPacks.
+// Time: see maint.RemoveOrphanPacks; requireGitDir adds three stat calls.
 func (m *Maintainer) RemoveOrphanPacks(ctx context.Context, minAge time.Duration) (int, error) {
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
@@ -321,6 +351,7 @@ func (m *Maintainer) CheckConnectivity(ctx context.Context) (maintenanceapp.Fsck
 type gitVersion struct {
 	major, minor int
 	// raw is the version field of `git version`, e.g. "2.39.2.windows.1".
+	// Only String reads it.
 	raw string
 }
 
@@ -332,7 +363,8 @@ func (v gitVersion) atLeast(major, minor int) bool {
 	return v.minor >= minor
 }
 
-// String returns the version as git wrote it.
+// String returns the version as git wrote it. Only tests call it:
+// TestCharacterizationObjectCountsAndSizes pins the text.
 func (v gitVersion) String() string {
 	return v.raw
 }
@@ -341,11 +373,10 @@ func (v gitVersion) String() string {
 // that parses is cached in rt; a failure is not, so a cancelled run or a git
 // installed later does not stick.
 //
-// Errors: "maintenance requires the git CLI: <cause>", wrapping
-// exec.ErrNotFound, when git is not on PATH; "git version: <cause>:
-// <stderr>", which ends with ": " when git wrote nothing (the text this
-// call always had); "git version: <ctx.Err()>" when ctx ended git while it
-// ran; parseGitVersion's.
+// Errors: one that wraps exec.ErrNotFound when git is not on PATH; that of
+// gitexec.Program.Run, which wraps ctx.Err(), when ctx ended git while it
+// ran; one that wraps the cause of any other failure to run git, followed
+// by git's stderr; parseGitVersion's.
 // Concurrency: holds rt.versionCache's lock while git runs, so concurrent
 // first calls run git once and wait for its answer.
 //
@@ -357,11 +388,11 @@ func (rt *Runtime) detectGitVersion(ctx context.Context) (gitVersion, error) {
 		return *rt.versionCache.version, nil
 	}
 	// A context that ended before git starts reads as any other failure to
-	// run it did, trailing colon included.
+	// run it, trailing colon included.
 	started := ctx.Err() == nil
 	out, err := rt.git.Run(ctx, gitexec.Call{}, "version")
-	// The cause without the runner's label and wording: this call worded
-	// its errors itself, and their texts stay.
+	// The cause without the runner's label and wording: this call words
+	// its errors itself.
 	switch cause := errors.Unwrap(err); {
 	case err == nil:
 	case errors.Is(cause, exec.ErrNotFound):
@@ -385,9 +416,9 @@ func (rt *Runtime) detectGitVersion(ctx context.Context) (gitVersion, error) {
 //
 // Guarantees: raw is the third field whole; a minor part that does not start
 // with a digit reads as 0 ("2.x" is 2.0).
-// Errors: "unrecognized git version output <output, quoted>" when the output
-// is not "git version <v> ..."; "unrecognized git version <v, quoted>" when
-// v does not start with a number.
+// Errors: no sentinel; one, which quotes the output, when it is not "git
+// version <v> ...", and one, which quotes v, when v does not start with a
+// number.
 //
 // Time: O(n) | Space: O(n), where n is len(output).
 func parseGitVersion(output string) (gitVersion, error) {
@@ -419,8 +450,6 @@ func parseGitVersion(output string) (gitVersion, error) {
 // Guarantees: every plan deletes the packs it makes redundant (-d), packs
 // only local objects (-l) and keeps quiet (-q); unreachableExpire bounds what
 // a full repack keeps of the unreachable objects.
-//
-// Time: O(1) | Space: O(1).
 func repackPlan(version gitVersion, full bool, unreachableExpire string) (string, []string) {
 	switch {
 	case full && version.atLeast(2, 37):

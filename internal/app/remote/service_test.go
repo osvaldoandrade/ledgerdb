@@ -11,6 +11,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // errRejected is a push origin refused because its main moved, as the
@@ -309,11 +310,12 @@ func TestBackoffIsCappedWhateverTheAttempts(t *testing.T) {
 	t.Parallel()
 	s := newTestService(&fakeRepo{}, "")
 	var limits, waits []time.Duration
-	s.randInt64N = func(n int64) int64 {
+	sleeper := s.sleeper.(*fakes.Sleeper)
+	sleeper.Draw = func(n int64) int64 {
 		limits = append(limits, time.Duration(n))
 		return n - 1 // the longest wait the bound allows
 	}
-	s.sleep = func(_ context.Context, d time.Duration) error {
+	sleeper.Wait = func(_ context.Context, d time.Duration) error {
 		waits = append(waits, d)
 		return nil
 	}
@@ -332,8 +334,8 @@ func TestBackoffIsCappedWhateverTheAttempts(t *testing.T) {
 			t.Fatalf("pass %d: bound %v, wait %v; want a bound of 6.4s and the wait at the bound", i+2, limit, waits[i])
 		}
 	}
-	// Without a test's sleep the wait ends when the context does.
-	s.sleep = nil
+	// On the timer of a process the wait ends when the context does.
+	s.sleeper = chain.Timer{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := s.backoff(ctx, 9); !errors.Is(err, context.Canceled) {
@@ -349,7 +351,7 @@ func TestSyncStopsWhenTheContextEndsBetweenPasses(t *testing.T) {
 	repo := &fakeRepo{main: "local", fetches: []fakeFetch{{fetched: Fetched{Origin: true, Tip: "remote"}}},
 		integrations: []*fakeIntegration{{local: "local", relation: Ahead}}, pushes: []fakePush{{err: errRejected}}}
 	s := newTestService(repo, "")
-	s.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	s.sleeper.(*fakes.Sleeper).Wait = func(context.Context, time.Duration) error { return context.Canceled }
 	result, err := s.Sync(context.Background(), domain.SyncOptions{})
 	if !errors.Is(err, context.Canceled) || result.Attempts != 2 || repo.calls("fetch-main") != 1 {
 		t.Fatalf("Sync = %+v, %v after %v; want the context's error before the second pass", result, err, repo.log)
@@ -381,7 +383,11 @@ func TestPushAndFetch(t *testing.T) {
 		}
 	}
 	repo := &fakeRepo{fetchErr: broken}
-	if err := newTestService(repo, "").Fetch(context.Background()); err != broken || !slices.Equal(repo.log, []string{"fetch"}) {
+	_, err := newTestService(repo, "").WriteThenSync(context.Background(), func() (chain.PutResult, error) {
+		t.Error("the write ran after a fetch that failed")
+		return chain.PutResult{}, nil
+	}, nil)
+	if err != broken || !slices.Equal(repo.log, []string{"fetch"}) {
 		t.Errorf("Fetch = %v after %q", err, repo.log)
 	}
 }
@@ -438,6 +444,17 @@ func TestWriteThenSync(t *testing.T) {
 			writeErr:   domain.ErrHeadChanged,
 			wantErr:    domain.ErrHeadChanged.Error(),
 			wantIs:     domain.ErrHeadChanged,
+			wantWrites: 1,
+			wantLog:    []string{"fetch"},
+		},
+		{
+			name:       "a write committed while its last flush failed: its result comes back, and nothing is synced",
+			repo:       fakeRepo{},
+			write:      written,
+			writeErr:   fmt.Errorf("update main ref: %w: flush refs/heads: %w", domain.ErrDurabilityUnknown, broken),
+			want:       written,
+			wantErr:    "update main ref: write committed, durability unknown: the ref moved but its flush to disk failed: flush refs/heads: connection reset",
+			wantIs:     domain.ErrDurabilityUnknown,
 			wantWrites: 1,
 			wantLog:    []string{"fetch"},
 		},

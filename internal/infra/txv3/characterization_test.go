@@ -217,11 +217,11 @@ func TestWireSchema(t *testing.T) {
 func TestRoundTripEveryOperationWithEveryField(t *testing.T) {
 	for _, tc := range shapes() {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := Encode(tc.tx)
+			data, err := Encoder{}.Encode(tc.tx)
 			if err != nil {
 				t.Fatalf("Encode error = %v", err)
 			}
-			got, err := Decode(data)
+			got, err := Decoder{}.Decode(data)
 			if err != nil {
 				t.Fatalf("Decode error = %v", err)
 			}
@@ -257,14 +257,14 @@ func TestRoundTripEveryOperationWithEveryField(t *testing.T) {
 func TestEncodeBytesBeyondTheGoldenFile(t *testing.T) {
 	for _, tc := range shapes() {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := Encode(tc.tx)
+			data, err := Encoder{}.Encode(tc.tx)
 			if err != nil {
 				t.Fatalf("Encode error = %v", err)
 			}
 			if got := hex.EncodeToString(data); got != tc.hex {
 				t.Fatalf("Encode =\n%s\nwant\n%s", got, tc.hex)
 			}
-			got, err := Decode(fromHex(t, tc.hex))
+			got, err := Decoder{}.Decode(fromHex(t, tc.hex))
 			if err != nil {
 				t.Fatalf("Decode error = %v", err)
 			}
@@ -286,14 +286,14 @@ func TestEncodeTreatsEmptyPayloadsAsAbsent(t *testing.T) {
 	empty := plain
 	empty.Snapshot, empty.Patch = []byte{}, []byte{}
 
-	data, err := Encode(empty)
+	data, err := Encoder{}.Encode(empty)
 	if err != nil {
 		t.Fatalf("Encode error = %v", err)
 	}
 	if got, want := hex.EncodeToString(data), "0a017410011a01632201642803"; got != want {
 		t.Fatalf("Encode = %s, want %s", got, want)
 	}
-	got, err := Decode(data)
+	got, err := Decoder{}.Decode(data)
 	if err != nil {
 		t.Fatalf("Decode error = %v", err)
 	}
@@ -303,7 +303,7 @@ func TestEncodeTreatsEmptyPayloadsAsAbsent(t *testing.T) {
 
 	put := minimalPut()
 	put.Snapshot = []byte{}
-	if data, err := Encode(put); data != nil || err != domain.ErrMissingPayload {
+	if data, err := (Encoder{}).Encode(put); data != nil || err != domain.ErrMissingPayload {
 		t.Fatalf("Encode of a put with an empty snapshot = %x, %v; want nil, ErrMissingPayload", data, err)
 	}
 }
@@ -346,7 +346,7 @@ func TestEncodeRunsTheDomainValidationFirst(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := Encode(tc.tx)
+			data, err := Encoder{}.Encode(tc.tx)
 			if err != tc.want {
 				t.Fatalf("Encode error = %v, want %v itself", err, tc.want)
 			}
@@ -398,7 +398,7 @@ func TestEncodeRejectsStringsThatAreNotUTF8(t *testing.T) {
 			if err := tx.Validate(); err != nil {
 				t.Fatalf("the domain validation refused it first: %v", err)
 			}
-			data, err := Encode(tx)
+			data, err := Encoder{}.Encode(tx)
 			if err == nil {
 				t.Fatalf("Encode = %x, nil; want an error", data)
 			}
@@ -447,7 +447,7 @@ func TestDecodeRejectsBytesThatAreNotAMessage(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, decode := range []func([]byte) (domain.Transaction, error){Decode, Decoder{}.Decode} {
+			for _, decode := range []func([]byte) (domain.Transaction, error){Decoder{}.Decode, Decoder{}.Decode} {
 				got, err := decode(tc.data)
 				if err == nil {
 					t.Fatalf("Decode = %+v, nil; want an error", got)
@@ -499,7 +499,7 @@ func TestDecodeRejectsAMissingOrUnknownOperation(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, decode := range []func([]byte) (domain.Transaction, error){Decode, Decoder{}.Decode} {
+			for _, decode := range []func([]byte) (domain.Transaction, error){Decoder{}.Decode, Decoder{}.Decode} {
 				got, err := decode(tc.data)
 				if err == nil {
 					t.Fatalf("Decode = %+v, nil; want an error", got)
@@ -543,14 +543,14 @@ func TestDecodeIgnoresUnknownFields(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := Decode(fromHex(t, tc.hex))
+			got, err := Decoder{}.Decode(fromHex(t, tc.hex))
 			if err != nil {
 				t.Fatalf("Decode error = %v", err)
 			}
 			if !reflect.DeepEqual(got, minimalPut()) {
 				t.Fatalf("Decode = %+v, want %+v", got, minimalPut())
 			}
-			again, err := Encode(got)
+			again, err := Encoder{}.Encode(got)
 			if err != nil {
 				t.Fatalf("Encode error = %v", err)
 			}
@@ -589,7 +589,7 @@ func TestDecodeDoesNotValidate(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := Decode(fromHex(t, tc.hex))
+			got, err := Decoder{}.Decode(fromHex(t, tc.hex))
 			if err != nil {
 				t.Fatalf("Decode error = %v", err)
 			}
@@ -615,7 +615,7 @@ func TestCodecDoesNotShareMemoryWithItsCaller(t *testing.T) {
 	tx := domain.Transaction{TxID: "t", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte("snapshot"), ParentHash: "p", SchemaVersion: "v"}
 	want := domain.Transaction{TxID: "t", Timestamp: 1, Collection: "c", DocID: "d", Op: domain.TxOpPut, Snapshot: []byte("snapshot"), ParentHash: "p", SchemaVersion: "v"}
 
-	data, err := Encode(tx)
+	data, err := Encoder{}.Encode(tx)
 	if err != nil {
 		t.Fatalf("Encode error = %v", err)
 	}
@@ -630,7 +630,7 @@ func TestCodecDoesNotShareMemoryWithItsCaller(t *testing.T) {
 		t.Fatalf("the encoded bytes changed with the transaction: %s, was %s", got, encoded)
 	}
 
-	got, err := Decode(data)
+	got, err := Decoder{}.Decode(data)
 	if err != nil {
 		t.Fatalf("Decode error = %v", err)
 	}

@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"time"
 
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 )
 
 // MaintainOptions configures Client.Maintain.
@@ -74,10 +73,12 @@ type MaintainResult struct {
 	IndexMaintained bool
 }
 
-// Maintain packs refs and objects, expires reflogs, prunes unreachable
-// objects older than two weeks and compacts the SQLite sidecar, holding the
-// exclusive repository lock (writers of this and other processes wait).
-// Reads from this client wait while it runs.
+// Maintain packs refs and objects, expires reflogs and prunes unreachable
+// objects older than two weeks while it holds the exclusive repository
+// lock: writers of this and other processes wait, and so do the reads of
+// this process on the repository. With the lock released it then compacts
+// the SQLite sidecar, which no git object depends on, so the writers wait
+// only as long as git needs.
 //
 // Guarantees: the result reports what ran also when Maintain fails.
 // Errors: ErrFsckFailed, wrapping the run's error, when the connectivity
@@ -93,7 +94,7 @@ func (c *Client) Maintain(ctx context.Context, opts MaintainOptions) (MaintainRe
 	if !opts.SkipIndex {
 		runOpts.DBPath = c.cfg.Index.DBPath
 	}
-	result, err := process().RunService(c.repoPath).Run(ctx, runOpts)
+	result, err := c.shared().RunService(c.repoPath).Run(ctx, runOpts)
 	out := toMaintainResult(result)
 	if errors.Is(err, maintenanceapp.ErrFsckFailed) {
 		return out, fmt.Errorf("%w: %w", ErrFsckFailed, err)
@@ -207,7 +208,10 @@ func (r DoctorReport) Check(name string) (DoctorCheck, bool) {
 }
 
 // Doctor inspects the repository (read-only) and reports its health. The
-// index sidecar is checked when the configured index database exists.
+// index sidecar is checked when the configured index database exists, which
+// the probe of the sidecar says (sqliteindex.Sidecar.Exists): a blank path
+// and a directory count as missing, so that the report does not flag a
+// sidecar the application never asked for.
 //
 // Errors: "stat index database: <cause>" when the sidecar file cannot be
 // examined; those of the diagnosis (see doctorapp.Service.Diagnose); a
@@ -220,12 +224,12 @@ func (r DoctorReport) Check(name string) (DoctorCheck, bool) {
 // the lag of the sidecar (bounded; see doctorapp.Service.Diagnose).
 func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	opts := doctorapp.Options{}
-	if exists, err := indexDatabaseExists(c.cfg.Index.DBPath); err != nil {
-		return DoctorReport{}, err
+	if exists, err := (sqliteindex.Sidecar{}).Exists(c.cfg.Index.DBPath); err != nil {
+		return DoctorReport{}, fmt.Errorf("stat index database: %w", err)
 	} else if exists {
 		opts.DBPath = c.cfg.Index.DBPath
 	}
-	report, err := process().DoctorService(c.repoPath).Diagnose(ctx, opts)
+	report, err := c.shared().DoctorService(c.repoPath).Diagnose(ctx, opts)
 	if err != nil {
 		return DoctorReport{}, err
 	}
@@ -271,26 +275,4 @@ func toDoctorReport(report doctorapp.Report) DoctorReport {
 		}
 	}
 	return out
-}
-
-// indexDatabaseExists reports whether the configured sidecar file exists, so
-// Doctor does not flag a sidecar the application never asked for. A blank
-// path and a directory count as missing.
-//
-// Errors: "stat index database: <cause>" for a failure other than a
-// missing file.
-//
-// Time: O(1) | Space: O(1), one stat.
-func indexDatabaseExists(path string) (bool, error) {
-	if strings.TrimSpace(path) == "" {
-		return false, nil
-	}
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("stat index database: %w", err)
-	}
-	return !info.IsDir(), nil
 }

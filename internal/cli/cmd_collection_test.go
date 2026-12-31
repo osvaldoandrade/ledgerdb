@@ -25,6 +25,18 @@ import (
 // or the environment, and every file is named by an absolute path, so they
 // run in parallel.
 
+// applySchema is the apply of `collection apply` without the fetch and the
+// sync the command runs around the use case: the checks and the read of
+// the command (loadSchema), then service.Apply on the bytes read, with
+// indexes. Its error is the first of the two.
+func applySchema(ctx context.Context, service CollectionApplier, collection, schemaPath string, indexes []domain.IndexSpec) error {
+	schema, err := loadSchema(ctx, collection, schemaPath)
+	if err != nil {
+		return err
+	}
+	return service.Apply(ctx, collection, schema, indexes)
+}
+
 // applyWrite is one WriteSchema call as applyStore records it: the
 // collection, the schema as text and the index specs.
 type applyWrite struct {
@@ -110,8 +122,7 @@ func TestApplySchemaArgumentChecks(t *testing.T) {
 }
 
 // TestApplySchemaRequiresSchemaPath checks that a blank schema path is
-// collectionapp.ErrSchemaPathRequired. It is TestServiceRequiresSchemaPath
-// of internal/app/collection, moved here with the check.
+// collectionapp.ErrSchemaPathRequired.
 func TestApplySchemaRequiresSchemaPath(t *testing.T) {
 	t.Parallel()
 	service := collectionapp.NewService("repo", &applyStore{}, collectionapp.Options{Validator: &applyValidator{}})

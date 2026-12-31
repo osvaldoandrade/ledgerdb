@@ -20,6 +20,7 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 	"github.com/spf13/cobra"
 )
 
@@ -52,53 +53,114 @@ func (b *serveLogBuffer) String() string {
 }
 
 // serveHarness drives `ledgerdb serve --stdio` in-process over pipes: the
-// test writes request lines to in and reads response lines from out, while
-// serve runs on a goroutine of the harness (start), which close awaits.
+// test writes request lines to in and reads response lines from lines,
+// while serve runs on a goroutine of the harness (start), which close
+// awaits.
 //
-// Concurrency: send, read, call and close belong to the goroutine of the
-// test; stderr may be read from any goroutine.
+// Concurrency: send, read, readLine, call and close belong to the goroutine
+// of the test; stderr may be read from any goroutine. The harness owns two
+// goroutines besides serve's: the one that reads the stdout of serve into
+// lines, which ends when serve closed its stdout and which close awaits,
+// and the one of each send, which ends when serve took the line or its
+// stdin was closed.
 type serveHarness struct {
 	t      *testing.T
 	in     *io.PipeWriter
-	out    *bufio.Reader
+	lines  chan []byte // the response lines of serve, each with its newline; closed at the end of its stdout
 	stderr *serveLogBuffer
 	done   chan int
 	closed bool
 }
 
-// startServe starts `ledgerdb serve --stdio` with args through executeArgs,
-// on a process of its own, and returns its harness. The server ends when
-// the test closes it, or when the test ends.
+// serveAnswerLimit bounds the wait for serve to take a request and to
+// answer it: far more than the slowest request of a test needs on a busy
+// machine (a maintenance run, a document of 4 MiB), so that a server that
+// hangs fails its test instead of the whole test binary.
+const serveAnswerLimit = 2 * time.Minute
+
+// startServe starts `ledgerdb serve --stdio` with args, on a process of its
+// own, and returns its harness (see startServeOn).
 //
 // Time: O(1) | Space: O(1) to start; serve runs until its stdin is closed.
 func startServe(t *testing.T, args ...string) *serveHarness {
 	t.Helper()
+	return startServeOn(t, func(deps Deps) Deps { return deps }, args...)
+}
+
+// startServeOn starts `ledgerdb serve --stdio` with args through invoke, as
+// the one invocation of a process of its own (as Execute runs it, in the
+// environment of the test process) that is closed when serve ends, on the
+// Deps adjust makes of those of that process: a test wraps a family there
+// to watch what serve asks of it. The server ends when the test closes the
+// harness, or when the test ends.
+//
+// Time: O(1) | Space: O(1) to start; serve runs until its stdin is closed.
+func startServeOn(t *testing.T, adjust func(Deps) Deps, args ...string) *serveHarness {
+	t.Helper()
 	h := newServeHarness(t)
 	h.start(func(in io.Reader, out io.Writer) int {
-		return executeArgs(context.Background(), append([]string{"serve", "--stdio"}, args...), in, out, h.stderr)
+		deps, closeProcess := newTestDeps(false)
+		defer closeProcess()
+		return invoke(context.Background(), invocation{
+			Args: append([]string{"serve", "--stdio"}, args...), Stdin: in, Stdout: out, Stderr: h.stderr, Env: os.Getenv, Deps: adjust(deps), Process: true,
+		}).Code
 	})
 	return h
+}
+
+// serveIdleChecks is the Resident of a process that also tells a test of
+// every count of the objects serve asks it for. serve counts them once per
+// idle period in which maintenance may run (server.maybeMaintain), and
+// decides from the count whether to run it, so each value on checked is an
+// idle period that came to its decision: the hook a test waits on instead
+// of sleeping through idle periods.
+//
+// Concurrency: ObjectStats is called from the goroutine of serve; the send
+// never blocks it (a value is dropped when checked is full).
+type serveIdleChecks struct {
+	Resident
+	checked chan struct{}
+}
+
+// ObjectStats is the count of the process, reported to the test.
+func (r serveIdleChecks) ObjectStats(ctx context.Context, cfg Config) (domain.ObjectStats, error) {
+	stats, err := r.Resident.ObjectStats(ctx, cfg)
+	select {
+	case r.checked <- struct{}{}:
+	default:
+	}
+	return stats, err
 }
 
 // newServeHarness returns a harness whose server is not running yet: start
 // runs it.
 func newServeHarness(t *testing.T) *serveHarness {
-	return &serveHarness{t: t, stderr: &serveLogBuffer{}, done: make(chan int, 1)}
+	return &serveHarness{t: t, stderr: &serveLogBuffer{}, done: make(chan int, 1), lines: make(chan []byte)}
 }
 
 // start runs serve, which reads requests from in and answers on out until in
 // ends, and returns its exit code, on a goroutine that close awaits; the
 // test's cleanup closes the harness if the test did not.
 //
-// Time: O(1) | Space: O(1) to start: two pipes and the goroutine.
+// Time: O(1) | Space: O(1) to start: two pipes and the two goroutines.
 func (h *serveHarness) start(serve func(in io.Reader, out io.Writer) int) {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	h.in, h.out = inW, bufio.NewReader(outR)
+	h.in = inW
 	go func() {
 		code := serve(inR, outW)
 		_ = outW.Close()
 		h.done <- code
+	}()
+	go func() {
+		defer close(h.lines)
+		for out := bufio.NewReader(outR); ; {
+			line, err := out.ReadBytes('\n')
+			if err != nil {
+				return // the end of serve's stdout; it writes whole lines
+			}
+			h.lines <- line
+		}
 	}()
 	h.t.Cleanup(func() {
 		if !h.closed {
@@ -108,27 +170,53 @@ func (h *serveHarness) start(serve func(in io.Reader, out io.Writer) int) {
 }
 
 // send writes line and a newline to the stdin of serve, and fails the test
-// when the pipe is closed. The write returns once serve has read it.
+// when the pipe is closed or serve has not taken the line within
+// serveAnswerLimit. It returns once serve has read the line.
 //
 // Time: O(n) | Space: O(n), where n is len(line).
 func (h *serveHarness) send(line []byte) {
 	h.t.Helper()
-	if _, err := h.in.Write(append(line, '\n')); err != nil {
-		h.t.Fatalf("write request: %v", err)
+	sent := make(chan error, 1)
+	go func() {
+		_, err := h.in.Write(append(line, '\n'))
+		sent <- err
+	}()
+	select {
+	case err := <-sent:
+		if err != nil {
+			h.t.Fatalf("write request: %v", err)
+		}
+	case <-time.After(serveAnswerLimit):
+		h.t.Fatalf("serve did not read the request %s (stderr: %s)", line, h.stderr.String())
+	}
+}
+
+// readLine returns the next response line of serve, with its newline, and
+// fails the test (with what serve logged) when its stdout ended or no line
+// came within serveAnswerLimit.
+//
+// Time: O(n) | Space: O(n), where n is the length of the line.
+func (h *serveHarness) readLine() []byte {
+	h.t.Helper()
+	select {
+	case line, ok := <-h.lines:
+		if !ok {
+			h.t.Fatalf("read response: %v (stderr: %s)", io.EOF, h.stderr.String())
+		}
+		return line
+	case <-time.After(serveAnswerLimit):
+		h.t.Fatalf("serve did not answer (stderr: %s)", h.stderr.String())
+		return nil
 	}
 }
 
 // read returns the next response line of serve, decoded, and fails the test
-// (with what serve logged) when stdout ended or the line is not one JSON
-// response. It waits as long as serve takes to answer.
+// when there is none (readLine) or the line is not one JSON response.
 //
 // Time: O(n) | Space: O(n), where n is the length of the line.
 func (h *serveHarness) read() serveResponse {
 	h.t.Helper()
-	line, err := h.out.ReadBytes('\n')
-	if err != nil {
-		h.t.Fatalf("read response: %v (stderr: %s)", err, h.stderr.String())
-	}
+	line := h.readLine()
 	var response serveResponse
 	if err := json.Unmarshal(line, &response); err != nil {
 		h.t.Fatalf("response is not one JSON line: %v: %q", err, line)
@@ -150,8 +238,9 @@ func (h *serveHarness) call(id any, args ...string) serveResponse {
 	return h.read()
 }
 
-// close ends stdin and returns the serve exit code. It fails the test when
-// serve has not exited 30 seconds later.
+// close ends stdin and returns the serve exit code, once the reader of its
+// stdout has ended too. It fails the test when serve has not exited 30
+// seconds later.
 //
 // Time: O(1) | Space: O(1), plus the wait for serve to end.
 func (h *serveHarness) close() int {
@@ -159,6 +248,10 @@ func (h *serveHarness) close() int {
 	_ = h.in.Close()
 	select {
 	case code := <-h.done:
+		for range h.lines {
+			// A response no test read; serve closed its stdout, so the
+			// reader ends.
+		}
 		return code
 	case <-time.After(30 * time.Second):
 		h.t.Fatal("serve did not exit after EOF")
@@ -395,8 +488,8 @@ func TestServePassesStdinAndEncodesBinaryOutput(t *testing.T) {
 	// The server runs as `serve --stdio --repo <repo> --auto-maintenance=false`
 	// builds it, and every request tree gets the two commands above.
 	h := newServeHarness(t)
-	srv, err := newServer(repo, Config{}, serveOptions{stdio: true, looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle},
-		slog.New(slog.NewTextHandler(h.stderr, nil)), testDeps())
+	srv, err := newServer(&RootOptions{RepoFlag: repo, log: slog.New(slog.NewTextHandler(h.stderr, nil)), deps: testDeps(), env: noEnv},
+		serveOptions{stdio: true, looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,10 +572,14 @@ func TestServeWriteThroughOnlyForServeRepository(t *testing.T) {
 // through the warm handle see; with nothing new written, later idle periods
 // do not run it again.
 func TestServeAutoMaintenanceRunsWhenIdle(t *testing.T) {
-	requireGitForCLITest(t)
+	testutil.RequireGitOnPath(t)
 	repo := cliInitRepoForTest(t)
 	db := filepath.Join(t.TempDir(), "index.db")
-	h := startServe(t, "--repo", repo, "--index-db", db,
+	idleChecks := make(chan struct{}, 8)
+	h := startServeOn(t, func(deps Deps) Deps {
+		deps.Resident = serveIdleChecks{Resident: deps.Resident, checked: idleChecks}
+		return deps
+	}, "--repo", repo, "--index-db", db,
 		"--maintenance-loose-threshold", "20", "--maintenance-idle", "100ms")
 
 	for i, id := range []string{"a", "b", "c"} {
@@ -516,8 +613,17 @@ func TestServeAutoMaintenanceRunsWhenIdle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Nothing new to pack: idle periods must not rerun maintenance.
-	time.Sleep(400 * time.Millisecond)
+	// Nothing new to pack: idle periods must not rerun maintenance. Each
+	// count of the objects is an idle period that came to its decision; the
+	// second one read here began after the first one ended, so one whole
+	// idle period, and the maintenance it would have run, lies between the
+	// two readings of the record.
+	for len(idleChecks) > 0 {
+		<-idleChecks
+	}
+	for i := 0; i < 2; i++ {
+		testutil.Receive(t, "an idle period of serve", idleChecks)
+	}
 	if again, err := os.Stat(record); err != nil || !again.ModTime().Equal(info.ModTime()) {
 		t.Fatalf("maintenance must not rerun without new loose objects")
 	}
@@ -538,9 +644,46 @@ func TestServeRequiresStdio(t *testing.T) {
 	}
 }
 
+// serveIdleFakes is the Resident and the Maintenance of a server whose idle
+// maintenance a test steers: the count of pending objects is loose, and
+// every maintenance run counts in runs and fails with err, or leaves 60
+// objects pending.
+//
+// Invariants: the embedded families are nil, so anything but the count and
+// the run panics.
+// Concurrency: the goroutine of the test.
+type serveIdleFakes struct {
+	Resident    // nil: only ObjectStats is called
+	Maintenance // nil: only RunService is called
+
+	loose int64
+	runs  int
+	err   error
+}
+
+// ObjectStats reports loose pending objects.
+func (f *serveIdleFakes) ObjectStats(context.Context, Config) (domain.ObjectStats, error) {
+	return domain.ObjectStats{PendingObjects: f.loose}, nil
+}
+
+// RunService returns f as the maintenance run.
+func (f *serveIdleFakes) RunService(Config) MaintenanceRunner { return f }
+
+// Run counts the run and fails with err, or reports what a run leaves.
+func (f *serveIdleFakes) Run(context.Context, maintenanceapp.RunOptions) (maintenanceapp.RunResult, error) {
+	f.runs++
+	if f.err != nil {
+		return maintenanceapp.RunResult{}, f.err
+	}
+	// A geometric repack keeps small packs; unreachable objects younger
+	// than the grace period stay loose.
+	return maintenanceapp.RunResult{After: domain.ObjectStats{PendingObjects: 60}}, nil
+}
+
 // TestServeMaintenanceScheduling checks when idle maintenance runs, on a
 // server whose clock (that of its due policy), object count and maintenance
-// are fakes: not below the
+// are fakes, the last two as the Resident and the Maintenance families it
+// asks: not below the
 // threshold, once at it, not again until the pending count grows by a
 // threshold over what the last run left; after a failure it backs off,
 // doubling up to a cap, and a success resets the backoff; a lower count
@@ -548,57 +691,44 @@ func TestServeRequiresStdio(t *testing.T) {
 // nothing.
 func TestServeMaintenanceScheduling(t *testing.T) {
 	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	loose := int64(0)
-	runs := 0
 	fail := errors.New("repository is busy")
-	var nextErr error
+	idle := &serveIdleFakes{}
 	s := &server{
-		due: maintenanceapp.DuePolicy{Enabled: true, Threshold: 100, Clock: serveTestClock(func() time.Time { return now })},
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		objectStats: func(context.Context) (domain.ObjectStats, error) {
-			return domain.ObjectStats{PendingObjects: loose}, nil
-		},
-		maintain: func(context.Context) (maintenanceapp.RunResult, error) {
-			runs++
-			if nextErr != nil {
-				return maintenanceapp.RunResult{}, nextErr
-			}
-			// A geometric repack keeps small packs; unreachable objects
-			// younger than the grace period stay loose.
-			return maintenanceapp.RunResult{After: domain.ObjectStats{PendingObjects: 60}}, nil
-		},
+		due:  maintenanceapp.DuePolicy{Enabled: true, Threshold: 100, Clock: serveTestClock(func() time.Time { return now })},
+		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		deps: Deps{Resident: idle, Maintenance: idle},
 	}
 	ctx := context.Background()
 
-	loose = 99
+	idle.loose = 99
 	s.maybeMaintain(ctx)
-	if runs != 0 {
+	if idle.runs != 0 {
 		t.Fatal("below the threshold nothing runs")
 	}
-	loose = 100
+	idle.loose = 100
 	s.maybeMaintain(ctx)
-	if runs != 1 {
+	if idle.runs != 1 {
 		t.Fatal("at the threshold maintenance runs")
 	}
-	loose = 150
+	idle.loose = 150
 	s.maybeMaintain(ctx)
-	if runs != 1 {
+	if idle.runs != 1 {
 		t.Fatal("leftover loose objects must not retrigger maintenance until the count grows by a threshold")
 	}
-	loose = 160
-	nextErr = fail
+	idle.loose = 160
+	idle.err = fail
 	s.maybeMaintain(ctx)
-	if runs != 2 || !s.due.NotBefore.Equal(now.Add(maintenanceapp.DueMinBackoff)) {
-		t.Fatalf("a failure must back off, runs=%d next=%v", runs, s.due.NotBefore)
+	if idle.runs != 2 || !s.due.NotBefore.Equal(now.Add(maintenanceapp.DueMinBackoff)) {
+		t.Fatalf("a failure must back off, runs=%d next=%v", idle.runs, s.due.NotBefore)
 	}
 	s.maybeMaintain(ctx)
-	if runs != 2 {
+	if idle.runs != 2 {
 		t.Fatal("no attempt during the backoff")
 	}
 	now = now.Add(maintenanceapp.DueMinBackoff)
 	s.maybeMaintain(ctx)
-	if runs != 3 || !s.due.NotBefore.Equal(now.Add(2*maintenanceapp.DueMinBackoff)) {
-		t.Fatalf("the backoff must double, runs=%d next=%v", runs, s.due.NotBefore)
+	if idle.runs != 3 || !s.due.NotBefore.Equal(now.Add(2*maintenanceapp.DueMinBackoff)) {
+		t.Fatalf("the backoff must double, runs=%d next=%v", idle.runs, s.due.NotBefore)
 	}
 	for i := 0; i < 10; i++ {
 		now = s.due.NotBefore
@@ -608,27 +738,29 @@ func TestServeMaintenanceScheduling(t *testing.T) {
 		t.Fatalf("the backoff must be capped, got %v", got)
 	}
 	now = s.due.NotBefore
-	nextErr = nil
+	idle.err = nil
 	s.maybeMaintain(ctx)
 	if s.due.Failures != 0 || !s.due.NotBefore.IsZero() || s.due.Baseline != 60 {
 		t.Fatalf("success must reset the backoff: %+v", s.due)
 	}
-	loose = 10
+	idle.loose = 10
 	s.maybeMaintain(ctx)
 	if s.due.Baseline != 10 {
 		t.Fatal("an external repack must lower the baseline")
 	}
 	s.due.Enabled = false
-	loose = 1000
-	runsBefore := runs
+	idle.loose = 1000
+	runsBefore := idle.runs
 	s.maybeMaintain(ctx)
-	if runs != runsBefore {
+	if idle.runs != runsBefore {
 		t.Fatal("--auto-maintenance=false must disable maintenance")
 	}
 }
 
 // serveTestClock is a clock a test moves: the chain.Clock of a server whose
-// backoffs the test times.
+// backoffs the test times. It is a function, and not the shared
+// fakes.ManualClock, because these tests move the time by assigning the
+// variable it reads, between two steps of one goroutine.
 type serveTestClock func() time.Time
 
 // Now returns the time the test set.

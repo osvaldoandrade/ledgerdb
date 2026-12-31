@@ -9,6 +9,7 @@ import (
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestCloseWhileOtherClientsWrite closes clients, over and over, while four
@@ -59,13 +60,87 @@ func TestCloseWhileOtherClientsWrite(t *testing.T) {
 		}()
 	}
 	for w := 0; w < writers; w++ {
-		if err := <-errs; err != nil {
+		if err := testutil.Receive(t, "the end of a writer", errs); err != nil {
 			t.Error(err)
 		}
 	}
 	close(stop)
-	closers.Wait()
-	process().Git.WaitBackgroundCompaction()
+	settled := make(chan struct{})
+	go func() {
+		defer close(settled)
+		closers.Wait()
+		process().Git.WaitBackgroundCompaction()
+	}()
+	testutil.Receive(t, "the closers and the compactions of the process", settled)
+}
+
+// TestCloseWhileItsOwnClientWrites closes a client, over and over, while two
+// goroutines write through that same client, each to documents of its own.
+// Close waits for the pack compaction of the repository of its client, and
+// here the writes that schedule those compactions never pause: every Close
+// must still return, without an error (the sidecar was never opened), every
+// write must succeed, since only the sidecar and the watch close, and every
+// document must read back with what its writer wrote last. Under -race it
+// also fails on an unguarded access between Close and the writes.
+//
+// TestCloseWhileOtherClientsWrite covers the clients of other repositories;
+// a client that closes while its own writes run waits on the one registry
+// entry those writes keep adding to, which is where a wait can go wrong.
+func TestCloseWhileItsOwnClientWrites(t *testing.T) {
+	const writers, writes, docs = 2, 30, 5 // 60 writes: the packs cross the compaction threshold twice
+	ctx := context.Background()
+	cfg := offlineTestConfig(newFormatTestRepo(t, domain.StreamLayoutSharded, domain.HistoryModeAppend))
+	cfg.Durability = DurabilityRelaxed
+	client := newFormatTestClient(t, cfg)
+
+	stop := make(chan struct{})
+	halt := sync.OnceFunc(func() { close(stop) })
+	defer halt() // also when a wait below fails the test, or the closer would spin on
+	closed := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				closed <- nil
+				return
+			default:
+			}
+			if err := client.Close(); err != nil {
+				closed <- err
+				return
+			}
+		}
+	}()
+	errs := make(chan error, writers)
+	for w := range writers {
+		go func() {
+			for i := range writes {
+				if _, err := client.Put(ctx, "users", fmt.Sprintf("w%d-%d", w, i%docs), []byte(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
+					errs <- fmt.Errorf("writer %d, write %d: %w", w, i, err)
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+	for range writers {
+		if err := testutil.Receive(t, "the end of a writer", errs); err != nil {
+			t.Error(err)
+		}
+	}
+	halt()
+	if err := testutil.Receive(t, "the end of the goroutine that closes", closed); err != nil {
+		t.Errorf("Close while the client writes: %v", err)
+	}
+
+	for w := range writers {
+		for doc := range docs {
+			id, want := fmt.Sprintf("w%d-%d", w, doc), fmt.Sprintf(`{"n":%d}`, writes-docs+doc)
+			if got, err := client.Get(ctx, "users", id); err != nil || string(got.Payload) != want {
+				t.Errorf("Get users/%s = %s, %v; want %s", id, got.Payload, err, want)
+			}
+		}
+	}
 }
 
 // TestConcurrentCloseReturnsAfterTheSidecarIsClosed calls Close twice at
@@ -105,12 +180,16 @@ func TestConcurrentCloseReturnsAfterTheSidecarIsClosed(t *testing.T) {
 
 		// Each call reports whether the sidecar still answered when it
 		// returned.
-		open := make(chan bool, 2)
+		started, open := make(chan struct{}, 2), make(chan bool, 2)
 		for i := 0; i < 2; i++ {
 			go func() {
+				started <- struct{}{}
 				_ = client.Close()
 				open <- db.PingContext(ctx) == nil
 			}()
+		}
+		for i := 0; i < 2; i++ {
+			testutil.Receive(t, "a Close call to start", started)
 		}
 		select {
 		case <-watchCtx.Done(): // a Close is stopping the watch
@@ -118,7 +197,9 @@ func TestConcurrentCloseReturnsAfterTheSidecarIsClosed(t *testing.T) {
 			close(release)
 			t.Fatalf("round %d: no Close stopped the watch", round)
 		}
-		time.Sleep(10 * time.Millisecond) // let the other call get as far as it can
+		// Both calls have started; the other one gets as far as it can. A
+		// longer or a shorter pause cannot fail a Close that is right.
+		time.Sleep(10 * time.Millisecond)
 		close(release)
 		for i := 0; i < 2; i++ {
 			select {

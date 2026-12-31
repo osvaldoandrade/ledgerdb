@@ -10,7 +10,6 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 )
 
@@ -37,7 +36,7 @@ func TestPutTxAndReadBack(t *testing.T) {
 	}
 	streamPath, txHash, txBytes := writeTx(t, ctx, store, tx)
 
-	headHash, err := store.LoadStreamHead(ctx, streamPath)
+	headHash, _, err := store.LoadStreamHead(ctx, streamPath)
 	if err != nil {
 		t.Fatalf("LoadStreamHead returned error: %v", err)
 	}
@@ -189,7 +188,7 @@ func writeTx(t testing.TB, ctx context.Context, store *Store, tx domain.Transact
 		t.Fatalf("Encode returned error: %v", err)
 	}
 
-	txHash := hash.SHA256{}.SumHex(txBytes)
+	txHash := domain.TxHash(txBytes)
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 
 	_, err = store.PutTx(ctx, chain.TxWrite{

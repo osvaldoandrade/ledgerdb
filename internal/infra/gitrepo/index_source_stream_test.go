@@ -25,7 +25,6 @@ import (
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
@@ -671,13 +670,13 @@ func (c *countingTx) Commit() error {
 // the wall clock, fetching, reading commits and state from a store of
 // testRuntime bound to repoPath and writing to store; specs, when not nil,
 // gives the index specs of the collections.
-func newIndexService(repoPath string, store indexapp.Store, specs indexapp.IndexSpecReader) *indexapp.SyncService {
+func newIndexService(repoPath string, store indexapp.Store, specs indexapp.SpecReader) *indexapp.SyncService {
 	source := NewStore(repoPath)
 	codecs := chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{}, Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{},
-		Hasher: hash.SHA256{}, Clock: platform.RealClock{},
+		Clock: platform.RealClock{},
 	}
-	return indexapp.NewSyncService(indexapp.Ports{Fetcher: source, Commits: source, Store: store}, codecs, indexapp.Options{IndexSpecs: specs})
+	return indexapp.NewSyncService(indexapp.Ports{Fetcher: source, Commits: source, Store: store, Canonicalizer: codecs.Canonicalizer, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock}, indexapp.Options{IndexSpecs: specs})
 }
 
 // countRows returns the integer that query (one row, one column: a

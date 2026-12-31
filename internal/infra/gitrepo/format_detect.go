@@ -71,29 +71,66 @@ func (c collectionFormat) label() string {
 // counts the collections that agreed. Entries that are not directories, and
 // collections without a recognizable stream, have no say.
 // Errors: ctx.Err() itself, checked before each collection; the handle
-// cache's ("open git repo: repository does not exist" wraps
-// git.ErrRepositoryNotExists, which inferManifest tells from the others);
-// formatSampleTree's; "read documents tree: <cause>";
+// cache's (among them git.ErrRepositoryNotExists, wrapped, which
+// inferManifest tells from the others); formatSampleTree's;
 // sampleCollectionFormat's; checkFormatsAgree's, which wraps
-// domain.ErrFormatAmbiguous. Each comes with the zero StreamFormat.
+// domain.ErrFormatAmbiguous. Other errors name the failed step. Each comes
+// with the zero StreamFormat.
 // Concurrency: holds the handle of repoPath for the whole call.
 //
 // Time: O(c·w) | Space: O(w), where c is the number of collections and w the
 // size of the largest tree read: a collection costs its tree, the shard and
-// group trees up to its first stream, and the stream's tx/ tree.
+// group trees up to its first stream, and the stream's tx/ tree. Plus the
+// handle (take).
 func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (StreamFormat, error) {
+	return rt.sampleStreamFormat(ctx, repoPath, false)
+}
+
+// sampleStreamFormat is the sampling behind DetectStreamFormat, whose
+// comment says what is sampled and what is returned. For a repository just
+// cloned (cloned) it first looks at the tree it samples as a fetch looks at
+// origin's main before it lets it into a repository that has none: a tree
+// that holds, right under documents/ or state/, a collection git takes for
+// its own directory is refused (refuseGitDirCollections), and nothing is
+// sampled.
+//
+// Errors: those of DetectStreamFormat; with cloned,
+// domain.ErrInvalidCollectionName, wrapped, with the name of the
+// collection. A directory the look cannot read is not its error to
+// report: the sample reads documents/ next and fails as it always did,
+// with its own words, and state/ is read by nothing else here.
+// Concurrency: as DetectStreamFormat.
+// Why the look of a clone is here, and not a step of its own in
+// Runtime.Clone: it reads the root of main and its documents/ directory,
+// which the sample reads in the same acquisition of the handle, so a clone
+// pays the state/ directory and a scan of the names, a few microseconds;
+// as a step of its own it took the handle a second time and read the ref,
+// the commit and both trees again (measured: 50 µs and 92 allocations of a
+// clone, 0.3% of its instructions).
+//
+// Time: O(c·w) | Space: O(w), as DetectStreamFormat; with cloned, the
+// state/ directory is read as well, and the names of both scanned.
+func (rt *Runtime) sampleStreamFormat(ctx context.Context, repoPath string, cloned bool) (StreamFormat, error) {
 	if err := ctx.Err(); err != nil {
 		return StreamFormat{}, err
 	}
-	repo, release, err := rt.acquireRepo(repoPath)
+	h, err := rt.take(ctx, repoPath)
 	if err != nil {
 		return StreamFormat{}, err
 	}
-	defer release()
+	defer h.release()
+	repo := h.repo
 
 	ref, root, err := formatSampleTree(repo)
 	if err != nil || root == nil {
 		return StreamFormat{}, err
+	}
+	if cloned {
+		trees := newTreeReader(repo.Storer)
+		trees.keep(root.Hash, root)
+		if err := refuseGitDirCollections(trees, root.Hash, plumbing.ZeroHash); errors.Is(err, domain.ErrInvalidCollectionName) {
+			return StreamFormat{}, err
+		}
 	}
 	result := StreamFormat{Ref: ref.String()}
 	docsEntry := childEntry(root, domain.DocumentsRoot)
@@ -138,11 +175,11 @@ func (rt *Runtime) DetectStreamFormat(ctx context.Context, repoPath string) (Str
 // or a nil tree when neither exists.
 //
 // The refs are refs/heads/main, then formatFallbackRef.
-// Errors: "read <ref>: <cause>"; "read <ref> commit: <cause>"; "read <ref>
-// tree: <cause>".
+// Errors: each names the ref and the failed step, and wraps the cause.
 // Concurrency: the caller holds the handle of repo.
 //
-// Time: O(t) | Space: O(t), where t is the size of the root tree.
+// Time: O(r + t) | Space: O(t), where r is the size of packed-refs, which
+// go-git reads when a loose ref is missing, and t the size of the root tree.
 func formatSampleTree(repo *git.Repository) (plumbing.ReferenceName, *object.Tree, error) {
 	for _, name := range []plumbing.ReferenceName{mainRefName, formatFallbackRef} {
 		ref, err := referenceShared(repo, name)
@@ -171,8 +208,8 @@ func formatSampleTree(repo *git.Repository) (plumbing.ReferenceName, *object.Tre
 // Guarantees: the layout is that of the streams found, or mixed when both
 // kinds are there; the mode is that of the flat stream found or, in a
 // collection that only has sharded ones, of the sharded stream.
-// Errors: "read collection tree <name>: <cause>"; "read stream
-// <collection>/<stream>: <cause>".
+// Errors: each names the collection, or the stream, whose tree cannot be
+// read, and wraps the cause.
 //
 // Time: O(w) | Space: O(w), with w as in DetectStreamFormat.
 func sampleCollectionFormat(s storer.EncodedObjectStorer, collection object.TreeEntry) (collectionFormat, bool, error) {

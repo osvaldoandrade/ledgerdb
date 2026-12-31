@@ -15,10 +15,13 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
-// charSource is a chain.Source whose three methods are scripted, so a test
-// can make Head and All fail (memSource cannot) and count the calls.
+// charSource is a chain.StreamStore of one stream whose three methods are
+// scripted, so a test can make the head and the full read fail (memSource
+// cannot) and count the calls. It names no stream: every path is its one
+// stream.
 //
 // Concurrency: no lock; one goroutine per source.
 type charSource struct {
@@ -31,35 +34,33 @@ type charSource struct {
 	allCalls  int
 }
 
-// Walk runs the scripted walk, or answers chain.ErrWalkUnsupported when
-// there is none.
-func (c *charSource) Walk(_ context.Context, visit func(string, []byte) (bool, error)) error {
+// WalkStreamTxs runs the scripted walk, or answers chain.ErrWalkUnsupported
+// when there is none.
+func (c *charSource) WalkStreamTxs(_ context.Context, _ string, _ chain.WalkOptions, visit func(chain.TxBlob) (bool, error)) error {
 	if c.walk == nil {
 		return chain.ErrWalkUnsupported
 	}
-	return c.walk(visit)
+	return c.walk(func(path string, data []byte) (bool, error) {
+		return visit(chain.TxBlob{Path: path, Bytes: data})
+	})
 }
 
-// Head counts the call and returns the scripted head and error.
-func (c *charSource) Head(context.Context) (string, error) {
+// LoadStreamHead counts the call and returns the scripted head and error.
+func (c *charSource) LoadStreamHead(context.Context, string) (string, int64, error) {
 	c.headCalls++
-	return c.head, c.headErr
+	return c.head, 0, c.headErr
 }
 
-// All counts the call and visits all in order, stopping at visit's first
-// error; after the last blob it returns allErr, so a read can fail after it
-// delivered everything.
+// LoadStreamTxs counts the call and returns all in order, with allErr: a
+// store returns its blobs or its error.
 //
-// Time: O(n·c) | Space: O(1), where n is len(all) and c the cost of one call
-// of visit.
-func (c *charSource) All(_ context.Context, visit func(string, []byte) error) error {
+// Time: O(n) | Space: O(n), where n is len(all).
+func (c *charSource) LoadStreamTxs(context.Context, string) ([]chain.TxBlob, error) {
 	c.allCalls++
-	for _, b := range c.all {
-		if err := visit(b.path, b.data); err != nil {
-			return err
-		}
+	if c.allErr != nil {
+		return nil, c.allErr
 	}
-	return c.allErr
+	return txBlobsOf(c.all), nil
 }
 
 // charWalkOf returns a walk function that delivers blobs in the given order
@@ -183,7 +184,7 @@ func TestCharIndexResultsOnAFixedChain(t *testing.T) {
 	b2 := s.patch(`[{"op":"replace","path":"/a","value":2}]`)
 	b3 := s.patch(`[{"op":"replace","path":"/a","value":3}]`)
 
-	index := chain.NewIndex(dec, sha, chain.IndexOptions{Validate: true})
+	index := chain.NewIndex(dec, chain.IndexOptions{Validate: true})
 	if index.Len() != 0 || len(index.Entries()) != 0 {
 		t.Fatalf("a new index must be empty, got Len=%d Entries=%v", index.Len(), index.Entries())
 	}
@@ -238,7 +239,7 @@ func TestCharIndexAddErrors(t *testing.T) {
 	codec := charCycleCodec()
 
 	t.Run("decode", func(t *testing.T) {
-		index := chain.NewIndex(codec, codec, chain.IndexOptions{Validate: true})
+		index := chain.NewIndex(codec, chain.IndexOptions{Validate: true})
 		for _, tc := range []struct{ path, want string }{
 			{"tx/garbage.txpb", "decode tx tx/garbage.txpb: undecodable"},
 			{"", "decode tx: undecodable"},
@@ -257,7 +258,7 @@ func TestCharIndexAddErrors(t *testing.T) {
 	})
 
 	t.Run("the cause of a decode error stays in the chain", func(t *testing.T) {
-		index := chain.NewIndex(dec, sha, chain.IndexOptions{})
+		index := chain.NewIndex(dec, chain.IndexOptions{})
 		_, cause := dec.Decode([]byte{0xff, 0xff, 0xff})
 		if cause == nil {
 			t.Fatal("the fixture must not decode")
@@ -275,7 +276,7 @@ func TestCharIndexAddErrors(t *testing.T) {
 			{"tx/4_patch.txpb", "invalid tx tx/4_patch.txpb: tx id is required"},
 			{"", "invalid tx: tx id is required"},
 		} {
-			index := chain.NewIndex(codec, codec, chain.IndexOptions{Validate: true})
+			index := chain.NewIndex(codec, chain.IndexOptions{Validate: true})
 			entry, err := index.Add(tc.path, []byte("noid"))
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("path %q: error %q, want %q", tc.path, err, tc.want)
@@ -289,21 +290,21 @@ func TestCharIndexAddErrors(t *testing.T) {
 		}
 		// Without Validate the same tx is indexed: readers keep a document
 		// readable as long as its chain links.
-		index := chain.NewIndex(codec, codec, chain.IndexOptions{})
+		index := chain.NewIndex(codec, chain.IndexOptions{})
 		entry, err := index.Add("tx/4_patch.txpb", []byte("noid"))
-		if err != nil || entry.Hash != "hnoid" || index.Len() != 1 {
+		if err != nil || entry.Hash != codec.real("hnoid") || index.Len() != 1 {
 			t.Fatalf("Validate off: entry %+v, err %v, Len %d", entry, err, index.Len())
 		}
 	})
 
 	t.Run("duplicate", func(t *testing.T) {
-		index := chain.NewIndex(codec, codec, chain.IndexOptions{Validate: true})
+		index := chain.NewIndex(codec, chain.IndexOptions{Validate: true})
 		if _, err := index.Add("tx/1.txpb", []byte("a")); err != nil {
 			t.Fatalf("Add: %v", err)
 		}
 		entry, err := index.Add("tx/copy.txpb", []byte("a"))
-		if err == nil || err.Error() != "duplicate tx hash ha" {
-			t.Fatalf("error %q, want %q", err, "duplicate tx hash ha")
+		if want := "duplicate tx hash " + codec.real("ha"); err == nil || err.Error() != want {
+			t.Fatalf("error %q, want %q", err, want)
 		}
 		if !errors.Is(err, chain.ErrDuplicateHash) || !chain.IsStructural(err) {
 			t.Fatalf("%v must match ErrDuplicateHash", err)
@@ -312,7 +313,7 @@ func TestCharIndexAddErrors(t *testing.T) {
 			t.Fatalf("a rejected duplicate returned %+v and left Len=%d", entry, index.Len())
 		}
 		// The first file keeps its place.
-		if got, _ := index.Get("ha"); got.Path != "tx/1.txpb" {
+		if got, _ := index.Get(codec.real("ha")); got.Path != "tx/1.txpb" {
 			t.Fatalf("the duplicate replaced the first entry: %+v", got)
 		}
 	})
@@ -325,7 +326,7 @@ func TestCharIndexAddErrors(t *testing.T) {
 // these texts under the code "chain_invalid".
 func TestCharIndexChainErrors(t *testing.T) {
 	codec := charCycleCodec()
-	index := chain.NewIndex(codec, codec, chain.IndexOptions{})
+	index := chain.NewIndex(codec, chain.IndexOptions{})
 	for _, raw := range []string{"a", "b", "self", "top"} {
 		if _, err := index.Add("tx/"+raw, []byte(raw)); err != nil {
 			t.Fatalf("Add %s: %v", raw, err)
@@ -335,10 +336,10 @@ func TestCharIndexChainErrors(t *testing.T) {
 		name, head, want string
 		is               error
 	}{
-		{"cycle of two", "ha", "cycle detected at ha", chain.ErrCycle},
-		{"cycle entered from the other side", "hb", "cycle detected at hb", chain.ErrCycle},
-		{"tx that is its own parent", "hs", "cycle detected at hs", chain.ErrCycle},
-		{"dangling parent", "htop", "missing tx hbad", chain.ErrMissingTx},
+		{"cycle of two", codec.real("ha"), "cycle detected at " + codec.real("ha"), chain.ErrCycle},
+		{"cycle entered from the other side", codec.real("hb"), "cycle detected at " + codec.real("hb"), chain.ErrCycle},
+		{"tx that is its own parent", codec.real("hs"), "cycle detected at " + codec.real("hs"), chain.ErrCycle},
+		{"dangling parent", codec.real("htop"), "missing tx " + codec.real("hbad"), chain.ErrMissingTx},
 		{"head not indexed", "hnone", "missing tx hnone", chain.ErrMissingTx},
 	}
 	for _, tc := range cases {
@@ -370,7 +371,7 @@ func TestCharFollowResultsOnAFixedChain(t *testing.T) {
 	p1 := s.patch(`[{"op":"replace","path":"/a","value":2}]`)
 	p2 := s.patch(`[{"op":"replace","path":"/a","value":3}]`)
 
-	follow := chain.NewFollow(dec, sha, chain.FollowOptions{})
+	follow := chain.NewFollow(dec, chain.FollowOptions{})
 	if follow.Complete() || follow.Visited() != 0 || follow.Entries() != nil {
 		t.Fatalf("a new Follow must be empty: complete=%v visited=%d entries=%+v", follow.Complete(), follow.Visited(), follow.Entries())
 	}
@@ -408,7 +409,7 @@ func TestCharFollowResultsOnAFixedChain(t *testing.T) {
 	// A chain without self-contained tx above the root ends at the root.
 	plain := newTestStream(t)
 	root := plain.put(`{"a":0}`)
-	rootOnly := chain.NewFollow(dec, sha, chain.FollowOptions{})
+	rootOnly := chain.NewFollow(dec, chain.FollowOptions{})
 	if stop, err := rootOnly.Visit(root.path, root.data); !stop || err != nil || !rootOnly.Complete() {
 		t.Fatalf("root: stop=%v err=%v complete=%v", stop, err, rootOnly.Complete())
 	}
@@ -427,7 +428,7 @@ func TestCharFollowKeepsUnlinkedBlobsAside(t *testing.T) {
 	b3 := s.patch(`[{"op":"replace","path":"/a","value":2}]`)
 	orphan := newTestStream(t).put(`{"orphan":true}`)
 
-	follow := chain.NewFollow(dec, sha, chain.FollowOptions{})
+	follow := chain.NewFollow(dec, chain.FollowOptions{})
 	visits := []struct {
 		path    string
 		data    []byte
@@ -468,7 +469,7 @@ func TestCharFollowExpectedHead(t *testing.T) {
 	b2 := s.patch(`[{"op":"replace","path":"/a","value":1}]`)
 	b3 := s.patch(`[{"op":"replace","path":"/a","value":2}]`)
 
-	follow := chain.NewFollow(dec, sha, chain.FollowOptions{Head: b2.hash})
+	follow := chain.NewFollow(dec, chain.FollowOptions{Head: b2.hash})
 	if stop, err := follow.Visit(b3.path, b3.data); stop || err != nil || len(follow.Entries()) != 0 {
 		t.Fatalf("a blob newer than the expected head must wait: stop=%v err=%v entries=%d", stop, err, len(follow.Entries()))
 	}
@@ -482,7 +483,7 @@ func TestCharFollowExpectedHead(t *testing.T) {
 		t.Fatalf("Entries = %+v, want %+v", got, want)
 	}
 
-	missing := chain.NewFollow(dec, sha, chain.FollowOptions{Head: "not-in-the-stream"})
+	missing := chain.NewFollow(dec, chain.FollowOptions{Head: "not-in-the-stream"})
 	for _, b := range []testBlob{b3, b2, b1} {
 		if stop, err := missing.Visit(b.path, b.data); stop || err != nil {
 			t.Fatalf("unknown head: stop=%v err=%v", stop, err)
@@ -505,7 +506,7 @@ func TestCharFollowUntilSeesNewestFirstPrefixes(t *testing.T) {
 	b4 := s.patch(`[{"op":"replace","path":"/a","value":3}]`)
 
 	var seen [][]string
-	follow := chain.NewFollow(dec, sha, chain.FollowOptions{Until: func(entries []chain.Entry) bool {
+	follow := chain.NewFollow(dec, chain.FollowOptions{Until: func(entries []chain.Entry) bool {
 		seen = append(seen, hashes(entries))
 		return len(entries) == 3
 	}})
@@ -540,7 +541,7 @@ func TestCharFollowErrors(t *testing.T) {
 	codec := charCycleCodec()
 
 	t.Run("head does not decode", func(t *testing.T) {
-		follow := chain.NewFollow(codec, codec, chain.FollowOptions{})
+		follow := chain.NewFollow(codec, chain.FollowOptions{})
 		stop, err := follow.Visit("tx/9.txpb", []byte("bad"))
 		if !stop || err == nil || err.Error() != "decode tx tx/9.txpb: undecodable" || !errors.Is(err, chain.ErrDecode) {
 			t.Fatalf("stop=%v err=%q", stop, err)
@@ -551,7 +552,7 @@ func TestCharFollowErrors(t *testing.T) {
 	})
 
 	t.Run("waiting parent does not decode", func(t *testing.T) {
-		follow := chain.NewFollow(codec, codec, chain.FollowOptions{Head: "htop"})
+		follow := chain.NewFollow(codec, chain.FollowOptions{Head: codec.real("htop")})
 		if stop, err := follow.Visit("tx/parent.txpb", []byte("bad")); stop || err != nil {
 			t.Fatalf("a blob that is not needed yet must not be decoded: stop=%v err=%v", stop, err)
 		}
@@ -559,13 +560,13 @@ func TestCharFollowErrors(t *testing.T) {
 		if !stop || err == nil || err.Error() != "decode tx tx/parent.txpb: undecodable" {
 			t.Fatalf("stop=%v err=%q", stop, err)
 		}
-		if got := follow.Entries(); len(got) != 1 || got[0].Hash != "htop" {
+		if got := follow.Entries(); len(got) != 1 || got[0].Hash != codec.real("htop") {
 			t.Fatalf("entries linked before the failure: %+v", got)
 		}
 	})
 
 	t.Run("validation", func(t *testing.T) {
-		follow := chain.NewFollow(codec, codec, chain.FollowOptions{Validate: true})
+		follow := chain.NewFollow(codec, chain.FollowOptions{Validate: true})
 		stop, err := follow.Visit("tx/4.txpb", []byte("noid"))
 		if !stop || err == nil || err.Error() != "invalid tx tx/4.txpb: tx id is required" {
 			t.Fatalf("stop=%v err=%q", stop, err)
@@ -574,21 +575,21 @@ func TestCharFollowErrors(t *testing.T) {
 			t.Fatalf("%v must match ErrInvalidTx and its cause", err)
 		}
 		// Validate off: the same tx links.
-		lenient := chain.NewFollow(codec, codec, chain.FollowOptions{})
+		lenient := chain.NewFollow(codec, chain.FollowOptions{})
 		if stop, err := lenient.Visit("tx/4.txpb", []byte("noid")); stop || err != nil || len(lenient.Entries()) != 1 {
 			t.Fatalf("Validate off: stop=%v err=%v entries=%d", stop, err, len(lenient.Entries()))
 		}
 	})
 
 	t.Run("cycle", func(t *testing.T) {
-		follow := chain.NewFollow(codec, codec, chain.FollowOptions{})
+		follow := chain.NewFollow(codec, chain.FollowOptions{})
 		for _, raw := range []string{"a", "b"} {
 			if stop, err := follow.Visit("tx/"+raw, []byte(raw)); stop || err != nil {
 				t.Fatalf("visit %s: stop=%v err=%v", raw, stop, err)
 			}
 		}
 		stop, err := follow.Visit("tx/a-again", []byte("a"))
-		if !stop || err == nil || err.Error() != "cycle detected at ha" || !errors.Is(err, chain.ErrCycle) {
+		if !stop || err == nil || err.Error() != "cycle detected at "+codec.real("ha") || !errors.Is(err, chain.ErrCycle) {
 			t.Fatalf("stop=%v err=%q", stop, err)
 		}
 	})
@@ -611,66 +612,66 @@ func TestCharLoadFallbackErrors(t *testing.T) {
 
 	t.Run("head read fails", func(t *testing.T) {
 		src := &charSource{headErr: headBoom, all: s.blobs}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err != headBoom || entries != nil || src.allCalls != 0 {
 			t.Fatalf("entries=%+v err=%v allCalls=%d", entries, err, src.allCalls)
 		}
 	})
 	t.Run("no HEAD", func(t *testing.T) {
 		src := &charSource{all: s.blobs}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err != chain.ErrStreamNotFound || entries != nil || src.allCalls != 0 {
 			t.Fatalf("entries=%+v err=%v allCalls=%d", entries, err, src.allCalls)
 		}
 	})
 	t.Run("tx read fails", func(t *testing.T) {
 		src := &charSource{head: s.head, all: s.blobs, allErr: allBoom}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err != allBoom || entries != nil {
 			t.Fatalf("entries=%+v err=%v", entries, err)
 		}
 	})
 	t.Run("HEAD without tx files", func(t *testing.T) {
 		src := &charSource{head: s.head}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err != chain.ErrNoTxs || entries != nil {
 			t.Fatalf("entries=%+v err=%v", entries, err)
 		}
 	})
 	t.Run("parent missing", func(t *testing.T) {
 		src := &charSource{head: s.head, all: []testBlob{b2}}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err == nil || err.Error() != "missing tx "+b1.hash || !errors.Is(err, chain.ErrMissingTx) || entries != nil {
 			t.Fatalf("entries=%+v err=%q", entries, err)
 		}
 	})
 	t.Run("two files with the same content", func(t *testing.T) {
 		src := &charSource{head: s.head, all: []testBlob{b1, b2, {path: "tx/copy.txpb", data: b1.data}}}
-		_, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		_, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err == nil || err.Error() != "duplicate tx hash "+b1.hash || !errors.Is(err, chain.ErrDuplicateHash) {
 			t.Fatalf("err=%q", err)
 		}
 	})
 	t.Run("expected head is not read from the source", func(t *testing.T) {
 		src := &charSource{headErr: headBoom, all: s.blobs}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{Head: b2.hash})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{Head: b2.hash})
 		if err != nil || !equalStrings(hashes(entries), []string{b2.hash, b1.hash}) || src.headCalls != 0 {
 			t.Fatalf("entries=%v err=%v headCalls=%d", hashes(entries), err, src.headCalls)
 		}
-		_, err = chain.Load(ctx, src, dec, sha, chain.LoadOptions{Head: "feed"})
+		_, err = chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{Head: "feed"})
 		if err == nil || err.Error() != "missing tx feed" {
 			t.Fatalf("unknown expected head: err=%q", err)
 		}
 	})
 	t.Run("invalid tx with Validate", func(t *testing.T) {
 		codec := charCycleCodec()
-		src := &charSource{head: "hnoid", all: []testBlob{{path: "tx/4.txpb", data: []byte("noid")}}}
-		_, err := chain.Load(ctx, src, codec, codec, chain.LoadOptions{Validate: true})
+		src := &charSource{head: codec.real("hnoid"), all: []testBlob{{path: "tx/4.txpb", data: []byte("noid")}}}
+		_, err := chain.Load(ctx, src, streamTestPath, codec, chain.LoadOptions{Validate: true})
 		if err == nil || err.Error() != "invalid tx tx/4.txpb: tx id is required" {
 			t.Fatalf("err=%q", err)
 		}
 		// Without Validate the chain loads and then misses its parent.
-		_, err = chain.Load(ctx, src, codec, codec, chain.LoadOptions{})
+		_, err = chain.Load(ctx, src, streamTestPath, codec, chain.LoadOptions{})
 		if err == nil || err.Error() != "missing tx hx" {
 			t.Fatalf("Validate off: err=%q", err)
 		}
@@ -692,15 +693,15 @@ func TestCharLoadLazyWalkErrors(t *testing.T) {
 
 	t.Run("walk error", func(t *testing.T) {
 		src := &charSource{walk: func(func(string, []byte) (bool, error)) error { return walkBoom }, head: s.head, all: s.blobs}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err != walkBoom || entries != nil || src.allCalls != 0 || src.headCalls != 0 {
 			t.Fatalf("entries=%+v err=%v all=%d head=%d", entries, err, src.allCalls, src.headCalls)
 		}
 	})
 	t.Run("linked blob does not decode", func(t *testing.T) {
 		codec := charCycleCodec()
-		src := &charSource{walk: charWalkOf(testBlob{path: "tx/9.txpb", data: []byte("bad")}), head: "hbad"}
-		entries, err := chain.Load(ctx, src, codec, codec, chain.LoadOptions{})
+		src := &charSource{walk: charWalkOf(testBlob{path: "tx/9.txpb", data: []byte("bad")}), head: codec.real("hbad")}
+		entries, err := chain.Load(ctx, src, streamTestPath, codec, chain.LoadOptions{})
 		if err == nil || err.Error() != "decode tx tx/9.txpb: undecodable" || entries != nil || src.allCalls != 0 {
 			t.Fatalf("entries=%+v err=%q all=%d", entries, err, src.allCalls)
 		}
@@ -708,9 +709,9 @@ func TestCharLoadLazyWalkErrors(t *testing.T) {
 	t.Run("cycle", func(t *testing.T) {
 		codec := charCycleCodec()
 		a, b := testBlob{path: "tx/a", data: []byte("a")}, testBlob{path: "tx/b", data: []byte("b")}
-		src := &charSource{walk: charWalkOf(a, b, a), head: "ha"}
-		_, err := chain.Load(ctx, src, codec, codec, chain.LoadOptions{})
-		if err == nil || err.Error() != "cycle detected at ha" || src.allCalls != 0 {
+		src := &charSource{walk: charWalkOf(a, b, a), head: codec.real("ha")}
+		_, err := chain.Load(ctx, src, streamTestPath, codec, chain.LoadOptions{})
+		if err == nil || err.Error() != "cycle detected at "+codec.real("ha") || src.allCalls != 0 {
 			t.Fatalf("err=%q all=%d", err, src.allCalls)
 		}
 	})
@@ -721,21 +722,21 @@ func TestCharLoadLazyWalkErrors(t *testing.T) {
 			},
 			head: s.head, all: s.blobs,
 		}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err != nil || !equalStrings(hashes(entries), []string{b2.hash, b1.hash}) || src.allCalls != 1 || src.headCalls != 1 {
 			t.Fatalf("entries=%v err=%v all=%d head=%d", hashes(entries), err, src.allCalls, src.headCalls)
 		}
 	})
 	t.Run("unresolved walk falls back", func(t *testing.T) {
 		src := &charSource{walk: charWalkOf(b2), head: s.head, all: s.blobs}
-		entries, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{})
+		entries, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{})
 		if err != nil || !reflect.DeepEqual(entries, []chain.Entry{charEntryOf(b2), charEntryOf(b1)}) || src.allCalls != 1 {
 			t.Fatalf("entries=%+v err=%v all=%d", entries, err, src.allCalls)
 		}
 	})
 	t.Run("empty walk of a stream without HEAD", func(t *testing.T) {
 		src := &charSource{walk: charWalkOf()}
-		if _, err := chain.Load(ctx, src, dec, sha, chain.LoadOptions{}); err != chain.ErrStreamNotFound {
+		if _, err := chain.Load(ctx, src, streamTestPath, dec, chain.LoadOptions{}); err != chain.ErrStreamNotFound {
 			t.Fatalf("err=%v, want ErrStreamNotFound", err)
 		}
 	})
@@ -907,7 +908,7 @@ func TestCharReplayErrors(t *testing.T) {
 		{"unknown op, hash unknown", []chain.Entry{entry("", unknown), entry("h1", put)}, appendPatcher{}, "invalid tx op", domain.ErrInvalidOp, true},
 		{"no patcher", []chain.Entry{entry("h2", patch), entry("h1", put)}, nil, "patcher not configured", chain.ErrPatcherRequired, true},
 		{"no patcher is reported before a missing base", []chain.Entry{entry("h1", patch)}, nil, "patcher not configured", chain.ErrPatcherRequired, true},
-		{"patcher fails", []chain.Entry{entry("h2", patch), entry("h1", put)}, failingPatcher{err: errBoom}, "boom", errBoom, true},
+		{"patcher fails", []chain.Entry{entry("h2", patch), entry("h1", put)}, fakes.Patcher{Err: errBoom}, "boom", errBoom, true},
 		{"empty chain", nil, appendPatcher{}, "no tx blobs found", chain.ErrNoTxs, true},
 	}
 	replays := []struct {

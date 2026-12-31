@@ -3,13 +3,12 @@
 // pkg/ledgerdbsdk (their api_characterization_test.go and
 // testdata/exported_api.golden).
 //
-// It exists for tests only: no production package imports it, which is why
-// internal/archtest leaves internal/testutil out of the layering.
+// It exists for tests only (see package testutil).
 //
-// Concurrency: Render and Diff share no state; any goroutine may call them.
+// Concurrency: Render and Check share no state; any goroutine may call them.
 // Why a package and not a _test.go file: Go shares no test helper between
-// the tests of two packages, and the two golden tests carried identical
-// copies of this renderer. Why syntax and not types: go/parser and go/ast
+// the tests of two packages, and the two golden tests need the same
+// renderer. Why syntax and not types: go/parser and go/ast
 // need no build of the package's dependencies, so the golden tests stay fast;
 // the price is that an exported variable declared without a type must get
 // its type from the caller (Render's varType).
@@ -27,6 +26,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // file is one parsed source file and the packages it imports, keyed by the
@@ -44,6 +46,37 @@ type apiType struct {
 	methods []string
 }
 
+// Check is the golden test of the exported API of a package: it renders the
+// package in the working directory, which go test makes the directory of the
+// package under test, and compares the text with the golden file at golden,
+// or rewrites that file when update is set. pkg names the package in the
+// failure ("pkg/ledgerdb").
+//
+// Requires: varType as Render takes it; update is the -update flag of the
+// calling test, which each package declares itself, because the flag package
+// registers a flag once per test binary.
+// Guarantees: with update the golden file is written and tb does not fail;
+// otherwise the file is only read (see testutil.CheckGolden).
+// Errors: it fails tb when the package does not render, when the golden file
+// cannot be read or written, and, with the golden path and the lines that
+// differ (testutil.Diff), when the API differs from the file.
+// Why one helper: the golden tests of pkg/ledgerdb and pkg/ledgerdbsdk
+// make the same comparison, so a change to it (the line endings of a
+// Windows checkout, the failure text) is made once.
+//
+// Time: see Render, plus the size of the golden file and, when the API
+// differs, the cost of testutil.Diff.
+func Check(tb testing.TB, pkg, golden string, update bool, varType func(name string) (string, bool)) {
+	tb.Helper()
+	got, err := Render(".", varType)
+	if err != nil {
+		tb.Fatalf("render the exported API: %v", err)
+	}
+	if want, same := testutil.CheckGolden(tb, golden, got, update); !same {
+		tb.Fatalf("the exported API of %s changed (%s):\n%s", pkg, golden, testutil.Diff(want, got, nil))
+	}
+}
+
 // Render renders the exported API declared by the non-test Go files of dir:
 // constants with their values, variables with their static types,
 // functions, and types with their exported fields (declaration order, tags
@@ -59,15 +92,15 @@ type apiType struct {
 // constants, variables and functions, each group after a blank line, then
 // every exported type in name order with its sorted methods; methods of a
 // type the package does not export are left out.
-// Errors: the error of reading dir or parsing a file; "no Go files in
-// <dir>"; "<file> declares package <p>, want <q>" for files of two
-// packages; and an error naming every exported variable whose type is
-// neither declared nor known to varType, so that a gap in the golden file
-// cannot go unnoticed.
+// Errors: the error of reading dir or of parsing a file, as it is; an error
+// when dir holds no Go file or the files of two packages; and one naming
+// every exported variable whose type is neither declared nor known to
+// varType, so that a gap in the golden file cannot go unnoticed.
 //
 // Time: O(s + d·log d) | Space: O(s), where s is the size of the package's
-// sources and d the number of exported declarations.
-func Render(dir string, varType func(name string) (string, bool)) (string, error) {
+// sources and d the number of exported declarations, plus the listing of
+// dir (see parse).
+func Render(dir string, varType func(name string) (string, bool)) (string, error) { //nolint:funlen,gocognit // test support: one pass over every declaration, a case per kind; the limits are those of the code that ships
 	files, pkgName, err := parse(dir)
 	if err != nil {
 		return "", err
@@ -154,12 +187,12 @@ func Render(dir string, varType func(name string) (string, bool)) (string, error
 // parse parses the non-test Go files of dir in name order and returns them
 // with the name of their package.
 //
-// Errors: the error of reading dir or parsing a file; "no Go files in
-// <dir>"; "<file> declares package <p>, want <q>" when the files declare
-// two packages.
+// Errors: the error of reading dir or of parsing a file, as it is; an error
+// that names dir when it holds no Go file, and one that names the file and
+// both packages when the files declare two.
 //
-// Time: O(s + f·log f) | Space: O(s), where s is the size of the files and
-// f their number.
+// Time: O(s + e·log e) | Space: O(s + e), where s is the size of the files
+// it parses and e the number of entries of dir, which os.ReadDir sorts.
 func parse(dir string) ([]*file, string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -486,7 +519,7 @@ func (f *file) fieldTypes(list *ast.FieldList) []string {
 //
 // Time: O(n·l) | Space: O(n·l), where n is the number of nodes of e and l
 // the length of its text: each level copies the text of the levels below.
-func (f *file) expr(e ast.Expr) string {
+func (f *file) expr(e ast.Expr) string { //nolint:funlen // test support: one case per kind of expression of go/ast
 	switch x := e.(type) {
 	case *ast.Ident:
 		return x.Name
@@ -557,52 +590,4 @@ func (f *file) expr(e ast.Expr) string {
 	default:
 		return types.ExprString(e)
 	}
-}
-
-// Diff describes how got differs from want, for a failure message: the
-// first line that differs, then each line only want has ("- ") and each
-// line only got has ("+ "), counted with multiplicity, in their order.
-//
-// Guarantees: "" when want and got are equal.
-//
-// Time: O(L) | Space: O(L), where L is the total length of want and got.
-func Diff(want, got string) string {
-	wantLines := strings.Split(want, "\n")
-	gotLines := strings.Split(got, "\n")
-	var out strings.Builder
-	for i := 0; i < max(len(wantLines), len(gotLines)); i++ {
-		w, g := "<end of file>", "<end of file>"
-		if i < len(wantLines) {
-			w = wantLines[i]
-		}
-		if i < len(gotLines) {
-			g = gotLines[i]
-		}
-		if w != g {
-			fmt.Fprintf(&out, "first difference at line %d:\n  golden: %s\n  now:    %s\n", i+1, w, g)
-			break
-		}
-	}
-	count := func(lines []string) map[string]int {
-		m := map[string]int{}
-		for _, line := range lines {
-			m[line]++
-		}
-		return m
-	}
-	inWant, inGot := count(wantLines), count(gotLines)
-	for _, line := range wantLines {
-		if inGot[line] < inWant[line] {
-			fmt.Fprintf(&out, "- %s\n", line)
-			inGot[line]++
-		}
-	}
-	inGot = count(gotLines)
-	for _, line := range gotLines {
-		if inWant[line] < inGot[line] {
-			fmt.Fprintf(&out, "+ %s\n", line)
-			inWant[line]++
-		}
-	}
-	return out.String()
 }

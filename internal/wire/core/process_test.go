@@ -1,10 +1,14 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -203,6 +207,81 @@ func TestReposOfAProcessShareItsCodecs(t *testing.T) {
 					t.Errorf("repo %d: the %s service holds the generator at %#x, want the one of the process at %#x", i, s.name, gen, processIDs)
 				}
 			}
+		}
+	}
+}
+
+// TestAFailedCompactionIsLoggedThroughTheLoggerOfTheProcess checks where a
+// process says that a merge of its packs failed, which no write reports: as
+// a warning of the logger its owner handed it (SetLogger), with nothing on
+// the default logger of log/slog, and, while it was handed none, as a
+// warning of that default logger, which is all a program that embeds the
+// SDK can configure. Before, the hook always logged through the default
+// logger, and the CLI reached it only because it had installed its own
+// there.
+//
+// The failure is a real one: the pack of the first write is damaged, and
+// the write that makes a compaction due (the 24th pack) cannot merge it.
+// The test replaces the default logger while it runs, so it is not
+// parallel.
+//
+// Time: O(w) | Space: O(w), where w is the number of writes: at most 40 per
+// process, two processes.
+func TestAFailedCompactionIsLoggedThroughTheLoggerOfTheProcess(t *testing.T) {
+	var byDefault bytes.Buffer
+	saved := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&byDefault, nil)))
+	t.Cleanup(func() { slog.SetDefault(saved) })
+	ctx := context.Background()
+
+	for _, handedOver := range []bool{true, false} {
+		byDefault.Reset()
+		var handed bytes.Buffer
+		p := NewProcess()
+		// No pack file stays open between two writes: Windows does not let
+		// the test rewrite one that the process holds.
+		p.Git.SetClosePackFilesWhenIdle(true)
+		if handedOver {
+			p.SetLogger(slog.New(slog.NewTextHandler(&handed, nil)))
+		}
+		r, manifest := newTestRepo(t, p)
+		put := r.PutService(manifest.StreamLayout, manifest.HistoryMode)
+		write := func(i int) {
+			t.Helper()
+			if _, err := put.Put(ctx, "users", fmt.Sprintf("u%d", i), []byte(`{"n":1}`)); err != nil {
+				t.Fatalf("put %d: %v", i, err)
+			}
+		}
+		write(0)
+		packs, err := filepath.Glob(filepath.Join(r.repoPath, "objects", "pack", "pack-*.pack"))
+		if err != nil || len(packs) == 0 {
+			t.Fatalf("the packs of the first write: %v, %v", packs, err)
+		}
+		// One byte flipped inside the first entry of the pack (not its
+		// trailer): no later write reads the objects of the first one.
+		content, err := os.ReadFile(packs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		content[16] ^= 0xff
+		_ = os.Chmod(packs[0], 0o644)
+		if err := os.WriteFile(packs[0], content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i < 40 && handed.Len() == 0 && byDefault.Len() == 0; i++ {
+			write(i)
+		}
+		p.Close()
+
+		logged, silent, name := &handed, &byDefault, "the logger the process was handed"
+		if !handedOver {
+			logged, silent, name = &byDefault, &handed, "the default logger"
+		}
+		if got := logged.String(); !strings.Contains(got, `level=WARN msg="pack compaction failed" repo=`) || !strings.Contains(got, r.repoPath) {
+			t.Errorf("handed over = %v: %s got %q; want the warning of the failed compaction, with the repository", handedOver, name, got)
+		}
+		if silent.Len() != 0 {
+			t.Errorf("handed over = %v: the other logger got %q; want nothing", handedOver, silent.String())
 		}
 	}
 }

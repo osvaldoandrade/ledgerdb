@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // TestIndexNamesThatCollideKeepEachCollectionsIndex checks the third naming
@@ -33,11 +34,11 @@ idx_collection_x_a_b|collection_x|CREATE INDEX "idx_collection_x_a_b" ON "collec
 idx_collection_x_a_b_125e835e|collection_x_a|CREATE INDEX "idx_collection_x_a_b_125e835e" ON "collection_x_a" (json_extract(payload, '$.b'))
 `
 	sync()
-	charEqualText(t, "indexes after the first sync", charRows(t, store.DB(), query), want)
+	testutil.EqualText(t, "indexes after the first sync", charRows(t, store.DB(), query), want)
 	rootpages := charRows(t, store.DB(), "SELECT name, rootpage FROM sqlite_master WHERE type = 'index' ORDER BY name")
 
 	sync()
-	charEqualText(t, "indexes after the second sync", charRows(t, store.DB(), query), want)
-	charEqualText(t, "root pages after the second sync (no index rebuilt)",
+	testutil.EqualText(t, "indexes after the second sync", charRows(t, store.DB(), query), want)
+	testutil.EqualText(t, "root pages after the second sync (no index rebuilt)",
 		charRows(t, store.DB(), "SELECT name, rootpage FROM sqlite_master WHERE type = 'index' ORDER BY name"), rootpages)
 }

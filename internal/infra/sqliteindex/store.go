@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
 
@@ -15,55 +16,42 @@ import (
 //
 // Invariants: db has a single connection, whose settings come from the data
 // source name (see dataSourceName), and the schema is at SchemaVersion.
-// readers holds at most maxReaders statements, each prepared on db for the
-// collection that keys it and the table it names (readDocSQL); Close and
-// Reset empty it. stateRead, when set, is getStateSQL prepared on db, until
-// Close. While vouched is set, state is the state the last
-// transaction of this Store that checked it left recorded, and exact names,
-// for each collection in it, the unique specs (their fingerprint) whose
-// duplicates that transaction or one before it left exact in
-// ledger_index_violations; a commit that did not check the state, a failed
-// one and Reset clear all three.
+// clock is never nil. readers holds the statements ReadDoc prepared and
+// vouch what the Store knows of the recorded duplicates, each with its own
+// invariant and lock (readerCache, vouching); Close and Reset empty the
+// first, and Reset the second. stateRead, when set, is getStateSQL prepared
+// on db, until Close. rows holds the row statements of the tables the Store
+// wrote, which never change.
 // Concurrency: safe for concurrent use. Calls take turns on the connection,
 // and a call made while a transaction of the same Store is open waits until
-// that transaction ends or the call's context is done. readMu guards
-// readers, stateRead and closed, and syncMu vouched, state, stateArgs,
-// exact and rows; neither is held while
-// the connection is waited for, and syncMu is held across the commit of a
-// transaction, which already has the connection (see storeTx.Commit).
+// that transaction ends or the call's context is done. stateMu guards
+// stateRead and closed, and rowsMu rows; no lock of the Store is held while
+// the connection is waited for, but vouch's, which is held across the commit
+// of a transaction that already has the connection (see storeTx.Commit).
 // Why one connection: nothing can interleave with an index batch, and an
 // in-memory sidecar (":memory:", one database per connection in SQLite)
 // stays one database.
-// Why the Store remembers which duplicates are exact: the file does not
-// record which unique specs its violations were computed for, so a sync
-// could only trust them by scanning every key again; a Store that made them
-// exact itself, and sees the state it left still recorded, knows that
-// nothing was written since (see storeTx.vouchedFor). A Store opened later,
-// in this process or another, knows nothing and scans.
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	clock chain.Clock // the time a duplicate key is stamped with when it is first seen
 
-	readMu    sync.Mutex
-	readers   map[string]docReader // ReadDoc's statement of a collection, prepared at its first read
-	stateRead *sql.Stmt            // getStateSQL, prepared at the first GetState; nil before it and once closed
-	closed    bool                 // Close ran: nothing is prepared any more
+	readers readerCache // ReadDoc's statements, one per collection it read
+	vouch   vouching    // which recorded duplicates the Store left exact, and at which state
 
-	syncMu    sync.Mutex
-	vouched   bool
-	state     indexapp.State
-	stateArgs [2]any // the commit and the state tree of state, as statement arguments (see storeTx.SetState)
-	exact     map[string]string
-	rows      map[string][2]string // the row statements of a table (rowSQL), formatted at its first use
+	stateMu   sync.Mutex
+	stateRead *sql.Stmt // getStateSQL, prepared at the first GetState; nil before it and once closed
+	closed    bool      // Close ran: nothing is prepared any more
+
+	rowsMu sync.Mutex
+	rows   map[string][2]string // the row statements of a table (rowSQL), formatted at its first use
 }
 
 // docReader is the statement ReadDoc keeps for a collection: stmt is
-// readDocSQL of the collection, table and legacy: table is the one the
-// registry gave the collection when the statement was prepared, or, with
-// legacy, the one its name derives, which the registry gave to no one.
+// readDocSQL of the collection and table, the table the collection had when
+// the statement was prepared.
 type docReader struct {
-	table  string
-	legacy bool
-	stmt   *sql.Stmt
+	table string
+	stmt  *sql.Stmt
 }
 
 // maxReaders bounds the statements ReadDoc keeps prepared. A sidecar has one
@@ -72,11 +60,128 @@ type docReader struct {
 // the collections beyond it prepare theirs again.
 const maxReaders = 256
 
+// readerCache is the statements ReadDoc keeps prepared, one per collection.
+//
+// Invariants: it holds at most maxReaders statements; the one of a
+// collection is readDocSQL of that collection and of the table its entry
+// names, prepared on the database of the Store. A statement leaves the cache
+// before it is closed, so a read finds an open statement or none.
+// Concurrency: mu guards the map, and is never held while a statement is
+// prepared or closed, which both wait for the connection: nothing waits
+// behind a read for the lock. A statement that is replaced, evicted or
+// forgotten is closed once the reads that run it have ended; a read that
+// still holds it then fails and retries (see Store.ReadDoc).
+type readerCache struct {
+	mu      sync.Mutex
+	readers map[string]docReader
+}
+
+// kept returns the statement kept for collection, and whether there is one.
+func (c *readerCache) kept(collection string) (docReader, bool) {
+	c.mu.Lock()
+	reader, ok := c.readers[collection]
+	c.mu.Unlock()
+	return reader, ok
+}
+
+// keep makes fresh the statement of collection, unless one of the same
+// table is kept already, which another read prepared first.
+//
+// Guarantees: reader is the statement the cache holds for the collection
+// when it returns, and kept reports that it was there before the call.
+// stale, when not nil, is a statement the cache no longer holds, for the
+// caller to close: fresh's own when another read was first, the one fresh
+// replaced, or one of another collection, whichever, evicted to keep the
+// bound.
+//
+// Time: O(1) | Space: O(1) amortized.
+func (c *readerCache) keep(collection string, fresh docReader) (reader docReader, kept bool, stale *sql.Stmt) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	held, ok := c.readers[collection]
+	switch {
+	case ok && held.table == fresh.table:
+		return held, true, fresh.stmt
+	case ok:
+		stale = held.stmt
+	default:
+		for other, old := range c.readers {
+			if len(c.readers) < maxReaders {
+				break
+			}
+			stale = old.stmt
+			delete(c.readers, other)
+		}
+	}
+	if c.readers == nil {
+		c.readers = make(map[string]docReader)
+	}
+	c.readers[collection] = fresh
+	return fresh, false, stale
+}
+
+// forget closes reader, a statement of collection that failed or read a
+// table that is not the collection's, and drops it from the cache when it
+// is still the one kept: the next read prepares one for the table the
+// registry names.
+func (c *readerCache) forget(collection string, reader docReader) {
+	c.mu.Lock()
+	if c.readers[collection] == reader {
+		delete(c.readers, collection)
+	}
+	c.mu.Unlock()
+	_ = reader.stmt.Close()
+}
+
+// drop empties the cache and closes every statement it held: Close calls it
+// before the database closes, and Reset after it dropped the tables they
+// read.
+//
+// Time: O(c) | Space: O(1), where c is the number of statements kept.
+func (c *readerCache) drop() {
+	c.mu.Lock()
+	readers := c.readers
+	c.readers = nil
+	c.mu.Unlock()
+	for _, reader := range readers {
+		_ = reader.stmt.Close()
+	}
+}
+
+// vouching is what a Store remembers, from one of its transactions to the
+// next, of the duplicates recorded in ledger_index_violations, so that a
+// sync of a collection whose specs did not change does not scan every key
+// again.
+//
+// Invariants: while held is set, state is the state the last transaction of
+// the Store that checked it left recorded, stateArgs that state as statement
+// arguments (see storeTx.SetState), and exact names, for each collection in
+// it, the unique specs (their fingerprint) whose duplicates that
+// transaction or one before it left exact: found by a scan of every key, and
+// every row the Store wrote since re-checked for those very specs. A commit
+// that did not check the state, a failed one and Reset clear all of it.
+// Concurrency: mu guards every field. It is held across the commit of a
+// transaction (storeTx.Commit), which keeps no one waiting who is not
+// waiting for the connection already.
+// Why the Store remembers this: the file does not record which unique specs
+// its violations were computed for, so a sync could only trust them by
+// scanning every key again; a Store that made them exact itself, and sees
+// the state it left still recorded, knows that nothing was written since
+// (see storeTx.vouchedFor). A Store opened later, in this process or
+// another, knows nothing and scans.
+type vouching struct {
+	mu        sync.Mutex
+	held      bool
+	state     indexapp.State
+	stateArgs [2]any
+	exact     map[string]string
+}
+
 // readDocAttempts bounds the statements ReadDoc runs for one read. The
 // first may be prepared for the table the collection had before a rebuild
 // gave it another, and says so; the second reads the table the registry
-// names, or the one a sidecar written before the registry holds. More are
-// needed only when the sidecar is rebuilt again between two of them.
+// names. More are needed only when the sidecar is rebuilt again between two
+// of them.
 const readDocAttempts = 4
 
 // errReadDocUnstable ends a ReadDoc whose every attempt found that the
@@ -98,11 +203,11 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	s.forgetReaders()
-	s.readMu.Lock()
+	s.readers.drop()
+	s.stateMu.Lock()
 	stateRead := s.stateRead
 	s.stateRead, s.closed = nil, true
-	s.readMu.Unlock()
+	s.stateMu.Unlock()
 	if stateRead != nil {
 		_ = stateRead.Close()
 	}
@@ -124,14 +229,14 @@ const getStateSQL = "SELECT last_commit, last_state_tree FROM ledger_index_state
 // GetState returns the last indexed commit and state tree. A sidecar whose
 // state row was removed reads as nothing indexed, the zero State.
 //
-// Errors: "read index state: " and the cause (context errors, sql: database
-// is closed, a missing table).
+// Errors: each names the failed step and wraps the cause (context errors,
+// sql: database is closed, a missing table).
 // Concurrency: waits for an open transaction of the Store (see Store).
 // Why a statement the Store keeps prepared: every sync starts here, and the
 // kept statement answers in half the time of its text (measured at the
 // store: 2.7 µs against 5.4 µs) for two allocations more. Why the text all
 // the same when the kept statement fails or is not there: the text reports
-// what is wrong in the words this read always had (a statement that Close
+// what is wrong in the words of this read (a statement that Close
 // closed under the read would say so, not that the database is closed), and
 // a failing read is no path to keep short.
 //
@@ -161,14 +266,14 @@ func (s *Store) GetState(ctx context.Context) (indexapp.State, error) {
 //
 // Guarantees: one statement is kept; of two goroutines that prepare it at
 // once, the second closes its own.
-// Concurrency: takes readMu, but not while it prepares or closes, which
+// Concurrency: takes stateMu, but not while it prepares or closes, which
 // wait for the connection.
 //
 // Time: O(1) | Space: O(1); the first call compiles the statement.
 func (s *Store) stateStatement(ctx context.Context) *sql.Stmt {
-	s.readMu.Lock()
+	s.stateMu.Lock()
 	kept, closed := s.stateRead, s.closed
-	s.readMu.Unlock()
+	s.stateMu.Unlock()
 	if kept != nil || closed {
 		return kept
 	}
@@ -176,11 +281,11 @@ func (s *Store) stateStatement(ctx context.Context) *sql.Stmt {
 	if err != nil {
 		return nil
 	}
-	s.readMu.Lock()
+	s.stateMu.Lock()
 	if kept = s.stateRead; kept == nil && !s.closed {
 		s.stateRead, kept, fresh = fresh, fresh, nil
 	}
-	s.readMu.Unlock()
+	s.stateMu.Unlock()
 	if fresh != nil {
 		_ = fresh.Close() // another read was first, or the Store closed meanwhile
 	}
@@ -190,13 +295,13 @@ func (s *Store) stateStatement(ctx context.Context) *sql.Stmt {
 // Begin starts a transaction, holding the database's write lock from the
 // start (_txlock=immediate), and returns it as an indexapp.StoreTx.
 //
-// Errors: "begin index transaction: " and the cause: a context error, sql:
-// database is closed, or SQLITE_BUSY once another process has held the write
-// lock for the whole busy timeout.
+// Errors: each names the failed step and wraps the cause: a context error,
+// sql: database is closed, or SQLITE_BUSY once another process has held the
+// write lock for the whole busy timeout.
 // Concurrency: the transaction holds the Store's only connection until it
 // commits or rolls back; meanwhile every other call of the Store waits.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1): one BEGIN IMMEDIATE.
 func (s *Store) Begin(ctx context.Context) (indexapp.StoreTx, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -215,26 +320,26 @@ func (s *Store) Begin(ctx context.Context) (indexapp.StoreTx, error) {
 // Guarantees: the texts of a table never change; a table that was dropped
 // keeps its entry, which costs its two texts and is right again when a
 // rebuild gives the name back.
-// Concurrency: takes syncMu, not while it formats; two transactions never
+// Concurrency: takes rowsMu, not while it formats; two transactions never
 // format at once (one connection), and a second entry would be equal.
 //
 // Time: O(1) for a table the Store has met; else O(n) | Space: O(n), where
 // n is the length of the statements.
 func (s *Store) rowSQL(table string) (upsert, get string) {
-	s.syncMu.Lock()
+	s.rowsMu.Lock()
 	texts, ok := s.rows[table]
-	s.syncMu.Unlock()
+	s.rowsMu.Unlock()
 	if ok {
 		return texts[0], texts[1]
 	}
 	quoted := QuoteIdent(table)
 	texts = [2]string{fmt.Sprintf(upsertDocSQL, quoted), fmt.Sprintf(getDocSQL, quoted)}
-	s.syncMu.Lock()
+	s.rowsMu.Lock()
 	if s.rows == nil {
 		s.rows = make(map[string][2]string)
 	}
 	s.rows[table] = texts
-	s.syncMu.Unlock()
+	s.rowsMu.Unlock()
 	return texts[0], texts[1]
 }
 
@@ -244,37 +349,48 @@ func (s *Store) rowSQL(table string) (upsert, get string) {
 //
 // Guarantees: after a commit that checked the state (SetState), the Store
 // vouches for the collections tx left exact (a full refresh, and no row
-// written after the last refresh unless the collection has no unique spec,
-// whose rows cannot collide) and, when the state tx expected is the one the
-// Store left, for those it vouched for before and tx did not write without
-// refreshing them. Any other end forgets everything: the sidecar may hold
-// what the Store did not see.
-// Concurrency: the caller holds syncMu, since before tx committed (see
+// written after the last refresh of the same specs unless the collection
+// has no unique spec, whose rows cannot collide) and, when the state tx
+// expected is the one the Store left, for those it vouched for before and
+// tx did not write without refreshing them for the specs vouched for. Any
+// other end forgets everything: the sidecar may hold what the Store did not
+// see.
+// Concurrency: the caller holds mu, since before tx committed (see
 // storeTx.Commit).
 //
-// Time: O(c) | Space: O(c) the first time a collection is met, O(1) after,
-// where c is the number of collections tx used.
-func (s *Store) remember(tx *storeTx, committed bool) {
+// Time: O(c + v) | Space: O(c) the first time a collection is met, O(1)
+// after, where c is the number of collections tx used and v the number the
+// Store vouches for, cleared unless tx followed the state the Store left.
+func (v *vouching) remember(tx *storeTx, committed bool) {
 	if !committed || !tx.checked {
-		s.vouched, s.stateArgs = false, [2]any{}
-		clear(s.exact)
+		v.held, v.stateArgs = false, [2]any{}
+		clear(v.exact)
 		return
 	}
-	if !s.vouched || s.state != tx.expected {
-		clear(s.exact)
+	if !v.held || v.state != tx.expected {
+		clear(v.exact)
 	}
 	for collection, t := range tx.tables {
 		switch {
 		case t.exact && (t.unique == "" || !t.dirty):
-			if s.exact == nil {
-				s.exact = make(map[string]string)
+			if v.exact == nil {
+				v.exact = make(map[string]string)
 			}
-			s.exact[collection] = t.unique
-		case t.dirty && s.exact[collection] != "":
-			delete(s.exact, collection)
+			v.exact[collection] = t.unique
+		case t.dirty && v.exact[collection] != "":
+			delete(v.exact, collection)
 		}
 	}
-	s.vouched, s.state, s.stateArgs = true, tx.next, tx.nextArgs
+	v.held, v.state, v.stateArgs = true, tx.next, tx.nextArgs
+}
+
+// forget drops everything the Store vouched for: Reset calls it once the
+// rows and the duplicates are gone.
+func (v *vouching) forget() {
+	v.mu.Lock()
+	v.held, v.stateArgs = false, [2]any{}
+	clear(v.exact)
+	v.mu.Unlock()
 }
 
 // expectedArgs returns the commit and the state tree of expected as
@@ -282,16 +398,14 @@ func (s *Store) remember(tx *storeTx, committed bool) {
 // last transaction left, which is what the next transaction of a sidecar
 // nothing else writes expects, and new ones otherwise.
 //
-// Concurrency: takes syncMu.
+// Concurrency: takes mu.
 // Why kept: a string costs an allocation each time it becomes an argument,
 // and the state a transaction expects is the one the transaction before it
 // recorded, whose arguments were made then.
-//
-// Time: O(1) | Space: O(1); allocates when the Store did not leave expected.
-func (s *Store) expectedArgs(expected indexapp.State) [2]any {
-	s.syncMu.Lock()
-	args, kept := s.stateArgs, s.vouched && s.state == expected
-	s.syncMu.Unlock()
+func (v *vouching) expectedArgs(expected indexapp.State) [2]any {
+	v.mu.Lock()
+	args, kept := v.stateArgs, v.held && v.state == expected
+	v.mu.Unlock()
 	if kept {
 		return args
 	}
@@ -303,14 +417,25 @@ func (s *Store) expectedArgs(expected indexapp.State) [2]any {
 // records recorded: the Store left them so, in a transaction that left that
 // state or an earlier one it has followed since.
 //
-// Concurrency: takes syncMu.
+// Concurrency: takes mu.
+func (v *vouching) vouches(collection, unique string, recorded indexapp.State) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	got, ok := v.exact[collection]
+	return ok && got == unique && v.held && v.state == recorded
+}
+
+// specs returns the fingerprint of the unique specs the Store vouches for
+// in collection, and whether it vouches for any (the fingerprint of no spec
+// is ""): what an incremental refresh of a transaction without a full one
+// must have covered for the Store to go on vouching (storeTx.settled).
 //
-// Time: O(1) | Space: O(1).
-func (s *Store) vouches(collection, unique string, recorded indexapp.State) bool {
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
-	got, ok := s.exact[collection]
-	return ok && got == unique && s.vouched && s.state == recorded
+// Concurrency: takes mu.
+func (v *vouching) specs(collection string) (string, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	unique, ok := v.exact[collection]
+	return unique, ok && v.held
 }
 
 // Reset empties the sidecar for a rebuild from the first commit: it drops
@@ -324,10 +449,9 @@ func (s *Store) vouches(collection, unique string, recorded indexapp.State) bool
 // Guarantees: a reset that fails changes nothing; a cancelled context does
 // nothing at all.
 // Errors: the context's error, bare, when ctx is done before the reset
-// begins. Other errors name the failed step ("begin reset transaction: ",
-// "list collections: ", "drop table <table>: ", "clear unique violations: ")
-// and wrap the cause; TestCharDamagedSidecarErrors and
-// TestCharStoreAfterCloseAndCancel pin their texts.
+// begins. Other errors name the failed step and wrap the cause;
+// TestCharDamagedSidecarErrors and TestCharStoreAfterCloseAndCancel pin
+// their texts.
 // Concurrency: waits for an open transaction of the Store.
 // Why the tables are listed before any is dropped: SQLite refuses to drop a
 // table while a query is open on the same connection ("database table is
@@ -385,11 +509,8 @@ func (s *Store) Reset(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit reset: %w", err)
 	}
-	s.forgetReaders() // their tables are gone
-	s.syncMu.Lock()
-	s.vouched, s.stateArgs = false, [2]any{} // and so are the duplicates the Store vouched for
-	clear(s.exact)
-	s.syncMu.Unlock()
+	s.readers.drop() // their tables are gone
+	s.vouch.forget() // and so are the duplicates the Store vouched for
 	return nil
 }
 
@@ -398,14 +519,15 @@ func (s *Store) Reset(ctx context.Context) error {
 // (pkg/ledgerdbsdk) reads a document through it, so that no composition
 // root writes SQL against the schema of the sidecar.
 //
-// The table is the one the registry records for the collection, which since
-// collision-proof names (EnsureCollection) may carry a suffix; a collection
-// the registry does not know reads TableNameForCollection's table, the one
-// a sidecar written before the registry holds, when a table has exactly
-// that name and the registry gives it to no collection. The row is read
-// leniently, as the SDK always read it: a NULL schema_version, which GetDoc
-// refuses, reads as "", a NULL payload as nil and a TEXT payload as its
-// bytes, and only deleted = 1 marks a deleted document.
+// It tries the statement kept for the collection; when that one is stale,
+// or reads a table that is not the collection's, it asks the registry for
+// the table and tries again with a statement for it, up to readDocAttempts
+// statements. The table is the one the registry records for the
+// collection, which may carry the suffix of a collision-proof name
+// (EnsureCollection). The row is read leniently, for the SDK, whose reads
+// it serves: a NULL schema_version, which GetDoc refuses, reads as "", a
+// NULL payload as nil and a TEXT payload as its bytes, and only deleted = 1
+// marks a deleted document.
 //
 // Guarantees: the row comes from the table the registry gives the
 // collection in the snapshot the row is read in: one statement (readDocSQL)
@@ -414,8 +536,11 @@ func (s *Store) Reset(ctx context.Context) error {
 // when a rebuild of the sidecar gives the table to a collection whose name
 // differs only in letter case, and not for a collection the sidecar does
 // not hold whose name SQLite takes for the table of one it holds (it
-// compares names ignoring case). The statement is prepared at the first
-// read of a collection and kept, so a later read runs it alone.
+// compares names ignoring case). A collection the registry does not know
+// has no table, whatever tables the file holds: every sidecar a release
+// wrote registers a collection in the transaction that creates its table.
+// The statement is prepared at the first read of a collection and kept, so
+// a later read runs it alone.
 // Errors: those of database/sql and SQLite, unwrapped, as GetIndexed hands
 // them to its callers: among them "SQL logic error: no such table:
 // collection_<name> (1)" for a collection that has no table, in SQLite's
@@ -437,17 +562,64 @@ func (s *Store) Reset(ctx context.Context) error {
 // read replaced it; the registry then says which table to read. The error
 // of a statement prepared for this read, on the table the registry names,
 // is the read's.
-// Why the first statement of a collection takes it for registered: every
-// collection a sync of this release wrote is, and that statement is the
-// shorter of the two (readDocSQL), which each read pays for, since the
-// driver compiles a prepared statement again at each run. A collection the
-// registry does not know costs its first read one statement more.
+// Why the first statement of a collection reads the table its name derives
+// without asking the registry: almost every collection has that table, and
+// the statement itself says when it is not the collection's, so only the
+// others pay for the lookup.
 //
 // Time: O(log c + log r + p) | Space: O(p), where c is the number of
 // collections, r the number of rows of the table and p the size of the
 // payload; the first read of a collection also compiles its statement, and
 // one after a rebuild asks the registry and compiles another.
 func (s *Store) ReadDoc(ctx context.Context, collection, docID string) (indexapp.DocRecord, bool, error) {
+	table := "" // the table to read: the one of the kept statement, at first
+	for range readDocAttempts {
+		reader, kept, err := s.reader(ctx, collection, table)
+		if err == nil {
+			record, found, own, readErr := readRow(ctx, reader.stmt, docID)
+			switch {
+			case readErr == nil && own:
+				return record, found, nil
+			case readErr != nil && !kept:
+				return indexapp.DocRecord{}, false, readErr // prepared for this read: the error is the read's
+			case ctx.Err() == nil:
+				s.readers.forget(collection, reader) // stale: a kept statement that failed, or one of a table that changed hands
+			}
+		}
+		// The table read is not the collection's, or its statement failed:
+		// the registry says which table the collection has now, or that it
+		// has none, which leaves the name its own would have.
+		registered, lookupErr := s.registeredTable(ctx, collection)
+		if lookupErr != nil {
+			return indexapp.DocRecord{}, false, lookupErr
+		}
+		if table = registered; table == "" {
+			table = TableNameForCollection(collection)
+		}
+		switch {
+		case kept || table != reader.table:
+			// Another table to read, or the same with a new statement.
+		case err != nil:
+			return indexapp.DocRecord{}, false, err // the collection's own table has no statement that compiles
+		case registered == "":
+			return indexapp.DocRecord{}, false, errNoTable(table) // the table of that name is another collection's
+		}
+	}
+	return indexapp.DocRecord{}, false, errReadDocUnstable
+}
+
+// readRow runs stmt, a statement of readDocSQL, for docID and returns the
+// row it read: own=false when the registry does not give the collection the
+// table the statement reads, whose row is then not returned, and
+// found=false when the table has no row of the document.
+//
+// Errors: those of running the statement and scanning its row, as they are.
+// Concurrency: as stmt; waits for the connection.
+//
+// Time: O(log c + log r + p) | Space: O(p), where c is the number of
+// collections, r the number of rows of the table and p the size of the
+// payload.
+func readRow(ctx context.Context, stmt *sql.Stmt, docID string) (record indexapp.DocRecord, found, own bool, err error) {
 	// Every column of the document is NULL when its table has no such row:
 	// the statement has one row whatever it finds.
 	var row struct {
@@ -456,76 +628,57 @@ func (s *Store) ReadDoc(ctx context.Context, collection, docID string) (indexapp
 		updatedAt, deleted                     sql.NullInt64
 		payload                                []byte
 	}
-	table, legacy := "", false // what to read: the statement kept for the collection, at first
-	for range readDocAttempts {
-		reader, kept, err := s.reader(ctx, collection, table, legacy)
-		if err == nil {
-			err = reader.stmt.QueryRowContext(ctx, docID).
-				Scan(&row.own, &row.docID, &row.payload, &row.txHash, &row.txID, &row.op, &row.schemaVersion, &row.updatedAt, &row.deleted)
-			switch {
-			case err == nil && row.own && !row.docID.Valid:
-				return indexapp.DocRecord{}, false, nil
-			case err == nil && row.own:
-				return indexapp.DocRecord{
-					DocID:         row.docID.String,
-					Payload:       row.payload,
-					TxHash:        row.txHash.String,
-					TxID:          row.txID.String,
-					Op:            row.op.String,
-					SchemaVersion: row.schemaVersion.String,
-					UpdatedAt:     row.updatedAt.Int64,
-					Deleted:       row.deleted.Int64 == 1,
-				}, true, nil
-			case err != nil && !kept:
-				return indexapp.DocRecord{}, false, err // prepared for this read: the error is the read's
-			}
-			if ctx.Err() == nil {
-				s.forgetReader(collection, reader) // stale: a kept statement that failed, or one of a table that changed hands
-			}
-		}
-		// The table read is not the collection's, or its statement failed:
-		// the registry says which table the collection has now, or that it
-		// knows none, which leaves the one a sidecar from before the
-		// registry holds under the derived name.
-		lookupErr := s.db.QueryRowContext(ctx, "SELECT table_name FROM collection_registry WHERE collection = ?", collection).Scan(&table)
-		legacy = errors.Is(lookupErr, sql.ErrNoRows)
-		switch {
-		case legacy:
-			table = TableNameForCollection(collection)
-		case lookupErr != nil:
-			return indexapp.DocRecord{}, false, lookupErr
-		}
-		switch {
-		case kept || table != reader.table:
-			// Another table to read, or the same with a new statement.
-		case err != nil:
-			return indexapp.DocRecord{}, false, err // the collection's own table has no statement that compiles
-		case legacy && reader.legacy:
-			return indexapp.DocRecord{}, false, errNoTable(table) // the table of that name is another collection's
-		}
+	err = stmt.QueryRowContext(ctx, docID).
+		Scan(&row.own, &row.docID, &row.payload, &row.txHash, &row.txID, &row.op, &row.schemaVersion, &row.updatedAt, &row.deleted)
+	if err != nil || !row.own || !row.docID.Valid {
+		return indexapp.DocRecord{}, false, row.own, err
 	}
-	return indexapp.DocRecord{}, false, errReadDocUnstable
+	return indexapp.DocRecord{
+		DocID:         row.docID.String,
+		Payload:       row.payload,
+		TxHash:        row.txHash.String,
+		TxID:          row.txID.String,
+		Op:            row.op.String,
+		SchemaVersion: row.schemaVersion.String,
+		UpdatedAt:     row.updatedAt.Int64,
+		Deleted:       row.deleted.Int64 == 1,
+	}, true, true, nil
+}
+
+// registeredTable returns the table the registry records for collection,
+// "" when it records none: a registered table always has a name
+// (EnsureCollection).
+//
+// Errors: those of the query, as they are.
+// Concurrency: waits for the connection.
+//
+// Time: O(log c) | Space: O(n), where c is the number of collections and n
+// the length of the table name.
+func (s *Store) registeredTable(ctx context.Context, collection string) (string, error) {
+	var table string
+	err := s.db.QueryRowContext(ctx, "SELECT table_name FROM collection_registry WHERE collection = ?", collection).Scan(&table)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return table, err
 }
 
 // errNoTable is the error of a read of a collection the sidecar does not
 // hold, when SQLite itself found a table for its name: another collection's,
 // which it takes for it because it compares names ignoring case, or because
-// that collection's table carries the suffix this name ends with. It has
-// the text SQLite gives a read of a collection without a table, which is
-// what this one is, so that both reads fail alike.
+// that collection's table carries the suffix this name ends with, or a
+// table that no sync made. It has the text SQLite gives a read of a
+// collection without a table, which is what this one is, so that both reads
+// fail alike.
 func errNoTable(table string) error {
 	return fmt.Errorf("SQL logic error: no such table: %s (1)", table)
 }
 
 // readDocSQL is the statement ReadDoc prepares to read a document of
 // collection in table: one row, whose first column tells whether table is
-// the collection's, and whose other columns are the row of the document (?)
-// in table, all NULL when it has none. The table is the collection's when
-// the registry names it for the collection. With legacy, the statement is
-// that of a collection the registry does not know: table, the one its name
-// derives, is then its own when a table has exactly that name (SQLite would
-// take one that differs in letter case for it) and the registry gives it to
-// no collection: the table of a sidecar written before the registry.
+// the collection's, which it is when the registry names it for the
+// collection, and whose other columns are the row of the document (?) in
+// table, all NULL when it has none.
 //
 // Guarantees: the first column is never NULL (IS compares a NULL too). The
 // names go in as SQL literals and as a quoted identifier, so a name cannot
@@ -533,127 +686,46 @@ func errNoTable(table string) error {
 // text) fails to compile.
 // Why literals: the statement is prepared for one collection and one table,
 // and a literal costs the read no argument.
-// Why two statements and not one that tells the cases apart: the driver
-// compiles the statement at every run, so a registered collection, which is
-// every collection a sync wrote, would pay at each read for the checks of
-// one that is not.
 //
 // Time: O(n) | Space: O(n), where n is the length of the names.
-func readDocSQL(collection, table string, legacy bool) string {
-	name := quoteLiteral(table)
-	own := "r.table_name IS " + name
-	if legacy {
-		own = "r.table_name IS NULL AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = " + name + ")" +
-			" AND NOT EXISTS (SELECT 1 FROM collection_registry WHERE table_name = " + name + ")"
-	}
-	return "SELECT " + own + ", d.doc_id, d.payload, d.tx_hash, d.tx_id, d.op, d.schema_version, d.updated_at, d.deleted" +
+func readDocSQL(collection, table string) string {
+	return "SELECT r.table_name IS " + quoteLiteral(table) + ", d.doc_id, d.payload, d.tx_hash, d.tx_id, d.op, d.schema_version, d.updated_at, d.deleted" +
 		" FROM (SELECT 1) LEFT JOIN collection_registry r ON r.collection = " + quoteLiteral(collection) +
 		" LEFT JOIN " + QuoteIdent(table) + " d ON d.doc_id = ?"
 }
 
-// reader returns the statement ReadDoc runs to read collection in table,
-// as a registered collection or, with legacy, as one the registry does not
-// know (readDocSQL): the one kept for the collection when it is that
-// statement, else a new one, prepared and kept in its place. An empty table
-// asks for the kept statement whatever it reads, or, when none is kept, for
-// the one of a registered collection on the table its name derives.
+// reader returns the statement ReadDoc runs to read collection in table:
+// the one kept for the collection when it reads that table, else a new one,
+// prepared and kept in its place. An empty table asks for the kept
+// statement whatever it reads, or, when none is kept, for one on the table
+// the collection's name derives.
 //
-// Guarantees: the result names the table and the kind asked for, also with
-// an error; kept reports a statement that was prepared before this call, by
-// this or another read. At most maxReaders statements are kept: when the
-// map is full, one of them, whichever, is closed to make room. Two
-// goroutines that prepare the same statement of one collection at once keep
-// one.
+// Guarantees: the result names the table asked for, also with an error;
+// kept reports a statement that was prepared before this call, by this or
+// another read. Two goroutines that prepare the same statement of one
+// collection at once keep one (readerCache.keep).
 // Errors: those of preparing the statement, as they are: SQLite's when
 // table is missing or is no collection table, ctx's, "sql: database is
 // closed". Nothing is kept then.
-// Concurrency: takes readMu, but neither while it prepares nor while it
-// closes a statement, which both wait for the connection: nothing waits
-// behind a read for the lock. A statement it replaces or evicts is closed
-// once the reads that run it have ended; a read that still holds it then
-// fails and retries (see ReadDoc).
+// Concurrency: see readerCache; the statement is prepared, and one the
+// cache gave up is closed, without its lock.
 //
-// Time: O(1) for a statement it holds; else O(n) | Space: O(n), where n is
-// the length of the names, plus SQLite's compilation.
-func (s *Store) reader(ctx context.Context, collection, table string, legacy bool) (reader docReader, kept bool, err error) {
-	s.readMu.Lock()
-	held, ok := s.readers[collection]
-	s.readMu.Unlock()
-	if ok && (table == "" || table == held.table && legacy == held.legacy) {
+// Time: O(1) for a statement the cache holds; else O(n) | Space: O(n), where
+// n is the length of the names, plus SQLite's compilation.
+func (s *Store) reader(ctx context.Context, collection, table string) (reader docReader, kept bool, err error) {
+	if held, ok := s.readers.kept(collection); ok && (table == "" || table == held.table) {
 		return held, true, nil
 	}
 	if table == "" {
 		table = TableNameForCollection(collection)
 	}
-	fresh := docReader{table: table, legacy: legacy}
-	if fresh.stmt, err = s.db.PrepareContext(ctx, readDocSQL(collection, table, legacy)); err != nil {
+	fresh := docReader{table: table}
+	if fresh.stmt, err = s.db.PrepareContext(ctx, readDocSQL(collection, table)); err != nil {
 		return fresh, false, err
 	}
-
-	// stale is what the new statement puts out of the map: another statement
-	// of the collection, one of another collection when the map is full, or
-	// the new one itself when another read was first.
-	var stale *sql.Stmt
-	s.readMu.Lock()
-	held, ok = s.readers[collection]
-	switch {
-	case ok && held.table == table && held.legacy == legacy:
-		reader, kept, stale = held, true, fresh.stmt
-	case ok:
-		reader, stale = fresh, held.stmt
-	default:
-		reader = fresh
-		for other, old := range s.readers {
-			if len(s.readers) < maxReaders {
-				break
-			}
-			stale = old.stmt
-			delete(s.readers, other)
-		}
-	}
-	if !kept {
-		if s.readers == nil {
-			s.readers = make(map[string]docReader)
-		}
-		s.readers[collection] = fresh
-	}
-	s.readMu.Unlock()
+	reader, kept, stale := s.readers.keep(collection, fresh)
 	if stale != nil {
 		_ = stale.Close()
 	}
 	return reader, kept, nil
-}
-
-// forgetReader closes reader, the statement of collection that just failed
-// or read a table that is not the collection's, and drops it from readers
-// when it is still the one kept: the next read prepares one for the table
-// the registry names.
-//
-// Concurrency: takes readMu, but not while it closes; see reader for a
-// statement in use.
-func (s *Store) forgetReader(collection string, reader docReader) {
-	s.readMu.Lock()
-	if s.readers[collection] == reader {
-		delete(s.readers, collection)
-	}
-	s.readMu.Unlock()
-	_ = reader.stmt.Close()
-}
-
-// forgetReaders drops and closes every statement ReadDoc prepared: Close
-// calls it before the database closes, and Reset after it dropped the
-// tables they read.
-//
-// Concurrency: takes readMu, but not while it closes; see reader for a
-// statement in use.
-//
-// Time: O(c) | Space: O(1), where c is the number of statements kept.
-func (s *Store) forgetReaders() {
-	s.readMu.Lock()
-	readers := s.readers
-	s.readers = nil
-	s.readMu.Unlock()
-	for _, reader := range readers {
-		_ = reader.stmt.Close()
-	}
 }

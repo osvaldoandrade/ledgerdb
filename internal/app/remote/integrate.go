@@ -24,7 +24,9 @@ var errStateUnavailable = errors.New("document state cannot be materialized with
 //
 // Requires: in is the integration of remote; policy is a parsed policy.
 // Guarantees: result records local main as the integration read it, then
-// what moved it, also when an error is returned.
+// what moved it, also when an error is returned: a main that moved while
+// the flush that makes the move durable failed (domain.ErrDurabilityUnknown)
+// is recorded as moved, and nothing is pushed.
 // Errors: those of Relate, MoveMain and replay.
 // Concurrency: as Integration.
 //
@@ -46,11 +48,11 @@ func (s *Service) integrate(ctx context.Context, in Integration, remote string, 
 		return local, nil
 	case Behind:
 		head, err := in.MoveMain(ctx)
-		if err != nil {
+		if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 			return "", err
 		}
 		result.LocalHead, result.FastForwarded = head, true
-		return "", nil
+		return "", err
 	}
 	return s.replay(ctx, in, remote, policy, result)
 }
@@ -60,12 +62,16 @@ func (s *Service) integrate(ctx context.Context, in Integration, remote string, 
 // moves local main to the result.
 //
 // Guarantees: a unit only the local side changed is replayed and one both
-// sides changed is a conflict; under ConflictFail main does not move.
-// result gets the number of commits replayed, when there are any, then the
-// conflicts, their ref and their resolution, in that order, so a failure
-// leaves in it what was done.
+// sides changed is a conflict; under ConflictFail main does not move, and
+// what the replay built is dropped with the integration, which writes it
+// only when main moves (Integration.MoveMain): a sync refused for its
+// conflicts leaves the ref of settle and nothing else. result gets the
+// number of commits replayed, when there are any, then the conflicts, their
+// ref and their resolution, in that order, so a failure leaves in it what
+// was done.
 // Errors: those of Replay, settle and MoveMain; ErrMainMoved among them,
-// which Sync answers with another pass.
+// which Sync answers with another pass, and domain.ErrDurabilityUnknown,
+// wrapped, which comes with result.LocalHead at the main that moved.
 // Concurrency: as Integration.
 //
 // Time: O(r + k) | Space: O(r + k), where r is the cost of rewriting the
@@ -85,12 +91,12 @@ func (s *Service) replay(ctx context.Context, in Integration, remote string, pol
 		}
 	}
 	head, err := in.MoveMain(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 		return "", err
 	}
 	result.LocalHead = head
-	if head == remote {
-		return "", nil
+	if err != nil || head == remote {
+		return "", err
 	}
 	return head, nil
 }
@@ -161,11 +167,14 @@ func (s *Service) take(ctx context.Context, in Integration, met *conflicts, chan
 // Guarantees: result records the conflicts, then their ref, then the
 // resolution, in that order, each replacing what an earlier pass left. The
 // ref is saved before main can move, so every local commit stays reachable
-// whatever the resolution.
+// whatever the resolution. It is one ref for a local main that keeps
+// growing under a conflict nobody settles (Integration.SaveLocal), not one
+// for each sync that is refused.
 // Errors: under ConflictFail, the *domain.SyncConflictError (matching
 // domain.ErrSyncConflict) that names the conflicts, the ref and both heads,
 // and says whether the repository is in the amend mode; those of SaveLocal
-// and of keepOurs.
+// (domain.ErrDurabilityUnknown, wrapped, comes with the ref in result: it
+// is made, and only its flush failed) and of keepOurs.
 // Concurrency: as Integration.
 //
 // Time: O(c + k) | Space: O(c + k), where c is the cost of saving the ref
@@ -173,10 +182,13 @@ func (s *Service) take(ctx context.Context, in Integration, met *conflicts, chan
 func (s *Service) settle(ctx context.Context, in Integration, met *conflicts, remote string, policy domain.ConflictPolicy, result *domain.SyncResult) error {
 	result.Conflicts, result.ConflictsRef, result.Resolution = met.list, "", ""
 	ref, err := in.SaveLocal(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 		return err
 	}
 	result.ConflictsRef = ref
+	if err != nil {
+		return err
+	}
 	if policy == domain.ConflictFail {
 		return &domain.SyncConflictError{
 			Conflicts:  met.list,
@@ -236,15 +248,23 @@ func (s *Service) keepOurs(ctx context.Context, in Integration, units []Unit) er
 // Guarantees: the stream keeps a valid hash chain (the transaction names
 // origin's head as its parent in the append mode, none in the amend mode),
 // and the transaction is later than both heads (laterThan), so the names of
-// the tx files stay in order.
-// Errors: "keep local version of <key>: ..." wrapping errStateUnavailable
-// when the local state needs patches replayed, or a read or decoding error;
-// "keep local version of <key>: local stream is missing"; those of the id
-// generator, of the encoder and of WriteTx, as they are.
+// the tx files stay in order. Nothing is written after an error but
+// WriteTx's own: a side that cannot be read stops the resolution before it.
+// Errors: errStateUnavailable when the local state needs patches replayed,
+// or a read or decoding error of either side, wrapped with the key; an
+// error that names the key when local main has no such document; those of
+// the id generator, of the encoder and of WriteTx, as they are.
 // Concurrency: as Integration; the clock and the id generator are the
 // process's.
 // Why one encoding for both entries: readers ignore ParentHash in state/,
 // so the state entry reuses the stream's bytes and git stores them once.
+// Why a tip whose state needs patches replayed is no error, where the same
+// state of local main is: the local state is what the transaction carries,
+// the tip's is only compared with it, to save a transaction that would
+// change nothing. A tip that cannot be compared is written on like one
+// that differs, which costs at most that transaction. A tip that cannot be
+// read is another matter: a resolution written over it would stand on a
+// document nobody looked at.
 //
 // Time: O(x) | Space: O(x), where x is the size of the document, plus the
 // reads and the write of the integration.
@@ -261,7 +281,11 @@ func (s *Service) keepDoc(ctx context.Context, in Integration, key string) error
 	if err != nil {
 		return fmt.Errorf("keep local version of %s: %w", key, err)
 	}
-	if remote, err := s.finalState(ctx, in, Tip, key); err == nil && local.sameContent(remote) {
+	switch remote, err := s.finalState(ctx, in, Tip, key); {
+	case errors.Is(err, errStateUnavailable):
+	case err != nil:
+		return fmt.Errorf("keep local version of %s: %w", key, err)
+	case local.sameContent(remote):
 		return nil
 	}
 
@@ -281,7 +305,7 @@ func (s *Service) keepDoc(ctx context.Context, in Integration, key string) error
 	}
 	parent := ""
 	if found {
-		parent = s.hasher.SumHex(raw)
+		parent = domain.TxHash(raw)
 	}
 	tx = domain.NextTx(tx, id, laterThan(s.clock.Now(), local.tx.Timestamp, theirs.Timestamp), parent, s.mode)
 	data, err := s.encoder.Encode(tx)
@@ -291,7 +315,7 @@ func (s *Service) keepDoc(ctx context.Context, in Integration, key string) error
 	return in.WriteTx(ctx, chain.TxWrite{
 		StreamPath:   stream,
 		TxBytes:      data,
-		TxHash:       s.hasher.SumHex(data),
+		TxHash:       domain.TxHash(data),
 		Tx:           tx,
 		HistoryMode:  s.mode,
 		StatePath:    domain.StateRoot + "/" + key,
@@ -319,7 +343,8 @@ func laterThan(now time.Time, previous ...int64) time.Time {
 // was decoded from, which hash to the value the next transaction of the
 // stream names as its parent. ok is false when dir has no head on side.
 //
-// Errors: those of HeadTx; "decode <path>: ..." wrapping the decoder's.
+// Errors: those of HeadTx; the decoder's, wrapped with the path of the
+// transaction.
 //
 // Time: O(x) | Space: O(x), where x is the size of the transaction, plus
 // the read of the integration.
@@ -338,7 +363,7 @@ func (s *Service) head(ctx context.Context, in Integration, side Side, dir strin
 // anyHead decodes the state head, or else the stream head, of the document
 // at key on side, to name a conflict. Any failure counts as no head.
 //
-// Time: O(x) | Space: O(x), as head, twice at most.
+// Time: O(x) | Space: O(x), with x as in head, which it calls twice at most.
 func (s *Service) anyHead(ctx context.Context, in Integration, side Side, key string) (domain.Transaction, bool) {
 	for _, dir := range [...]string{domain.StateRoot + "/" + key, domain.DocumentsRoot + "/" + key} {
 		if tx, _, ok, err := s.head(ctx, in, side, dir); err == nil && ok {
@@ -380,7 +405,7 @@ func (d docState) sameContent(other docState) bool {
 // Errors: those of head; errStateUnavailable, wrapped (newDocState), when
 // the head found needs patches replayed.
 //
-// Time: O(x) | Space: O(x), as head, twice at most.
+// Time: O(x) | Space: O(x), with x as in head, which it calls twice at most.
 func (s *Service) finalState(ctx context.Context, in Integration, side Side, key string) (docState, error) {
 	for _, dir := range [...]string{domain.StateRoot + "/" + key, domain.DocumentsRoot + "/" + key} {
 		tx, _, ok, err := s.head(ctx, in, side, dir)
@@ -395,12 +420,11 @@ func (s *Service) finalState(ctx context.Context, in Integration, side Side, key
 }
 
 // newDocState returns the state a head transaction leaves: deleted for a
-// delete, its snapshot for a put or a merge that carries one.
+// delete, its snapshot, shared and not copied, for a put or a merge that
+// carries one.
 //
-// Errors: errStateUnavailable, wrapped with "<collection>/<doc id>", for a
-// patch, and for a put or a merge without snapshot.
-//
-// Time: O(1) | Space: O(1): the snapshot is shared, not copied.
+// Errors: errStateUnavailable, wrapped with the collection and the id of
+// the document, for a patch, and for a put or a merge without snapshot.
 func newDocState(tx domain.Transaction) (docState, error) {
 	switch tx.Op {
 	case domain.TxOpDelete:

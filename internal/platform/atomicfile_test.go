@@ -388,6 +388,35 @@ func TestOverwriteFileAtomicWritesNothingWhenNothingChanges(t *testing.T) {
 	}
 }
 
+// TestOverwriteFilesAtomicWritesWhatIsNoRegularFileInPlace checks the one
+// file the writer does not replace: what is at the path and is not a
+// regular file (a device, here the null device) is written where it is, as
+// os.WriteFile writes it, so it stays what it was; nothing is staged next to
+// it, in a directory the process may not write, and nothing is flushed. A
+// regular file of the same call is replaced as always.
+func TestOverwriteFilesAtomicWritesWhatIsNoRegularFileInPlace(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the null device of Windows is not a file of a directory")
+	}
+	target := filepath.Join(t.TempDir(), "schema.json")
+	log := flushes{watch: target}
+	files := []Overwrite{{Path: os.DevNull, Data: []byte("dropped"), Perm: 0o644}, {Path: target, Data: []byte("kept"), Perm: 0o644}}
+	if at, err := OverwriteFilesAtomic(files, only(log.persist(), "dir")); err != nil {
+		t.Fatalf("OverwriteFilesAtomic of the null device: file %d, %v", at, err)
+	}
+	info, err := os.Stat(os.DevNull)
+	if err != nil || info.Mode().IsRegular() {
+		t.Fatalf("the null device is now %v (%v), want the device it was", info.Mode(), err)
+	}
+	if got := content(t, target); got != "kept" {
+		t.Fatalf("the regular file of the call holds %q", got)
+	}
+	if want := []string{"dir " + filepath.Dir(target) + " while kept"}; !slices.Equal(log.seen, want) {
+		t.Fatalf("the call flushed %q, want %q: the directory of the file replaced, and not that of the device", log.seen, want)
+	}
+}
+
 // flushes records what the three functions of a Persist are asked to flush,
 // in order, each with what the watched file held at that moment: "file
 // <temporary name, its number as *> while <content>", "barrier <temporary

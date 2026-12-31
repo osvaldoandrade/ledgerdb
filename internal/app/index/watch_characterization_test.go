@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // Characterization tests of the watch loop (watch.go): the delays it waits,
@@ -94,10 +96,10 @@ func TestCharWatchLoopEventOrder(t *testing.T) {
 		OnError: func(failure WatchFailure) {
 			log = append(log, fmt.Sprintf("error %v n=%d retry=%v", failure.Err, failure.ConsecutiveErrors, failure.RetryIn))
 		},
-		sleep: func(ctx context.Context, d time.Duration) bool {
+		Sleeper: &fakes.Sleeper{Wait: func(ctx context.Context, d time.Duration) error {
 			log = append(log, fmt.Sprintf("wait %v", d))
-			return ctx.Err() == nil
-		},
+			return ctx.Err()
+		}},
 	}
 	if err := loop.Run(ctx); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -199,7 +201,7 @@ func TestCharWatchLoopDropsWhatAnInterruptedSyncReturned(t *testing.T) {
 			},
 			OnResult: func(SyncResult) error { reported = true; return nil },
 			OnError:  func(WatchFailure) { reported = true },
-			sleep:    func(context.Context, time.Duration) bool { reported = true; return true },
+			Sleeper:  &fakes.Sleeper{Wait: func(context.Context, time.Duration) error { reported = true; return nil }},
 		}
 		if err := loop.Run(ctx); err != nil || reported {
 			t.Errorf("%s: Run = %v, reported or waited = %v; want a silent nil", tc.name, err, reported)
@@ -220,7 +222,7 @@ func TestCharWatchLoopEndsWhenAWaitIsInterrupted(t *testing.T) {
 				calls++
 				return SyncResult{}, outcome
 			},
-			sleep: func(context.Context, time.Duration) bool { return false },
+			Sleeper: &fakes.Sleeper{Wait: func(context.Context, time.Duration) error { return context.Canceled }},
 		}
 		if err := loop.Run(context.Background()); err != nil || calls != 1 {
 			t.Errorf("outcome %v: Run = %v after %d sync(s), want nil after 1", outcome, err, calls)
@@ -275,7 +277,7 @@ func TestCharWatchLoopJitter(t *testing.T) {
 	var retries []time.Duration
 	loop := newTestLoop(10*time.Second, &waits)
 	loop.Jitter = 3 * time.Second
-	loop.randInt64N = func(n int64) int64 {
+	loop.Sleeper.(*fakes.Sleeper).Draw = func(n int64) int64 {
 		bounds = append(bounds, n)
 		return int64(len(bounds)) * int64(time.Millisecond)
 	}
@@ -294,10 +296,10 @@ func TestCharWatchLoopJitter(t *testing.T) {
 	}
 
 	for _, jitter := range []time.Duration{0, -time.Second} {
-		quiet := &WatchLoop{Interval: time.Second, Jitter: jitter, randInt64N: func(int64) int64 {
+		quiet := &WatchLoop{Interval: time.Second, Jitter: jitter, Sleeper: &fakes.Sleeper{Draw: func(int64) int64 {
 			t.Fatalf("jitter %v drew a random number", jitter)
 			return 0
-		}}
+		}}}
 		if got := quiet.jitter(); got != 0 {
 			t.Fatalf("jitter %v added %v", jitter, got)
 		}
@@ -341,10 +343,10 @@ func TestCharWatchLoopOnceRunsExactlyOneIteration(t *testing.T) {
 				results++
 				return tc.resultErr
 			},
-			sleep: func(context.Context, time.Duration) bool {
+			Sleeper: &fakes.Sleeper{Wait: func(context.Context, time.Duration) error {
 				t.Errorf("%s: --once waited", tc.name)
-				return true
-			},
+				return nil
+			}},
 		}
 		err := loop.Run(context.Background())
 		wantResults := 1

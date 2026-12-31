@@ -21,8 +21,6 @@ import "strings"
 // Concurrency: pure; safe from any goroutine.
 // Why the depth is an argument: the same name is a collection at one level
 // and a document at another, and only the walker knows where it stands.
-//
-// Time: O(1) | Space: O(1): a prefix of four bytes.
 func IsStreamDir(name string, depth int) bool {
 	return depth > 0 && strings.HasPrefix(name, StreamDirPrefix)
 }

@@ -3,16 +3,15 @@ package ledgerdbsdk
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"regexp"
 	"strings"
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	queryapp "github.com/osvaldoandrade/ledgerdb/internal/app/query"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/sqliteindex"
 )
 
@@ -20,7 +19,10 @@ import (
 // watch merged did (see WatchResults).
 type IndexSyncResult struct {
 	// Reset reports that the sidecar was emptied and rebuilt because the
-	// commit it recorded left the history of main (amend mode).
+	// commit it recorded left the history of main: in amend mode with every
+	// write, in append mode when a history sync finds that Sync, or a write
+	// that syncs, replayed the local commits it had indexed on top of
+	// origin's.
 	Reset bool
 	// Fetched reports that the sync fetched origin first.
 	Fetched bool
@@ -68,6 +70,8 @@ type IndexedDoc struct {
 // nothing left open. Of the calls that open the sidecar at the same time,
 // one handle becomes the client's and every other is closed before its call
 // returns: the client never holds, or leaves open, more than one.
+// The sidecar stamps what it records with the wall clock of the process,
+// the one the writes of every client take their timestamps from.
 // Errors: "ping sqlite: <cause>" for a ctx that has ended, and when the
 // sidecar does not answer, with the handle closed; those of opening the
 // sidecar (see sqliteindex.OpenWithOptions), among them the error of a ctx
@@ -80,11 +84,10 @@ type IndexedDoc struct {
 // take mu, must answer meanwhile instead of waiting behind it. The price is
 // a second look under mu, and a handle opened for nothing when two calls
 // race.
-// Why an ended ctx reads as a failed ping: it always did (the opening
-// ignored ctx and the ping then failed on it), and callers match the text.
+// Why an ended ctx reads as a failed ping: callers match the text of that
+// failure.
 //
-// Time: O(1) | Space: O(1) for an up-to-date sidecar; a migration of its
-// schema costs what sqliteindex documents.
+// Time: see sqliteindex.OpenWithOptions, plus one ping of the sidecar.
 func (c *Client) OpenIndex(ctx context.Context) error {
 	c.mu.Lock()
 	open := c.indexStore != nil
@@ -96,7 +99,7 @@ func (c *Client) OpenIndex(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("ping sqlite: %w", err)
 	}
-	store, err := sqliteindex.OpenWithOptions(ctx, c.cfg.Index.DBPath, sqliteindex.OpenOptions{Fast: c.cfg.Index.Fast})
+	store, err := sqliteindex.OpenWithOptions(ctx, c.cfg.Index.DBPath, sqliteindex.OpenOptions{Fast: c.cfg.Index.Fast, Clock: c.shared().Codecs.Clock})
 	if err != nil {
 		return err
 	}
@@ -139,10 +142,41 @@ func (c *Client) DB() (*sql.DB, error) {
 	return c.db, nil
 }
 
+// sidecar returns the open sidecar of the client, for the calls that read
+// it through its adapter.
+//
+// Errors: ErrIndexNotOpen, itself, before OpenIndex and after Close.
+// Concurrency: takes mu.
+func (c *Client) sidecar() (*sqliteindex.Store, error) {
+	c.mu.Lock()
+	store := c.indexStore
+	c.mu.Unlock()
+	if store == nil {
+		return nil, ErrIndexNotOpen
+	}
+	return store, nil
+}
+
+// closedOr returns err, the error of a call that read the sidecar; or
+// ErrIndexNotOpen, itself, when the client no longer holds one: Close took
+// it while the call ran, and what the call then met is the driver's word
+// for a closed database, which says nothing a caller can match.
+//
+// Guarantees: the error stays as it is while the client holds a sidecar,
+// also the one a later OpenIndex opened.
+// Concurrency: takes mu.
+func (c *Client) closedOr(err error) error {
+	if _, closed := c.sidecar(); closed != nil {
+		return closed
+	}
+	return err
+}
+
 // Query runs a SQL query against the SQLite sidecar.
 //
 // Requires: the caller closes the rows (see DB).
-// Errors: ErrIndexNotOpen; those of database/sql, as they are.
+// Errors: ErrIndexNotOpen, also when Close closed the sidecar while the
+// query waited for it; those of database/sql, as they are.
 // Concurrency: see DB.
 //
 // Time: O(1) | Space: O(1) here, plus the cost of the query; the rows
@@ -152,7 +186,11 @@ func (c *Client) Query(ctx context.Context, query string, args ...any) (*sql.Row
 	if err != nil {
 		return nil, err
 	}
-	return db.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, c.closedOr(err)
+	}
+	return rows, nil
 }
 
 // QueryCursorVersion is the current schema version of paginated-query cursors.
@@ -165,28 +203,13 @@ const DefaultQueryPageLimit = 100
 // the column names from the query.
 type QueryRow map[string]any
 
-// queryCursor is the content of a paginated-query cursor: its version
-// (QueryCursorVersion) and the offset of the page it resumes at.
-type queryCursor struct {
-	Version int `json:"v"`
-	Offset  int `json:"off"`
-}
-
-// maxQueryPageLimit is the largest limit QueryPaginated accepts.
-//
-// Why a maximum: SQLite is asked for one row more than the limit, a sum the
-// largest int overflows.
-// Why this one: it is far above any page that fits in memory, so the bound
-// costs no caller a page it could read, and one more than it still fits an
-// int64 where an int has 32 bits.
-const maxQueryPageLimit = math.MaxInt32
-
 // QueryPaginated runs a SQL query with cursor-based pagination.
 //
 // Constraints:
 //   - query MUST include an ORDER BY clause so that pages are stable across
 //     calls; otherwise SQLite is free to return rows in any order. The check is
-//     a best-effort textual scan (see hasOrderBy).
+//     a best-effort textual scan: the two keywords count wherever they stand,
+//     in a string or a comment too, but not as part of a longer word.
 //   - query MUST NOT include its own LIMIT/OFFSET; QueryPaginated appends
 //     them on a line of their own, after dropping a final ';', so query may
 //     end in a "--" comment. A ';' with a comment after it stays, and SQLite
@@ -195,182 +218,76 @@ const maxQueryPageLimit = math.MaxInt32
 //     DefaultQueryPageLimit.
 //
 // The cursor is opaque (base64-encoded JSON). Pass "" to read the first page;
-// when the returned nextCursor is empty there are no more rows.
+// when the returned cursor is empty there are no more rows.
 //
 // Rows are materialized into memory because pagination already implies bounded
 // page size. Use Query() for streaming reads when you do not need pagination.
 //
 // Guarantees: args reach SQLite as they are, and only they are bound, so a
 // query binds what it binds through Query. The memory a call takes follows
-// the rows it returns, not limit.
+// the rows it returns, not limit. The page is the use case's (queryapp.Page),
+// which holds these rules and says why the limit and the offset are written
+// into the statement.
 // Errors, in this order: ErrIndexNotOpen; ErrMissingOrderBy, itself;
 // ErrInvalidCursor, wrapped with the reason, for a cursor that does not
 // decode and then for a limit above the maximum; those of database/sql, as
-// they are.
+// they are, or ErrIndexNotOpen when Close closed the sidecar meanwhile.
 // Concurrency: see DB.
-// Why the limit and the offset are written into the statement, not bound:
-// the driver ignores the arguments a statement has no parameter for and
-// names the first parameter it has no argument for, and a query may give
-// its parameters numbers or names; two more arguments would shift what a
-// call with one argument too many or too few binds and reports today. Both
-// are integers the SDK made, so there is nothing to escape.
 //
 // Time: O(q + o + r·k) | Space: O(q + r·k), plus the cost of the query,
 // where q is the length of query, o the offset SQLite skips, r the number
 // of rows returned, at most limit, and k the number of columns.
 func (c *Client) QueryPaginated(ctx context.Context, query string, args []any, cursor string, limit int) ([]QueryRow, string, error) {
-	db, err := c.DB()
+	store, err := c.sidecar()
 	if err != nil {
 		return nil, "", err
 	}
-	if !hasOrderBy(query) {
+	rows, next, err := queryapp.Page[QueryRow](ctx, store, query, args, cursor, limit)
+	if err == nil {
+		return rows, next, nil
+	}
+	var refused *queryapp.CursorError
+	switch {
+	case errors.Is(err, queryapp.ErrMissingOrderBy):
 		return nil, "", ErrMissingOrderBy
+	case errors.As(err, &refused):
+		// The decoder names the Go type of the content of a cursor that
+		// holds no JSON object: callers have read the name that type had
+		// when this package decoded cursors itself, and go on reading it.
+		reason := strings.Replace(refused.Reason, "query.queryCursor", "ledgerdbsdk.queryCursor", 1)
+		return nil, "", fmt.Errorf("%w: %s", ErrInvalidCursor, reason)
 	}
-	if limit <= 0 {
-		limit = DefaultQueryPageLimit
-	}
-	offset := 0
-	if cursor != "" {
-		decoded, err := decodeQueryCursor(cursor)
-		if err != nil {
-			return nil, "", err
-		}
-		offset = decoded.Offset
-	}
-	if limit > maxQueryPageLimit {
-		return nil, "", fmt.Errorf("%w: limit %d exceeds %d", ErrInvalidCursor, limit, maxQueryPageLimit)
-	}
-
-	// One row more than the page tells whether another page follows,
-	// without a separate count. The line break ends a "--" comment the
-	// query may end in, which would otherwise swallow the clause and return
-	// the first page for every cursor.
-	paged := fmt.Sprintf("%s\nLIMIT %d OFFSET %d", strings.TrimRight(strings.TrimSpace(query), ";"), int64(limit)+1, offset)
-	rows, err := db.QueryContext(ctx, paged, args...)
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = rows.Close() }()
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, "", err
-	}
-
-	// Scan copies every column of a row into raw, bytes included, so one
-	// raw and its pointers serve every row.
-	raw, ptrs := make([]any, len(cols)), make([]any, len(cols))
-	for i := range raw {
-		ptrs[i] = &raw[i]
-	}
-	// Room for a small page only: limit is the caller's number, and the
-	// query may have far fewer rows than a large one promises.
-	out := make([]QueryRow, 0, min(limit, 256))
-	hasMore := false
-	for rows.Next() {
-		if len(out) >= limit {
-			hasMore = true
-			break
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, "", err
-		}
-		row := make(QueryRow, len(cols))
-		for i, name := range cols {
-			row[name] = raw[i]
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", err
-	}
-	if !hasMore {
-		return out, "", nil
-	}
-	return out, encodeQueryCursor(offset + limit), nil
-}
-
-// orderBy matches the two keywords of an ORDER BY clause: whole words, in
-// any letter case, with any white space between them, a line break
-// included. Read-only.
-var orderBy = regexp.MustCompile(`(?i)\border\s+by\b`)
-
-// hasOrderBy is a best-effort textual check that the query contains an ORDER BY
-// clause. It does not attempt to parse SQL: the keywords count wherever they
-// stand, in a string or a comment too, but not as part of a longer word
-// ("reorder by").
-//
-// Concurrency: a compiled regexp is safe from any goroutine.
-//
-// Time: O(q) | Space: O(1), where q is the length of query.
-func hasOrderBy(query string) bool {
-	return orderBy.MatchString(query)
-}
-
-// encodeQueryCursor returns the cursor of the page that starts at offset:
-// the JSON of queryCursor in unpadded base64url.
-//
-// Time: O(1) | Space: O(1).
-func encodeQueryCursor(offset int) string {
-	raw, _ := json.Marshal(queryCursor{Version: QueryCursorVersion, Offset: offset}) // two ints always encode
-	return base64.RawURLEncoding.EncodeToString(raw)
-}
-
-// decodeQueryCursor returns the content of token, a cursor encodeQueryCursor
-// made.
-//
-// Errors: ErrInvalidCursor, wrapped, with the reason: a token that is not
-// unpadded base64url or not the JSON of a cursor, another version, or a
-// negative offset. The cause of a decoding failure is text only, so that
-// ErrInvalidCursor is the one error a caller can match.
-//
-// Time: O(n) | Space: O(n), where n is the length of token.
-func decodeQueryCursor(token string) (queryCursor, error) {
-	raw, err := base64.RawURLEncoding.DecodeString(token)
-	if err != nil {
-		return queryCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err)
-	}
-	var c queryCursor
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return queryCursor{}, fmt.Errorf("%w: %v", ErrInvalidCursor, err)
-	}
-	if c.Version != QueryCursorVersion {
-		return queryCursor{}, fmt.Errorf("%w: unsupported version %d", ErrInvalidCursor, c.Version)
-	}
-	if c.Offset < 0 {
-		return queryCursor{}, fmt.Errorf("%w: negative offset", ErrInvalidCursor)
-	}
-	return c, nil
+	return nil, "", c.closedOr(err)
 }
 
 // GetIndexed reads a document from the SQLite sidecar (key-value path),
-// through the sidecar adapter (sqliteindex.Store.ReadDoc), which knows the
-// table of every collection.
+// through the use case that reads a row of it (queryapp.Doc), whose port
+// knows the table of every collection.
 //
 // Guarantees: a deleted document is returned with Deleted set, not as
 // ErrNotFound. The row is the one of collection itself, also when another
 // collection has the same name in another letter case, whose table SQLite
 // would otherwise take for it.
-// Errors: ErrIndexNotOpen; ErrNotFound when the sidecar has no row for the
-// document; those of database/sql, as they are, among them SQLite's for a
-// collection the sidecar has no table for.
+// Errors: ErrIndexNotOpen, also when Close closed the sidecar while the
+// read ran; ErrNotFound when the sidecar has no row for the document; those
+// of database/sql, as they are, among them SQLite's for a collection the
+// sidecar has no table for.
 // Concurrency: see DB; takes mu to read the handle of the sidecar.
 //
 // Time: O(log c + log r + p) | Space: O(p), where c is the number of
 // collections, r the number of rows of the collection and p the size of the
 // payload.
 func (c *Client) GetIndexed(ctx context.Context, collection, docID string) (IndexedDoc, error) {
-	c.mu.Lock()
-	store := c.indexStore
-	c.mu.Unlock()
-	if store == nil {
-		return IndexedDoc{}, ErrIndexNotOpen
-	}
-	record, found, err := store.ReadDoc(ctx, collection, docID)
+	store, err := c.sidecar()
 	if err != nil {
 		return IndexedDoc{}, err
 	}
-	if !found {
-		return IndexedDoc{}, ErrNotFound
+	record, err := queryapp.Doc(ctx, store, collection, docID)
+	if err != nil {
+		if errors.Is(err, domain.ErrDocNotFound) {
+			return IndexedDoc{}, ErrNotFound
+		}
+		return IndexedDoc{}, c.closedOr(err)
 	}
 	return IndexedDoc{
 		DocID:             record.DocID,
@@ -390,7 +307,9 @@ func (c *Client) GetIndexed(ctx context.Context, collection, docID string) (Inde
 // Errors: GetIndexed's; the decoding error as it is.
 // Concurrency: see DB.
 //
-// Time: O(log r + p) | Space: O(p), as GetIndexed, plus the decoding.
+// Time: O(log c + log r + p) | Space: O(p), as GetIndexed, plus the
+// decoding, where c is the number of collections, r the number of rows of
+// the collection and p the size of the payload.
 func (c *Client) GetIndexedInto(ctx context.Context, collection, docID string, target any) (IndexedDoc, error) {
 	doc, err := c.GetIndexed(ctx, collection, docID)
 	if err != nil {
@@ -406,24 +325,47 @@ func (c *Client) GetIndexedInto(ctx context.Context, collection, docID string, t
 
 // SyncIndex runs a single index sync.
 //
-// Errors: those of indexSyncService; those of the sync (see
-// indexapp.SyncService.Sync), with a zero result.
+// Guarantees: a history sync (IndexModeHistory) whose indexed commit left
+// the history of main because Sync, or a write that syncs, replayed it on
+// top of origin's rebuilds the sidecar from main and says so
+// (IndexSyncResult.Reset), instead of failing from then on.
+// Errors: those of syncOnce, with a zero result. Among them, with no
+// sentinel of this package to match, "last indexed commit not found in
+// repo": the repository no longer holds the commit a history sidecar was
+// built from (another repository's sidecar, a history rewritten and pruned
+// away); the way out is a new sidecar file.
 // Concurrency: safe from any goroutine; the sidecar runs one call at a
 // time on its single connection, so concurrent syncs take turns.
 //
-// Time: O(c + t·log k) | Space: O(c + k + n), as indexapp.SyncService.Sync
-// defines them: c commits listed, t transactions applied, k transactions
-// decoded at once and n collections met.
+// Time: see indexapp.SyncService.Sync.
 func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
-	service, opts, err := c.indexSyncService()
-	if err != nil {
-		return IndexSyncResult{}, err
-	}
-	result, err := service.Sync(ctx, opts)
+	result, err := c.syncOnce(ctx)
 	if err != nil {
 		return IndexSyncResult{}, err
 	}
 	return toIndexSyncResult(result), nil
+}
+
+// syncOnce runs one sync of the client's sidecar, with the service and the
+// options of that moment: SyncIndex is one, and so is every round of the
+// watch of a client whose format may still be read (see StartIndexWatch).
+//
+// Errors: those of indexSyncService; those of the sync (see
+// indexapp.SyncService.Sync), or ErrIndexNotOpen when Close closed the
+// sidecar while the sync ran; each with a zero result.
+// Concurrency: as SyncIndex.
+//
+// Time: see indexapp.SyncService.Sync.
+func (c *Client) syncOnce(ctx context.Context) (indexapp.SyncResult, error) {
+	service, opts, err := c.indexSyncService(ctx)
+	if err != nil {
+		return indexapp.SyncResult{}, err
+	}
+	result, err := service.Sync(ctx, opts)
+	if err != nil {
+		return indexapp.SyncResult{}, c.closedOr(err)
+	}
+	return result, nil
 }
 
 // indexSyncService returns the sync of the client's sidecar from its
@@ -434,32 +376,40 @@ func (c *Client) SyncIndex(ctx context.Context) (IndexSyncResult, error) {
 // it materializes the secondary indexes the collections declare and
 // re-checks the duplicate keys of the unique ones.
 // Errors, in this order: ErrIndexNotOpen; "invalid index mode: <mode>" for a
-// mode New let through (it does not check it).
+// mode New let through (it does not check it); those of format, for a
+// client made before its repository.
 // Concurrency: takes mu.
 // Why AllowReset follows the history mode (indexapp.ResetAllowed): in amend
 // mode every commit is a root, so the commit the sidecar recorded leaves
 // the history of main, and the sync must rebuild the sidecar instead of
 // failing.
+// Why ResetReplayed is always set: the client's own Sync replays local
+// commits on top of origin's, also in append mode, and a history sidecar
+// that had indexed one of them would otherwise fail every sync after it:
+// the SDK has no call that rebuilds a sidecar. The sync rebuilds only while
+// the repository still holds the commit that left main; one that is gone
+// stays an error.
 // Why the options are not validated: New already made BatchCommits at
 // least one, the only rule indexapp.SyncOptions.Validate has.
-//
-// Time: O(1) | Space: O(1).
-func (c *Client) indexSyncService() (*indexapp.SyncService, indexapp.SyncOptions, error) {
-	c.mu.Lock()
-	store := c.indexStore
-	c.mu.Unlock()
-	if store == nil {
-		return nil, indexapp.SyncOptions{}, ErrIndexNotOpen
+func (c *Client) indexSyncService(ctx context.Context) (*indexapp.SyncService, indexapp.SyncOptions, error) {
+	store, err := c.sidecar()
+	if err != nil {
+		return nil, indexapp.SyncOptions{}, err
 	}
 	mode, err := setting(indexModes, "index mode", c.cfg.Index.Mode)
 	if err != nil {
 		return nil, indexapp.SyncOptions{}, err
 	}
-	return c.repo.IndexSyncService(store, nil), indexapp.SyncOptions{
-		Fetch:        c.cfg.Index.Fetch,
-		AllowReset:   indexapp.ResetAllowed(c.historyMode),
-		BatchCommits: c.cfg.Index.BatchCommits,
-		Mode:         mode,
+	f, err := c.format(ctx)
+	if err != nil {
+		return nil, indexapp.SyncOptions{}, err
+	}
+	return c.repo().IndexSyncService(store, nil), indexapp.SyncOptions{
+		Fetch:         c.cfg.Index.Fetch,
+		AllowReset:    indexapp.ResetAllowed(f.historyMode),
+		ResetReplayed: true,
+		BatchCommits:  c.cfg.Index.BatchCommits,
+		Mode:          mode,
 	}, nil
 }
 
@@ -506,8 +456,6 @@ type watchState struct {
 }
 
 // newWatchState returns the state of a watch whose loop cancel stops.
-//
-// Time: O(1) | Space: O(1).
 func newWatchState(cancel context.CancelFunc) *watchState {
 	return &watchState{
 		cancel:  cancel,
@@ -569,9 +517,13 @@ func (w *watchState) run(ctx context.Context, loop indexapp.WatchLoop, emit, onl
 //
 // Errors, in this order: "index watch interval must be > 0" and "index
 // watch jitter must be >= 0" (the rules of indexapp.WatchLoop.Validate, in
-// the words this package always gave them); ErrWatchRunning while a watch
+// the words of this package); ErrWatchRunning while a watch
 // runs, one that StopIndexWatch or Close is still waiting for included;
 // those of indexSyncService.
+// Guarantees: the rounds of the watch run the sync and the options of the
+// start; those of a client made before its repository ask for both at
+// every round (syncOnce), so that the watch follows the format once it is
+// read.
 // Concurrency: safe from any goroutine: watchMu is held for the whole start,
 // so two calls never both start a loop, and a watch stays the client's
 // until its loop has ended, so no loop starts next to one that is stopping.
@@ -580,7 +532,8 @@ func (w *watchState) run(ctx context.Context, loop indexapp.WatchLoop, emit, onl
 // wait for its end. It also ends by itself when ctx ends; the next start
 // then drops it.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1) to start the watch; see watchState.run for its
+// loop.
 func (c *Client) StartIndexWatch(ctx context.Context) error {
 	loop := indexapp.WatchLoop{Interval: c.cfg.Index.Interval, Jitter: c.cfg.Index.Jitter, MaxBackoff: watchMaxBackoff}
 	switch err := loop.Validate(); {
@@ -602,12 +555,15 @@ func (c *Client) StartIndexWatch(ctx context.Context) error {
 		c.watch = nil
 	}
 
-	service, opts, err := c.indexSyncService()
+	service, opts, err := c.indexSyncService(ctx)
 	if err != nil {
 		return err
 	}
 	loop.Sync = func(ctx context.Context) (indexapp.SyncResult, error) {
 		return service.Sync(ctx, opts)
+	}
+	if c.late {
+		loop.Sync = c.syncOnce // its repository may be made, and its format read, once the watch runs
 	}
 	watchCtx, cancel := context.WithCancel(ctx)
 	c.watch = newWatchState(cancel)

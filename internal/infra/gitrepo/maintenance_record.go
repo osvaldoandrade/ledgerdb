@@ -10,10 +10,14 @@ import (
 // ReadRecord loads the last maintenance record of the repository of m; ok
 // is false when maintenance never ran. See maint.ReadRecord.
 //
-// Errors: requireGitDir's; maint.ReadRecord's.
+// Errors: ctx.Err() itself, before anything is read; requireGitDir's;
+// maint.ReadRecord's.
 //
 // Time: O(s) | Space: O(s), with s as in maint.ReadRecord.
-func (m *Maintainer) ReadRecord(_ context.Context) (domain.MaintenanceRecord, bool, error) {
+func (m *Maintainer) ReadRecord(ctx context.Context) (domain.MaintenanceRecord, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.MaintenanceRecord{}, false, err
+	}
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
 		return domain.MaintenanceRecord{}, false, err
@@ -26,12 +30,17 @@ func (m *Maintainer) ReadRecord(_ context.Context) (domain.MaintenanceRecord, bo
 //
 // Guarantees: those of maint.WriteRecord. The file is flushed before the
 // rename and the git directory after it, the second on a best-effort
-// basis, as always, at every durability (Runtime.persistFile).
-// Errors: requireGitDir's; maint.WriteRecord's.
+// basis, at every durability (Runtime.persistFile).
+// Errors: ctx.Err() itself, before anything is written (a maintenance run
+// records how it ended with a context that is not canceled, so that an
+// interrupted run is still recorded); requireGitDir's; maint.WriteRecord's.
 // Concurrency: two writers race and the last rename wins, whole.
 //
 // Time: O(1) | Space: O(1): the record has a bounded size.
-func (m *Maintainer) WriteRecord(_ context.Context, record domain.MaintenanceRecord) error {
+func (m *Maintainer) WriteRecord(ctx context.Context, record domain.MaintenanceRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	gitDir, err := requireGitDir(m.repoPath)
 	if err != nil {
 		return err

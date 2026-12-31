@@ -29,18 +29,17 @@ type VerifyService struct {
 	repoPath string
 	store    Store
 	decoder  chain.Decoder
-	hasher   chain.Hasher
 	// patcher may be nil: a deep verify then reports a stream that holds a
 	// patch as chain.IssueRehydrate.
 	patcher chain.Patcher
 }
 
 // NewVerifyService builds a VerifyService bound to the repository at
-// repoPath, over a store bound to the same repository and the codecs
-// (decoder, hasher, and the patcher a deep verify replays with). A blank
+// repoPath, over a store bound to the same repository, the decoder, and the
+// patcher a deep verify replays with (nil: see VerifyService). A blank
 // repoPath is kept as it is and refused by Verify.
-func NewVerifyService(repoPath string, store Store, codecs chain.Codecs) *VerifyService {
-	return &VerifyService{repoPath: repoPath, store: store, decoder: codecs.Decoder, hasher: codecs.Hasher, patcher: codecs.Patcher}
+func NewVerifyService(repoPath string, store Store, decoder chain.Decoder, patcher chain.Patcher) *VerifyService {
+	return &VerifyService{repoPath: repoPath, store: store, decoder: decoder, patcher: patcher}
 }
 
 // Verify checks every stream of the repository the service is bound to, or
@@ -57,8 +56,8 @@ func NewVerifyService(repoPath string, store Store, codecs chain.Codecs) *Verify
 // concurrent run moved the ref first. A full or since verify writes nothing.
 // Errors: ErrConflictingOptions (VerifyOptions.Validate) and
 // domain.ErrRepoPathRequired for a blank bound path, tested in this order
-// before any port is called; "read <ref>:
-// <cause>" and "advance <ref>: <cause>" for the verified ref; an error
+// before any port is called; the store's error, wrapped with the step and
+// the ref, when the verified ref cannot be read or advanced; an error
 // wrapping ErrWorkerPanic when verifying a stream panicked; the scan's
 // error as it is, among them an error wrapping ErrBaseCommitNotFound for an
 // unknown opts.Since; ctx.Err() when ctx ends.
@@ -68,12 +67,12 @@ func NewVerifyService(repoPath string, store Store, codecs chain.Codecs) *Verify
 // ended when Verify returns, also when it returns an error or the store
 // panics.
 //
-// Time: O(R + Σ(b + k·d) + F·log F) | Space: O(I + w·B), where R is the
-// cost of the scan, F the number of streams with issues, I the number of
-// issues and w the number of workers; for one stream, b is the size of its
-// transactions, k their number and d the size of its document (0 unless
-// deep), and B is the largest b. A valid stream leaves nothing behind but
-// its count.
+// Time: O(R + Σ(b + k·d) + F·log F) | Space: O(I + w·(B + D)), where R is
+// the cost of the scan, F the number of streams with issues, I the number
+// of issues and w the number of workers; for one stream, b is the size of
+// its transactions and state entry, k the number of its transactions and d
+// the size of its document (0 unless deep), and B and D are the largest b
+// and d. A valid stream leaves nothing behind but its count.
 func (s *VerifyService) Verify(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 	if err := opts.Validate(); err != nil {
 		return VerifyResult{}, err
@@ -176,8 +175,8 @@ type pool struct {
 // with it, whoever called Verify, and `serve` answers every later request
 // from that process.
 //
-// Time: O(R + Σ(b + k·d) + F·log F) | Space: O(I + w·B), with R, b, k, d,
-// F, I, w and B as in Verify.
+// Time: O(R + Σ(b + k·d) + F·log F) | Space: O(I + w·(B + D)), with R, b,
+// k, d, F, I, w, B and D as in Verify.
 func (s *VerifyService) verifyStreams(ctx context.Context, scan ScanOptions, opts VerifyOptions) (ScanResult, tally, error) {
 	workers := opts.Workers
 	if workers <= 0 {
@@ -216,7 +215,8 @@ func (s *VerifyService) verifyStreams(ctx context.Context, scan ScanOptions, opt
 // decode, hash and replay the ones before it, and only the queue is held in
 // memory.
 //
-// Time: O(R + Σ(b + k·d)) | Space: O(I + w·B), as verifyStreams.
+// Time: O(R + Σ(b + k·d)) | Space: O(I + w·(B + D)), with R, b, k, d, I, w,
+// B and D as in Verify.
 func (s *VerifyService) feed(ctx context.Context, shared *pool, workers int, scan ScanOptions, deep bool) (ScanResult, error) {
 	jobs := make(chan StreamData, workers)
 	var wg sync.WaitGroup
@@ -246,12 +246,12 @@ func (s *VerifyService) feed(ctx context.Context, shared *pool, workers int, sca
 // worker's was first; it then stops the run, and the worker ends.
 // Concurrency: any number run at once; each takes shared.mu only to book an
 // outcome or a panic, never while it verifies.
-// Why the stack is in the error: the panic no longer ends the process, so
-// the runtime no longer prints where it happened, and a panic without its
-// stack cannot be traced.
+// Why the stack is in the error: a recovered panic does not end the
+// process, so the runtime does not print where it happened, and a panic
+// without its stack cannot be traced.
 //
-// Time: O(Σ(b + k·d)) | Space: O(B + d) besides what it books, over the
-// streams it takes, with b, k, d and B as in Verify.
+// Time: O(Σ(b + k·d)) | Space: O(B + D) besides what it books, over the
+// streams it takes, with b, k, d, B and D as in Verify.
 func (s *VerifyService) work(ctx context.Context, shared *pool, jobs <-chan StreamData, deep bool) {
 	current := "" // the stream being verified, for the report of a panic
 	defer func() {
@@ -302,8 +302,9 @@ func (s *VerifyService) work(ctx context.Context, shared *pool, jobs <-chan Stre
 // stream damaged one way gets one code from both.
 //
 // Time: O(b + k·d) | Space: O(b + d), where b is the size of the stream's
-// transactions, k their number and d the size of its document (0 unless
-// deep); the index holds every decoded transaction.
+// transactions and state entry, k the number of its transactions and d the
+// size of its document (0 unless deep); the index holds every decoded
+// transaction.
 func (s *VerifyService) verifyStream(ctx context.Context, data StreamData, deep bool) []chain.Issue {
 	switch {
 	case data.HeadErr != nil:
@@ -317,11 +318,11 @@ func (s *VerifyService) verifyStream(ctx context.Context, data StreamData, deep 
 	}
 
 	// The index is assembled here and not by chain.IndexBlobs, which the
-	// document use cases share: made in this function, it stays on the
-	// stack, and the helper, which returns it, cost every stream an
-	// allocation (measured: 76,010 allocations against 74,010 for 2,000
-	// streams of three transactions).
-	index := chain.NewIndex(s.decoder, s.hasher, chain.IndexOptions{Validate: true})
+	// document use cases and the plan of a truncate share: made in this
+	// function, it stays on the stack, and the helper, which returns it,
+	// costs every stream an allocation (measured: 76,010 allocations against
+	// 74,010 for 2,000 streams of three transactions).
+	index := chain.NewIndex(s.decoder, chain.IndexOptions{Validate: true})
 	for _, blob := range data.Txs {
 		if _, err := index.Add(blob.Path, blob.Bytes); err != nil {
 			return []chain.Issue{chain.IssueOf(data.Path, err)}
@@ -363,7 +364,7 @@ func (s *VerifyService) verifyStream(ctx context.Context, data StreamData, deep 
 // nothing is allocated. Any other stream is counted by mixed.
 // Concurrency: pure; the workers call it at once.
 //
-// Time: O(k + h) for a valid stream, mixed's otherwise | Space: O(1), where
+// Time: O(k + h) | Space: O(1) for a valid stream, mixed's otherwise, where
 // k is len(txs) and h the cost of one call of holds.
 func strangers(streamPath string, txs []chain.Entry) (n int, first *chain.Entry) {
 	if len(txs) == 0 {
@@ -446,7 +447,7 @@ func mixed(streamPath string, txs []chain.Entry) (n int, first *chain.Entry) {
 // Why the two ends of the path are read at fixed places and the path is not
 // split: the name of a stream directory has one length, the prefix and the
 // 64 digits of the hash, so its start is known from the length of the path;
-// splitting searched the path for its last slash, which measured 430
+// splitting searches the path for its last slash, which measured 430
 // instructions a stream, against 47 for the two ends.
 //
 // Time: O(c + k) | Space: O(1), where c is len(collection) and k is
@@ -477,11 +478,11 @@ func holds(streamPath, collection, docID string) bool {
 // and no allocation, unless collection and docID together exceed the
 // buffer, which then grows on the heap, once. The SHA-256 of the joined
 // input is all that is computed that verify did not have: 540 of the 940
-// instructions the check costs a stream of one transaction (it cost 1,870
-// while the path was split and the digits written one at a time).
+// instructions the check costs a stream of one transaction (1,870 with the
+// path split and the digits written one at a time).
 //
-// Time: O(c + k) | Space: O(1), where c is len(collection) and k is
-// len(docID).
+// Time: O(c + k) | Space: O(1) while the joined input fits the buffer,
+// O(c + k) beyond, where c is len(collection) and k is len(docID).
 func isDocHash(hash, collection, docID string) bool {
 	if len(hash) != 2*sha256.Size {
 		return false
@@ -513,8 +514,6 @@ func isDocHash(hash, collection, docID string) bool {
 // instructions, where eight words through this function take 240;
 // TestIsDocHashAgreesWithTheDomain and TestHexDigits pin it to the plain
 // encoding.
-//
-// Time: O(1) | Space: O(1).
 func hexDigits(v uint32) uint64 {
 	x := uint64(v)
 	x = (x | x<<16) & 0x0000ffff0000ffff
@@ -535,8 +534,8 @@ func hexDigits(v uint32) uint64 {
 // comparison skipped.
 // Concurrency: as verifyStream.
 //
-// Time: O(k·d) | Space: O(d), where k is the number of entries and d the
-// size of the document.
+// Time: O(k·d + t) | Space: O(d + t), where k is the number of entries, d
+// the size of the document and t that of the state entry (compareState).
 func (s *VerifyService) verifyDeep(ctx context.Context, data StreamData, entries []chain.Entry) []chain.Issue {
 	var issues []chain.Issue
 	head, err := chain.Replay(ctx, entries, s.patcher)

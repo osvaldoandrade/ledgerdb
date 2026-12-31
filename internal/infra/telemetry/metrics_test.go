@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -138,32 +141,6 @@ func TestAuditLoggerRejectsEmptyPath(t *testing.T) {
 	}
 }
 
-// fakeClock is a manually advanced clock: the metrics tests read the lag and
-// the time of the last success from it, the audit tests the "ts" of their
-// records.
-//
-// Concurrency: safe for concurrent use; Now and Advance take mu, because a
-// scrape over a socket (RunServer) reads the clock on the server's
-// goroutine, not the test's.
-type fakeClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-// Now returns the clock's time; any goroutine may call it.
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-// Advance moves the clock by d, backwards when d is negative.
-func (c *fakeClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-}
-
 // gaugeValue reads a gauge from the families a scrape reports (gather). It
 // fails the test when name is not reported or is not a single gauge.
 //
@@ -188,7 +165,7 @@ func gaugeValue(t *testing.T, metrics *Metrics, name string) float64 {
 // counts from the creation of Metrics until the first success, drops to zero
 // on every success, and keeps growing while syncs fail.
 func TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp(t *testing.T) {
-	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	clock := fakes.NewManualClock(time.Unix(1_700_000_000, 0))
 	metrics := newMetrics(clock.Now)
 
 	clock.Advance(30 * time.Second)
@@ -220,7 +197,7 @@ func TestMetricsReplicationLagMeasuresTimeSinceLastCatchUp(t *testing.T) {
 // sync moves the last-success timestamp and sets the unique violation gauge,
 // back to zero once the violations are resolved.
 func TestMetricsLastSuccessAndUniqueViolations(t *testing.T) {
-	clock := &fakeClock{now: time.Unix(1_700_000_000, 500_000_000)}
+	clock := fakes.NewManualClock(time.Unix(1_700_000_000, 500_000_000))
 	metrics := newMetrics(clock.Now)
 
 	if got := gaugeValue(t, metrics, "ledgerdb_index_last_success_timestamp_seconds"); got != 0 {
@@ -288,7 +265,7 @@ func TestMetricsConcurrentUpdatesAndScrapes(t *testing.T) {
 			}
 		})
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the observers and the scrapers", &wg)
 	var applied float64
 	for _, family := range metrics.gather() {
 		switch family.name {
@@ -355,9 +332,9 @@ func TestMetricsHistogramSnapshotsAreWhole(t *testing.T) {
 			}
 		}
 	})
-	observers.Wait()
+	testutil.WaitGroup(t, "the observers", &observers)
 	close(stop)
-	gatherer.Wait()
+	testutil.WaitGroup(t, "the goroutine that scrapes", &gatherer)
 	if s := syncDurationOf(metrics); s.count != 80_000 || s.sum != 80_000 {
 		t.Fatalf("after the observers: count %d, sum %v, want 80000 (%d snapshots taken)", s.count, s.sum, snapshots)
 	}
@@ -403,4 +380,35 @@ func TestSyncDurationBucketsReachMinutes(t *testing.T) {
 		return
 	}
 	t.Fatal("ledgerdb_index_sync_duration_seconds not registered")
+}
+
+// TestRunServerStopWaitsForTheServingGoroutine checks that RunServer owns
+// the goroutine it starts to the end: when stop returns, that goroutine has
+// ended, on every one of many servers. It is looked for among the stacks of
+// all goroutines, by the function RunServer starts it with. stop used to
+// return as soon as the listener was closed, with the goroutine still on
+// its way out of Serve: a watch that ended could leave it behind.
+func TestRunServerStopWaitsForTheServingGoroutine(t *testing.T) {
+	serving := func() bool {
+		stacks := make([]byte, 1<<20)
+		return strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "telemetry.(*Metrics).RunServer.func")
+	}
+	if serving() {
+		t.Fatal("a goroutine of RunServer runs before the test starts one")
+	}
+	for round := range 200 {
+		_, stop, err := NewMetrics().RunServer(context.Background(), ServerConfig{Addr: "127.0.0.1:0"}, nil)
+		if err != nil {
+			t.Fatalf("RunServer: %v", err)
+		}
+		if !serving() {
+			t.Fatalf("round %d: no goroutine of RunServer is found while the server runs: the test looks for the wrong function", round)
+		}
+		if err := stop(); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		if serving() {
+			t.Fatalf("round %d: stop returned while the goroutine that serves was still running", round)
+		}
+	}
 }

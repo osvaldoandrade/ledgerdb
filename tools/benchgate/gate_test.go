@@ -309,6 +309,57 @@ func TestAddedAndRemovedBenchmarksAreReportedNotJudged(t *testing.T) {
 	}
 }
 
+// TestAMetricOnOneSideIsListedWithItsUnit checks what the reports say when
+// both sides measured a benchmark and one of them lacks a metric of it: the
+// metric is listed with its unit, as new when the base lacks it and as
+// removed when the head does, each unit once; the benchmark is still
+// compared in the units both have, and nothing fails. "removed: bench
+// Serve" for a benchmark that only stopped reporting its allocations, or
+// "new: bench Put" for one that gained a metric, read as if the benchmark
+// had left or entered the comparison; a benchmark one side lacks whole is
+// still listed by its name alone
+// (TestAddedAndRemovedBenchmarksAreReportedNotJudged).
+func TestAMetricOnOneSideIsListedWithItsUnit(t *testing.T) {
+	dir := t.TempDir()
+	base := writeInput(t, dir, "base.txt", bench("Serve", series(1000, 8), "\t 64 B/op\t 2 allocs/op")+
+		bench("Put", series(2000, 8), "\t 1.00 p50-ms")+bench("Old", series(1000, 8), "\t 1 allocs/op"))
+	head := writeInput(t, dir, "head.txt", bench("Serve", series(1000, 8), "")+
+		bench("Put", series(2000, 8), "\t 1.00 p50-ms\t 9.00 merge-put-ms")+bench("New", series(1000, 8), "\t 1 allocs/op"))
+	summary := filepath.Join(dir, "summary.md")
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"-summary", summary, base, head}, &out, &errOut); code != 0 || errOut.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q; want 0 and nothing", code, errOut.String())
+	}
+	wantText := "benchmark    unit    base         head         delta                 verdict\n" +
+		"bench Serve  sec/op  998.7n ± 0%  998.7n ± 0%  ~      p=1.000 n=8+8  \n" +
+		"bench Put    p50-ms  1.000 ± 0%   1.000 ± 0%   ~      p=1.000 n=8+8  \n" +
+		"\n" +
+		"geomean of the time per operation over 2 benchmarks: +0.00%\n" +
+		"new (no baseline): bench Put merge-put-ms\n" +
+		"new (no baseline): bench New\n" +
+		"removed: bench Serve B/op\n" +
+		"removed: bench Serve allocs/op\n" +
+		"removed: bench Old\n" +
+		"\n" +
+		"verdict: no significant regression\n"
+	if got := out.String(); got != wantText {
+		t.Errorf("text report =\n%s\nwant\n%s", got, wantText)
+	}
+	md, err := os.ReadFile(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"New, without a baseline: `bench Put merge-put-ms`, `bench New`.\n",
+		"Measured on the base only: `bench Serve B/op`, `bench Serve allocs/op`, `bench Old`.\n",
+	} {
+		if !strings.Contains(string(md), want) {
+			t.Errorf("Markdown report lacks %q:\n%s", want, md)
+		}
+	}
+}
+
 // TestRunExitCodesAndReports checks run end to end, on files: identical
 // results exit 0; a head 50% slower exits 1, its text report shows
 // REGRESSION, and the Markdown report of -summary and -context carries the
@@ -400,8 +451,8 @@ func TestNoisySlowdownJustPastTheLimitIsOnlySuspect(t *testing.T) {
 // and cas_retries go unjudged, a result with too few samples, a benchmark on
 // each side only, and a geometric mean past its limit. The text goes to the
 // job log and the Markdown to the summary of pull requests, so they are the
-// tool's contract; the expected texts are what the tool printed before its
-// flags were validated (review C35), with the default flags.
+// tool's contract; the expected texts are what the tool prints with the
+// default flags.
 func TestRunReportsArePinned(t *testing.T) {
 	dir := t.TempDir()
 	base := writeInput(t, dir, "base.txt", bench("Get", series(1000, 8), "\t 64 B/op\t 2 allocs/op")+
@@ -475,14 +526,14 @@ func TestRunReportsArePinned(t *testing.T) {
 	}
 }
 
-// TestRunRefusesFlagsOutOfRange checks the ranges of the numeric flags
-// (review C35): -alpha above 0 and below 1, -time, -alloc and -geomean
+// TestRunRefusesFlagsOutOfRange checks the ranges of the numeric flags:
+// -alpha above 0 and below 1, -time, -alloc and -geomean
 // finite percents of 0 or more, -min-samples 1 or more. A value outside
 // ends run with status 2, nothing on stdout, and on stderr the flag
 // package's form of a bad value, then the usage. The flag package checks
-// only that a number is one: -alpha 5 called every difference significant,
-// a negative threshold failed results that did not move, and -min-samples 0
-// judged results of one value. The ends of each range pass.
+// only that a number is one: -alpha 5 would call every difference
+// significant, a negative threshold fail results that did not move, and
+// -min-samples 0 judge results of one value. The ends of each range pass.
 func TestRunRefusesFlagsOutOfRange(t *testing.T) {
 	base := writeInput(t, t.TempDir(), "base.txt", bench("Get", series(1000, 8), ""))
 	for _, tc := range []struct {
@@ -516,10 +567,10 @@ func TestRunRefusesFlagsOutOfRange(t *testing.T) {
 }
 
 // TestIgnoredMedianLeavesTheTimeToTheMean checks that a benchmark reporting
-// p50-ms is judged on its mean when -ignore lists p50-ms (review C35): its
-// sec/op row is back, a slowdown in it is a regression, and the geometric
-// mean counts it. timedByMedian used to drop the sec/op row although the
-// p50-ms row it gave way to was ignored, which left the benchmark with no
+// p50-ms is judged on its mean when -ignore lists p50-ms: it has its
+// sec/op row, a slowdown in it is a regression, and the geometric
+// mean counts it. Were timedByMedian to drop the sec/op row although the
+// p50-ms row it gives way to is ignored, the benchmark would have no
 // time row at all, so no slowdown of it could fail the gate.
 func TestIgnoredMedianLeavesTheTimeToTheMean(t *testing.T) {
 	base := mustLoad(t, map[string]string{"m/bench": bench("Put", series(1000, 8), "\t 1.00 p50-ms")})

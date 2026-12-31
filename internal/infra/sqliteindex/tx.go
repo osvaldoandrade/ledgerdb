@@ -70,7 +70,7 @@ const (
 // text does not. Measured at the store with modernc.org/sqlite, a row costs
 // 15 allocations as text, 19 for the call that prepares, then 10 prepared:
 // prepared at the fifth call, a transaction of up to four rows, a sync of
-// one document among them (the steady state), runs the text as before; one
+// one document among them (the steady state), runs the text; one
 // of five rows pays four allocations more than the text alone, and every
 // row after the fifth saves five. Why only the upsert: running a prepared
 // query costs database/sql more allocations than its text (it tracks each
@@ -82,7 +82,7 @@ const prepareUpsertAt = 5
 // the first use of either (Store.rowSQL), the upsert's calls, counted until
 // it is prepared, and what the transaction knows of the duplicates recorded
 // for the collection, which the Store remembers when the transaction
-// commits (Store.remember).
+// commits (vouching.remember).
 type collectionTable struct {
 	name      string
 	upsertSQL string    // upsertDocSQL on the table, "" until the first UpsertDoc or GetDoc
@@ -90,7 +90,8 @@ type collectionTable struct {
 	upserts   int       // UpsertDoc calls on the table, counted up to prepareUpsertAt
 	upsert    *sql.Stmt // upsertSQL, prepared at call prepareUpsertAt
 	rebuilt   bool      // EnsureIndexes created or rebuilt an index of the table
-	dirty     bool      // rows were written since the last refresh of the duplicates
+	dirty     bool      // rows were written since the last refresh that covers them (see settled)
+	partial   bool      // rows were re-checked for other specs than those vouched for: only a full refresh covers them again
 	exact     bool      // a full refresh made the duplicates exact for the specs of unique, or found them so
 	unique    string    // the fingerprint of the unique specs of that refresh
 }
@@ -103,8 +104,8 @@ type collectionTable struct {
 // (TableNameForCollection) unless that name is taken (freeTableName), and
 // then that name with a short hash suffix; either way the table has the
 // eight document columns and belongs to this collection alone.
-// Errors: table's and freeTableName's; "create collection table: " and
-// "register collection: " with the cause.
+// Errors: table's and freeTableName's. Other errors name the failed step
+// and wrap the cause.
 //
 // Time: O(n) | Space: O(1), where n is the length of the collection name; a
 // first use adds a registry query, freeTableName's checks, a CREATE TABLE
@@ -137,7 +138,8 @@ func (s *storeTx) EnsureCollection(ctx context.Context, collection string) (stri
 // itself. A table the registry names is taken even when it is missing from
 // the schema, so two collections never share a registered name.
 //
-// Errors: "check table name <name>: " and the cause.
+// Errors: each names the failed step and the name checked, and wraps the
+// cause.
 //
 // Time: O(m) | Space: O(1), where m is the number of objects of the schema
 // and collections of the registry, which each check reads; a name with a
@@ -180,9 +182,9 @@ func suffixed(name, key string, attempt int) string {
 // it (its own writes included), and found=false when the collection or the
 // document has none.
 //
-// Errors: table's; "read doc: " and the cause, which includes a row whose
-// schema_version is NULL (this store never writes one; another tool may):
-// it cannot be scanned into a string.
+// Errors: table's. Other errors name the failed step and wrap the cause,
+// which includes a row whose schema_version is NULL (this store never writes
+// one; another tool may): it cannot be scanned into a string.
 //
 // Time: O(log r + p) | Space: O(p), where r is the number of rows of the
 // table and p the size of the payload; the first read of the table by the
@@ -216,9 +218,11 @@ func (s *storeTx) GetDoc(ctx context.Context, collection, docID string) (indexap
 // Guarantees: the statement runs as text up to call prepareUpsertAt on the
 // table in the transaction, which prepares it for the calls that follow.
 // The table is marked as written since the last refresh of its duplicates,
-// which only a refresh that follows clears (RefreshUniqueViolations).
-// Errors: "collection not initialized: <collection>" when EnsureCollection
-// did not register it; table's; "upsert doc: " and the cause.
+// which only a refresh that follows clears (RefreshUniqueViolations), for
+// the specs it was given.
+// Errors: one that names the collection, and wraps nothing, when
+// EnsureCollection did not register it; table's. Other errors name the
+// failed step and wrap the cause.
 //
 // Time: O(log r + p) | Space: O(p), where r is the number of rows of the
 // table and p the size of the payload; each index of the table adds a
@@ -311,19 +315,20 @@ const (
 // state cannot change between this check and the commit, so the check holds
 // for the whole transaction wherever it stands in it. A state row someone
 // removed counts as nothing indexed, and is put back.
-// Errors: "update index state: " and the cause; with
-// indexapp.ErrStateChanged as the cause when the sidecar records another
-// state than expected, which another transaction committed since the caller
-// read it: nothing is written then, and the caller rolls back.
+// Errors: indexapp.ErrStateChanged, wrapped, when the sidecar records
+// another state than expected, which another transaction committed since
+// the caller read it: nothing is written then, and the caller rolls back.
+// Other errors name the failed step and wrap the cause.
 // Why one UPDATE and its count of rows, not a SELECT first: the sync that
 // finds the state it expects, which is every sync but one that overlaps
 // another, pays no statement for the check. Nor an allocation: the expected
 // state goes in as the arguments the Store kept from the transaction that
-// recorded it (Store.expectedArgs).
+// recorded it (vouching.expectedArgs).
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1): one statement, a second when the first moved
+// nothing and expected is the zero State.
 func (s *storeTx) SetState(ctx context.Context, expected, next indexapp.State) error {
-	was, now := s.store.expectedArgs(expected), [2]any{next.LastCommit, next.LastStateTree}
+	was, now := s.store.vouch.expectedArgs(expected), [2]any{next.LastCommit, next.LastStateTree}
 	moved, err := wrote(s.tx.ExecContext(ctx, moveStateSQL, now[0], now[1], was[0], was[1]))
 	if err == nil && !moved && expected == (indexapp.State{}) {
 		moved, err = wrote(s.tx.ExecContext(ctx, restoreStateSQL, now[0], now[1]))
@@ -360,25 +365,28 @@ func wrote(res sql.Result, err error) (bool, error) {
 // Guarantees: the prepared upserts are forgotten; database/sql closes them
 // with the transaction, so a later call runs the text and fails with
 // sql.ErrTxDone instead of "sql: statement is closed". The Store remembers
-// what the transaction left of the recorded duplicates (Store.remember).
+// what the transaction left of the recorded duplicates (vouching.remember).
 // Errors: the driver's, unwrapped: sql.ErrTxDone once the transaction ended,
 // or a failed commit, after which nothing was written; the index sync wraps
 // it.
-// Concurrency: holds the Store's syncMu from before the commit until the
-// Store has remembered it, so that what the Store remembers changes in the
-// order the transactions commit: the next transaction, which gets the
-// connection the moment this one commits, asks the Store only after. It
-// keeps no one waiting who is not waiting for the connection already.
+// Concurrency: holds the lock of the Store's vouching from before the commit
+// until the Store has remembered it, so that what the Store remembers
+// changes in the order the transactions commit: the next transaction, which
+// gets the connection the moment this one commits, asks the Store only
+// after. It keeps no one waiting who is not waiting for the connection
+// already.
 //
-// Time: O(w + c) | Space: O(1), where w is the number of pages the
+// Time: O(w + c + v) | Space: O(c), where w is the number of pages the
 // transaction changed, which the commit writes to the write-ahead log, with
-// an fsync in the default, durable mode, and c the number of collections the
-// transaction used.
+// an fsync in the default, durable mode, c the number of collections the
+// transaction used and v the number the Store vouches for (vouching.remember
+// keeps an entry for each collection, or clears them all).
 func (s *storeTx) Commit() error {
-	s.store.syncMu.Lock()
+	vouch := &s.store.vouch
+	vouch.mu.Lock()
 	err := s.tx.Commit()
-	s.store.remember(s, err == nil)
-	s.store.syncMu.Unlock()
+	vouch.remember(s, err == nil)
+	vouch.mu.Unlock()
 	s.forgetStatements()
 	return err
 }
@@ -420,8 +428,8 @@ func (s *storeTx) forgetStatements() {
 // Guarantees: a registered collection is kept in the map, so the
 // transaction looks it up once (see storeTx for why the map cannot go
 // stale).
-// Errors: "lookup collection: " and the cause (sql.ErrTxDone once the
-// transaction ended). An unregistered collection is not an error.
+// Errors: each names the failed step and wraps the cause (sql.ErrTxDone once
+// the transaction ended). An unregistered collection is not an error.
 //
 // Time: O(n) | Space: O(1), where n is the length of the collection name;
 // a miss adds one registry query.

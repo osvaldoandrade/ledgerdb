@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -64,5 +65,43 @@ func TestSharedFileHelpersKeepPlainErrors(t *testing.T) {
 	}
 	if err := RenameShared(filepath.Join(dir, "missing"), filepath.Join(dir, "other")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("renameShared(missing) = %v, want ErrNotExist", err)
+	}
+}
+
+// TestHeldOpen pins which failures of a rename are tried again: the three
+// ways Windows refuses to move what another handle keeps open, also wrapped
+// as os.Rename wraps them, and nothing on any other system, where the same
+// numbers mean an I/O error or a broken pipe and waiting helps nothing.
+func TestHeldOpen(t *testing.T) {
+	wrapped := func(errno syscall.Errno) error {
+		return &os.LinkError{Op: "rename", Old: "a", New: "b", Err: errno}
+	}
+	for _, tc := range []struct {
+		goos string
+		err  error
+		want bool
+	}{
+		{"windows", wrapped(5), true},
+		{"windows", wrapped(32), true},
+		{"windows", wrapped(33), true},
+		{"windows", syscall.Errno(32), true},
+		{"windows", wrapped(2), false},
+		{"windows", wrapped(145), false}, // ERROR_DIR_NOT_EMPTY
+		{"windows", errors.New("rename a b: access is denied"), false},
+		{"windows", nil, false},
+		{"linux", wrapped(5), false},
+		{"darwin", wrapped(32), false},
+		{"linux", nil, false},
+	} {
+		if got := heldOpen(tc.goos, tc.err); got != tc.want {
+			t.Errorf("heldOpen(%s, %v) = %v, want %v", tc.goos, tc.err, got, tc.want)
+		}
+	}
+	var total time.Duration
+	for _, delay := range sharingRetryDelays {
+		total += delay
+	}
+	if total != 631*time.Millisecond {
+		t.Errorf("the waits add up to %v, want 631ms, as the git adapter's", total)
 	}
 }

@@ -89,7 +89,7 @@ func readAllStreams(t *testing.T, rt *Runtime, repoDir string, ids []string) map
 	out := make(map[string]streamSnapshot)
 	for _, id := range ids {
 		stream := domain.StreamPath(domain.StreamLayoutSharded, "runs", id)
-		head, err := store.LoadStreamHead(ctx, stream)
+		head, _, err := store.LoadStreamHead(ctx, stream)
 		if err != nil {
 			t.Fatalf("LoadStreamHead(%s): %v", id, err)
 		}

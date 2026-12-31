@@ -2,7 +2,6 @@ package remote
 
 import (
 	"context"
-	"errors"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 )
@@ -11,20 +10,6 @@ import (
 // made of. The git adapter implements them, bound to one repository, so no
 // method takes a repository path. Commits are named by their full
 // hexadecimal hash, "" standing for a branch that does not exist.
-
-// ErrPushRejected marks a push origin refused because its main moved, or is
-// not an ancestor of the commit pushed: fetching and integrating again
-// settles it. Repository.PushMain returns it wrapped, with the reason origin
-// gave; Sync answers it with another pass and Push with
-// domain.ErrSyncConflict.
-var ErrPushRejected = errors.New("push rejected: origin main moved")
-
-// ErrMainMoved marks an integration that lost local main to a local writer:
-// the compare-and-swap that would have moved main found another value.
-// Nothing is lost, and another pass integrates on top of that write.
-// Integration.MoveMain returns it joined to the lost swap, so the error also
-// matches domain.ErrRefChanged.
-var ErrMainMoved = errors.New("local main moved during sync")
 
 // Repository is one repository as the exchanges with origin need it.
 //
@@ -154,7 +139,10 @@ const (
 //
 // Invariants: the tip starts at origin's main; Replay, WriteTx and KeepLocal
 // move it, each by one commit at most per unit of work, and only MoveMain
-// moves local main.
+// moves local main. What they build belongs to the integration until
+// MoveMain: an integration that ends without it (a conflict under the fail
+// policy, an error) leaves the repository as it found it, but for the ref
+// SaveLocal made or moved.
 // Concurrency: owned by the goroutine Integrate called fn on; not safe for
 // concurrent use.
 type Integration interface {
@@ -181,7 +169,11 @@ type Integration interface {
 	// SaveLocal keeps local main, as the integration found it, under a ref
 	// of its own and returns the ref's name, so every local commit stays
 	// reachable whatever is done next. A ref that already keeps that commit
-	// is reused.
+	// is reused, and one that keeps a commit local main was built on since
+	// is moved up to it, so that a sync refused again after another local
+	// write adds no ref. The name comes beside domain.ErrDurabilityUnknown
+	// too: the ref is made, and only the flush that makes it durable
+	// failed.
 	SaveLocal(ctx context.Context) (string, error)
 	// WriteTx makes write.TxBytes the head of the stream at
 	// write.StreamPath and write.StateTxBytes its state entry, as
@@ -192,9 +184,11 @@ type Integration interface {
 	// top of the tip; nothing is written when the tip already has it.
 	KeepLocal(ctx context.Context, unit Unit) error
 	// MoveMain moves local main to the tip by compare-and-swap from Local,
-	// once everything the integration wrote is on disk as the durability of
-	// the repository asks, and returns the new main. For a relation that
+	// once everything the integration built is written, and on disk as the
+	// durability of the repository asks, and returns the new main. For a relation that
 	// moves nothing (Same, Ahead) it returns Local. ErrMainMoved, joined to
-	// the lost swap, when a local writer moved main first.
+	// the lost swap, when a local writer moved main first. The new main
+	// comes beside domain.ErrDurabilityUnknown too: main moved, and only
+	// the flush that makes the move durable failed.
 	MoveMain(ctx context.Context) (string, error)
 }

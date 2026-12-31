@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // crockford is the alphabet of a ULID: Crockford's base 32, upper case,
@@ -101,7 +102,11 @@ func TestNewIDStrictlyIncreasesWithinAGenerator(t *testing.T) {
 		previous = id
 	}
 
-	time.Sleep(2 * time.Millisecond)
+	// The time part of an ID is the wall clock in milliseconds: wait until
+	// it has moved, however coarse the steps of the clock are.
+	for start := time.Now().UnixMilli(); time.Now().UnixMilli() == start; {
+		time.Sleep(100 * time.Microsecond)
+	}
 	later := mustNewID(t, gen)
 	if later <= previous {
 		t.Fatalf("after a pause NewID() = %q, not greater than %q", later, previous)
@@ -111,17 +116,19 @@ func TestNewIDStrictlyIncreasesWithinAGenerator(t *testing.T) {
 	}
 }
 
-// takeIDs runs workers goroutines at once and waits for all of them. Each
-// calls generator once and takes perWork IDs in a row from the generator it
-// returns. It returns, per goroutine, its IDs in the order it took them and
-// the error that stopped it (nil when it took all of them).
+// takeIDs runs workers goroutines at once and waits for all of them, a
+// minute at most (testutil.WaitGroup fails t when a generator blocks one).
+// Each calls generator once and takes perWork IDs in a row from the
+// generator it returns. It returns, per goroutine, its IDs in the order it
+// took them and the error that stopped it (nil when it took all of them).
 //
 // Concurrency: each goroutine writes only its own slots of the two slices,
 // and the caller reads them after the wait; generator must be safe to call
 // from every goroutine.
 //
 // Time: O(w·n) | Space: O(w·n), where w is workers and n is perWork.
-func takeIDs(workers, perWork int, generator func() *ULIDGenerator) ([][]string, []error) {
+func takeIDs(t *testing.T, workers, perWork int, generator func() *ULIDGenerator) ([][]string, []error) {
+	t.Helper()
 	ids := make([][]string, workers)
 	errs := make([]error, workers)
 	var wg sync.WaitGroup
@@ -142,7 +149,7 @@ func takeIDs(workers, perWork int, generator func() *ULIDGenerator) ([][]string,
 			ids[w] = own
 		}()
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the goroutines that take IDs", &wg)
 	return ids, errs
 }
 
@@ -194,7 +201,7 @@ func TestNewIDIsUniqueAcrossConcurrentGenerators(t *testing.T) {
 		t.Fatalf("NewULIDGenerator returned the same generator twice")
 	}
 
-	ids, errs := takeIDs(workers, perWork, NewULIDGenerator)
+	ids, errs := takeIDs(t, workers, perWork, NewULIDGenerator)
 	checkWorkerIDs(t, ids, errs, perWork)
 }
 
@@ -220,7 +227,7 @@ func TestNewIDIsSafeForConcurrentUseOfOneGenerator(t *testing.T) {
 	)
 	shared := NewULIDGenerator()
 
-	ids, errs := takeIDs(workers, perWork, func() *ULIDGenerator { return shared })
+	ids, errs := takeIDs(t, workers, perWork, func() *ULIDGenerator { return shared })
 	checkWorkerIDs(t, ids, errs, perWork)
 }
 

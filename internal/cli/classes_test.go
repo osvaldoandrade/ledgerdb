@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
@@ -100,9 +101,8 @@ func (r classesRecovery) Truncate(context.Context, truncateapp.TruncateOptions) 
 // (domain.ErrRefChanged), and the command ends like any other one that lost
 // such a race: exit 4, kind conflict, retryable.
 func TestTruncateRefusedBecauseMainMovedIsARetryableConflict(t *testing.T) {
-	isolateCLIEnv(t)
 	moved := fmt.Errorf("truncate: main moved since the plan was computed: %w", domain.ErrRefChanged)
-	deps := Deps{Repo: portsRepo{}, Recovery: classesRecovery{err: moved}, Logging: plainLogging{}}
+	deps := Deps{Repo: portsRepo{}, Recovery: classesRecovery{err: moved}}
 	code, stdout, stderr := passedRun(deps, "", "--repo", filepath.Join(t.TempDir(), "repo"), "--json", "truncate", "--before", "2026-01-01T00:00:00Z", "--yes")
 	want := "{\n  \"code\": 4,\n  \"kind\": \"conflict\",\n  \"message\": \"truncate: main moved since the plan was computed: reference has changed concurrently\",\n  \"retryable\": true\n}\n"
 	if code != ExitConflict || stdout != "" || stderr != want {
@@ -116,7 +116,6 @@ func TestTruncateRefusedBecauseMainMovedIsARetryableConflict(t *testing.T) {
 // document write: a validation error (exit 2) that names the value, before
 // anything is written.
 func TestAnUnknownDurabilityIsAValidationErrorOfEveryWrite(t *testing.T) {
-	isolateCLIEnv(t)
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")
 	schema := charWriteFile(t, filepath.Join(dir, "schema.json"), `{"type":"object"}`)
@@ -153,7 +152,6 @@ func TestAnUnknownDurabilityIsAValidationErrorOfEveryWrite(t *testing.T) {
 // (exit 2), as JSON wherever --json stands. An error of a command that ran
 // is not one of them, even when its text reads like cobra's.
 func TestCobraRefusalsAreUsageErrorsWithoutReadingTheirText(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := cliInitRepoForTest(t)
 	for _, args := range [][]string{
 		{"nosuchcmd"},
@@ -183,7 +181,7 @@ func TestCobraRefusalsAreUsageErrorsWithoutReadingTheirText(t *testing.T) {
 
 	// The words of cobra in the error of a use case make no usage error.
 	docs := &passedDocs{getErr: errors.New(`unknown command "x" for "ledgerdb": accepts 2 arg(s), received 1`)}
-	code, _, stderr := passedRun(Deps{Repo: portsRepo{}, Docs: docs, Logging: plainLogging{}}, "", "--repo", repo, "doc", "get", "users", "u1")
+	code, _, stderr := passedRun(Deps{Repo: portsRepo{}, Docs: docs}, "", "--repo", repo, "doc", "get", "users", "u1")
 	if code != ExitInternal || !strings.HasPrefix(stderr, "Error (internal): unknown command") {
 		t.Errorf("an error of a use case worded like cobra's: exit %d, stderr %q; want an internal error", code, stderr)
 	}
@@ -211,7 +209,6 @@ func (d classesDoctor) Diagnose(context.Context, doctorapp.Options) (doctorapp.R
 // here carries a verdict its facts alone would contradict, which only a
 // CLI that recomputes it would print differently.
 func TestDoctorPrintsTheVerdictOfTheUseCase(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	no := false
 	report := doctorapp.Report{
@@ -222,7 +219,7 @@ func TestDoctorPrintsTheVerdictOfTheUseCase(t *testing.T) {
 	}
 	run := func() doctorOutput {
 		t.Helper()
-		deps := Deps{Repo: portsRepo{}, Maintenance: classesDoctor{report: report}, Logging: plainLogging{}}
+		deps := Deps{Repo: portsRepo{}, Maintenance: classesDoctor{report: report}}
 		code, stdout, stderr := passedRun(deps, "", "--repo", repo, "--json", "doctor")
 		if code != 0 {
 			t.Fatalf("doctor: exit %d, stderr %q", code, stderr)
@@ -329,13 +326,12 @@ func (dryRunFamilies) Snapshot(_ context.Context, opts maintenanceapp.SnapshotOp
 // write nothing, so there is nothing to bring in step. The same commands
 // without --dry-run still do both. Before, a dry run fetched and pushed.
 func TestADryRunExchangesNothingWithOrigin(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	for _, command := range [][]string{{"migrate", "apply"}, {"maintenance", "snapshot"}} {
 		for _, dryRun := range []bool{true, false} {
 			remote := &syncFakeRemote{}
 			families := dryRunFamilies{}
-			deps := Deps{Repo: portsRepo{}, Collections: families, Maintenance: families, Remote: remote, Logging: plainLogging{}}
+			deps := Deps{Repo: portsRepo{}, Collections: families, Maintenance: families, Remote: remote}
 			args := append([]string{"--repo", repo, "--sync"}, command...)
 			if dryRun {
 				args = append(args, "--dry-run")
@@ -360,17 +356,17 @@ func TestADryRunExchangesNothingWithOrigin(t *testing.T) {
 func TestScaffoldCreatesItsFileExclusively(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "schemas", "users.json")
-	if err := writeScaffoldFile(context.Background(), path, "first", false); err != nil {
+	if err := writeScaffoldFile(context.Background(), testDeps().Collections, path, "first", false); err != nil {
 		t.Fatalf("a new file: %v", err)
 	}
-	err := writeScaffoldFile(context.Background(), path, "second", false)
-	if !errors.Is(err, ErrScaffoldFileExists) || err.Error() != "scaffold file already exists: "+path+" (use --force to overwrite)" {
+	err := writeScaffoldFile(context.Background(), testDeps().Collections, path, "second", false)
+	if !errors.Is(err, collectionapp.ErrScaffoldFileExists) || err.Error() != "scaffold file already exists: "+path+" (use --force to overwrite)" {
 		t.Fatalf("a file that exists: %v; want ErrScaffoldFileExists with the path and the remedy", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "first" {
 		t.Fatalf("the file that existed now holds %q", got)
 	}
-	if err := writeScaffoldFile(context.Background(), path, "third", true); err != nil {
+	if err := writeScaffoldFile(context.Background(), testDeps().Collections, path, "third", true); err != nil {
 		t.Fatalf("--force: %v", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "third" {
@@ -384,7 +380,7 @@ func TestScaffoldCreatesItsFileExclusively(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeScaffoldFile(context.Background(), link, "through the link", false); !errors.Is(err, ErrScaffoldFileExists) {
+	if err := writeScaffoldFile(context.Background(), testDeps().Collections, link, "through the link", false); !errors.Is(err, collectionapp.ErrScaffoldFileExists) {
 		t.Fatalf("a link that points nowhere: %v; want ErrScaffoldFileExists", err)
 	}
 	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {

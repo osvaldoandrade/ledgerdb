@@ -23,67 +23,33 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/osvaldoandrade/ledgerdb/internal/buildinfo"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/backupfile"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/backupfix"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
-
-// fakeClock is a dr.Clock stopped at now. No call changes it, so it may be
-// shared. The bundler and the snapshotter of these tests are charBundler and
-// charSnapshotter of archive_characterization_test.go.
-type fakeClock struct{ now time.Time }
-
-// Now returns the stopped time.
-func (f fakeClock) Now() time.Time { return f.now }
-
-// backupTestTime is the time of the clock of newTestBackupService and the
-// created_at of the archives writeV2Archive builds; restore_test.go compares
-// what a restore reports with it. A fixed instant, shared because both files
-// must agree on it; nothing writes it.
-var backupTestTime = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 // newBackupService builds a BackupService the way the CLI does: bound to the
 // repository at repoPath, over the real archive and file adapter bound to the
 // same repository, recording the version of the running binary unless the
 // options override it. The fake bundler and snapshotter ignore the binding.
-func newBackupService(repoPath string, bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clock dr.Clock) *dr.BackupService {
+func newBackupService(repoPath string, bundler dr.Bundler, snapshotter dr.SidecarSnapshotter, clock chain.Clock) *dr.BackupService {
 	return dr.NewBackupService(repoPath, dr.BackupPorts{Bundler: bundler, Snapshotter: snapshotter, Files: backupfile.Files{RepoPath: repoPath}, Clock: clock}, buildinfo.ResolvedVersion())
 }
 
 // newTestBackupService builds a BackupService bound to the repository at
 // repoPath, over a bundler that writes bundle, a snapshotter that writes
-// "snapshot" and a clock stopped at backupTestTime, recording the version of
-// the running binary.
+// "snapshot" and a clock stopped at backupfix.TestTime, recording the
+// version of the running binary.
 func newTestBackupService(repoPath string, bundle []byte) *dr.BackupService {
-	return newBackupService(repoPath, &charBundler{payload: bundle}, &charSnapshotter{payload: []byte("snapshot")}, fakeClock{now: backupTestTime})
-}
-
-// writeRepoFixture creates, in a new temporary directory, the untracked
-// repository files a backup must carry (db.yaml and files of collections/
-// and migrations/), and returns the directory and the content of each file
-// by slash-separated path. Unlike charWriteRepo it holds no file a backup
-// must leave out. It fails the test when a file cannot be written.
-//
-// Time: O(1), five small files | Space: O(1).
-func writeRepoFixture(t *testing.T) (string, map[string]string) {
-	t.Helper()
-	repoDir := t.TempDir()
-	files := map[string]string{
-		"db.yaml":                         "version: 2\nname: test\nstream_layout: sharded\nhistory_mode: append\n",
-		"collections/users/schema.json":   `{"type":"object"}`,
-		"collections/users/indexes.json":  `[{"name":"kind","fields":["kind"]}]`,
-		"collections/orders/schema.json":  `{"type":"object","required":["id"]}`,
-		"migrations/0001_add_status.json": `{"collection":"users"}`,
-	}
-	for rel, content := range files {
-		charWriteFile(t, filepath.Join(repoDir, filepath.FromSlash(rel)), content)
-	}
-	return repoDir, files
+	return newBackupService(repoPath, &backupfix.Bundler{Payload: bundle}, &backupfix.Snapshotter{Payload: []byte("snapshot")}, fakes.Clock{At: backupfix.TestTime})
 }
 
 // archivedEntry is one entry read back from an archive: its name and its
@@ -171,25 +137,6 @@ func backupDigest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// backupDirEntries returns the names of the entries of dir, sorted, so tests
-// can prove that no temporary or partial file was left behind. It fails the
-// test when dir cannot be read.
-//
-// Time: O(e·log e) | Space: O(e), where e is the number of entries of dir.
-func backupDirEntries(t *testing.T, dir string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		names = append(names, entry.Name())
-	}
-	sort.Strings(names)
-	return names
-}
-
 // TestBackupWritesManifestAndBundle checks a backup of a repository that
 // holds only db.yaml: the result (output path, bundle hash, format version,
 // two files), the bundle and db.yaml archived as they are, and backup.json
@@ -234,7 +181,7 @@ func TestBackupWritesManifestAndBundle(t *testing.T) {
 	if manifest.LedgerDBVersion != "v9.9.9" {
 		t.Fatalf("expected version override, got %q", manifest.LedgerDBVersion)
 	}
-	if !manifest.CreatedAt.Equal(backupTestTime) {
+	if !manifest.CreatedAt.Equal(backupfix.TestTime) {
 		t.Fatalf("created_at = %v", manifest.CreatedAt)
 	}
 }
@@ -260,7 +207,7 @@ func TestBackupRecordsRunningBinaryVersion(t *testing.T) {
 // backup.json last, and lists in it every other entry with the size and
 // sha256 of the bytes archived: restore checks each entry against that list.
 func TestBackupV2ArchivesRepositoryFilesWithHashes(t *testing.T) {
-	repoDir, fixture := writeRepoFixture(t)
+	repoDir, fixture := backupfix.WriteRepoFixture(t)
 	out := filepath.Join(t.TempDir(), "b.tgz")
 	result, err := newTestBackupService(repoDir, []byte("bundle")).Backup(context.Background(), dr.BackupOptions{OutputPath: out})
 	if err != nil {
@@ -313,8 +260,8 @@ func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var log []string
-	snapshotter := &charSnapshotter{payload: []byte("consistent snapshot"), log: &log}
-	svc := newBackupService(repoDir, &charBundler{payload: []byte("bundle"), log: &log}, snapshotter, fakeClock{now: backupTestTime})
+	snapshotter := &backupfix.Snapshotter{Payload: []byte("consistent snapshot"), Log: &log}
+	svc := newBackupService(repoDir, &backupfix.Bundler{Payload: []byte("bundle"), Log: &log}, snapshotter, fakes.Clock{At: backupfix.TestTime})
 
 	out := filepath.Join(t.TempDir(), "b.tgz")
 	result, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: sidecar})
@@ -324,8 +271,8 @@ func TestBackupArchivesSidecarSnapshotNotTheLiveFile(t *testing.T) {
 	if !result.IncludesSidecar {
 		t.Fatal("expected includes_sidecar")
 	}
-	if snapshotter.srcPath != sidecar {
-		t.Fatalf("snapshot source = %q, want %q", snapshotter.srcPath, sidecar)
+	if snapshotter.SrcPath != sidecar {
+		t.Fatalf("snapshot source = %q, want %q", snapshotter.SrcPath, sidecar)
 	}
 	// Snapshot first: everything it indexed is then guaranteed to be in the
 	// bundle taken right after.
@@ -359,7 +306,7 @@ func TestBackupSidecarRequiresPath(t *testing.T) {
 // sidecar fails when the service was built without a snapshotter, instead
 // of writing an archive without it.
 func TestBackupSidecarWithoutSnapshotterFails(t *testing.T) {
-	svc := newBackupService(t.TempDir(), &charBundler{payload: []byte("b")}, nil, fakeClock{now: backupTestTime})
+	svc := newBackupService(t.TempDir(), &backupfix.Bundler{Payload: []byte("b")}, nil, fakes.Clock{At: backupfix.TestTime})
 	out := filepath.Join(t.TempDir(), "b.tgz")
 	_, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out, IncludeSidecar: true, SidecarPath: "x.db"})
 	if err == nil {
@@ -380,7 +327,7 @@ func TestBackupFailsWhenOutputIsADirectory(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected rename onto a directory to fail")
 	}
-	if names := backupDirEntries(t, outDir); len(names) != 1 || names[0] != "taken" {
+	if names := backupfix.DirEntries(t, outDir); len(names) != 1 || names[0] != "taken" {
 		t.Fatalf("temp file not cleaned up: %v", names)
 	}
 }
@@ -406,7 +353,7 @@ func TestBackupUnwritableOutputDirectory(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for unwritable output directory")
 	}
-	if names := backupDirEntries(t, outDir); len(names) != 0 {
+	if names := backupfix.DirEntries(t, outDir); len(names) != 0 {
 		t.Fatalf("unexpected files: %v", names)
 	}
 }
@@ -419,12 +366,12 @@ func TestBackupHonorsCanceledContext(t *testing.T) {
 	cancel()
 	outDir := t.TempDir()
 	out := filepath.Join(outDir, "b.tgz")
-	repoDir, _ := writeRepoFixture(t)
+	repoDir, _ := backupfix.WriteRepoFixture(t)
 	_, err := newTestBackupService(repoDir, []byte("bundle")).Backup(ctx, dr.BackupOptions{OutputPath: out})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if names := backupDirEntries(t, outDir); len(names) != 0 {
+	if names := backupfix.DirEntries(t, outDir); len(names) != 0 {
 		t.Fatalf("unexpected files: %v", names)
 	}
 }
@@ -480,25 +427,25 @@ func TestBackupOfARepositoryMigratedMeanwhileIsConsistent(t *testing.T) {
 	const applied = "version: 2\nname: test\nstream_layout: sharded\nhistory_mode: append\napplied_migrations: 0001_add_status,0002_invoices\n"
 	for _, when := range []string{"while the repository is bundled", "while the archive is written"} {
 		t.Run(when, func(t *testing.T) {
-			repoDir, before := writeRepoFixture(t)
+			repoDir, before := backupfix.WriteRepoFixture(t)
 			// What `migrate apply` does for a new migration, in its order: the
 			// files of the collection first, its name in db.yaml last.
 			migrate := func() {
-				charWriteFile(t, filepath.Join(repoDir, "migrations", "0002_invoices.json"), `{"collection":"invoices","schema":{"type":"object"}}`)
-				charWriteFile(t, filepath.Join(repoDir, "collections", "invoices", "schema.json"), `{"type":"object"}`)
-				charWriteFile(t, filepath.Join(repoDir, "db.yaml"), applied)
+				backupfix.WriteFile(t, filepath.Join(repoDir, "migrations", "0002_invoices.json"), `{"collection":"invoices","schema":{"type":"object"}}`)
+				backupfix.WriteFile(t, filepath.Join(repoDir, "collections", "invoices", "schema.json"), `{"type":"object"}`)
+				backupfix.WriteFile(t, filepath.Join(repoDir, "db.yaml"), applied)
 			}
-			bundler := &charBundler{payload: []byte("bundle")}
+			bundler := &backupfix.Bundler{Payload: []byte("bundle")}
 			files := migratingFiles{Files: backupfile.Files{RepoPath: repoDir}, migrate: func() {}}
 			if when == "while the repository is bundled" {
-				bundler.stage = func(bundlePath string) error {
+				bundler.Stage = func(bundlePath string) error {
 					migrate()
 					return os.WriteFile(bundlePath, []byte("bundle"), 0o644)
 				}
 			} else {
 				files.migrate = migrate
 			}
-			svc := dr.NewBackupService(repoDir, dr.BackupPorts{Bundler: bundler, Files: files, Clock: fakeClock{now: backupTestTime}}, buildinfo.ResolvedVersion())
+			svc := dr.NewBackupService(repoDir, dr.BackupPorts{Bundler: bundler, Files: files, Clock: fakes.Clock{At: backupfix.TestTime}}, buildinfo.ResolvedVersion())
 			out := filepath.Join(t.TempDir(), "b.tgz")
 			if _, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
 				t.Fatalf("backup: %v", err)
@@ -527,13 +474,76 @@ func TestBackupOfARepositoryMigratedMeanwhileIsConsistent(t *testing.T) {
 	}
 }
 
+// listingFiles is the file side of a backup of a repository that another
+// process migrates while its files are copied: it runs migrate when the
+// first file of collections/ is listed, which is after db.yaml was read and
+// before migrations/ is listed.
+type listingFiles struct {
+	backupfile.Files
+	migrate func()
+}
+
+// RepoFiles copies the roots as backupfile.Files does, and runs migrate
+// once, at the first file of collections/.
+func (f listingFiles) RepoFiles(ctx context.Context, roots []string, name func(rel string) (string, error), room int64) ([]dr.ArchiveSource, error) {
+	migrated := false
+	return f.Files.RepoFiles(ctx, roots, func(rel string) (string, error) {
+		if !migrated && strings.HasPrefix(rel, "collections/") {
+			migrated = true
+			f.migrate()
+		}
+		return name(rel)
+	}, room)
+}
+
+// TestBackupOfARepositoryMigratedWhileItsFilesAreCopiedIsConsistent checks
+// the invariant of a backup for the one moment the test above cannot reach:
+// a migration applied while the repository files are copied, once the other
+// roots are being listed. db.yaml is read before they are, so the archive
+// holds the db.yaml of before, which does not name the migration; what the
+// later listing still caught of it (its migration file) is in the archive
+// as a migration that is pending, and is applied again on the restored
+// repository. The copy once listed every root before it read db.yaml: the
+// archive then named the migration in db.yaml and lacked the schema of its
+// collection, which a restored repository never applies again.
+func TestBackupOfARepositoryMigratedWhileItsFilesAreCopiedIsConsistent(t *testing.T) {
+	const applied = "version: 2\nname: test\nstream_layout: sharded\nhistory_mode: append\napplied_migrations: 0001_add_status,0002_invoices\n"
+	repoDir, before := backupfix.WriteRepoFixture(t)
+	migrated := false
+	files := listingFiles{Files: backupfile.Files{RepoPath: repoDir}, migrate: func() {
+		migrated = true
+		backupfix.WriteFile(t, filepath.Join(repoDir, "migrations", "0002_invoices.json"), `{"collection":"invoices","schema":{"type":"object"}}`)
+		backupfix.WriteFile(t, filepath.Join(repoDir, "collections", "invoices", "schema.json"), `{"type":"object"}`)
+		backupfix.WriteFile(t, filepath.Join(repoDir, "db.yaml"), applied)
+	}}
+	svc := dr.NewBackupService(repoDir, dr.BackupPorts{Bundler: &backupfix.Bundler{Payload: []byte("bundle")}, Files: files, Clock: fakes.Clock{At: backupfix.TestTime}}, buildinfo.ResolvedVersion())
+	out := filepath.Join(t.TempDir(), "b.tgz")
+	if _, err := svc.Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil || !migrated {
+		t.Fatalf("backup: %v (migration applied meanwhile: %v)", err, migrated)
+	}
+
+	archived := readTarball(t, out)
+	_, schema := archived["repo/collections/invoices/schema.json"]
+	_, migration := archived["repo/migrations/0002_invoices.json"]
+	if named := strings.Contains(string(archived["repo/db.yaml"]), "0002_invoices"); named && (!schema || !migration) {
+		t.Fatalf("db.yaml names a migration the archive lacks: schema %v, migration file %v", schema, migration)
+	}
+	// The archive holds every file as it was before the migration, db.yaml
+	// first of all.
+	for rel, content := range before {
+		if got := string(archived["repo/"+rel]); got != content {
+			t.Fatalf("repo/%s archived as %q, want %q", rel, got, content)
+		}
+	}
+}
+
 // TestBackupReadsTheRepositoryFilesBeforeTheBundle checks the order the
 // invariant above rests on: every repository file is read before the bundler
 // runs, so a file that changes or disappears while the repository is bundled
 // is archived as it was, and nothing of the repository is read after.
 func TestBackupReadsTheRepositoryFilesBeforeTheBundle(t *testing.T) {
-	repoDir, before := writeRepoFixture(t)
-	bundler := &charBundler{stage: func(bundlePath string) error {
+	repoDir, before := backupfix.WriteRepoFixture(t)
+	bundler := &backupfix.Bundler{Stage: func(bundlePath string) error {
 		if err := os.Remove(filepath.Join(repoDir, "collections", "users", "indexes.json")); err != nil {
 			return err
 		}
@@ -543,7 +553,7 @@ func TestBackupReadsTheRepositoryFilesBeforeTheBundle(t *testing.T) {
 		return os.WriteFile(bundlePath, []byte("bundle"), 0o644)
 	}}
 	out := filepath.Join(t.TempDir(), "b.tgz")
-	if _, err := newBackupService(repoDir, bundler, nil, fakeClock{now: backupTestTime}).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
+	if _, err := newBackupService(repoDir, bundler, nil, fakes.Clock{At: backupfix.TestTime}).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
 		t.Fatalf("backup: %v", err)
 	}
 	archived := readTarball(t, out)
@@ -560,21 +570,21 @@ func TestBackupReadsTheRepositoryFilesBeforeTheBundle(t *testing.T) {
 // exists, never in the temporary directory of the process, which may be too
 // small for a bundle; and that the directory is gone afterwards.
 func TestBackupStagesNextToItsOutput(t *testing.T) {
-	tmp := charIsolateTemp(t)
+	tmp := testutil.IsolateTemp(t)
 	base := t.TempDir()
 	for _, out := range []string{filepath.Join(base, "b.tgz"), filepath.Join(base, "new", "deeper", "b.tgz")} {
-		bundler := &charBundler{payload: []byte("bundle")}
-		if _, err := newBackupService(t.TempDir(), bundler, nil, fakeClock{now: backupTestTime}).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
+		bundler := &backupfix.Bundler{Payload: []byte("bundle")}
+		if _, err := newBackupService(t.TempDir(), bundler, nil, fakes.Clock{At: backupfix.TestTime}).Backup(context.Background(), dr.BackupOptions{OutputPath: out}); err != nil {
 			t.Fatalf("backup to %s: %v", out, err)
 		}
-		charAssertStagingDir(t, filepath.Dir(bundler.bundlePath), base, "ledgerdb-backup-")
-		if runtime.GOOS != "windows" && bundler.stagingPerm != 0o700 {
-			t.Fatalf("staging directory mode = %04o, want 0700", bundler.stagingPerm)
+		charAssertStagingDir(t, filepath.Dir(bundler.BundlePath), base, "ledgerdb-backup-")
+		if runtime.GOOS != "windows" && bundler.StagingPerm != 0o700 {
+			t.Fatalf("staging directory mode = %04o, want 0700", bundler.StagingPerm)
 		}
-		charAssertDir(t, filepath.Dir(out), "b.tgz")
+		backupfix.AssertDir(t, filepath.Dir(out), "b.tgz")
 	}
-	charAssertDir(t, base, "b.tgz", "new")
-	charAssertDir(t, tmp)
+	backupfix.AssertDir(t, base, "b.tgz", "new")
+	backupfix.AssertDir(t, tmp)
 }
 
 // TestBackupOfAnUnreadableRepositoryFile pins the error of a repository file
@@ -589,8 +599,8 @@ func TestBackupOfAnUnreadableRepositoryFile(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores file permissions")
 	}
-	tmp := charIsolateTemp(t)
-	repoDir, _ := writeRepoFixture(t)
+	tmp := testutil.IsolateTemp(t)
+	repoDir, _ := backupfix.WriteRepoFixture(t)
 	locked := filepath.Join(repoDir, "collections", "users", "schema.json")
 	if err := os.Chmod(locked, 0o000); err != nil {
 		t.Fatal(err)
@@ -601,7 +611,7 @@ func TestBackupOfAnUnreadableRepositoryFile(t *testing.T) {
 	if !errors.As(err, &pathErr) || pathErr.Op != "open" || pathErr.Path != locked {
 		t.Fatalf("error = %v, want an open error of %s", err, locked)
 	}
-	charAssertErr(t, err, "open "+locked+": "+pathErr.Error(), fs.ErrPermission)
-	charAssertDir(t, outDir)
-	charAssertDir(t, tmp)
+	backupfix.AssertErr(t, err, "open "+locked+": "+pathErr.Error(), fs.ErrPermission)
+	backupfix.AssertDir(t, outDir)
+	backupfix.AssertDir(t, tmp)
 }

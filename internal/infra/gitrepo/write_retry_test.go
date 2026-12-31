@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestWriteReleasesTheHandleWhileItWaitsToRetry makes a write lose its first
@@ -38,7 +39,7 @@ func TestWriteReleasesTheHandleWhileItWaitsToRetry(t *testing.T) {
 		}
 		// The write lost attempt 0 and is about to wait. A read must not
 		// have to wait for it.
-		readAnswered = returnsWithin(5*time.Second, func() { _, _ = store.LoadStreamHead(context.Background(), stream) })
+		readAnswered = returnsWithin(5*time.Second, func() { _, _, _ = store.LoadStreamHead(context.Background(), stream) })
 		// The other writer finishes: its lock goes.
 		if err := os.Remove(lock); err != nil {
 			t.Errorf("remove the lock of the other writer: %v", err)
@@ -80,7 +81,7 @@ func TestAwaitRetryWaitsForTheRefLock(t *testing.T) {
 	if casWaitBudget != 375*time.Millisecond {
 		t.Fatalf("a write may wait %v in all; the documentation says 375 ms", casWaitBudget)
 	}
-	gitDir := newBareRepo(t)
+	gitDir := gittest.NewBareRepo(t)
 	lock := filepath.Join(gitDir, "refs", "heads", "main.lock")
 	hold := func() {
 		t.Helper()
@@ -164,7 +165,7 @@ func TestLedgerRefsDoNotWaitForTheHandle(t *testing.T) {
 	store, repo := charRepoWithDocs(t, rt, "a")
 	ctx := context.Background()
 	const ref = "refs/ledgerdb/verified"
-	next := hashOf(7).String()
+	next := gittest.HashOf(7).String()
 
 	_, release, err := rt.acquireRepo(repo)
 	if err != nil {

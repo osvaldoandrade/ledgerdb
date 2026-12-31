@@ -23,21 +23,16 @@ type charServeSession struct {
 	rules []charRule // applied to every response and to stderr
 }
 
-// exchange sends one request line and records it with the response line,
-// once the clock has moved past the previous request (charNextTick). It
+// exchange sends one request line and records it with the response line. It
 // fails the test, with what serve logged, when no response comes.
 //
-// Time: O(g + c + n) | Space: O(n), where g is the step of the wall clock, c
-// the cost of the command and n the length of the two lines, plus their
-// scrubbing (charScrubber.scrubJSONLine).
+// Time: O(c + n) | Space: O(n), where c is the cost of the command and n the
+// length of the two lines, plus their scrubbing
+// (charScrubber.scrubJSONLine).
 func (s *charServeSession) exchange(request string) {
 	s.t.Helper()
-	charNextTick()
 	s.h.send([]byte(request))
-	raw, err := s.h.out.ReadBytes('\n')
-	if err != nil {
-		s.t.Fatalf("read response to %s: %v (stderr: %s)", request, err, s.h.stderr.String())
-	}
+	raw := s.h.readLine()
 	s.lines = append(s.lines,
 		"> "+s.scrub.scrubJSONLine(request),
 		"< "+s.scrub.scrubJSONLine(strings.TrimSuffix(string(raw), "\n"), s.rules...))

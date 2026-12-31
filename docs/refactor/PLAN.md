@@ -49,8 +49,12 @@ golangci-lint run ./...    # the repository's linter; it runs staticcheck
 ```
 
 They run with the toolchain of `go.mod` (`GOTOOLCHAIN=go1.27.5`).
-`.golangci.yml` enables errcheck, govet, ineffassign, staticcheck and unused,
-and leaves `internal/thirdparty/` out.
+`.golangci.yml` enabled errcheck, govet, ineffassign, staticcheck and unused
+when the refactor began. Since R2-13 it also enables errorlint, revive
+(`exported`, `package-comments`), nolintlint, and funlen and gocognit with
+their limits at the largest values the code that ships has, so the standard
+cannot erode unnoticed. It leaves `internal/thirdparty/` out, and test files
+out of errorlint, funlen and gocognit.
 
 ## 3. Where the code stood (commit 1f2d940)
 
@@ -299,7 +303,9 @@ program), `objstore` (objects, packs, refs and the repository lock), `remote`
 R2-12 runs as two halves on disjoint files: the suites (every `*_test.go`
 outside `bench` and `tools`, `internal/testutil`) and the benchmarks with
 their gate (`bench`, `tools`, new benchmark files). R2-13 runs alone after
-both, because its sweeps may touch every file.
+both, because its sweeps may touch every file. R2-14 closes the round with
+the defects the packages of the round found in code they did not own and
+reported instead of fixing; it runs alone, before the second review.
 
 Items that span packages are split by file. The due policy of A14, the
 doctor verdict of B7 and the remedies of A16 are added by R2-10 and adopted
@@ -329,6 +335,7 @@ package's directory flush (A6) and duplicates (B28) are R2-10b's.
 | R2-11 git packages | A6 (split), B16, C41, C42 (gitrepo) | `internal/infra/gitrepo` | R2-6b, R2-7 |
 | R2-12 tests | A18, B30, B31, C33, C34, C35 (benchmarks), C50 (benchmarks), C51 | `*_test.go`, `bench`, `internal/testutil` | R2-11 |
 | R2-13 lint | B32, A17, B27, C44 (wrapping), A15 (rationales), B21/C39 (dead code no test pins), B18, B19, B20, C37, C38 (sweep) | `.golangci.yml` and what it reports | R2-12 |
+| R2-14 found defects | defects the round's packages reported outside their files: what a write returns when its flush fails after the ref moved, a sync resolution written after a failed read, usage mistakes reported after a fetch, audit flush errors dropped, a clone that accepts what a fetch refuses, a backup source outside the repository | the files of each defect | R2-13 |
 
 Refused, for the reasons recorded in `REVIEWS.md`: the parts of A4 and C23
 that add exported names to the SDK (its API is frozen); the part of C43 that
@@ -339,3 +346,52 @@ of A13, A15, A18, B21, B30, C34 and C39 that deletes a test; the exit-code
 changes of C44; the stderr warnings and opt-in flags of C49; the configured
 GitHub Enterprise host of C7; the context C44 adds to error texts (error
 texts a caller sees are frozen).
+
+### Phase 3, round 3: the recommendations of round 2
+
+Round 2 reviewed `0d9aead`; `REVIEWS.md` holds the three reviews under
+"Round 2". Their items are named here by round, reviewer and number: 2A1 is
+item 1 of reviewer A in round 2. Every item is implemented, or refused for a
+reason recorded in `REVIEWS.md` when the round closes.
+
+The round runs in five batches. The first fixes what the reviewers found
+wrong in what the code does, in five packages on disjoint files; fixes go
+first so that the structural packages move code that is already right. The
+second removes the layers and the ports that have no variation and no test
+boundary, in the SDK, the CLI with its root, and the use cases; the CLI is
+two packages of one agent, its ports and root first, then serve and the
+signals, because both edit the same files. The third
+divides the git adapter's two catch-all types by port family and joins its
+repeated mechanics, alone, because it moves the adapter's files. The fourth
+takes the code only tests reach out of production and puts tests beside the
+packages the adapter was split into. The fifth is the sweeps that may touch
+every file: the plain form where a micro-optimisation buys nothing a
+benchmark of the gate can see, the comments, the length of functions with
+the lint limits, and the contributor documentation.
+
+| Package | Items | Files | After |
+| --- | --- | --- | --- |
+| R3-1 write path | 2C1 (a transaction file is never replaced), 2C3 (a write committed with unknown durability keeps its result and its class up to the CLI and the SDK), 2C10 (work every write repeats), 2C16 (the ownership check of a ref lock, at the rename), 2C17 (a merge verifies what it copies), 2A24, 2B15 (`PlatformOps`), 2A30 (signing under the handle, the lock error a compaction swallows), 2C27 (the clock of the commit), 2C28 (errors of the pack code) | `internal/infra/gitrepo/tx_store.go`, `packcompact.go`, `objstore`, `internal/infra/packread`, the write services of `internal/app/doc`, `WriteThenSync`, the class and the match of the new sentinel in the CLI and the SDK | round 2 |
+| R3-2 index and sidecar | 2C4 (`query explain` runs one statement, read-only), 2C8 (a history index after the SDK's own replay), 2C20 (index sync edges), 2A15, 2B6 (`ReadDoc`), 2C32 (regular expressions at start-up), 2C27 (the clock of the violations), 2A27, 2C33 (telemetry: the server's goroutine, the audit log's loss window) | `internal/infra/sqliteindex`, `internal/app/index`, `internal/app/query`, `pkg/ledgerdbsdk/index.go`, `internal/infra/telemetry` | round 2 |
+| R3-3 sync and origin | 2A10, 2C6 (directory-flush errors), 2C22 (sync), 2C28 (bounded capture of git's output), 2A30 (the clone's cleanup error) | `internal/infra/gitrepo/sync*.go`, `clone.go`, `fetch.go`, `remote.go`, `gitrepo/remote`, `internal/app/remote` but `WriteThenSync` | round 2 |
+| R3-4 files, backup and restore | 2C18 (the atomic writers), 2C19 (backup and restore), 2A18 (`invalidf`), 2A11 (contexts that are accepted and ignored), 2C24 (`migrate apply` and `db.yaml`), 2C28 (truncate's stray branch, a failed init), 2A30 (truncate's dates), 2B7, 2A25 (`probe`), 2B8 (`OverwriteFilesAtomic`), 2C32 (migrate's regular expression) | `internal/platform`, `internal/infra/backupfile`, `internal/app/dr`, `internal/app/migrate`, `internal/infra/filesystem`, `internal/app/truncate`, `internal/infra/gitrepo/truncate.go`, `bundle.go`, `store.go`, `collection.go`, `manifest.go`, `persist.go` | round 2 |
+| R3-5 read path and handle | 2C9 (a read decodes one entry, not every tree), 2C7 (the handle: a wait that ends with its context, released around git, bounded), 2C28 (one class for a head that names a missing file; a head is a plain name), 2A9, 2C23 (`diff`), 2B7 (`readStateBatch`), 2C5 (the lock a maintenance child inherits), 2C32 (the orphan table), 2C22 (the listing of a changed commit) | `internal/infra/gitrepo/tx_read.go`, `repocache.go`, `runtime.go`, `stream_list.go`, `index_source.go`, `state_walk.go`, `stats.go`, `gc.go`, `maintenance.go`, `doctor.go`, `gitrepo/gitexec`, `gitrepo/maint`, `internal/app/stats` | round 2 |
+| R3-6 SDK | 2A7, 2B15 (the root holds no behaviour; idle pack files close), 2C25 (edges), 2C34 (its tests) | `pkg/ledgerdbsdk` | R3-1, R3-2, R3-5 |
+| R3-7a CLI ports and the root | 2A2, 2B3, 2C13 (no port without a second implementation or a fake; no use case and no root method that only forwards), 2A17 (the environment of an invocation), 2A19 (every sentinel classed on purpose; the CLI prints its own structs), 2A21, 2C27 (the process as a named field, the logger handed over), 2A28 (the `Index` family), 2A20 (the due policy built in the root, one clock), 2A8 (the marks), 2A26 (the group constructors, one manifest struct), 2B13 (package comments in `doc.go`) | `internal/cli` but `cmd_schema_scaffold.go`, `internal/wire`, `pkg/ledgerdb`, `cmd`, and the forwarding use cases themselves: `app/query` explain, `maintenance.GCService`, `repo.StatusService`, the forwarder of `app/remote`, `Workspace.Abs` | R3-1 to R3-5 |
+| R3-7b serve and signals | 2A11, 2B2, 2C5 (signals in the commands that run long), 2C11 (serve keeps its sidecar open), 2A22, 2B16 (the write-through policy as a value of the index use case), 2C21 (the pipelined stop, a panic, the write-through after a failed command, the close error), 2A23 (serve in files), 2A30 (the reader goroutine) | `internal/cli/cmd_serve.go` and the files it is split into, the `RunE` of the long commands, `execute.go`, a new file of `internal/app/index` | R3-7a, by the same agent; the signal handler is written and held back: its cost is the owner's to accept, and R3-9b first closes the lock a cancelled git leaves |
+| R3-8 use cases | 2A5, 2B4 (one maintenance port), 2B5 (`chain.Source`), 2A6 (the hasher port, the codecs bag), 2A16 (the path re-checked), 2A20, 2C27 (one clock, one sleeper, the rules of the architecture test), 2A22 (rules in their ring: the snapshot options, the scaffold), 2A30 (results beside errors), 2B7 (`advise`), 2A23, 2B13 (one layout), 2A4 (one backoff), 2C1 (a put stamps later than the head, as a patch does), 2C28 (the class of a head that names no file, in the domain) | `internal/app` but the files R3-7a deletes, `internal/domain`, `internal/archtest`, `internal/infra/txv3`, `internal/infra/hash`, `internal/cli/cmd_schema_scaffold.go` | R3-1 to R3-5 |
+| R3-9a git adapter structure | 2A3 (`Store` and `Runtime` by port family), 2A4 (the first-parent walk, the commit identity, the lock-then-handle, the store's backoff, one scan of `objects/pack`, one encoding of durability), 2A6 (stats decodes in its use case), 2C31 (the manifest parser as a table), 2A2, 2C13 (the adapter's forwarders), files by concern | `internal/infra/gitrepo`, `internal/wire/core`, `internal/app/stats` | R3-6, R3-7, R3-8 |
+| R3-9b git adapter fixes | 2C28 (the write and the sync read a head through the one function the reads use), 2C7 (every caller takes the handle with its context), 2A30 (signing outside the handle, behind a writers' lock; the fetch returns what moved), 2A24 (the origin holds values), 2A22 (the clone as a plain port; git's name rules), 2C32 (the format sampled once), 2A16 (the blank path refused by the bound value), and a git that outlives its cancelled context keeps the lock it inherited | the same, with `internal/app/repo`, `internal/domain/names.go` and `refs.go`, and the constructors of `internal/app` that lose the path | R3-9a, by the same agent |
+| R3-10 no production code for tests | 2A1, 2B1, 2C14: accessors to `export_test.go`, cross-package needs to `internal/testutil`, hooks to the boundaries that exist; a lint pass without tests for `unused` and `unparam` | every package | R3-9 |
+| R3-12 tests and the gate | 2A12, 2B17, 2C15 (tests beside the split packages, their exports gone), 2A13 (shims, shared fixtures, one runner), 2B18, 2C34 (fuzz targets, the gate's thresholds and what it compares), 2A29, 2B19 | `*_test.go`, `bench`, `tools`, `scripts`, CI | R3-10 |
+| R3-11 plain forms | 2A8, 2B9, 2C30 | the sites the three items list | R3-12 |
+| R3-13 comments, limits, documentation | 2A14, 2B11, 2B12, 2C29 (comments), 2A25, 2B8, 2C31 (function length; the lint limits lowered), 2A26, 2B10 (single-use helpers), 2B14 (contributor documentation, the Makefile) | every file | R3-11 |
+
+Refused, as in round 1: every part of 2A1 and 2A13 that deletes a test or an
+assertion (tests are never deleted; code a test pins moves to
+`export_test.go` or `internal/testutil` instead). For the owner, because the
+behaviour is pinned or costs time: 2C2 (a merge flushed before its sources
+go), the unpack limit of 2C6, the flushes of a restore in 2C19, the flush of
+an unchanged file in 2C18, 2C12 and 2C26 (pinned results a reviewer believes
+wrong), the exit code of `repl --script` in 2A30, the byte-for-byte scrape of
+2A27 and 2C33.

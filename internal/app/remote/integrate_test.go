@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // headOf returns the blob of tx at path, as the fake codecs encode it.
@@ -376,7 +378,7 @@ func TestKeepDocBuildsTheNextTransaction(t *testing.T) {
 			t.Parallel()
 			in := &fakeIntegration{heads: map[Side]map[string]chain.TxBlob{Local: tc.local, Tip: tc.tip}, headErr: tc.headErr}
 			codec := fakeCodec{encodeErr: tc.encodeErr}
-			s := NewService(&fakeRepo{}, chain.Codecs{Encoder: codec, Decoder: codec, Hasher: codec, Clock: fakeClock{fakeNow}, IDs: &fakeIDs{err: tc.idsErr}}, tc.mode)
+			s := NewService(Ports{Repo: &fakeRepo{}, Encoder: codec, Decoder: codec, Clock: fakes.Clock{At: fakeNow}, IDs: &fakes.SeqIDs{Format: fakeIDFormat, Err: tc.idsErr}}, tc.mode)
 			err := s.keepDoc(context.Background(), in, key)
 			if (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
 				t.Fatalf("error = %v, want %q", err, tc.wantErr)
@@ -389,6 +391,94 @@ func TestKeepDocBuildsTheNextTransaction(t *testing.T) {
 				t.Errorf("wrote %+v, want nothing", in.writes)
 			case tc.want != nil && (len(in.writes) != 1 || !reflect.DeepEqual(in.writes[0], *tc.want)):
 				t.Errorf("wrote %+v\n want %+v", in.writes, *tc.want)
+			}
+		})
+	}
+}
+
+// TestKeepDocStopsOnATipItCannotRead checks the "ours" resolution of a
+// document whose final state on the tip cannot be read, where the local
+// one can: the state entry of the tip does not read, or does not decode.
+// The resolution fails with that error, worded as the failures of the local
+// side are, and writes nothing; a whole sync under the policy ours then
+// fails with it too, the local tip saved and main where it was. Before, the
+// error was dropped and the resolution written over a document nobody had
+// read.
+//
+// A tip whose state only cannot be compared (no state entry, and a stream
+// head that is a patch) is no such failure: the resolution is written, as
+// on a tip that differs, which is what it always did.
+func TestKeepDocStopsOnATipItCannotRead(t *testing.T) {
+	t.Parallel()
+	const key = "users/DOC_a"
+	const state, stream = "state/" + key, "documents/" + key
+	const ref = "refs/ledgerdb/conflicts/20260101T000000.000000000Z"
+	now := fakeNow.UnixNano()
+	local := domain.Transaction{TxID: "l9", Timestamp: now - 10, Collection: "users", DocID: "alice", Op: domain.TxOpPut, Snapshot: []byte(`{"v":"local"}`)}
+	theirs := domain.Transaction{TxID: "r7", Timestamp: now - 20, Collection: "users", DocID: "alice", Op: domain.TxOpPut, Snapshot: []byte(`{"v":"remote"}`)}
+	theirsPatch := domain.Transaction{TxID: "r8", Timestamp: now - 20, Collection: "users", DocID: "alice", Op: domain.TxOpPatch, Patch: []byte(`[]`)}
+	readFail := errors.New("read tree: gone")
+	localHeads := map[string]chain.TxBlob{state: headOf(state+"/tx/current.txpb", local)}
+
+	cases := []struct {
+		name    string
+		tip     map[string]chain.TxBlob
+		tipErr  map[string]error
+		wantErr string // the whole text; "" when the resolution is written
+		wantIs  error
+	}{
+		{
+			name:    "the state entry of the tip does not read",
+			tip:     map[string]chain.TxBlob{stream: headOf(stream+"/tx/1_put.txpb", theirs)},
+			tipErr:  map[string]error{state: readFail},
+			wantErr: "keep local version of users/DOC_a: read tree: gone",
+			wantIs:  readFail,
+		},
+		{
+			name:    "the state entry of the tip does not decode",
+			tip:     map[string]chain.TxBlob{stream: headOf(stream+"/tx/1_put.txpb", theirs), state: {Path: state + "/tx/current.txpb", Bytes: []byte("garbage")}},
+			wantErr: "keep local version of users/DOC_a: decode state/users/DOC_a/tx/current.txpb: not a fake transaction",
+		},
+		{
+			name: "the state of the tip needs patches replayed: written on, as a tip that differs",
+			tip:  map[string]chain.TxBlob{stream: headOf(stream+"/tx/1_patch.txpb", theirsPatch)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			script := fakeIntegration{
+				local: "local", relation: Diverged, moved: "replayed", saved: ref,
+				changes: []Change{{Unit: Unit{Key: key}}},
+				heads:   map[Side]map[string]chain.TxBlob{Commit: localHeads, Local: localHeads, Tip: tc.tip},
+				tipErr:  tc.tipErr,
+			}
+
+			in := script
+			err := newTestService(&fakeRepo{}, "").keepDoc(context.Background(), &in, key)
+			if (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
+				t.Fatalf("keepDoc: error = %v, want %q", err, tc.wantErr)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("keepDoc: error %v does not match %v", err, tc.wantIs)
+			}
+			if wrote := len(in.writes) == 1; wrote != (tc.wantErr == "") {
+				t.Errorf("keepDoc wrote %+v; the resolution is written exactly when the tip was read", in.writes)
+			}
+
+			// The same through a whole integration under the policy ours.
+			in = script
+			var result domain.SyncResult
+			push, err := newTestService(&fakeRepo{}, "").integrate(context.Background(), &in, "remote", domain.ConflictOurs, &result)
+			wantLog, wantHead := []string{"replay", "save", "write " + stream, "move"}, "replayed"
+			if tc.wantErr != "" {
+				wantLog, wantHead = []string{"replay", "save"}, "local"
+			}
+			if (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
+				t.Errorf("integrate: error = %v, want %q", err, tc.wantErr)
+			}
+			if !slices.Equal(in.log, wantLog) || result.LocalHead != wantHead || result.ConflictsRef != ref || (err == nil) != (push == "replayed") {
+				t.Errorf("integrate: calls %q, main %q, conflicts ref %q, push %q; want calls %q and main %q, the local tip saved", in.log, result.LocalHead, result.ConflictsRef, push, wantLog, wantHead)
 			}
 		})
 	}
@@ -437,6 +527,49 @@ func TestIntegrateStopsOnTheErrorsOfTheMechanics(t *testing.T) {
 		}
 		if want := in.relateErr; want != nil && err != want {
 			t.Errorf("%s: error = %v, want %v itself", name, err, want)
+		}
+	}
+}
+
+// TestIntegrateKeepsWhatMovedWhenItsFlushFailed checks the one error of the
+// mechanics that comes with a result: main moved, or the conflicts ref was
+// made, and only the flush that makes it durable failed
+// (domain.ErrDurabilityUnknown). The integration records what moved (the
+// new main, the fast-forward, the ref) and returns the error, with nothing
+// to push: a sync that reported main where it was would be answered by
+// running it again on a main that is no longer there. The result used to be
+// dropped with the error.
+func TestIntegrateKeepsWhatMovedWhenItsFlushFailed(t *testing.T) {
+	t.Parallel()
+	unknown := fmt.Errorf("update main ref: %w: flush refs/heads: device error", domain.ErrDurabilityUnknown)
+	conflict := Change{Unit: Unit{Key: "users/DOC_a"}}
+	for name, tc := range map[string]struct {
+		in     *fakeIntegration
+		policy domain.ConflictPolicy
+		want   domain.SyncResult
+	}{
+		"a fast-forward": {
+			in:   &fakeIntegration{local: "local", relation: Behind, moved: "tip", moveErr: unknown},
+			want: domain.SyncResult{LocalHead: "tip", FastForwarded: true},
+		},
+		"a replay": {
+			in:   &fakeIntegration{local: "local", relation: Diverged, changes: []Change{{Untouched: true}}, moved: "replayed", moveErr: unknown},
+			want: domain.SyncResult{LocalHead: "replayed", Replayed: 1},
+		},
+		"the conflicts ref": {
+			in:     &fakeIntegration{local: "local", relation: Diverged, changes: []Change{conflict}, saved: "refs/ledgerdb/conflicts/1", saveErr: unknown},
+			policy: domain.ConflictTheirs,
+			want:   domain.SyncResult{LocalHead: "local", ConflictsRef: "refs/ledgerdb/conflicts/1"},
+		},
+	} {
+		var result domain.SyncResult
+		push, err := newTestService(&fakeRepo{}, "").integrate(context.Background(), tc.in, "remote", tc.policy, &result)
+		if !errors.Is(err, domain.ErrDurabilityUnknown) || err != unknown || push != "" {
+			t.Errorf("%s: integrate = %q, %v; want the error of the flush itself and nothing to push", name, push, err)
+		}
+		result.Conflicts = nil // named after the fake heads, which another test pins
+		if !reflect.DeepEqual(result, tc.want) {
+			t.Errorf("%s: result = %+v, want %+v: what moved beside the error", name, result, tc.want)
 		}
 	}
 }

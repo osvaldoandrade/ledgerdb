@@ -8,10 +8,8 @@
 // The metrics are its own: the series (metrics.go), the negotiation of a
 // scrape (scrape.go) and the exposition formats (format.go: the text format
 // 0.0.4, the delimited protobuf format written with protowire, and the
-// protobuf text formats), with no Prometheus library linked. Go runs the
-// init of every package a binary links, so linking client_golang cost every
-// CLI process its init, although only `index watch --metrics` serves
-// metrics.
+// protobuf text formats), with no Prometheus library linked (see Metrics
+// for why).
 //
 // Why an adapter: the collectors, the HTTP server and the log file are a
 // framework and I/O, which the use case layer must not hold. The observer
@@ -24,7 +22,9 @@
 // not valid UTF-8, on which client_golang panicked, is made valid); the
 // loopback rule of the endpoint and its errors; the keys, order and
 // timestamp format of each audit line, and when the lines reach their
-// destination. The characterization tests of this package pin them, the
+// destination: buffered, flushed at an interval, never synced, so the log
+// is written at most once and a crash loses its last records (AuditLogger
+// says which). The characterization tests of this package pin them, the
 // differential tests compare the endpoint with client_golang (a test
 // dependency only), and the dashboard test keeps
 // dashboards/grafana/ledgerdb-watch.json in step with the metrics.
@@ -44,7 +44,8 @@
 // guard the state they share with a mutex, and a scrape encodes a copy of
 // the series without holding it. Every goroutine has an owner and
 // an end: RunServer serves on one goroutine until its stop function or the
-// end of its context shuts the server down, and stop leaves nothing waiting
-// on the context; the flusher that AuditLogger.Start launches ends with its
-// context or with Close, which waits for it.
+// end of its context shuts the server down, and stop waits for that
+// goroutine and leaves nothing waiting on the context; the flusher that
+// AuditLogger.Start launches ends with its context or with Close, which
+// waits for it.
 package telemetry

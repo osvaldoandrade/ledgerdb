@@ -73,7 +73,7 @@ func (f *walkFixture) writeAt(ts int64, tx domain.Transaction) string {
 	tx.Timestamp = ts
 	tx.Collection, tx.DocID = "users", f.docID
 	tx.ParentHash = f.head
-	data, err := txv3.Encode(tx)
+	data, err := txv3.Encoder{}.Encode(tx)
 	if err != nil {
 		f.t.Fatalf("encode: %v", err)
 	}

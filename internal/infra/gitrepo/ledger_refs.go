@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/storage"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
 )
 
@@ -21,10 +22,9 @@ const ledgerRefPrefix = "refs/ledgerdb/"
 // of s points to, or "" when it does not exist. It only reads files: no lock
 // is taken.
 //
-// Errors: ctx.Err() before anything is read; "invalid ledgerdb ref ..." for a
-// name checkLedgerRefName refuses; the errors of gitDirForPath when the path
-// of s holds no repository; those of objstore.ReadRef for a ref that cannot be
-// read.
+// Errors: ctx.Err() before anything is read; checkLedgerRefName's for a name
+// it refuses; the errors of gitDirForPath when the path of s holds no
+// repository; those of objstore.ReadRef for a ref that cannot be read.
 // Concurrency: takes no lock and no handle, so it never waits for an
 // operation on the repository; a ref that moves meanwhile is read before or
 // after the move, whole.
@@ -58,14 +58,16 @@ func (s *Store) ReadLedgerRef(ctx context.Context, name string) (string, error) 
 // protocol (objstore.UpdateRef). It returns
 // false without error when another writer moved or locked the ref first.
 //
-// Guarantees: the move is logged in the reflog as "ledgerdb: integrity
-// verified" and flushed with the full protocol of objstore.UpdateRef, whatever
-// the durability of the store.
-// Errors: ctx.Err() before anything is done; "invalid ledgerdb ref ...";
-// "invalid commit <next> for <name>" or "invalid expected commit <expected>
-// for <name>" when a value is not a full hash; the errors of gitDirForPath;
-// those of objstore.UpdateRef but a lost compare-and-swap, which is (false,
-// nil).
+// Guarantees: the result says whether the ref holds next through this
+// call, also beside an error. The move is logged in the reflog as
+// "ledgerdb: integrity verified" and flushed with the full protocol of
+// objstore.UpdateRef, whatever the durability of the store.
+// Errors: ctx.Err() before anything is done; checkLedgerRefName's; one
+// without a sentinel when next, or an expected that is not empty, is not a
+// full hash; the errors of gitDirForPath; those of objstore.UpdateRef but a
+// lost compare-and-swap, which is (false, nil). Each comes with false, but
+// domain.ErrDurabilityUnknown, which comes with true: the ref moved, and
+// only the flush of the device that makes the move durable failed.
 // Concurrency: the compare-and-swap orders it with every other writer of the
 // ref, in any process; it takes no repository lock and no handle.
 //
@@ -98,13 +100,13 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, name, expected, next string
 		Next:     plumbing.NewHash(next),
 		Message:  "ledgerdb: integrity verified",
 	}, s.rt.durability)
-	if errors.Is(err, storage.ErrReferenceHasChanged) {
+	switch {
+	case errors.Is(err, storage.ErrReferenceHasChanged):
 		return false, nil
-	}
-	if err != nil {
+	case err != nil && !errors.Is(err, domain.ErrDurabilityUnknown):
 		return false, err
 	}
-	return true, nil
+	return true, err
 }
 
 // checkLedgerRefName accepts the full names of refs under ledgerRefPrefix
@@ -113,7 +115,7 @@ func (s *Store) UpdateLedgerRef(ctx context.Context, name, expected, next string
 // Guarantees: nil only for refs/ledgerdb/<rest>, where rest is not empty,
 // holds no "..", none of \ NUL space ~ ^ : ? * [, does not begin or end
 // with "/" and does not end with ".lock" (the suffix of git's lock files).
-// Errors: "invalid ledgerdb ref <name>" (no sentinel).
+// Errors: one without a sentinel, which quotes name.
 //
 // Time: O(l) | Space: O(1), where l is len(name).
 func checkLedgerRefName(name string) error {
@@ -132,17 +134,17 @@ func checkLedgerRefName(name string) error {
 //
 // Guarantees: the directory is spelled as the handle spells it, its links
 // resolved (the storage of go-git resolves them), so the errors that name a
-// file of it read as they always did. A path whose git directory is not one
-// objstore.ResolveGitDir finds (a .git file: a linked worktree, a submodule)
-// is still answered by the handle.
-// Errors: "open git repo: empty path" for a blank path; those of acquireRepo
-// and of gitDirOf for a path that requireRepository does not take for a
-// repository: "open git repo: ..." wrapping git.ErrRepositoryNotExists
-// when there is none.
+// file of it read the same on both ways. A path whose git directory is not
+// one objstore.ResolveGitDir finds (a .git file: a linked worktree, a
+// submodule) is still answered by the handle.
+// Errors: repoCacheKey's for a blank path; those of acquireRepo and of
+// gitDirOf for a path that requireRepository does not take for a
+// repository: git.ErrRepositoryNotExists, wrapped, when there is none.
 // Concurrency: takes the handle of the path only on that last way.
 //
 // Time: O(l) | Space: O(l), where l is the length of the path: a stat per
-// component.
+// component; on the last way, the cost of taking the handle as well (see
+// acquireRepo).
 func (rt *Runtime) gitDirForPath(repoPath string) (string, error) {
 	if _, err := repoCacheKey(repoPath); err != nil {
 		return "", err

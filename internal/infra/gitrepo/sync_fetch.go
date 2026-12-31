@@ -17,14 +17,14 @@ import (
 // requireCommit reads the commit hash, which a fetch has just stored,
 // through repo.
 //
-// Errors: errStaleRepoView, with the read error as text, when it cannot.
+// Errors: errStaleRepoView, wrapping the read error, when it cannot.
 // Concurrency: the caller holds repo (acquireRepo).
 //
 // Time: O(1) | Space: O(1): one object read.
 func requireCommit(repo *git.Repository, hash plumbing.Hash) (*object.Commit, error) {
 	commit, err := repo.CommitObject(hash)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read fetched commit %s: %v", errStaleRepoView, hash, err)
+		return nil, fmt.Errorf("%w: read fetched commit %s: %w", errStaleRepoView, hash, err)
 	}
 	return commit, nil
 }
@@ -60,9 +60,8 @@ func readIntactMain(gitDir string) (plumbing.Hash, error) {
 // Guarantees: a collection of that kind local main already holds is no
 // reason to refuse: nothing would be brought in, and the repository keeps
 // syncing as it did.
-// Errors: "origin's main holds the collection <name>, which git takes for
-// its own directory: ..." wrapping domain.ErrInvalidCollectionName; those
-// of the reader.
+// Errors: domain.ErrInvalidCollectionName, wrapped, with the name of the
+// collection; those of the reader.
 // Concurrency: as trees, which belongs to the caller.
 //
 // Time: O(c) | Space: O(c), where c is the number of collections of
@@ -106,7 +105,13 @@ func refuseGitDirCollections(trees *treeReader, incoming, held plumbing.Hash) er
 // repository lock (moveMain); when a local writer moves it first, main keeps
 // that write and the result is false, without error. A torn main is refused,
 // not replaced (readIntactMain), and so is a tip that would bring in a
-// collection git takes for its own directory (refuseGitDirCollections).
+// collection git takes for its own directory (refuseGitDirCollections). A
+// main that has nothing in common with tip (a commit without parent: the
+// amend mode) stays, and what it was built on is kept when the reflog
+// tells it (keepBuiltOn): the tracking ref, which the fetch has just moved
+// past that commit, no longer says. The result is true beside
+// domain.ErrDurabilityUnknown too: main moved, and only the flush that
+// makes the move durable failed.
 // Errors: domain.ErrRepoBusy when maintenance holds the repository past
 // syncLockTimeout; errStaleRepoView when the cached handle cannot read tip;
 // errMainRefEmpty; domain.ErrInvalidCollectionName, wrapped; those of
@@ -117,7 +122,9 @@ func refuseGitDirCollections(trees *treeReader, incoming, held plumbing.Hash) er
 // Why main is read before the lock: a fetch that brought nothing new leaves
 // main at tip, and then needs neither the lock nor the handle.
 //
-// Time: O(d) | Space: O(d), where d is the commits relateHistories walks.
+// Time: O(d + c) | Space: O(d + c), where d is the commits relateHistories
+// walks and c the collections of tip, which refuseGitDirCollections reads;
+// plus the wait for the lock and the handle (acquireRepo).
 func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plumbing.Hash) (bool, error) {
 	if current, err := readMain(objstore.ResolveGitDir(repoPath)); err == nil && current == tip {
 		return false, nil
@@ -152,6 +159,14 @@ func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plu
 		if err != nil {
 			return false, err
 		}
+		if rel.kind == relUnrelated {
+			// A commit without parent on local main, which this fetch left
+			// the tracking ref ahead of: what it was built on is kept now,
+			// while the reflog of main still tells.
+			if found, told, _ := builtOn(ctx, repo, gitDir, rel, tip); told {
+				keepBuiltOn(gitDir, found)
+			}
+		}
 		if rel.kind != relBehind {
 			return false, nil
 		}
@@ -169,14 +184,14 @@ func (rt *Runtime) fastForwardMain(ctx context.Context, repoPath string, tip plu
 		// integrates the remote work on top of it.
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil || errors.Is(err, domain.ErrDurabilityUnknown), err
 }
 
 // localTree returns the tree of local, the local main rel relates to
 // origin's: from the chain the lockstep walk read when it read one, from the
 // commit otherwise.
 //
-// Errors: "read local commit: ..." wrapping go-git's error.
+// Errors: go-git's, wrapped, when the commit has to be read and cannot be.
 // Concurrency: the caller holds repo.
 //
 // Time: O(1) | Space: O(1): one object read at most.

@@ -15,6 +15,8 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // returnsWithin reports whether wait returns within limit; it leaves the
@@ -44,7 +46,7 @@ func compactionRepo(t *testing.T, rt *Runtime) (*Store, string) {
 		t.Fatal(err)
 	}
 	writeDocs(t, context.Background(), store, objstore.CompactTriggerPacks-1, "seed")
-	if n := len(packFilesIn(t, repo, "pack-*.pack")); n != objstore.CompactTriggerPacks-1 {
+	if n := len(gittest.PackFilesIn(t, repo, "pack-*.pack")); n != objstore.CompactTriggerPacks-1 {
 		t.Fatalf("%d packs after %d writes without a compaction", n, objstore.CompactTriggerPacks-1)
 	}
 	return store, repo
@@ -110,9 +112,9 @@ func TestWaitsForCompactionsWhileWritesScheduleThem(t *testing.T) {
 			}
 		}()
 	}
-	scheduling.Wait()
+	testutil.WaitGroup(t, "the goroutines that schedule compactions", &scheduling)
 	close(stop)
-	waiting.Wait()
+	testutil.WaitGroup(t, "the goroutines that wait for the compactions", &waiting)
 	rt.WaitBackgroundCompaction()
 	rt.compactions.Lock()
 	running := len(rt.compactions.running)
@@ -162,7 +164,7 @@ func TestWaitCompactionWaitsForItsRepositoryOnly(t *testing.T) {
 	if !returnsWithin(30*time.Second, func() { busy.WaitCompaction(); rt.WaitBackgroundCompaction() }) {
 		t.Fatal("the waits did not return once the compaction ended")
 	}
-	if n := len(packFilesIn(t, busyRepo, "pack-*.pack")); n >= objstore.CompactTriggerPacks {
+	if n := len(gittest.PackFilesIn(t, busyRepo, "pack-*.pack")); n >= objstore.CompactTriggerPacks {
 		t.Fatalf("%d packs: the compaction that was held did not merge", n)
 	}
 }
@@ -193,8 +195,8 @@ func TestCloseStopsCompactionsAndTheRuntimeCompactsAgain(t *testing.T) {
 	if _, err := objstore.MergePacks(running, repo, packs, false, rt.durability); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a merge under a cancelled context: %v, want context.Canceled", err)
 	}
-	if left := stagedTempFiles(t, repo); len(left) != 0 || len(packFilesIn(t, repo, "pack-*.pack")) != len(packs) {
-		t.Fatalf("a cancelled merge left %v and %d packs of %d", left, len(packFilesIn(t, repo, "pack-*.pack")), len(packs))
+	if left := gittest.StagedTempFiles(t, repo); len(left) != 0 || len(gittest.PackFilesIn(t, repo, "pack-*.pack")) != len(packs) {
+		t.Fatalf("a cancelled merge left %v and %d packs of %d", left, len(gittest.PackFilesIn(t, repo, "pack-*.pack")), len(packs))
 	}
 	// A compaction that is due and that its context ends is not a failure
 	// to report. The write that makes it due finds the compaction lock
@@ -208,15 +210,15 @@ func TestCloseStopsCompactionsAndTheRuntimeCompactsAgain(t *testing.T) {
 	writeDocs(t, ctx, store, 1, "due")
 	_ = busy.Release()
 	rt.compact(running, repo, repo, false)
-	if n := reported.Load(); n != 0 || len(packFilesIn(t, repo, "pack-*.pack")) != objstore.CompactTriggerPacks {
+	if n := reported.Load(); n != 0 || len(gittest.PackFilesIn(t, repo, "pack-*.pack")) != objstore.CompactTriggerPacks {
 		t.Fatalf("a compaction its context ended was reported %d times and left %d packs, want none and %d",
-			n, len(packFilesIn(t, repo, "pack-*.pack")), objstore.CompactTriggerPacks)
+			n, len(gittest.PackFilesIn(t, repo, "pack-*.pack")), objstore.CompactTriggerPacks)
 	}
 
 	rt.SetBackgroundCompaction(true)
 	writeDocs(t, ctx, store, 2, "after")
 	rt.WaitBackgroundCompaction()
-	if n := len(packFilesIn(t, repo, "pack-*.pack")); n >= objstore.CompactTriggerPacks {
+	if n := len(gittest.PackFilesIn(t, repo, "pack-*.pack")); n >= objstore.CompactTriggerPacks {
 		t.Fatalf("%d packs after Close and more writes: the runtime no longer compacts", n)
 	}
 }
@@ -346,14 +348,14 @@ func TestFailedCompactionIsReportedOnceAndNotTriedAgain(t *testing.T) {
 	if !strings.Contains(note, filepath.Base(packs[0].Base)+" ") || strings.Count(note, "\n") < objstore.CompactTriggerPacks {
 		t.Fatalf("the compaction lock file does not note the packs that failed: %q", note)
 	}
-	if left := stagedTempFiles(t, repo); len(left) != 0 {
+	if left := gittest.StagedTempFiles(t, repo); len(left) != 0 {
 		t.Fatalf("the failed merge left files behind: %v", left)
 	}
 
 	// More writes, through this runtime and through another one: the packs
 	// that failed are all still there, so nothing is merged, nothing fails
 	// and nothing is reported again.
-	before := len(packFilesIn(t, repo, "pack-*.pack"))
+	before := len(gittest.PackFilesIn(t, repo, "pack-*.pack"))
 	writeDocs(t, ctx, store, 3, "later")
 	elsewhere := newTestRuntime(t)
 	elsewhere.options.CompactionFailed = rt.options.CompactionFailed
@@ -361,7 +363,7 @@ func TestFailedCompactionIsReportedOnceAndNotTriedAgain(t *testing.T) {
 	if n := len(reported()); n != 1 {
 		t.Fatalf("the failure was reported %d times, want once", n)
 	}
-	if after := len(packFilesIn(t, repo, "pack-*.pack")); after != before+5 {
+	if after := len(gittest.PackFilesIn(t, repo, "pack-*.pack")); after != before+5 {
 		t.Fatalf("%d packs after five more writes on %d: a merge ran on packs known to fail", after, before)
 	}
 
@@ -372,7 +374,7 @@ func TestFailedCompactionIsReportedOnceAndNotTriedAgain(t *testing.T) {
 	if n := len(reported()); n != 1 {
 		t.Fatalf("a compaction of the repaired packs was reported as failed: %+v", reported())
 	}
-	if n := len(packFilesIn(t, repo, "pack-*.pack")); n >= objstore.CompactTriggerPacks {
+	if n := len(gittest.PackFilesIn(t, repo, "pack-*.pack")); n >= objstore.CompactTriggerPacks {
 		t.Fatalf("%d packs: the repaired packs did not merge", n)
 	}
 	if note := charReadFile(t, repo, objstore.CompactLockFile); note != "" {
@@ -424,12 +426,12 @@ func TestFailureOfTheMergedPackIsNotNoted(t *testing.T) {
 	if note := charReadFile(t, repo, objstore.CompactLockFile); note != "" {
 		t.Fatalf("a failure of the merged pack was noted as a failure of the sources: %q", note)
 	}
-	if left := stagedTempFiles(t, repo); len(left) != 0 {
+	if left := gittest.StagedTempFiles(t, repo); len(left) != 0 {
 		t.Fatalf("the failed merges left files behind: %v", left)
 	}
 	rt.durability.Barrier = working
 	writeDocs(t, ctx, store, 1, "space again")
-	if n := len(packFilesIn(t, repo, "pack-*.pack")); n >= objstore.CompactTriggerPacks || reported.Load() != 2 {
+	if n := len(gittest.PackFilesIn(t, repo, "pack-*.pack")); n >= objstore.CompactTriggerPacks || reported.Load() != 2 {
 		t.Fatalf("%d packs and %d reports once the flush works again", n, reported.Load())
 	}
 }

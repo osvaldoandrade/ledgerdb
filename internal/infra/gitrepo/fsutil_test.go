@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // TestConfigurationFilesAreReplacedNotRewritten checks that db.yaml,
@@ -76,7 +77,7 @@ func TestConfigurationFilesAreReplacedNotRewritten(t *testing.T) {
 		want = append(want, name, name+".first")
 	}
 	sort.Strings(want)
-	charEqualStrings(t, "configuration files after two writes", left, want)
+	gittest.EqualStrings(t, "configuration files after two writes", left, want)
 }
 
 // TestApplyingWhatIsAlreadyThereWritesNothing checks the call a client
@@ -257,7 +258,7 @@ func TestRewrittenFilesKeepWhatAnInPlaceWriteGave(t *testing.T) {
 				t.Fatalf("the file %s links to holds %q, want the new content", file.rel, got)
 			}
 		}
-		charEqualStrings(t, "directory of the files the links name", charListing(t, shared), []string{"db.yaml", "indexes.json", "schema.json"})
+		gittest.EqualStrings(t, "directory of the files the links name", charListing(t, shared), []string{"db.yaml", "indexes.json", "schema.json"})
 	})
 
 	t.Run("directory that does not exist", func(t *testing.T) {
@@ -296,7 +297,7 @@ func TestRewrittenFilesKeepWhatAnInPlaceWriteGave(t *testing.T) {
 			if got := charReadFile(t, repo, file.rel); got != before {
 				t.Fatalf("the read-only %s holds %q after the refused write, want %q", file.rel, got, before)
 			}
-			charEqualStrings(t, "repository directory after the refused write of "+file.rel, charListing(t, repo), listing)
+			gittest.EqualStrings(t, "repository directory after the refused write of "+file.rel, charListing(t, repo), listing)
 			// Writable again, for the files after it and for the cleanup.
 			if err := os.Chmod(path, 0o644); err != nil {
 				t.Fatal(err)

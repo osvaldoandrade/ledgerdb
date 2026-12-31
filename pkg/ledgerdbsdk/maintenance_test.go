@@ -10,6 +10,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // newMaintenanceTestClient returns a client, closed when the test ends, of a
@@ -48,11 +49,10 @@ func newMaintenanceTestClient(t *testing.T) *Client {
 // found, runs fsck and maintains the sidecar, every document still reads
 // back, and Doctor then reports the maintenance, no loose-object problem and
 // a sidecar at main. Maintain runs git, so the test is skipped without git
-// on PATH.
+// on PATH, and the git it runs does not read the developer's configuration
+// (testutil.RequireGit).
 func TestClientMaintainPacksAndKeepsDocumentsReadable(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not available")
-	}
+	testutil.RequireGit(t)
 	ctx := context.Background()
 	client := newMaintenanceTestClient(t)
 	for i := 0; i < 15; i++ {
@@ -135,6 +135,7 @@ func TestClientDoctorWithoutIndexAndMaintainSkipIndex(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return
 	}
+	testutil.RequireGit(t) // git is there: this keeps the developer's configuration out of it
 	result, err := client.Maintain(ctx, MaintainOptions{SkipIndex: true})
 	if err != nil {
 		t.Fatalf("Maintain: %v", err)

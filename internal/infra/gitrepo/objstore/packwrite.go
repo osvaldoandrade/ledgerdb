@@ -5,13 +5,13 @@ import (
 	"compress/zlib"
 	"crypto/sha1" //nolint:gosec // git pack and index trailers are SHA-1 checksums
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
@@ -33,14 +33,14 @@ func IsHexString(value string) bool {
 
 // Write packs.
 //
-// A write used to store every new object (commit, trees, blobs: about 17 per
-// document write in the sharded layout) as a loose file, each created,
-// written, flushed, renamed and its directory flushed. On APFS those file
-// operations cost about half a millisecond each and dominated the latency of a
-// write; they also left tens of thousands of small files behind between
-// maintenance runs. Like JGit's PackInserter, a write now stores its objects
-// in one pack (a .pack and its .idx): two files whatever the number of
-// objects. Small packs are merged by compaction (MergeDuePacks) and delta
+// A write stores its new objects (commit, trees, blobs: about 17 per
+// document write in the sharded layout) in one pack (a .pack and its .idx),
+// like JGit's PackInserter: two files whatever the number of objects. As
+// loose files each of them would be created, written, flushed, renamed and
+// its directory flushed: on APFS those file operations cost about half a
+// millisecond each and would dominate the latency of a write, and they
+// would leave tens of thousands of small files behind between maintenance
+// runs. Small packs are merged by compaction (MergeDuePacks) and delta
 // compressed by maintenance (git repack), so the number of packs stays
 // bounded.
 
@@ -66,8 +66,6 @@ type PackFiles struct {
 
 // packHeader returns the header of a version 2 pack of n objects: "PACK",
 // the version and n, each number on four bytes, big endian.
-//
-// Time: O(1) | Space: O(1).
 func packHeader(n uint32) [12]byte {
 	var header [12]byte
 	copy(header[:], "PACK")
@@ -77,26 +75,32 @@ func packHeader(n uint32) [12]byte {
 }
 
 // EncodePack builds a version 2 pack holding objects (whole objects, no
-// deltas) and its version 2 index. Objects must have distinct hashes.
+// deltas) and its version 2 index, with a deflate state of ops. Objects
+// must have distinct hashes.
 //
 // Guarantees: the entries follow the order of objects, each compressed at
 // zlib's best speed; the same objects in the same order give the same
 // bytes, and so the same file names.
-// Errors: "pack object <hash> appears twice"; "pack object <hash>: ..."
-// wrapping plumbing.ErrInvalidType for a type that has no pack code, or a
-// compression error.
+// Errors: plumbing.ErrInvalidType, wrapped, for a type that has no pack
+// code; a compression error, wrapped; one without a cause for an object
+// that appears twice. Each names the object.
+// Concurrency: safe from any goroutine, any number at once on one table:
+// each call takes a deflate state of its own for as long as it runs.
 // Why exported, with WritePackFiles and PackObject: Batch.Publish is their
-// one caller in production; the tests of the runtime's compaction and
-// orphan packs (package gitrepo) and of the object counts (package maint)
-// build packs of their own with them, in repositories a store made.
+// one caller in production; outside this package only tests call them, to
+// build packs of their own: TestRemovePacksKeepsPackWhosePackFileStays
+// (package gitrepo) and TestObjectStatsPendingObjectsExcludeTheLargestPack
+// (package maint).
 //
 // Time: O(S + n·log n) | Space: O(S + n), where S is the total size of the
 // objects and n their number.
-func EncodePack(objects []PackObject) (PackFiles, error) {
+func EncodePack(objects []PackObject, ops Ops) (PackFiles, error) {
 	var pack bytes.Buffer
 	header := packHeader(uint32(len(objects)))
 	pack.Write(header[:])
 
+	zw := ops.deflaters.Get().(*zlib.Writer)
+	defer ops.deflaters.Put(zw)
 	entries := make([]mergeEntry, 0, len(objects))
 	seen := make(map[plumbing.Hash]struct{}, len(objects))
 	for _, obj := range objects {
@@ -105,7 +109,7 @@ func EncodePack(objects []PackObject) (PackFiles, error) {
 		}
 		seen[obj.Hash] = struct{}{}
 		offset := int64(pack.Len())
-		crc, err := appendPackEntry(&pack, obj)
+		crc, err := appendPackEntry(&pack, obj, zw)
 		if err != nil {
 			return PackFiles{}, fmt.Errorf("pack object %s: %w", obj.Hash, err)
 		}
@@ -117,25 +121,17 @@ func EncodePack(objects []PackObject) (PackFiles, error) {
 	return PackFiles{pack: pack.Bytes(), idx: encodePackIndex(entries, checksum), checksum: checksum}, nil
 }
 
-// packZlib pools deflate states: allocating one per object would dominate
-// the allocations of a write. Level 1 (best speed) is git's default for
-// loose objects (core.looseCompression); maintenance recompresses.
-//
-// Concurrency: a sync.Pool, safe for concurrent use; a writer taken from it
-// belongs to one goroutine until it is put back.
-var packZlib = sync.Pool{New: func() any {
-	zw, _ := zlib.NewWriterLevel(nil, zlib.BestSpeed)
-	return zw
-}}
-
 // appendPackEntry appends the header and compressed content of one whole
-// object entry to buf and returns the CRC32 of what it appended.
+// object entry to buf, compressed through zw, and returns the CRC32 of what
+// it appended.
 //
+// Requires: zw is a deflate state of the caller's table (Ops), which
+// nothing else uses meanwhile; it is reset onto buf.
 // Errors: plumbing.ErrInvalidType for a type that has no pack code; a
 // compression error, as it is. buf may then hold part of the entry.
 //
 // Time: O(s) | Space: O(s), where s is the size of obj's content.
-func appendPackEntry(buf *bytes.Buffer, obj PackObject) (uint32, error) {
+func appendPackEntry(buf *bytes.Buffer, obj PackObject, zw *zlib.Writer) (uint32, error) {
 	code, err := packTypeCode(obj.Type)
 	if err != nil {
 		return 0, err
@@ -143,8 +139,6 @@ func appendPackEntry(buf *bytes.Buffer, obj PackObject) (uint32, error) {
 	start := buf.Len()
 	var header [16]byte
 	buf.Write(header[:encodeEntryHeader(header[:], code, uint64(len(obj.Data)))])
-	zw := packZlib.Get().(*zlib.Writer)
-	defer packZlib.Put(zw)
 	zw.Reset(buf)
 	if _, err := zw.Write(obj.Data); err != nil {
 		return 0, err
@@ -161,8 +155,6 @@ func appendPackEntry(buf *bytes.Buffer, obj PackObject) (uint32, error) {
 // Errors: plumbing.ErrInvalidType for any other type, deltas included.
 // Why a conversion: go-git numbers its object types with git's pack codes,
 // so the code of a whole object is its type.
-//
-// Time: O(1) | Space: O(1).
 func packTypeCode(t plumbing.ObjectType) (byte, error) {
 	if t < plumbing.CommitObject || t > plumbing.TagObject {
 		return 0, plumbing.ErrInvalidType
@@ -199,23 +191,33 @@ func encodeEntryHeader(buf []byte, code byte, size uint64) int {
 //
 // Guarantees: it returns the base path objects/pack/pack-<checksum>, whose
 // files are read only, as git makes them. A failure leaves no temporary
-// file behind (see publishPack).
-// Errors: "create pack directory: ..." and the errors of writeTempPackFile
-// and publishPack, each wrapping the cause.
+// file behind (see publishPack). The pack directory is created when it is
+// missing.
+// Errors: the error of creating the pack directory, wrapped; those of
+// writeTempPackFile and publishPack.
 // Concurrency: two writers of one repository write distinct temporary files;
 // two packs with the same checksum hold the same bytes, so either rename
 // wins (see renameIntoPlace).
+// Why the directory is looked at only after a file failed: every write but
+// the first of a repository finds it there, and asking first cost each of
+// them a stat. A failure asks, so that a directory that cannot be made is
+// still reported as that.
 //
 // Time: O(P) | Space: O(1), where P is the size of the pack and the index:
 // two files written, a fixed number of system calls.
 func WritePackFiles(gitDir string, files PackFiles, sync bool, ops Ops) (string, error) {
 	packDir := filepath.Join(gitDir, "objects", "pack")
-	if err := os.MkdirAll(packDir, 0o755); err != nil {
-		return "", fmt.Errorf("create pack directory: %w", err)
-	}
 	tmpPack, err := writeTempPackFile(packDir, "tmp_pack_", files.pack, sync, ops)
 	if err != nil {
-		return "", err
+		if mkErr := os.MkdirAll(packDir, 0o755); mkErr != nil {
+			return "", fmt.Errorf("create pack directory: %w", mkErr)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if tmpPack, err = writeTempPackFile(packDir, "tmp_pack_", files.pack, sync, ops); err != nil {
+			return "", err
+		}
 	}
 	tmpIdx, err := writeTempPackFile(packDir, "tmp_idx_", files.idx, sync, ops)
 	if err != nil {
@@ -244,8 +246,8 @@ func WritePackFiles(gitDir string, files PackFiles, sync bool, ops Ops) (string,
 // place stays, which readers skip without its pack and maintenance removes
 // (maint.RemoveOrphanPacks). A failed flush of the directory comes after both
 // renames and removes nothing.
-// Errors: "flush pack: ..." and "sync pack directory: ..." wrapping the
-// error of a flush primitive; the errors of renameIntoPlace.
+// Errors: the error of a flush primitive, wrapped under the step that
+// failed; the errors of renameIntoPlace.
 // Concurrency: see WritePackFiles.
 //
 // Time: O(1) | Space: O(1): two renames and, with sync, two flushes.
@@ -283,9 +285,8 @@ func publishPack(packDir, tmpPack, tmpIdx string, checksum plumbing.Hash, sync b
 // only.
 //
 // Guarantees: on error the file is closed and removed.
-// Errors: "create pack file: ...", "write pack file: ...", "sync pack file:
-// ...", "close pack file: ..." or "protect pack file: ...", each wrapping
-// the cause.
+// Errors: each names the failed step (create, write, sync, close, protect)
+// and wraps the cause.
 //
 // Time: O(d) | Space: O(1), where d is len(data).
 func writeTempPackFile(dir, prefix string, data []byte, sync bool, ops Ops) (path string, err error) {
@@ -324,8 +325,7 @@ func writeTempPackFile(dir, prefix string, data []byte, sync bool, ops Ops) (pat
 //
 // Guarantees: on success final holds the content and tmp is gone (removed
 // when the rename failed and final already existed).
-// Errors: "publish pack: ..." wrapping the rename's error, when final does
-// not exist after it.
+// Errors: the rename's error, wrapped, when final does not exist after it.
 //
 // Time: O(1) | Space: O(1): a rename, retried on Windows, and at most a stat
 // and an unlink.
@@ -345,7 +345,7 @@ func renameIntoPlace(tmp, final string) error {
 // read-only files). Errors are dropped: callers remove leftovers that
 // maintenance would remove later anyway.
 //
-// Time: O(1) | Space: O(1).
+// Time: O(1) | Space: O(1): an unlink, after a chmod and retried on Windows.
 func removeReadOnly(path string) {
 	if runtime.GOOS == "windows" {
 		_ = os.Chmod(path, 0o644)
@@ -361,13 +361,5 @@ func removeReadOnly(path string) {
 // Time: O(1) | Space: O(1).
 func IsPackBaseName(name string) bool {
 	hex, ok := strings.CutPrefix(name, "pack-")
-	if !ok || len(hex) != 40 {
-		return false
-	}
-	for _, c := range hex {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	return ok && len(hex) == 40 && IsHexString(hex)
 }

@@ -23,8 +23,8 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
 
 // syncTestGitEnv gives git a fixed author and committer and turns its
@@ -49,9 +49,7 @@ var syncTestGitEnv = []string{
 // (exec.LookPath).
 func syncTestRequireGit(tb testing.TB) *Runtime {
 	tb.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		tb.Skip("git CLI not available")
-	}
+	testutil.RequireGitOnPath(tb)
 	processGitEnv(tb, syncTestGitEnv...)
 	return newTestRuntime(tb)
 }
@@ -228,7 +226,7 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	mode, _ := recorded.(domain.HistoryMode)
 	streamPath := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
 	if mode != domain.HistoryModeAmend {
-		parent, err := store.LoadStreamHead(ctx, streamPath)
+		parent, _, err := store.LoadStreamHead(ctx, streamPath)
 		if err != nil {
 			return "", err
 		}
@@ -244,7 +242,7 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	txHash := hash.SHA256{}.SumHex(txBytes)
+	txHash := domain.TxHash(txBytes)
 	_, err = store.PutTx(ctx, chain.TxWrite{
 		StreamPath:   streamPath,
 		TxBytes:      txBytes,
@@ -253,7 +251,7 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 		HistoryMode:  mode,
 		StatePath:    domain.StatePath(domain.StreamLayoutSharded, tx.Collection, tx.DocID),
 		StateTxBytes: stateBytes,
-		StateTxHash:  hash.SHA256{}.SumHex(stateBytes),
+		StateTxHash:  domain.TxHash(stateBytes),
 		StateTx:      stateTx,
 	})
 	if err != nil {
@@ -262,9 +260,9 @@ func syncTestWriteTx(store *Store, tx domain.Transaction) (string, error) {
 	return txHash, nil
 }
 
-// syncTestRef reads the ref name of repoPath from disk the way updateRefCAS
-// compares it (the loose ref, else packed-refs), and returns
-// plumbing.ZeroHash when the ref does not exist. It resolves the git
+// syncTestRef reads the ref name of repoPath from disk the way
+// objstore.UpdateRef compares it (the loose ref, else packed-refs), and
+// returns plumbing.ZeroHash when the ref does not exist. It resolves the git
 // directory from the path alone, without a handle of the runtime's cache, so
 // reading a ref does not change which handles are open. A read error fails
 // the test.
@@ -300,7 +298,7 @@ func syncTestSnapshot(tb testing.TB, store *Store, collection, docID string) []b
 	if err != nil {
 		tb.Fatalf("LoadHeadTx state %s/%s: %v", collection, docID, err)
 	}
-	tx, err := txv3.Decode(blob.Bytes)
+	tx, err := txv3.Decoder{}.Decode(blob.Bytes)
 	if err != nil {
 		tb.Fatalf("decode state %s/%s: %v", collection, docID, err)
 	}
@@ -323,7 +321,10 @@ type syncChainReport struct {
 // to a root without gaps, and no tx file is orphaned. In amend mode a stream
 // holds only its current tx. It reads through a go-git handle opened for the
 // occasion, returns an empty report when main has no documents/ tree, and
-// fails the test on anything else that is wrong.
+// fails the test on anything else that is wrong. A stream directory is told
+// from a collection as the adapter tells them, by its level
+// (domain.IsStreamDir): a collection named "DOC_orders" is walked into, not
+// read as one stream.
 //
 // Time: O(T + X) | Space: O(T + X), where T is the size of the trees below
 // documents/ and X the total size of the transactions, each read and decoded.
@@ -350,8 +351,11 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 	if err != nil {
 		return report
 	}
-	var walk func(tree *object.Tree, dir string)
-	walk = func(tree *object.Tree, dir string) {
+	// depth counts the directories between documents/ and tree: a collection
+	// may be named like a stream directory, and only the level tells them
+	// apart (domain.IsStreamDir).
+	var walk func(tree *object.Tree, dir string, depth int)
+	walk = func(tree *object.Tree, dir string, depth int) {
 		for _, entry := range tree.Entries {
 			if entry.Mode != filemode.Dir {
 				continue
@@ -360,7 +364,7 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 			if err != nil {
 				tb.Fatalf("read %s/%s: %v", dir, entry.Name, err)
 			}
-			if strings.HasPrefix(entry.Name, "DOC_") {
+			if domain.IsStreamDir(entry.Name, depth) {
 				key, chain := syncTestVerifyStream(tb, sub, path.Join(dir, entry.Name))
 				report.chains[key] = chain
 				for _, h := range chain {
@@ -368,10 +372,10 @@ func syncTestVerifyChains(tb testing.TB, repoPath string) syncChainReport {
 				}
 				continue
 			}
-			walk(sub, path.Join(dir, entry.Name))
+			walk(sub, path.Join(dir, entry.Name), depth+1)
 		}
 	}
-	walk(docs, domain.DocumentsRoot)
+	walk(docs, domain.DocumentsRoot, 0)
 	return report
 }
 
@@ -403,11 +407,11 @@ func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (strin
 		reader, _ := file.Reader()
 		data, _ := io.ReadAll(reader)
 		_ = reader.Close()
-		tx, err := txv3.Decode(data)
+		tx, err := txv3.Decoder{}.Decode(data)
 		if err != nil {
 			tb.Fatalf("%s: decode %s: %v", dir, entry.Name, err)
 		}
-		byHash[hash.SHA256{}.SumHex(data)] = tx
+		byHash[domain.TxHash(data)] = tx
 	}
 	headTx, err := stream.File(path.Join(strings.TrimSpace(headContent)))
 	if err != nil {
@@ -416,7 +420,7 @@ func syncTestVerifyStream(tb testing.TB, stream *object.Tree, dir string) (strin
 	headBytes, _ := headTx.Contents()
 	var chain []string
 	var key string
-	current := hash.SHA256{}.SumHex([]byte(headBytes))
+	current := domain.TxHash([]byte(headBytes))
 	for current != "" {
 		tx, ok := byHash[current]
 		if !ok {

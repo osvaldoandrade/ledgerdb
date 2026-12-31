@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,17 +16,12 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/canonicaljson"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/ident"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
 	"github.com/osvaldoandrade/ledgerdb/internal/platform"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil"
 )
-
-// gitIsolatedEnv keeps the developer's global and system git configuration
-// out of a git process: GIT_CONFIG_GLOBAL is the null device and
-// GIT_CONFIG_NOSYSTEM is set. Read-only.
-var gitIsolatedEnv = []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
 
 // requireGit skips tests that shell out to the git CLI and isolates them from
 // the developer's global/system git configuration. It returns the runtime
@@ -35,57 +29,41 @@ var gitIsolatedEnv = []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOS
 //
 // Guarantees: every git that runtime starts, and every git the test runs
 // itself with gitCommand, reads neither ~/.gitconfig nor the system file
-// (gitIsolatedEnv), so a developer's init.defaultRefFormat, signing or
-// template settings cannot change what git writes. The environment of the
+// (testutil.IsolatedGitEnv), so a developer's init.defaultRefFormat, signing
+// or template settings cannot change what git writes. The environment of the
 // test process is not touched, so the test may call t.Parallel.
 // Requires: the test makes its stores, maintainers and clones from the
 // runtime returned (those of testRuntime run git in the environment of the
 // process), and no git process of the test starts any other way. A test
 // that reaches a local remote through go-git, which starts git's
 // upload-pack and receive-pack itself, calls requireGitInEnv.
-// Why apart from requireGitOnPath: folding the two together would change
-// the environment of the tests that use the other one.
+// Why not testutil.RequireGit, nor the helper of this name in package
+// objstore: the tests of this package reach git through a runtime, so the
+// isolation is handed to them as one; testutil's sets the environment of the
+// process, which a parallel test cannot, and objstore's hands around the
+// environment itself.
 //
 // Time: O(p) | Space: O(1), where p is the number of directories on PATH,
 // which exec.LookPath searches.
 func requireGit(tb testing.TB) *Runtime {
 	tb.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		tb.Skip("git binary not available")
-	}
-	return newTestRuntime(tb, gitIsolatedEnv...)
+	testutil.RequireGitOnPath(tb)
+	return newTestRuntime(tb, testutil.IsolatedGitEnv...)
 }
 
 // requireGitInEnv is requireGit for the tests in which a git process starts
 // outside the runner (go-git's own upload-pack and receive-pack for a local
-// remote): it sets gitIsolatedEnv in the environment of the test process
-// (processGitEnv), where every git process of the test reads it, whoever
-// starts it, and returns a runtime of the test's own.
+// remote): it sets testutil.IsolatedGitEnv in the environment of the test
+// process (testutil.RequireGit), where every git process of the test reads
+// it, whoever starts it, and returns a runtime of the test's own.
 //
 // Requires: a test that does not call t.Parallel (tb.Setenv panics there).
 //
 // Time: O(p) | Space: O(1), as for requireGit.
 func requireGitInEnv(tb testing.TB) *Runtime {
 	tb.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		tb.Skip("git binary not available")
-	}
-	processGitEnv(tb, gitIsolatedEnv...)
+	testutil.RequireGit(tb)
 	return newTestRuntime(tb)
-}
-
-// requireGitOnPath skips the test when the git binary is not on PATH, and
-// changes nothing else: unlike requireGit it leaves the environment alone,
-// so the git these tests run reads the developer's configuration as it
-// always did.
-//
-// Time: O(p) | Space: O(1), where p is the number of directories on PATH,
-// which exec.LookPath searches.
-func requireGitOnPath(tb testing.TB) {
-	tb.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		tb.Skip("git binary not available")
-	}
 }
 
 // gitFsck fails the test when git reports a broken or corrupt repository.
@@ -94,7 +72,7 @@ func requireGitOnPath(tb testing.TB) {
 // --strict, --connectivity-only, ...), as gitCommand runs git for rt:
 // dangling objects, which writes and compactions leave until gc prunes
 // them, are not reported.
-// Requires: git on PATH (the caller ran requireGit or requireGitOnPath).
+// Requires: git on PATH (the caller ran requireGit or testutil.RequireGitOnPath).
 // Fails the test with t.Fatalf, showing git's output, when git exits with an
 // error.
 //
@@ -184,14 +162,16 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 				Snapshot:   []byte(fmt.Sprintf(`{"n":%d}`, i)),
 			}
 			stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-			write := buildTxWrite(t, stream, tx)
+			write, err := encodeTxWrite(stream, tx)
 			<-start
-			_, err := store.PutTx(ctx, write)
+			if err == nil {
+				_, err = store.PutTx(ctx, write)
+			}
 			outcomes[i] = outcome{stream: stream, hash: write.TxHash, err: err}
 		}(i)
 	}
 	close(start)
-	wg.Wait()
+	testutil.WaitGroup(t, "the first writers", &wg)
 
 	acknowledged := 0
 	for i, o := range outcomes {
@@ -202,7 +182,7 @@ func TestPutTxConcurrentFirstWritesLoseNothing(t *testing.T) {
 			continue
 		}
 		acknowledged++
-		head, err := store.LoadStreamHead(ctx, o.stream)
+		head, _, err := store.LoadStreamHead(ctx, o.stream)
 		if err != nil {
 			t.Fatalf("LoadStreamHead: %v", err)
 		}
@@ -284,14 +264,14 @@ func TestPutTxGCDuringWriteKeepsObjects(t *testing.T) {
 	}
 	close(resume)
 
-	if err := <-writeDone; err != nil {
+	if err := testutil.Receive(t, "the write the hook parked", writeDone); err != nil {
 		t.Fatalf("PutTx returned error: %v", err)
 	}
-	if err := <-gcDone; err != nil {
+	if err := testutil.Receive(t, "the gc that waited for the write", gcDone); err != nil {
 		t.Fatalf("RunGC returned error: %v", err)
 	}
 	gitFsck(t, rt, repoDir, "--connectivity-only")
-	head, err := store.LoadStreamHead(ctx, stream)
+	head, _, err := store.LoadStreamHead(ctx, stream)
 	if err != nil || head != write.TxHash {
 		t.Fatalf("in-flight write not readable after gc: head=%q err=%v", head, err)
 	}
@@ -350,16 +330,19 @@ func TestPutTxGCStressNeverBreaksConnectivity(t *testing.T) {
 					Op: domain.TxOpPut, Snapshot: []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)),
 				}
 				stream := domain.StreamPath(domain.StreamLayoutSharded, tx.Collection, tx.DocID)
-				if _, err := store.PutTx(ctx, buildTxWrite(t, stream, tx)); err != nil &&
-					!errors.Is(err, domain.ErrHeadChanged) {
+				write, err := encodeTxWrite(stream, tx)
+				if err == nil {
+					_, err = store.PutTx(ctx, write)
+				}
+				if err != nil && !errors.Is(err, domain.ErrHeadChanged) {
 					errs <- err
 				}
 			}
 		}(w)
 	}
-	wg.Wait()
+	testutil.WaitGroup(t, "the writers beside the gc loop", &wg)
 	close(stop)
-	if err, ok := <-gcErr; ok && err != nil {
+	if err := testutil.Receive(t, "the end of the gc loop", gcErr); err != nil {
 		t.Fatalf("RunGC: %v", err)
 	}
 	close(errs)
@@ -426,9 +409,9 @@ func (b *barrierWriteStore) PutTx(ctx context.Context, write chain.TxWrite) (cha
 func newTestPatchService(repoPath string, write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.PatchService {
 	codecs := chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{},
-		Patcher: jsonpatch.Patcher{}, Hasher: hash.SHA256{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+		Patcher: jsonpatch.Patcher{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
 	}
-	return doc.NewPatchService(repoPath, doc.Ports{Read: read, Write: write}, codecs, domain.StreamLayoutSharded, mode, doc.Options{})
+	return doc.NewPatchService(repoPath, doc.PatchPorts{Read: read, Write: write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Decoder: codecs.Decoder, Patcher: codecs.Patcher, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, doc.Options{})
 }
 
 // newTestPutService returns the put use case bound to repoPath and wired
@@ -436,10 +419,9 @@ func newTestPatchService(repoPath string, write doc.WriteStore, read doc.ReadSto
 // newTestPatchService.
 func newTestPutService(repoPath string, write doc.WriteStore, mode domain.HistoryMode) *doc.PutService {
 	codecs := chain.Codecs{
-		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Hasher: hash.SHA256{},
-		Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+		Canonicalizer: canonicaljson.Canonicalizer{}, Encoder: txv3.Encoder{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
 	}
-	return doc.NewPutService(repoPath, doc.Ports{Write: write}, codecs, domain.StreamLayoutSharded, mode, doc.Options{})
+	return doc.NewPutService(repoPath, doc.PutPorts{Write: write, Canonicalizer: codecs.Canonicalizer, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode, doc.Options{})
 }
 
 // newTestDeleteService returns the delete use case bound to repoPath and
@@ -447,18 +429,17 @@ func newTestPutService(repoPath string, write doc.WriteStore, mode domain.Histor
 // concurrent use, like newTestPatchService.
 func newTestDeleteService(repoPath string, write doc.WriteStore, read doc.ReadStore, mode domain.HistoryMode) *doc.DeleteService {
 	codecs := chain.Codecs{
-		Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Hasher: hash.SHA256{},
-		Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
+		Encoder: txv3.Encoder{}, Decoder: txv3.Decoder{}, Clock: platform.RealClock{}, IDs: ident.NewULIDGenerator(),
 	}
-	return doc.NewDeleteService(repoPath, doc.Ports{Read: read, Write: write}, codecs, domain.StreamLayoutSharded, mode)
+	return doc.NewDeleteService(repoPath, doc.DeletePorts{Read: read, Write: write, Decoder: codecs.Decoder, Encoder: codecs.Encoder, Clock: codecs.Clock, IDs: codecs.IDs}, domain.StreamLayoutSharded, mode)
 }
 
 // newTestGetService returns the get use case bound to repoPath with the real
 // decoders over read, in the sharded layout. Its codecs keep no state, so it
 // is safe for concurrent use whenever read is (a Store is).
 func newTestGetService(repoPath string, read doc.ReadStore) *doc.GetService {
-	codecs := chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}}
-	return doc.NewGetService(repoPath, doc.Ports{Read: read}, codecs, domain.StreamLayoutSharded)
+	codecs := chain.Codecs{Decoder: txv3.Decoder{}, Patcher: jsonpatch.Patcher{}}
+	return doc.NewGetService(repoPath, doc.GetPorts{Read: read, Decoder: codecs.Decoder, Patcher: codecs.Patcher}, domain.StreamLayoutSharded)
 }
 
 // TestAmendConcurrentPatchesOneGetsHeadChanged reproduces the amend-mode lost
@@ -498,7 +479,7 @@ func TestAmendConcurrentPatchesOneGetsHeadChanged(t *testing.T) {
 					_, errs[i] = patcher.Patch(ctx, "users", "u1", []byte(patch))
 				}(i, patch)
 			}
-			wg.Wait()
+			testutil.WaitGroup(t, "the two patches", &wg)
 
 			winner := -1
 			for i, err := range errs {

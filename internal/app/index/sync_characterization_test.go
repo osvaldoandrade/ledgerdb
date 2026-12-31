@@ -11,6 +11,7 @@ import (
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 )
 
 // Characterization tests of the sync use case (service.go, types.go,
@@ -238,7 +239,7 @@ type charSource struct {
 	log      *charLog
 	failures *charFailures
 	list     func(sinceHash string) ([]string, error)
-	txs      map[string][]CommitTx
+	txs      map[string][]chain.TxBlob
 	state    func(call int, indexed State, fn StateBatchFunc) (StateTxsResult, error)
 
 	stateCalls int
@@ -252,7 +253,7 @@ func (s *charSource) ListCommitHashes(_ context.Context, sinceHash string) ([]st
 
 // CommitTxs logs the call, fails it when CommitTxs is scripted to, and
 // returns the commit's files, none for an unknown commit.
-func (s *charSource) CommitTxs(_ context.Context, commitHash string) ([]CommitTx, error) {
+func (s *charSource) CommitTxs(_ context.Context, commitHash string) ([]chain.TxBlob, error) {
 	s.log.add("source.CommitTxs %s", commitHash)
 	if err := s.failures.check("CommitTxs"); err != nil {
 		return nil, err
@@ -274,7 +275,7 @@ func charCommits(hashes ...string) func(string) ([]string, error) {
 	return func(string) ([]string, error) { return hashes, nil }
 }
 
-// charSpecs is an IndexSpecReader that serves the specs of each collection
+// charSpecs is an SpecReader that serves the specs of each collection
 // from a map and logs every call; err, when set, comes with them.
 type charSpecs struct {
 	log   *charLog
@@ -385,32 +386,19 @@ func charDelete(id string, ts int64, collection, docID string) domain.Transactio
 // map, which the service of the fixture shares.
 //
 // Time: O(n) | Space: O(n), where n is len(txs).
-func charBlobs(decoder mapDecoder, txs ...domain.Transaction) []CommitTx {
-	blobs := make([]CommitTx, 0, len(txs))
+func charBlobs(decoder mapDecoder, txs ...domain.Transaction) []chain.TxBlob {
+	blobs := make([]chain.TxBlob, 0, len(txs))
 	for _, tx := range txs {
 		raw := "blob:" + tx.TxID
 		decoder.txs[raw] = tx
-		blobs = append(blobs, CommitTx{Path: "tree/" + tx.TxID, Bytes: []byte(raw)})
+		blobs = append(blobs, chain.TxBlob{Path: "tree/" + tx.TxID, Bytes: []byte(raw)})
 	}
 	return blobs
 }
 
-// charClock is a chain.Clock that moves forward one millisecond on every
-// reading, from the Unix epoch, so a sync always lasts a positive time.
-//
-// Concurrency: not safe for concurrent use; a sync reads it from one
-// goroutine.
-type charClock struct{ readings int64 }
-
-// Now returns the next instant.
-func (c *charClock) Now() time.Time {
-	c.readings++
-	return time.Unix(0, c.readings*int64(time.Millisecond))
-}
-
 // charFixture is one sync service on logged fakes, for one test or sub-test.
 type charFixture struct {
-	clock    *charClock
+	clock    *fakes.TickClock
 	log      *charLog
 	store    *charStore
 	source   *charSource
@@ -425,15 +413,17 @@ type charFixture struct {
 // newCharFixture builds the fixture: every fake logs to one charLog, and
 // the service has every port, the clock and the observer, which reports a
 // negative duration through t, but no spec reader: a test that wants one,
-// or no observer, builds the service again with those options (build).
+// or no observer, builds the service again with those options (build). The
+// clock moves forward one millisecond on every reading, from the Unix epoch,
+// so a sync always lasts a positive time.
 func newCharFixture(t *testing.T) *charFixture {
 	t.Helper()
 	log := &charLog{}
 	f := &charFixture{
-		clock:    &charClock{},
+		clock:    &fakes.TickClock{Start: time.Unix(0, 0), Step: time.Millisecond},
 		log:      log,
 		store:    newCharStore(log),
-		source:   &charSource{log: log, txs: map[string][]CommitTx{}},
+		source:   &charSource{log: log, txs: map[string][]chain.TxBlob{}},
 		specs:    &charSpecs{log: log, specs: map[string][]domain.IndexSpec{}},
 		fetcher:  &charFetcher{log: log},
 		patcher:  &charPatcher{},
@@ -445,15 +435,12 @@ func newCharFixture(t *testing.T) *charFixture {
 }
 
 // build replaces f.service with a service on the fakes of the fixture,
-// every port, the codecs and the clock, and the optional ports of opts. It
-// stands for the mutators SetObserver and WithIndexSpecReader, which are
-// gone: the options of a service are given at construction, and the fakes,
-// which hold all the state, are shared by the old service and the new one.
+// every port, the codecs and the clock, and the optional ports of opts. A
+// test that changes the options builds again: the options of a service are
+// given at construction, and the fakes, which hold all the state, are
+// shared by the old service and the new one.
 func (f *charFixture) build(opts Options) {
-	f.service = NewSyncService(
-		Ports{Fetcher: f.fetcher, Commits: f.source, Store: f.store},
-		chain.Codecs{Canonicalizer: charCanon{}, Decoder: f.decoder, Patcher: f.patcher, Hasher: testHasher{}, Clock: f.clock},
-		opts)
+	f.service = NewSyncService(Ports{Fetcher: f.fetcher, Commits: f.source, Store: f.store, Canonicalizer: charCanon{}, Decoder: f.decoder, Patcher: f.patcher, Clock: f.clock}, opts)
 }
 
 // commit adds a commit holding txs to the history the source serves.
@@ -674,14 +661,14 @@ func TestCharSyncStoresOneRecordPerOperation(t *testing.T) {
 		patched []string
 	}
 	steps := []step{
-		{1, "u1", DocRecord{DocID: "u1", Payload: []byte(`canon({"a":1})`), TxHash: "hash:blob:tx1", TxID: "tx1", Op: "put", SchemaVersion: "sha256:0123456789abcdef", UpdatedAt: 100}, nil},
-		{2, "u1", DocRecord{DocID: "u1", Payload: []byte(`canon(patched(canon({"a":1}),[p1]))`), TxHash: "hash:blob:tx2", TxID: "tx2", Op: "patch", UpdatedAt: 200},
+		{1, "u1", DocRecord{DocID: "u1", Payload: []byte(`canon({"a":1})`), TxHash: hashOf("blob:tx1"), TxID: "tx1", Op: "put", SchemaVersion: "sha256:0123456789abcdef", UpdatedAt: 100}, nil},
+		{2, "u1", DocRecord{DocID: "u1", Payload: []byte(`canon(patched(canon({"a":1}),[p1]))`), TxHash: hashOf("blob:tx2"), TxID: "tx2", Op: "patch", UpdatedAt: 200},
 			[]string{`canon({"a":1}) + [p1]`}},
-		{3, "u1", DocRecord{DocID: "u1", Payload: []byte(`canon(patched(canon(patched(canon({"a":1}),[p1])),[p2]))`), TxHash: "hash:blob:tx3", TxID: "tx3", Op: "merge", UpdatedAt: 300},
+		{3, "u1", DocRecord{DocID: "u1", Payload: []byte(`canon(patched(canon(patched(canon({"a":1}),[p1])),[p2]))`), TxHash: hashOf("blob:tx3"), TxID: "tx3", Op: "merge", UpdatedAt: 300},
 			[]string{`canon({"a":1}) + [p1]`, `canon(patched(canon({"a":1}),[p1])) + [p2]`}},
-		{4, "u2", DocRecord{DocID: "u2", Payload: []byte(`canon({"b":2})`), TxHash: "hash:blob:tx4", TxID: "tx4", Op: "merge", SchemaVersion: "v2", UpdatedAt: 400}, nil},
+		{4, "u2", DocRecord{DocID: "u2", Payload: []byte(`canon({"b":2})`), TxHash: hashOf("blob:tx4"), TxID: "tx4", Op: "merge", SchemaVersion: "v2", UpdatedAt: 400}, nil},
 		// A delete of a document the index never held still writes its row.
-		{5, "u3", DocRecord{DocID: "u3", TxHash: "hash:blob:tx5", TxID: "tx5", Op: "delete", UpdatedAt: 500, Deleted: true}, nil},
+		{5, "u3", DocRecord{DocID: "u3", TxHash: hashOf("blob:tx5"), TxID: "tx5", Op: "delete", UpdatedAt: 500, Deleted: true}, nil},
 	}
 	all := []string{"c1", "c2", "c3", "c4", "c5"}
 	for _, s := range steps {
@@ -729,13 +716,11 @@ func TestCharSyncTxErrors(t *testing.T) {
 		{name: "merge patch of a missing document", tx: mergePatch, want: ErrMissingDocument, reason: "missing_document", rollbacks: 1},
 		{name: "patch without a patcher", before: []domain.Transaction{seed}, tx: patch, want: ErrPatchUnsupported, reason: "patch_unsupported", rollbacks: 1,
 			arrange: func(f *charFixture) {
-				f.service = NewSyncService(Ports{Commits: f.source, Store: f.store},
-					chain.Codecs{Canonicalizer: charCanon{}, Decoder: f.decoder, Hasher: testHasher{}, Clock: f.clock}, Options{Observer: f.observer})
+				f.service = NewSyncService(Ports{Commits: f.source, Store: f.store, Canonicalizer: charCanon{}, Decoder: f.decoder, Clock: f.clock}, Options{Observer: f.observer})
 			}},
 		{name: "merge patch without a patcher", before: []domain.Transaction{seed}, tx: mergePatch, want: ErrPatchUnsupported, reason: "patch_unsupported", rollbacks: 1,
 			arrange: func(f *charFixture) {
-				f.service = NewSyncService(Ports{Commits: f.source, Store: f.store},
-					chain.Codecs{Canonicalizer: charCanon{}, Decoder: f.decoder, Hasher: testHasher{}, Clock: f.clock}, Options{Observer: f.observer})
+				f.service = NewSyncService(Ports{Commits: f.source, Store: f.store, Canonicalizer: charCanon{}, Decoder: f.decoder, Clock: f.clock}, Options{Observer: f.observer})
 			}},
 		{name: "patcher failure", before: []domain.Transaction{seed}, tx: patch, want: boom, reason: "other", rollbacks: 1,
 			arrange: func(f *charFixture) { f.patcher.err = boom }},
@@ -743,8 +728,7 @@ func TestCharSyncTxErrors(t *testing.T) {
 			arrange: func(f *charFixture) { f.patcher.err = boom }},
 		{name: "canonicalizer failure", tx: charPut("tx1", 3, "users", "u9", `{`), want: boom, reason: "other", rollbacks: 1,
 			arrange: func(f *charFixture) {
-				f.service = NewSyncService(Ports{Commits: f.source, Store: f.store},
-					chain.Codecs{Canonicalizer: charCanon{err: boom}, Decoder: f.decoder, Patcher: f.patcher, Hasher: testHasher{}, Clock: f.clock}, Options{Observer: f.observer})
+				f.service = NewSyncService(Ports{Commits: f.source, Store: f.store, Canonicalizer: charCanon{err: boom}, Decoder: f.decoder, Patcher: f.patcher, Clock: f.clock}, Options{Observer: f.observer})
 			}},
 		{name: "tx without id", tx: domain.Transaction{Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}, want: domain.ErrTxIDRequired, reason: "other", rollbacks: 1},
 		{name: "tx with an unknown operation", tx: domain.Transaction{TxID: "tx1", Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOp(9), Snapshot: []byte(`{}`)}, want: domain.ErrInvalidOp, reason: "other", rollbacks: 1},
@@ -796,7 +780,7 @@ func TestCharSyncTxErrors(t *testing.T) {
 // already open and is rolled back; in state mode the batch is decoded before
 // a transaction is opened, so the store is not touched at all.
 func TestCharSyncUndecodableTxFailsBeforeTheStoreIsWritten(t *testing.T) {
-	garbage := []CommitTx{{Path: "tree/garbage", Bytes: []byte("garbage")}}
+	garbage := []chain.TxBlob{{Path: "tree/garbage", Bytes: []byte("garbage")}}
 
 	history := newCharFixture(t)
 	history.source.list = charCommits("c1")
@@ -995,26 +979,23 @@ func TestCharSyncStatePortErrors(t *testing.T) {
 // before the fetch and before any port is called. The fetcher and the
 // patcher are optional and have errors of their own; the clock is optional
 // too (without one the observer gets syncs of 0 seconds, and these services
-// have an observer). Each service is built from its ports and codecs with
-// an observer of its own, which the options give at construction.
+// have an observer). Each service is built from its ports with an observer
+// of its own, which the options give at construction. The hash of a
+// transaction is no port (domain.TxHash), so no service can lack it.
 func TestCharSyncMissingDependencies(t *testing.T) {
 	log := &charLog{}
 	source := &charSource{log: log, list: charCommits()}
 	store := newCharStore(log)
 	fetcher := &charFetcher{log: log}
 	decoder := mapDecoder{}
-	for name, deps := range map[string]struct {
-		ports  Ports
-		codecs chain.Codecs
-	}{
-		"no source":        {Ports{Fetcher: fetcher, Store: store}, chain.Codecs{Canonicalizer: charCanon{}, Decoder: decoder, Hasher: testHasher{}}},
-		"no store":         {Ports{Fetcher: fetcher, Commits: source}, chain.Codecs{Canonicalizer: charCanon{}, Decoder: decoder, Hasher: testHasher{}}},
-		"no canonicalizer": {Ports{Fetcher: fetcher, Commits: source, Store: store}, chain.Codecs{Decoder: decoder, Hasher: testHasher{}}},
-		"no decoder":       {Ports{Fetcher: fetcher, Commits: source, Store: store}, chain.Codecs{Canonicalizer: charCanon{}, Hasher: testHasher{}}},
-		"no hasher":        {Ports{Fetcher: fetcher, Commits: source, Store: store}, chain.Codecs{Canonicalizer: charCanon{}, Decoder: decoder}},
+	for name, ports := range map[string]Ports{
+		"no source":        {Fetcher: fetcher, Store: store, Canonicalizer: charCanon{}, Decoder: decoder},
+		"no store":         {Fetcher: fetcher, Commits: source, Canonicalizer: charCanon{}, Decoder: decoder},
+		"no canonicalizer": {Fetcher: fetcher, Commits: source, Store: store, Decoder: decoder},
+		"no decoder":       {Fetcher: fetcher, Commits: source, Store: store, Canonicalizer: charCanon{}},
 	} {
 		observer := &recordingObserver{}
-		service := NewSyncService(deps.ports, deps.codecs, Options{Observer: observer})
+		service := NewSyncService(ports, Options{Observer: observer})
 		result, err := service.Sync(context.Background(), SyncOptions{Fetch: true})
 		if err == nil || err.Error() != "missing dependencies" || result != (SyncResult{}) {
 			t.Errorf("%s: Sync = %+v, %v", name, result, err)
@@ -1028,7 +1009,7 @@ func TestCharSyncMissingDependencies(t *testing.T) {
 	}
 
 	// Without a fetcher, a patcher and a clock an ordinary sync works.
-	bare := NewSyncService(Ports{Commits: source, Store: store}, chain.Codecs{Canonicalizer: charCanon{}, Decoder: decoder, Hasher: testHasher{}}, Options{})
+	bare := NewSyncService(Ports{Commits: source, Store: store, Canonicalizer: charCanon{}, Decoder: decoder}, Options{})
 	if _, err := bare.Sync(context.Background(), SyncOptions{}); err != nil {
 		t.Fatalf("sync without the optional ports: %v", err)
 	}
@@ -1365,7 +1346,7 @@ func TestCharSyncStateBatchRules(t *testing.T) {
 			f := newCharFixture(t)
 			f.build(Options{})
 			f.store.state = indexed
-			var txs []CommitTx
+			var txs []chain.TxBlob
 			if tc.withTx {
 				txs = charBlobs(f.decoder, charPut("tx1", 1, "users", "u1", `{}`))
 			}
@@ -1597,8 +1578,7 @@ func TestCharSyncObserverProtocol(t *testing.T) {
 	charEqualLog(t, fetch.log.entries, []string{"fetcher.Fetch", "observer.OnSyncDuration", `observer.OnSyncError "" "other"`})
 
 	noFetcher := newCharFixture(t)
-	noFetcher.service = NewSyncService(Ports{Commits: noFetcher.source, Store: noFetcher.store},
-		chain.Codecs{Canonicalizer: charCanon{}, Decoder: noFetcher.decoder, Hasher: testHasher{}, Clock: noFetcher.clock}, Options{Observer: noFetcher.observer})
+	noFetcher.service = NewSyncService(Ports{Commits: noFetcher.source, Store: noFetcher.store, Canonicalizer: charCanon{}, Decoder: noFetcher.decoder, Clock: noFetcher.clock}, Options{Observer: noFetcher.observer})
 	if _, err := noFetcher.service.Sync(context.Background(), SyncOptions{Fetch: true}); err != ErrFetchUnavailable {
 		t.Fatalf("Sync = %v", err)
 	}

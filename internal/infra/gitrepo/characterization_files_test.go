@@ -16,15 +16,14 @@ import (
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	integrityapp "github.com/osvaldoandrade/ledgerdb/internal/app/integrity"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	truncateapp "github.com/osvaldoandrade/ledgerdb/internal/app/truncate"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/objstore"
-	"github.com/osvaldoandrade/ledgerdb/internal/infra/hash"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/jsonpatch"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/txv3"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/gittest"
 )
 
 // charSameRecord compares two maintenance records; times must be the same
@@ -122,7 +121,7 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 `
 	// A bare repository is its own git directory; a checkout keeps the
 	// record in .git, next to the refs.
-	bare, checkout := newBareRepo(t), t.TempDir()
+	bare, checkout := gittest.NewBareRepo(t), t.TempDir()
 	if _, err := git.PlainInit(checkout, false); err != nil {
 		t.Fatalf("init checkout: %v", err)
 	}
@@ -150,7 +149,7 @@ func TestCharacterizationMaintenanceRecordBytes(t *testing.T) {
 		// The record is the one file that was added.
 		want := append(append([]string{}, before...), "ledgerdb-maintenance.json")
 		sort.Strings(want)
-		charEqualStrings(t, "git directory after WriteRecord", charListing(t, where.gitDir), want)
+		gittest.EqualStrings(t, "git directory after WriteRecord", charListing(t, where.gitDir), want)
 		if runtime.GOOS != "windows" {
 			if got, want := charFileMode(t, where.gitDir, "ledgerdb-maintenance.json"), charModeOf(t, 0o600); got != want {
 				t.Fatalf("ledgerdb-maintenance.json has mode %v, want %v", got, want)
@@ -199,7 +198,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 	_, repo := charRepoWithDocs(t, rt, "a", "b", "c")
 
 	// A clock that advances a quarter of a second each time it is read.
-	clock := &charTickingClock{step: 250 * time.Millisecond}
+	clock := charTickingClock(250 * time.Millisecond)
 	service := maintenanceapp.NewRunService(repo, maintenanceapp.RunPorts{Repo: rt.NewMaintainer(repo), Clock: clock})
 	result, err := service.Run(ctx, maintenanceapp.RunOptions{Fsck: true})
 	if err != nil {
@@ -210,7 +209,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 	first := time.Unix(1_700_000_000, 0).Add(250 * time.Millisecond)
 	elapsed := result.FinishedAt.Sub(first)
 	if !result.StartedAt.Equal(first) || elapsed <= 0 || elapsed%(250*time.Millisecond) != 0 ||
-		elapsed > time.Duration(clock.calls)*250*time.Millisecond {
+		elapsed > time.Duration(clock.Readings())*250*time.Millisecond {
 		t.Fatalf("the run started at %v and finished at %v; want readings of its clock, the first being %v",
 			result.StartedAt, result.FinishedAt, first)
 	}
@@ -227,7 +226,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 		sort.Strings(names)
 		return names
 	}
-	charEqualStrings(t, "keys of the record of a successful run with fsck", keys(record), []string{
+	gittest.EqualStrings(t, "keys of the record of a successful run with fsck", keys(record), []string{
 		"after", "before", "duration_ms", "finished_at", "fsck", "last_success_at", "started_at", "status", "strategy", "version",
 	})
 	// Times are written in UTC with the digits they have; the duration is the
@@ -268,7 +267,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 			}
 			names = names[:len(names)-1]
 		}
-		charEqualStrings(t, "keys of record."+side, names, []string{"idx_bytes", "loose_bytes", "loose_objects", "pack_bytes", "packs"})
+		gittest.EqualStrings(t, "keys of record."+side, names, []string{"idx_bytes", "loose_bytes", "loose_objects", "pack_bytes", "packs"})
 		counts[side] = map[string]int64{}
 		for name, value := range raw {
 			var n int64
@@ -313,7 +312,7 @@ func TestCharacterizationMaintenanceRunWritesRecord(t *testing.T) {
 func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	bare, checkout := newBareRepo(t), t.TempDir()
+	bare, checkout := gittest.NewBareRepo(t), t.TempDir()
 	if _, err := git.PlainInit(checkout, false); err != nil {
 		t.Fatalf("init checkout: %v", err)
 	}
@@ -358,7 +357,7 @@ func TestCharacterizationLockFilesNamesAndLocation(t *testing.T) {
 
 		want := append(append([]string{}, before...), "ledgerdb.lock", "ledgerdb-compact.lock")
 		sort.Strings(want)
-		charEqualStrings(t, "git directory after locking and unlocking", charListing(t, where.gitDir), want)
+		gittest.EqualStrings(t, "git directory after locking and unlocking", charListing(t, where.gitDir), want)
 		for _, name := range []string{"ledgerdb.lock", "ledgerdb-compact.lock"} {
 			if got := charReadFile(t, where.gitDir, name); got != "" {
 				t.Fatalf("%s holds %q, want an empty file", name, got)
@@ -424,7 +423,7 @@ func TestCharacterizationCheckoutKeepsGitFilesInDotGit(t *testing.T) {
 	want := append(append([]string{}, before...),
 		"ledgerdb.lock", "logs/", "logs/refs/", "logs/refs/heads/", "logs/refs/heads/main", "refs/heads/main")
 	sort.Strings(want)
-	charEqualStrings(t, ".git after a write", charListing(t, gitDir), want)
+	gittest.EqualStrings(t, ".git after a write", charListing(t, gitDir), want)
 	if packs := charPacks(t, gitDir); len(packs) != 1 {
 		t.Fatalf(".git/objects/pack holds %d packs after one write", len(packs))
 	}
@@ -434,7 +433,7 @@ func TestCharacterizationCheckoutKeepsGitFilesInDotGit(t *testing.T) {
 			outside = append(outside, name)
 		}
 	}
-	charEqualStrings(t, "checkout outside .git", outside, []string{
+	gittest.EqualStrings(t, "checkout outside .git", outside, []string{
 		"collections/", "collections/users/", "collections/users/schema.json", "db.yaml",
 	})
 
@@ -480,7 +479,7 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 	ctx := context.Background()
 	store, repo := charRepoWithDocs(t, testRuntime, "a", "b")
 	main := charReadMain(t, repo).hash.String()
-	verify := integrityapp.NewVerifyService(repo, store, chain.Codecs{Decoder: txv3.Decoder{}, Hasher: hash.SHA256{}, Patcher: jsonpatch.Patcher{}})
+	verify := integrityapp.NewVerifyService(repo, store, txv3.Decoder{}, jsonpatch.Patcher{})
 
 	for _, run := range []struct {
 		deep bool
@@ -515,7 +514,7 @@ func TestCharacterizationVerifiedRefsOnDisk(t *testing.T) {
 			t.Fatalf("reflog of %s after a second verification = %+v", run.ref, moves)
 		}
 	}
-	charEqualStrings(t, "refs after both verifications", charRefs(t, repo), []string{
+	gittest.EqualStrings(t, "refs after both verifications", charRefs(t, repo), []string{
 		"HEAD -> refs/heads/main",
 		"refs/heads/main " + main,
 		"refs/ledgerdb/verified " + main,
@@ -610,7 +609,7 @@ func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
 		t.Fatalf("plan commit %q", execution.PlanCommit)
 	}
 
-	charEqualStrings(t, "refs after truncate", charRefs(t, repo), []string{
+	gittest.EqualStrings(t, "refs after truncate", charRefs(t, repo), []string{
 		"HEAD -> refs/heads/main",
 		execution.BackupBranch + " " + main.hash.String(),
 		execution.NewBranch + " " + execution.PlanCommit,
@@ -637,7 +636,7 @@ func TestCharacterizationTruncateBranchesOnDisk(t *testing.T) {
 		"refs/heads/"+backupName, "refs/heads/"+truncatedName,
 		"objects/"+id[:2]+"/", "objects/"+id[:2]+"/"+id[2:])
 	sort.Strings(want)
-	charEqualStrings(t, "repository directory after truncate", charListing(t, repo), want)
+	gittest.EqualStrings(t, "repository directory after truncate", charListing(t, repo), want)
 
 	opened, err := git.PlainOpen(repo)
 	if err != nil {
@@ -685,7 +684,7 @@ func TestCharacterizationTruncateWithoutGit(t *testing.T) {
 	if execution.PlanCommit != "" || !charTruncateBranches.MatchString(execution.BackupBranch) || !charTruncateBranches.MatchString(execution.NewBranch) {
 		t.Fatalf("execution without git = %+v; want two branches and no plan commit", execution)
 	}
-	charEqualStrings(t, "refs after truncate without git", charRefs(t, repo), []string{
+	gittest.EqualStrings(t, "refs after truncate without git", charRefs(t, repo), []string{
 		"HEAD -> refs/heads/main",
 		execution.BackupBranch + " " + main,
 		execution.NewBranch + " " + main,

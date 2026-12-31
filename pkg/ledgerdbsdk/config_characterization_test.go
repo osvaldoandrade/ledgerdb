@@ -39,10 +39,10 @@ type charWriteOptions struct {
 // reads is gone, naming what to read instead.
 func charStoreOptions(t *testing.T, client *Client) charWriteOptions {
 	t.Helper()
-	if client.repo.Store == nil {
+	if client.store == nil {
 		t.Fatal("the client has no git store")
 	}
-	options := reflect.ValueOf(client.repo.Store).Elem().FieldByName("options")
+	options := reflect.ValueOf(client.store).Elem().FieldByName("options")
 	if !options.IsValid() {
 		t.Fatal("gitrepo.Store no longer has an options field: read the store options of the client another way")
 	}
@@ -510,9 +510,9 @@ func TestNewWithAnUnusableManifest(t *testing.T) {
 // exist" (go-git's ErrRepositoryNotExists) for documents, sync, fetch, push
 // and index sync, and "... is not a git repository" for Doctor and Maintain.
 //
-// Callers see these texts. Errors are classified by the layer that owns them
-// (docs/refactor/PLAN.md, section 4), so an adapter error may come to match
-// a domain error too: the text and the errors.Is identity must stay.
+// Callers see these texts. Errors are classified by the layer that owns
+// them, so an adapter error may come to match a domain error too: the text
+// and the errors.Is identity must stay.
 func TestClientOnAPathThatIsNotARepository(t *testing.T) {
 	ctx := context.Background()
 	missing := filepath.Join(t.TempDir(), "nothing")

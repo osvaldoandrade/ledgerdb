@@ -1,86 +1,88 @@
-// Package cli is the driving adapter of LedgerDB: the ledgerdb command line,
-// built on cobra. It turns the arguments of an invocation into calls of the
-// use cases of internal/app, and their results into the text or JSON a
-// command prints and the exit code it ends with.
-//
-// An invocation (Execute) builds a fresh command tree on the Deps it is
-// given, from the table of commands of newRootCmd. The pre-run of the root
-// configures logging, resolves --repo once into the Config of the tree and
-// loads the manifest of that repository into it; the command asks Deps for
-// its use case, bound to that repository and configured with that Config,
-// runs it and writes its output: text, styled on a terminal (renderer), or
-// JSON with --json. An error is classified by NormalizeError into an exit
-// code and a kind, and written to stderr as a line of text or a JSON object.
-//
-// Two commands run other commands in their own process: serve answers
-// requests sent as JSON Lines on stdin, and repl runs one line of commands at
-// a time. Each request or line is an invocation of its own (runInvocation):
-// a fresh command tree on the Deps of the process, so all of them share its
-// repository handles, compaction and schema cache, and every root flag the
-// process was started with applies to each of them unless it sets its own.
-//
-// Layering: the package names no driven adapter. It imports the domain, the
-// use cases, buildinfo, cobra and pflag; the composition root, internal/wire,
-// implements Deps, and pkg/ledgerdb hands it to Execute. internal/archtest
-// enforces the rule.
-//
-// Errors: what a caller sees is pinned by the characterization tests and the
-// CLI reference: the exit codes (ExitInternal, ExitInvalid, ExitNotFound,
-// ExitConflict), the kinds, and the texts and JSON of every error.
-//
-// Concurrency: one Execute at a time per process: the invocation it runs
-// installs the default logger of the process, once (RootOptions.configure).
-// The invocations a command runs inside it (the requests of serve, the lines
-// of a REPL) get their logger and their streams explicitly, and touch
-// neither the default logger nor the standard streams of the process. A
-// command tree belongs to the goroutine that runs it, and so does every
-// function that takes one of its commands or its RootOptions; a function
-// that takes neither shares no state, unless its comment says what it
-// shares.
 package cli
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
-	"strings"
+	"runtime/debug"
 
 	"github.com/spf13/cobra"
 )
 
-// Execute runs one CLI invocation with the arguments and the standard
-// streams of the process on deps, and returns the exit code the process ends
-// with. Errors are rendered as the CLI renders them (exitCodeFor).
+// Execute runs one CLI invocation with the arguments, the standard streams
+// and the environment of the process on deps, and returns the exit code the
+// process ends with. Errors are rendered as the CLI renders them
+// (exitCodeFor).
 //
 // Requires: deps implements every family (pkg/ledgerdb passes those of
 // internal/wire); the caller owns what deps holds and closes it afterwards.
 // Guarantees: the logger of the invocation becomes the default logger of
-// the process (invocation.Process).
+// the process (invocation.Process). A command that panics on the goroutine
+// of the invocation ends as the fault of LedgerDB it is: the panic is
+// logged as an error with its stack, through the default logger of
+// log/slog (the logger of the invocation, once its pre-run installed it),
+// and reported as an internal error (exit 1), as JSON when the arguments
+// ask for it (writePanic). Before, the runtime printed the panic and ended
+// the process with 2, the exit code of a mistake of the caller.
 // Concurrency: one invocation at a time per process (see the package
 // comment).
-// Why the context of the invocation never ends on SIGINT or SIGTERM: to be
-// told of a signal, a Go process starts the runtime's signal thread and a
-// goroutine, which every invocation would pay at start-up (about 1.5% of
-// the instructions of `ledgerdb version`, and 0.3 MiB of its memory),
-// whether or not a signal ever comes. A signal therefore ends a one-shot
-// command as the operating system ends it, and what the command was writing
-// is left as a crash leaves it, which every write is built to survive;
-// serve and index watch, which outlive many operations, handle their own.
+// Why the context of the invocation never ends on SIGINT or SIGTERM here:
+// to be told of a signal, a Go process starts the runtime's signal thread
+// and a goroutine, which every invocation would pay at start-up (about 2%
+// of the instructions of `ledgerdb version`, and 0.3 MiB of its memory),
+// whether or not a signal ever comes. serve and index watch ask for the
+// signals themselves, for the time they run (untilSignal); any other
+// command a signal ends as the operating system ends it, and what the
+// command was writing is left as a crash leaves it, which every write is
+// built to survive.
+// Why the panic of a command is recovered here and not in runInvocation: a
+// request of serve is recovered by serve, which logs it under its own
+// message and goes on (server.invoke), and the tests of the commands rely
+// on a panic that reaches them.
 //
 // Time: see runInvocation.
-func Execute(deps Deps) int {
-	return runInvocation(context.Background(), invocation{Args: os.Args[1:], Deps: deps, Process: true}).Code
+func Execute(deps Deps) (code int) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			slog.Error("command panicked", "panic", recovered, "stack", string(debug.Stack()))
+			code = writePanic(os.Stderr, recovered, os.Args[1:], os.Getenv)
+		}
+	}()
+	return runInvocation(context.Background(), invocation{Args: os.Args[1:], Env: os.Getenv, Deps: deps, Process: true}).Code
+}
+
+// writePanic reports recovered, the value of a panic of the command args
+// ran, on stderr, as the internal error "internal error: <value>": as JSON
+// when args ask for it (argsRequestJSON), else as text, coloured as env
+// allows. It returns the exit code of the invocation, ExitInternal.
+//
+// Time: O(a + m) | Space: O(m), where a is len(args) and m the length of the
+// value as text.
+func writePanic(stderr io.Writer, recovered any, args []string, env func(string) string) int {
+	exitErr := ExitError{Code: ExitInternal, Kind: KindInternal, Err: fmt.Errorf("internal error: %v", recovered)}
+	_ = writeCLIError(stderr, exitErr, argsRequestJSON(args), env)
+	return ExitInternal
 }
 
 // invocation is one in-process CLI run: its arguments, its streams (nil keeps
-// cobra's defaults, the process stdin, stdout and stderr), and the
-// dependencies of its commands.
+// cobra's defaults, the process stdin, stdout and stderr), its environment,
+// and the dependencies of its commands.
 type invocation struct {
 	Args   []string
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+	// Env reads a variable of the environment of the invocation, "" for one
+	// that is not set: os.Getenv for the invocation of a process (Execute),
+	// which a request of serve and a line of the REPL inherit from the
+	// invocation that runs them. The defaults of the global flags
+	// (LEDGERDB_*) and the colour of the output (NO_COLOR, TERM) are read
+	// through it, and nothing of the CLI reads the environment of the
+	// process past it. Never nil.
+	Env func(string) string
 	// Prepare may adjust the fresh command tree before it runs args; serve
 	// uses it to refuse the commands that cannot run inside the resident
 	// process.
@@ -90,30 +92,29 @@ type invocation struct {
 	// repository handles, compaction and the schema cache.
 	Deps Deps
 	// Process marks the invocation a process was started for (Execute): its
-	// logger becomes the default logger of the process. The invocations a
-	// command runs (a request of serve, a line of the REPL) leave it false
-	// and never replace that default.
+	// logger becomes the logger of the process (Deps.Log) and the default
+	// logger of log/slog. The invocations a command runs (a request of
+	// serve, a line of the REPL) leave it false and never replace either.
 	Process bool
-	// Marks are the annotations the commands of the tree get that serve
-	// treats apart; serve gives its requests its own, and every other
-	// invocation has none (see serveMarks).
-	Marks serveMarks
 }
 
 // invocationResult describes how an invocation ended: its exit code and,
 // for serve, which decides from them whether the sidecar may be behind, the
-// command that ran and its repository.
+// command that ran and the options of its tree.
 type invocationResult struct {
 	Code int // the exit code of the invocation
-	// Command is the path of the command that ran without the root name
-	// ("doc put"); empty when no subcommand was resolved.
-	Command string
-	// RepoFlag is the effective --repo value, as given (the last one), not
-	// resolved: serve compares it with its own repository (sameDir).
-	RepoFlag string
-	// Mutating reports that the command that ran is marked as one that
-	// changes what an index reads (roleMutating).
-	Mutating bool
+	// Cmd is the command that ran: the one cobra resolved the arguments to,
+	// the root itself when it resolved no subcommand. serve reads from it
+	// whether the command changes what an index reads (serveRoleOf). Its
+	// path is put together only by who asks for it: an invocation of a
+	// process, which nobody asks, pays nothing for it.
+	Cmd *cobra.Command
+	// Options are the options of the tree that ran, as its pre-run and its
+	// command left them. serve reads the --repo of the request from them, as
+	// given (RepoFlag, the last one, which it compares with its own
+	// repository: sameDir), and the format of that repository when the
+	// pre-run loaded its manifest (RootOptions.manifest).
+	Options *RootOptions
 }
 
 // runInvocation runs inv on a fresh command tree built on inv.Deps, renders
@@ -128,7 +129,7 @@ type invocationResult struct {
 // Time: O(c + a) | Space: O(c + a), plus what the command does, where c is
 // the size of the command tree and a that of the arguments.
 func runInvocation(ctx context.Context, inv invocation) invocationResult {
-	root := newTree(inv.Deps, inv.Process, inv.Marks)
+	root, opts := commandTree(inv.Deps, inv.Env, inv.Process)
 	root.SetIn(inv.Stdin)
 	root.SetOut(inv.Stdout)
 	root.SetErr(inv.Stderr)
@@ -146,23 +147,15 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 	if err != nil && refusedByCobra(cmd, err) {
 		err = usageError{err: err}
 	}
-	result := invocationResult{
-		Code: exitCodeFor(root, cmd, args, err),
-		// newTree defines --repo, so the flag is always there.
-		RepoFlag: root.PersistentFlags().Lookup("repo").Value.String(),
-		Mutating: cmd.Annotations[serveAnnotation] == serveRoles[roleMutating],
-	}
-	if cmd != root {
-		result.Command = strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
-	}
-	return result
+	return invocationResult{Code: exitCodeFor(root, cmd, args, err, inv.Env), Cmd: cmd, Options: opts}
 }
 
 // exitCodeFor renders err, the error cobra returned for cmd, like the CLI
-// does, on the stderr of root, and returns the exit code: 0 for no error,
-// the code of an exitStatusError without printing anything, else the code of
-// NormalizeError, with the error written as JSON when --json was asked for,
-// even when cobra stopped before it parsed the flag.
+// does, on the stderr of root, coloured as env allows (colorEnabled), and
+// returns the exit code: 0 for no error, the code of an exitStatusError
+// without printing anything, else the code of NormalizeError, with the
+// error written as JSON when --json was asked for, even when cobra stopped
+// before it parsed the flag.
 //
 // Requires: cmd is the command cobra returned, never nil: root itself when
 // no subcommand was resolved. cobra answers a help request with the help and
@@ -170,7 +163,7 @@ func runInvocation(ctx context.Context, inv invocation) invocationResult {
 //
 // Time: O(a) | Space: O(1), plus NormalizeError and writeCLIError, where a
 // is len(args).
-func exitCodeFor(root, cmd *cobra.Command, args []string, err error) int {
+func exitCodeFor(root, cmd *cobra.Command, args []string, err error, env func(string) string) int {
 	if err == nil {
 		return 0
 	}
@@ -185,7 +178,7 @@ func exitCodeFor(root, cmd *cobra.Command, args []string, err error) int {
 		asJSON = argsRequestJSON(args)
 	}
 	exitErr := NormalizeError(err)
-	_ = writeCLIError(root.ErrOrStderr(), exitErr, asJSON)
+	_ = writeCLIError(root.ErrOrStderr(), exitErr, asJSON, env)
 	return exitErr.Code
 }
 

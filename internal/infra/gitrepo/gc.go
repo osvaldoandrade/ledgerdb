@@ -56,16 +56,25 @@ func (rt *Runtime) checkPruneExpiry(ctx context.Context, prune string) error {
 //
 // Requires: prune, once trimmed, is blank or an expiry git reads; it is
 // checked before anything else (checkPruneExpiry).
-// Errors: ctx.Err() itself; checkPruneExpiry's (domain.ErrInvalidPrune);
-// requireRepository's, before any lock file is created; LockRepoExclusive's,
-// domain.ErrRepoBusy itself among them; the handle cache's;
-// gitexec.Program.RunIn's "git gc: <cause>: <stderr>", or "git gc:
-// <ctx.Err()>" when ctx ended while git ran.
+// Guarantees: git gc inherits the descriptor of the repository lock
+// (gitexec.Call.Lock), so that the lock is held for as long as git, or a
+// process it started, runs, also when this process is killed meanwhile:
+// writers stay out until the gc is over, not until ledgerdb is gone. On
+// Windows nothing is inherited, and the lock ends with this process.
+// Errors: ctx.Err() itself, also while it waits for the handle;
+// checkPruneExpiry's (domain.ErrInvalidPrune);
+// requireRepository's, before any lock file is created;
+// objstore.LockRepoExclusive's, domain.ErrRepoBusy itself among them; the
+// handle cache's; gitexec.Program.RunIn's, which wrap the error of running
+// git, or ctx.Err() when ctx ended while git ran.
 // Concurrency: while git gc runs, blocks every LedgerDB writer of the
-// repository, in every process, and every operation of the runtime on it.
+// repository, in every process. The operations of the runtime that only
+// read go on beside it, as those of another process do (closeForGit); on
+// Windows they wait, for the handle is kept while git runs.
 //
 // Time: O(o) | Space: O(o), in git, where o is the number of objects it
-// repacks; plus the wait for the lock.
+// repacks; plus the wait for the lock and the cost of taking the handle
+// (see take).
 func (s *Store) RunGC(ctx context.Context, prune string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -85,20 +94,18 @@ func (s *Store) RunGC(ctx context.Context, prune string) error {
 	}
 	defer func() { _ = lock.Unlock() }()
 
-	// Hold the cached handle (file lock first, like writers) so in-process
-	// readers wait for gc, and close its pack descriptors so gc can delete
-	// replaced packs on Windows.
-	repo, release, err := s.rt.acquireRepo(s.repoPath)
+	// The file lock first, like writers, then the handle, whose pack files
+	// are closed so that gc can delete the packs it replaces on Windows.
+	resume, err := s.rt.closeForGit(ctx, s.repoPath)
 	if err != nil {
 		return err
 	}
-	defer release()
-	closePackDescriptors(repo)
+	defer resume()
 
 	args := []string{"gc", "--quiet"}
 	if prune != "" {
 		args = append(args, "--prune="+prune)
 	}
-	_, err = s.rt.git.RunIn(ctx, s.repoPath, gitexec.Call{Label: "git gc"}, args...)
+	_, err = s.rt.git.RunIn(ctx, s.repoPath, gitexec.Call{Label: "git gc", Lock: lock.File()}, args...)
 	return err
 }
