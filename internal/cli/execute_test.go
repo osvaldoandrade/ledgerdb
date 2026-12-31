@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,9 +32,18 @@ import (
 //   - executeArgs: as the one invocation of a process of its own, closed
 //     when it ends (Execute), with the caller's context and streams.
 //
+// An invocation carries its environment (invocation.Env), and these runners
+// give it the one of a user who set no variable (noEnv), so a test passes
+// the variables it is about (testEnv) and sets none in the test process.
+// Two kinds of runner read the environment of the test process instead, as
+// the binary reads its own: those that run an invocation as Execute does
+// (executeArgs, startServeOn), and charInvoke, the runner of the
+// characterization tests, which set that environment for the git processes
+// their commands start anyway (charIsolate).
+//
 // A test that calls runInvocation itself tests the executor, and
-// charProcess (characterization_ui_test.go) runs Execute on the streams and
-// the arguments of the test process.
+// charProcess (characterization_ui_test.go) runs Execute on the streams, the
+// arguments and the environment of the test process.
 
 // testCloseIdle makes the process of testDeps close its pack files whenever
 // an operation releases them. Windows needs it to remove the repository of a
@@ -78,9 +87,9 @@ func ownTestDeps() Deps {
 // executor would render and turn into an exit code.
 //
 // Time: O(c) | Space: O(c), where c is the number of commands and flags of
-// the tree (see newRootCmd).
+// the tree (see CommandTree).
 func newTestRootCmd() *cobra.Command {
-	return newRootCmd(ownTestDeps())
+	return CommandTree(ownTestDeps(), noEnv, false)
 }
 
 // cliRun is how an invocation a test ran through invoke ended: what the
@@ -137,7 +146,9 @@ func (e cobraRefusal) Error() string {
 //
 // A nil inv.Stdout or inv.Stderr is captured into the result; a nil
 // inv.Stdin is an empty stdin, never cobra's default, the stdin of the test
-// process, which is not the test's to read. inv.Prepare still runs first.
+// process, which is not the test's to read; a nil inv.Env is the
+// environment of a user who set no variable (noEnv), never that of the test
+// process. inv.Prepare still runs first.
 //
 // Guarantees: the invocation runs exactly as runInvocation runs it. To
 // report Err, Ran and Logged, which the executor does not return, invoke
@@ -159,6 +170,9 @@ func invoke(ctx context.Context, inv invocation) cliRun {
 	}
 	if inv.Stderr == nil {
 		inv.Stderr = &stderr
+	}
+	if inv.Env == nil {
+		inv.Env = noEnv
 	}
 	prepare := inv.Prepare
 	inv.Prepare = func(root *cobra.Command, args []string) {
@@ -296,7 +310,7 @@ func mustRunCLI(t *testing.T, args ...string) string {
 // when the invocation ends, so that a test that runs several keeps no file
 // open in between, which Windows needs to delete a repository. Like Execute,
 // it runs the invocation as the one of its process, whose logger becomes the
-// default logger.
+// default logger, in the environment of the test process.
 //
 // Requires: stdout and stderr are the caller's streams, never nil (invoke
 // would capture them, and this view returns the exit code alone).
@@ -306,7 +320,7 @@ func mustRunCLI(t *testing.T, args ...string) string {
 func executeArgs(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	deps, closeProcess := newTestDeps(false)
 	defer closeProcess()
-	return invoke(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Deps: deps, Process: true}).Code
+	return invoke(ctx, invocation{Args: args, Stdin: stdin, Stdout: stdout, Stderr: stderr, Env: os.Getenv, Deps: deps, Process: true}).Code
 }
 
 // cliInvokeForTest runs one invocation through invoke on testDeps, with an
@@ -359,16 +373,22 @@ func cliPutDocForTest(t *testing.T, repo, collection, id, payload string) string
 	return out.Commit
 }
 
-// plainLogging is the Logging family of the tests that run commands on fake
-// families: a text handler on the stream it is given, whatever the level and
-// the format asked for, and no error. The tests of --log-level and
-// --log-format run on the real family (testDeps).
-type plainLogging struct{}
+// noEnv is the environment of a user who set no variable: the Env invoke
+// gives an invocation that names none, and the one a test that runs the
+// executor or builds a tree itself passes, so that what a developer's shell
+// sets (signing keys, auto-sync, log format, durability, NO_COLOR) cannot
+// change what a test observes.
+func noEnv(string) string { return "" }
 
-// LogHandler returns a text handler at the default level on out.
-func (plainLogging) LogHandler(_, _ string, out io.Writer) (slog.Handler, error) {
-	return slog.NewTextHandler(out, nil), nil
-}
+// testEnv is an environment a test writes out, for the Env of an invocation
+// (testEnv{...}.get): the variables it holds are set, and no other is.
+//
+// Concurrency: only read once built, so one may serve tests that run in
+// parallel.
+type testEnv map[string]string
+
+// get returns the value of the variable key, "" when it is not set.
+func (e testEnv) get(key string) string { return e[key] }
 
 // decodeJSON decodes data, the JSON output of a command, into a T, and fails
 // the test, quoting data, when it is not one.
@@ -424,8 +444,8 @@ func TestRunInvocationRendersErrorsLikeTheCLI(t *testing.T) {
 }
 
 // TestRunInvocationReportsCommandAndRepo checks what runInvocation reports
-// besides the exit code: the path of the command that ran below the root
-// ("doc get") and the effective --repo, the last one given, from which serve
+// besides the exit code: the command that ran, whose path below the root is
+// "doc get", and the effective --repo, the last one given, from which serve
 // decides whether a request may have left its sidecar behind main.
 func TestRunInvocationReportsCommandAndRepo(t *testing.T) {
 	repo := cliInitRepoForTest(t)
@@ -433,12 +453,12 @@ func TestRunInvocationReportsCommandAndRepo(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	result := runInvocation(context.Background(), invocation{
-		Args:   []string{"--repo", "/elsewhere", "--json", "doc", "get", "users", "u1", "--repo", repo},
+		Env: noEnv, Args: []string{"--repo", "/elsewhere", "--json", "doc", "get", "users", "u1", "--repo", repo},
 		Stdout: &stdout,
 		Stderr: &stderr,
 		Deps:   ownTestDeps(),
 	})
-	if result.Code != 0 || result.Command != "doc get" || result.RepoFlag != repo {
+	if result.Code != 0 || result.Cmd == nil || strings.TrimPrefix(result.Cmd.CommandPath(), "ledgerdb ") != "doc get" || result.RepoFlag != repo {
 		t.Fatalf("unexpected result %+v (stderr %q)", result, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), `"a": 1`) {
@@ -454,7 +474,7 @@ func TestRunInvocationReportsCommandAndRepo(t *testing.T) {
 func TestExitStatusErrorSetsCodeWithoutOutput(t *testing.T) {
 	var stderr bytes.Buffer
 	result := runInvocation(context.Background(), invocation{
-		Args:   []string{"probe"},
+		Env: noEnv, Args: []string{"probe"},
 		Stdout: &bytes.Buffer{},
 		Stderr: &stderr,
 		Deps:   ownTestDeps(),

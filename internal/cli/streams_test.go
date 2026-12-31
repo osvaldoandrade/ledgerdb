@@ -18,10 +18,17 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Tests of what an invocation shares with its process: the default logger,
-// which only the invocation of the process installs, and the standard
-// output of the process, which no command writes to behind the stream it
-// was given.
+// Tests of what an invocation shares with its process: the logger, which
+// only the invocation of the process hands to its process and installs as
+// the default, and the standard output of the process, which no command
+// writes to behind the stream it was given.
+
+// keptLogger is the LogSink of a test: it keeps the logger the invocation
+// of the process hands over.
+type keptLogger struct{ logger *slog.Logger }
+
+// SetLogger keeps logger.
+func (k *keptLogger) SetLogger(logger *slog.Logger) { k.logger = logger }
 
 // keepDefaultLogger puts the default logger of the process back when the
 // test ends.
@@ -38,17 +45,21 @@ func keepDefaultLogger(t *testing.T) {
 // follows its flags; an invocation a command runs (a request of serve, a
 // line of the REPL) builds a logger of its own and leaves the default
 // alone. Before, every invocation replaced it.
+//
+// The same holds for the logger the process itself logs through (Deps.Log):
+// the invocation of the process hands its logger over, the one it installs
+// as the default, and an invocation inside a process hands over nothing.
 func TestOnlyTheInvocationOfTheProcessInstallsTheDefaultLogger(t *testing.T) {
-	isolateCLIEnv(t)
 	keepDefaultLogger(t)
 	sentinel := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	slog.SetDefault(sentinel)
 	repo := filepath.Join(t.TempDir(), "repo")
+	sink := &keptLogger{}
 	run := func(process bool) string {
 		var stderr bytes.Buffer
 		code := runInvocation(context.Background(), invocation{
-			Args:   []string{"--repo", repo, "--log-format", "json", "doc", "get", "users", "u1"},
-			Stdout: &bytes.Buffer{}, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: &passedDocs{}, Logging: testDeps().Logging},
+			Env: noEnv, Args: []string{"--repo", repo, "--log-format", "json", "doc", "get", "users", "u1"},
+			Stdout: &bytes.Buffer{}, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: &passedDocs{}, Log: sink},
 			Process: process,
 		}).Code
 		if code != 0 {
@@ -61,9 +72,15 @@ func TestOnlyTheInvocationOfTheProcessInstallsTheDefaultLogger(t *testing.T) {
 	if logged := run(false); slog.Default() != sentinel || logged != "" {
 		t.Fatalf("an invocation inside a process: default logger replaced = %v, its stderr got %q; want the default left alone", slog.Default() != sentinel, logged)
 	}
+	if sink.logger != nil {
+		t.Fatal("an invocation inside a process handed its logger to the process")
+	}
 	logged := run(true)
 	if slog.Default() == sentinel {
 		t.Fatal("the invocation of the process did not install its logger as the default")
+	}
+	if sink.logger == nil || sink.logger != slog.Default() {
+		t.Fatalf("the invocation of the process handed the logger %p to its process; want the one it installed as the default, %p", sink.logger, slog.Default())
 	}
 	if !strings.Contains(logged, `"level":"WARN","msg":"after the command"`) {
 		t.Errorf("the default logger wrote %q; want a JSON record on the stderr of the invocation, as --log-format json says", logged)
@@ -92,13 +109,12 @@ func (loggingDocs) Get(context.Context, string, string) (docapp.GetResult, error
 // the pre-run of every request made a logger on the stderr of that request
 // the default logger of the process until the request ended.
 func TestServeKeepsItsLoggerWhileARequestRuns(t *testing.T) {
-	isolateCLIEnv(t)
 	keepDefaultLogger(t)
 	repo := filepath.Join(t.TempDir(), "repo")
-	deps := Deps{Repo: portsRepo{}, Docs: loggingDocs{}, Resident: &probeDeps{}, Logging: testDeps().Logging}
+	deps := Deps{Repo: portsRepo{}, Docs: loggingDocs{}, Resident: &probeDeps{}, Compaction: &probeDeps{}, Log: &keptLogger{}}
 	var stdout, stderr bytes.Buffer
 	code := runInvocation(context.Background(), invocation{
-		Args:   []string{"--repo", repo, "--log-format", "json", "serve", "--stdio", "--auto-maintenance=false"},
+		Env: noEnv, Args: []string{"--repo", repo, "--log-format", "json", "serve", "--stdio", "--auto-maintenance=false"},
 		Stdin:  strings.NewReader(`{"id":1,"args":["--log-format","text","doc","get","users","u1"]}` + "\n"),
 		Stdout: &stdout, Stderr: &stderr, Deps: deps, Process: true,
 	}).Code
@@ -143,13 +159,14 @@ func TestServeCommandsWriteOnlyToTheirStreams(t *testing.T) {
 	run := func(want int, args ...string) string {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
+		// The environment of the test process: the one charIsolate set.
 		result := runInvocation(context.Background(), invocation{
-			Args: args, Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr, Deps: testDeps(),
+			Env: os.Getenv, Args: args, Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr, Deps: testDeps(),
 		})
 		if result.Code != want {
 			t.Fatalf("ledgerdb %s: exit %d, want %d; stderr %s", strings.Join(args, " "), result.Code, want, stderr.String())
 		}
-		ran[result.Command] = true
+		ran[strings.TrimPrefix(result.Cmd.CommandPath(), "ledgerdb ")] = true
 		return stdout.String()
 	}
 	g := func(args ...string) []string { return append([]string{"--repo", repo, "--sync=false"}, args...) }
@@ -204,14 +221,14 @@ func TestServeCommandsWriteOnlyToTheirStreams(t *testing.T) {
 	var walk func(cmd *cobra.Command, path string)
 	walk = func(cmd *cobra.Command, path string) {
 		subs := cmd.Commands()
-		if len(subs) == 0 && cmd.Annotations[serveAnnotation] != serveRoles[roleUnsupported] && !ran[path] {
+		if len(subs) == 0 && serveRoleOf(cmd) != roleUnsupported && !ran[path] {
 			missing = append(missing, path)
 		}
 		for _, sub := range subs {
 			walk(sub, strings.TrimSpace(path+" "+sub.Name()))
 		}
 	}
-	walk(newTree(Deps{}, false, newServeMarks()), "")
+	walk(CommandTree(Deps{}, noEnv, false), "")
 	slices.Sort(missing)
 	if len(missing) > 0 {
 		t.Errorf("commands serve can run that this test did not run: %q", missing)

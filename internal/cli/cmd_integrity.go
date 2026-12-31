@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 
@@ -9,21 +8,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
-
-// newIntegrityCmd builds `integrity`, the group of the commands that check
-// the hash chains.
-func newIntegrityCmd(*RootOptions) *cobra.Command {
-	return groupCmd("integrity", "Verify ledger integrity")
-}
-
-// IntegrityVerifier is what `integrity verify` calls on its use case, which
-// is bound to the repository of the invocation. integrityapp.VerifyService
-// implements it.
-type IntegrityVerifier interface {
-	// Verify checks the streams opts selects and reports their problems as
-	// issues, not as an error.
-	Verify(ctx context.Context, opts integrityapp.VerifyOptions) (integrityapp.VerifyResult, error)
-}
 
 // integrityFlags are the flags of `integrity verify`: the options of the
 // verify, which the flags write into, and --fail-on-issues, which only the
@@ -77,14 +61,14 @@ and alerting can act on the exit code.`,
 			}
 			service := opts.deps.Inspect.VerifyService(opts.Config)
 			var result integrityapp.VerifyResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Verifying integrity", func() (err error) {
+			err := spin(cmd, opts, renderer.accent, "Verifying integrity", func() (err error) {
 				result, err = service.Verify(cmd.Context(), f.VerifyOptions)
 				return err
 			})
 			if err != nil {
 				return err
 			}
-			if err := writeIntegrityResult(cmd, result, opts.JSONOutput); err != nil {
+			if err := writeIntegrityResult(cmd, result, opts); err != nil {
 				return err
 			}
 			return f.verdict(result)
@@ -147,22 +131,22 @@ type integrityOutput struct {
 }
 
 // writeIntegrityResult prints the report of a verify on the stdout of cmd:
-// integrityOutput with asJSON (toIntegrityOutput), else the scope of a
+// integrityOutput with --json (toIntegrityOutput), else the scope of a
 // partial verify (integrityScope), a bar of the valid share of the streams,
 // and "OK" or the issues, one line each.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(i) | Space: O(i) with asJSON, O(1) without, where i is the number
+// Time: O(i) | Space: O(i) with --json, O(1) without, where i is the number
 // of issues.
-func writeIntegrityResult(cmd *cobra.Command, result integrityapp.VerifyResult, asJSON bool) error {
+func writeIntegrityResult(cmd *cobra.Command, result integrityapp.VerifyResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, toIntegrityOutput(result))
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.integrityScope(result)
 	if result.Streams > 0 {
 		ratio := float64(result.Valid) / float64(result.Streams)

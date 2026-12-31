@@ -34,7 +34,7 @@ func TestInspectJSONLeavesOutAPayloadOfNoBytes(t *testing.T) {
 		cmd := &cobra.Command{}
 		cmd.SetOut(&out)
 		result := inspectapp.BlobResult{ObjectHash: "o1", TxHash: "h1", Tx: domain.Transaction{TxID: "t1", Collection: "users", DocID: "u1", Snapshot: tc.snapshot, Patch: tc.patch}}
-		if err := writeInspectResult(cmd, result, true); err != nil {
+		if err := writeInspectResult(cmd, result, &RootOptions{JSONOutput: true}); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		for _, want := range tc.want {

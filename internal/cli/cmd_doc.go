@@ -13,15 +13,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newDocCmd builds `doc`, the group of the commands on one document.
-func newDocCmd(*RootOptions) *cobra.Command {
-	return groupCmd("doc", "Operate on documents")
-}
-
 // The doc commands each call one method of a use case bound to the
 // repository of the invocation, with its stream layout and, for the writes,
-// its history mode. The use cases of docapp implement these interfaces; a
-// test of a command passes a fake.
+// its history mode: the use case of docapp itself, or, for put and get,
+// which tests run on a fake use case, the interface declared here.
 
 // DocPutter is what `doc put` calls: docapp.PutService.
 type DocPutter interface {
@@ -61,8 +56,7 @@ its schema rejects a document that does not validate (exit 2).
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args:        twoArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: twoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data, err := readJSONInput(cmd, "payload", f.payload, f.file)
 			if err != nil {
@@ -109,16 +103,9 @@ found). With --json it prints {"doc", "tx_hash", "tx_id", "op"}.`,
 			if err != nil {
 				return err
 			}
-			return writeGetResult(cmd, result, opts.JSONOutput)
+			return writeGetResult(cmd, result, opts)
 		},
 	}
-}
-
-// DocPatcher is what `doc patch` calls: docapp.PatchService.
-type DocPatcher interface {
-	// Patch applies the JSON Patch patch to the document docID of
-	// collection, as a new transaction of its stream.
-	Patch(ctx context.Context, collection, docID string, patch []byte) (chain.PutResult, error)
 }
 
 // newDocPatchCmd builds `doc patch`, which applies a JSON Patch from --ops
@@ -148,8 +135,7 @@ that does not validate (exit 2).
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args:        twoArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: twoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			data, err := readJSONInput(cmd, "ops", f.ops, f.file)
 			if err != nil {
@@ -164,12 +150,6 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 	cmd.Flags().StringVar(&f.ops, "ops", "", "Inline JSON Patch operations")
 	cmd.Flags().StringVar(&f.file, "file", "", "Path to JSON Patch operations")
 	return cmd
-}
-
-// DocDeleter is what `doc delete` calls: docapp.DeleteService.
-type DocDeleter interface {
-	// Delete writes a tombstone for the document docID of collection.
-	Delete(ctx context.Context, collection, docID string) (chain.PutResult, error)
 }
 
 // newDocDeleteCmd builds `doc delete`, which writes a tombstone transaction
@@ -193,8 +173,7 @@ can bring the document back. "ledgerdb doc get" then exits 3 (not found).
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args:        twoArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: twoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.DeleteService(opts.Config)
 			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
@@ -202,13 +181,6 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 			})
 		},
 	}
-}
-
-// DocReverter is what `doc revert` calls: docapp.RevertService.
-type DocReverter interface {
-	// Revert writes the document docID of collection again as it was at the
-	// transaction opts names.
-	Revert(ctx context.Context, collection, docID string, opts docapp.RevertOptions) (chain.PutResult, error)
 }
 
 // newDocRevertCmd builds `doc revert`, which writes the document as of the
@@ -239,8 +211,7 @@ again, and reverting to any other transaction writes it in full.
 
 By default the write fetches origin first and syncs afterwards (see --sync).
 With --json it prints {"commit", "tx_hash", "tx_id"}.`,
-		Args:        twoArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: twoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Docs.RevertService(opts.Config)
 			return runDocWrite(cmd, opts, func() (chain.PutResult, error) {
@@ -251,13 +222,6 @@ With --json it prints {"commit", "tx_hash", "tx_id"}.`,
 	cmd.Flags().StringVar(&f.TxID, "tx-id", "", "Target transaction ID from doc log")
 	cmd.Flags().StringVar(&f.TxHash, "tx-hash", "", "Target transaction hash from doc log")
 	return cmd
-}
-
-// DocLogger is what `doc log` calls: docapp.LogService.
-type DocLogger interface {
-	// LogPaginated returns one page of the history of the document docID of
-	// collection, newest first, and the cursor of the next page.
-	LogPaginated(ctx context.Context, collection, docID string, opts docapp.LogOptions) (docapp.LogPage, error)
 }
 
 // newDocLogCmd builds `doc log`, which prints one page of the transactions
@@ -289,7 +253,7 @@ next_cursor to pass as --cursor for the next page. With --json it prints
 			if err != nil {
 				return err
 			}
-			return writeLogPage(cmd, page, opts.JSONOutput)
+			return writeLogPage(cmd, page, opts)
 		},
 	}
 	cmd.Flags().IntVar(&f.Limit, "limit", docapp.DefaultLogPageLimit, "Maximum entries per page")
@@ -334,18 +298,18 @@ type logEntryOutput struct {
 }
 
 // writePutResult prints the outcome of a write of a document on the stdout
-// of cmd: putOutput with asJSON, else one "key: value" line per field.
+// of cmd: putOutput with --json, else one "key: value" line per field.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
 // Time: O(1) | Space: O(1), plus the writes.
-func writePutResult(cmd *cobra.Command, result chain.PutResult, asJSON bool) error {
+func writePutResult(cmd *cobra.Command, result chain.PutResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, putOutput{Commit: result.CommitHash, TxHash: result.TxHash, TxID: result.TxID})
 	}
-	return writeRows(out, newRenderer(out, false), [][2]string{
+	return writeRows(out, newRenderer(out, false, opts.env), [][2]string{
 		{"Commit", result.CommitHash},
 		{"Tx Hash", result.TxHash},
 		{"Tx ID", result.TxID},
@@ -353,7 +317,7 @@ func writePutResult(cmd *cobra.Command, result chain.PutResult, asJSON bool) err
 }
 
 // writeGetResult prints a document on the stdout of cmd: getOutput with
-// asJSON, else the document as stored, with a newline after it unless it
+// --json, else the document as stored, with a newline after it unless it
 // ends with one (canonical JSON does not) or is empty.
 //
 // Errors: the writer's.
@@ -361,11 +325,11 @@ func writePutResult(cmd *cobra.Command, result chain.PutResult, asJSON bool) err
 // Why the bytes are written as they are: they are canonical JSON already,
 // so the text output costs no encoding.
 //
-// Time: O(s) | Space: O(s) with asJSON, O(1) without, where s is the size of
+// Time: O(s) | Space: O(s) with --json, O(1) without, where s is the size of
 // the document.
-func writeGetResult(cmd *cobra.Command, result docapp.GetResult, asJSON bool) error {
+func writeGetResult(cmd *cobra.Command, result docapp.GetResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, getOutput{Doc: json.RawMessage(result.Payload), TxHash: result.TxHash, TxID: result.TxID, Op: result.Op.String()})
 	}
 	doc := result.Payload
@@ -380,24 +344,24 @@ func writeGetResult(cmd *cobra.Command, result docapp.GetResult, asJSON bool) er
 }
 
 // writeLogPage prints a page of `doc log` on the stdout of cmd: logOutput
-// with asJSON, else one line per entry, the operation styled (colorOp), and
+// with --json, else one line per entry, the operation styled (colorOp), and
 // a last line with the next cursor when the history goes on.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(e) | Space: O(e) with asJSON, O(1) without, where e is the number
+// Time: O(e) | Space: O(e) with --json, O(1) without, where e is the number
 // of entries.
-func writeLogPage(cmd *cobra.Command, page docapp.LogPage, asJSON bool) error {
+func writeLogPage(cmd *cobra.Command, page docapp.LogPage, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		entries := make([]logEntryOutput, len(page.Entries))
 		for i, entry := range page.Entries {
 			entries[i] = logEntryOutput{TxHash: entry.TxHash, TxID: entry.TxID, ParentHash: entry.ParentHash, Timestamp: entry.Timestamp, Op: entry.Op.String()}
 		}
 		return writeJSON(out, logOutput{Entries: entries, NextCursor: page.NextCursor})
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	for _, entry := range page.Entries {
 		w.printf("%s %s %s %d %s\n", entry.TxHash, entry.TxID, entry.ParentHash, entry.Timestamp, colorOp(w.ui, entry.Op.String()))
 	}

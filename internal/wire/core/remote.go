@@ -7,7 +7,7 @@ import (
 )
 
 // RemoteService returns the exchanges of the repository of r with its
-// origin (fetch, push, sync, and the write that publishes itself), whose
+// origin (push, sync, and the write that publishes itself), whose
 // resolutions follow mode: the store is the repository of the use case, so
 // what a sync replays and writes is signed and made durable as the writes
 // of r are, and the codecs of the process give a resolution its id and its

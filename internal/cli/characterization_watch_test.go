@@ -154,7 +154,7 @@ func TestCharacterizationIndexWatchMetrics(t *testing.T) {
 		{"doc", "put", "tasks", "t1", "--payload", `{"title": "one"}`},
 		{"doc", "put", "tasks", "t2", "--payload", `{"title": "two"}`},
 	} {
-		if code, _, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...); code != 0 {
+		if code, _, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...); code != 0 {
 			t.Fatalf("ledgerdb %s: exit %d: %s", strings.Join(args, " "), code, stderr)
 		}
 	}
@@ -282,7 +282,7 @@ func (w *charFailingWriter) Write(p []byte) (int, error) {
 func charFailEveryWrite(t *testing.T, stable bool, args ...string) {
 	t.Helper()
 	name := strings.Join(args, " ")
-	wantCode, want, _ := cliInvokeForTest(t, args...)
+	wantCode, want, _ := charInvoke(t, args...)
 	wantStderr := "Error (internal): stdout is closed\n"
 	for _, arg := range args {
 		if arg == "--json" {
@@ -334,7 +334,7 @@ func TestCharacterizationStdoutFailure(t *testing.T) {
 	db := filepath.Join(work, "index.db")
 	setup := func(args ...string) string {
 		t.Helper()
-		code, stdout, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...)
+		code, stdout, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...)
 		if code != 0 {
 			t.Fatalf("ledgerdb %s: exit %d: %s", strings.Join(args, " "), code, stderr)
 		}

@@ -383,7 +383,11 @@ func TestPushAndFetch(t *testing.T) {
 		}
 	}
 	repo := &fakeRepo{fetchErr: broken}
-	if err := newTestService(repo, "").Fetch(context.Background()); err != broken || !slices.Equal(repo.log, []string{"fetch"}) {
+	_, err := newTestService(repo, "").WriteThenSync(context.Background(), func() (chain.PutResult, error) {
+		t.Error("the write ran after a fetch that failed")
+		return chain.PutResult{}, nil
+	}, nil)
+	if err != broken || !slices.Equal(repo.log, []string{"fetch"}) {
 		t.Errorf("Fetch = %v after %q", err, repo.log)
 	}
 }

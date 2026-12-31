@@ -296,7 +296,7 @@ func toLogEntries(entries []docapp.LogEntry) []LogEntry {
 // Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
 // transfers and d the commits the fast-forward check walks.
 func (c *Client) Fetch(ctx context.Context) error {
-	return c.repo.RemoteService(c.historyMode).Fetch(ctx)
+	return c.repo.Store.Fetch(ctx)
 }
 
 // Push pushes local main to origin as a fast-forward; a repository without

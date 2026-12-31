@@ -8,12 +8,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newMigrateCmd builds `migrate`, the group of the commands on the ordered
-// migrations of a repository.
-func newMigrateCmd(*RootOptions) *cobra.Command {
-	return groupCmd("migrate", "Run ordered schema migrations")
-}
-
 // Migrator is what the migrate commands call on their use case, which is
 // bound to the repository of the invocation: `migrate apply` calls Apply and
 // `migrate status` calls Status. migrateapp.Service implements it.
@@ -62,8 +56,7 @@ is a "ledgerdb collection apply" of that collection. The names of applied
 migrations are recorded in db.yaml (applied_migrations). --target stops
 after the migration with that number, and --dry-run only lists what would
 run.`,
-		Args:        noArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Collections.MigrateService(opts.Config)
 			apply := func() error {
@@ -71,7 +64,7 @@ run.`,
 				if err != nil {
 					return err
 				}
-				return writeMigrateApplyResult(cmd, result, opts.JSONOutput)
+				return writeMigrateApplyResult(cmd, result, opts)
 			}
 			if f.DryRun {
 				// A dry run writes nothing, so it has nothing to fetch for
@@ -108,7 +101,7 @@ in the migrations/ directory that are still pending.`,
 			if err != nil {
 				return err
 			}
-			return writeMigrateStatusResult(cmd, result, opts.JSONOutput)
+			return writeMigrateStatusResult(cmd, result, opts)
 		},
 	}
 }
@@ -134,21 +127,21 @@ type migrateStatusOutput struct {
 }
 
 // writeMigrateApplyResult prints the outcome of an apply on the stdout of
-// cmd: migrateApplyOutput with asJSON; else, for a dry run, the count and
+// cmd: migrateApplyOutput with --json; else, for a dry run, the count and
 // names of the pending migrations; otherwise "nothing to apply" or the count
 // and names of the migrations applied.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(m) with asJSON, O(1) without, where m is the number
+// Time: O(m) | Space: O(m) with --json, O(1) without, where m is the number
 // of migrations listed.
-func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, asJSON bool) error {
+func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, migrateApplyOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending), DryRun: result.DryRun})
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	switch {
 	case result.DryRun:
 		w.printf("%s: %d pending migration(s)\n", w.ui.warn("Dry run"), len(result.Pending))
@@ -163,20 +156,20 @@ func writeMigrateApplyResult(cmd *cobra.Command, result migrateapp.ApplyResult, 
 }
 
 // writeMigrateStatusResult prints the status of the migrations on the stdout
-// of cmd: migrateStatusOutput with asJSON, else the count of applied
+// of cmd: migrateStatusOutput with --json, else the count of applied
 // migrations and their names, then the count of pending ones and theirs.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(m) | Space: O(m) with asJSON, O(1) without, where m is the number
+// Time: O(m) | Space: O(m) with --json, O(1) without, where m is the number
 // of migrations.
-func writeMigrateStatusResult(cmd *cobra.Command, result migrateapp.StatusResult, asJSON bool) error {
+func writeMigrateStatusResult(cmd *cobra.Command, result migrateapp.StatusResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, migrateStatusOutput{Applied: orEmpty(result.Applied), Pending: orEmpty(result.Pending)})
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.rows([][2]string{{"Applied", strconv.Itoa(len(result.Applied))}})
 	w.names("  + ", result.Applied)
 	w.rows([][2]string{{"Pending", strconv.Itoa(len(result.Pending))}})

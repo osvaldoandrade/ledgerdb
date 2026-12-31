@@ -16,7 +16,7 @@ import (
 // Guarantees: HasHead is false, without error, when neither HEAD nor
 // refs/heads/main resolves (a repository without commits, or with an empty
 // main); HasManifest is false when db.yaml is missing. Path is left empty:
-// the status use case fills in the path it is bound to.
+// `status` fills in the path it was given.
 // Errors: ctx.Err() itself; the handle cache's (git.ErrRepositoryNotExists,
 // wrapped, for a path without a repository); ReadManifestFile's; the first
 // problem of a db.yaml that does not read, as parseManifestFields words it.

@@ -24,9 +24,10 @@ import (
 type Repo struct {
 	// Store is the git adapter of the use cases, bound to the repository.
 	// Its owner gives it to the use cases only that root builds (the CLI's)
-	// and calls it directly for what has no use case: the wait for the pack
-	// compaction of the repository (the SDK's Client.Close). Fetch, sync and
-	// push go through RemoteService.
+	// and calls it directly for what has no use case: the status of the
+	// repository and git gc (the CLI), a fetch of origin and the wait for
+	// the pack compaction of the repository (the SDK's Client.Fetch and
+	// Client.Close). Sync and push go through RemoteService.
 	Store *gitrepo.Store
 	// repoPath is the repository of Store, as its driver resolved it; every
 	// use case r builds is bound to it.
@@ -88,7 +89,7 @@ func (r Repo) RevertService(layout domain.StreamLayout, mode domain.HistoryMode)
 // policy and the schema of a collection from the store, and keeps what it
 // compiles in the cache of the process. Put, patch and revert share it.
 func (r Repo) validator() *schema.DocumentValidator {
-	return schema.NewDocumentValidator(r.Store, r.p.schemas)
+	return schema.NewDocumentValidator(r.Store, &r.p.schemas)
 }
 
 // IndexSyncService returns the sync of sidecar from the repository: the

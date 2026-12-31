@@ -35,8 +35,8 @@ type Ports struct {
 	Sleeper chain.Sleeper
 }
 
-// Service keeps one repository in step with its origin: Fetch, Push, Sync
-// and WriteThenSync.
+// Service keeps one repository in step with its origin: Push, Sync and
+// WriteThenSync.
 //
 // Invariants: every field is set by NewService and never changed; mode is
 // append or amend.
@@ -66,17 +66,6 @@ func NewService(ports Ports, mode domain.HistoryMode) *Service {
 		sleeper: ports.Sleeper,
 		mode:    domain.NormalizeHistoryMode(mode),
 	}
-}
-
-// Fetch fetches origin's main and fast-forwards local main to it when that
-// discards nothing; local commits origin lacks stay for Sync to integrate.
-//
-// Errors and concurrency: those of Repository.Fetch.
-//
-// Time: O(t + d) | Space: O(t + d), where t is the size of what the fetch
-// transfers and d the commits the fast-forward check walks.
-func (s *Service) Fetch(ctx context.Context) error {
-	return s.repo.Fetch(ctx)
 }
 
 // Push sends local main to origin as a fast-forward; a repository without

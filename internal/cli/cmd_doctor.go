@@ -72,7 +72,7 @@ printed on stderr (JSON with --json) and the usual error exit code is used.`,
 			if err != nil {
 				return err
 			}
-			if err := writeDoctorReport(cmd, report, opts.JSONOutput); err != nil {
+			if err := writeDoctorReport(cmd, report, opts); err != nil {
 				return err
 			}
 			switch report.Status {
@@ -258,21 +258,21 @@ func toDoctorOutput(report doctorapp.Report) doctorOutput {
 }
 
 // writeDoctorReport prints report on the stdout of cmd: doctorOutput with
-// asJSON, else a status line with the repository and one line per check,
+// --json, else a status line with the repository and one line per check,
 // each status styled by its grade (wordStyles), each message as the use case
 // worded it, the hint of its remedy included (doctorapp.Check.Remedy).
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(k) | Space: O(k) with asJSON, O(1) without, where k is the number
+// Time: O(k) | Space: O(k) with --json, O(1) without, where k is the number
 // of checks and lock files.
-func writeDoctorReport(cmd *cobra.Command, report doctorapp.Report, asJSON bool) error {
+func writeDoctorReport(cmd *cobra.Command, report doctorapp.Report, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, toDoctorOutput(report))
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	// A status is padded to its column before it is styled, so that the
 	// escape sequences of a terminal do not count as its width.
 	paint := func(status doctorapp.Status) string {

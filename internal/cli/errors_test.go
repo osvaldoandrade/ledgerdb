@@ -122,7 +122,7 @@ func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
 		RemoteHead: "bbbb",
 	}
 	var buf bytes.Buffer
-	if err := writeCLIError(&buf, NormalizeError(conflict), true); err != nil {
+	if err := writeCLIError(&buf, NormalizeError(conflict), true, nil); err != nil {
 		t.Fatal(err)
 	}
 	var payload map[string]any
@@ -146,7 +146,7 @@ func TestWriteCLIErrorJSONIncludesRetryableAndDetails(t *testing.T) {
 	}
 
 	buf.Reset()
-	if err := writeCLIError(&buf, NormalizeError(domain.ErrHeadChanged), true); err != nil {
+	if err := writeCLIError(&buf, NormalizeError(domain.ErrHeadChanged), true, nil); err != nil {
 		t.Fatal(err)
 	}
 	payload = map[string]any{}

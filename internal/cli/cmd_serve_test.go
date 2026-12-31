@@ -88,10 +88,11 @@ func startServe(t *testing.T, args ...string) *serveHarness {
 }
 
 // startServeOn starts `ledgerdb serve --stdio` with args through invoke, as
-// the one invocation of a process of its own (as Execute runs it) that is
-// closed when serve ends, on the Deps adjust makes of those of that
-// process: a test wraps a family there to watch what serve asks of it. The
-// server ends when the test closes the harness, or when the test ends.
+// the one invocation of a process of its own (as Execute runs it, in the
+// environment of the test process) that is closed when serve ends, on the
+// Deps adjust makes of those of that process: a test wraps a family there
+// to watch what serve asks of it. The server ends when the test closes the
+// harness, or when the test ends.
 //
 // Time: O(1) | Space: O(1) to start; serve runs until its stdin is closed.
 func startServeOn(t *testing.T, adjust func(Deps) Deps, args ...string) *serveHarness {
@@ -101,7 +102,7 @@ func startServeOn(t *testing.T, adjust func(Deps) Deps, args ...string) *serveHa
 		deps, closeProcess := newTestDeps(false)
 		defer closeProcess()
 		return invoke(context.Background(), invocation{
-			Args: append([]string{"serve", "--stdio"}, args...), Stdin: in, Stdout: out, Stderr: h.stderr, Deps: adjust(deps), Process: true,
+			Args: append([]string{"serve", "--stdio"}, args...), Stdin: in, Stdout: out, Stderr: h.stderr, Env: os.Getenv, Deps: adjust(deps), Process: true,
 		}).Code
 	})
 	return h
@@ -487,8 +488,8 @@ func TestServePassesStdinAndEncodesBinaryOutput(t *testing.T) {
 	// The server runs as `serve --stdio --repo <repo> --auto-maintenance=false`
 	// builds it, and every request tree gets the two commands above.
 	h := newServeHarness(t)
-	srv, err := newServer(repo, Config{}, serveOptions{stdio: true, looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle},
-		slog.New(slog.NewTextHandler(h.stderr, nil)), testDeps())
+	srv, err := newServer(&RootOptions{RepoFlag: repo, log: slog.New(slog.NewTextHandler(h.stderr, nil)), deps: testDeps(), env: noEnv},
+		serveOptions{stdio: true, looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,9 +644,46 @@ func TestServeRequiresStdio(t *testing.T) {
 	}
 }
 
+// serveIdleFakes is the Resident and the Maintenance of a server whose idle
+// maintenance a test steers: the count of pending objects is loose, and
+// every maintenance run counts in runs and fails with err, or leaves 60
+// objects pending.
+//
+// Invariants: the embedded families are nil, so anything but the count and
+// the run panics.
+// Concurrency: the goroutine of the test.
+type serveIdleFakes struct {
+	Resident    // nil: only ObjectStats is called
+	Maintenance // nil: only RunService is called
+
+	loose int64
+	runs  int
+	err   error
+}
+
+// ObjectStats reports loose pending objects.
+func (f *serveIdleFakes) ObjectStats(context.Context, Config) (domain.ObjectStats, error) {
+	return domain.ObjectStats{PendingObjects: f.loose}, nil
+}
+
+// RunService returns f as the maintenance run.
+func (f *serveIdleFakes) RunService(Config) MaintenanceRunner { return f }
+
+// Run counts the run and fails with err, or reports what a run leaves.
+func (f *serveIdleFakes) Run(context.Context, maintenanceapp.RunOptions) (maintenanceapp.RunResult, error) {
+	f.runs++
+	if f.err != nil {
+		return maintenanceapp.RunResult{}, f.err
+	}
+	// A geometric repack keeps small packs; unreachable objects younger
+	// than the grace period stay loose.
+	return maintenanceapp.RunResult{After: domain.ObjectStats{PendingObjects: 60}}, nil
+}
+
 // TestServeMaintenanceScheduling checks when idle maintenance runs, on a
 // server whose clock (that of its due policy), object count and maintenance
-// are fakes: not below the
+// are fakes, the last two as the Resident and the Maintenance families it
+// asks: not below the
 // threshold, once at it, not again until the pending count grows by a
 // threshold over what the last run left; after a failure it backs off,
 // doubling up to a cap, and a success resets the backoff; a lower count
@@ -653,57 +691,44 @@ func TestServeRequiresStdio(t *testing.T) {
 // nothing.
 func TestServeMaintenanceScheduling(t *testing.T) {
 	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
-	loose := int64(0)
-	runs := 0
 	fail := errors.New("repository is busy")
-	var nextErr error
+	idle := &serveIdleFakes{}
 	s := &server{
-		due: maintenanceapp.DuePolicy{Enabled: true, Threshold: 100, Clock: serveTestClock(func() time.Time { return now })},
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		objectStats: func(context.Context) (domain.ObjectStats, error) {
-			return domain.ObjectStats{PendingObjects: loose}, nil
-		},
-		maintain: func(context.Context) (maintenanceapp.RunResult, error) {
-			runs++
-			if nextErr != nil {
-				return maintenanceapp.RunResult{}, nextErr
-			}
-			// A geometric repack keeps small packs; unreachable objects
-			// younger than the grace period stay loose.
-			return maintenanceapp.RunResult{After: domain.ObjectStats{PendingObjects: 60}}, nil
-		},
+		due:  maintenanceapp.DuePolicy{Enabled: true, Threshold: 100, Clock: serveTestClock(func() time.Time { return now })},
+		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		deps: Deps{Resident: idle, Maintenance: idle},
 	}
 	ctx := context.Background()
 
-	loose = 99
+	idle.loose = 99
 	s.maybeMaintain(ctx)
-	if runs != 0 {
+	if idle.runs != 0 {
 		t.Fatal("below the threshold nothing runs")
 	}
-	loose = 100
+	idle.loose = 100
 	s.maybeMaintain(ctx)
-	if runs != 1 {
+	if idle.runs != 1 {
 		t.Fatal("at the threshold maintenance runs")
 	}
-	loose = 150
+	idle.loose = 150
 	s.maybeMaintain(ctx)
-	if runs != 1 {
+	if idle.runs != 1 {
 		t.Fatal("leftover loose objects must not retrigger maintenance until the count grows by a threshold")
 	}
-	loose = 160
-	nextErr = fail
+	idle.loose = 160
+	idle.err = fail
 	s.maybeMaintain(ctx)
-	if runs != 2 || !s.due.NotBefore.Equal(now.Add(maintenanceapp.DueMinBackoff)) {
-		t.Fatalf("a failure must back off, runs=%d next=%v", runs, s.due.NotBefore)
+	if idle.runs != 2 || !s.due.NotBefore.Equal(now.Add(maintenanceapp.DueMinBackoff)) {
+		t.Fatalf("a failure must back off, runs=%d next=%v", idle.runs, s.due.NotBefore)
 	}
 	s.maybeMaintain(ctx)
-	if runs != 2 {
+	if idle.runs != 2 {
 		t.Fatal("no attempt during the backoff")
 	}
 	now = now.Add(maintenanceapp.DueMinBackoff)
 	s.maybeMaintain(ctx)
-	if runs != 3 || !s.due.NotBefore.Equal(now.Add(2*maintenanceapp.DueMinBackoff)) {
-		t.Fatalf("the backoff must double, runs=%d next=%v", runs, s.due.NotBefore)
+	if idle.runs != 3 || !s.due.NotBefore.Equal(now.Add(2*maintenanceapp.DueMinBackoff)) {
+		t.Fatalf("the backoff must double, runs=%d next=%v", idle.runs, s.due.NotBefore)
 	}
 	for i := 0; i < 10; i++ {
 		now = s.due.NotBefore
@@ -713,21 +738,21 @@ func TestServeMaintenanceScheduling(t *testing.T) {
 		t.Fatalf("the backoff must be capped, got %v", got)
 	}
 	now = s.due.NotBefore
-	nextErr = nil
+	idle.err = nil
 	s.maybeMaintain(ctx)
 	if s.due.Failures != 0 || !s.due.NotBefore.IsZero() || s.due.Baseline != 60 {
 		t.Fatalf("success must reset the backoff: %+v", s.due)
 	}
-	loose = 10
+	idle.loose = 10
 	s.maybeMaintain(ctx)
 	if s.due.Baseline != 10 {
 		t.Fatal("an external repack must lower the baseline")
 	}
 	s.due.Enabled = false
-	loose = 1000
-	runsBefore := runs
+	idle.loose = 1000
+	runsBefore := idle.runs
 	s.maybeMaintain(ctx)
-	if runs != runsBefore {
+	if idle.runs != runsBefore {
 		t.Fatal("--auto-maintenance=false must disable maintenance")
 	}
 }

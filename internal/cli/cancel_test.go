@@ -51,7 +51,6 @@ func (p cancellingPut) Put(ctx context.Context, collection, docID string, payloa
 // ends after main moved leaves the write complete and reported. In both
 // cases the repository verifies, and the next write works.
 func TestADocPutWhoseContextEndsLeavesTheRepositoryWhole(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := cliInitRepoForTest(t)
 	seed := cliPutDocForTest(t, repo, "users", "seed", `{"v":0}`)
 	put := func(before bool, id string) (int, string, string) {
@@ -62,7 +61,7 @@ func TestADocPutWhoseContextEndsLeavesTheRepositoryWhole(t *testing.T) {
 		deps.Docs = cancellingDocs{Documents: deps.Docs, cancel: cancel, before: before}
 		var stdout, stderr bytes.Buffer
 		code := runInvocation(ctx, invocation{
-			Args:   []string{"--repo", repo, "--json", "--sync=false", "--durability", "relaxed", "doc", "put", "users", id, "--payload", `{"v":1}`},
+			Env: noEnv, Args: []string{"--repo", repo, "--json", "--sync=false", "--durability", "relaxed", "doc", "put", "users", id, "--payload", `{"v":1}`},
 			Stdout: &stdout, Stderr: &stderr, Deps: deps,
 		}).Code
 		return code, stdout.String(), stderr.String()

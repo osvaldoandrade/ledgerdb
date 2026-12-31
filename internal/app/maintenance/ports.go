@@ -6,9 +6,9 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 )
 
-// The ports of SnapshotService and GCService. The git adapter implements the
-// stores and the executor, bound to the repository the service is bound to,
-// so none of their methods takes a repository path; the codecs, the clock
+// The ports of SnapshotService. The git adapter implements the stores,
+// bound to the repository the service is bound to, so none of their
+// methods takes a repository path; the codecs, the clock
 // and the id generator of a snapshot are the ones the composition root
 // builds once per process. An implementation must be safe for the
 // concurrent use its caller makes of the service.
@@ -42,11 +42,4 @@ type SnapshotPorts struct {
 	Patcher       chain.Patcher
 	Clock         chain.Clock
 	IDs           chain.IDGenerator
-}
-
-// GCExecutor runs `git gc` on its repository.
-type GCExecutor interface {
-	// RunGC runs git gc while holding the repository lock exclusively. A
-	// blank prune keeps git's default expiry of unreachable objects.
-	RunGC(ctx context.Context, prune string) error
 }

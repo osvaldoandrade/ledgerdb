@@ -861,31 +861,6 @@ func TestCharRunDurations(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// GC
-// ---------------------------------------------------------------------------
-
-// TestCharGCErrors pins that GC stops on a blank bound path before the
-// executor is called and that the executor's error is returned as it is: the
-// CLI maps the adapter's "repository busy" and usage errors to exit codes by
-// identity, so a wrapper added here would change them.
-func TestCharGCErrors(t *testing.T) {
-	executor := &fakeGCExecutor{prune: "untouched"}
-	for _, repoPath := range []string{"", " \t"} {
-		if err := NewGCService(repoPath, executor).GC(context.Background(), GCOptions{Prune: "now"}); err != domain.ErrRepoPathRequired {
-			t.Fatalf("path %q: error %v", repoPath, err)
-		}
-	}
-	if executor.prune != "untouched" {
-		t.Fatalf("the executor was called with the expiry %q", executor.prune)
-	}
-
-	busy := errors.New("repository is busy")
-	if err := NewGCService(t.TempDir(), &fakeGCExecutor{err: busy}).GC(context.Background(), GCOptions{}); err != busy {
-		t.Fatalf("error %v, want the executor's error itself", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
 // Snapshot
 // ---------------------------------------------------------------------------
 

@@ -2,6 +2,7 @@ package wire
 
 import (
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
+	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	migrateapp "github.com/osvaldoandrade/ledgerdb/internal/app/migrate"
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/filesystem"
@@ -12,8 +13,9 @@ import (
 // The document use cases are built as the SDK builds them (core.Repo),
 // bound to the repository of cfg, on a store with the settings of cfg and
 // with its stream layout and history mode; put, patch and revert validate
-// the documents of the collections that enforce their schema. Each comes
-// back as the interface its command declares (cli.DocPutter and the others).
+// the documents of the collections that enforce their schema. Put and get
+// come back as the interface their command declares (cli.DocPutter,
+// cli.DocGetter), which tests of the CLI fake.
 
 // PutService implements cli.Documents: `doc put` in the repository of cfg.
 func (p *Process) PutService(cfg cli.Config) cli.DocPutter {
@@ -27,24 +29,24 @@ func (p *Process) GetService(cfg cli.Config) cli.DocGetter {
 
 // PatchService implements cli.Documents: `doc patch` in the repository of
 // cfg.
-func (p *Process) PatchService(cfg cli.Config) cli.DocPatcher {
+func (p *Process) PatchService(cfg cli.Config) *docapp.PatchService {
 	return p.repo(cfg).PatchService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // DeleteService implements cli.Documents: `doc delete` in the repository of
 // cfg.
-func (p *Process) DeleteService(cfg cli.Config) cli.DocDeleter {
+func (p *Process) DeleteService(cfg cli.Config) *docapp.DeleteService {
 	return p.repo(cfg).DeleteService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // RevertService implements cli.Documents: `doc revert` in the repository of
 // cfg.
-func (p *Process) RevertService(cfg cli.Config) cli.DocReverter {
+func (p *Process) RevertService(cfg cli.Config) *docapp.RevertService {
 	return p.repo(cfg).RevertService(cfg.StreamLayout, cfg.HistoryMode)
 }
 
 // LogService implements cli.Documents: `doc log` in the repository of cfg.
-func (p *Process) LogService(cfg cli.Config) cli.DocLogger {
+func (p *Process) LogService(cfg cli.Config) *docapp.LogService {
 	return p.repo(cfg).LogService(cfg.StreamLayout)
 }
 
@@ -57,7 +59,7 @@ func (p *Process) CollectionService(cfg cli.Config) cli.CollectionApplier {
 // PolicyService implements cli.Collections: the schema enforcement switch of
 // `collection apply --enforce-schema` of the repository of cfg, on a store of
 // cfg, which keeps the policies of its collections.
-func (p *Process) PolicyService(cfg cli.Config) cli.SchemaEnforcer {
+func (p *Process) PolicyService(cfg cli.Config) *collectionapp.PolicyService {
 	return collectionapp.NewPolicyService(cfg.RepoPath, p.repo(cfg).Store)
 }
 

@@ -49,8 +49,8 @@ var testClock fakes.StrictClock
 func TestMain(m *testing.M) {
 	cli.SetTestDeps(func(closeIdle bool) (cli.Deps, func()) {
 		process := wire.NewProcess(wire.WithClock(&testClock))
-		process.Git.SetClosePackFilesWhenIdle(closeIdle)
-		return process.Deps(), process.Close
+		process.Core.Git.SetClosePackFilesWhenIdle(closeIdle)
+		return process.Deps(), process.Core.Close
 	})
 	if err := testutil.IsolateGitProcess(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

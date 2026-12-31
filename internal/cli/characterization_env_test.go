@@ -22,11 +22,16 @@ import (
 // value is not checked here either: an unknown level, format or durability
 // only fails when a command uses it (TestCharacterizationEnvironmentEffects).
 //
-// The defaults are read when the command tree is built (newRootCmd, which
-// builds it from its table of commands on the Deps of the invocation):
-// reading the environment later, or once per process, would change what
-// "ledgerdb --help" and every command see.
+// The defaults are read when the command tree is built (CommandTree, which
+// builds it from its table of commands on the Deps and in the environment
+// of the invocation): reading the environment later, or once per process,
+// would change what "ledgerdb --help" and every command see.
+//
+// Each case builds its tree in an environment of its own, which holds its
+// one variable and nothing else, so the cases set nothing in the test
+// process and run in parallel.
 func TestCharacterizationEnvironmentDefaults(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		variable string
 		value    string
@@ -70,9 +75,8 @@ func TestCharacterizationEnvironmentDefaults(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.variable+"="+tc.value, func(t *testing.T) {
-			isolateCLIEnv(t)
-			t.Setenv(tc.variable, tc.value)
-			flag := CommandTree().PersistentFlags().Lookup(tc.flag)
+			t.Parallel()
+			flag := CommandTree(Deps{}, testEnv{tc.variable: tc.value}.get, false).PersistentFlags().Lookup(tc.flag)
 			if flag == nil {
 				t.Fatalf("--%s is not a global flag", tc.flag)
 			}
@@ -84,11 +88,7 @@ func TestCharacterizationEnvironmentDefaults(t *testing.T) {
 	}
 
 	// --repo and --json have no variable: no LEDGERDB_* value changes them.
-	isolateCLIEnv(t)
-	for _, name := range []string{"LEDGERDB_REPO", "LEDGERDB_JSON"} {
-		t.Setenv(name, "set")
-	}
-	flags := CommandTree().PersistentFlags()
+	flags := CommandTree(Deps{}, testEnv{"LEDGERDB_REPO": "set", "LEDGERDB_JSON": "set"}.get, false).PersistentFlags()
 	if repo, asJSON := flags.Lookup("repo").DefValue, flags.Lookup("json").DefValue; repo != "." || asJSON != "false" {
 		t.Fatalf("defaults of --repo and --json are %q and %q, want \".\" and \"false\"", repo, asJSON)
 	}
@@ -168,7 +168,7 @@ func TestCharacterizationAutoSyncVariable(t *testing.T) {
 	charRemote(t, remote)
 	run := func(args ...string) {
 		t.Helper()
-		if code, _, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...); code != 0 {
+		if code, _, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...); code != 0 {
 			t.Fatalf("ledgerdb %s: exit %d: %s", strings.Join(args, " "), code, stderr)
 		}
 	}
@@ -248,7 +248,7 @@ func TestCharacterizationSigning(t *testing.T) {
 		"user.signingkey", "DEFAULT-KEY",
 	)
 
-	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
+	if code, _, stderr := charInvoke(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
 		t.Fatalf("init: exit %d: %s", code, stderr)
 	}
 	// signedWith runs a write and returns the key its commit was signed
@@ -261,7 +261,7 @@ func TestCharacterizationSigning(t *testing.T) {
 		for key, value := range env {
 			t.Setenv(key, value)
 		}
-		code, _, stderr := cliInvokeForTest(t, append([]string{"--repo", repo}, args...)...)
+		code, _, stderr := charInvoke(t, append([]string{"--repo", repo}, args...)...)
 		for key := range env {
 			t.Setenv(key, "")
 		}

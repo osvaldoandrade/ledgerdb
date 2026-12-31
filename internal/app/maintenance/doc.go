@@ -1,9 +1,10 @@
 // Package maintenance holds the use cases that keep a LedgerDB repository
 // cheap to read and small on disk: snapshot compaction of document streams
-// (SnapshotService), `git gc` (GCService) and the routine maintenance run
-// (RunService: pack refs, expire reflogs, repack, prune, an optional fsck and
-// the compaction of the SQLite sidecar), with the record of each run that
-// `doctor` reads afterwards.
+// (SnapshotService) and the routine maintenance run (RunService: pack refs,
+// expire reflogs, repack, prune, an optional fsck and the compaction of the
+// SQLite sidecar), with the record of each run that `doctor` reads
+// afterwards. `git gc` is no use case: its command hands the expiry to the
+// store.
 //
 // The package does no I/O itself. Git, the sidecar, the clock, and the
 // codecs and the id generator of a snapshot are reached through the ports

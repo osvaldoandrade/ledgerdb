@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 )
@@ -38,8 +37,8 @@ type watchIndex struct {
 
 // IndexSync returns w as the sync and a sidecar that closes without an
 // error.
-func (w *watchIndex) IndexSync(context.Context, Config, string, bool) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
-	return func(indexapp.Observer) IndexSyncer { return w }, io.NopCloser(nil), nil
+func (w *watchIndex) IndexSync(context.Context, Config, string, bool) (Sidecar, error) {
+	return Sidecar{New: func(indexapp.Observer) IndexSyncer { return w }, Closer: io.NopCloser(nil)}, nil
 }
 
 // Sync counts the sync, tells the test, and reports one commit applied.
@@ -52,16 +51,17 @@ func (w *watchIndex) Sync(context.Context, indexapp.SyncOptions) (indexapp.SyncR
 }
 
 // ServeMetrics keeps the error callback and serves nothing.
-func (w *watchIndex) ServeMetrics(_ context.Context, addr string, _ bool, onError func(error)) (indexapp.Observer, string, func() error, error) {
+func (w *watchIndex) ServeMetrics(_ context.Context, addr string, _ bool, onError func(error)) (MetricsServer, error) {
 	w.metrics = onError
-	return indexapp.NewCombinedObserver(), addr, func() error { return nil }, nil
+	return MetricsServer{Observer: indexapp.NewCombinedObserver(), Addr: addr, Stop: func() error { return nil }}, nil
 }
 
 // OpenAuditLog keeps the error callback and starts a goroutine that writes
 // one record after the other to stdout until the log is closed, as the
 // flusher of the audit log does.
-func (w *watchIndex) OpenAuditLog(_ context.Context, _ string, stdout io.Writer, _ time.Duration, onError func(error)) (indexapp.Observer, io.Closer, error) {
-	w.audit = onError
+func (w *watchIndex) OpenAuditLog(_ context.Context, opts AuditLogOptions) (AuditLog, error) {
+	stdout := opts.Stdout
+	w.audit = opts.OnError
 	w.stop = make(chan struct{})
 	w.wg.Add(1)
 	go func() {
@@ -75,7 +75,7 @@ func (w *watchIndex) OpenAuditLog(_ context.Context, _ string, stdout io.Writer,
 			}
 		}
 	}()
-	return indexapp.NewCombinedObserver(), watchAuditLog{w}, nil
+	return AuditLog{Observer: indexapp.NewCombinedObserver(), Closer: watchAuditLog{w}}, nil
 }
 
 // watchAuditLog is the audit log of a watchIndex, to close.
@@ -93,10 +93,9 @@ func (l watchAuditLog) Close() error {
 // stdout, a buffer without a lock of its own, and to stderr.
 func watchRun(t *testing.T, ctx context.Context, index *watchIndex, args ...string) (int, string, string) {
 	t.Helper()
-	isolateCLIEnv(t)
 	stderr := &serveLogBuffer{}
 	args = append([]string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db"}, args...)
-	run := invoke(ctx, invocation{Args: args, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}}})
+	run := invoke(ctx, invocation{Args: args, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index}})
 	return run.Code, run.Stdout, stderr.String()
 }
 
@@ -155,12 +154,11 @@ func TestIndexWatchReportsAMetricsFailureFromItsLoop(t *testing.T) {
 			during = stderrSoFar()
 		}
 	}
-	isolateCLIEnv(t)
 	stderr := &serveLogBuffer{}
 	stderrSoFar = stderr.String
 	code := runInvocation(context.Background(), invocation{
-		Args:   []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--once", "--quiet", "--metrics-addr", "127.0.0.1:0"},
-		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}},
+		Env: noEnv, Args: []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--once", "--quiet", "--metrics-addr", "127.0.0.1:0"},
+		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index},
 	}).Code
 	if during != "" {
 		t.Errorf("the callback of the metrics server wrote %q to stderr itself; want it to leave the report to the loop", during)
@@ -202,12 +200,11 @@ func TestIndexWatchReportsAFailedAuditFlushFromItsLoop(t *testing.T) {
 			cancel()
 		}
 	}
-	isolateCLIEnv(t)
 	stderr := &serveLogBuffer{}
 	stderrSoFar = stderr.String
 	code := runInvocation(ctx, invocation{
-		Args:   []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--interval", "1ms", "--quiet", "--audit-log", "audit.jsonl"},
-		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}},
+		Env: noEnv, Args: []string{"--repo", filepath.Join(t.TempDir(), "repo"), "index", "watch", "--db", "index.db", "--interval", "1ms", "--quiet", "--audit-log", "audit.jsonl"},
+		Stdout: io.Discard, Stderr: stderr, Deps: Deps{Repo: portsRepo{}, Index: index},
 	}).Code
 	if during != "" {
 		t.Errorf("the callback of the audit log wrote %q to stderr itself; want it to leave the report to the loop", during)

@@ -188,7 +188,6 @@ func (w goneWriter) Write([]byte) (int, error) { return 0, w.err }
 // failed in silence, nothing was left for the close to flush, and a watch
 // that lost every record of its audit log printed nothing at all.
 func TestIndexWatchPrintsAnAuditFlushThatFailsWhileItRuns(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	mustInvokeOwn(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "t")
 	for _, id := range []string{"a", "b", "c"} {
@@ -201,7 +200,7 @@ func TestIndexWatchPrintsAnAuditFlushThatFailsWhileItRuns(t *testing.T) {
 	done := make(chan int, 1)
 	go func() {
 		done <- runInvocation(ctx, invocation{
-			Args: []string{"--repo", repo, "index", "watch", "--db", filepath.Join(t.TempDir(), "index.db"), "--fetch=false",
+			Env: noEnv, Args: []string{"--repo", repo, "index", "watch", "--db", filepath.Join(t.TempDir(), "index.db"), "--fetch=false",
 				"--interval", "5ms", "--quiet", "--audit-log", "-", "--audit-flush-interval", "1ms"},
 			Stdin: strings.NewReader(""), Stdout: goneWriter{err: io.ErrClosedPipe}, Stderr: stderr, Deps: ownTestDeps(),
 		}).Code

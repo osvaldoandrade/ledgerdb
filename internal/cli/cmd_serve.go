@@ -24,7 +24,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
-	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
@@ -58,49 +57,25 @@ const (
 	serveStreamBase64 = "base64"
 )
 
-// serveAnnotation is the cobra annotation by which the constructor of a
-// command says how serve treats it; its values are serveRoles. A command
-// without it runs inside serve like any other and leaves the sidecar alone.
-const serveAnnotation = "ledgerdb/serve"
-
-// serveMarks are, by role, the annotations a constructor gives its command
-// (Annotations: opts.marks[role]): the map every command of that role in
-// every tree of one serve shares. The zero value holds nil maps and marks
-// nothing, which is what every tree but those of the requests of serve is
-// built with: nobody else reads the marks.
-//
-// Invariants: never written once made; cobra only reads the annotations of
-// a command.
-// Why maps made once by serve, and none elsewhere: a map cannot be laid out
-// by the linker, so a literal in every constructor would allocate one per
-// marked command each time a tree is built, which is every invocation and
-// every request of serve.
-type serveMarks [len(serveRoles)]map[string]string
-
-// newServeMarks returns the marks of one serve process.
-func newServeMarks() serveMarks {
-	return serveMarks{
-		roleMutating:    {serveAnnotation: serveRoles[roleMutating]},
-		roleUnsupported: {serveAnnotation: serveRoles[roleUnsupported]},
-	}
-}
-
-// serveRole is one way serve treats a command apart.
+// serveRole is how serve treats a command.
 type serveRole uint8
 
-// The roles a constructor gives its command (serveMarks).
+// The roles of a command inside serve (serveRoles).
 const (
-	// roleMutating marks a command that changes refs/heads/main or the
-	// index specs of its repository (the document writes, maintenance
-	// snapshot, sync, collection apply, migrate apply), and restore, which
-	// the help of serve lists with them: after one of them succeeds against
-	// the serve repository, --index-db is refreshed. Any request that moves
-	// main (also from another process) triggers that too.
-	roleMutating serveRole = iota
-	// roleUnsupported marks a command that cannot run inside the resident
-	// process: it never returns, blocking every later request (serve, index
-	// watch), or reads the process stdin, which carries the requests
-	// (repl).
+	// roleNone is the role of every command serveRoles does not list: it
+	// runs inside serve like any other and leaves the sidecar alone.
+	roleNone serveRole = iota
+	// roleMutating is the role of a command that changes refs/heads/main or
+	// the index specs of its repository (the document writes, maintenance
+	// snapshot, sync, collection apply, migrate apply), and of restore,
+	// which the help of serve lists with them: after one of them succeeds
+	// against the serve repository, --index-db is refreshed. Any request
+	// that moves main (also from another process) triggers that too.
+	roleMutating
+	// roleUnsupported is the role of a command that cannot run inside the
+	// resident process: it never returns, blocking every later request
+	// (serve, index watch), or reads the process stdin, which carries the
+	// requests (repl).
 	roleUnsupported
 )
 
@@ -108,12 +83,58 @@ const (
 // the linker lays it out and nothing runs for it at start-up, in serve or in
 // any other command; a map would be built by an init function on every run.
 var (
-	// serveRoles are the values of serveAnnotation, by role.
-	serveRoles = [...]string{roleMutating: "mutating", roleUnsupported: "unsupported"}
+	// serveRoles lists the commands serve treats apart, each by its path
+	// below the root ("doc put") and with its role, sorted by path. A test
+	// checks that every path names a command of the tree and that the paths
+	// are in order: a command that is renamed, or added with a role, is
+	// changed here.
+	serveRoles = [...]struct {
+		path string
+		role serveRole
+	}{
+		{"collection apply", roleMutating},
+		{"doc delete", roleMutating},
+		{"doc patch", roleMutating},
+		{"doc put", roleMutating},
+		{"doc revert", roleMutating},
+		{"index watch", roleUnsupported},
+		{"maintenance snapshot", roleMutating},
+		{"migrate apply", roleMutating},
+		{"repl", roleUnsupported},
+		{"restore", roleMutating},
+		{"serve", roleUnsupported},
+		{"sync", roleMutating},
+	}
 	// processStdinPaths name the process stdin; a command that read one
 	// inside serve would consume the protocol stream.
 	processStdinPaths = []string{"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "CONIN$"}
 )
+
+// serveRoleOf returns how serve treats cmd, by its path below the root of
+// its tree ("doc put"): its role in serveRoles, roleNone for a command the
+// table does not list, the root itself among them.
+//
+// Requires: cmd is a command of a tree of CommandTree, whose commands are at
+// most one group below the root.
+// Concurrency: reads cmd; safe on the goroutine of its tree.
+// Why the path is put together here, from the two names, and not asked of
+// cobra: a path that nothing keeps costs no allocation, and serve asks for
+// the role of every request.
+//
+// Time: O(r) | Space: O(1), where r is the number of rows of the table; a
+// row whose path has another length costs one comparison.
+func serveRoleOf(cmd *cobra.Command) serveRole {
+	path := cmd.Name()
+	if group := cmd.Parent(); group != nil && group.HasParent() {
+		path = group.Name() + " " + path
+	}
+	for _, row := range serveRoles {
+		if row.path == path {
+			return row.role
+		}
+	}
+	return roleNone
+}
 
 // serveOptions are the flags of serve, and what its invocation hands to
 // every request.
@@ -136,9 +157,9 @@ type serveOptions struct {
 //
 // Errors: a validation error for flags serveOptions.validate rejects; those
 // of newServer and of server.serveStdio.
-// Concurrency: serve owns the process while it runs: its default logger,
-// which the pre-run of its invocation installed, its signals and its
-// background compaction.
+// Concurrency: serve owns the process while it runs: its logger, which the
+// pre-run of its invocation handed over, its signals and its background
+// compaction.
 //
 // Time: O(1) | Space: O(1) to build; see server.run to run.
 func newServeCmd(opts *RootOptions) *cobra.Command {
@@ -179,7 +200,6 @@ maintenance (objects outside the largest pack, loose ones included),
 EOF on stdin ends the process with exit code 0; SIGINT/SIGTERM end it after
 the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
 		Args:              noArgs,
-		Annotations:       opts.marks[roleUnsupported],
 		PersistentPreRunE: opts.configure,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := so.validate(); err != nil {
@@ -188,14 +208,14 @@ the in-flight request. stdout carries protocol lines only; logs go to stderr.`,
 			so.passOn = passedOn(cmd)
 			// The logger is the one the pre-run configured from the flags
 			// of serve; a request never replaces it.
-			srv, err := newServer(opts.RepoFlag, opts.Config, so, opts.log, opts.deps)
+			srv, err := newServer(opts, so)
 			if err != nil {
 				return err
 			}
 			// Resident process: merge write packs in the background, and
 			// finish any merge before exiting.
-			opts.deps.Resident.CompactInBackground()
-			defer opts.deps.Resident.WaitCompaction()
+			opts.deps.Compaction.SetBackgroundCompaction(true)
+			defer opts.deps.Compaction.WaitBackgroundCompaction()
 			return srv.serveStdio(cmd)
 		},
 	}
@@ -273,19 +293,11 @@ type requestLine struct {
 	oversized bool
 }
 
-// wallClock is the clock of serve's backoffs: the time of the process, with
-// its monotonic reading, so that a wait is not cut short or stretched when
-// the wall clock is set. Tests give the server a clock of their own.
-type wallClock struct{}
-
-// Now returns the current time (time.Now).
-func (wallClock) Now() time.Time { return time.Now() }
-
 // server is the state of one serve process.
 //
 // Invariants: cfg.RepoPath and indexDB are absolute (indexDB "" for no
-// sidecar); cfg, args, deps and prepare are set once. behind.failures is
-// zero exactly while the last write-through succeeded, or none ran; the
+// sidecar); cfg, args, deps, env and prepare are set once. behind.failures
+// is zero exactly while the last write-through succeeded, or none ran; the
 // rest of behind means something only while it is not.
 // Concurrency: only the goroutine of the request loop (run) touches it.
 type server struct {
@@ -302,18 +314,20 @@ type server struct {
 	indexDB string        // --index-db
 	idle    time.Duration // --maintenance-idle
 	maxLine int           // the longest request line read: serveMaxLine; tests lower it
-	log     *slog.Logger  // serve's logger, which is also the default logger of its process
-	clock   chain.Clock   // the clock of the backoffs; tests replace it
+	log     *slog.Logger  // serve's logger, which is also the logger of its process
+	// clock is the clock of the backoff of the write-through: the one of
+	// the due policy, which the composition root gave it.
+	clock chain.Clock
 	// deps are the dependencies of the process serve runs in: every request
 	// runs on them, so the requests share its repository handles,
 	// compaction and schema cache.
 	deps Deps
+	// env is the environment of the invocation of serve: every request
+	// reads its own through it.
+	env func(string) string
 	// prepare adjusts the command tree of every request before it runs:
 	// refuseUnsupported, to which tests add commands of their own.
 	prepare func(root *cobra.Command, args []string)
-	// marks are the annotations the commands of every request tree get, by
-	// which serve tells the ones it refuses and the ones that write.
-	marks serveMarks
 
 	// indexedHead is the main commit the last successful write-through
 	// reached. Any other head (written by a request or another process) makes
@@ -330,22 +344,20 @@ type server struct {
 		retryAt  time.Time
 	}
 
-	// due decides when idle maintenance runs (see maybeMaintain);
-	// objectStats and maintain count the objects of the serve repository and
-	// run maintenance on it. Tests replace the last two.
-	due         maintenanceapp.DuePolicy
-	objectStats func(ctx context.Context) (domain.ObjectStats, error)
-	maintain    func(ctx context.Context) (maintenanceapp.RunResult, error)
+	// due decides when idle maintenance runs (see maybeMaintain): the
+	// policy the composition root built, on the clock of the process.
+	due maintenanceapp.DuePolicy
 }
 
-// newServer returns the state of a serve process on the repository at
-// repoFlag, the serve --repo as given, with the settings of cfg, which logs
-// to logger and runs every request on deps.
+// newServer returns the state of a serve process for the invocation of
+// opts: on the repository of its --repo as given, with the settings of its
+// Config, which logs to its logger and runs every request on its
+// dependencies and in its environment.
 //
-// Guarantees: deps is not called here; the counts and runs of maintenance
-// reach it only when idle maintenance is due. Every request gets the serve
-// repository and so.passOn, but for its --repo, which the absolute path
-// replaces.
+// Guarantees: of the dependencies only Resident.DuePolicy is called here,
+// which builds a value; the counts and runs of maintenance reach them only
+// when idle maintenance is due. Every request gets the serve repository and
+// so.passOn, but for its --repo, which the absolute path replaces.
 // Errors: the cause, wrapped, when a path cannot be made absolute; the
 // error names the failed step.
 // Why serve resolves its --repo itself, and even a blank one (the working
@@ -354,11 +366,12 @@ type server struct {
 //
 // Time: O(n) | Space: O(n), where n is the length of the two paths and of
 // so.passOn, plus that of the working directory for a relative path.
-func newServer(repoFlag string, cfg Config, so serveOptions, logger *slog.Logger, deps Deps) (*server, error) {
-	repoPath, err := filepath.Abs(strings.TrimSpace(repoFlag))
+func newServer(opts *RootOptions, so serveOptions) (*server, error) {
+	repoPath, err := filepath.Abs(strings.TrimSpace(opts.RepoFlag))
 	if err != nil {
 		return nil, fmt.Errorf("resolve repository path: %w", err)
 	}
+	cfg := opts.Config
 	cfg.RepoPath = repoPath
 	indexDB := strings.TrimSpace(so.indexDB)
 	if indexDB != "" {
@@ -373,29 +386,20 @@ func newServer(repoFlag string, cfg Config, so serveOptions, logger *slog.Logger
 			args = append(args, flag)
 		}
 	}
-	s := &server{
+	due := opts.deps.Resident.DuePolicy(so.autoMaintenance, int64(so.looseThreshold))
+	return &server{
 		cfg:     cfg,
 		args:    args,
 		indexDB: indexDB,
 		idle:    so.idle,
 		maxLine: serveMaxLine,
-		log:     logger,
-		clock:   wallClock{},
-		deps:    deps,
+		log:     opts.log,
+		clock:   due.Clock,
+		deps:    opts.deps,
+		env:     opts.env,
 		prepare: refuseUnsupported,
-		marks:   newServeMarks(),
-		due:     maintenanceapp.DuePolicy{Enabled: so.autoMaintenance, Threshold: int64(so.looseThreshold), Clock: wallClock{}},
-	}
-	s.objectStats = func(ctx context.Context) (domain.ObjectStats, error) {
-		return s.deps.Resident.ObjectStats(ctx, s.cfg)
-	}
-	s.maintain = func(ctx context.Context) (maintenanceapp.RunResult, error) {
-		return s.deps.Maintenance.RunService(s.cfg).Run(ctx, maintenanceapp.RunOptions{
-			DBPath:      s.indexDB,
-			LockTimeout: autoMaintenanceLockTimeout,
-		})
-	}
-	return s, nil
+		due:     due,
+	}, nil
 }
 
 // serveStdio runs the protocol on the streams of cmd. When its input is the
@@ -605,7 +609,7 @@ func (s *server) handleLine(ctx context.Context, line requestLine) serveResponse
 // Time: O(m) | Space: O(m), where m is the length of err's text.
 func rejectRequest(id json.RawMessage, err error) serveResponse {
 	var stderr bytes.Buffer
-	_ = writeCLIError(&stderr, validationError(err), true)
+	_ = writeCLIError(&stderr, validationError(err), true, nil)
 	return serveResponse{ID: id, ExitCode: ExitInvalid, Stderr: stderr.String()}
 }
 
@@ -664,8 +668,9 @@ func (s *server) execute(ctx context.Context, req serveRequest) serveResponse {
 //
 // Guarantees: a panic is logged with its stack and answered as an internal
 // error (exit 1) on stderr, as JSON when args ask for it (argsRequestJSON).
-// The default logger of the process stays serve's: the tree of a request
-// builds a logger of its own and installs none (RootOptions.logging).
+// The logger of the process stays serve's: the tree of a request builds a
+// logger of its own and hands it to nobody (RootOptions.logging). The
+// request reads the environment serve was started in.
 //
 // Time: see runInvocation.
 func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (result invocationResult) {
@@ -673,7 +678,7 @@ func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, std
 		if recovered := recover(); recovered != nil {
 			s.log.Error("serve: request panicked", "panic", recovered, "stack", string(debug.Stack()))
 			exitErr := ExitError{Code: ExitInternal, Kind: KindInternal, Err: fmt.Errorf("internal error: %v", recovered)}
-			_ = writeCLIError(stderr, exitErr, argsRequestJSON(args))
+			_ = writeCLIError(stderr, exitErr, argsRequestJSON(args), s.env)
 			result = invocationResult{Code: ExitInternal}
 		}
 	}()
@@ -682,16 +687,17 @@ func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, std
 		Stdin:   stdin,
 		Stdout:  stdout,
 		Stderr:  stderr,
+		Env:     s.env,
 		Prepare: s.prepare,
 		Deps:    s.deps,
-		Marks:   s.marks,
 	})
 }
 
 // refuseUnsupported makes the command args resolve to in root fail with a
 // validation error ("<command> is not supported inside serve") instead of
-// running, when its constructor marked it roleUnsupported.
+// running, when its role is roleUnsupported (serveRoleOf).
 //
+// Requires: root is a tree of CommandTree.
 // Guarantees: only the command cobra will run for args is looked at, found
 // as cobra finds it; the tree is otherwise left as it was built, and the
 // children of no command are listed, which would sort them (see
@@ -705,7 +711,7 @@ func (s *server) invoke(ctx context.Context, args []string, stdin io.Reader, std
 // flags, strips the flags from the arguments and scans the subcommands.
 func refuseUnsupported(root *cobra.Command, args []string) {
 	cmd, _, err := root.Find(args)
-	if err != nil || cmd.Annotations[serveAnnotation] != serveRoles[roleUnsupported] {
+	if err != nil || serveRoleOf(cmd) != roleUnsupported {
 		return
 	}
 	name := strings.TrimPrefix(cmd.CommandPath(), root.Name()+" ")
@@ -773,12 +779,15 @@ func (s *server) writeThrough(ctx context.Context, result invocationResult) *ser
 }
 
 // wrote reports whether the request that ended with result ran, with
-// success and on the serve repository, a command marked as changing what the
+// success and on the serve repository, a command that changes what the
 // index reads (roleMutating).
+//
+// Requires: a result with the exit code 0 names its command (runInvocation
+// always does; the result of a request that panicked has neither).
 //
 // Time: O(p) | Space: O(p), where p is the length of the repository paths.
 func (s *server) wrote(result invocationResult) bool {
-	return result.Code == 0 && result.Mutating && sameDir(result.RepoFlag, s.cfg.RepoPath)
+	return result.Code == 0 && serveRoleOf(result.Cmd) == roleMutating && sameDir(result.RepoFlag, s.cfg.RepoPath)
 }
 
 // sameDir reports whether the paths a and b, trimmed and made absolute, name
@@ -838,14 +847,14 @@ func (s *server) runIndexSync(ctx context.Context) (indexapp.SyncResult, error) 
 		return indexapp.SyncResult{}, err
 	}
 	cfg.StreamLayout, cfg.HistoryMode = manifest.StreamLayout, manifest.HistoryMode
-	build, sidecar, err := s.deps.Index.IndexSync(ctx, cfg, s.indexDB, true)
+	sidecar, err := s.deps.Index.IndexSync(ctx, cfg, s.indexDB, true)
 	if err != nil {
 		return indexapp.SyncResult{}, err
 	}
 	defer func() {
 		_ = sidecar.Close()
 	}()
-	return build(nil).Sync(ctx, indexapp.SyncOptions{
+	return sidecar.New(nil).Sync(ctx, indexapp.SyncOptions{
 		Mode:           indexapp.ModeState,
 		AllowReset:     indexapp.ResetAllowed(cfg.HistoryMode),
 		BatchCommits:   writeThroughBatch,
@@ -856,7 +865,10 @@ func (s *server) runIndexSync(ctx context.Context) (indexapp.SyncResult, error) 
 // maybeMaintain runs maintenance between requests when the due policy of the
 // maintenance use case says so (maintenanceapp.DuePolicy): enabled, outside
 // the backoff of earlier failures, and with enough objects written since the
-// last run.
+// last run. It counts the objects of the serve repository through
+// Resident.ObjectStats and runs `maintenance run` on it, with the sidecar of
+// --index-db, through the use case of Maintenance.RunService, which gives
+// up on the repository lock after autoMaintenanceLockTimeout.
 //
 // Guarantees: a count that cannot be read skips the period, without telling
 // the policy. A skipped check is logged at debug level, a failure as a
@@ -867,7 +879,7 @@ func (s *server) maybeMaintain(ctx context.Context) {
 	if !s.due.Ready() {
 		return
 	}
-	stats, err := s.objectStats(ctx)
+	stats, err := s.deps.Resident.ObjectStats(ctx, s.cfg)
 	if err != nil {
 		s.log.Debug("serve: auto-maintenance check skipped", "repo", s.cfg.RepoPath, "error", err)
 		return
@@ -875,7 +887,10 @@ func (s *server) maybeMaintain(ctx context.Context) {
 	if !s.due.Due(stats) {
 		return
 	}
-	result, err := s.maintain(ctx)
+	result, err := s.deps.Maintenance.RunService(s.cfg).Run(ctx, maintenanceapp.RunOptions{
+		DBPath:      s.indexDB,
+		LockTimeout: autoMaintenanceLockTimeout,
+	})
 	if wait := s.due.Ran(result, err); err != nil {
 		s.log.Warn("serve: auto-maintenance failed", "repo", s.cfg.RepoPath, "error", err, "retry_in", wait)
 		return

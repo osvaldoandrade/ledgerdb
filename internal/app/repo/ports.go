@@ -20,13 +20,6 @@ type Store interface {
 	SetRemote(ctx context.Context, name, url string) error
 }
 
-// StatusStore reads the state of the repository it is bound to.
-type StatusStore interface {
-	// LoadStatus returns the HEAD and manifest of the repository, with Path
-	// left empty.
-	LoadStatus(ctx context.Context) (domain.RepoStatus, error)
-}
-
 // Cloner copies a remote repository. It is not bound to a repository: the
 // clone's target is an argument.
 type Cloner interface {

@@ -1,8 +1,8 @@
 // Package remote holds the use cases that keep a repository in step with
-// its origin: fetch origin's main (Service.Fetch), publish local main
-// (Service.Push), integrate both sides without discarding a commit
-// (Service.Sync), and run a write between a fetch and a sync
-// (Service.WriteThenSync).
+// its origin: publish local main (Service.Push), integrate both sides
+// without discarding a commit (Service.Sync), and run a write between a
+// fetch and a sync (Service.WriteThenSync). A fetch alone is no use case:
+// its command calls the repository.
 //
 // A sync is a number of passes. Each fetches origin's main, integrates it
 // into local main and pushes the result as a fast-forward; a pass that

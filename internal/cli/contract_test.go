@@ -102,7 +102,6 @@ var (
 // queries. A tool that parses one of these outputs breaks when a key goes
 // or changes type.
 func TestCLIContract(t *testing.T) {
-	isolateCLIEnv(t)
 
 	work := t.TempDir()
 	c := &contractRunner{t: t, vars: map[string]string{
@@ -232,10 +231,12 @@ func TestCLIContract(t *testing.T) {
 	})
 }
 
-// isolateCLIEnv clears, for the rest of the test, every LEDGERDB_* variable
-// the root command reads as the default of a global flag, so a developer's
-// shell (signing keys, auto-sync, log format, durability) cannot change what
-// a test observes. charIsolate builds on it.
+// isolateCLIEnv clears, in the test process and for the rest of the test,
+// every LEDGERDB_* variable the root command reads as the default of a
+// global flag, so a developer's shell (signing keys, auto-sync, log format,
+// durability) cannot change what a test that reads the environment of the
+// test process observes: charIsolate builds on it. A test whose invocations
+// carry their own environment (invoke) needs none of this.
 //
 // Requires: a test that is not parallel (t.Setenv panics in one).
 //

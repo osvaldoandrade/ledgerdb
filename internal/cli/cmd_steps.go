@@ -38,10 +38,11 @@ func groupCmd(use, short string) *cobra.Command {
 }
 
 // spin runs step, the use case of a long command or an exchange with origin,
-// behind a spinner on the stderr of cmd, its label drawn in style
-// (renderer.accent for the step of the command itself, renderer.dim for the
-// automatic sync around it). The spinner draws only on a terminal and never
-// with --json (spinnerEnabled), so stdout carries nothing but the result.
+// behind a spinner on the stderr of cmd, a command of the tree of opts, its
+// label drawn in style (renderer.accent for the step of the command itself,
+// renderer.dim for the automatic sync around it). The spinner draws only on
+// a terminal and never with --json (spinnerEnabled), so stdout carries
+// nothing but the result.
 //
 // Guarantees: step has returned when spin returns, and the spinner line is
 // erased (withSpinner).
@@ -49,18 +50,17 @@ func groupCmd(use, short string) *cobra.Command {
 // Concurrency: with the spinner on, step runs on a goroutine of its own
 // while this one draws; step may read the options of the command, which
 // nothing else touches meanwhile, but must not write to stderr.
-// Why asJSON and not the options: the spinner depends on the output mode
-// alone. index watch calls withSpinner itself: --quiet also turns its
-// spinner off, and it draws one per sync of its loop.
+// Why index watch calls withSpinner itself: --quiet also turns its spinner
+// off, and it draws one per sync of its loop.
 // Why a command keeps the result of its step in a variable of its own, and
 // no generic variant of spin returns it: one instance per result type puts
 // 36 KiB of types, dictionaries and tables into the binary, and every
 // process pays for the size of the binary when it starts.
 //
 // Time: O(1) | Space: O(1), plus step's and two stat system calls of stderr.
-func spin(cmd *cobra.Command, asJSON bool, style func(renderer, string) string, label string, step func() error) error {
+func spin(cmd *cobra.Command, opts *RootOptions, style func(renderer, string) string, label string, step func() error) error {
 	stderr := cmd.ErrOrStderr()
-	return withSpinner(stderr, spinnerEnabled(stderr, asJSON), style(newRenderer(stderr, asJSON), label), step)
+	return withSpinner(stderr, spinnerEnabled(stderr, opts.JSONOutput, opts.env), style(newRenderer(stderr, opts.JSONOutput, opts.env), label), step)
 }
 
 // lineWriter writes the text report of a command line by line and keeps the
@@ -82,11 +82,11 @@ type lineWriter struct {
 }
 
 // newLineWriter returns the lineWriter of a report on out, styled as out
-// is: in colour on a terminal (newRenderer).
+// is: in colour on a terminal, in the environment env reads (newRenderer).
 //
 // Time: O(1) | Space: O(1), plus one stat system call when out is a file.
-func newLineWriter(out io.Writer) *lineWriter {
-	return &lineWriter{out: out, ui: newRenderer(out, false)}
+func newLineWriter(out io.Writer, env func(string) string) *lineWriter {
+	return &lineWriter{out: out, ui: newRenderer(out, false, env)}
 }
 
 // printf writes the text format and args make (fmt.Fprintf), newlines

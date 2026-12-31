@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
-	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 )
 
@@ -67,14 +66,13 @@ func (d *portsDocs) Get(_ context.Context, collection, docID string) (docapp.Get
 // manifest), calls the use case with its arguments, prints its result, and
 // classifies its error by the sentinel it matches.
 func TestACommandRunsOnAFakeUseCase(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	docs := &portsDocs{result: docapp.GetResult{Payload: []byte(`{"a":1}`), TxHash: "h1", TxID: "t1", Op: domain.TxOpPut}}
 	run := func() (int, string, string) {
 		var stdout, stderr bytes.Buffer
 		code := runInvocation(context.Background(), invocation{
-			Args:   []string{"--repo", repo, "--json", "doc", "get", "users", "u1"},
-			Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs, Logging: plainLogging{}},
+			Env: noEnv, Args: []string{"--repo", repo, "--json", "doc", "get", "users", "u1"},
+			Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs},
 		}).Code
 		return code, stdout.String(), stderr.String()
 	}
@@ -110,11 +108,11 @@ func TestACommandRunsOnAFakeUseCase(t *testing.T) {
 type portsIndex struct {
 	Index // nil: only IndexSync is called
 
-	open func(ctx context.Context) (func(indexapp.Observer) IndexSyncer, io.Closer, error)
+	open func(ctx context.Context) (Sidecar, error)
 }
 
 // IndexSync returns what open returns for ctx.
-func (i portsIndex) IndexSync(ctx context.Context, _ Config, _ string, _ bool) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
+func (i portsIndex) IndexSync(ctx context.Context, _ Config, _ string, _ bool) (Sidecar, error) {
 	return i.open(ctx)
 }
 
@@ -126,29 +124,28 @@ func (i portsIndex) IndexSync(ctx context.Context, _ Config, _ string, _ bool) (
 // sync, without an error. An opening that fails for another reason is still
 // the error of the command.
 func TestIndexWatchEndsCleanlyWhenItsContextEndsWhileTheSidecarOpens(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	args := []string{"--repo", repo, "index", "watch", "--db", filepath.Join(t.TempDir(), "index.db"), "--interval", "1ms"}
 	run := func(ctx context.Context, index Index) (int, string) {
 		var stderr bytes.Buffer
-		code := runInvocation(ctx, invocation{Args: args, Stdout: io.Discard, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Index: index, Logging: plainLogging{}}}).Code
+		code := runInvocation(ctx, invocation{Env: noEnv, Args: args, Stdout: io.Discard, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Index: index}}).Code
 		return code, stderr.String()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	interrupted := portsIndex{open: func(ctx context.Context) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
+	interrupted := portsIndex{open: func(ctx context.Context) (Sidecar, error) {
 		cancel() // the signal arrives while the sidecar opens
 		<-ctx.Done()
-		return nil, nil, fmt.Errorf("open sqlite index: %w", ctx.Err())
+		return Sidecar{}, fmt.Errorf("open sqlite index: %w", ctx.Err())
 	}}
 	if code, stderr := run(ctx, interrupted); code != 0 || stderr != "" {
 		t.Errorf("a watch interrupted while its sidecar opens: exit %d, stderr %q; want exit 0 and no error", code, stderr)
 	}
 
 	broken := errors.New("open sqlite index: file is not a database")
-	failing := portsIndex{open: func(context.Context) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
-		return nil, nil, broken
+	failing := portsIndex{open: func(context.Context) (Sidecar, error) {
+		return Sidecar{}, broken
 	}}
 	if code, stderr := run(context.Background(), failing); code != ExitInternal || !strings.Contains(stderr, broken.Error()) {
 		t.Errorf("a watch whose sidecar does not open: exit %d, stderr %q; want exit %d and the error", code, stderr, ExitInternal)

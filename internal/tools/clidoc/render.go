@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
-	"os"
 	"regexp"
 	"strings"
 	"text/template"
@@ -35,22 +34,17 @@ var flagEnvironment = map[string]string{
 }
 
 // commandTree returns the CLI's command tree with the defaults a user gets
-// from a clean environment: LEDGERDB_* variables would otherwise leak into the
-// flag defaults on the page.
+// from a clean environment: it is built in an environment where no variable
+// is set, so no LEDGERDB_* variable of the machine that renders the page
+// shows in the flag defaults on it.
 //
-// Guarantees: every LEDGERDB_* variable of the process is unset, for good;
+// Guarantees: the environment of the process is neither read nor changed;
 // the tree is built with the zero cli.Deps, which building calls nothing of.
-// Concurrency: not safe while another goroutine reads the environment.
+// Concurrency: builds a tree its caller owns.
 //
-// Time: O(e + n) | Space: O(e + n), where e is the number of environment
-// variables, which os.Environ copies, and n the number of commands.
+// Time: O(n) | Space: O(n), where n is the number of commands and flags.
 func commandTree() *cobra.Command {
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "LEDGERDB_") {
-			_ = os.Unsetenv(name)
-		}
-	}
-	root := cli.CommandTree()
+	root := cli.CommandTree(cli.Deps{}, func(string) string { return "" }, false)
 	// cobra adds the completion command when the CLI runs, and
 	// `ledgerdb --help` lists it, so the page lists it too.
 	root.InitDefaultCompletionCmd()

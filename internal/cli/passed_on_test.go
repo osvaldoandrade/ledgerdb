@@ -86,10 +86,9 @@ func passedResponses(t *testing.T, stdout string) []serveResponse {
 // `ledgerdb --sign-key K serve` wrote unsigned commits and
 // `ledgerdb --sync=false serve` published every write.
 func TestServeHandsItsGlobalFlagsToEveryRequest(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	docs, remote := &passedDocs{}, &syncFakeRemote{}
-	deps := Deps{Repo: portsRepo{}, Docs: docs, Remote: remote, Resident: &probeDeps{}, Logging: plainLogging{}}
+	deps := Deps{Repo: portsRepo{}, Docs: docs, Remote: remote, Resident: &probeDeps{}, Compaction: &probeDeps{}}
 	requests := `{"id":1,"args":["doc","put","users","u1","--payload","{}"]}` + "\n" +
 		`{"id":2,"args":["--sync","--durability","full","--json=false","doc","put","users","u2","--payload","{}"]}` + "\n"
 
@@ -129,11 +128,10 @@ func TestServeHandsItsGlobalFlagsToEveryRequest(t *testing.T) {
 // got --repo and --json alone, so `ledgerdb --sync=false repl` published
 // the writes of its lines to origin.
 func TestReplHandsItsGlobalFlagsToEveryLine(t *testing.T) {
-	isolateCLIEnv(t)
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")
 	docs, remote := &passedDocs{}, &syncFakeRemote{}
-	deps := Deps{Repo: portsRepo{}, Docs: docs, Remote: remote, Logging: plainLogging{}}
+	deps := Deps{Repo: portsRepo{}, Docs: docs, Remote: remote}
 	script := charWriteFile(t, filepath.Join(dir, "script"),
 		"doc put users u1 --payload {}\n"+
 			"--sync --durability=full doc put users u2 --payload {}\n")
@@ -160,7 +158,6 @@ func TestReplHandsItsGlobalFlagsToEveryLine(t *testing.T) {
 // "--name=value" in the order of their names, and none that was left at its
 // default, wherever on the command line it was given.
 func TestPassedOnListsOnlyTheFlagsThatWereSet(t *testing.T) {
-	isolateCLIEnv(t)
 	cases := []struct {
 		args []string
 		want []string
@@ -211,11 +208,10 @@ func (d passedDoctor) Diagnose(context.Context, doctorapp.Options) (doctorapp.Re
 // its own --json and printed the exit status of doctor as
 // "Error (internal): doctor: warn".
 func TestReplLinesEndAsTheirCommandsDoOutsideTheREPL(t *testing.T) {
-	isolateCLIEnv(t)
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")
 	docs := &passedDocs{getErr: domain.ErrDocNotFound}
-	deps := Deps{Repo: portsRepo{}, Docs: docs, Maintenance: passedDoctor{status: doctorapp.StatusWarn}, Logging: plainLogging{}}
+	deps := Deps{Repo: portsRepo{}, Docs: docs, Maintenance: passedDoctor{status: doctorapp.StatusWarn}}
 	jsonError := "{\n  \"code\": 3,\n  \"kind\": \"not_found\",\n  \"message\": \"document not found\",\n  \"retryable\": false\n}\n"
 	textError := "Error (not_found): document not found\n"
 
@@ -233,5 +229,63 @@ func TestReplLinesEndAsTheirCommandsDoOutsideTheREPL(t *testing.T) {
 	code, stdout, stderr := passedRun(deps, "", "--repo", repo, "repl", "--script", script)
 	if want := "Status: warn     (/repo)\n  warn     main_ref           probe\n"; code != 0 || stdout != want || stderr != "" {
 		t.Errorf("doctor with a warning inside the REPL: exit %d, stdout %q, stderr %q; want the report %q and nothing on stderr", code, stdout, stderr, want)
+	}
+}
+
+// TestAnInvocationCarriesItsEnvironment checks where an invocation reads
+// the variables that set the defaults of its global flags: in the
+// environment it carries (invocation.Env), which a request of serve and a
+// line of the REPL get from the invocation that runs them, and never in the
+// environment of the process. Here the variable is LEDGERDB_AUTO_SYNC=false,
+// which keeps a write off origin, and LEDGERDB_GIT_SIGN_KEY, which signs
+// it: a put of an invocation that carries them touches origin not once and
+// is signed with the key, whether the invocation runs it itself, as a
+// request of serve or as a line of the REPL; a put of an invocation that
+// carries none fetches and pushes, unsigned, although the process has both
+// variables set. Before, the command tree read the environment of the
+// process, so a test could not give two invocations two environments, and
+// every test that needed one had to change the process and run alone.
+func TestAnInvocationCarriesItsEnvironment(t *testing.T) {
+	t.Setenv("LEDGERDB_AUTO_SYNC", "false")
+	t.Setenv("LEDGERDB_GIT_SIGN_KEY", "PROCESS-KEY")
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	put := []string{"doc", "put", "users", "u1", "--payload", "{}"}
+	script := charWriteFile(t, filepath.Join(dir, "script"), strings.Join(put, " ")+"\n")
+	request, err := json.Marshal(map[string]any{"id": 1, "args": put})
+	if err != nil {
+		t.Fatal(err)
+	}
+	carried := testEnv{"LEDGERDB_AUTO_SYNC": "false", "LEDGERDB_GIT_SIGN_KEY": "OWN-KEY"}.get
+
+	for _, tc := range []struct {
+		name    string
+		env     func(string) string
+		stdin   string
+		args    []string
+		wantKey string
+		wantLog []string
+	}{
+		{"its own command, its own variables", carried, "", put, "OWN-KEY", nil},
+		{"a request of serve, the variables of serve", carried, string(request) + "\n", []string{"serve", "--stdio", "--auto-maintenance=false"}, "OWN-KEY", nil},
+		{"a line of the REPL, the variables of the REPL", carried, "", []string{"repl", "--script", script}, "OWN-KEY", nil},
+		{"its own command, no variable", noEnv, "", put, "", []string{"fetch", "push commit-1"}},
+		{"a request of serve, no variable", noEnv, string(request) + "\n", []string{"serve", "--stdio", "--auto-maintenance=false"}, "", []string{"fetch", "push commit-1"}},
+		{"a line of the REPL, no variable", noEnv, "", []string{"repl", "--script", script}, "", []string{"fetch", "push commit-1"}},
+	} {
+		docs, remote := &passedDocs{}, &syncFakeRemote{}
+		run := invoke(context.Background(), invocation{
+			Args: append([]string{"--repo", repo}, tc.args...), Stdin: strings.NewReader(tc.stdin), Env: tc.env,
+			Deps: Deps{Repo: portsRepo{}, Docs: docs, Remote: remote, Resident: &probeDeps{}, Compaction: &probeDeps{}},
+		})
+		if run.Code != 0 || len(docs.cfgs) != 1 {
+			t.Fatalf("%s: exit %d after %d put(s), stderr %q; want one put", tc.name, run.Code, len(docs.cfgs), run.Stderr)
+		}
+		if got := docs.cfgs[0]; got.SignKey != tc.wantKey || got.SignCommits != (tc.wantKey != "") {
+			t.Errorf("%s: the put was built with the sign key %q (signing %v), want %q", tc.name, got.SignKey, got.SignCommits, tc.wantKey)
+		}
+		if !slices.Equal(remote.log, tc.wantLog) {
+			t.Errorf("%s: exchanges with origin = %q, want %q", tc.name, remote.log, tc.wantLog)
+		}
 	}
 }

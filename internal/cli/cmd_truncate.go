@@ -56,14 +56,14 @@ plan without recording anything.`,
 				label = "Planning truncate"
 			}
 			var result truncateapp.TruncateResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, label, func() (err error) {
+			err := spin(cmd, opts, renderer.accent, label, func() (err error) {
 				result, err = service.Truncate(cmd.Context(), f)
 				return err
 			})
 			if err != nil {
 				return err
 			}
-			return writeTruncateResult(cmd, result, opts.JSONOutput)
+			return writeTruncateResult(cmd, result, opts)
 		},
 	}
 	flags := cmd.Flags()
@@ -139,18 +139,18 @@ func truncateStatus(result truncateapp.TruncateResult) string {
 }
 
 // writeTruncateResult prints a truncation plan on the stdout of cmd:
-// truncateOutput with asJSON, else one "key: value" line per fact, the
+// truncateOutput with --json, else one "key: value" line per fact, the
 // transactions summed over the streams of the plan.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
-// Time: O(p) | Space: O(p) with asJSON, O(1) without, where p is the number
+// Time: O(p) | Space: O(p) with --json, O(1) without, where p is the number
 // of streams in the plan.
-func writeTruncateResult(cmd *cobra.Command, result truncateapp.TruncateResult, asJSON bool) error {
+func writeTruncateResult(cmd *cobra.Command, result truncateapp.TruncateResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
 	plan := result.Plan
-	if asJSON {
+	if opts.JSONOutput {
 		streams := make([]truncateStreamOutput, len(plan.Streams))
 		for i, s := range plan.Streams {
 			streams[i] = truncateStreamOutput(s)
@@ -172,7 +172,7 @@ func writeTruncateResult(cmd *cobra.Command, result truncateapp.TruncateResult, 
 		return writeJSON(out, payload)
 	}
 
-	ui := newRenderer(out, false)
+	ui := newRenderer(out, false, opts.env)
 	kept, dropped := 0, 0
 	for _, s := range plan.Streams {
 		kept += s.KeptTx

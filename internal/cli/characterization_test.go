@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -506,14 +507,28 @@ func newCharTranscript(t *testing.T, name string) *charTranscript {
 	return tr
 }
 
-// invoke runs one CLI invocation in-process (cliInvokeForTest) and records
+// charInvoke runs one invocation through invoke on testDeps, as
+// cliInvokeForTest does, but in the environment of the test process, where
+// the binary reads its own: the characterization tests pin what the
+// variables of a user do, and set them, with those of the git processes
+// their commands start, in the test process (charIsolate, t.Setenv).
+//
+// Time: O(c) | Space: O(o), where c is the cost of the command and o the
+// size of its output.
+func charInvoke(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	run := invoke(context.Background(), invocation{Args: args, Env: os.Getenv, Deps: testDeps()})
+	return run.Code, run.Stdout, run.Stderr
+}
+
+// invoke runs one CLI invocation in-process (charInvoke) and records
 // nothing.
 //
 // Time: O(c) | Space: O(o), where c is the cost of the command and o the
 // size of its output.
 func (tr *charTranscript) invoke(args ...string) charResult {
 	tr.t.Helper()
-	code, stdout, stderr := cliInvokeForTest(tr.t, args...)
+	code, stdout, stderr := charInvoke(tr.t, args...)
 	return charResult{Code: code, Stdout: stdout, Stderr: stderr}
 }
 

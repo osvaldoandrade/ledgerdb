@@ -2,13 +2,6 @@ package maintenance
 
 import "github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 
-// GCOptions configures GCService.GC.
-type GCOptions struct {
-	// Prune is the expiry git gc gives unreachable objects: a git date such
-	// as "now" or "2.weeks.ago". Blank keeps git's default (two weeks).
-	Prune string
-}
-
 // SnapshotOptions configures SnapshotService.Snapshot.
 type SnapshotOptions struct {
 	// Threshold is how many transactions a read may replay before its stream

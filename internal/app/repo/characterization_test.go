@@ -282,45 +282,6 @@ func TestCharCloneArguments(t *testing.T) {
 	}
 }
 
-// TestCharStatusResult pins that Status returns the store's status unchanged
-// except for Path, which is always the path the service is bound to (the
-// absolute path a driver makes of the one asked about), and that a store
-// error comes back as it is with a zero status.
-func TestCharStatusResult(t *testing.T) {
-	created := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
-	stored := domain.RepoStatus{
-		Path:        "/somewhere/else",
-		IsBare:      true,
-		HasHead:     true,
-		HeadHash:    "0123456789abcdef0123456789abcdef01234567",
-		HasManifest: true,
-		Manifest:    domain.Manifest{Version: 2, Name: "shop", CreatedAt: created, StreamLayout: domain.StreamLayoutFlat, HistoryMode: domain.HistoryModeAmend, AppliedMigrations: []string{"0001_init"}},
-	}
-	target := charAbs(t, t.TempDir())
-	store := &fakeStatusStore{status: stored}
-
-	got, err := NewStatusService(target, store).Status(context.Background())
-	if err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-	want := stored
-	want.Path = target
-	if !reflect.DeepEqual(got, want) || store.calls != 1 {
-		t.Fatalf("status\n got %+v\nwant %+v\n(store asked %d times)", got, want, store.calls)
-	}
-
-	boom := errors.New("not a git repository")
-	got, err = NewStatusService(target, &fakeStatusStore{status: stored, err: boom}).Status(context.Background())
-	if err != boom || !reflect.DeepEqual(got, domain.RepoStatus{}) {
-		t.Fatalf("store error: status %+v, err %v", got, err)
-	}
-
-	got, err = NewStatusService("", store).Status(context.Background())
-	if err != domain.ErrRepoPathRequired || !reflect.DeepEqual(got, domain.RepoStatus{}) {
-		t.Fatalf("blank path: status %+v, err %v", got, err)
-	}
-}
-
 // The texts of the repair scenarios: the reference charDetected samples,
 // the detail the adapter gives for documents that mix formats, and the
 // contradiction a repair reports for them.

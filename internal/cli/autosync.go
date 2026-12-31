@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
@@ -9,24 +8,6 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
-
-// RemoteService is what sync, push and the automatic sync around every
-// write call: remoteapp.Service.
-type RemoteService interface {
-	// Sync integrates origin's main and pushes local commits without
-	// discarding any (see `ledgerdb sync --help`).
-	Sync(ctx context.Context, opts domain.SyncOptions) (domain.SyncResult, error)
-	// Push pushes local main to origin as a fast-forward; a rejected push
-	// returns domain.ErrSyncConflict.
-	Push(ctx context.Context) error
-	// WriteThenSync runs write between a fetch of origin and a sync that
-	// publishes it, each exchange with origin inside progress. Once write
-	// succeeded its result comes back, and a sync that failed after it is
-	// reported as a *remoteapp.UnpublishedError. A write that failed is not
-	// synced, and only one that is committed all the same
-	// (domain.ErrDurabilityUnknown) keeps its result.
-	WriteThenSync(ctx context.Context, write func() (chain.PutResult, error), progress remoteapp.Progress) (chain.PutResult, error)
-}
 
 // runWithAutoSync runs fn, a write to the repository of opts that is not
 // one transaction (a collection applied, migrations, snapshots, each of
@@ -71,7 +52,7 @@ func runDocWrite(cmd *cobra.Command, opts *RootOptions, write func() (chain.PutR
 		if err != nil && !errors.Is(err, domain.ErrDurabilityUnknown) {
 			return chain.PutResult{}, err
 		}
-		printed := writePutResult(cmd, result, opts.JSONOutput)
+		printed := writePutResult(cmd, result, opts)
 		if err != nil {
 			return result, &committedError{result: result, err: err}
 		}
@@ -129,7 +110,7 @@ func writeThenSync(cmd *cobra.Command, opts *RootOptions, write func() (chain.Pu
 	}
 	labels := [...]string{remoteapp.StageFetch: "Fetching origin", remoteapp.StageSync: "Syncing origin"}
 	_, err := opts.deps.Remote.RemoteService(opts.Config).WriteThenSync(cmd.Context(), write, func(stage remoteapp.Stage, step func() error) error {
-		return spin(cmd, opts.JSONOutput, renderer.dim, labels[stage], step)
+		return spin(cmd, opts, renderer.dim, labels[stage], step)
 	})
 	return err
 }
@@ -143,7 +124,7 @@ func writeThenSync(cmd *cobra.Command, opts *RootOptions, write func() (chain.Pu
 //
 // Time: O(1) | Space: O(1), plus the push.
 func autoPush(cmd *cobra.Command, opts *RootOptions) error {
-	return spin(cmd, opts.JSONOutput, renderer.dim, "Pushing origin", func() error {
+	return spin(cmd, opts, renderer.dim, "Pushing origin", func() error {
 		return opts.deps.Remote.RemoteService(opts.Config).Push(cmd.Context())
 	})
 }

@@ -194,8 +194,8 @@ var errorClasses = []errorClass{
 		&migrateapp.ErrInvalidMigrationName,
 		&migrateapp.ErrTargetNotFound,
 		&migrateapp.ErrAppliedMissing,
-		&ErrScaffoldFileExists,
-		&ErrInvalidScaffoldName,
+		&collectionapp.ErrScaffoldFileExists,
+		&collectionapp.ErrInvalidScaffoldName,
 		&drapp.ErrInvalidBackup,
 		&truncateapp.ErrTruncateThresholdRequired,
 		&truncateapp.ErrTruncateConfirmation,
@@ -323,15 +323,17 @@ func ExitCode(err error) int {
 // writeCLIError writes exitErr to w the way the CLI reports a failure: with
 // asJSON one indented JSON object {"code", "kind", "message", "retryable",
 // "details"} (details only when set), else the line "Error (<kind>):
-// <message>", whose prefix is red on a terminal. A Code of 0 writes nothing.
+// <message>", whose prefix is red on a terminal, in the environment env
+// reads (colorEnabled). A Code of 0 writes nothing.
 //
+// Requires: env is not nil unless asJSON is set.
 // Guarantees: one write to w.
 // Errors: the writer's; encoding/json's for details it cannot encode.
 //
 // Time: O(m + d) | Space: O(m + d), plus a stat system call for a text line
 // to a file, where m is the length of the message and d the size of the
 // details.
-func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
+func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool, env func(string) string) error {
 	if exitErr.Code == 0 {
 		return nil
 	}
@@ -355,7 +357,7 @@ func writeCLIError(w io.Writer, exitErr ExitError, asJSON bool) error {
 	if exitErr.Kind != "" {
 		prefix += " (" + string(exitErr.Kind) + ")"
 	}
-	_, err := io.WriteString(w, newRenderer(w, false).err(prefix)+": "+message+"\n")
+	_, err := io.WriteString(w, newRenderer(w, false, env).err(prefix)+": "+message+"\n")
 	return err
 }
 

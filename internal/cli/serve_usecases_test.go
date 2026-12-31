@@ -14,32 +14,37 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	indexapp "github.com/osvaldoandrade/ledgerdb/internal/app/index"
+	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
+	"github.com/osvaldoandrade/ledgerdb/internal/testutil/fakes"
 	"github.com/spf13/cobra"
 )
 
 // Tests of what serve does itself, on fake families: the write-through of
-// its sidecar on the index sync use case, the marks of the commands it
+// its sidecar on the index sync use case, the roles of the commands it
 // treats apart, the limit of a request line, and the end of its reader.
 
-// throughResident is a Resident whose main ref is head.
+// throughResident is a Resident whose main ref is head and whose due policy
+// waits by clock, the clock a test moves.
 //
 // Invariants: the embedded Resident is nil, so the object counts panic.
 type throughResident struct {
-	Resident // nil: only MainHead and the compaction switches are called
+	Resident // nil: only MainHead and DuePolicy are called
 
-	head string
+	head  string
+	clock chain.Clock
 }
 
 // MainHead returns the head the test set.
 func (r *throughResident) MainHead(context.Context, Config) (string, error) { return r.head, nil }
 
-// CompactInBackground does nothing.
-func (*throughResident) CompactInBackground() {}
-
-// WaitCompaction does nothing.
-func (*throughResident) WaitCompaction() {}
+// DuePolicy returns the policy the composition root builds, on the clock of
+// the test.
+func (r *throughResident) DuePolicy(enabled bool, threshold int64) maintenanceapp.DuePolicy {
+	return maintenanceapp.DuePolicy{Enabled: enabled, Threshold: threshold, Clock: r.clock}
+}
 
 // throughIndex is an Index whose sync is itself: it counts the sidecars it
 // opened and the options of every sync, and answers a sync with the head of
@@ -58,9 +63,9 @@ type throughIndex struct {
 }
 
 // IndexSync records cfg and returns i as the sync and as the sidecar.
-func (i *throughIndex) IndexSync(_ context.Context, cfg Config, _ string, _ bool) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
+func (i *throughIndex) IndexSync(_ context.Context, cfg Config, _ string, _ bool) (Sidecar, error) {
 	i.opened = append(i.opened, cfg)
-	return func(indexapp.Observer) IndexSyncer { return i }, i, nil
+	return Sidecar{New: func(indexapp.Observer) IndexSyncer { return i }, Closer: i}, nil
 }
 
 // Sync records opts and reports the head of main as the commit indexed, or
@@ -78,21 +83,44 @@ func (i *throughIndex) Close() error {
 
 // throughServer returns a server on fake families whose sidecar is at
 // db, and the fakes a test steers: the documents, the index and the main
-// ref, and the clock of the backoff.
+// ref, and the clock of the backoff, which the server takes from the due
+// policy its Resident builds.
 func throughServer(t *testing.T, now *time.Time) (*server, *passedDocs, *throughIndex, *throughResident) {
 	t.Helper()
-	isolateCLIEnv(t)
 	dir := t.TempDir()
-	docs, resident := &passedDocs{}, &throughResident{}
+	docs, resident := &passedDocs{}, &throughResident{clock: serveTestClock(func() time.Time { return *now })}
 	index := &throughIndex{resident: resident}
-	deps := Deps{Repo: portsRepo{}, Docs: docs, Index: index, Resident: resident, Logging: plainLogging{}}
+	deps := Deps{Repo: portsRepo{}, Docs: docs, Index: index, Resident: resident}
 	so := serveOptions{stdio: true, indexDB: filepath.Join(dir, "index.db"), looseThreshold: defaultMaintenanceLooseThreshold, idle: defaultMaintenanceIdle, passOn: []string{"--sync=false"}}
-	srv, err := newServer(filepath.Join(dir, "repo"), Config{}, so, slog.New(slog.NewTextHandler(io.Discard, nil)), deps)
+	srv, err := newServer(&RootOptions{RepoFlag: filepath.Join(dir, "repo"), log: slog.New(slog.NewTextHandler(io.Discard, nil)), deps: deps, env: noEnv}, so)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.clock = serveTestClock(func() time.Time { return *now })
 	return srv, docs, index, resident
+}
+
+// TestServeTakesItsDuePolicyFromTheRoot checks who builds the policy of the
+// idle maintenance of serve, and on which clock its backoffs run: the
+// composition root (Resident.DuePolicy), asked with what the flags of serve
+// say (--auto-maintenance, --maintenance-loose-threshold), and the clock of
+// that policy, which is also the clock of the backoff of the write-through.
+// Before, serve built the policy itself, with a clock of its own that no
+// option of the root reached.
+func TestServeTakesItsDuePolicyFromTheRoot(t *testing.T) {
+	t.Parallel()
+	clock := fakes.Clock{At: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}
+	for _, enabled := range []bool{true, false} {
+		deps := Deps{Resident: &throughResident{clock: clock}}
+		so := serveOptions{stdio: true, autoMaintenance: enabled, looseThreshold: 7, idle: defaultMaintenanceIdle}
+		srv, err := newServer(&RootOptions{RepoFlag: t.TempDir(), deps: deps, env: noEnv}, so)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := maintenanceapp.DuePolicy{Enabled: enabled, Threshold: 7, Clock: clock}
+		if srv.due != want || srv.clock != chain.Clock(clock) {
+			t.Errorf("--auto-maintenance=%v: serve got the policy %+v and the clock %v; want %+v, the policy of the root, and its clock", enabled, srv.due, srv.clock, want)
+		}
+	}
 }
 
 // throughRequest answers one request of args on srv.
@@ -193,7 +221,7 @@ type explodingIndex struct {
 }
 
 // IndexSync panics.
-func (explodingIndex) IndexSync(context.Context, Config, string, bool) (func(indexapp.Observer) IndexSyncer, io.Closer, error) {
+func (explodingIndex) IndexSync(context.Context, Config, string, bool) (Sidecar, error) {
 	panic("the sidecar exploded")
 }
 
@@ -232,47 +260,68 @@ func TestServeLogsAPanicOfItsWriteThroughUnderItsOwnMessage(t *testing.T) {
 	}
 }
 
-// TestServeMarksOnTheCommandsThemselves pins which commands their
-// constructors mark for serve, now that serve reads the marks instead of two
-// lists of names: the commands after which the sidecar is refreshed, and
-// the ones that cannot run inside the resident process. A command that is
-// added to the tree without a mark runs inside serve and leaves the sidecar
-// alone.
+// TestServeMarksOnTheCommandsThemselves pins which commands serve treats
+// apart, now that their roles are the rows of one table of command paths
+// (serveRoles) and no longer marks their constructors put on them: the
+// commands after which the sidecar is refreshed, and the ones that cannot
+// run inside the resident process. A command that is added to the tree
+// without a row runs inside serve and leaves the sidecar alone.
+//
+// It also checks the table against the command tree: every row names a
+// command of the tree, and the rows are in the order of their paths, each
+// path once, so a command that is renamed or removed fails here until its
+// row follows.
 func TestServeMarksOnTheCommandsThemselves(t *testing.T) {
-	marked := map[string][]string{}
+	t.Parallel()
+	marked := map[serveRole][]string{}
+	inTree := map[string]bool{}
 	var walk func(cmd *cobra.Command, path string)
 	walk = func(cmd *cobra.Command, path string) {
-		if role := cmd.Annotations[serveAnnotation]; role != "" {
+		inTree[path] = true
+		if role := serveRoleOf(cmd); role != roleNone {
 			marked[role] = append(marked[role], path)
+		}
+		// No command carries a mark any more: the table is all serve reads,
+		// and a map on every marked command would cost every invocation.
+		if len(cmd.Annotations) != 0 {
+			t.Errorf("the command %q carries the annotations %v, want none", path, cmd.Annotations)
 		}
 		for _, sub := range cmd.Commands() {
 			walk(sub, strings.TrimSpace(path+" "+sub.Name()))
 		}
 	}
-	walk(newTree(Deps{}, false, newServeMarks()), "")
-	for role, want := range map[string][]string{
-		serveRoles[roleMutating]: {
+	root := CommandTree(Deps{}, noEnv, false)
+	walk(root, "")
+	for role, want := range map[serveRole][]string{
+		roleMutating: {
 			"collection apply", "doc delete", "doc patch", "doc put", "doc revert",
 			"maintenance snapshot", "migrate apply", "restore", "sync",
 		},
-		serveRoles[roleUnsupported]: {"index watch", "repl", "serve"},
+		roleUnsupported: {"index watch", "repl", "serve"},
 	} {
 		got := marked[role]
 		slices.Sort(got)
 		if !slices.Equal(got, want) {
-			t.Errorf("commands marked %q = %q, want %q", role, got, want)
+			t.Errorf("commands of role %d = %q, want %q", role, got, want)
 		}
 	}
 	if len(marked) != 2 {
 		t.Errorf("roles in the tree = %v, want the two of serveRoles", marked)
 	}
 
-	// A tree that is not a request of serve carries no mark: nobody reads
-	// them there, and they would cost every invocation two maps.
-	marked = map[string][]string{}
-	walk(newRootCmd(Deps{}), "")
-	if len(marked) != 0 {
-		t.Errorf("marks in a tree outside serve = %v, want none", marked)
+	for i, row := range serveRoles {
+		if !inTree[row.path] || row.path == "" {
+			t.Errorf("serveRoles names %q, which is no command of the tree", row.path)
+		}
+		if row.role != roleMutating && row.role != roleUnsupported {
+			t.Errorf("serveRoles gives %q the role %d, which is none serve treats apart", row.path, row.role)
+		}
+		if i > 0 && serveRoles[i-1].path >= row.path {
+			t.Errorf("serveRoles lists %q before %q: the rows are not in the order of their paths", serveRoles[i-1].path, row.path)
+		}
+	}
+	if got := serveRoleOf(root); got != roleNone {
+		t.Errorf("the role of the root, which ran when no command did, is %d, want none", got)
 	}
 }
 
@@ -409,7 +458,7 @@ func TestServeHandsTheStdinOfARequestToItsCommand(t *testing.T) {
 		t.Fatalf("doc put --file - in a request with stdin: %+v, payloads %q; want the stdin of the request written", response, docs.payloads)
 	}
 
-	code, _, stderr := passedRun(Deps{Repo: portsRepo{}, Docs: docs, Logging: plainLogging{}}, `{"from":"a pipe"}`,
+	code, _, stderr := passedRun(Deps{Repo: portsRepo{}, Docs: docs}, `{"from":"a pipe"}`,
 		"--repo", srv.cfg.RepoPath, "--sync=false", "doc", "put", "users", "u2", "--file", "-")
 	if code != 0 || len(docs.payloads) != 2 || docs.payloads[1] != `{"from":"a pipe"}` {
 		t.Fatalf("doc put --file - of a process: exit %d, stderr %q, payloads %q; want its standard input written", code, stderr, docs.payloads)

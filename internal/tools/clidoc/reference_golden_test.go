@@ -32,7 +32,7 @@ const referenceGolden = "testdata/SDK-CLI-Reference.golden.md"
 // is complete and well formed; none would notice a default that changed, a
 // flag that moved to another command or a help text that lost a sentence.
 //
-// The CLI builds its tree from one table of commands (newRootCmd) with its
+// The CLI builds its tree from one table of commands (CommandTree) with its
 // dependencies handed in (cli.Deps); a change to how commands are registered
 // or built must not change what the CLI offers: any difference here is a
 // change a user sees in "ledgerdb --help". After an intentional change of

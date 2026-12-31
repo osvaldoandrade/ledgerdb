@@ -11,13 +11,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Initializer is what `init` calls on its use case, which is bound to the
-// repository to create. repoapp.InitService implements it.
-type Initializer interface {
-	// Init creates the repository and writes its db.yaml as opts says.
-	Init(ctx context.Context, opts repoapp.InitOptions) error
-}
-
 // newInitCmd builds `init`, which creates a bare repository at --repo with
 // its db.yaml and, with --remote, its origin (repoapp.InitService.Init). It
 // prints nothing.
@@ -81,14 +74,6 @@ origin is configured, and writes then fetch from it and push to it (see
 	return cmd
 }
 
-// Cloner is what `clone` calls on its use case. repoapp.CloneService
-// implements it.
-type Cloner interface {
-	// Clone copies the repository at url into the directory path, which it
-	// resolves, and writes the db.yaml the copy needs.
-	Clone(ctx context.Context, url, path string) error
-}
-
 // newCloneCmd builds `clone`, which clones a repository as a bare one into
 // path, by default the last part of the URL, and writes its db.yaml
 // (repoapp.CloneService.Clone). It prints nothing.
@@ -134,22 +119,30 @@ which never prompts.`,
 	}
 }
 
-// StatusReader is what `status` calls on its use case, which is bound to
-// the repository it reads. repoapp.StatusService implements it.
+// StatusReader is what `status` reads the repository of the invocation
+// through: its store, which the composition root hands over as it is.
 type StatusReader interface {
-	// Status returns where the repository is, its HEAD and its manifest.
-	Status(ctx context.Context) (domain.RepoStatus, error)
+	// LoadStatus returns whether the repository is bare, its HEAD and its
+	// manifest, with Path left empty.
+	LoadStatus(ctx context.Context) (domain.RepoStatus, error)
 }
 
 // newStatusCmd builds `status`, which prints where the repository is,
 // whether it is bare, the commit of main and its manifest
-// (repoapp.StatusService.Status, writeStatus).
+// (StatusReader.LoadStatus, writeStatus).
 //
+// Guarantees: the path printed is the one the pre-run resolved --repo to,
+// whatever the store said.
 // Errors: those of loading the manifest in the root's pre-run (an empty
-// --repo fails there, exit 1, as the characterization pins); the store's.
+// --repo fails there, exit 1, as the characterization pins);
+// domain.ErrRepoPathRequired for a blank repository that got past it,
+// before the store is asked; the store's, as they are.
 // Concurrency: see RootOptions.
+// Why no use case: one would check the blank path, forward the read and
+// set the path, which is all the command does.
 //
-// Time: O(1) | Space: O(1) to build. RunE: O(1) | O(1), plus the read.
+// Time: O(p) | Space: O(1) to run, plus the read, where p is the length of
+// the path; O(1) | O(1) to build.
 func newStatusCmd(opts *RootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
@@ -160,11 +153,15 @@ There is no head before the first write, and the manifest is reported
 missing when db.yaml does not exist.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			status, err := opts.deps.Repo.StatusService(opts.Config).Status(cmd.Context())
+			if err := domain.RequireRepoPath(opts.RepoPath); err != nil {
+				return err
+			}
+			status, err := opts.deps.Repo.StatusReader(opts.Config).LoadStatus(cmd.Context())
 			if err != nil {
 				return err
 			}
-			return writeStatus(cmd, status, opts.JSONOutput)
+			status.Path = opts.RepoPath
+			return writeStatus(cmd, status, opts)
 		},
 	}
 }
@@ -203,9 +200,9 @@ type statusOutput struct {
 	Manifest *manifestOutput `json:"manifest,omitempty"`
 }
 
-// manifestOutput is db.yaml in the JSON of `status`, its creation time
-// RFC 3339 with nanoseconds, in the zone it was written in, absent when
-// unknown.
+// manifestOutput is db.yaml in the JSON of `status` and of `stats`. Its
+// creation time, which only status prints, is RFC 3339 with nanoseconds, in
+// the zone it was written in, absent when unknown.
 type manifestOutput struct {
 	Version      int    `json:"version"`
 	Name         string `json:"name"`
@@ -214,21 +211,21 @@ type manifestOutput struct {
 	CreatedAt    string `json:"created_at,omitempty"`
 }
 
-// writeStatus prints status on the stdout of cmd: statusOutput with asJSON,
+// writeStatus prints status on the stdout of cmd: statusOutput with --json,
 // else one "key: value" line per fact, a manifest field only when it is set.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
 // Time: O(1) | Space: O(1), plus the writes.
-func writeStatus(cmd *cobra.Command, status domain.RepoStatus, asJSON bool) error {
+func writeStatus(cmd *cobra.Command, status domain.RepoStatus, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
 	manifest := status.Manifest
 	created := ""
 	if !manifest.CreatedAt.IsZero() {
 		created = manifest.CreatedAt.Format(time.RFC3339Nano)
 	}
-	if asJSON {
+	if opts.JSONOutput {
 		output := statusOutput{Path: status.Path, Bare: status.IsBare}
 		if status.HasHead {
 			output.Head = status.HeadHash
@@ -245,7 +242,7 @@ func writeStatus(cmd *cobra.Command, status domain.RepoStatus, asJSON bool) erro
 		return writeJSON(out, output)
 	}
 
-	ui := newRenderer(out, false)
+	ui := newRenderer(out, false, opts.env)
 	head := status.HeadHash
 	if !status.HasHead {
 		head = ui.dim("(none)")

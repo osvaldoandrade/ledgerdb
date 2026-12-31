@@ -9,12 +9,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// newCollectionCmd builds `collection`, the group of the commands on
-// collection definitions.
-func newCollectionCmd(*RootOptions) *cobra.Command {
-	return groupCmd("collection", "Manage collections and schemas")
-}
-
 // CollectionApplier is what `collection apply` calls to store a schema, on a
 // use case bound to the repository of the invocation.
 // collectionapp.Service implements it.
@@ -22,15 +16,6 @@ type CollectionApplier interface {
 	// Apply checks schema and stores it, with indexes, as the definition of
 	// collection.
 	Apply(ctx context.Context, collection string, schema []byte, indexes []domain.IndexSpec) error
-}
-
-// SchemaEnforcer is what `collection apply --enforce-schema` calls, on a use
-// case bound to the repository of the invocation.
-// collectionapp.PolicyService implements it.
-type SchemaEnforcer interface {
-	// SetSchemaEnforcement makes the writes of collection validate against
-	// its schema, or stop validating.
-	SetSchemaEnforcement(ctx context.Context, collection string, enforce bool) error
 }
 
 // newCollectionApplyCmd builds `collection apply`, which reads the schema
@@ -82,9 +67,8 @@ out keeps the current setting.
 
 The definition is stored in collections/<name>/ in the repository directory,
 outside the git history: backups include it, but clones do not.`,
-		Args:        oneArg,
-		Annotations: opts.marks[roleMutating],
-		PreRunE:     requireFlags,
+		Args:    oneArg,
+		PreRunE: requireFlags,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			indexes, err := collectionapp.ParseIndexSpecs(f.indexes)
 			if err != nil {

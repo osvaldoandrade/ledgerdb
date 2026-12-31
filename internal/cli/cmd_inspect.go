@@ -1,28 +1,12 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"strconv"
 
 	inspectapp "github.com/osvaldoandrade/ledgerdb/internal/app/inspect"
 	"github.com/spf13/cobra"
 )
-
-// newInspectCmd builds `inspect`, the group of the commands that decode
-// what LedgerDB stores in git.
-func newInspectCmd(*RootOptions) *cobra.Command {
-	return groupCmd("inspect", "Decode internal blobs")
-}
-
-// BlobInspector is what `inspect blob` calls on its use case, which is
-// bound to the repository of the invocation. inspectapp.Service implements
-// it.
-type BlobInspector interface {
-	// InspectBlob reads the git blob objectHash names and decodes it as a
-	// transaction.
-	InspectBlob(ctx context.Context, objectHash string) (inspectapp.BlobResult, error)
-}
 
 // newInspectBlobCmd builds `inspect blob`, which decodes the TxV3
 // transaction stored in a git blob (inspectapp.Service.InspectBlob) and
@@ -49,7 +33,7 @@ snapshot or the patch.`,
 			if err != nil {
 				return err
 			}
-			return writeInspectResult(cmd, result, opts.JSONOutput)
+			return writeInspectResult(cmd, result, opts)
 		},
 	}
 }
@@ -77,17 +61,17 @@ type inspectOutput struct {
 }
 
 // writeInspectResult prints a decoded blob on the stdout of cmd:
-// inspectOutput with asJSON, else one "key: value" line per field the
+// inspectOutput with --json, else one "key: value" line per field the
 // transaction has, the operation styled (colorOp).
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
 // Time: O(b) | Space: O(b), where b is the size of the transaction.
-func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, asJSON bool) error {
+func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
 	tx := result.Tx
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, inspectOutput{
 			ObjectHash:    result.ObjectHash,
 			TxHash:        result.TxHash,
@@ -103,7 +87,7 @@ func writeInspectResult(cmd *cobra.Command, result inspectapp.BlobResult, asJSON
 		})
 	}
 
-	ui := newRenderer(out, false)
+	ui := newRenderer(out, false, opts.env)
 	rows := make([][2]string, 0, 11)
 	rows = append(rows,
 		[2]string{"Object Hash", result.ObjectHash},

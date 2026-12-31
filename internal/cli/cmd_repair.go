@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -23,15 +22,6 @@ func newRepairCmd(opts *RootOptions) *cobra.Command {
 	cmd := groupCmd("repair", "Repair repository metadata")
 	cmd.PersistentPreRunE = opts.bind
 	return cmd
-}
-
-// ManifestRepairer is what `repair manifest` calls on its use case, which
-// is bound to the repository whose db.yaml it writes.
-// repoapp.RepairManifestService implements it.
-type ManifestRepairer interface {
-	// Repair writes db.yaml from the documents, the existing file and opts,
-	// and returns what it decided, also when it refuses or fails.
-	Repair(ctx context.Context, opts repoapp.RepairManifestOptions) (repoapp.RepairManifestResult, error)
 }
 
 // newRepairManifestCmd builds `repair manifest`, which writes db.yaml from
@@ -83,7 +73,7 @@ written with --force; when collections disagree on the format, pass both
 			if err != nil {
 				return repairManifestError(err)
 			}
-			return writeRepairManifestResult(cmd, result, opts.JSONOutput)
+			return writeRepairManifestResult(cmd, result, opts)
 		},
 	}
 	flags := cmd.Flags()
@@ -173,17 +163,17 @@ func toRepairManifestFields(manifest domain.Manifest) repairManifestFields {
 }
 
 // writeRepairManifestResult prints the outcome of a repair on the stdout of
-// cmd: repairManifestOutput with asJSON, else one "key: value" line per fact,
+// cmd: repairManifestOutput with --json, else one "key: value" line per fact,
 // then one Warning line per contradiction accepted.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
 // Time: O(w) | Space: O(w), where w is the number of warnings.
-func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifestResult, asJSON bool) error {
+func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifestResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
 	manifestPath := filepath.Join(result.Path, domain.ManifestFileName)
-	if asJSON {
+	if opts.JSONOutput {
 		output := repairManifestOutput{
 			Path:         result.Path,
 			ManifestPath: manifestPath,
@@ -207,7 +197,7 @@ func writeRepairManifestResult(cmd *cobra.Command, result repoapp.RepairManifest
 		return writeJSON(out, output)
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.rows([][2]string{
 		{"Manifest", fmt.Sprintf("%s %s", result.Action, manifestPath)},
 		{"Stream Layout", string(result.Manifest.StreamLayout)},

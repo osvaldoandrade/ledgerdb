@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -10,13 +9,6 @@ import (
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
 	"github.com/spf13/cobra"
 )
-
-// Backuper is what `backup` calls on its use case, which is bound to the
-// repository of the invocation. drapp.BackupService implements it.
-type Backuper interface {
-	// Backup writes a sealed archive of the repository as opts says.
-	Backup(ctx context.Context, opts drapp.BackupOptions) (drapp.BackupResult, error)
-}
 
 // newBackupCmd builds `backup`, which writes a sealed archive of the
 // repository (drapp.BackupService.Backup) behind the spinner and prints what
@@ -52,14 +44,14 @@ Check an archive with "ledgerdb backup verify <file>".`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Recovery.BackupService(opts.Config)
 			var result drapp.BackupResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Creating backup", func() (err error) {
+			err := spin(cmd, opts, renderer.accent, "Creating backup", func() (err error) {
 				result, err = service.Backup(cmd.Context(), f)
 				return err
 			})
 			if err != nil {
 				return err
 			}
-			return writeBackupResult(cmd, result, opts.JSONOutput)
+			return writeBackupResult(cmd, result, opts)
 		},
 	}
 	cmd.Flags().StringVarP(&f.OutputPath, "output", "o", "", "Output tarball path (defaults to ledgerdb-backup-<utc>.tar.gz)")
@@ -87,16 +79,16 @@ type backupOutput struct {
 }
 
 // writeBackupResult prints the outcome of a backup on the stdout of cmd:
-// backupOutput with asJSON, else one "key: value" line per fact, the time to
+// backupOutput with --json, else one "key: value" line per fact, the time to
 // the second.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
 // Time: O(1) | Space: O(1), plus the writes.
-func writeBackupResult(cmd *cobra.Command, result drapp.BackupResult, asJSON bool) error {
+func writeBackupResult(cmd *cobra.Command, result drapp.BackupResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, backupOutput{
 			OutputPath:      result.OutputPath,
 			BundleSize:      result.BundleSize,
@@ -108,7 +100,7 @@ func writeBackupResult(cmd *cobra.Command, result drapp.BackupResult, asJSON boo
 			LedgerDBVersion: result.LedgerDBVersion,
 		})
 	}
-	return writeRows(out, newRenderer(out, false), [][2]string{
+	return writeRows(out, newRenderer(out, false, opts.env), [][2]string{
 		{"Output", result.OutputPath},
 		{"Bundle Hash", result.BundleHash},
 		{"Bundle Size", strconv.FormatInt(result.BundleSize, 10)},
@@ -147,7 +139,7 @@ or the restored repository fails verification (exit 4).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := opts.deps.Recovery.RestoreService(opts.Config)
 			var result drapp.BackupVerifyResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Verifying backup", func() (err error) {
+			err := spin(cmd, opts, renderer.accent, "Verifying backup", func() (err error) {
 				result, err = service.VerifyBackup(cmd.Context(), args[0])
 				return err
 			})
@@ -156,7 +148,7 @@ or the restored repository fails verification (exit 4).`,
 			if err != nil && !errors.Is(err, drapp.ErrIntegrityFailed) {
 				return err
 			}
-			if writeErr := writeBackupVerifyResult(cmd, result, opts.JSONOutput); writeErr != nil {
+			if writeErr := writeBackupVerifyResult(cmd, result, opts); writeErr != nil {
 				return writeErr
 			}
 			return err
@@ -186,7 +178,7 @@ type backupVerifyOutput struct {
 }
 
 // writeBackupVerifyResult prints the report of a backup verify on the stdout
-// of cmd: backupVerifyOutput with asJSON, else one "key: value" line per
+// of cmd: backupVerifyOutput with --json, else one "key: value" line per
 // fact, the time and the version only when backup.json has them, then one
 // line per issue.
 //
@@ -197,13 +189,13 @@ type backupVerifyOutput struct {
 // keeps them so.
 //
 // Time: O(i) | Space: O(i), where i is the number of issues.
-func writeBackupVerifyResult(cmd *cobra.Command, result drapp.BackupVerifyResult, asJSON bool) error {
+func writeBackupVerifyResult(cmd *cobra.Command, result drapp.BackupVerifyResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
 	created := ""
 	if !result.CreatedAt.IsZero() {
 		created = result.CreatedAt.Format(time.RFC3339Nano)
 	}
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, backupVerifyOutput{
 			InputPath:       result.InputPath,
 			Valid:           result.Valid,
@@ -220,7 +212,7 @@ func writeBackupVerifyResult(cmd *cobra.Command, result drapp.BackupVerifyResult
 		})
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	status := w.ui.ok("OK")
 	if !result.Valid {
 		status = w.ui.err("FAILED")

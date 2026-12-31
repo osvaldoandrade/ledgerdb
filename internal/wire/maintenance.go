@@ -7,26 +7,29 @@ import (
 	"github.com/osvaldoandrade/ledgerdb/internal/cli"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo"
+	"github.com/osvaldoandrade/ledgerdb/internal/platform"
 )
 
 // RunService implements cli.Maintenance: `maintenance run` of the
-// repository of cfg, as the SDK builds it (core.Process.RunService, which
-// this method hides: the CLI names a repository by its Config).
+// repository of cfg, as the SDK builds it (core.Process.RunService), as the
+// interface the command and the idle maintenance of serve declare, which
+// tests of the CLI fake.
 func (p *Process) RunService(cfg cli.Config) cli.MaintenanceRunner {
-	return p.Process.RunService(cfg.RepoPath)
+	return p.Core.RunService(cfg.RepoPath)
 }
 
 // DoctorService implements cli.Maintenance: `ledgerdb doctor` of the
-// repository of cfg, as the SDK builds it (core.Process.DoctorService, which
-// this method hides, as RunService does).
+// repository of cfg, as the SDK builds it (core.Process.DoctorService), as
+// the interface the command declares, which tests of the CLI fake.
 func (p *Process) DoctorService(cfg cli.Config) cli.Diagnoser {
-	return p.Process.DoctorService(cfg.RepoPath)
+	return p.Core.DoctorService(cfg.RepoPath)
 }
 
-// GCService implements cli.Maintenance: `maintenance gc` of the repository
-// of cfg, on a store of cfg.
-func (p *Process) GCService(cfg cli.Config) cli.GarbageCollector {
-	return maintenanceapp.NewGCService(cfg.RepoPath, p.repo(cfg).Store)
+// GarbageCollector implements cli.Maintenance: a store of cfg itself, which
+// runs git gc on the repository of cfg under its exclusive lock
+// (gitrepo.Store.RunGC).
+func (p *Process) GarbageCollector(cfg cli.Config) cli.GarbageCollector {
+	return p.repo(cfg).Store
 }
 
 // SnapshotService implements cli.Maintenance: `maintenance snapshot` of the
@@ -36,7 +39,7 @@ func (p *Process) GCService(cfg cli.Config) cli.GarbageCollector {
 // process, and follows the history mode of cfg.
 func (p *Process) SnapshotService(cfg cli.Config) cli.Snapshotter {
 	store := p.repo(cfg).Store
-	ports := maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store, Canonicalizer: p.Codecs.Canonicalizer, Encoder: p.Codecs.Encoder, Decoder: p.Codecs.Decoder, Patcher: p.Codecs.Patcher, Clock: p.Codecs.Clock, IDs: p.Codecs.IDs}
+	ports := maintenanceapp.SnapshotPorts{Streams: store, Read: store, Write: store, Canonicalizer: p.Core.Codecs.Canonicalizer, Encoder: p.Core.Codecs.Encoder, Decoder: p.Core.Codecs.Decoder, Patcher: p.Core.Codecs.Patcher, Clock: p.Core.Codecs.Clock, IDs: p.Core.Codecs.IDs}
 	return maintenanceapp.NewSnapshotService(cfg.RepoPath, ports, cfg.HistoryMode)
 }
 
@@ -63,25 +66,26 @@ func (*Process) MainHead(_ context.Context, cfg cli.Config) (string, error) {
 //
 // Time: see gitrepo.Maintainer.ObjectStats.
 func (p *Process) ObjectStats(ctx context.Context, cfg cli.Config) (domain.ObjectStats, error) {
-	return p.Git.NewMaintainer(cfg.RepoPath).ObjectStats(ctx)
+	return p.Core.Git.NewMaintainer(cfg.RepoPath).ObjectStats(ctx)
 }
 
-// CompactInBackground implements cli.Resident: the writes of the process
-// merge their packs on a goroutine of their own from now on. The runtime
-// owns those goroutines; WaitCompaction and Close wait for them.
+// DuePolicy implements cli.Resident: the policy of the idle maintenance of
+// a resident process, enabled or not and due at threshold pending objects,
+// which times the wait after a failed run with the clock of the process.
 //
-// Concurrency: an atomic switch; writes that finish afterwards see it.
-func (p *Process) CompactInBackground() {
-	p.Git.SetBackgroundCompaction(true)
-}
-
-// WaitCompaction implements cli.Resident: it returns once the background
-// compactions of the process have finished.
-//
-// Concurrency: safe from any goroutine; a compaction scheduled while it
-// waits is waited for too.
-//
-// Time: see gitrepo.Runtime.WaitBackgroundCompaction.
-func (p *Process) WaitCompaction() {
-	p.Git.WaitBackgroundCompaction()
+// Guarantees: in a process whose clock no option replaced, that clock is
+// the monotonic one: the wall clock of the use cases stamps records, in
+// UTC and without a monotonic reading, and a wait timed by it would be cut
+// short or stretched whenever the wall clock is set. A clock a test gave
+// the process (WithClock) is the clock of the policy too.
+// Concurrency: builds a value its caller owns.
+// Why the wall clock is recognised by its type, and the root keeps no
+// second clock: a field for it would grow every process, and only serve
+// asks.
+func (p *Process) DuePolicy(enabled bool, threshold int64) maintenanceapp.DuePolicy {
+	clock := p.Core.Codecs.Clock
+	if _, wall := clock.(platform.RealClock); wall {
+		clock = platform.MonotonicClock{}
+	}
+	return maintenanceapp.DuePolicy{Enabled: enabled, Threshold: threshold, Clock: clock}
 }

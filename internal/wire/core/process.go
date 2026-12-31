@@ -29,6 +29,7 @@ package core
 
 import (
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	doctorapp "github.com/osvaldoandrade/ledgerdb/internal/app/doctor"
@@ -46,7 +47,8 @@ import (
 // Process is what the stores, maintainers, inspectors, schema validators and
 // use cases of one process share: the git runtime (repository handles,
 // background compaction, fetch locks, the version of git), the cache of
-// compiled schemas, and the codecs, the wall clock and the id generator.
+// compiled schemas, the codecs, the wall clock and the id generator, and
+// the logger of what no operation reports.
 //
 // Invariants: NewProcess, or InitProcess in place, makes one per process
 // (the CLI per invocation it executes, shared by the requests of serve; the
@@ -54,7 +56,8 @@ import (
 // Git (through Repo, but for the one the CLI verifies a restored repository
 // with), and every use case is built with Codecs, whose IDs is ids unless a
 // test replaced it (wire.WithIDs). A Process is used through its pointer
-// only, and never copied: ids holds a lock, and Codecs.IDs points to it.
+// only, and never copied: ids and schemas hold locks, Codecs.IDs points to
+// ids, and the runtime holds the hook that reads logger.
 // Concurrency: safe for use from any number of goroutines.
 type Process struct {
 	// Git is the git runtime of the process. Its owner uses it for what
@@ -72,7 +75,13 @@ type Process struct {
 	Codecs chain.Codecs
 	// schemas keeps the JSON Schemas the writes of every Repo of the process
 	// compiled, so that a collection's schema compiles once per process.
-	schemas *schema.Cache
+	// Held by value: its zero value is an empty cache, so it costs the
+	// process no allocation of its own.
+	schemas schema.Cache
+	// logger is where the process logs what no operation reports (a merge
+	// of packs that failed): the logger its owner handed it (SetLogger),
+	// nil until then.
+	logger atomic.Pointer[slog.Logger]
 	// ids is the id generator of Codecs: one per process, safe for
 	// concurrent use, held by value so that it costs no allocation of its
 	// own, and reading no randomness before the first write.
@@ -81,7 +90,7 @@ type Process struct {
 
 // NewProcess returns a process with a new git runtime, which behaves as the
 // git adapter does with nothing switched (see gitrepo.NewRuntime) and logs
-// the pack compactions that fail (logCompactionFailure), an empty schema
+// the pack compactions that fail (Process.compactionFailed), an empty schema
 // cache, and its codecs: canonical JSON, TxV3, JSON Patch, SHA-256, the wall
 // clock and its id generator.
 func NewProcess() *Process {
@@ -92,14 +101,14 @@ func NewProcess() *Process {
 
 // InitProcess makes *p the process NewProcess returns, in place, for an
 // owner that holds the Process inside a value of its own: the CLI's root
-// embeds it, so the two cost one allocation.
+// holds it by value, so the two cost one allocation.
 //
 // Requires: p points to a zero Process at the address it keeps for its
-// whole life, which nothing uses yet: Codecs.IDs points into it.
+// whole life, which nothing uses yet: Codecs.IDs and the compaction hook of
+// its runtime point into it.
 // Concurrency: the caller's alone until it returns.
 func InitProcess(p *Process) {
-	p.Git = gitrepo.NewRuntime(gitrepo.RuntimeOptions{CompactionFailed: logCompactionFailure})
-	p.schemas = schema.NewCache()
+	p.Git = gitrepo.NewRuntime(gitrepo.RuntimeOptions{CompactionFailed: p.compactionFailed})
 	p.Codecs = chain.Codecs{
 		Canonicalizer: canonicaljson.Canonicalizer{},
 		Encoder:       txv3.Encoder{},
@@ -124,22 +133,41 @@ func (p *Process) Close() {
 	p.Git.Close()
 }
 
-// logCompactionFailure is the hook both roots give their git runtime: it
-// logs, as a warning of the default logger, a merge of the packs of a
-// repository that failed. A write never fails for it and never reports it,
-// so without the line nobody would learn that the packs of the repository
-// no longer merge and that every lookup searches more of them. The runtime
-// calls it once per failure, not once per write (see
-// gitrepo.RuntimeOptions.CompactionFailed).
+// SetLogger makes logger the one p logs through what no operation reports
+// (compactionFailed). The owner of a process that has a logger of its own
+// hands it over once, before its first write: the CLI the logger of the
+// invocation the process was started for, in its pre-run.
+//
+// Requires: logger is not nil.
+// Concurrency: safe from any goroutine; a failure reported afterwards is
+// logged through logger.
+func (p *Process) SetLogger(logger *slog.Logger) {
+	p.logger.Store(logger)
+}
+
+// compactionFailed is the hook the git runtime of p calls with a merge of
+// the packs of a repository that failed: it logs the failure as a warning,
+// through the logger p was handed (SetLogger) and, while it was handed
+// none, through the default logger of log/slog. A write never fails for a
+// merge and never reports it, so without the line nobody would learn that
+// the packs of the repository no longer merge and that every lookup
+// searches more of them. The runtime calls it once per failure, not once
+// per write (see gitrepo.RuntimeOptions.CompactionFailed).
 //
 // Concurrency: called from the goroutine of the compaction; slog is safe
 // for concurrent use.
-// Why the default logger: the CLI configures it per invocation, on stderr,
-// and a program that embeds the SDK gives it the handler it wants.
+// Why the default logger is the fallback: a program that embeds the SDK has
+// no other way to say where its client logs, so it gives log/slog the
+// handler it wants; the CLI hands its process the logger of its invocation
+// and relies on no default.
 //
 // Time: O(e) | Space: O(e), where e is the length of the error: one record.
-func logCompactionFailure(repoPath string, err error) {
-	slog.Warn("pack compaction failed", "repo", repoPath, "error", err)
+func (p *Process) compactionFailed(repoPath string, err error) {
+	logger := p.logger.Load()
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("pack compaction failed", "repo", repoPath, "error", err)
 }
 
 // RunService returns the maintenance run (`ledgerdb maintenance run`,

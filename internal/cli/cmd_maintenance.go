@@ -6,38 +6,41 @@ import (
 	"strings"
 
 	maintenanceapp "github.com/osvaldoandrade/ledgerdb/internal/app/maintenance"
+	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/spf13/cobra"
 )
 
-// newMaintenanceCmd builds `maintenance`, the group of the commands that
-// keep the repository compact.
-func newMaintenanceCmd(*RootOptions) *cobra.Command {
-	return groupCmd("maintenance", "Repository maintenance operations")
-}
-
-// GarbageCollector is what `maintenance gc` calls on its use case, which is
-// bound to the repository of the invocation. maintenanceapp.GCService
-// implements it.
+// GarbageCollector is what `maintenance gc` runs git gc on the repository
+// of the invocation through: its store, which the composition root hands
+// over as it is.
 type GarbageCollector interface {
-	// GC runs git gc on the repository under its exclusive lock, with the
-	// prune expiry of opts.
-	GC(ctx context.Context, opts maintenanceapp.GCOptions) error
+	// RunGC runs git gc on the repository while holding its lock
+	// exclusively. prune is the expiry git gives unreachable objects, a git
+	// date such as "now" or "2.weeks.ago"; a blank one keeps git's default.
+	RunGC(ctx context.Context, prune string) error
 }
 
 // newMaintenanceGCCmd builds `maintenance gc`, which runs git gc under the
-// exclusive repository lock (maintenanceapp.GCService.GC) behind the spinner
-// and confirms it (writeGCResult).
+// exclusive repository lock (GarbageCollector.RunGC) behind the spinner and
+// confirms it (writeGCResult).
 //
-// Errors: domain.ErrInvalidPrune for a --prune git does not read as a date;
-// domain.ErrRepoBusy when writers keep the lock; domain.ErrRepoPathRequired;
-// git's other failures.
+// Guarantees: the store gets --prune trimmed. A blank one stays blank and
+// keeps git's default expiry (gc.pruneExpire, two weeks), which protects
+// the objects of tools that do not take the LedgerDB repository lock;
+// "now" prunes at once.
+// Errors: domain.ErrRepoPathRequired for a blank repository, before the
+// store is asked; the store's, as they are: domain.ErrInvalidPrune for a
+// --prune git does not read as a date, domain.ErrRepoBusy when writers keep
+// the lock, git's other failures.
 // Concurrency: see RootOptions; the lock makes writers of every process wait
 // for the gc.
+// Why no use case: one would check the blank path, trim the expiry and
+// forward the call, which is all the command does.
 //
 // Time: O(1) | Space: O(1) to build. RunE: O(p) | O(p), where p is the length
 // of --prune, plus the gc.
 func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
-	var f maintenanceapp.GCOptions
+	var prune string
 	cmd := &cobra.Command{
 		Use:   "gc",
 		Short: "Run git garbage collection",
@@ -46,17 +49,20 @@ func newMaintenanceGCCmd(opts *RootOptions) *cobra.Command {
 			"then fails with a repository busy error).",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			service := opts.deps.Maintenance.GCService(opts.Config)
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running git gc", func() error {
-				return service.GC(cmd.Context(), f)
+			store := opts.deps.Maintenance.GarbageCollector(opts.Config)
+			err := spin(cmd, opts, renderer.accent, "Running git gc", func() error {
+				if err := domain.RequireRepoPath(opts.RepoPath); err != nil {
+					return err
+				}
+				return store.RunGC(cmd.Context(), strings.TrimSpace(prune))
 			})
 			if err != nil {
 				return err
 			}
-			return writeGCResult(cmd, f.Prune, opts.JSONOutput)
+			return writeGCResult(cmd, prune, opts)
 		},
 	}
-	cmd.Flags().StringVar(&f.Prune, "prune", "",
+	cmd.Flags().StringVar(&prune, "prune", "",
 		"Prune unreachable objects older than this date (git gc --prune). Default: git's own expiry "+
 			"(gc.pruneExpire, 2 weeks), which keeps objects of in-flight writes from other tools; "+
 			"\"now\" prunes everything unreachable (gc waits for LedgerDB writers either way)")
@@ -105,8 +111,7 @@ and --dry-run only lists the candidates.
 
 Snapshots are ordinary writes: by default they fetch origin first and sync
 afterwards (see --sync).`,
-		Args:        noArgs,
-		Annotations: opts.marks[roleMutating],
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := f.Validate(); err != nil {
 				return err
@@ -114,14 +119,14 @@ afterwards (see --sync).`,
 			service := opts.deps.Maintenance.SnapshotService(opts.Config)
 			snapshot := func() error {
 				var result maintenanceapp.SnapshotResult
-				err := spin(cmd, opts.JSONOutput, renderer.accent, "Creating snapshots", func() (err error) {
+				err := spin(cmd, opts, renderer.accent, "Creating snapshots", func() (err error) {
 					result, err = service.Snapshot(cmd.Context(), f)
 					return err
 				})
 				if err != nil {
 					return err
 				}
-				return writeSnapshotResult(cmd, result, opts.JSONOutput)
+				return writeSnapshotResult(cmd, result, opts)
 			}
 			if f.DryRun {
 				// A dry run writes nothing, so it has nothing to fetch for
@@ -161,17 +166,17 @@ type gcOutput struct {
 }
 
 // writeSnapshotResult prints the tally of a snapshot run on the stdout of
-// cmd: snapshotOutput with asJSON, else a progress bar of the streams
+// cmd: snapshotOutput with --json, else a progress bar of the streams
 // examined, the tally, and one line per issue.
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(i) | Space: O(i) with asJSON, O(1) without, where i is the number
+// Time: O(i) | Space: O(i) with --json, O(1) without, where i is the number
 // of issues.
-func writeSnapshotResult(cmd *cobra.Command, result maintenanceapp.SnapshotResult, asJSON bool) error {
+func writeSnapshotResult(cmd *cobra.Command, result maintenanceapp.SnapshotResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, snapshotOutput{
 			Streams:     result.Streams,
 			Processed:   result.Processed,
@@ -184,7 +189,7 @@ func writeSnapshotResult(cmd *cobra.Command, result maintenanceapp.SnapshotResul
 		})
 	}
 
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	if result.Streams > 0 {
 		ratio := float64(result.Processed) / float64(result.Streams)
 		w.printf("%s %s %d/%d\n", w.ui.key("Progress"), w.ui.bar(24, ratio), result.Processed, result.Streams)
@@ -201,20 +206,20 @@ func writeSnapshotResult(cmd *cobra.Command, result maintenanceapp.SnapshotResul
 	return w.end()
 }
 
-// writeGCResult confirms a gc on the stdout of cmd: gcOutput with asJSON,
+// writeGCResult confirms a gc on the stdout of cmd: gcOutput with --json,
 // else "GC complete", with the --prune value, trimmed, when one was given.
 //
 // Errors: the writer's.
 // Concurrency: see RootOptions.
 //
 // Time: O(p) | Space: O(p), where p is the length of the --prune value.
-func writeGCResult(cmd *cobra.Command, prune string, asJSON bool) error {
+func writeGCResult(cmd *cobra.Command, prune string, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
 	prune = strings.TrimSpace(prune)
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, gcOutput{Status: "ok", Prune: prune})
 	}
-	ui := newRenderer(out, false)
+	ui := newRenderer(out, false, opts.env)
 	if prune == "" {
 		_, err := fmt.Fprintln(out, ui.ok("GC complete"))
 		return err

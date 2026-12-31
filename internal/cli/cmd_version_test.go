@@ -32,7 +32,6 @@ func setBuildInfo(t *testing.T, version, commit, date string) {
 // version, commit and date, and as three "Key: value" lines: the build that
 // a bug report names.
 func TestVersionCommandReportsLinkerValues(t *testing.T) {
-	isolateCLIEnv(t)
 	const commit = "0123456789abcdef0123456789abcdef01234567"
 	setBuildInfo(t, "v1.2.3", commit, "2026-12-20T10:00:00Z")
 
@@ -59,7 +58,6 @@ func TestVersionCommandReportsLinkerValues(t *testing.T) {
 // TestVersionFlagMatchesVersionCommand checks that --version prints the
 // version alone, the same value the version command reports.
 func TestVersionFlagMatchesVersionCommand(t *testing.T) {
-	isolateCLIEnv(t)
 	setBuildInfo(t, "v1.2.3", "abc", "2026-12-20T10:00:00Z")
 
 	out := invokeOwn(t, "--version")
@@ -95,7 +93,6 @@ func TestWriteVersionKeepsUnknownFields(t *testing.T) {
 // manifest of --repo cannot be read, where status fails: it reads no
 // repository, so it answers wherever it is run.
 func TestVersionCommandIgnoresRepository(t *testing.T) {
-	isolateCLIEnv(t)
 	setBuildInfo(t, "v1.2.3", "abc", "2026-12-20T10:00:00Z")
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "db.yaml"), []byte("version: not-a-number\n"), 0o644); err != nil {
@@ -120,7 +117,7 @@ func runWriteVersion(t *testing.T, info buildinfo.Info, asJSON bool) string {
 	var out bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
-	if err := writeVersion(cmd, info, asJSON); err != nil {
+	if err := writeVersion(cmd, info, &RootOptions{JSONOutput: asJSON, env: noEnv}); err != nil {
 		t.Fatalf("writeVersion: %v", err)
 	}
 	return out.String()

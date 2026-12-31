@@ -11,8 +11,8 @@
 // Errors: a wrong flag, a version that is not a release and a page that
 // cannot be written end the command with status 1, after "clidoc: <error>"
 // on standard error.
-// Concurrency: one goroutine; the command clears the LEDGERDB_* variables
-// of its own process (see commandTree).
+// Concurrency: one goroutine; the command reads no environment variable
+// (see commandTree).
 // Why a tool outside the layering (internal/archtest leaves internal/tools
 // out): it reads the command tree of the CLI as a user sees it, and is no
 // part of LedgerDB.

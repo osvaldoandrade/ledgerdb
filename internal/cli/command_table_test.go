@@ -9,14 +9,14 @@ import (
 // These tests pin what attachCommands does with a flat table whose entries
 // name their parent: an entry goes under the parent it names, and a parent
 // that is not a top-level command is a programming error that panics. The
-// command tree itself is built from the nested table of newTree
+// command tree itself is built from the nested table of CommandTree
 // (addCommands), not by attachCommands.
 
 // TestCommandTableAttachesUnderParent checks that a subcommand of the
 // table is attached under its parent: maintenance run in the tree of
-// newRootCmd, and an entry of a table of the test's own.
+// CommandTree, and an entry of a table of the test's own.
 func TestCommandTableAttachesUnderParent(t *testing.T) {
-	root := newRootCmd(Deps{})
+	root := CommandTree(Deps{}, noEnv, false)
 	if found, _, err := root.Find([]string{"maintenance", "run"}); err != nil || found == nil || found.Name() != "run" {
 		t.Fatalf("maintenance run, a table entry under maintenance, is not attached: %v", err)
 	}
@@ -24,7 +24,7 @@ func TestCommandTableAttachesUnderParent(t *testing.T) {
 	probe := &cobra.Command{Use: "table-probe", RunE: func(*cobra.Command, []string) error { return nil }}
 	root = &cobra.Command{Use: "ledgerdb"}
 	attachCommands(root, &RootOptions{}, []commandEntry{
-		{"", newMaintenanceCmd},
+		{"", func(*RootOptions) *cobra.Command { return groupCmd("maintenance", "Repository maintenance operations") }},
 		{"maintenance", func(*RootOptions) *cobra.Command { return probe }},
 	})
 	found, _, err := root.Find([]string{"maintenance", "table-probe"})

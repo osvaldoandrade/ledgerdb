@@ -65,7 +65,7 @@ A failing fsck exits with code 4 after printing the result.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			service := opts.deps.Maintenance.RunService(opts.Config)
 			var result maintenanceapp.RunResult
-			err := spin(cmd, opts.JSONOutput, renderer.accent, "Running maintenance", func() (err error) {
+			err := spin(cmd, opts, renderer.accent, "Running maintenance", func() (err error) {
 				result, err = service.Run(cmd.Context(), f)
 				return err
 			})
@@ -75,7 +75,7 @@ A failing fsck exits with code 4 after printing the result.`,
 			if err != nil && !errors.Is(err, maintenanceapp.ErrFsckFailed) {
 				return err
 			}
-			if writeErr := writeMaintenanceRunResult(cmd, result, opts.JSONOutput); writeErr != nil {
+			if writeErr := writeMaintenanceRunResult(cmd, result, opts); writeErr != nil {
 				return writeErr
 			}
 			return err
@@ -193,20 +193,20 @@ func toMaintenanceRunOutput(result maintenanceapp.RunResult) maintenanceRunOutpu
 }
 
 // writeMaintenanceRunResult prints the outcome of a maintenance run on the
-// stdout of cmd: maintenanceRunOutput with asJSON, else its text report
+// stdout of cmd: maintenanceRunOutput with --json, else its text report
 // (lineWriter.maintenanceRun).
 //
 // Errors: the writer's; no line is written after the first error.
 // Concurrency: see RootOptions.
 //
-// Time: O(s) | Space: O(s) with asJSON, O(1) without, where s is the number
+// Time: O(s) | Space: O(s) with --json, O(1) without, where s is the number
 // of steps.
-func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResult, asJSON bool) error {
+func writeMaintenanceRunResult(cmd *cobra.Command, result maintenanceapp.RunResult, opts *RootOptions) error {
 	out := cmd.OutOrStdout()
-	if asJSON {
+	if opts.JSONOutput {
 		return writeJSON(out, toMaintenanceRunOutput(result))
 	}
-	w := newLineWriter(out)
+	w := newLineWriter(out, opts.env)
 	w.maintenanceRun(result)
 	return w.end()
 }

@@ -100,7 +100,7 @@ func TestCharacterizationServeProtocol(t *testing.T) {
 	work := t.TempDir()
 	repo := filepath.Join(work, "ledger")
 	db := filepath.Join(work, "index.db")
-	if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
+	if code, _, stderr := charInvoke(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
 		t.Fatalf("init: exit %d: %s", code, stderr)
 	}
 
@@ -185,7 +185,7 @@ func TestCharacterizationServeLogs(t *testing.T) {
 				t.Setenv(key, value)
 			}
 			repo := filepath.Join(t.TempDir(), "ledger")
-			if code, _, stderr := cliInvokeForTest(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
+			if code, _, stderr := charInvoke(t, "--repo", repo, "init", "--name", "demo"); code != 0 {
 				t.Fatalf("init: exit %d: %s", code, stderr)
 			}
 			s := &charServeSession{t: t, scrub: newCharScrubber(), rules: logRecord}

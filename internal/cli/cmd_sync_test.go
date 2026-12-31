@@ -19,8 +19,9 @@ import (
 // git-receive-pack and git-upload-pack.
 //
 // For the rest of the test (t.Setenv, so the test must not be parallel) git
-// never prompts for credentials, output carries no colour, and every write
-// syncs with origin (LEDGERDB_AUTO_SYNC=true) unless it says --sync=false,
+// never prompts for credentials. The invocations of the test carry the
+// environment of a user who set no variable (invoke), so output carries no
+// colour and every write syncs with origin unless it says --sync=false,
 // whatever the developer's shell says.
 //
 // Time: O(p) | Space: O(1), where p is the number of directories of PATH
@@ -29,8 +30,6 @@ func syncCLIEnv(t *testing.T) string {
 	t.Helper()
 	testutil.RequireGitOnPath(t)
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
-	t.Setenv("NO_COLOR", "1")
-	t.Setenv("LEDGERDB_AUTO_SYNC", "true")
 	remote := filepath.Join(t.TempDir(), "remote.git")
 	charRemote(t, remote)
 	return remote
@@ -134,7 +133,7 @@ func TestSyncCommandConflictReportsAndResolves(t *testing.T) {
 		t.Fatalf("conflict error = %+v", exitErr)
 	}
 	var buf bytes.Buffer
-	if err := writeCLIError(&buf, exitErr, true); err != nil {
+	if err := writeCLIError(&buf, exitErr, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	var payload struct {

@@ -43,8 +43,7 @@ given to repl, apply to every line that does not set them. Words can be
 quoted with double or single quotes. Type \h for help, and \q or exit to
 quit. With --script the lines come from a file, and the REPL ends at its
 end.`,
-		Args:        noArgs,
-		Annotations: opts.marks[roleUnsupported],
+		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(scriptPath) == "" {
 				return runRepl(cmd, opts, os.Stdin, true)
@@ -122,7 +121,7 @@ lines:
 		if len(args) == 0 {
 			continue
 		}
-		runReplLine(cmd, opts.deps, given, args)
+		runReplLine(cmd, opts, given, args)
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("read input: %w", err)
@@ -132,10 +131,10 @@ lines:
 
 // runReplLine runs one REPL line, args, as an invocation of its own
 // (runInvocation): a fresh command tree on the dependencies of the repl
-// command, so that every line runs in the process of the REPL, with its
-// output streams and its context. given are the global flags the REPL
-// itself was started with (passedOn): each applies to the line unless the
-// line sets its own.
+// command, the tree of opts, so that every line runs in the process of the
+// REPL, with its output streams, its environment and its context. given are
+// the global flags the REPL itself was started with (passedOn): each
+// applies to the line unless the line sets its own.
 //
 // Guarantees: the line ends as the same command does outside the REPL: its
 // error is rendered on stderr, as JSON when the line asks for it, with
@@ -154,7 +153,7 @@ lines:
 // Time: O(c + g·a) | Space: O(c + g + a), plus the command, where c is the
 // size of the command tree, g is len(given) and a is len(args): every flag
 // of given is looked for in args (lineSetsFlag).
-func runReplLine(parent *cobra.Command, deps Deps, given, args []string) {
+func runReplLine(parent *cobra.Command, opts *RootOptions, given, args []string) {
 	line := make([]string, 0, len(given)+len(args))
 	for _, flag := range given {
 		if name, _, _ := strings.Cut(flag, "="); !lineSetsFlag(args, name) {
@@ -165,7 +164,8 @@ func runReplLine(parent *cobra.Command, deps Deps, given, args []string) {
 		Args:   append(line, args...),
 		Stdout: parent.OutOrStdout(),
 		Stderr: parent.ErrOrStderr(),
-		Deps:   deps,
+		Env:    opts.env,
+		Deps:   opts.deps,
 	})
 }
 

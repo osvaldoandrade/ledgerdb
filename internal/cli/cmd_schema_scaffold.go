@@ -13,21 +13,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// The errors of `schema scaffold`, which are the use case's
-// (internal/app/collection): the same values, under the names the table of
-// error classes (errorClasses) and the tests of this package know them by.
-// Both are validation errors, returned wrapped with what was refused.
-var (
-	ErrScaffoldFileExists  = collectionapp.ErrScaffoldFileExists
-	ErrInvalidScaffoldName = collectionapp.ErrInvalidScaffoldName
-)
-
-// newSchemaCmd builds `schema`, the group of the commands on JSON Schema
-// files.
-func newSchemaCmd(*RootOptions) *cobra.Command {
-	return groupCmd("schema", "Manage JSON Schema files")
-}
-
 // newSchemaScaffoldCmd builds `schema scaffold`, which writes a starter JSON
 // Schema for a collection (collectionapp.ScaffoldSchema, the use case: the
 // name rule and the schema) to schemas/<name>.json, to --output, or to
@@ -35,7 +20,8 @@ func newSchemaCmd(*RootOptions) *cobra.Command {
 //
 // Errors: those of collectionapp.ScaffoldSchema (ErrInvalidScaffoldName,
 // wrapped with the name, for a blank or invalid name); those of
-// writeScaffoldFile (ErrScaffoldFileExists); the writer's for stdout.
+// writeScaffoldFile (collectionapp.ErrScaffoldFileExists); the writer's for
+// stdout.
 // Concurrency: see RootOptions.
 //
 // Time: O(1) | Space: O(1) to build. RunE: O(n) | O(n), where n is the length
@@ -85,7 +71,7 @@ collection apply --schema".`,
 // Guarantees: without force the file is created exclusively (O_EXCL), so of
 // two scaffolds of one path exactly one writes it and the other is refused:
 // the file that exists is never overwritten, whenever it appeared.
-// Errors: ErrScaffoldFileExists, wrapped with the path and the remedy, when
+// Errors: collectionapp.ErrScaffoldFileExists, wrapped with the path and the remedy, when
 // the file exists without force. Other errors name the failed step and wrap
 // the error of the file system.
 // Concurrency: no shared state; safe from any goroutine and any process.
@@ -99,7 +85,7 @@ collection apply --schema".`,
 // Time: O(b) | Space: O(1), where b is the size of body.
 func writeScaffoldFile(_ context.Context, path, body string, force bool) error {
 	exists := func() error {
-		return fmt.Errorf("%w: %s (use --force to overwrite)", ErrScaffoldFileExists, path)
+		return fmt.Errorf("%w: %s (use --force to overwrite)", collectionapp.ErrScaffoldFileExists, path)
 	}
 	flag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	if !force {

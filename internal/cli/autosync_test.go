@@ -39,7 +39,7 @@ type syncFakeRemote struct {
 
 // RemoteService returns the use case over the fake repository, in the
 // history mode of cfg.
-func (r *syncFakeRemote) RemoteService(cfg Config) RemoteService {
+func (r *syncFakeRemote) RemoteService(cfg Config) *remoteapp.Service {
 	return remoteapp.NewService(remoteapp.Ports{Repo: r, Sleeper: chain.Timer{}}, cfg.HistoryMode)
 }
 
@@ -116,7 +116,6 @@ type syncErrorJSON struct {
 // The same sync failure used to be reported as retryable, so a client that
 // followed the contract ran `doc patch` again and applied a patch twice.
 func TestAWriteWhoseSyncFailsIsReportedAsCommittedAndNotRetryable(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	written := chain.PutResult{CommitHash: "commit-1", TxHash: "hash-1", TxID: "tx-1"}
 	committed := map[string]any{"committed": true, "commit": "commit-1", "tx_id": "tx-1"}
@@ -192,8 +191,8 @@ func TestAWriteWhoseSyncFailsIsReportedAsCommittedAndNotRetryable(t *testing.T) 
 			docs := &syncFakeDocs{result: written, err: tc.writeErr}
 			var stdout, stderr bytes.Buffer
 			code := runInvocation(context.Background(), invocation{
-				Args:   []string{"--repo", repo, "--json", "doc", "put", "users", "u1", "--payload", `{"a":1}`},
-				Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs, Remote: &remote, Logging: plainLogging{}},
+				Env: noEnv, Args: []string{"--repo", repo, "--json", "doc", "put", "users", "u1", "--payload", `{"a":1}`},
+				Stdout: &stdout, Stderr: &stderr, Deps: Deps{Repo: portsRepo{}, Docs: docs, Remote: &remote},
 			}).Code
 			if code != tc.wantCode || docs.puts != tc.wantPuts {
 				t.Fatalf("exit %d after %d write(s), want %d after %d; stderr %s", code, docs.puts, tc.wantCode, tc.wantPuts, stderr.String())
@@ -238,7 +237,6 @@ func TestAWriteWhoseSyncFailsIsReportedAsCommittedAndNotRetryable(t *testing.T) 
 // client had no way to tell from a write that never happened: run again, a
 // patch applied twice.
 func TestAWriteCommittedWithUnknownDurabilityIsReportedAsCommitted(t *testing.T) {
-	isolateCLIEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	written := chain.PutResult{CommitHash: "commit-1", TxHash: "hash-1", TxID: "tx-1"}
 	unknown := fmt.Errorf("update main ref: %w: flush refs/heads: %w", domain.ErrDurabilityUnknown, errors.New("input/output error"))
@@ -254,12 +252,12 @@ func TestAWriteCommittedWithUnknownDurabilityIsReportedAsCommitted(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			var remote syncFakeRemote
 			docs := &syncFakeDocs{result: written, err: unknown}
-			deps := Deps{Repo: portsRepo{}, Docs: docs, Remote: &remote, Logging: plainLogging{}}
+			deps := Deps{Repo: portsRepo{}, Docs: docs, Remote: &remote}
 			args := append([]string{"--repo", repo}, tc.args...)
 			args = append(args, "doc", "put", "users", "u1", "--payload", `{"a":1}`)
 
 			var stdout, stderr bytes.Buffer
-			code := runInvocation(context.Background(), invocation{Args: append([]string{"--json"}, args...), Stdout: &stdout, Stderr: &stderr, Deps: deps}).Code
+			code := runInvocation(context.Background(), invocation{Env: noEnv, Args: append([]string{"--json"}, args...), Stdout: &stdout, Stderr: &stderr, Deps: deps}).Code
 			if code != ExitInternal || docs.puts != 1 || !slices.Equal(remote.log, tc.wantLog) {
 				t.Fatalf("exit %d after %d write(s) and the calls %q; want %d after 1 and %q; stderr %s", code, docs.puts, remote.log, ExitInternal, tc.wantLog, stderr.String())
 			}
@@ -279,7 +277,7 @@ func TestAWriteCommittedWithUnknownDurabilityIsReportedAsCommitted(t *testing.T)
 			// In text: the same class, the same message.
 			stdout.Reset()
 			stderr.Reset()
-			code = runInvocation(context.Background(), invocation{Args: args, Stdout: &stdout, Stderr: &stderr, Deps: deps}).Code
+			code = runInvocation(context.Background(), invocation{Env: noEnv, Args: args, Stdout: &stdout, Stderr: &stderr, Deps: deps}).Code
 			if code != ExitInternal || stderr.String() != "Error (internal): "+message+"\n" || !strings.Contains(stdout.String(), "tx-1") {
 				t.Errorf("text: exit %d, stdout %q, stderr %q; want exit %d, the result printed and the error as an internal one", code, stdout.String(), stderr.String(), ExitInternal)
 			}
@@ -319,7 +317,7 @@ func TestAnUnpublishedWriteKeepsTheDetailsOfItsConflict(t *testing.T) {
 		t.Fatalf("class of an unpublished write whose sync conflicted = %+v; want the conflict's, with its text", exitErr)
 	}
 	var out bytes.Buffer
-	if err := writeCLIError(&out, exitErr, true); err != nil {
+	if err := writeCLIError(&out, exitErr, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	var got syncErrorJSON
@@ -343,7 +341,7 @@ func TestAnUnpublishedWriteKeepsTheDetailsOfItsConflict(t *testing.T) {
 	// say nothing of a commit.
 	plain := NormalizeError(conflict)
 	out.Reset()
-	if err := writeCLIError(&out, plain, true); err != nil {
+	if err := writeCLIError(&out, plain, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out.String(), "committed") || plain.Retryable || plain.Code != ExitConflict {
@@ -357,7 +355,7 @@ func TestAnUnpublishedWriteKeepsTheDetailsOfItsConflict(t *testing.T) {
 		t.Fatal("a sync that gave up is retryable")
 	}
 	after := NormalizeError(&remoteapp.UnpublishedError{Commit: "commit-2", TxID: "tx-2", Err: domain.ErrRemoteChanged})
-	if err := writeCLIError(&out, after, true); err != nil {
+	if err := writeCLIError(&out, after, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	got = syncErrorJSON{}
@@ -378,9 +376,9 @@ func TestRunWithAutoSyncWrapsAWriteThatIsNotOneTransaction(t *testing.T) {
 	t.Parallel()
 	for _, autoSync := range []bool{false, true} {
 		remote := &syncFakeRemote{pushErr: domain.ErrRepoBusy}
-		root := newRootCmd(Deps{})
+		root := CommandTree(Deps{}, noEnv, false)
 		root.SetContext(context.Background())
-		opts := &RootOptions{AutoSync: autoSync, deps: Deps{Remote: remote}}
+		opts := &RootOptions{AutoSync: autoSync, deps: Deps{Remote: remote}, env: noEnv}
 		ran := 0
 		err := runWithAutoSync(root, opts, func() error {
 			ran++
@@ -445,7 +443,6 @@ func (u *syncFakeUseCases) CollectionService(cfg Config) CollectionApplier {
 // The same commands without a mistake still run between the fetch and the
 // sync.
 func TestAMistakeInTheArgumentsIsReportedBeforeAnythingIsFetched(t *testing.T) {
-	isolateCLIEnv(t)
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")
 	schema := filepath.Join(dir, "users.json")
@@ -484,9 +481,9 @@ func TestAMistakeInTheArgumentsIsReportedBeforeAnythingIsFetched(t *testing.T) {
 			remote, useCases := &syncFakeRemote{}, &syncFakeUseCases{}
 			var stdout, stderr bytes.Buffer
 			code := runInvocation(context.Background(), invocation{
-				Args:   append([]string{"--repo", repo, "--json"}, tc.args...),
+				Env: noEnv, Args: append([]string{"--repo", repo, "--json"}, tc.args...),
 				Stdout: &stdout, Stderr: &stderr,
-				Deps: Deps{Repo: portsRepo{}, Maintenance: useCases, Collections: useCases, Remote: remote, Logging: plainLogging{}},
+				Deps: Deps{Repo: portsRepo{}, Maintenance: useCases, Collections: useCases, Remote: remote},
 			}).Code
 			if code != tc.wantCode {
 				t.Fatalf("exit %d, want %d; stderr %s", code, tc.wantCode, stderr.String())
