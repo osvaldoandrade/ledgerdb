@@ -18,6 +18,11 @@ is called out under **Storage contract**.
   (#171). With `GIT_DIR` or one of its kin in the environment, bundle,
   restore, gc, truncate and signed commits acted on that other repository,
   or failed.
+- **A push never lands in the current directory.** With an `origin` that has
+  no URL in the git configuration, or an empty one, `push` wrote the
+  database's `main` into the git repository of the current directory, if
+  there was one, and exited 0; `sync` ended in an internal error. Both now
+  fail with `origin has no URL (set remote.origin.url)`.
 - **`query explain` runs one statement, and cannot write.** A query with a
   second statement was answered with `explain takes one statement` after
   SQLite had run what followed the first: `SELECT 1; PRAGMA query_only = 0;

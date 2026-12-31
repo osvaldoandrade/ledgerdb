@@ -99,8 +99,8 @@ type Pushed struct {
 // or git's error, when origin refused because its main moved; go-git's
 // error, wrapped (matching domain.ErrRefChanged when go-git lost a race on
 // a ref), and git's beside it, wrapped too, when the fallback failed as well;
-// those of opening the repository, of originRemote and of AuthForURL. A
-// local main that does not read (a torn or symbolic ref) is no error here:
+// those of opening the repository, of originRemote and of AuthForURL;
+// errNoURL. A local main that does not read (a torn or symbolic ref) is no error here:
 // the push then names the branch, and fails, or not, as go-git reads the
 // ref.
 // Concurrency: it opens a repository of its own (objstore.OpenStableRepo),
@@ -126,7 +126,10 @@ func (o *Origin) PushMain(ctx context.Context, repoPath string, local, expected 
 	if err != nil || !found {
 		return Pushed{}, err
 	}
-	auth, err := AuthForURL(firstURL(origin))
+	if n := len(origin.URLs); n == 0 || origin.URLs[n-1] == "" { // go-git pushes to the last one
+		return Pushed{}, errNoURL
+	}
+	auth, err := AuthForURL(origin.URLs[0])
 	if err != nil {
 		return Pushed{}, err
 	}
@@ -250,20 +253,20 @@ func originRemote(repo *git.Repository) (*config.RemoteConfig, bool, error) {
 	return remote.Config(), true, nil
 }
 
-// firstURL returns the URL credentials are looked up for: the first one of
-// the remote, or "" when it has none.
-func firstURL(remote *config.RemoteConfig) string {
-	if len(remote.URLs) == 0 {
-		return ""
-	}
-	return remote.URLs[0]
-}
+// errNoURL ends a fetch or a push when the git configuration has an origin
+// but no URL for it, such as a section that holds a refspec alone, or an
+// empty one.
+//
+// Why it is refused here: go-git's fetch panics without a URL, and an empty
+// one is the current directory of the process to it, so a push wrote main
+// into whatever repository that directory was.
+var errNoURL = errors.New("read git remote: origin has no URL (set remote.origin.url)")
 
 // originAuth resolves the origin remote and the credentials for its first
 // URL (AuthForURL). found is false when the repository has no origin (a
 // local-only database).
 //
-// Errors: those of originRemote and of AuthForURL.
+// Errors: those of originRemote and of AuthForURL; errNoURL.
 // Concurrency: reads the configuration through repo, which the caller owns.
 //
 // Time: O(g) | Space: O(g), where g is the size of the git configuration,
@@ -273,7 +276,10 @@ func originAuth(repo *git.Repository) (transport.AuthMethod, bool, error) {
 	if err != nil || !found {
 		return nil, false, err
 	}
-	auth, err := AuthForURL(firstURL(origin))
+	if len(origin.URLs) == 0 || origin.URLs[0] == "" {
+		return nil, false, errNoURL
+	}
+	auth, err := AuthForURL(origin.URLs[0])
 	if err != nil {
 		return nil, false, err
 	}
