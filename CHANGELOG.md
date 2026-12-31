@@ -23,6 +23,11 @@ is called out under **Storage contract**.
   database's `main` into the git repository of the current directory, if
   there was one, and exited 0; `sync` ended in an internal error. Both now
   fail with `origin has no URL (set remote.origin.url)`.
+- **A push sends the token of the URL it goes to.** With an `origin` that
+  has a `pushurl`, or several URLs, `push` chose the credentials by the first
+  URL and sent them to the last: a `GITHUB_TOKEN` reached a host that is not
+  GitHub's, or a token went over plain `http://`. The URL of the push now
+  decides, so a `pushurl` at GitHub also gets its token.
 - **`query explain` runs one statement, and cannot write.** A query with a
   second statement was answered with `explain takes one statement` after
   SQLite had run what followed the first: `SELECT 1; PRAGMA query_only = 0;

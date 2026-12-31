@@ -100,9 +100,9 @@ type Pushed struct {
 // error, wrapped (matching domain.ErrRefChanged when go-git lost a race on
 // a ref), and git's beside it, wrapped too, when the fallback failed as well;
 // those of opening the repository, of originRemote and of AuthForURL;
-// errNoURL. A local main that does not read (a torn or symbolic ref) is no error here:
-// the push then names the branch, and fails, or not, as go-git reads the
-// ref.
+// errNoURL. A local main that does not read (a torn or symbolic ref) is no
+// error here: the push then names the branch, and fails, or not, as go-git
+// reads the ref.
 // Concurrency: it opens a repository of its own (objstore.OpenStableRepo),
 // not the runtime's handle, so the cached handle is never locked during
 // network I/O.
@@ -126,10 +126,13 @@ func (o *Origin) PushMain(ctx context.Context, repoPath string, local, expected 
 	if err != nil || !found {
 		return Pushed{}, err
 	}
-	if n := len(origin.URLs); n == 0 || origin.URLs[n-1] == "" { // go-git pushes to the last one
+	// go-git pushes to the last URL (a pushurl comes after every url), so the
+	// credentials are those of that one: another may be of another host.
+	last := len(origin.URLs) - 1
+	if last < 0 || origin.URLs[last] == "" {
 		return Pushed{}, errNoURL
 	}
-	auth, err := AuthForURL(origin.URLs[0])
+	auth, err := AuthForURL(origin.URLs[last])
 	if err != nil {
 		return Pushed{}, err
 	}
