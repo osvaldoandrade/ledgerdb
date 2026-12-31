@@ -8,16 +8,15 @@ the same.
 
 ## 1. Supported versions
 
-Only the **latest release** receives security fixes. Older releases are not
-maintained.
+The latest patch release of the **current minor** and of the **previous
+minor** receives security fixes, counting from v1.0. Older releases,
+including every 0.x, are not maintained.
 
 | Version         | Supported            |
 |-----------------|----------------------|
-| Latest release  | Yes — active patches |
-| Any older       | No                   |
-
-After v1.0 we will switch to a more conservative window (current minor +
-previous minor); the policy will be revised here when that happens.
+| Current minor   | Yes — active patches |
+| Previous minor  | Yes, from v1.1 on    |
+| Any older, 0.x  | No                   |
 
 Every week CI runs [govulncheck](https://go.dev/doc/security/vuln/) over
 `main` and over the binaries of the latest release. It also checks that

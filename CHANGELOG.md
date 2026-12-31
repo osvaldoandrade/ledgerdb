@@ -7,6 +7,45 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+## v1.0.0 — 2026-12-31
+
+v1.0.0 is the first release under the
+[v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1): from here on
+LedgerDB follows semantic versioning. The TxV3 wire format, the CLI command
+surface with its exit codes and `--json` payloads, the exported Go SDK and
+the `db.yaml` schema change incompatibly only in a new major version.
+
+### Upgrading from v0.3.2
+
+Replace the binary or update the npm package. The repository format is that
+of v0.3.2 and existing sidecars keep their tables: repositories and sidecars
+need nothing. Two things can appear on disk that older releases ignore: in
+amend mode a small file `ledgerdb-built-on` in the git directory, and in a
+sidecar a table named `collection_<name>_<8 hex>` for a new collection whose
+name collides with another one ignoring case. A caller can notice these
+changes, all listed under **Storage contract** below (an entry without a
+pull request number is from #174):
+
+- **Tokens.** `GITHUB_TOKEN` and `GH_TOKEN` are sent to GitHub hosts only:
+  set `LEDGERDB_GIT_TOKEN` for any other HTTPS remote.
+- **Exit codes.** Mistakes of the caller that exited 1 exit 2
+  (`validation`): SQL that `query explain` cannot run, a `maintenance gc
+  --prune` value that is not a date, a `truncate` threshold outside 1678 to
+  2262, and an unknown `--durability` for `init`, `collection apply` and
+  `migrate apply`, which was ignored. A command that panics exits 1, where
+  it exited 2. An index sync that keeps losing to another sync exits 4
+  (retryable).
+- **A write that was committed** while its sync or its last flush failed
+  reports `retryable: false`, with `committed`, `commit` and `tx_id` in its
+  details: a client that retries on that error must stop, or it writes
+  twice.
+- **Under `full`**, `init`, `collection apply` and `migrate apply` take one
+  device flush more (about 10 ms each on macOS), the price of not leaving a
+  half-written `db.yaml`, `schema.json` or `indexes.json` after a crash.
+- **`serve` and `repl`** apply the global flags of the process to every
+  request and line; all but `--repo` were dropped.
+- **The date of a commit** is the timestamp of its transaction.
+
 ### Security
 
 - **Tokens go only where they belong** (#171). No token is sent over plain

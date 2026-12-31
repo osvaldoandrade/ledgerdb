@@ -265,8 +265,9 @@ Closes #N
 ```
 
 Breaking changes must include a `BREAKING CHANGE:` footer describing the
-migration. Before v1.0 we sometimes ship breakage in minor releases; see
-the [v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1)
+migration. Since v1.0.0 a change that breaks a frozen surface ships only in
+a major release; see the
+[v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1)
 wiki page for the full policy.
 
 Examples:
