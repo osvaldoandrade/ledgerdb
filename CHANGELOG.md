@@ -7,7 +7,7 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
-## v1.0.0 — 2026-12-31
+## v1.0.0 — 2027-01-01
 
 v1.0.0 is the first release under the
 [v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1): from here on
@@ -24,7 +24,7 @@ amend mode a small file `ledgerdb-built-on` in the git directory, and in a
 sidecar a table named `collection_<name>_<8 hex>` for a new collection whose
 name collides with another one ignoring case. A caller can notice these
 changes, all listed under **Storage contract** below (an entry without a
-pull request number is from #174):
+pull request number is from #174 or #176):
 
 - **Tokens.** `GITHUB_TOKEN` and `GH_TOKEN` are sent to GitHub hosts only:
   set `LEDGERDB_GIT_TOKEN` for any other HTTPS remote.
@@ -34,11 +34,16 @@ pull request number is from #174):
   2262, and an unknown `--durability` for `init`, `collection apply` and
   `migrate apply`, which was ignored. A command that panics exits 1, where
   it exited 2. An index sync that keeps losing to another sync exits 4
-  (retryable).
+  (retryable). A command that meets a damaged stream exits 4, where it
+  exited 1. `collection apply` with an invalid `--indexes` exits 2. `repl
+  --script` exits with the code of the first line that failed, where it
+  exited 0.
 - **A write that was committed** while its sync or its last flush failed
   reports `retryable: false`, with `committed`, `commit` and `tx_id` in its
   details: a client that retries on that error must stop, or it writes
   twice.
+- **A `push` or `sync` to an `origin` without a URL** fails, where a push
+  could write into the repository of the current directory.
 - **Under `full`**, `init`, `collection apply` and `migrate apply` take one
   device flush more (about 10 ms each on macOS), the price of not leaving a
   half-written `db.yaml`, `schema.json` or `indexes.json` after a crash.
