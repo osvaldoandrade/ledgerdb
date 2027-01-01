@@ -57,6 +57,16 @@ pull request number is from #174):
   (#171). With `GIT_DIR` or one of its kin in the environment, bundle,
   restore, gc, truncate and signed commits acted on that other repository,
   or failed.
+- **A push never lands in the current directory.** With an `origin` that has
+  no URL in the git configuration, or an empty one, `push` wrote the
+  database's `main` into the git repository of the current directory, if
+  there was one, and exited 0; `sync` ended in an internal error. Both now
+  fail with `origin has no URL (set remote.origin.url)`.
+- **A push sends the token of the URL it goes to.** With an `origin` that
+  has a `pushurl`, or several URLs, `push` chose the credentials by the first
+  URL and sent them to the last: a `GITHUB_TOKEN` reached a host that is not
+  GitHub's, or a token went over plain `http://`. The URL of the push now
+  decides, so a `pushurl` at GitHub also gets its token.
 - **`query explain` runs one statement, and cannot write.** A query with a
   second statement was answered with `explain takes one statement` after
   SQLite had run what followed the first: `SELECT 1; PRAGMA query_only = 0;
@@ -67,6 +77,12 @@ pull request number is from #174):
 
 ### Fixed (data safety)
 
+- **A pack compaction never deletes the pack it made.** After a compaction
+  that a crash stopped just before its deletions (or whose deletions the
+  system refused), a later one could rebuild the same merged pack, whose name
+  is its content's, and delete it with the packs it replaced: the objects
+  were lost. A large write right after such a stop was enough. Releases
+  0.3.0 to 0.3.2 have the defect.
 - **Two index syncs that overlap apply each commit once** (#171). The state
   a sync started from is a precondition of its SQLite transaction; the sync
   that loses starts again, and after four lost passes fails with `index
@@ -408,6 +424,17 @@ pull request number is from #174):
   invalid and whose target cannot be written exits 1, where it exited 2;
   `init`, `collection apply` and `migrate apply` with an unknown
   `--durability` exit 2, where they succeeded.
+- **A damaged stream exits 4** (`conflict`, not retryable), as the CLI
+  reference says of an inconsistent repository, in every command that meets
+  one: a stored transaction that does not decode or is not valid, a broken
+  chain, a chain that cannot be replayed. It exited 1, or 2 where an
+  `index sync` met an invalid transaction. `inspect blob` of a blob that is
+  not a transaction still exits 1.
+- **`repl --script` exits with the code of the first line that failed**; it
+  exited 0. The lines after a failure still run, and `doctor` with a warning
+  counts as a failure. The interactive REPL still exits 0.
+- **An `--indexes` that is not valid exits 2** (`validation`), where it
+  exited 1, and is reported before anything is fetched.
 - Three error messages of `restore` name its staging directory, next to the
   target, where they named the target (#173).
 - `GITHUB_TOKEN` and `GH_TOKEN` authenticate GitHub hosts only (#171); set

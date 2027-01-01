@@ -23,22 +23,6 @@ import (
 // of internal/app and internal/domain to be in the table or here, so a
 // sentinel somebody adds exits 1 by a decision, not by omission. Read-only.
 var unclassedSentinels = map[string]string{
-	// A stream that is damaged, met by a command that reads one document.
-	// These are faults (exit 1): no mistake of the caller, and nothing a
-	// second run settles. The checks that look for damage (integrity
-	// verify, backup verify, restore) report it as issues and as
-	// drapp.ErrIntegrityFailed, which has its class.
-	"app/chain.ErrDecode":        "a stored transaction that does not decode: damaged data, a fault",
-	"app/chain.ErrInvalidTx":     "a stored transaction that decodes but is not valid: damaged data, a fault",
-	"app/chain.ErrDuplicateHash": "two stored transactions with one hash: damaged data, a fault",
-	"app/chain.ErrCycle":         "a parent link that comes back to its transaction: damaged or forged data, a fault",
-	"app/chain.ErrMissingTx":     "a parent link to a transaction the stream does not hold: damaged data, a fault",
-	"app/chain.ErrNoTxs":         "a stream whose HEAD names no transaction: damaged data, a fault",
-	"domain.ErrHeadTxMissing": "a HEAD file that names no transaction file of its stream: damaged data, a fault; " +
-		"a read of the document answers domain.ErrDocNotFound for it, which has its class",
-	"app/doc.ErrPatchUnsupported": "a stored chain that links but cannot be replayed: damaged data, a fault, " +
-		"and not the mistake its twin of the index sync is (indexapp.ErrPatchUnsupported, exit 2)",
-
 	// Never returned to a command: a use case answers them itself.
 	"app/chain.ErrStreamNotFound":   "the document use cases return domain.ErrDocNotFound for it, and the checks an issue",
 	"app/chain.ErrPatchAfterDelete": "the document use cases return docapp.ErrDocDeleted for it",

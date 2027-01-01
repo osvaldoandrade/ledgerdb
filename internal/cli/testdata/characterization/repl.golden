@@ -46,7 +46,7 @@ script:
 
 == repl --script
 $ ledgerdb --repo <repo> repl --script <script>
-exit: 0
+exit: 3
 stdout:
   Commit: <sha1:1>$
   Tx Hash: <sha256:1>$
@@ -109,7 +109,7 @@ script:
 
 == repl --script with --json
 $ ledgerdb --repo <repo> --json repl --script <script>
-exit: 0
+exit: 3
 stdout:
   {$
     "doc": {$

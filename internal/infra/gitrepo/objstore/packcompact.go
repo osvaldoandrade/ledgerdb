@@ -203,7 +203,9 @@ func selectGeometricRollup(packs []Pack) []Pack {
 // the note of a failed merge is read from it and written to it.
 //
 // Guarantees: when it returns packs, the merged pack is in place (and,
-// synced, ordered) and holds every object of theirs; no pack was deleted.
+// synced, ordered), holds every object of theirs and is none of them, also
+// when a compaction that stopped before its deletions had made it already; no
+// pack was deleted.
 // The packs of a merge that failed because of what it read
 // (mergeSourceError) are noted in the lock file, and while every one of
 // them is still there, unchanged, nothing is merged and nothing fails
@@ -243,7 +245,8 @@ func MergeDuePacks(ctx context.Context, gitDir string, lock LockFile, sync bool,
 	if failedBefore(note, rollup) {
 		return nil, nil
 	}
-	if _, err := MergePacks(ctx, gitDir, rollup, sync, ops); err != nil {
+	merged, err := MergePacks(ctx, gitDir, rollup, sync, ops)
+	if err != nil {
 		var source mergeSourceError
 		if errors.As(err, &source) {
 			writeFailedNote(lock, failedNote(rollup))
@@ -253,7 +256,9 @@ func MergeDuePacks(ctx context.Context, gitDir string, lock LockFile, sync bool,
 	if note != nil {
 		writeFailedNote(lock, nil)
 	}
-	return rollup, nil
+	// A pack is named by its content, so the merged one is a pack of the
+	// rollup when that pack holds all the others do.
+	return slices.DeleteFunc(rollup, func(p Pack) bool { return p.Base == merged }), nil
 }
 
 // failedNote renders the packs of a merge that failed as the note kept in
