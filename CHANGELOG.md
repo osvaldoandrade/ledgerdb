@@ -7,6 +7,50 @@ is called out under **Storage contract**.
 
 ## Unreleased
 
+## v1.0.0 — 2027-01-01
+
+v1.0.0 is the first release under the
+[v1.0 Contract](https://github.com/osvaldoandrade/ledgerdb/wiki/Stability-V1): from here on
+LedgerDB follows semantic versioning. The TxV3 wire format, the CLI command
+surface with its exit codes and `--json` payloads, the exported Go SDK and
+the `db.yaml` schema change incompatibly only in a new major version.
+
+### Upgrading from v0.3.2
+
+Replace the binary or update the npm package. The repository format is that
+of v0.3.2 and existing sidecars keep their tables: repositories and sidecars
+need nothing. Two things can appear on disk that older releases ignore: in
+amend mode a small file `ledgerdb-built-on` in the git directory, and in a
+sidecar a table named `collection_<name>_<8 hex>` for a new collection whose
+name collides with another one ignoring case. A caller can notice these
+changes, all listed under **Storage contract** below (an entry without a
+pull request number is from #174 or #176):
+
+- **Tokens.** `GITHUB_TOKEN` and `GH_TOKEN` are sent to GitHub hosts only:
+  set `LEDGERDB_GIT_TOKEN` for any other HTTPS remote.
+- **Exit codes.** Mistakes of the caller that exited 1 exit 2
+  (`validation`): SQL that `query explain` cannot run, a `maintenance gc
+  --prune` value that is not a date, a `truncate` threshold outside 1678 to
+  2262, and an unknown `--durability` for `init`, `collection apply` and
+  `migrate apply`, which was ignored. A command that panics exits 1, where
+  it exited 2. An index sync that keeps losing to another sync exits 4
+  (retryable). A command that meets a damaged stream exits 4, where it
+  exited 1. `collection apply` with an invalid `--indexes` exits 2. `repl
+  --script` exits with the code of the first line that failed, where it
+  exited 0.
+- **A write that was committed** while its sync or its last flush failed
+  reports `retryable: false`, with `committed`, `commit` and `tx_id` in its
+  details: a client that retries on that error must stop, or it writes
+  twice.
+- **A `push` or `sync` to an `origin` without a URL** fails, where a push
+  could write into the repository of the current directory.
+- **Under `full`**, `init`, `collection apply` and `migrate apply` take one
+  device flush more (about 10 ms each on macOS), the price of not leaving a
+  half-written `db.yaml`, `schema.json` or `indexes.json` after a crash.
+- **`serve` and `repl`** apply the global flags of the process to every
+  request and line; all but `--repo` were dropped.
+- **The date of a commit** is the timestamp of its transaction.
+
 ### Security
 
 - **Tokens go only where they belong** (#171). No token is sent over plain
@@ -18,6 +62,16 @@ is called out under **Storage contract**.
   (#171). With `GIT_DIR` or one of its kin in the environment, bundle,
   restore, gc, truncate and signed commits acted on that other repository,
   or failed.
+- **A push never lands in the current directory.** With an `origin` that has
+  no URL in the git configuration, or an empty one, `push` wrote the
+  database's `main` into the git repository of the current directory, if
+  there was one, and exited 0; `sync` ended in an internal error. Both now
+  fail with `origin has no URL (set remote.origin.url)`.
+- **A push sends the token of the URL it goes to.** With an `origin` that
+  has a `pushurl`, or several URLs, `push` chose the credentials by the first
+  URL and sent them to the last: a `GITHUB_TOKEN` reached a host that is not
+  GitHub's, or a token went over plain `http://`. The URL of the push now
+  decides, so a `pushurl` at GitHub also gets its token.
 - **`query explain` runs one statement, and cannot write.** A query with a
   second statement was answered with `explain takes one statement` after
   SQLite had run what followed the first: `SELECT 1; PRAGMA query_only = 0;
@@ -28,6 +82,12 @@ is called out under **Storage contract**.
 
 ### Fixed (data safety)
 
+- **A pack compaction never deletes the pack it made.** After a compaction
+  that a crash stopped just before its deletions (or whose deletions the
+  system refused), a later one could rebuild the same merged pack, whose name
+  is its content's, and delete it with the packs it replaced: the objects
+  were lost. A large write right after such a stop was enough. Releases
+  0.3.0 to 0.3.2 have the defect.
 - **Two index syncs that overlap apply each commit once** (#171). The state
   a sync started from is a precondition of its SQLite transaction; the sync
   that loses starts again, and after four lost passes fails with `index
@@ -369,6 +429,17 @@ is called out under **Storage contract**.
   invalid and whose target cannot be written exits 1, where it exited 2;
   `init`, `collection apply` and `migrate apply` with an unknown
   `--durability` exit 2, where they succeeded.
+- **A damaged stream exits 4** (`conflict`, not retryable), as the CLI
+  reference says of an inconsistent repository, in every command that meets
+  one: a stored transaction that does not decode or is not valid, a broken
+  chain, a chain that cannot be replayed. It exited 1, or 2 where an
+  `index sync` met an invalid transaction. `inspect blob` of a blob that is
+  not a transaction still exits 1.
+- **`repl --script` exits with the code of the first line that failed**; it
+  exited 0. The lines after a failure still run, and `doctor` with a warning
+  counts as a failure. The interactive REPL still exits 0.
+- **An `--indexes` that is not valid exits 2** (`validation`), where it
+  exited 1, and is reported before anything is fetched.
 - Three error messages of `restore` name its staging directory, next to the
   target, where they named the target (#173).
 - `GITHUB_TOKEN` and `GH_TOKEN` authenticate GitHub hosts only (#171); set

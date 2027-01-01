@@ -206,8 +206,8 @@ func TestCharacterizationServeLogs(t *testing.T) {
 // own. A line that fails, a command that does not exist and a line that does
 // not parse are reported on stderr and the script goes on; "exit" ends it.
 //
-// Pinned as is: the script exits 0 although lines failed, and a line that
-// starts with "#" is not a comment: it runs as a command and fails.
+// The script exits with the code of the first line that failed (it exited 0
+// before v1.0.0). Pinned as is: a line that starts with "#" is not a comment: it runs as a command and fails.
 //
 // The REPL runs every line as an invocation of its own (runReplLine): a
 // fresh command tree, whose error the executor renders as it does for the
@@ -249,13 +249,13 @@ func TestCharacterizationRepl(t *testing.T) {
 	}
 	charWriteFile(t, script, strings.Join(lines, "\n")+"\n")
 	tr.note("the script", "script", strings.Join(lines, "\n")+"\n")
-	tr.ok("repl --script", "--repo", repo, "repl", "--script", script)
+	tr.fails("repl --script", ExitNotFound, "--repo", repo, "repl", "--script", script)
 
 	// With --json on the repl command every line prints JSON, errors included.
 	short := []string{`doc get notes n1`, `doc get notes missing`, `--json=false doc get notes n1`, `nosuchcmd`, `quit`, `status`}
 	charWriteFile(t, script, strings.Join(short, "\n")+"\n")
 	tr.note("a second script", "script", strings.Join(short, "\n")+"\n")
-	tr.ok("repl --script with --json", "--repo", repo, "--json", "repl", "--script", script)
+	tr.fails("repl --script with --json", ExitNotFound, "--repo", repo, "--json", "repl", "--script", script)
 
 	// Pinned as is: a line of more than 1 MiB ends the REPL with an internal
 	// error (exit 1), after the lines before it ran. serve takes such lines.

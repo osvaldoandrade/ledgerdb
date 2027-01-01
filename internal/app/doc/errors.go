@@ -27,8 +27,8 @@ var (
 	// patcher to apply the patches). In the second case it is wrapped, with
 	// the cause in the text only (see mapChainErr).
 	// Why not the index's sentinel of the same text: the CLI reports the
-	// index's as invalid input (exit 2) and this one as an internal error
-	// (exit 1), a stored chain that cannot be replayed being no mistake of
+	// index's as invalid input (exit 2) and this one as a damaged stream
+	// (exit 4), a stored chain that cannot be replayed being no mistake of
 	// the caller; one sentinel would change an exit code.
 	ErrPatchUnsupported = errors.New("patch operations not supported")
 	// ErrTxReferenceRequired: a revert names neither a tx id nor a tx hash.

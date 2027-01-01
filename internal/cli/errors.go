@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	collectionapp "github.com/osvaldoandrade/ledgerdb/internal/app/collection"
 	docapp "github.com/osvaldoandrade/ledgerdb/internal/app/doc"
 	drapp "github.com/osvaldoandrade/ledgerdb/internal/app/dr"
@@ -112,8 +113,8 @@ type errorClass struct {
 // pinned at 1 by the characterization of the CLI and relied on by its
 // clients: a commit batch size below one, a cursor that is not one. Other
 // pinned ones have no sentinel the CLI may name and stay with the default
-// for the same reason: index specs that do not parse, a repository that
-// already exists, a metrics address that is not loopback.
+// for the same reason: a repository that already exists, a metrics address
+// that is not loopback.
 //
 // The first class is the write that is committed although it failed: its
 // last flush to the device did not succeed. It reports as a fault, exit 1
@@ -162,6 +163,18 @@ var errorClasses = []errorClass{
 		&drapp.ErrIntegrityFailed,
 		&maintenanceapp.ErrFsckFailed,
 		&repoapp.ErrRepairNeedsForce,
+	}},
+	// A damaged stream. Before the mistakes of the caller: an invalid stored
+	// transaction wraps the domain's reason (chain.ErrInvalidTx).
+	{code: ExitConflict, kind: KindConflict, sentinels: []*error{
+		&chain.ErrDecode,
+		&chain.ErrInvalidTx,
+		&chain.ErrDuplicateHash,
+		&chain.ErrCycle,
+		&chain.ErrMissingTx,
+		&chain.ErrNoTxs,
+		&domain.ErrHeadTxMissing,
+		&docapp.ErrPatchUnsupported,
 	}},
 	{code: ExitInvalid, kind: KindValidation, sentinels: []*error{
 		&domain.ErrRepoPathRequired,

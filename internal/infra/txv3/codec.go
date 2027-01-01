@@ -175,10 +175,9 @@ func (errInvalidUTF8) Unwrap() error { return proto.Error }
 // that is missing (UNKNOWN; empty input is a valid, empty message) or that
 // tx.proto does not define (named by its number). The second wraps nothing
 // and is not domain.ErrInvalidOp, which Encode returns for the same mistake:
-// the CLI reports that sentinel as the caller's mistake (exit 2), so a
-// stored transaction with an unknown operation reports as an internal error
-// (exit 1), and the characterization tests pin that difference. With an
-// error, the result is the zero transaction.
+// the CLI reports that sentinel as the caller's mistake (exit 2), which a
+// stored transaction with an unknown operation is not, and the
+// characterization tests pin that difference. With an error, the result is the zero transaction.
 // Concurrency: no shared state; safe from any goroutine.
 //
 // Time: O(n) | Space: O(n), where n is len(data).

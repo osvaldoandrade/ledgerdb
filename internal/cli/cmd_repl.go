@@ -42,7 +42,8 @@ func newReplCmd(opts *RootOptions) *cobra.Command {
 given to repl, apply to every line that does not set them. Words can be
 quoted with double or single quotes. Type \h for help, and \q or exit to
 quit. With --script the lines come from a file, and the REPL ends at its
-end.`,
+end: a line that fails does not stop the ones after it, and the command then
+exits with the code of the first line that failed.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(scriptPath) == "" {
@@ -72,7 +73,11 @@ end.`,
 // the REPL goes on.
 // Errors: the writer's for the banner or a prompt, as it is; the cause,
 // wrapped, when input fails, a line longer than 1 MiB included, in an error
-// that names the failed step.
+// that names the failed step; else, when not interactive, an exitStatusError
+// with the code of the first line that failed (ExitInvalid for one that does
+// not split), whose error is printed already.
+// Why an interactive REPL ends with 0 whatever its lines did: who typed them
+// has seen them fail; a script is run by something that reads the exit code.
 // Concurrency: lines run one after the other, on the goroutine of the repl
 // command.
 //
@@ -90,6 +95,12 @@ func runRepl(cmd *cobra.Command, opts *RootOptions, input io.Reader, interactive
 		}
 	}
 	given := passedOn(cmd)
+	failed := 0 // the exit code of the first line that failed
+	ended := func(code int) {
+		if failed == 0 {
+			failed = code
+		}
+	}
 
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -116,15 +127,19 @@ lines:
 		args, err := splitReplLine(line)
 		if err != nil {
 			_, _ = fmt.Fprintf(errOut, "parse error: %v\n", err)
+			ended(ExitInvalid)
 			continue
 		}
 		if len(args) == 0 {
 			continue
 		}
-		runReplLine(cmd, opts, given, args)
+		ended(runReplLine(cmd, opts, given, args))
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("read input: %w", err)
+	}
+	if failed != 0 && !interactive {
+		return exitStatusError{code: failed, reason: "repl: a line of the script failed"}
 	}
 	return nil
 }
@@ -134,13 +149,13 @@ lines:
 // command, the tree of opts, so that every line runs in the process of the
 // REPL, with its output streams, its environment and its context. given are
 // the global flags the REPL itself was started with (passedOn): each
-// applies to the line unless the line sets its own.
+// applies to the line unless the line sets its own. It returns the exit code
+// of the line.
 //
 // Guarantees: the line ends as the same command does outside the REPL: its
 // error is rendered on stderr, as JSON when the line asks for it, with
 // --json of its own or the REPL's; a command that ends with an exit status
-// after printing its report (doctor) prints nothing more. The exit code of
-// the line is dropped: the REPL goes on, and ends with its own.
+// after printing its report (doctor) prints nothing more.
 // Concurrency: lines run one after the other, on the REPL's goroutine.
 // Why a fresh tree per line: a tree keeps the flags it parsed, so a line
 // must not see those of the line before.
@@ -153,20 +168,20 @@ lines:
 // Time: O(c + g·a) | Space: O(c + g + a), plus the command, where c is the
 // size of the command tree, g is len(given) and a is len(args): every flag
 // of given is looked for in args (lineSetsFlag).
-func runReplLine(parent *cobra.Command, opts *RootOptions, given, args []string) {
+func runReplLine(parent *cobra.Command, opts *RootOptions, given, args []string) int {
 	line := make([]string, 0, len(given)+len(args))
 	for _, flag := range given {
 		if name, _, _ := strings.Cut(flag, "="); !lineSetsFlag(args, name) {
 			line = append(line, flag)
 		}
 	}
-	runInvocation(parent.Context(), invocation{
+	return runInvocation(parent.Context(), invocation{
 		Args:   append(line, args...),
 		Stdout: parent.OutOrStdout(),
 		Stderr: parent.ErrOrStderr(),
 		Env:    opts.env,
 		Deps:   opts.deps,
-	})
+	}).Code
 }
 
 // lineSetsFlag reports whether args, the words of a REPL line, set the long

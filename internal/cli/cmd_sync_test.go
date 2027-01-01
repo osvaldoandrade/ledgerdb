@@ -241,6 +241,43 @@ func TestSyncCommandValidationAndNoRemote(t *testing.T) {
 	}
 }
 
+// TestAnOriginWithoutURLFailsTheExchange checks the commands that talk to
+// origin on a repository whose origin has no URL in the git configuration,
+// or an empty one, from a process whose current directory is a repository
+// of its own: sync, push, and the fetch before a write, say so and exit 1,
+// the write is not made, and the other repository is left alone. The
+// fetches panicked, and the push wrote main into the current directory.
+func TestAnOriginWithoutURLFailsTheExchange(t *testing.T) {
+	bystander := syncCLIEnv(t)
+	t.Chdir(bystander)
+	const want = "read git remote: origin has no URL (set remote.origin.url)"
+	for _, line := range []string{"fetch = +refs/heads/*:refs/remotes/origin/*", "url ="} {
+		repo := filepath.Join(t.TempDir(), "r")
+		mustRunCLI(t, "--repo", repo, "--durability", "relaxed", "init", "--name", "r")
+		mustRunCLI(t, "--repo", repo, "--sync=false", "doc", "put", "users", "u0", "--payload", `{"v":0}`)
+		config, err := os.OpenFile(filepath.Join(repo, "config"), os.O_APPEND|os.O_WRONLY, 0)
+		if err == nil {
+			_, err = config.WriteString("[remote \"origin\"]\n\t" + line + "\n")
+			err = errors.Join(err, config.Close())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"push"}, {"sync"}, {"doc", "put", "users", "u1", "--payload", `{"v":1}`}} {
+			_, err := runCLI(t, append([]string{"--repo", repo}, args...)...)
+			if exitErr := NormalizeError(err); exitErr.Code != ExitInternal || exitErr.Kind != KindInternal || exitErr.Error() != want {
+				t.Errorf("%s, %s: error %+v, want exit 1 and %q", line, args[0], exitErr, want)
+			}
+		}
+		if _, err := runCLI(t, "--repo", repo, "--sync=false", "doc", "get", "users", "u1"); !errors.Is(err, domain.ErrDocNotFound) {
+			t.Errorf("%s: get of the write that failed: %v, want ErrDocNotFound", line, err)
+		}
+		if _, err := os.Stat(filepath.Join(bystander, "refs", "heads", "main")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: the push reached the current directory: %v", line, err)
+		}
+	}
+}
+
 // TestAmendModeWithARemoteExplainsItself: amend commits have no parent, so
 // updating a document the remote already has stops the sync. doctor warns
 // about the setup before that happens, and the conflict says why it happened

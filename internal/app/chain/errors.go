@@ -16,6 +16,23 @@ var (
 	ErrMissingTx     = errors.New("missing tx")
 )
 
+// Damaged returns err, the failure to read a stored transaction outside a
+// chain, so that it also matches as (ErrDecode or ErrInvalidTx), with the
+// text of err unchanged: a driver then reports the damage and not the
+// mistake of a caller that a domain error inside err would name.
+//
+// Concurrency: pure; safe from any goroutine.
+func Damaged(as, err error) error { return damagedError{as: as, err: err} }
+
+// damagedError is the error of Damaged.
+type damagedError struct{ as, err error }
+
+// Error returns the text of the cause alone.
+func (e damagedError) Error() string { return e.err.Error() }
+
+// Unwrap returns the class of the damage and its cause.
+func (e damagedError) Unwrap() []error { return []error{e.as, e.err} }
+
 // Lookup errors: what Load reports about a stream, unwrapped.
 var (
 	// ErrStreamNotFound reports a stream without HEAD.

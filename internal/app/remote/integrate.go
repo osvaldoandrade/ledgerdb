@@ -344,7 +344,7 @@ func laterThan(now time.Time, previous ...int64) time.Time {
 // stream names as its parent. ok is false when dir has no head on side.
 //
 // Errors: those of HeadTx; the decoder's, wrapped with the path of the
-// transaction.
+// transaction and marked as damage (chain.Damaged).
 //
 // Time: O(x) | Space: O(x), where x is the size of the transaction, plus
 // the read of the integration.
@@ -355,7 +355,7 @@ func (s *Service) head(ctx context.Context, in Integration, side Side, dir strin
 	}
 	tx, err = s.decoder.Decode(blob.Bytes)
 	if err != nil {
-		return domain.Transaction{}, nil, false, fmt.Errorf("decode %s: %w", blob.Path, err)
+		return domain.Transaction{}, nil, false, chain.Damaged(chain.ErrDecode, fmt.Errorf("decode %s: %w", blob.Path, err))
 	}
 	return tx, blob.Bytes, true, nil
 }

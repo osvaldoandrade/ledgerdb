@@ -389,9 +389,21 @@ func TestSyncDurationBucketsReachMinutes(t *testing.T) {
 // return as soon as the listener was closed, with the goroutine still on
 // its way out of Serve: a watch that ended could leave it behind.
 func TestRunServerStopWaitsForTheServingGoroutine(t *testing.T) {
-	serving := func() bool {
-		stacks := make([]byte, 1<<20)
-		return strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "telemetry.(*Metrics).RunServer.func")
+	const goroutine, serve = "telemetry.(*Metrics).RunServer.func", "net/http.(*Server).Serve("
+	stacks := func() string {
+		buf := make([]byte, 1<<20)
+		return string(buf[:runtime.Stack(buf, true)])
+	}
+	serving := func() bool { return strings.Contains(stacks(), goroutine) }
+	// The goroutine tells stop that it is done in its last statement, so a
+	// stop that returned may still find it on that line, past Serve.
+	inServe := func() bool {
+		for stack := range strings.SplitSeq(stacks(), "\n\n") {
+			if strings.Contains(stack, goroutine) && strings.Contains(stack, serve) {
+				return true
+			}
+		}
+		return false
 	}
 	if serving() {
 		t.Fatal("a goroutine of RunServer runs before the test starts one")
@@ -407,8 +419,8 @@ func TestRunServerStopWaitsForTheServingGoroutine(t *testing.T) {
 		if err := stop(); err != nil {
 			t.Fatalf("stop: %v", err)
 		}
-		if serving() {
-			t.Fatalf("round %d: stop returned while the goroutine that serves was still running", round)
+		if inServe() {
+			t.Fatalf("round %d: stop returned while the goroutine that serves was still in Serve", round)
 		}
 	}
 }
