@@ -216,18 +216,18 @@ func TestReplLinesEndAsTheirCommandsDoOutsideTheREPL(t *testing.T) {
 	textError := "Error (not_found): document not found\n"
 
 	script := charWriteFile(t, filepath.Join(dir, "script"), "--json doc get users missing\ndoc get users missing\n")
-	if code, stdout, stderr := passedRun(deps, "", "--repo", repo, "repl", "--script", script); code != 0 || stdout != "" || stderr != jsonError+textError {
+	if code, stdout, stderr := passedRun(deps, "", "--repo", repo, "repl", "--script", script); code != ExitNotFound || stdout != "" || stderr != jsonError+textError {
 		t.Errorf("a line with --json of its own: exit %d, stdout %q, stderr %q; want its error as JSON, then the next line's as text", code, stdout, stderr)
 	}
 
 	charWriteFile(t, script, "--json=false doc get users missing\ndoc get users missing\n")
-	if code, stdout, stderr := passedRun(deps, "", "--repo", repo, "--json", "repl", "--script", script); code != 0 || stdout != "" || stderr != textError+jsonError {
+	if code, stdout, stderr := passedRun(deps, "", "--repo", repo, "--json", "repl", "--script", script); code != ExitNotFound || stdout != "" || stderr != textError+jsonError {
 		t.Errorf("a line with --json=false under `--json repl`: exit %d, stdout %q, stderr %q; want its error as text, then the next line's as JSON", code, stdout, stderr)
 	}
 
 	charWriteFile(t, script, "doctor\n")
 	code, stdout, stderr := passedRun(deps, "", "--repo", repo, "repl", "--script", script)
-	if want := "Status: warn     (/repo)\n  warn     main_ref           probe\n"; code != 0 || stdout != want || stderr != "" {
+	if want := "Status: warn     (/repo)\n  warn     main_ref           probe\n"; code != doctorExitWarn || stdout != want || stderr != "" {
 		t.Errorf("doctor with a warning inside the REPL: exit %d, stdout %q, stderr %q; want the report %q and nothing on stderr", code, stdout, stderr, want)
 	}
 }

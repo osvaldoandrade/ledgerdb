@@ -799,7 +799,8 @@ type decodedTx struct {
 //
 // Errors: the decoder's error, or that of domain.Transaction.Validate (such
 // as domain.ErrTxIDRequired, domain.ErrInvalidOp, domain.ErrMissingPayload),
-// as it is, for the first blob that fails; no transaction is returned then.
+// marked as damage (chain.Damaged), for the first blob that fails; no
+// transaction is returned then.
 // Concurrency: see SyncService.
 // Why sorted: a source lists transactions in the order of their paths in the
 // tree, which says nothing about time, and a commit without parent lists
@@ -819,10 +820,10 @@ func (s *SyncService) decodeTxs(blobs []chain.TxBlob) ([]decodedTx, error) {
 	for _, blob := range blobs {
 		tx, err := s.decoder.Decode(blob.Bytes)
 		if err != nil {
-			return nil, err
+			return nil, chain.Damaged(chain.ErrDecode, err)
 		}
 		if err := tx.Validate(); err != nil {
-			return nil, err
+			return nil, chain.Damaged(chain.ErrInvalidTx, err)
 		}
 		decoded = append(decoded, decodedTx{Tx: tx, Bytes: blob.Bytes})
 	}

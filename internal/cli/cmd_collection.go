@@ -25,9 +25,9 @@ type CollectionApplier interface {
 // (collectionapp.PolicyService). It prints nothing.
 //
 // Errors, the first four before anything is fetched or written: a usage
-// error (exit 2) without --schema (requireFlags); --indexes that does not
-// parse (collectionapp.ParseIndexSpecs), exit 1 as the characterization
-// pins; those of loadSchema: collectionapp.ErrCollectionRequired,
+// error (exit 2) without --schema (requireFlags); --indexes that is not
+// one (parseIndexes), another; those of loadSchema:
+// collectionapp.ErrCollectionRequired,
 // domain.ErrInvalidCollectionName and collectionapp.ErrSchemaPathRequired,
 // then the error of reading the schema file. Then, between the fetch and
 // the sync of auto-sync: those of collectionapp.Service.Apply,
@@ -70,7 +70,7 @@ outside the git history: backups include it, but clones do not.`,
 		Args:    oneArg,
 		PreRunE: requireFlags,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			indexes, err := collectionapp.ParseIndexSpecs(f.indexes)
+			indexes, err := parseIndexes(f.indexes)
 			if err != nil {
 				return err
 			}
@@ -96,6 +96,26 @@ outside the git history: backups include it, but clones do not.`,
 	// It fails only for a flag that does not exist.
 	_ = cmd.MarkFlagRequired("schema")
 	return cmd
+}
+
+// parseIndexes reads the value of --indexes into the specs the use case
+// stores (collectionapp.ParseIndexSpecs, then NormalizeIndexSpecs).
+//
+// Errors: a validation error (exit 2) with the text of either, for a value
+// that does not parse or a spec without a field.
+// Why the class is given here and not by a sentinel: the same parsers read
+// the files of a repository, where the mistake is not the caller's.
+//
+// Time: see NormalizeIndexSpecs.
+func parseIndexes(value string) ([]domain.IndexSpec, error) {
+	specs, err := collectionapp.ParseIndexSpecs(value)
+	if err == nil {
+		specs, err = collectionapp.NormalizeIndexSpecs(specs)
+	}
+	if err != nil {
+		return nil, validationError(err)
+	}
+	return specs, nil
 }
 
 // loadSchema is what `collection apply` does before it touches the

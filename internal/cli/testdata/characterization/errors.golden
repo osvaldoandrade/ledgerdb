@@ -729,19 +729,19 @@ stderr:
     "retryable": false$
   }$
 
-== internal, pinned as is: --indexes that is not JSON
+== validation: --indexes that is not JSON
 $ ledgerdb --repo <repo> collection apply tasks --schema schema.json --indexes '[{bad'
-exit: 1
+exit: 2
 stderr:
-  Error (internal): decode indexes: invalid character 'b' looking for beginning of object key string$
+  Error (validation): decode indexes: invalid character 'b' looking for beginning of object key string$
 
-== internal, pinned as is: --indexes that is not JSON, --json
+== validation: --indexes that is not JSON, --json
 $ ledgerdb --json --repo <repo> collection apply tasks --schema schema.json --indexes '[{bad'
-exit: 1
+exit: 2
 stderr:
   {$
-    "code": 1,$
-    "kind": "internal",$
+    "code": 2,$
+    "kind": "validation",$
     "message": "decode indexes: invalid character 'b' looking for beginning of object key string",$
     "retryable": false$
   }$

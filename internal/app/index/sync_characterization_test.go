@@ -708,6 +708,7 @@ func TestCharSyncTxErrors(t *testing.T) {
 		tx        domain.Transaction
 		arrange   func(f *charFixture)
 		want      error
+		damaged   bool // want comes marked as chain.ErrInvalidTx, its text unchanged
 		reason    string
 		rollbacks int
 	}{
@@ -730,9 +731,9 @@ func TestCharSyncTxErrors(t *testing.T) {
 			arrange: func(f *charFixture) {
 				f.service = NewSyncService(Ports{Commits: f.source, Store: f.store, Canonicalizer: charCanon{err: boom}, Decoder: f.decoder, Patcher: f.patcher, Clock: f.clock}, Options{Observer: f.observer})
 			}},
-		{name: "tx without id", tx: domain.Transaction{Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}, want: domain.ErrTxIDRequired, reason: "other", rollbacks: 1},
-		{name: "tx with an unknown operation", tx: domain.Transaction{TxID: "tx1", Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOp(9), Snapshot: []byte(`{}`)}, want: domain.ErrInvalidOp, reason: "other", rollbacks: 1},
-		{name: "put without snapshot", tx: domain.Transaction{TxID: "tx1", Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOpPut}, want: domain.ErrMissingPayload, reason: "other", rollbacks: 1},
+		{name: "tx without id", tx: domain.Transaction{Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOpPut, Snapshot: []byte(`{}`)}, want: domain.ErrTxIDRequired, damaged: true, reason: "other", rollbacks: 1},
+		{name: "tx with an unknown operation", tx: domain.Transaction{TxID: "tx1", Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOp(9), Snapshot: []byte(`{}`)}, want: domain.ErrInvalidOp, damaged: true, reason: "other", rollbacks: 1},
+		{name: "put without snapshot", tx: domain.Transaction{TxID: "tx1", Timestamp: 3, Collection: "users", DocID: "u1", Op: domain.TxOpPut}, want: domain.ErrMissingPayload, damaged: true, reason: "other", rollbacks: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -754,7 +755,11 @@ func TestCharSyncTxErrors(t *testing.T) {
 			f.log.entries = nil
 
 			result, err := f.service.Sync(context.Background(), SyncOptions{})
-			if err != tc.want {
+			if tc.damaged {
+				if !errors.Is(err, tc.want) || !errors.Is(err, chain.ErrInvalidTx) || err.Error() != tc.want.Error() {
+					t.Fatalf("Sync = %v, want the error %v, marked as an invalid stored transaction", err, tc.want)
+				}
+			} else if err != tc.want {
 				t.Fatalf("Sync = %v, want the error %v itself", err, tc.want)
 			}
 			if result != (SyncResult{Commits: 1}) {

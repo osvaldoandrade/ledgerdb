@@ -104,7 +104,7 @@ func TestCommandsRunInTheProcessOfTheirInvocation(t *testing.T) {
 
 	script := charWriteFile(t, filepath.Join(dir, "script"), "--repo '"+filepath.Join(dir, "line")+"' status\n")
 	code, _, stderr = run("", "--repo", filepath.Join(dir, "repl"), "repl", "--script", script)
-	if code != 0 || !strings.Contains(stderr, "probe deps loaded line") {
+	if code != ExitInternal || !strings.Contains(stderr, "probe deps loaded line") {
 		t.Fatalf("a line of the REPL: exit %d, stderr %q; want it to run on the Deps of the REPL", code, stderr)
 	}
 

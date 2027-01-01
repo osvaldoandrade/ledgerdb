@@ -107,7 +107,7 @@ func TestCharacterizationErrorRendering(t *testing.T) {
 		// entry in the table of NormalizeError.
 		{"internal, pinned as is: a batch size of zero commits", ExitInternal, []string{"--repo", repo, "index", "sync", "--db", db, "--batch-commits", "0"}},
 		{"internal, pinned as is: a cursor that is not one", ExitInternal, []string{"--repo", repo, "doc", "log", "tasks", "t1", "--cursor", "e30"}},
-		{"internal, pinned as is: --indexes that is not JSON", ExitInternal, []string{"--repo", repo, "collection", "apply", "tasks", "--schema", "schema.json", "--indexes", "[{bad"}},
+		{"validation: --indexes that is not JSON", ExitInvalid, []string{"--repo", repo, "collection", "apply", "tasks", "--schema", "schema.json", "--indexes", "[{bad"}},
 		{"internal, pinned as is: init of a repository that exists", ExitInternal, []string{"--repo", repo, "init"}},
 		{"internal, pinned as is: a metrics address that is not loopback", ExitInternal, []string{"--repo", repo, "index", "watch", "--db", db, "--once", "--fetch=false", "--metrics-addr", "0.0.0.0:0"}},
 		// Pinned as is: the same empty --repo that init rejects as invalid is

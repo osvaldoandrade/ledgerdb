@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/osvaldoandrade/ledgerdb/internal/app/chain"
 	statsapp "github.com/osvaldoandrade/ledgerdb/internal/app/stats"
 	"github.com/osvaldoandrade/ledgerdb/internal/domain"
 	"github.com/osvaldoandrade/ledgerdb/internal/infra/gitrepo/gitexec"
@@ -451,13 +452,14 @@ func (s *Store) CollectCommitTxs(ctx context.Context, commitHash string) ([]stat
 // Guarantees: the collection is the transaction's, or, when it names none,
 // the one of its path (collectionFromTxPath); TxHash is the hex SHA-256 of
 // data.
-// Errors: the decoder's, wrapped with filePath.
+// Errors: the decoder's, wrapped with filePath and marked as damage
+// (chain.Damaged).
 //
 // Time: O(b) | Space: O(b), where b is len(data).
 func decodeTxRecord(filePath string, data []byte) (statsapp.TxRecord, error) {
 	tx, err := txv3.Decoder{}.Decode(data)
 	if err != nil {
-		return statsapp.TxRecord{}, fmt.Errorf("decode tx %s: %w", filePath, err)
+		return statsapp.TxRecord{}, chain.Damaged(chain.ErrDecode, fmt.Errorf("decode tx %s: %w", filePath, err))
 	}
 	collection := tx.Collection
 	if collection == "" {

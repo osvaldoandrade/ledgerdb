@@ -385,6 +385,17 @@ is called out under **Storage contract**.
   invalid and whose target cannot be written exits 1, where it exited 2;
   `init`, `collection apply` and `migrate apply` with an unknown
   `--durability` exit 2, where they succeeded.
+- **A damaged stream exits 4** (`conflict`, not retryable), as the CLI
+  reference says of an inconsistent repository, in every command that meets
+  one: a stored transaction that does not decode or is not valid, a broken
+  chain, a chain that cannot be replayed. It exited 1, or 2 where an
+  `index sync` met an invalid transaction. `inspect blob` of a blob that is
+  not a transaction still exits 1.
+- **`repl --script` exits with the code of the first line that failed**; it
+  exited 0. The lines after a failure still run, and `doctor` with a warning
+  counts as a failure. The interactive REPL still exits 0.
+- **An `--indexes` that is not valid exits 2** (`validation`), where it
+  exited 1, and is reported before anything is fetched.
 - Three error messages of `restore` name its staging directory, next to the
   target, where they named the target (#173).
 - `GITHUB_TOKEN` and `GH_TOKEN` authenticate GitHub hosts only (#171); set
